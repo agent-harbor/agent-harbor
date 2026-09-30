@@ -12,6 +12,10 @@
 # `cargo nextest run` is also guarded (via a nextest setup script in
 # .config/nextest.toml), but `cargo test` has no equivalent hook, so
 # we intercept it here.
+#
+# It also makes cargo's external-subcommand lookup (`cargo clippy`,
+# `cargo fmt`, ...) follow PATH instead of preferring `$CARGO_HOME/bin`; see
+# "Make cargo's external-subcommand lookup follow PATH" below.
 
 # Find the real cargo by searching PATH with ourselves removed.
 real_cargo() {
@@ -19,7 +23,12 @@ real_cargo() {
   self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   local IFS=':'
   for dir in $PATH; do
-    if [[ "$dir" != "$self_dir" ]] && [[ -x "$dir/cargo" ]]; then
+    # `-ef` (same directory), not string equality: under `repro exec` on
+    # Windows the inherited PWD is drive-spelled, so a relative invocation
+    # (`dev-bin/cargo`) yields `D:/.../dev-bin` while PATH says
+    # `/d/.../dev-bin`, and a string compare picked this wrapper as the
+    # "real" cargo.
+    if ! [[ "$dir" -ef "$self_dir" ]] && [[ -x "$dir/cargo" ]]; then
       echo "$dir/cargo"
       return
     fi
@@ -29,6 +38,77 @@ real_cargo() {
 }
 
 REAL_CARGO="$(real_cargo)"
+
+# ---------------------------------------------------------------------------
+# Make cargo's external-subcommand lookup follow PATH.
+# ---------------------------------------------------------------------------
+#
+# `cargo clippy`, `cargo fmt`, `cargo nextest` and `cargo sort` are not built
+# into cargo: cargo runs the first `cargo-<name>` it finds. The search order is
+# cargo's `search_directories`, which puts `$CARGO_HOME/bin` IN FRONT of PATH
+# unless PATH already contains that exact directory:
+#
+#   https://doc.rust-lang.org/cargo/reference/external-tools.html#custom-subcommands
+#   https://github.com/rust-lang/cargo/blob/0.95.0/src/bin/cargo/main.rs
+#     (`search_directories`, cargo 0.95.0 = Rust 1.94.0; the PATH exemption
+#     is https://github.com/rust-lang/cargo/issues/11020)
+#
+# On a machine that also has a rustup install, `$CARGO_HOME/bin` holds rustup
+# proxies (`cargo-clippy`, `cargo-fmt`, ...) that run rustup's DEFAULT
+# toolchain. So whenever the directory is absent from PATH -- or present only
+# under another spelling, e.g. scoop's `apps\rustup-msvc\current\.cargo\bin`
+# junction while CARGO_HOME names `persist\rustup-msvc\.cargo` -- `cargo clippy`
+# silently runs a different clippy than the pinned toolchain's `cargo-clippy`
+# on PATH, and the gates report lints the pinned toolchain does not have. The
+# comparison is a plain path equality, not a canonicalisation, which is why a
+# junction or a case difference is enough to defeat it.
+#
+# The remedy cargo itself provides is to put that exact directory on PATH, so
+# its position decides. Appending it LAST gives the dev environment's
+# toolchain priority while still leaving anything the user `cargo install`ed
+# reachable. CARGO_HOME itself is deliberately left alone: it also owns the
+# shared registry cache (see the "Rust home directories" note in repro.nim).
+#
+# `scripts/check-cargo-subcommand-toolchain.sh` is the loud check that this
+# held; `scripts/test_cargo_subcommand_resolution.py` is its regression test.
+#
+# Computed without spawning anything: under MSYS every `$(...)` or external
+# command is a fork, and on a loaded Windows host each one costs seconds,
+# which this wrapper would add to every cargo invocation.
+set_cargo_home_bin() {
+  # Mirrors the `home` crate cargo uses to find its home:
+  # https://docs.rs/home/latest/home/fn.cargo_home_with_cwd.html
+  local home="${CARGO_HOME:-}"
+  case "${OSTYPE:-}" in
+    msys* | cygwin*)
+      [[ -n "$home" ]] || home="${USERPROFILE:-$HOME}/.cargo"
+      home="${home//\\//}"
+      # A relative CARGO_HOME is joined to cargo's cwd. PWD itself may be
+      # drive-spelled here (`repro exec` hands one down), hence the join
+      # comes before the conversion below.
+      [[ "$home" == /* || "$home" =~ ^[A-Za-z]: ]] || home="${PWD//\\//}/$home"
+      # PATH is POSIX-spelled inside this shell and converted back to Windows
+      # form when cargo.exe is spawned, so the entry must be POSIX-spelled
+      # too: `C:\Users\me\.cargo` becomes `/c/Users/me/.cargo`.
+      if [[ "$home" =~ ^([A-Za-z]):(/.*)?$ ]]; then
+        home="/${BASH_REMATCH[1],,}${BASH_REMATCH[2]}"
+      elif [[ "$home" == //* ]] && command -v cygpath >/dev/null 2>&1; then
+        home="$(cygpath -u "$home")" # UNC share; rare enough to pay a fork
+      fi
+      ;;
+    *)
+      [[ -n "$home" ]] || home="$HOME/.cargo"
+      [[ "$home" == /* ]] || home="$PWD/$home" # relative: joined to the cwd
+      ;;
+  esac
+  CARGO_HOME_BIN="${home%/}/bin"
+}
+
+set_cargo_home_bin
+case ":$PATH:" in
+  *":$CARGO_HOME_BIN:"*) ;;
+  *) export PATH="$PATH:$CARGO_HOME_BIN" ;;
+esac
 
 # Intercept `cargo test` (and `cargo t` shorthand).
 # Allow if AH_TEST_RESOURCE_GUARD=1 is set (i.e. run-test-suite.sh is active).

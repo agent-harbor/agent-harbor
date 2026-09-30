@@ -140,6 +140,7 @@
           pkgs.nodejs # for npx-based docson helper
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
+          pkgs.cacert
 
           # gosti (`vm-harness`) — the VM backend library the Rust
           # `GostiOrchestrator` binding drives. Its package also ships
@@ -488,7 +489,9 @@
                 pkgs.pango.out
               ]
             }"
-            export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
+            if [ -e /etc/NIXOS ]; then
+              export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
+            fi
           ''
         else
           "";
@@ -699,6 +702,8 @@
         # This prevents conflicts when multiple git worktrees have different daemon instances.
         # In production, AH_DEV_MODE is not set, so a single well-known path is used.
         export AH_DEV_MODE=1
+        export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
 
         # Local-Docs: canonical docsets directory shared by Zeal and dasht
         export DASHT_DOCSETS_DIR="$HOME/.local/share/Zeal/Zeal/docsets"
@@ -707,7 +712,11 @@
         # Make GCC runtime libraries available for pip-installed packages with native extensions
         # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
         # to be available in standard FHS paths, but NixOS doesn't use FHS.
-        export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
+        # Only set this on NixOS (/etc/NIXOS exists) to avoid contaminating non-NixOS Linux host
+        # dynamic linkers where standard FHS paths already exist.
+        if [ -e /etc/NIXOS ]; then
+          export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
+        fi
 
         # `nix print-dev-env` serializes and evaluates shellHook when its output
         # is sourced. Agent Harbor's VM starting-point command wrapper marks the
@@ -882,10 +891,46 @@
 
       devShells.ci = ciShell;
 
-      # Compatibility alias for existing recipes or long-lived session
-      # artifacts that still name the old shell. New Agent Harbor project
-      # recipes use .#ci directly.
       devShells.vm-review = ciShell;
+
+      # Minimal devShell for release builds and packaging.
+      # Contains only the compiler and packaging tools needed to build release
+      # artifacts without the heavy test infrastructure (Playwright browsers,
+      # AI coding agents, video tools, terminal emulators, docsets).
+      devShells.release = pkgs.mkShell {
+        buildInputs = [
+          rustToolchain
+          pkgs.just
+          pkgs.nodejs
+          pkgs.yarn-berry
+          pkgs.git
+          pkgs.p7zip
+          pkgs.fpm
+          pkgs.rpm
+          pkgs.squashfsTools
+          pkgs.reprepro
+          pkgs.createrepo_c
+          pkgs.apk-tools
+          pkgs.pacman
+          pkgs.rclone
+          nfpmWithApkTreeModeFix
+          pkgs.pkg-config
+          pkgs.python3
+          pkgs.cacert
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.fontconfig
+          pkgs.fontconfig.dev
+          pkgs.freetype
+          pkgs.freetype.dev
+        ];
+        shellHook = ''
+          export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          export NIX_SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
+          mkdir -p "$CARGO_HOME"
+        '';
+      };
 
       # Azure devShell: default environment plus the Azure CLI.
       # Used by release engineers for one-time Azure Artifact Signing setup

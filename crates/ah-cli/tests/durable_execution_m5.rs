@@ -38,7 +38,8 @@ use ah_executor_control_proto::{
 use ah_local_db::{
     AnyPool, CommandJournalStore, CommandState, CommandStore, Database, DeliveryDecision,
     EnqueueCommand, ErrorClass, ExecutorEpochStore, ExecutorGatewayStore, JournalState,
-    ServerNodeStore, SessionEventStore, ShardStore, TeamMembershipStore, shard_id_for,
+    OwnedExecutor, ServerNodeStore, SessionEventStore, ShardStore, TeamMembershipStore,
+    shard_id_for,
 };
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use async_trait::async_trait;
@@ -216,8 +217,10 @@ async fn one_executor_serves_multiple_teams() {
 }
 
 /// A hosted connection is bound to the tenant proven by its exact SVID serial.
-/// A durable command left behind by another tenant must be terminally rejected
-/// before any executor-side effect can run.
+/// A durable command left behind by another tenant under the same executor id
+/// is never claimed through that connection, so it cannot run there; it stays
+/// queued for its own tenant's connection. (Before Batch 11b the connection
+/// claimed it and the dispatch tenant guard dead-lettered it.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_connection_never_executes_cross_tenant_command() {
     let (_db, pool) = fresh_pool().await;
@@ -236,17 +239,153 @@ async fn hosted_connection_never_executes_cross_tenant_command() {
 
     assert_eq!(
         command_dispatch_worker::drain_once(&pool, &presence, "gateway-hosted").await,
-        1,
-        "the worker claims the stale command so it can terminally reject it"
+        0,
+        "a tenant-b connection claims nothing of tenant-a"
     );
     assert_eq!(
         store.state_of("cmd-cross-tenant").await.unwrap(),
-        Some(CommandState::DeadLetter)
+        Some(CommandState::Queued),
+        "the stale tenant's command waits for its own tenant's connection"
+    );
+    assert_eq!(
+        store.attempt_count_of("cmd-cross-tenant").await.unwrap(),
+        Some(0),
+        "the command was never claimed"
     );
     assert_eq!(
         exec_calls.load(Ordering::SeqCst),
         0,
-        "tenant mismatch is rejected before opening an executor RPC"
+        "no executor RPC ran for another tenant's command"
+    );
+}
+
+/// The dispatch tenant guard still re-checks the connection after the claim.
+/// If the same executor id reconnected under another tenant's SVID between the
+/// claim and the dispatch, the command is never sent over the new connection:
+/// it is requeued for its own tenant (retryable), not dead-lettered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_requeues_a_command_whose_connection_changed_tenant_after_claim() {
+    let (_db, pool) = fresh_pool().await;
+    register_node(&pool, "gateway-hosted").await;
+    let executor_id = "exec-rebound";
+    let shard = shard_id_for("tenant-a", "session", "0");
+
+    let store = CommandStore::new(&pool);
+    let mut command = mk_cmd("cmd-rebound", executor_id, &shard, 1, false);
+    command.org_id = "tenant-a".to_string();
+    store.enqueue(&command).await.unwrap();
+
+    let (presence, _server_task, _client, connection, exec_calls) =
+        stand_up_executor(&pool, executor_id).await;
+    presence
+        .set_authorized_connection(executor_id, "tenant-a", connection.clone())
+        .await;
+    let claimed = store
+        .claim_next_for("gateway-hosted", &presence.owned_executors().await, 60)
+        .await
+        .unwrap()
+        .expect("tenant-a's connection claims tenant-a's command");
+    assert_eq!(claimed.command_id, "cmd-rebound");
+
+    // The same executor id re-enrolled under tenant-b and reconnected before
+    // the dispatch.
+    presence.set_authorized_connection(executor_id, "tenant-b", connection).await;
+    command_dispatch_worker::dispatch_claimed_command(&pool, &presence, "gateway-hosted", &claimed)
+        .await;
+
+    assert_eq!(
+        exec_calls.load(Ordering::SeqCst),
+        0,
+        "the command is never sent over another tenant's connection"
+    );
+    assert_eq!(
+        store.state_of("cmd-rebound").await.unwrap(),
+        Some(CommandState::Queued),
+        "the command is requeued for its own tenant, not dead-lettered"
+    );
+    let result = store.result_of("cmd-rebound").await.unwrap().unwrap_or_default();
+    assert!(
+        result.contains("executor_tenant_mismatch"),
+        "the refusal is recorded on the command: {result}"
+    );
+}
+
+/// Batch 11b: an attested executor id is the cloud instance id, not namespaced
+/// by organization, so two organizations can each hold a live connection under
+/// the same id (here, on two gateways). Each connection must receive exactly
+/// its own organization's command. When the claim matched the executor id
+/// alone, org B's gateway claimed org A's older command first, the dispatch
+/// tenant guard refused it and dead-lettered it: org A's command was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_executor_id_commands_reach_only_their_own_org_connection() {
+    let (_db, pool) = fresh_pool().await;
+    register_node(&pool, "gateway-org-a").await;
+    register_node(&pool, "gateway-org-b").await;
+    let executor_id = "i-0shared0instance0id";
+
+    let store = CommandStore::new(&pool);
+    let shard_a = shard_id_for("org-a", "session", "0");
+    let shard_b = shard_id_for("org-b", "session", "0");
+    let mut for_a = mk_cmd("cmd-org-a", executor_id, &shard_a, 1, true);
+    for_a.org_id = "org-a".to_string();
+    let mut for_b = mk_cmd("cmd-org-b", executor_id, &shard_b, 1, true);
+    for_b.org_id = "org-b".to_string();
+    // Org A's command is the older one: a claim by executor id alone hands it
+    // to whichever gateway drains first.
+    store.enqueue(&for_a).await.unwrap();
+    store.enqueue(&for_b).await.unwrap();
+
+    // Each organization's executor is connected to its own gateway, bound to
+    // the tenant its SVID authorizes.
+    let (presence_a, _task_a, _client_a, connection_a, calls_a) =
+        stand_up_executor(&pool, executor_id).await;
+    presence_a.set_authorized_connection(executor_id, "org-a", connection_a).await;
+    let (presence_b, _task_b, _client_b, connection_b, calls_b) =
+        stand_up_executor(&pool, executor_id).await;
+    presence_b.set_authorized_connection(executor_id, "org-b", connection_b).await;
+
+    // Org B's gateway drains first.
+    for _ in 0..6 {
+        command_dispatch_worker::drain_once(&pool, &presence_b, "gateway-org-b").await;
+        if store.state_of("cmd-org-b").await.unwrap() == Some(CommandState::Succeeded) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        store.state_of("cmd-org-b").await.unwrap(),
+        Some(CommandState::Succeeded),
+        "org B's connection delivers org B's command"
+    );
+    assert_eq!(
+        store.state_of("cmd-org-a").await.unwrap(),
+        Some(CommandState::Queued),
+        "org B's connection must leave org A's command queued, neither claimed nor dead-lettered"
+    );
+    assert_eq!(
+        store.attempt_count_of("cmd-org-a").await.unwrap(),
+        Some(0),
+        "org A's command was never claimed by org B's gateway"
+    );
+    assert_eq!(calls_b.load(Ordering::SeqCst), 1);
+
+    for _ in 0..6 {
+        command_dispatch_worker::drain_once(&pool, &presence_a, "gateway-org-a").await;
+        if store.state_of("cmd-org-a").await.unwrap() == Some(CommandState::Succeeded) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        store.state_of("cmd-org-a").await.unwrap(),
+        Some(CommandState::Succeeded),
+        "org A's own connection delivers org A's command"
+    );
+    assert_eq!(calls_a.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.count_in_state(executor_id, CommandState::DeadLetter).await.unwrap(),
+        0,
+        "no command of either organization is dead-lettered"
     );
 }
 
@@ -328,7 +467,11 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
     store.enqueue(&mk_cmd("cmd-x", executor_id, &shard, 1, false)).await.unwrap();
     // Claim with a negative TTL to model a dead gateway whose claim has expired.
     let claimed = store
-        .claim_next_for("gateway-old", &[executor_id.to_string()], -5)
+        .claim_next_for(
+            "gateway-old",
+            &[OwnedExecutor::in_org(executor_id, "org")],
+            -5,
+        )
         .await
         .unwrap()
         .expect("old gateway claims the command");
@@ -469,7 +612,9 @@ async fn gateway_reconnect_storm() {
     // (We use a no-op connection set: presence_a now models gateway B's owned
     // connections. The real wire-call is exercised by the other tests; here we
     // assert the QUEUE behaviour at scale.)
-    let owned: Vec<String> = (0..reconnected).map(|i| format!("exec-{i}")).collect();
+    let owned: Vec<OwnedExecutor> = (0..reconnected)
+        .map(|i| OwnedExecutor::in_org(format!("exec-{i}"), "org"))
+        .collect();
     // Drain claims for owned executors. Because presence_a has the connections,
     // the worker will try to dispatch; with no live QUIC it requeues (retryable),
     // which still proves "no double exec" and "no spin past owned set". Instead
@@ -1141,7 +1286,10 @@ async fn command_dead_letters_after_exhausted_attempts() {
     // Each loop: claim → fail (retryable). After max_attempts the failure
     // dead-letters instead of requeueing.
     for _ in 0..(max_attempts + 2) {
-        let claimed = store.claim_next_for("g1", &["e1".to_string()], 60).await.unwrap();
+        let claimed = store
+            .claim_next_for("g1", &[OwnedExecutor::in_org("e1", "org")], 60)
+            .await
+            .unwrap();
         let Some(_c) = claimed else { break };
         final_state = store
             .record_failure(
@@ -1169,7 +1317,11 @@ async fn command_dead_letters_after_exhausted_attempts() {
     );
     // A dead-lettered command is no longer claimed (the loop has stopped).
     assert!(
-        store.claim_next_for("g1", &["e1".to_string()], 60).await.unwrap().is_none(),
+        store
+            .claim_next_for("g1", &[OwnedExecutor::in_org("e1", "org")], 60)
+            .await
+            .unwrap()
+            .is_none(),
         "a dead-lettered command is never re-claimed (no spin)"
     );
 }

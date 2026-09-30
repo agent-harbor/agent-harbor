@@ -460,6 +460,71 @@ unsafe fn enforce_child_arch_gate(
     0
 }
 
+/// `ERROR_ACCESS_DENIED` (winerror.h): the Win32 error a refused broker launch
+/// reports. A blocked launch looks like a permission denial, which every
+/// spawner already handles.
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+/// Resolve the image a `CreateProcess*` call will launch, for the § 2.1 broker
+/// defense-in-depth check: the explicit application name when supplied,
+/// otherwise the first (possibly quoted) token of the command line.
+fn launch_image_name(app: Option<&str>, cmd: Option<&str>) -> Option<String> {
+    if let Some(a) = app {
+        if !a.trim().is_empty() {
+            return Some(a.to_string());
+        }
+    }
+    let cmd = cmd?.trim_start();
+    if let Some(rest) = cmd.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    } else {
+        Some(cmd.split_whitespace().next()?.to_string())
+    }
+}
+
+/// § 2.1 broker defense-in-depth: refuse to launch a pure out-of-process
+/// activation CLI (`wmic.exe`, `schtasks.exe`, `sc.exe`, `at.exe`). Returns the
+/// value the hook must produce (`Some(0)`, having zeroed the caller's
+/// `PROCESS_INFORMATION` and set `ERROR_ACCESS_DENIED`), or `None` when the
+/// launch is allowed and the hook should proceed normally.
+///
+/// Belt-and-suspenders: those tools are ordinarily injected and their internal
+/// activation is refused by the COM/SCM hooks in `super::activation_hooks`;
+/// this layer also covers the case where one is reached without its client-side
+/// hook firing (e.g. a hypothetical injection gap). General-purpose
+/// interpreters are deliberately NOT in the list — they are covered by the
+/// client-API chokepoint, not a launch ban (see `ah_win_image::activation_policy`).
+///
+/// # Safety
+/// `lp_process_information` must be null or point at the caller's
+/// `PROCESS_INFORMATION` buffer.
+unsafe fn refuse_broker_launcher(
+    api: &str,
+    app: Option<&str>,
+    cmd: Option<&str>,
+    lp_process_information: *mut c_void,
+) -> Option<i32> {
+    // Unconditional: there is deliberately no in-process switch that turns
+    // this off (see `super::activation_hooks`, "No opt-out, by design").
+    let image = launch_image_name(app, cmd)?;
+    let broker_exe = ah_win_image::activation_policy::is_broker_launcher_exe(&image)?;
+    super::log::log_line(&format!(
+        "broker gate: REFUSED {api} of {broker_exe} (image={image}) — a pure \
+         out-of-process activation CLI whose work runs in an unconfined broker \
+         (WMI / Task Scheduler / SCM); returning ERROR_ACCESS_DENIED"
+    ));
+    if !lp_process_information.is_null() {
+        let pi = unsafe { &mut *(lp_process_information as *mut ProcessInformation) };
+        pi.h_process = std::ptr::null_mut();
+        pi.h_thread = std::ptr::null_mut();
+        pi.dw_process_id = 0;
+        pi.dw_thread_id = 0;
+    }
+    unsafe { SetLastError(ERROR_ACCESS_DENIED) };
+    Some(0)
+}
+
 fn win32_current_directory_string() -> Option<String> {
     let needed = unsafe { GetCurrentDirectoryW(0, std::ptr::null_mut()) };
     if needed == 0 {
@@ -1851,6 +1916,18 @@ stackable_hooks::hook! {
         let mut dll_ptrs = dll_ptr_vec(dlls);
         let app_name = unsafe { read_lpcwstr_lossy(lpApplicationName) };
         let cmd_line = unsafe { read_lpwstr_lossy(lpCommandLine) };
+        // § 2.1 broker defense-in-depth: refuse a pure out-of-process
+        // activation CLI before spawning it (see `refuse_broker_launcher`).
+        if let Some(rc) = unsafe {
+            refuse_broker_launcher(
+                "CreateProcessW",
+                app_name.as_deref(),
+                cmd_line.as_deref(),
+                lpProcessInformation,
+            )
+        } {
+            return rc;
+        }
         let current_dir = unsafe { read_lpcwstr_lossy(lpCurrentDirectory) };
         let materialized_app = maybe_materialize_executable_w(
             app_name.as_deref(),
@@ -2032,6 +2109,17 @@ stackable_hooks::hook! {
         let caller_requested_suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
         let app_name = unsafe { read_lpcwstr_lossy(lpApplicationName) };
         let cmd_line = unsafe { read_lpwstr_lossy(lpCommandLine) };
+        // § 2.1 broker defense-in-depth (see `refuse_broker_launcher`).
+        if let Some(rc) = unsafe {
+            refuse_broker_launcher(
+                "CreateProcessAsUserW",
+                app_name.as_deref(),
+                cmd_line.as_deref(),
+                lpProcessInformation,
+            )
+        } {
+            return rc;
+        }
         let result = stackable_hooks::call_next!(
             hToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
             lpThreadAttributes, bInheritHandles, dwCreationFlags | CREATE_SUSPENDED,
@@ -2082,6 +2170,17 @@ stackable_hooks::hook! {
         let mut dll_ptrs = dll_ptr_vec(dlls);
         let app_name = unsafe { read_cstr_lossy(lpApplicationName) };
         let cmd_line = unsafe { read_cstr_lossy(lpCommandLine) };
+        // § 2.1 broker defense-in-depth (see `refuse_broker_launcher`).
+        if let Some(rc) = unsafe {
+            refuse_broker_launcher(
+                "CreateProcessA",
+                app_name.as_deref(),
+                cmd_line.as_deref(),
+                lpProcessInformation,
+            )
+        } {
+            return rc;
+        }
         let current_dir = unsafe { read_cstr_lossy(lpCurrentDirectory) };
         let materialized_app = maybe_materialize_executable_a(
             app_name.as_deref(),
@@ -2190,6 +2289,17 @@ stackable_hooks::hook! {
         let caller_requested_suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
         let app_name = unsafe { read_cstr_lossy(lpApplicationName) };
         let cmd_line = unsafe { read_cstr_lossy(lpCommandLine) };
+        // § 2.1 broker defense-in-depth (see `refuse_broker_launcher`).
+        if let Some(rc) = unsafe {
+            refuse_broker_launcher(
+                "CreateProcessAsUserA",
+                app_name.as_deref(),
+                cmd_line.as_deref(),
+                lpProcessInformation,
+            )
+        } {
+            return rc;
+        }
         let result = stackable_hooks::call_next!(
             hToken, lpApplicationName, lpCommandLine, lpProcessAttributes,
             lpThreadAttributes, bInheritHandles, dwCreationFlags | CREATE_SUSPENDED,

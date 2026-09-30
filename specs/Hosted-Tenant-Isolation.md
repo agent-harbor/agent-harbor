@@ -1,0 +1,476 @@
+---
+title: Hosted Tenant Isolation
+status: Draft
+last_updated: 2026-09-30
+---
+
+# Hosted Tenant Isolation
+
+## Summary
+
+In hosted multi-tenant mode every server replica, background worker and
+executor gateway shares one PostgreSQL database. The organization is the
+isolation boundary, and the database enforces it: every relation that holds
+tenant rows is under **forced row-level security** keyed on its tenant column,
+and each database principal holds exactly the privileges its accessors need.
+
+This spec is the **tenant isolation registry** for the whole hosted catalog. For
+every relation that carries a tenant column it states the column, the class,
+the privileges of each serving principal, the extra policies and the SECURITY
+DEFINER resolvers. It also states how that posture is converged, how it is
+checked at boot and in tests, and which relations are still open gaps.
+
+It does not restate what the platform specs own. The role model, the
+HMAC-signed org context (`ah_security.set_org_context` /
+`ah_security.current_org_id()`), the `ah_tenant_isolation` policy pattern and
+the platform's own registry are specified in
+[Platform-Commercial.md §7 "Tenant Isolation"](../platform/specs/Platform-Commercial.md#tenant-isolation-defense-in-depth-all-planes)
+and in the `SECURITY_SCOPED_TABLES` registry of
+[Platform-Threat-Model.md](../platform/specs/Platform-Threat-Model.md). The
+deployment logins and their environment variables are in
+[PostgreSQL-Deployment.md](../docs/PostgreSQL-Deployment.md). Remaining work is
+tracked in
+[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org).
+
+## What counts as a tenant table
+
+A relation in the hosted `public` schema is **tenant-scoped** when it has a
+column named `org_id`, `owner_org_id`, `tenant_id` or `tenant`. This is the
+predicate of the catalog guardrail (`TENANT_SCOPE_COLUMNS` in
+`crates/ah-migrate/tests/migration_pg.rs`). `tenant` is included because
+`issued_svids` names its tenant column that way.
+
+The rule, first stated in
+[State-Persistence.md](State-Persistence.md#schema-ownership-index), is:
+
+- every tenant-scoped relation is either under the forced tenant floor
+  ([below](#the-forced-tenant-floor)) or explicitly reviewed as unreachable by
+  the request login ([class N](#classes));
+- a new tenant-scoped relation cannot ship without its convergence, a boot
+  posture check, its guardrail classification and a cross-tenant negative test
+  through the real request login;
+- a tenant-scoped relation that is in neither state fails the hosted boot. The
+  catalog-wide half of that last rule is not implemented yet; see
+  [Enforcement gaps](#enforcement-gaps).
+
+A column name is a trigger for review, not a classification. Relations scoped
+by a parent id only (`session_events`, `event_append_log`, `recordings_index`,
+…) or by user (`grants`, `passkey_authz_consent_challenges`, …) are outside
+this predicate. The platform registry classifies the user- and grant-scoped
+ones by declared `scope_kind`.
+
+## Principals
+
+| Role                         | Login           | Parent      | Used by                                                                                                                                                                                                                                                                                                                                |
+| ---------------------------- | --------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah_request`                 | yes             | none        | The serving pool of `ah-rest-server`, the platform router and `ah-admin-api`. It reaches tenant rows only inside a signed org transaction (`Database::begin_tenant_tx`, platform `security::begin_org_tx`).                                                                                                                            |
+| `ah_worker`                  | yes             | none        | Platform background workers. Its authority is the platform worker registries: 19 cross-org relations through the `ah_worker_cross_org` policy, plus 3 worker-direct relations.                                                                                                                                                         |
+| `ah_session_delivery_worker` | yes             | `ah_worker` | The product `background_db` (durable delivery, session supervision). It inherits `ah_worker` and adds its own grants on the delivery journal and its sources.                                                                                                                                                                          |
+| `ah_executor_gateway`        | yes (NOINHERIT) | none        | `ah server executor-gateway`. It holds only the gateway control plane; see [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways).                                                                                                                                   |
+| `ah_maintenance`             | no (JIT login)  | none        | Audited cross-tenant reads. On a forced relation it reads only through `ah_maintenance_read`, which requires `ah.maintenance = 'on'`.                                                                                                                                                                                                  |
+| `ah_schema_owner`            | no              | none        | Owns every SECURITY DEFINER resolver and the `ah_security` objects. The resolvers read through SELECT policies or grants scoped to it. The platform makes it a member of `ah_maintenance` and `ah_request`. Relations stay owned by the login that ran the migration; the boot checks require only that no serving principal owns one. |
+
+The platform migration (`rls.sql`) creates the four base roles. `ah-migrate`
+creates the two product logins, `ah_session_delivery_worker` and
+`ah_executor_gateway`, with every privileged attribute disabled and no
+password, and converges their memberships.
+
+## The forced tenant floor
+
+Every forced relation carries the same floor:
+
+1. The complete direct ACL is revoked first. That covers PUBLIC, every
+   non-owner grantee including stale ones, and column-only grantees
+   (`revoke_complete_relation_acl`). The exact grants are then issued again.
+2. `ENABLE` and `FORCE ROW LEVEL SECURITY`. FORCE binds the owner as well.
+3. Every existing policy is dropped, then two are created:
+   - `ah_tenant_isolation`: PUBLIC, all commands,
+     `USING (<column>::text = ah_security.current_org_id())` and the same
+     `WITH CHECK`. An unsigned transaction has a NULL org and matches no row.
+     A NULL tenant column also matches no signed org.
+   - `ah_maintenance_read`: `FOR SELECT TO ah_maintenance`, with
+     `USING (current_setting('ah.maintenance', true) = 'on')`.
+4. Any further policy is named and scoped `TO` one role. Examples are the
+   platform `ah_worker_cross_org` policies, the delivery worker's policies and
+   the gateway's policies.
+
+In ah-migrate this is `converge_forced_tenant_isolation`
+(`crates/ah-migrate/src/lib.rs`), which takes the tenant column as a
+parameter. The platform applies the same floor to its registry in
+`platform/crates/ah-platform-api/src/schema/rls.sql`.
+
+## Classes
+
+| Class | Meaning                                                                                                                                                                                                                                                                                                                                          | Converged by                          |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------- |
+| P     | **Platform registry.** Listed in `TENANT_SCOPED_TABLES`, `OPTIONAL_TENANT_SCOPED_TABLES`, or `THIRD_PARTY_SCOPED_TABLES` with `ScopeKind::Org` (`platform/crates/ah-platform-api/src/schema/{mod,scoped}.rs`). The optional list holds product tables that the platform registers when they exist.                                               | platform `rls.sql`                    |
+| L     | **Ledger and delivery journal.** The session-supervision ledgers (`SESSION_SUPERVISION_LEDGER_TABLES`) and the durable-delivery journal with its sources. Request traffic writes them in signed transactions; only the delivery worker crosses orgs, through named policies.                                                                     | ah-migrate                            |
+| R     | **Request-signed.** Product relations whose every hosted accessor runs in the signed org transaction, each with its exact request grant: `REQUEST_SIGNED_TENANT_TABLES`, `SHARE_GRANTS_REQUEST_PRIVILEGES`, `RESOURCE_INTENTS_REQUEST_PRIVILEGES`, `RESOURCE_BRANCHES_REQUEST_*`, `WORKSPACES_REQUEST_*`. No worker holds any authority on them. | ah-migrate                            |
+| G     | **Gateway control plane.** Tenant relations that the executor gateway also reaches through constant-`true` policies scoped to its login (`EXECUTOR_FEATURES_*_PRIVILEGES`, `ISSUED_SVIDS_REQUEST_*`, `converge_executor_gateway_control_plane`). The gateway's slice of the platform-registered `commands` is converged here too.                | ah-migrate                            |
+| U     | **Unserved.** No hosted serving path reads or writes them (`UNSERVED_TENANT_TABLES`). They carry the floor with no serving authority at all, so a future accessor gets "permission denied" until it is designed, signed and granted.                                                                                                             | ah-migrate                            |
+| N     | **No request access.** Deliberately outside org RLS, and the request login holds nothing on them (`NO_REQUEST_ACCESS_TENANT_TABLES`). Only a non-request principal reaches them.                                                                                                                                                                 | platform grant plus ah-migrate revoke |
+| K     | **Known gap.** Tenant rows reachable across orgs through the request login. Each is listed in the shrink-only `KNOWN_TENANT_RLS_GAPS` with the batch that closes it.                                                                                                                                                                             | pending                               |
+| ?     | **Unclassified.** Outside the guardrail's column predicate, but carrying an org reference. Classification is an open item.                                                                                                                                                                                                                       | pending                               |
+
+ah-migrate converges its classes twice: before the platform pass, which repairs
+drift that would fail the platform's exact audit, and after it
+(`run_migration`). Only the post-platform pass can revoke what the platform's
+schema-wide grants give the request login (`GRANT … ON ALL TABLES IN SCHEMA
+public TO ah_request`, `rls.sql`). Product relations therefore converge in
+ah-migrate, not in the pinned platform registry.
+
+## Registry
+
+This is the posture a `full-current` migration converges, as enumerated from
+the catalog under the production-shaped migration login: CREATEROLE, not
+superuser, memberships `WITH ADMIN TRUE, SET TRUE, INHERIT FALSE`. Privileges
+are **effective** table privileges (`has_table_privilege`): S = SELECT,
+I = INSERT, U = UPDATE, D = DELETE, `U(col)` = a column-only UPDATE grant, "—" =
+none. "inh." means the delivery worker holds exactly `ah_worker`'s privileges
+through inheritance. "gated" means maintenance reads only through
+`ah_maintenance_read`. Every forced relation carries `ah_tenant_isolation` and
+`ah_maintenance_read`; the last column lists only the additional policies.
+
+| Table                             | Tenant column                               | Class   | Forced RLS | `ah_request`          | `ah_worker` | `ah_session_delivery_worker` | `ah_executor_gateway` | `ah_maintenance` | Additional policies and notes                                                                                              |
+| --------------------------------- | ------------------------------------------- | ------- | ---------- | --------------------- | ----------- | ---------------------------- | --------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `billing_projection_inbox`        | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `entitlement_snapshots`           | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `entitlement_usage_counters`      | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `executor_active_tasks`           | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `executor_team_authorizations`    | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `extra_entitlements`              | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `invitations`                     | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | `ah_owner_invitation_resolver` behind `invitation_by_token`                                                                |
+| `invoices`                        | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `managed_executors`               | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `org_members`                     | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | `ah_owner_membership_resolver` behind `user_memberships`                                                                   |
+| `org_sso_configs`                 | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `org_verified_domains`            | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `payment_methods`                 | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `share_participants`              | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `subscriptions`                   | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `team_members`                    | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | `ah_owner_team_membership_resolver` behind `user_team_memberships`                                                         |
+| `teams`                           | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | `ah_owner_team_resolver`                                                                                                   |
+| `tenant_share_policy`             | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `usage_ledger`                    | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `variable_cost_reservations`      | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `api_keys`                        | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | product table in the optional platform list                                                                                |
+| `audit_events`                    | `org_id`                                    | P + L   | yes        | S/I/U/D               | —           | I                            | —                     | S (gated)        | also in the optional platform list; ah-migrate owns its posture; delivery worker INSERT via `ah_session_delivery_worker`   |
+| `channel_messages`                | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `channel_secrets`                 | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `channels`                        | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `chat_rbac_mappings`              | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `chat_room_bindings`              | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `chat_user_bindings`              | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `commands`                        | `org_id`                                    | P + G   | yes        | S/I/U/D               | S/I/U/D     | inh.                         | S/D + U(8 columns)    | S (gated)        | `ah_worker_cross_org`; gateway `ah_executor_gateway_dispatch` (`true`), UPDATE of the claim and result columns only        |
+| `config_files`                    | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `config_fragments`                | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `hosted_executor_assignments`     | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `repos`                           | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `scheduled_task_run_extras`       | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `scheduled_task_runs`             | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `scheduled_tasks`                 | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `scheduled_tasks_wakeup_signals`  | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `sessions`                        | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `starting_points`                 | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `support_tickets`                 | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `task_launch_params`              | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `tasks`                           | `org_id`                                    | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `tenant_data_keys`                | `org_id`, `tenant_id`                       | P       | yes        | S/I/U/D               | S/I/U/D     | inh.                         | —                     | S (gated)        | `ah_worker_cross_org`                                                                                                      |
+| `client_audit`                    | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | third-party integration registry                                                                                           |
+| `client_origins`                  | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | third-party integration registry                                                                                           |
+| `grant_credentials`               | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | third-party integration registry                                                                                           |
+| `oauth_clients`                   | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | third-party integration registry                                                                                           |
+| `redirect_uris`                   | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | third-party integration registry                                                                                           |
+| `executor_session_assignments`    | `org_id`                                    | L       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | supervision ledger                                                                                                         |
+| `feedback_requests`               | `org_id`                                    | L       | yes        | S/I/U/D               | —           | S/U                          | —                     | S (gated)        | delivery-source; `ah_session_delivery_worker` policy                                                                       |
+| `session_continuation_operations` | `org_id`                                    | L       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | supervision ledger                                                                                                         |
+| `session_delivery_operations`     | `org_id`                                    | L       | yes        | S/I/U                 | —           | S/U                          | —                     | S (gated)        | delivery journal; `ah_worker_cross_org` scoped to the delivery worker                                                      |
+| `session_obligations`             | `org_id`                                    | L       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | supervision ledger                                                                                                         |
+| `session_recovery_attempts`       | `org_id`                                    | L       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | supervision ledger                                                                                                         |
+| `session_suggestions`             | `org_id`                                    | L       | yes        | S/I/U/D               | —           | S/U                          | —                     | S (gated)        | delivery-source; `ah_session_delivery_worker` policy                                                                       |
+| `cloud_image_intents`             | `org_id`                                    | R       | yes        | S                     | —           | —                            | —                     | S (gated)        | written only by the local daemon                                                                                           |
+| `drafts`                          | `org_id`                                    | R       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                            |
+| `events`                          | `org_id`                                    | R       | yes        | S                     | —           | —                            | —                     | S (gated)        | no hosted writer; no grant on its sequence                                                                                 |
+| `fs_snapshots`                    | `org_id`                                    | R       | yes        | S/I                   | —           | —                            | —                     | S (gated)        | request USAGE on `fs_snapshots_id_seq`                                                                                     |
+| `image_gc_reconciliation_runs`    | `org_id`                                    | R       | yes        | S                     | —           | —                            | —                     | S (gated)        | written only by the local daemon                                                                                           |
+| `login_requests`                  | `org_id`                                    | R       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | request USAGE, SELECT on `login_requests_id_seq`                                                                           |
+| `org_executor_policies`           | `org_id`                                    | R       | yes        | S                     | —           | —                            | —                     | S (gated)        | an absent row is the default policy, so reads must be signed; no hosted writer                                             |
+| `policy_decision_log`             | `org_id`                                    | R       | yes        | S/I                   | —           | —                            | —                     | S (gated)        | append-only trigger; per-org chain lock                                                                                    |
+| `resource_branches`               | `owner_org_id` (nullable)                   | R       | yes        | S/I + U(`last_seen`)  | —           | —                            | —                     | S (gated)        | NULL owner = local or deployment row; no request DELETE (it would cascade into intents)                                    |
+| `resource_intents`                | `owner_org_id` (nullable)                   | R       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | NULL owner = local or deployment row                                                                                       |
+| `share_grants`                    | `org_id`                                    | R       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | `ah_owner_share_grant_resolver` behind `share_grant_for_session_token`                                                     |
+| `workspaces`                      | `org_id`                                    | R       | yes        | S + U(`team_id`)      | —           | —                            | —                     | S (gated)        | no grant on its sequence                                                                                                   |
+| `executor_features`               | `org_id`                                    | G       | yes        | S                     | —           | —                            | S/I/D                 | S (gated)        | gateway `ah_gateway_inventory` (`true`); key `(executor_id, feature_name, org_id)`                                         |
+| `issued_svids`                    | `tenant`                                    | G       | yes        | S/I + U(`revoked_at`) | —           | —                            | S                     | S (gated)        | gateway `ah_executor_gateway_svid_lookup` (SELECT, `true`); `ah_schema_owner` SELECT grant for `executor_gateway_presence` |
+| `agents`                          | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                         |
+| `operations`                      | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | local daemon and HA harness stores only                                                                                    |
+| `org_cell_route_cache`            | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | org→cell directory; see [below](#the-orgcell-directory-tables)                                                             |
+| `org_cell_route_history`          | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | org→cell directory                                                                                                         |
+| `org_cell_routes`                 | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | org→cell directory                                                                                                         |
+| `runtimes`                        | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                         |
+| `shards`                          | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | local daemon and HA harness stores only                                                                                    |
+| `start_token_uses`                | `org_id` (nullable), `tenant_id` (nullable) | N       | **no**     | —                     | S/I/U/D     | inh.                         | —                     | S (ungated)      | worker-direct JTI anti-replay set; its tenant columns are never written                                                    |
+| `instance_leases`                 | `org_id`                                    | K (B10) | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | platform orchestrator lease statements run unsigned                                                                        |
+| `org_deletion_jobs`               | `org_id`                                    | K (B13) | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | platform saga; the sweeper scans across orgs on the request pool                                                           |
+| `vault_devices`                   | `org_id` (nullable)                         | K (B9)  | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | NULL org = personal vault                                                                                                  |
+| `vault_objects`                   | `org_id` (nullable)                         | K (B9)  | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | NULL org = personal vault                                                                                                  |
+| `vault_team_members`              | `org_id` (nullable)                         | K (B9)  | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | NULL org = personal vault                                                                                                  |
+| `auth_sessions`                   | `acting_org_id` (nullable)                  | ?       | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | the acting-org selection of a login session; see [Enforcement gaps](#enforcement-gaps)                                     |
+
+On the channel, chat, scheduled-task and `tenant_data_keys` relations the
+policy keys on `org_id`; `tenant_id` is the older column name carried beside it.
+
+### Control-plane relations without a tenant column
+
+Two relations that the gateway principal reaches carry no tenant column. They
+are listed here because their posture is part of the same convergence:
+
+| Relation            | Forced RLS | `ah_request` | `ah_executor_gateway` | `ah_maintenance` | Notes                                                                                                                                                                                                        |
+| ------------------- | ---------- | ------------ | --------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `executor_gateways` | yes        | —            | S/I/U                 | —                | Pure connection ownership, keyed by `executor_id`. The gateway reaches it through `ah_executor_gateway` (`true`); the owner reads it through `ah_owner_executor_gateway_presence` for the presence resolver. |
+| `server_nodes`      | no         | —            | S/I/U                 | —                | The replica registry. The gateway registers and heartbeats; no other principal has a consumer.                                                                                                               |
+
+The gateway's tenant binding for a connection is the `svid_serial` of its
+`executor_gateways` row. The authority is `issued_svids.tenant`, not a column
+on the ownership row.
+
+## SECURITY DEFINER resolvers
+
+A cross-org read that a hosted request legitimately needs goes through a
+resolver, never through a table grant. Every resolver is owned by
+`ah_schema_owner`, pins its `search_path`, and is executable only by
+`ah_request`. It reads through an owner-only SELECT policy. ah-migrate creates
+the product resolvers after `SET LOCAL ROLE ah_schema_owner`: under the
+production migration login, `ALTER FUNCTION … OWNER` followed by REVOKE/GRANT
+silently degrades to warnings.
+
+| Resolver                                               | Owner of the definition | Keyed by                  | Returns                                                                                                                                                                                                                                                  |
+| ------------------------------------------------------ | ----------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `share_grant_for_session_token(p_session_id, p_token)` | product (ah-migrate)    | the permalink pair        | One live grant (not revoked, not expired in database time) as a scoped descriptor. The token, creator and revocation time are never returned. See [Session-Sharing.md](Session-Sharing.md#hosted-storage-and-resolution).                                |
+| `executor_gateway_presence()`                          | product (ah-migrate)    | the signed org            | The live gateway rows of the calling org's executors. Its explicit `svid.tenant = current_org_id()` predicate is the boundary: the owner is a member of `ah_maintenance`, so without it a caller that sets `ah.maintenance` would see every org's SVIDs. |
+| `invitation_by_token(p_token_hash)`                    | platform (`rls.sql`)    | the invitation token hash | The invitation an unauthenticated invitee presents.                                                                                                                                                                                                      |
+| `user_memberships(p_user_id)`                          | platform (`rls.sql`)    | the authenticated user    | The user's org memberships, read before an org context exists.                                                                                                                                                                                           |
+| `user_team_memberships(p_user_id)`                     | platform (`rls.sql`)    | the authenticated user    | The user's team memberships.                                                                                                                                                                                                                             |
+
+The platform's pre-authentication challenge resolvers
+(`mint_preauth_challenge`, `consume_preauth_challenge`) serve a relation that
+has no tenant column; they are specified in
+[Third-Party-Web-Integration.md](../platform/specs/Third-Party-Web-Integration.md).
+
+## Enforcement
+
+Four mechanisms keep the catalog at the posture above.
+
+1. **Convergence.** `ah-migrate run --phase full-current` is idempotent. It
+   revokes and re-grants the complete posture of every product-owned relation
+   on every run, so drift, including stale grants, is repaired rather than
+   only detected. It must behave the same under the production-shaped
+   CREATEROLE, non-superuser migration login. The restricted-principal test is
+   `migrator_reconciles_delivery_role_as_restricted_createrole_principal`.
+2. **Platform boot assertion.** `assert_hosted_db_safe_with_user_storage_in`
+   (`platform/crates/ah-platform-api/src/security.rs`) runs in the migrator
+   (`migrate_hosted_database`) and in every hosted serving boot
+   (`boot_prepared_hosted_serving_cell`). It refuses to start when a
+   **registered** relation lacks ENABLE, FORCE or the exact
+   `ah_tenant_isolation` policy. It also refuses when a serving role owns a
+   relation or bypasses RLS, when a partition, view or definer escapes the
+   floor, or when a worker holds authority outside the worker registries. It
+   walks the registry only.
+3. **Product boot posture checks.** The real-hosted dependency builder
+   (`crates/ah-rest-server/src/dependencies.rs`) refuses to start when any
+   product-converged relation drifts from its exact posture. That covers RLS,
+   the exact policy set and expressions, the owner, and the effective and
+   direct privileges of every principal. It runs:
+   - `validate_real_hosted_delivery_worker_role` and
+     `validate_real_hosted_executor_gateway_role` on the two product logins;
+   - `validate_real_hosted_session_delivery_posture` on the delivery journal,
+     its two sources, `audit_events` and the four supervision ledgers;
+   - `validate_real_hosted_signed_request_tenant_relation` on every class R and
+     class U relation (`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`,
+     `REAL_HOSTED_UNSERVED_TENANT_TABLES`, `share_grants`, `resource_intents`,
+     `resource_branches`, `workspaces`), including the owned sequences;
+   - `validate_real_hosted_share_grant_resolver` and
+     `validate_real_hosted_request_definer` on the product resolvers;
+   - `validate_real_hosted_executor_features_relation` and
+     `validate_real_hosted_executor_gateway_control_plane` on class G, the
+     gateway's slice of `commands`, `executor_gateways` and `server_nodes`;
+   - `validate_real_hosted_ported_background_worker` on the worker login's
+     platform registries.
+
+   The gateway itself also refuses to start on a login that lacks its
+   privileges (its startup probe, `open_fleet_database` in
+   `crates/ah-cli/src/agent/access_point.rs`).
+
+4. **Catalog guardrail test.**
+   `every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`
+   (`crates/ah-migrate/tests/migration_pg.rs`) enumerates every `public`
+   relation that matches the tenant-column predicate after `full-current`. It
+   requires each one to be one of:
+   - forced, with an `ah_tenant_isolation` policy;
+   - listed in `NO_REQUEST_ACCESS_TENANT_TABLES`, where it proves from the
+     catalog that the relation is not forced and that the request login holds
+     no table or column privilege;
+   - listed in `KNOWN_TENANT_RLS_GAPS`.
+
+   Both lists must stay sorted and carry a reviewed reason. They are disjoint.
+   The gap list may only **shrink**: a listed relation that becomes forced, or
+   loses all request access, fails the test until its entry is removed. A new
+   unforced tenant relation fails it too. Each class R, G and U relation also
+   has its own convergence test in the same file, and a boot-refusal test in
+   `crates/ah-rest-server/tests/hosted_rls_boot.rs` that mutates the catalog
+   and expects refusal. The class L relations are covered by the ledger and
+   delivery-journal posture tests (`hosted_rls_boot.rs`, `hosted_boot_pg.rs`).
+
+### Enforcement gaps
+
+These are known and scheduled
+([milestone M5](../milestones/Hosted-Tenant-Isolation.milestones.org)):
+
+- **No catalog-wide boot refusal.** The rule "a tenant relation absent from
+  the registry fails the hosted boot" is enforced by the guardrail test, not
+  at boot. Mechanisms 2 and 3 check only the relations they list. The platform
+  assertion needs a catalog scan: every relation matching the tenant-column
+  predicate must be registered, product-converged, or in a reviewed exemption
+  with a declared scope kind. It also needs an inverse check that the request
+  login holds no DML on an unclassified relation.
+- The guardrail checks that `ah_tenant_isolation` exists, not its expression.
+- The product boot checks do not yet cover the `start_token_uses` posture, the
+  `policy_decision_log` append-only trigger, or column-only grants on every
+  relation.
+- `auth_sessions.acting_org_id` is unclassified. The proposal is that the
+  relation is user-scoped, because the acting org is a session selection that
+  every request revalidates against live membership. It should be declared
+  that way in the registry rather than left to the column predicate. This
+  needs owner confirmation.
+- The request login holds DML with no RLS on 32 relations that carry no tenant
+  column, `ah_schema_migrations` among them. Most are platform identity
+  relations reached before an org exists. Each needs a review: a declared
+  scope, or a revoke.
+- The `audit_events` sequence ACL is converged against
+  `acldefault('S', owner)`; the sequence object type is `'s'`.
+- The gateway's constant-`true` policies on relations shared with tenant
+  traffic rely on the planner folding away the PUBLIC tenant predicate. The
+  gateway has no EXECUTE on `current_org_id()`. The policies fail closed, and
+  the gateway's startup probe catches a regression, but the dependency is on
+  an undocumented optimisation. Either the gateway gets audited EXECUTE on
+  `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
+  sign.
+
+## Known gaps
+
+| Relations                                              | Why they are open                                                                                                                                                                           | Closes in                                                                                                                                                                                |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vault_objects`, `vault_devices`, `vault_team_members` | The only accessor, platform `ah-vault-sync`, runs unsigned. A NULL org means the personal vault, which no org policy can express, and the platform registry refuses nullable scope columns. | Batch 9: split storage ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md#hosted-vault-storage)); milestone M2                                               |
+| `instance_leases`                                      | The platform orchestrator's lease statements run unsigned, and the org-deletion sweeper maps a lease NotFound to success, which would leak billable hosts once RLS hides the row.           | Batch 10: platform registry and a signed orchestrator; milestone M3                                                                                                                      |
+| `org_deletion_jobs`                                    | The platform keeps it out of request RLS on purpose, but the enqueue and status paths and the sweeper all run on the request pool.                                                          | Batch 13: org policy plus a worker-pool sweeper ([Platform-Commercial.md](../platform/specs/Platform-Commercial.md#organization-deletion-is-a-saga-not-on-delete-cascade)); milestone M4 |
+| every unregistered tenant relation                     | See [Enforcement gaps](#enforcement-gaps).                                                                                                                                                  | Batch 14: platform catalog-scan boot assertion; milestone M5                                                                                                                             |
+
+Until each closes, the relation stays in `KNOWN_TENANT_RLS_GAPS` and is
+cross-tenant reachable through the request login unless its accessor code
+filters it.
+
+## Design rules for hosted data access
+
+The registry holds only because accessors follow these rules. Each rule is
+specified in the spec that owns the behavior, and listed here so that a new
+accessor can find them.
+
+1. **One signed org transaction per hosted request.** A hosted handler
+   authenticates and authorizes on the pool (membership resolves through the
+   `user_memberships` resolver), then opens one signed transaction for the
+   path's org. The guard, every read and every write run inside it, and it
+   commits before the audit write. A write that matches no row is a 404,
+   never a silent success. The rule is specified for team management and
+   workspaces in
+   [Organizations-and-Teams.md](Organizations-and-Teams.md#hosted-transaction-contract)
+   and for the executor share in
+   [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md#hosted-storage-of-the-policy-and-the-decision-log).
+2. **Writing handlers take their guard as a write.** A row lock taken by a
+   no-op UPDATE (for example `lock_team_in_org`) stops a concurrent delete
+   from committing between the check and the write under READ COMMITTED. It
+   also makes the SQLite transaction write-first
+   ([State-Persistence.md](State-Persistence.md#concurrency-and-locking)).
+3. **A read whose absent row means "permissive default" must be signed.**
+   Under forced RLS an unsigned read sees no row, so it silently answers the
+   default. The executor policy read is the case in point
+   ([Executor-Enrollment.md §3.4.1](Executor-Enrollment.md#hosted-storage-of-the-policy-and-the-decision-log)).
+4. **Cross-org reads go through a capability-keyed resolver.** The share
+   permalink resolves by `(session_id, token)`
+   ([Session-Sharing.md](Session-Sharing.md#hosted-storage-and-resolution)).
+   There is never a lookup by token alone, and never a cross-org listing.
+5. **Grant the narrowest statement set.** A column-only UPDATE where only one
+   column changes (`workspaces.team_id`, `issued_svids.revoked_at`,
+   `resource_branches.last_seen`). No DELETE where a cascade would cross the
+   floor ([Task-Resource-Management.md](Task-Resource-Management.md#hosted-ledger-ownership)).
+   INSERT-only on append-only audit chains.
+6. **A principal that cannot sign gets a policy scoped to it, and the org
+   predicate moves into its statements.** The gateway's policies are `true`,
+   so its claims match `(executor_id, org_id)` against the tenant of the SVID
+   the connection presented
+   ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+   "Command-delivery contract").
+7. **Every nullable tenant column states what NULL means.** NULL must never
+   mean "visible to every org". It means a local or deployment row
+   (`resource_intents`, `resource_branches`), an unstamped single-user row
+   (`executor_features` on SQLite) or, today, the personal vault.
+
+## Resolved spec conflicts
+
+### The org→cell directory tables
+
+[State-Persistence.md](State-Persistence.md#schema-ownership-index) lists
+`org_cell_routes` among the durable-HA relations that must be tenant-registered.
+[Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md#scaling-evolution-a-cell-based-topology-target)
+says the org→cell directory holds routing and identity-discovery metadata
+only, never tenant execution state.
+
+The two statements answer different questions, and the converged catalog
+satisfies both:
+
+- The directory never holds tenant **execution** state. A directory incident
+  can misroute a request, but it cannot corrupt session, lease or billing
+  data. That is the HA spec's failure-domain claim, and it is unchanged.
+- Every directory row is still **keyed by an org**. It reveals which orgs
+  exist, their home cell, their routing epoch and any move in flight. In the
+  cell database, `org_cell_routes`, `org_cell_route_cache` and
+  `org_cell_route_history` are therefore class U: forced floor, gated
+  maintenance SELECT, no serving authority (`UNSERVED_TENANT_TABLES`). Their
+  only accessor today, `OrgCellDirectory`, runs on local SQLite and in the HA
+  check harnesses, never against a converged hosted database.
+
+**Proposal (needs owner confirmation).** The org→cell directory as global
+edge infrastructure is deferred. When it ships, the edge must resolve an org
+before any org context exists, so the directory will not be served through
+per-org RLS. It will instead have its own principal and a declared non-org
+scope in the registry, like `server_nodes`. Until then the cell-local copies
+stay class U.
+
+### `executor_gateways`
+
+The HA spec's DDL for `executor_gateways` never had an organization column.
+The genesis schema had added a nullable `org_id`, `team_id` and
+`svid_serial`. Migration `20260928000001_executor_gateways_control_plane`
+removes the org and team columns. The converged relation carries `cell_id`,
+`executor_id`, `owner_node`, `epoch`, `lease_deadline` and `svid_serial`. That
+matches the spec, plus the `svid_serial` binding the spec's prose already
+relies on. It is forced and request-invisible (see
+[Control-plane relations without a tenant column](#control-plane-relations-without-a-tenant-column)).
+
+## Open decisions
+
+- **Where `access_epoch` lives and who bumps it.** See
+  [Executor-Enrollment.md §3.4.1](Executor-Enrollment.md#open-decision-where-access_epoch-lives).
+- **Classification of `auth_sessions.acting_org_id`** and of the untenanted
+  relations with request DML. See [Enforcement gaps](#enforcement-gaps).
+- **Serving model of the global org→cell directory.** See
+  [The org→cell directory tables](#the-orgcell-directory-tables).
+
+## Cross-references
+
+- [State-Persistence.md](State-Persistence.md): the tenant-registration rule and schema ownership.
+- [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways): the gateway principal and the command claim.
+- [Executor-Enrollment.md](Executor-Enrollment.md): the policy and the decision log (§3.4.1), inventory storage (§6.8).
+- [Platform-Commercial.md §7](../platform/specs/Platform-Commercial.md#tenant-isolation-defense-in-depth-all-planes): the role model, the signed org context and the platform boot assertion.
+- [Platform-Threat-Model.md](../platform/specs/Platform-Threat-Model.md): `SECURITY_SCOPED_TABLES` and the declared scope kinds.
+- [PostgreSQL-Deployment.md](../docs/PostgreSQL-Deployment.md): the logins and their environment variables.
+- [Database-Migrations.md](../docs/Database-Migrations.md): schema changes are new append-only migrations; posture changes are convergence.

@@ -575,9 +575,27 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
         })
         .await
         .expect("M5 command queue multi-bind INSERT must succeed on Postgres");
-    // claim_next_for builds a Postgres `IN ($n,...)` list — the multi-bind path.
+    // claim_next_for builds a Postgres `(executor_id, org_id)` disjunction of
+    // `$n` binds — the multi-bind path. Another org's connection under the
+    // same executor id claims nothing.
+    let other_org = ah_local_db::OwnedExecutor::in_org(exec_id.clone(), format!("{org}-other"));
+    assert!(
+        commands
+            .claim_next_for(&node_a, std::slice::from_ref(&other_org), 60)
+            .await
+            .unwrap()
+            .is_none(),
+        "another org's connection must not claim this org's command"
+    );
     let claimed_cmd = commands
-        .claim_next_for(&node_a, std::slice::from_ref(&exec_id), 60)
+        .claim_next_for(
+            &node_a,
+            &[
+                other_org,
+                ah_local_db::OwnedExecutor::in_org(exec_id.clone(), org.clone()),
+            ],
+            60,
+        )
         .await
         .unwrap()
         .expect("claim command via PG IN-list");

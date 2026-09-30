@@ -701,6 +701,106 @@ alongside the cross-tenant negatives from the
 [Durable-Execution-State-and-HA.md §9](Durable-Execution-State-and-HA.md#9-how-the-gates-run-local-multi-node-cell-harness)
 cell harness.
 
+##### Hosted storage of the policy and the decision log
+
+Two product relations back this section on every backend:
+
+- `org_executor_policies` holds at most one row per org: `self_enroll_allowed`,
+  `policy_name`, `policy_version` and `access_epoch`. An **absent row is the
+  default policy**: self-enrollment allowed, version `v1`, epoch 0.
+- `policy_decision_log` has the columns above, with `org_id` as the tenant
+  column (the ECP contract calls it `tenant_id`) and `decided_at` in Unix
+  seconds. Its key is `(org_id, seq)`, and `decision_id` is unique.
+
+In hosted mode both are forced-RLS on `org_id`
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry), class R). The
+request login holds **SELECT only** on `org_executor_policies`. No hosted request
+path writes a policy, so a tenant request can neither lift its own org's
+revocation nor lower its epoch. It holds **SELECT and INSERT** on
+`policy_decision_log`. A `BEFORE UPDATE OR DELETE` trigger refuses every
+rewrite, including one by the owner. No worker principal holds any authority on
+either relation.
+
+- **Reads fail closed.** A policy read runs inside a transaction signed for the
+  org it names (`OrgExecutorPolicyStore::get_or_default`, or `_on` on the
+  caller's signed transaction). Under forced RLS an unsigned read sees no row.
+  It would silently answer the permissive default and ignore an org-wide
+  revocation. The self-enroll rate limit (`count_allows_since`) is read the
+  same way; unsigned, it would count zero.
+- **One chain lock per org.** An append first takes the org's append lock, then
+  reads the chain head, then inserts `seq + 1` chained to the head's
+  `event_hash` (`PolicyDecisionLogStore::lock_chain_on` / `append_on`). On
+  PostgreSQL the lock is a transaction-scoped advisory lock keyed by the org.
+  `SELECT … FOR UPDATE` on the head would need UPDATE, which the append-only
+  grant withholds, and it would lock nothing for an org's first row. On SQLite
+  the lock is a no-op write, which makes the transaction write-first
+  ([State-Persistence.md](State-Persistence.md#concurrency-and-locking)). The
+  `(org_id, seq)` key is the backstop: a lost race is a unique violation,
+  never a forked chain.
+- **An allow is atomic with the effect it authorizes.** When an allow
+  authorizes a durable change, the decision and the change commit in **one**
+  transaction signed for the caller's org. An example is `ah enroll share`,
+  which writes an `executor_team_authorizations` row. The chain lock is that
+  transaction's first statement. The policy read pins the recorded
+  `policy_version` and `access_epoch`, and the ownership and membership checks
+  follow. Then the grant and the allow row are written, and the two commit or
+  roll back together. A deny is appended and committed in the same
+  transaction, before the refusal is returned. A grant never exists without its
+  allow row, and an allow row never exists without its grant.
+
+##### Open decision: where `access_epoch` lives
+
+**Status: open. It needs an owner decision; the specs and the code disagree.**
+
+The specs put the epoch on the **principal**:
+
+- The Enterprise Control Plane's keystone is `principal_entitlement.access_epoch`,
+  one per `(tenant, principal)`
+  ([Enterprise-Control-Plane.md §1.2](../platform/specs/Enterprise-Control-Plane.md#12-principal_entitlement--the-keystone-access_epoch)).
+- The SCIM deprovisioning barrier advances it in the same transaction that
+  suspends the membership
+  ([§2.1](../platform/specs/Enterprise-Control-Plane.md#21-deprovisioning-as-a-synchronous-entitlement-barrier)).
+- Tokens and grants bind `(tenant_id, principal_id, access_epoch)` and must
+  match exactly.
+- This section says the decision log pins "the tenant's membership/permission
+  generation, bumped when a user's roles change or they are removed from the
+  org". The release gate expects a user removed at epoch `e` to be denied at
+  `e+1`.
+
+The product code does something else:
+
+- It stores **one epoch per org** in `org_executor_policies.access_epoch`.
+- The only writers are `OrgExecutorPolicyStore::set_self_enroll_allowed`, which
+  bumps the epoch on a policy change, and `bump_access_epoch`.
+- **Neither has a production caller.** Hosted, the request login could not
+  run them anyway: it holds SELECT only.
+- `principal_entitlement` does not exist in either repository.
+
+So every decision today pins epoch 0, or whatever an operator wrote by hand.
+Removing a user or changing their roles advances nothing, so the epoch
+revokes nothing. The same-tenant "denied at `e+1`" gate cannot be met.
+
+Options:
+
+1. **Adopt the principal epoch.** Implement `principal_entitlement` and its
+   SCIM and admin barrier in the platform. Executor decisions and grants then
+   pin the acting principal's epoch, and `org_executor_policies.access_epoch`
+   is dropped or renamed. This matches the ECP design. It needs the platform
+   work first, and a per-principal read on every executor decision.
+2. **Keep a per-org epoch, and write it.** Every membership removal and role
+   change in the org bumps `org_executor_policies.access_epoch` in the same
+   transaction, as does every policy change. Hosted, that needs a write
+   principal: either a request UPDATE on the epoch column inside the admin's
+   signed transaction, or a worker path. It is coarser than the ECP design:
+   one user's removal invalidates every principal's pinned decisions and
+   grants in the org. It also leaves two epochs to reconcile once ECP ships.
+3. **Both, with distinct names.** An org `policy_epoch` for policy changes,
+   plus the principal `access_epoch` for membership. The decision log pins
+   both, which is a new append-only migration.
+
+Until the decision is made, the recorded `access_epoch` is informational
+only. No verification may count on it as a revocation mechanism.
+
 ### 3.7 Ephemeral cloud-VM enrollment (one-shot bootstrap token)
 
 The §3.5 IdentityProvider model assumes the executor is a long-lived
@@ -1657,6 +1757,21 @@ POST   /api/v1/executors/{id}/features/reannounce           — admin RPC trigge
 Authorization: tenant admins see executors in their tenant; the
 catalog is global.
 
+On the hosted backend every inventory read is org-scoped in the database, not
+only in the handler. It runs inside the requesting org's signed transaction and
+reads the inventory (`executor_features`), the enrollment records
+(`issued_svids`) and live presence (`executor_gateway_presence()`) under forced
+row-level security; see
+[Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways).
+Placement, the placement dry run, BYO executor selection and
+`GET /executors/summary` do this. The endpoints listed above do not yet:
+`GET /executors?features=`, `/executors/{id}`, `…/features`,
+`/executor-features/by-name/*` and reannounce still read the bare request pool.
+So on hosted they fail closed (empty or 404) rather than serving the org's
+executors. The chat-install placement info and the cross-agent directory
+have the same gap. This is tracked in
+[the unsigned inventory issue](../issues/2026-09-30-hosted-executor-inventory-endpoints-read-unsigned-and-fail-closed.md).
+
 #### Manager-agent tool
 
 The manager agent gets a tool surface:
@@ -1685,7 +1800,7 @@ CREATE TABLE executor_features (
     health_detail   TEXT,
     updated_at      TEXT NOT NULL,
     org_id          TEXT,                    -- org of the executor's issued SVID
-    PRIMARY KEY (executor_id, feature_name)
+    PRIMARY KEY (executor_id, feature_name, org_id)
 );
 CREATE INDEX executor_features_name ON executor_features (feature_name, health);
 ```
@@ -1707,8 +1822,13 @@ The gateway replaces and clears only the rows stamped with the
 organization of the SVID its connection presented: an executor id is not
 unique across organizations (an attested cloud instance id is the
 provider's), so one organization's executor can never erase or overwrite
-another's inventory. A single-user (SQLite) installation leaves the
-column nullable and does not filter on it.
+another's inventory. For the same reason the key includes `org_id`: each
+organization's inventory of one executor id exists on its own, so an
+instance id re-enrolled into another organization writes its inventory
+even while the previous organization's rows are still stored (a gateway
+crash skips the disconnect clear). A single-user (SQLite) installation
+leaves the column nullable and does not filter on it; its unstamped rows
+stay unique per `(executor_id, feature_name)`.
 
 #### Verification points
 

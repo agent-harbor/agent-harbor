@@ -145,6 +145,11 @@ Executors are enrolled at one of two scopes:
   own team-specific executors, and a team-scoped executor may be authorized to
   serve more than one team ([Workspaces.md](Workspaces.md) §"team resources").
 
+An executor can be enrolled for a team only when it is one of the org's own:
+a managed executor of the org, or an executor whose enrollment record names the
+org, in any status. See
+[Hosted transaction contract](#hosted-transaction-contract).
+
 ## Identity and Active Team
 
 Because a user spans organizations and teams, the client carries an **active
@@ -339,6 +344,69 @@ surfaces + OSS stubs + new `/api/v1/orgs/:org_id/teams…` routes for: team CRUD
 org-vs-team executor enrollment, and a team switcher fed by an extended
 `/api/v1/user/me` + `PlatformContext` (wire the existing account-menu team-list
 placeholder to real data).
+
+#### Hosted transaction contract
+
+In hosted mode `teams`, `team_members`, `executor_team_authorizations`,
+`managed_executors`, `org_members`, `workspaces` and `issued_svids` are
+forced-RLS on the org
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry)). The serving
+pool is the non-owner request role, which sees nothing outside a signed org
+transaction. Every team-management route therefore follows the same shape:
+
+1. **Authenticate and authorize on the pool.** Org membership and the
+   `AdminOrg` check resolve through the `user_memberships` SECURITY DEFINER
+   resolver, which needs no org context.
+2. **Open one signed org transaction for the path's org** (platform
+   `security::begin_org_tx`). The team guard, every read and every write run
+   inside it. No statement of the request runs on the bare pool after this
+   point.
+3. **A writing handler's guard is a write.** `lock_team_in_org` is a no-op
+   `UPDATE teams SET status = status` on an active team of the org. It row-locks
+   the team until commit, so a concurrent rename or delete cannot commit
+   between the guard and the write under READ COMMITTED. It also makes the
+   SQLite transaction write-first
+   ([State-Persistence.md](State-Persistence.md#concurrency-and-locking)).
+   Another org's team, a missing team and a deleted team all match no row,
+   and all answer 404.
+4. **A write reports its real outcome.** A rename, delete, role change, member
+   removal, workspace move or enrollment revoke that matches no row answers
+   **404**, never a silent 204 or 200. Creating a team is one
+   `INSERT … ON CONFLICT (org_id, slug) DO NOTHING`, and a suppressed row is a 409.
+5. **Commit, then audit.** The transaction commits before the
+   `admin_audit_log` write. An early refusal drops the transaction, which rolls
+   it back.
+
+The workspace list and the workspace move (`GET /api/v1/orgs/:org_id/workspaces`,
+`PATCH …/workspaces/:workspace_id/team`) follow the same contract. The request
+role may read the org's workspaces and write only `workspaces.team_id`: it can
+neither rename a workspace nor re-home it to another org.
+
+**Enrolling an executor for a team** accepts only one of the org's **own**
+executors. The executor id must name either a `managed_executors` row of the
+org, or an `issued_svids` enrollment record whose `tenant` is the org, whatever
+its revocation status (`require_org_executor`). Anything else is a 404 that
+writes no authorization and no audit row. A foreign id cannot be told apart
+from a missing one. `executor_team_authorizations.executor_id` has no foreign
+key, because an executor id names a row in one of two relations, so this
+check is the only thing that stops an admin from authorizing an arbitrary
+string. The `issued_svids` read runs in the signed transaction and compares the
+`tenant` text against the org's canonical lowercase UUID.
+
+**Accepting an invitation that names a team** runs in the invitee's signed
+transaction for the invitation's org:
+
+- The seat check locks the org row `FOR NO KEY UPDATE`. `FOR UPDATE` would also
+  block the `FOR KEY SHARE` lock that every foreign-key check on an
+  `orgs`-referencing INSERT takes, and would deadlock with a concurrent
+  team-management write.
+- The team step locks the team row with the same write guard
+  (`try_lock_team_in_org`), so a concurrent team delete either waits for the
+  accept or has already committed.
+- **If the team is gone** (deleted, or never in this org), the accept still
+  succeeds with **200**. It applies the org membership only, adds no team
+  membership, consumes the invitation and logs the skipped team. The invitee
+  joined an org, and the missing team is not an error on their side.
 
 ### Configuration tier split
 

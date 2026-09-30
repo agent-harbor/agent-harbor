@@ -923,7 +923,24 @@ a real work queue, with explicit rules rather than a bare insert/consume:
 - **Claiming.** A gateway claims rows for executors it owns with `FOR UPDATE
 SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   gateway dies, its claims expire and a peer reclaims them — the same
-  leaderless pattern as shards.
+  leaderless pattern as shards. A row is claimed only through a connection
+  bound to the row's own organization, matching `(executor_id, org_id)`
+  against the tenant of the SVID the live connection presented: an executor
+  id is not unique across organizations (an attested id is the cloud
+  instance id), so another organization's command under the same id stays
+  `queued` for that organization's connection. The gateway's row policy on
+  `commands` is organization-agnostic, so this predicate is part of the
+  claim itself.
+- **Dispatch re-checks the tenant.** Between claim and dispatch the live
+  connection for that executor id can be replaced by another organization's.
+  So the dispatcher reads the connection and its tenant under one lock and
+  refuses delivery when the connection's hosted tenant, if it has one, differs
+  from the command's `org_id`. On a mismatch, or when the connection is gone,
+  the command is **requeued as retryable** for its own organization's
+  connection. It is never delivered across organizations, and it is not
+  dead-lettered as a poison command. The requeue is bounded by the attempt
+  limit (`DEFAULT_MAX_ATTEMPTS`) and the command's TTL, like any other
+  retryable failure.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
 - **Cancellation vs delivery.** Cancel is a state transition that races
@@ -1283,8 +1300,10 @@ Cell B: same structure
 
 Inside each cell everything in this document holds unchanged: splittable
 single-writer shards, executor gateways, durable commands + operations,
-instance leases + reconciliation, forced RLS, partitioned append data,
-delegated substrate autoscaling. Across cells, billing/analytics/fleet
+instance leases + reconciliation, forced RLS (per table in the
+[tenant isolation registry](Hosted-Tenant-Isolation.md#registry), where
+`instance_leases` is still an open gap), partitioned append data, delegated
+substrate autoscaling. Across cells, billing/analytics/fleet
 capacity aggregate **asynchronously**, and we prefer **warm-region DR** over
 simultaneous cross-region writes for the same org. The progression is:
 
@@ -1305,7 +1324,16 @@ requirements: its own HA strategy, heavily **cached reads**, **safe behavior
 when unavailable** (serve last-known routing, fail closed only for moves),
 and **versioned org-move records**. It holds **routing + identity-discovery
 metadata only** — never tenant execution state — so a directory incident can
-misroute at worst, never corrupt session/lease/billing data.
+misroute at worst, never corrupt session/lease/billing data. Routing metadata
+is still keyed by org: it reveals which orgs exist, where they live and which
+moves are in flight. So the cell-local `org_cell_routes`,
+`org_cell_route_cache` and `org_cell_route_history` take the forced tenant
+floor with no serving authority
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-orgcell-directory-tables)).
+The edge directory must resolve an org before any org context exists, so the
+proposal is that it is served by its own principal under a declared non-org
+scope, not by per-org RLS. This needs owner confirmation; see
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-orgcell-directory-tables).
 
 **Cell moves need a write-fencing protocol, not just a record (Finding from
 review).** "Versioned org-move records" alone do not prevent a stale write to
@@ -1382,8 +1410,9 @@ operator the freedom to choose, and it makes the risks explicit.**
 A managed/hosted deployment may choose a **stronger, non-negotiable** default
 (e.g. per-session microVM for untrusted tenants, dedicated pools for
 regulated customers); that is a product decision of the deployment, layered
-on top of — not baked into — the open software. Control-plane RLS (below)
-protects the _database_; it does not protect tenant A from tenant B's code on
+on top of — not baked into — the open software. Control-plane RLS
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)) protects the
+_database_; it does not protect tenant A from tenant B's code on
 a shared executor, which is why this is a placement decision, not an RLS one.
 
 ## 5. CloudVmSessionLauncher writes through the lease layer

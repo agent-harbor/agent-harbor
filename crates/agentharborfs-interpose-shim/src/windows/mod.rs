@@ -19,6 +19,7 @@
 //! 2. **Lazy init phase** (first hook call): Connects to the daemon pipe,
 //!    performs the handshake, and activates hooks.
 
+pub mod activation_hooks;
 pub mod backstore_names;
 pub mod connection;
 pub mod error_map;
@@ -294,6 +295,11 @@ pub fn init() {
     // call the linker can dead-code-eliminate the module's ctors and
     // hook registrations.
     resume_hook::touch_resume_hook_module();
+    // Same DCE guard for the out-of-process activation broker hooks
+    // (§ 2.1, § 5.8): without a live reference the linker can drop the
+    // module's object file and with it the `#[ctor]` hook registrations,
+    // silently re-opening the COM/WMI/Task-Scheduler/SCM routes.
+    activation_hooks::touch_activation_hooks_module();
 
     // Diagnostic: emit a single pair of lines whenever the shim's ctor fires,
     // gated on AGENTHARBORFS_INTERPOSE_LOG=1 to keep production runs silent.  This

@@ -507,3 +507,91 @@ async fn clear_for_executor_removes_all_rows() {
         .await
         .expect("clear on missing executor must not error");
 }
+
+/// Every `(org_id, feature_name)` row stored for `executor_id`, sorted; an
+/// unstamped row reports its organization as `-`.
+async fn stamped_rows(db: &Database, executor_id: &str) -> Vec<(String, String)> {
+    let rows = sqlx::query(
+        "SELECT COALESCE(org_id, '-') AS org, feature_name FROM executor_features \
+         WHERE executor_id = ? ORDER BY org, feature_name",
+    )
+    .bind(executor_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("read the stored inventory rows");
+    rows.iter()
+        .map(|row| {
+            use sqlx::Row;
+            (
+                row.try_get::<String, _>("org").expect("org"),
+                row.try_get::<String, _>("feature_name").expect("feature_name"),
+            )
+        })
+        .collect()
+}
+
+/// Batch 11b: one cloud instance id re-enrolled into another organization
+/// while the first organization's rows are still stored (its gateway crashed
+/// before the disconnect clear). The inventory key includes the organization,
+/// so the second organization's `Hello` write succeeds — it used to collide on
+/// the `(executor_id, feature_name)` key — and never touches the first
+/// organization's rows; each organization's clear removes only its own.
+#[tokio::test]
+async fn stamped_inventories_of_two_orgs_coexist_under_one_executor_id() {
+    let (db, _dir) = fresh_db().await;
+    let store = ExecutorFeaturesStore::new(db.pool());
+    let linux = descriptor(
+        "os.linux",
+        "1.0.0",
+        vec![],
+        FeatureScope::SystemWide,
+        FeatureHealth::Available,
+    );
+    let kvm = descriptor(
+        "vm.kvm",
+        "1.0.0",
+        vec![],
+        FeatureScope::SystemWide,
+        FeatureHealth::Available,
+    );
+
+    store
+        .replace_features_for_org("i-0shared", "org-a", &[linux.clone(), kvm.clone()])
+        .await
+        .expect("org A's gateway writes its inventory");
+    store
+        .replace_features_for_org("i-0shared", "org-b", std::slice::from_ref(&linux))
+        .await
+        .expect("org B's inventory of the same instance id must not collide with org A's rows");
+    assert_eq!(
+        stamped_rows(&db, "i-0shared").await,
+        vec![
+            ("org-a".to_string(), "os.linux".to_string()),
+            ("org-a".to_string(), "vm.kvm".to_string()),
+            ("org-b".to_string(), "os.linux".to_string()),
+        ]
+    );
+
+    // Org B re-announces a different set: only org B's rows change.
+    store
+        .replace_features_for_org("i-0shared", "org-b", std::slice::from_ref(&kvm))
+        .await
+        .expect("org B re-announces");
+    store
+        .clear_for_executor_of_org("i-0shared", "org-a")
+        .await
+        .expect("org A clears");
+    assert_eq!(
+        stamped_rows(&db, "i-0shared").await,
+        vec![("org-b".to_string(), "vm.kvm".to_string())],
+        "each organization's replace and clear touch only its own rows"
+    );
+
+    // Unstamped (local) rows stay unique per (executor_id, feature_name).
+    let duplicate = store.replace_features("local-executor", &[linux.clone(), linux]).await;
+    assert!(
+        duplicate.is_err(),
+        "an unstamped inventory must not hold one feature twice: {duplicate:?}"
+    );
+    assert!(stamped_rows(&db, "local-executor").await.is_empty());
+}

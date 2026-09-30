@@ -31,11 +31,11 @@ PLATFORM_IDENTITY_ORACLES = (
     ROOT / "tests" / "nix_flake_output_contract.py",
 )
 
-SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
+SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # Kept in step with tests/attic_workflow_contract.py's EXPECTED_CALLERS, which
 # owns the reviewed per-workflow breakdown of these calls.
-EXPECTED_SETUP_CALLS = 55
+EXPECTED_SETUP_CALLS = 56
 
 # The runner housekeeping steps call `nix-collect-garbage`, and every such call
 # is deliberately suffixed with `|| true` so that a failed reclamation never
@@ -54,10 +54,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "6aa6ab94d0cdd1da6a8b03490691753296a84ab4"
+EXPECTED_PLATFORM_REV = "eb97ce7b7cb1e83a5aed39da7fe8cf3d51601971"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1790199278,
-    "narHash": "sha256-VzjE254YcrmxH7+xVfCBswSM1PyYw2tGGxZKp+XjnHs=",
+    "lastModified": 1790695972,
+    "narHash": "sha256-wGFjKxGl1CLjRsGHLsxRz+my0g+B85EqWUTUt9Ms1Q4=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -93,6 +93,7 @@ EXPECTED_ORIGINAL_IDENTITY = {
 # BEGIN with one.
 BARE_TOOLCHAIN_INVOCATION = re.compile(r"(?<![\w-])(?:cargo|python3?)\b")
 EXPECTED_SETUP_INPUTS = {
+    "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
     "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
     "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
     "devshell": "default",

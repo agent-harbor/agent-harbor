@@ -3535,16 +3535,16 @@ what it must.
 
 #### 3. Coverage: every creation path, covered or documented
 
-| creation path                                                               | in reach of shim/launcher?                                                                                                                                   | status                                                                                            |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked                                                                                                                                                 | **gated** (the measured escape)                                                                   |
-| `CreateProcessAsUserW` / `AsUserA`                                          | yes — hooked (no injection, but gated)                                                                                                                       | **gated** (terminate foreign; these paths were passthrough before)                                |
-| First sandboxed process (`run_in_job_object_*`, `launcher.rs`)              | yes — launcher                                                                                                                                               | **gated**                                                                                         |
-| Top-level program that is itself foreign / a 32-bit launcher stub           | yes — `ah-cli`                                                                                                                                               | already handled (`sandbox_shim_injection_blocker`, stub resolution)                               |
-| `WinExec` / `ShellExecute[Ex]`                                              | funnels through `CreateProcess*` **in the calling process**                                                                                                  | **gated** (via the hooks)                                                                         |
-| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child)            | not by arch — the child is the right machine                                                                                                                 | **documented gap** (resume_hook; unrelated to bitness)                                            |
-| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler                | no — the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`)                                                                              | **documented gap** — out of interpose-mode scope; AppContainer mode is the kernel-enforced answer |
-| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting                         | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented                                                   |
+| creation path                                                               | in reach of shim/launcher?                                                                                                                                   | status                                                                                                                                                                |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CreateProcessW` / `CreateProcessA` (descendant spawns, incl. MSYS2 `exec`) | yes — hooked                                                                                                                                                 | **gated** (the measured escape)                                                                                                                                       |
+| `CreateProcessAsUserW` / `AsUserA`                                          | yes — hooked (no injection, but gated)                                                                                                                       | **gated** (terminate foreign; these paths were passthrough before)                                                                                                    |
+| First sandboxed process (`run_in_job_object_*`, `launcher.rs`)              | yes — launcher                                                                                                                                               | **gated**                                                                                                                                                             |
+| Top-level program that is itself foreign / a 32-bit launcher stub           | yes — `ah-cli`                                                                                                                                               | already handled (`sandbox_shim_injection_blocker`, stub resolution)                                                                                                   |
+| `WinExec` / `ShellExecute[Ex]`                                              | funnels through `CreateProcess*` **in the calling process**                                                                                                  | **gated** (via the hooks)                                                                                                                                             |
+| Cygwin/MSYS2 `fork()` without `exec` (same-arch, unhooked child)            | not by arch — the child is the right machine                                                                                                                 | **documented gap** (resume_hook; unrelated to bitness)                                                                                                                |
+| COM/WMI `Win32_Process.Create`, SCM services, Task Scheduler                | the creator is an unshimmed host process (`svchost`/`services`/`WmiPrvSE`), but the **client-side** activation runs in the shimmed process                   | **gated at the client chokepoint** (2026-09-30, below) — COM/`CoGetObject`/SCM refused, broker CLIs refused; residual (hand-rolled DCOM/RPC, MI/WSMan) → AppContainer |
+| `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS` re-parenting                         | the hooked `CreateProcess*` still runs in the caller, so the arch gate fires; injection into a child re-parented onto an unshimmed process is not guaranteed | **gated for arch**, injection caveat documented                                                                                                                       |
 
 The gaps are the same direct-`Nt*`/unhooked-code residue § 1–2 of the spec
 already accept for interpose mode; they are recorded precisely in the spec's new
@@ -4020,3 +4020,170 @@ GUID/device is simply readable.
   tests are the exact, host-independent coverage.
 - The `subst`/second-drive-letter and junction gaps are argued, not measured
   here; they are the next items if this class is pursued further.
+
+### 2026-09-30 — Out-of-process activation brokers are gated at the client chokepoint
+
+Follow-up to the § 5.8 architecture gate (2026-09-25). That gate refuses a
+child the shim cannot inject into; it does nothing for the other half of the
+§ 2.1 residue — a process a **broker** creates on the sandboxed process's
+behalf. Those are the routes named in the coverage table's "documented gap"
+row: COM local/proxy servers, WMI `Win32_Process.Create`, the Task Scheduler,
+the SCM, and explorer-brokered `ShellExecute`. The new process is a child of
+`svchost`/`WmiPrvSE`/`services`, never shimmed, never device-map-bound, so it
+writes straight to the host with the § 5.8 net on and off alike.
+
+#### 1. Probe: which routes actually work for the operator's token (this host)
+
+A dependency-free probe (`bench/route-probe.ps1`, artifact-free: it creates then
+releases COM objects and passes a deliberately-invalid WMI command so nothing
+spawns) measured route _availability_ directly, recording the token. Run on
+Windows 11 26200 as `eli-pc\zahary` (elevated / High integrity — noted because
+elevation widens the SCM route but not the COM/WMI ones):
+
+| route                                           | result on this host                                                                                                                                    |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CoCreateInstance` `WbemScripting.SWbemLocator` | ACTIVATED                                                                                                                                              |
+| `CoCreateInstance` `Schedule.Service`           | ACTIVATED                                                                                                                                              |
+| `CoCreateInstance` `Shell.Application`          | ACTIVATED                                                                                                                                              |
+| `CoCreateInstance` `ShellWindows`               | ACTIVATED (returns the running explorer's)                                                                                                             |
+| `CoCreateInstance` `ShellBrowserWindow`         | ACTIVATED                                                                                                                                              |
+| `CoCreateInstance` `MMC20.Application`          | ACTIVATED                                                                                                                                              |
+| WMI `Win32_Process.Create('')`                  | reachable — provider returned `ReturnValue=21` (invalid-parameter, i.e. it got to the provider; a valid command would spawn under `WmiPrvSE.exe`)      |
+| SCM `OpenSCManager(SC_MANAGER_CREATE_SERVICE)`  | requires elevation — denied to a standard token (service _creation_ is not a standard-user route; _starting_ an existing service can be, per its DACL) |
+
+So every COM broker and the WMI process-create route are reachable with no
+elevation; only SCM service **creation** needs admin. The resulting process in
+every case is parented by the broker, i.e. unconfined — confirmed by
+construction (the parent is not in the sandbox process tree the shim injects
+into), not re-measured, since it is the same fact the § 5.8 device-map
+process-tree analysis already established.
+
+#### 2. The fix: refuse at the broker's client-side API, in the shimmed process
+
+The broker request _originates_ in the sandboxed (shimmed) process through a
+handful of client entry points. Those we can hook, and refusing there means no
+unconfined process is ever created. Policy is shared and dependency-free in
+`ah_win_image::activation_policy` (a broker-CLSID denylist + the broker-CLI
+basenames, unit-tested cross-platform); the Windows FFI/hook wiring is
+`crates/agentharborfs-interpose-shim/src/windows/activation_hooks.rs`, with the
+`CreateProcess*` broker-launcher check in `process_hooks.rs`.
+
+- `ole32!CoCreateInstance` / `CoCreateInstanceEx` / `CoGetClassObject` → refuse
+  (`E_ACCESSDENIED`) the WMI locator (`WbemLocator` `{4590F811-…}`, scripting
+  `SWbemLocator` `{76A64158-…}`), Task Scheduler (`Schedule.Service`
+  `{0F87369F-…}`, legacy `CTaskScheduler` `{148BD52A-…}`), `ShellWindows`
+  `{9BA05972-…}`, `ShellBrowserWindow` `{C08AFD90-…}`, `Shell.Application`
+  `{13709620-…}`, `MMC20.Application` `{49B2791A-…}`, `WSMan.Automation`
+  `{BCED617B-…}`.
+- **Verdict is `CLSCTX`-independent** — the key correctness point. The
+  WMI/Task-Scheduler/`Shell.Application` classes register an _in-process_
+  proxy (`InprocServer32`) and broker the out-of-process call only afterward
+  (`IWbemLocator::ConnectServer`, `ITaskService::Connect`, `ShellExecute`), so a
+  `CLSCTX_LOCAL_SERVER`-bit gate would have missed exactly the WMI route the
+  probe found most dangerous. Denying the CLSID for any context is safe because
+  none of these classes has a legitimate in-proc use in a build sandbox.
+- `ole32!CoGetObject` → refuse `winmgmts:` (WMI) and `new:` (class-by-moniker)
+  monikers, the WSH/PowerShell form that reaches the same brokers without an
+  explicit `CoCreateInstance`.
+- `advapi32!CreateServiceW/A`, `StartServiceW/A` → refuse outright
+  (`ERROR_ACCESS_DENIED`); a service reaches `services.exe`.
+- `CreateProcess*` of `wmic.exe`/`schtasks.exe`/`sc.exe`/`at.exe` → refuse as
+  defense-in-depth (those tools are ordinarily injected and their internal
+  activation is already refused by the COM/SCM hooks; this covers a
+  hypothetical injection gap). General interpreters (`powershell`, `cmd`,
+  `cscript`) are deliberately NOT name-banned — they are covered by the
+  client-API chokepoint when they perform an activation.
+
+Toolchain-safe by design: MSYS2, git, gcc, cargo and node never create these
+classes or services; only these specific CLSIDs/executables are touched and all
+other COM (in-proc or out) passes through.
+
+**No opt-out.** An interim revision read an `AGENTHARBORFS_INTERPOSE_BROKER_POLICY=0`
+kill switch from the environment and propagated it to descendants. That was
+itself an escape: the sandboxed process owns its environment, so it could set
+the variable for itself before its first COM call or for any child it spawns and
+switch the gate off. The shipped gate reads no environment and has no in-process
+off state; a debugging opt-out, if ever needed, must come from the launcher's
+trusted configuration at injection time. Pinned by
+`e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside`.
+
+#### 3. What the client-side hook cannot close, and the mitigation
+
+It is a user-mode hook, so anything that reaches a broker _without_ the hooked
+client API defeats it: a hand-rolled DCOM/ALPC/RPC request straight to
+`rpcss`/`WmiPrvSE`/the SCM, a WMI path through the MI client (`mi.dll`) over
+WSMan/DCOM rather than `WbemLocator` (`Invoke-CimMethod`), or any activation
+from a process that already lost the shim. The kernel-enforced answer is
+**AppContainer mode** (§ 2, § 4.1, § 18): the workload token is a per-session
+AppContainer SID with no grant to the host workspace, so a brokered child
+inherits no write access even though it is unshimmed. A **restricted /
+low-integrity token** (§ 4.2) narrows the same in interpose mode; a job object
+with `JOB_OBJECT_UILIMIT_*` blocks the USER-handle/shatter/DDE vectors some
+`ShellWindows` brokering uses, though a job bounds lifetime (§ 4.3) and does not
+confine a process parented outside it. Recorded precisely in the spec's § 2.1
+and § 5.8.
+
+#### 4. Tests
+
+- Policy unit tests in `ah_win_image::activation_policy`: GUID memory-layout,
+  broker recognition, `CLSCTX`-independent deny incl. the in-proc case,
+  non-broker allow, `winmgmts:`/`new:` moniker deny vs `WinNT:`/`LDAP:`/`clsid:`
+  allow, broker-CLI basename matching vs ordinary toolchain exes.
+- e2e in `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, each
+  against a real `agentharborfs-interpose` sandbox:
+  `e2e_windows_sandbox_interpose_wmi_process_create_is_refused_not_leaked` (the
+  host-write escape), `…_com_broker_activation_is_refused`,
+  `…_broker_launcher_process_is_refused`, and
+  `…_broker_policy_cannot_be_disabled_from_inside` (the variable set for the
+  sandbox, the process itself and its child — every activation still refused).
+  Non-vacuity comes from running the same probe directly on the host (no
+  sandbox, no shim) first: if the route is unavailable there the test skips
+  rather than passing.
+
+#### 4b. Ablation — each test proven to fail without the fix (measured)
+
+The four e2e tests were run against three builds of the shim, swapped into the
+same `ah` build's target directory (so the only variable is the DLL): the
+pre-fix shim from `origin/agents` (`9f90c7b7b`), the interim revision with the
+env kill switch, and the final gate.
+
+| shim build                 | wmi | com | launcher | override | result |
+| -------------------------- | --- | --- | -------- | -------- | ------ |
+| pre-fix (`origin/agents`)  | ✗   | ✗   | ✗        | ✗        | 0/4    |
+| interim (env kill switch)  | ✓   | ✓   | ✓        | ✗        | 3/4    |
+| final (unconditional gate) | ✓   | ✓   | ✓        | ✓        | 4/4    |
+
+With the pre-fix shim, `Win32_Process.Create` returned `0` inside the sandbox
+(a `cmd.exe` was spawned under `WmiPrvSE.exe`), all four broker classes
+activated, and `sc.exe` ran. With the interim revision the override test saw
+`SELF_COM_OK` and `CHILD_COM_OK` — the variable, set by the sandboxed process
+for itself and for its child, switched the gate off. With the final gate the
+shim logs `broker gate: REFUSED CoGetClassObject of WMI locator` (the CLR and
+`System.Management` activate through `CoGetClassObject`, which is why that
+entry point is hooked alongside `CoCreateInstance[Ex]`) and `sc.exe` fails with
+bash exit 126. Host controls on this machine: `HOST_WMI_RV:21`, every broker
+`COM_OK`.
+
+#### 5. Where I may be wrong
+
+- The COM denylist is a _set_, not a proof of completeness. Other DCOM lateral
+  classes exist (`Excel.Application`, `Outlook.Application`, various `*.Application`
+  automation objects); they are not process-launch brokers in the build-sandbox
+  sense and are left out to keep the list toolchain-safe, but a hostile-code
+  posture should rely on AppContainer, not the denylist.
+- `Invoke-CimMethod`/MI is documented as a residual, not tested as closed. If a
+  measurement shows it routes through `WbemLocator` after all it would be
+  covered; the conservative claim is that it is not.
+- The broker-CLI `CreateProcess` ban is defense-in-depth; if a real toolchain is
+  ever found to launch `sc.exe`/`schtasks.exe` for a benign read, the ban would
+  be narrowed to launch-intent (argument-aware) — never relaxed through an
+  in-sandbox switch.
+- Env-driven shim settings of the same shape exist outside this change and were
+  NOT fixed here: `AGENTHARBORFS_INTERPOSE_BLACKLIST`/`_CARVEOUT`/`_OVERLAY` and
+  `AGENTHARBORFS_DEVICE_MAP_DIRECTORY` are read by each child's shim from its
+  environment, and `process_hooks::build_propagated_env_block` propagates the
+  _parent process's own_ values — which a native sandboxed process can rewrite
+  with `SetEnvironmentVariableW` before spawning. By code reading, that lets a
+  sandboxed process clear the blacklist or widen the writable carve-outs for its
+  children. Not measured here; it needs the same treatment (launcher-owned
+  payload, not environment).

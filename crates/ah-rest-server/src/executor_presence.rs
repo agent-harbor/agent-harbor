@@ -763,13 +763,24 @@ impl ExecutorPresenceRegistry {
             .and_then(|binding| binding.org_id.clone())
     }
 
-    /// Durable-Execution-State-and-HA M5 (§4): the `executor_id`s whose live
-    /// QUIC connections this gateway currently terminates. The command-dispatch
-    /// worker uses this as the set of executors this gateway OWNS — it only
-    /// claims `commands` rows for these executors, so a command for a
-    /// disconnected executor stays `queued` (backpressure, never spun on).
-    pub async fn list_connected_executor_ids(&self) -> Vec<String> {
-        self.connections.read().await.keys().cloned().collect()
+    /// Durable-Execution-State-and-HA M5 (§4): the live QUIC connections this
+    /// gateway currently terminates, each with the tenant its validated SVID
+    /// authorizes. The command-dispatch worker uses this as the set of
+    /// executors this gateway OWNS — it only claims `commands` rows matching
+    /// one of these `(executor_id, org_id)` pairs, so a command for a
+    /// disconnected executor stays `queued` (backpressure, never spun on), and
+    /// so does another organization's command under the same executor id (an
+    /// attested executor id is not unique across organizations).
+    pub async fn owned_executors(&self) -> Vec<ah_local_db::OwnedExecutor> {
+        self.connections
+            .read()
+            .await
+            .iter()
+            .map(|(executor_id, binding)| ah_local_db::OwnedExecutor {
+                executor_id: executor_id.clone(),
+                org_id: binding.org_id.clone(),
+            })
+            .collect()
     }
 
     pub fn with_database(mut self, db: Arc<Database>) -> Self {

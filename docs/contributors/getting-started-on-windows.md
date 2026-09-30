@@ -112,6 +112,19 @@ the same reason — they cannot live in a per-user content-addressed store:
 
 ### Notes
 
+- The Rust toolchain is the catalog's pinned release (currently 1.94.0:
+  `rustc`, `cargo`, `rustfmt` and `clippy` from one archive). A rustup
+  install beside it is fine, but note what cargo does with one: it looks
+  for `cargo clippy`, `cargo fmt`, `cargo nextest` and other external
+  subcommands in `%CARGO_HOME%\bin` _before_ PATH, unless PATH already
+  lists that exact directory
+  ([cargo docs](https://doc.rust-lang.org/cargo/reference/external-tools.html#custom-subcommands)),
+  and rustup keeps proxies for its default toolchain there. The `dev-bin`
+  `cargo` shims append that exact directory to the end of PATH so the pinned
+  toolchain wins, and `just lint-rust`, `just fmt-rust-check` and the clippy
+  hook refuse to run (via `scripts/check-cargo-subcommand-toolchain.sh`) if
+  `cargo clippy` / `cargo fmt` would still reach a different tool. Invoking
+  `cargo.exe` directly, bypassing the shims, bypasses that fix too.
 - The store is shared across worktrees. Prefixes are content-addressed, so
   two checkouts of this repository — and any other project on the machine
   that declares the same package — use the same realized bytes. Reclaiming

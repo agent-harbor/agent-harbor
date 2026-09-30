@@ -42,7 +42,10 @@ env:
 jobs:
   lint:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 60
+    # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
+    # substitutes the devshell and builds the release binaries from scratch
+    # and hit 60 min in "Build release binaries" (2026-09-28).
+    timeout-minutes: 120
     permissions:
       contents: write
       pull-requests: write
@@ -73,7 +76,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -321,7 +324,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -335,7 +338,7 @@ jobs:
       # --lib tests. Run the complete hermetic package on both required Unix
       # platforms before broader workspace failures can prevent its execution.
       - name: Run complete Extras package tests
-        run: just test-rust-package-focused ah-extras --locked --retries 0
+        run: just test-rust-package-focused ah-extensions --locked --retries 0
 
       # GOSTI2/AH1 gate: GostiOrchestrator (local subprocess + `vm-harness
       # serve`) against the Nix-pinned gosti binary on its deterministic mock
@@ -463,7 +466,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -598,7 +601,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -690,7 +693,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -767,7 +770,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -797,7 +800,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -851,7 +854,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -877,10 +880,27 @@ jobs:
             ide-plugins/vscode/test-results/wdio/
           if-no-files-found: ignore
 
+  # --------------------------------------------------------------------------
+  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
+  # "The CI_RUNNER_MODE runner-mode switch"). Whether the Windows jobs below run
+  # GitHub-hosted or self-hosted is decided by the org/repo Actions variable
+  # `CI_RUNNER_MODE`, not by this file: `github-hosted` -> `preferred`,
+  # `self-hosted` (or anything unrecognized, or no signal on this internal
+  # repo) -> the `fallback` capability-label array. Linux and macOS jobs already
+  # target self-hosted capability labels directly.
+  # --------------------------------------------------------------------------
+  choose-windows-runner:
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
+    with:
+      preferred: windows-latest
+      fallback: '["self-hosted","windows","x64"]'
+
   build-electron-windows:
     name: Build Electron Windows packages
-    runs-on: windows-latest
-    continue-on-error: true
+    needs: [choose-windows-runner]
+    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    # Windows capacity is scarce; bound a hung build instead of holding a runner.
+    timeout-minutes: 120
 
     steps:
       # `dev-exec yarn install --immutable` below needs the private `platform`
@@ -890,11 +910,36 @@ jobs:
       - *private-submodules-token
       - *private-submodules-checkout
 
+      # GitHub's windows-latest image ships VS Build Tools without every
+      # component this build needs, so the step adds them. A self-hosted
+      # Windows runner must already carry them (the step only checks), because
+      # MSVC is host-provided: repro.nim's `uses:` supplies the toolchain
+      # *beside* MSVC, not MSVC itself.
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
           $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
           $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME' ($env:RUNNER_ENVIRONMENT). The Windows jobs need VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if ($satisfied) {
+            Write-Host "Required VS components already present at $(@($satisfied)[0].installationPath); skipping vs_installer."
+            exit 0
+          }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::Self-hosted runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image; this job does not modify a persistent host's Visual Studio install."
+            exit 1
+          }
 
           # Find existing VS Build Tools installation
           $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
@@ -928,11 +973,91 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
+      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
+      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
+      # is already on PATH, so installing the pinned release first makes
+      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # archive ships reprobuild's sources (`repro_interface_artifacts`);
+      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      - name: Install the pinned repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        with:
+          repro-version: v0.2.3
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $parentWs $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
 
       - name: Install JS dependencies
         shell: bash
@@ -973,7 +1098,10 @@ jobs:
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
-    runs-on: windows-latest
+    needs: [choose-windows-runner]
+    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    # Windows capacity is scarce; bound a hung shard instead of holding a runner.
+    timeout-minutes: 240
     continue-on-error: true
 
     strategy:
@@ -994,11 +1122,36 @@ jobs:
       - *private-submodules-token
       - *private-submodules-checkout
 
+      # GitHub's windows-latest image ships VS Build Tools without every
+      # component this build needs, so the step adds them. A self-hosted
+      # Windows runner must already carry them (the step only checks), because
+      # MSVC is host-provided: repro.nim's `uses:` supplies the toolchain
+      # *beside* MSVC, not MSVC itself.
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
           $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
           $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME' ($env:RUNNER_ENVIRONMENT). The Windows jobs need VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if ($satisfied) {
+            Write-Host "Required VS components already present at $(@($satisfied)[0].installationPath); skipping vs_installer."
+            exit 0
+          }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::Self-hosted runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image; this job does not modify a persistent host's Visual Studio install."
+            exit 1
+          }
 
           # Find existing VS Build Tools installation
           $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
@@ -1010,11 +1163,91 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
+      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
+      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
+      # is already on PATH, so installing the pinned release first makes
+      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # archive ships reprobuild's sources (`repro_interface_artifacts`);
+      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      - name: Install the pinned repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        with:
+          repro-version: v0.2.3
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ensure sibling repos are junctioned to parent directory
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $parentWs = Split-Path -Parent $ws
+          if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
+            Get-ChildItem -Path $ws -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $parentWs $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+            Get-ChildItem -Path $parentWs -Directory | ForEach-Object {
+              $siblingName = $_.Name
+              if ($siblingName -ne (Split-Path -Leaf $ws) -and $siblingName -ne "codetracer") {
+                $target = $_.FullName
+                $junctionPath = Join-Path $ws $siblingName
+                if (-not (Test-Path -LiteralPath $junctionPath)) {
+                  Write-Host "Creating reverse junction: $junctionPath -> $target"
+                  New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+                }
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
 
       - name: Install JS dependencies
         shell: bash
@@ -1101,7 +1334,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1170,7 +1403,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1217,7 +1450,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1253,7 +1486,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1289,7 +1522,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1339,7 +1572,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default

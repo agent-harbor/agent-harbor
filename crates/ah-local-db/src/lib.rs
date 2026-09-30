@@ -339,7 +339,7 @@ pub use image_gc_reconciliation::{
 /// contract (claim/ordering/cancel/dead-letter/backpressure/retention).
 pub use commands::{
     ClaimedCommand, CommandError, CommandResult, CommandState, CommandStore, DEFAULT_MAX_ATTEMPTS,
-    DEFAULT_RETENTION_SECS, EnqueueCommand, ErrorClass,
+    DEFAULT_RETENTION_SECS, EnqueueCommand, ErrorClass, OwnedExecutor,
 };
 
 /// Executor-local non-idempotent command journal (Durable-Execution-State-and-HA

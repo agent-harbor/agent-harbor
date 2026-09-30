@@ -26,8 +26,8 @@ use ah_cloud_vm::{CloudOrchestrator, IdempotencyCapability, ListFilter, OpKind, 
 use ah_local_db::{
     AdmissionController, AnyPool, CommandState, CommandStore, ConnectionBudget, Database,
     EnqueueCommand, EnqueueOp, IdentityTuple, InstanceLease, IntendParams, LeaseKind, LeaseStore,
-    OpState, OperationClass, OperationsStore, PoolConfig, ServerNodeStore, ShardStore, Workload,
-    shard_id_for,
+    OpState, OperationClass, OperationsStore, OwnedExecutor, PoolConfig, ServerNodeStore,
+    ShardStore, Workload, shard_id_for,
 };
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -515,9 +515,14 @@ async fn weighted_fair_dispatch_no_org_starvation() {
         .await
         .unwrap();
 
-    // The gateway owns exec-shared; claim a handful of commands. Weighted-fair
-    // dispatch serves the two starved orgs promptly, not after all 50 flood cmds.
-    let owned = vec!["exec-shared".to_string()];
+    // The gateway owns exec-shared for all three orgs (the claim matches an
+    // `(executor_id, org_id)` pair; one pair per org); claim a handful of
+    // commands. Weighted-fair dispatch serves the two starved orgs promptly,
+    // not after all 50 flood cmds.
+    let owned: Vec<OwnedExecutor> = ["flood", "org-a", "org-b"]
+        .into_iter()
+        .map(|org| OwnedExecutor::in_org("exec-shared", org))
+        .collect();
     let mut cmd_orgs = Vec::new();
     for _ in 0..6 {
         if let Some(c) = cstore.claim_next_for("gw-1", &owned, 300).await.unwrap() {

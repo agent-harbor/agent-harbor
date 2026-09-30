@@ -1218,7 +1218,8 @@ mod tests {
     use super::*;
     use ah_executor_control_proto::{AgentExitPayload, SessionDiffPayload};
     use ah_local_db::{
-        Database, NewHostedExecutorAssignment, SessionRecord, SessionStore, TenantContext,
+        Database, NewHostedExecutorAssignment, OwnedExecutor, SessionRecord, SessionStore,
+        TenantContext,
     };
 
     struct StubClient {
@@ -1338,12 +1339,16 @@ mod tests {
         let first = tokio::spawn(async move { first_client.call(first_request).await });
 
         let commands = CommandStore::new(db.pool());
+        // The local gateway binds the connection to the local fleet's tenant,
+        // the org the assignment stamped on the command.
+        let owned = [OwnedExecutor::in_org(
+            "executor-a",
+            tenant.org_id().as_ref(),
+        )];
         let claimed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                if let Some(claimed) = commands
-                    .claim_next_for("gateway-a", &["executor-a".to_string()], 60)
-                    .await
-                    .expect("claim")
+                if let Some(claimed) =
+                    commands.claim_next_for("gateway-a", &owned, 60).await.expect("claim")
                 {
                     break claimed;
                 }

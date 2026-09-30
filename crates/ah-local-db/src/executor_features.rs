@@ -34,8 +34,12 @@
 //!   is not globally unique (an attested cloud instance id is chosen by the
 //!   provider, not namespaced by the organization), so an executor of one
 //!   organization can never erase or overwrite another organization's
-//!   inventory under the same id — the insert collides on the primary key and
-//!   fails instead;
+//!   inventory under the same id. The table's key includes `org_id`
+//!   (`20260929000001_executor_features_org_key`), so each organization's
+//!   inventory of one executor id exists on its own: an instance id
+//!   re-enrolled into another organization writes its inventory even while
+//!   the old organization's rows are still there (a gateway crash skips the
+//!   disconnect clear);
 //! * request traffic may only read, and only inside the requesting
 //!   organization's signed transaction
 //!   ([`crate::Database::begin_tenant_tx`]), so its readers take a caller-owned
@@ -43,13 +47,16 @@
 //!   bare request-pool connection sees no row at all.
 //!
 //! Locally (SQLite) the column is nullable and unused by every reader: the
-//! local placement matcher scopes candidates through `issued_svids`.
+//! local placement matcher scopes candidates through `issued_svids`. The local
+//! gateway stamps one tenant (its fleet's), so a local executor holds one
+//! inventory; unstamped rows stay unique per `(executor_id, feature_name)`.
 //!
 //! Every statement is written with `?` placeholders and passes through
 //! [`portable`] / [`portable_conn`], so the same SQL runs on both backends.
 //!
 //! Encoding contract (must stay in sync with the `executor_features` table in
-//! the genesis migration and `20260926000002_executor_features_org`):
+//! the genesis migration, `20260926000002_executor_features_org` and
+//! `20260929000001_executor_features_org_key`):
 //!
 //! * `attributes` — `serde_json::to_vec` of the
 //!   [`FeatureDescriptor::attributes`] `BTreeMap`. Round-trips through
@@ -144,8 +151,8 @@ impl<'a> ExecutorFeaturesStore<'a> {
     ///
     /// Only this organization's rows (and legacy unstamped local rows) are
     /// replaced. A row another organization stamped for the same executor id
-    /// survives, and inserting over it fails on the primary key, so the call
-    /// fails rather than overwrite a foreign inventory.
+    /// survives untouched beside this organization's rows: the key includes
+    /// the organization, so the two inventories never collide.
     pub async fn replace_features_for_org(
         &self,
         executor_id: &str,

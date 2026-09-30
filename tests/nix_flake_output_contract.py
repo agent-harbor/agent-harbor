@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "6aa6ab94d0cdd1da6a8b03490691753296a84ab4"
-PLATFORM_NAR = "sha256-VzjE254YcrmxH7+xVfCBswSM1PyYw2tGGxZKp+XjnHs="
-PLATFORM_LAST_MODIFIED = 1790199278
+PLATFORM_REV = "eb97ce7b7cb1e83a5aed39da7fe8cf3d51601971"
+PLATFORM_NAR = "sha256-wGFjKxGl1CLjRsGHLsxRz+my0g+B85EqWUTUt9Ms1Q4="
+PLATFORM_LAST_MODIFIED = 1790695972
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
@@ -241,7 +241,7 @@ def validate_setup_nix_with_adjacency(step: str, source: str) -> None:
     """The shared Attic contract requires with: immediately below setup uses:."""
 
     lines = step.splitlines()
-    action = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
+    action = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
     action_indexes = [
         index for index, line in enumerate(lines) if line.strip() == action
     ]
@@ -263,6 +263,7 @@ def setup_env_before_with_mutant(block: str) -> str:
 
     inputs = (
         "        with:\n"
+        "          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}\n"
         "          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}\n"
         "          substituters: ${{ vars.ATTIC_SUBSTITUTER }}\n"
         "          devshell: default\n"
@@ -328,7 +329,7 @@ def validate_authenticated_checkout(
     for mandatory_step, expected_action in (
         (token_step, "uses: actions/create-github-app-token@v3"),
         (checkout_step, "uses: actions/checkout@v5"),
-        (setup_step, "uses: metacraft-labs/devops-modules/.github/setup-nix@main"),
+        (setup_step, "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"),
     ):
         require(
             step_property_lines(mandatory_step, "uses") == [expected_action]
@@ -432,7 +433,7 @@ def validate_authenticated_checkout(
         f"{source}: submodule credentials escaped token/checkout/temporary setup steps",
     )
     require(
-        "uses: metacraft-labs/devops-modules/.github/setup-nix@main" in setup_step,
+        "uses: metacraft-labs/devops-modules/.github/setup-nix@dev" in setup_step,
         f"{source}: authenticated checkout must precede the shared setup action",
     )
     require(
@@ -535,8 +536,9 @@ def validate_lint_private_source(ci: str) -> None:
         (
             setup,
             "Setup Nix",
-            "metacraft-labs/devops-modules/.github/setup-nix@main",
+            "metacraft-labs/devops-modules/.github/setup-nix@dev",
             {
+                "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
                 "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
                 "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
                 "devshell": "default",
@@ -1765,8 +1767,8 @@ def assert_source_mutations_rejected() -> int:
             ),
             (
                 "Setup Nix",
-                "metacraft-labs/devops-modules/.github/setup-nix@main",
                 "metacraft-labs/devops-modules/.github/setup-nix@dev",
+                "metacraft-labs/devops-modules/.github/setup-nix@main",
             ),
         ):
             source_step = step_block(source_job, step_name, f"{path.name}/{job_name}")
@@ -1919,15 +1921,15 @@ def assert_lint_private_source_mutations_rejected() -> int:
     )
     append_step_mutant(
         names[2],
-        "uses: metacraft-labs/devops-modules/.github/setup-nix@main",
-        "uses: metacraft-labs/devops-modules/.github/setup-nix@dev\n"
-        "        # uses: metacraft-labs/devops-modules/.github/setup-nix@main",
+        "uses: metacraft-labs/devops-modules/.github/setup-nix@dev",
+        "uses: metacraft-labs/devops-modules/.github/setup-nix@main\n"
+        "        # uses: metacraft-labs/devops-modules/.github/setup-nix@dev",
         "setup-wrong-effective-action",
     )
     append_step_mutant(
         names[2],
-        "uses: metacraft-labs/devops-modules/.github/setup-nix@main\n        with:",
-        "uses: metacraft-labs/devops-modules/.github/setup-nix@main\n"
+        "uses: metacraft-labs/devops-modules/.github/setup-nix@dev\n        with:",
+        "uses: metacraft-labs/devops-modules/.github/setup-nix@dev\n"
         "        # detached input mapping\n        with:",
         "setup-nonadjacent-with-comment",
     )
@@ -2276,8 +2278,8 @@ def assert_nix_setup_token_confinement_mutants() -> int:
         )
         add_step_case(
             "nonadjacent-with-comment", setup,
-            "uses: metacraft-labs/devops-modules/.github/setup-nix@main\n        with:",
-            "uses: metacraft-labs/devops-modules/.github/setup-nix@main\n"
+            "uses: metacraft-labs/devops-modules/.github/setup-nix@dev\n        with:",
+            "uses: metacraft-labs/devops-modules/.github/setup-nix@dev\n"
             "        # detached input mapping\n        with:",
         )
         cases.append((
@@ -2902,7 +2904,7 @@ def run_generator(source: str, fail_call: int = 0) -> GeneratorResult:
 
 
 EXPECTED_GENERATOR_CALLS = [
-    f"eval -o env -p x86_64-linux {LINUX_PATTERN}",
+    f"eval -o env -p x86_64-linux -p aarch64-linux {LINUX_PATTERN}",
     f"eval -o env -p aarch64-darwin {DARWIN_PATTERN}",
     f"eval -o env {AGENTS_PATTERN}",
 ]
@@ -2963,14 +2965,14 @@ def assert_executable_mutations_rejected() -> int:
     mutations: list[tuple[str, str]] = [
         (LINUX_PATTERN, ".#packages.{system}.agent-harbor-cli"),
         (
-            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor'); then
+            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor'); then
   :
 else
   eval_status=$?
   echo "Failed to evaluate the Linux install payload (exit $eval_status)" >&2
   exit "$eval_status"
 fi""",
-            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor' || true)""",
+            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor' || true)""",
         ),
         (
             """if darwin_env=$("$eval_helper" eval -o env -p aarch64-darwin '.#packages.{system}.ah'); then

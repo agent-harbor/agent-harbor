@@ -29,8 +29,8 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use ah_local_db::{
-    CommandState, CommandStore, Database, EnqueueCommand, ExecutorGatewayStore, ServerNodeStore,
-    ShardStore, shard_id_for,
+    CommandState, CommandStore, Database, EnqueueCommand, ExecutorGatewayStore, OwnedExecutor,
+    ServerNodeStore, ShardStore, shard_id_for,
 };
 
 /// Write a line to stdout via a locked handle (the sanctioned pattern; the
@@ -125,7 +125,7 @@ async fn run() -> anyhow::Result<()> {
                 .await?;
             // The owner claims the command (mid-dispatch) and marks it sent.
             let claimed = store
-                .claim_next_for(&node, &[EXECUTOR.to_string()], 300)
+                .claim_next_for(&node, &[OwnedExecutor::in_org(EXECUTOR, ORG)], 300)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("owner could not claim the enqueued command"))?;
             store.mark_sent(&claimed.command_id, &node).await?;
@@ -183,7 +183,10 @@ async fn run() -> anyhow::Result<()> {
             // expiry, not claim TTL); make the in-flight command claimable by the
             // peer regardless by requeueing a stuck `sent` claim from the dead
             // owner via a fresh claim attempt after reclaiming expired ones.
-            let claimed = match store.claim_next_for(&node, &[EXECUTOR.to_string()], 300).await? {
+            let claimed = match store
+                .claim_next_for(&node, &[OwnedExecutor::in_org(EXECUTOR, ORG)], 300)
+                .await?
+            {
                 Some(c) => c,
                 None => {
                     // The command is still `sent` under the dead owner's (not yet
@@ -193,9 +196,12 @@ async fn run() -> anyhow::Result<()> {
                     store.set_claim_deadline_for_test(COMMAND, -30).await?;
                     let now2 = ah_local_db::db_now(&pool).await?;
                     store.reclaim_expired_claims(&now2).await?;
-                    store.claim_next_for(&node, &[EXECUTOR.to_string()], 300).await?.ok_or_else(
-                        || anyhow::anyhow!("peer could not redeliver the in-flight command"),
-                    )?
+                    store
+                        .claim_next_for(&node, &[OwnedExecutor::in_org(EXECUTOR, ORG)], 300)
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("peer could not redeliver the in-flight command")
+                        })?
                 }
             };
             // The redelivered command runs exactly once (executor-side dedupe is

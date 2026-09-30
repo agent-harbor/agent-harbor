@@ -86,6 +86,11 @@ concurrency:
   # Cancel stale/stuck runs when a new commit is pushed to the same ref.
   cancel-in-progress: true
 
+env:
+  AH_NIX_ENV_REENTERED: '1'
+  IN_NIX_SHELL: 'impure'
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+
 jobs:
   # --------------------------------------------------------------------------
   # Linux Packages (.deb, .rpm, AppImage)
@@ -130,25 +135,25 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
 
       - name: Reclaim runner disk space
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 2d || true
+          nix-collect-garbage --delete-older-than 1d || true
           TARGET_DIR="/nix"
           [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
           FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
-            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
-            nix-collect-garbage --delete-older-than 12h || true
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
+            nix-collect-garbage --delete-older-than 6h || true
           fi
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
-            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
             nix-collect-garbage || true
           fi
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
@@ -398,6 +403,16 @@ jobs:
     runs-on: eph-linux-arm64
 
     steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            echo 1 | sudo tee "$f" >/dev/null || true
+          done
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
+          sudo ip -6 route flush default || true
+
       # The `platform` workspace (required by `yarn install --immutable`, which the
       # WebUI CSR embed runs) lives in an internal org submodule the default
       # GITHUB_TOKEN cannot clone. Mint a CI Token Provider app token so checkout
@@ -418,10 +433,15 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Check runner disk space
+        run: |
+          echo "=== Disk space before build ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Build + git-add the WebUI CSR bundle before the portable `ah` so it is
       # embedded via rust-embed (same rationale as the x86_64 build-linux job).
@@ -499,10 +519,19 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Install dependencies
         run: yarn install
@@ -525,6 +554,16 @@ jobs:
     runs-on: eph-linux-arm64
 
     steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            echo 1 | sudo tee "$f" >/dev/null || true
+          done
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
+          sudo ip -6 route flush default || true
+
       # `yarn install` needs the internal `platform` submodule workspace; mint a
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
@@ -543,13 +582,28 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Check runner disk space
+        run: |
+          echo "=== Disk space before build ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Install dependencies
-        run: yarn install
+        run: |
+          if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+            if [[ -n "${NIX_SSL_CERT_FILE:-}" ]]; then
+              export SSL_CERT_FILE="${NIX_SSL_CERT_FILE}"
+            elif [[ -f "/etc/ssl/certs/ca-certificates.crt" ]]; then
+              export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+            elif [[ -f "/etc/ssl/certs/ca-bundle.crt" ]]; then
+              export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+            fi
+          fi
+          yarn install --inline-builds
 
       - name: Build Electron Linux arm64 packages
         run: just build-electron-linux-arm64
@@ -611,7 +665,7 @@ jobs:
     name: Build Docker image (amd64)
     # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
     runs-on: [self-hosted, linux, x64, nixos]
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: write
@@ -636,10 +690,30 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
+            nix-collect-garbage --delete-older-than 6h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Build the webui CSR static assets AND the Docker image as one ordered
       # step. The Nix flake conditionally includes webui/app/dist/client/ in the
@@ -683,6 +757,16 @@ jobs:
       packages: write
 
     steps:
+      - name: Disable IPv6 (Tart VM NAT workaround)
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+          for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+            echo 1 | sudo tee "$f" >/dev/null || true
+          done
+          echo "precedence ::ffff:0:0/96  100" | sudo tee -a /etc/gai.conf || true
+          sudo ip -6 route flush default || true
+
       # The WebUI build runs `yarn install`, which needs the internal `platform`
       # submodule workspace; mint a CI Token Provider app token so checkout can
       # clone it (default token cannot).
@@ -702,10 +786,15 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Check runner disk space
+        run: |
+          echo "=== Disk space before build ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       # Build the webui CSR static assets + Docker image as one ordered step so
       # the embed can never be skipped. See the x64 Docker job for detail.
@@ -822,7 +911,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -1377,13 +1466,14 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
-    runs-on: eph-win-x64
+    runs-on: eph-win-x64-release
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
@@ -1401,6 +1491,18 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
+      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
+      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
+      # is already on PATH, so installing the pinned release first makes
+      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # archive ships reprobuild's sources (`repro_interface_artifacts`);
+      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      - name: Install the pinned repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        with:
+          repro-version: v0.2.3
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
@@ -1413,21 +1515,62 @@ jobs:
           $ws = $env:GITHUB_WORKSPACE
           $parentWs = Split-Path -Parent $ws
           if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
-            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
-            Get-ChildItem -Path $ws -Directory | ForEach-Object {
-              $siblingName = $_.Name
-              $target = $_.FullName
-              $junctionPath = Join-Path $parentWs $siblingName
-              if (-not (Test-Path -LiteralPath $junctionPath)) {
-                Write-Host "Creating junction: $junctionPath -> $target"
-                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
               }
+            }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
+            # Only junction actual sibling repository directories, NOT subdirectories of this repo
+            $siblingNames = @("reprobuild", "reprobuild-llm-agent-packages", "reprobuild-packages", "reprobuild-scoop-packages")
+            foreach ($s in $siblingNames) {
+              $pTarget = Join-Path $parentWs $s
+              $wTarget = Join-Path $ws $s
+              if ((Test-Path -LiteralPath $pTarget) -and -not (Test-Path -LiteralPath $wTarget)) {
+                Write-Host "Creating reverse junction: $wTarget -> $pTarget"
+                New-Item -ItemType Junction -Path $wTarget -Target $pTarget -ErrorAction SilentlyContinue | Out-Null
+              } elseif ((Test-Path -LiteralPath $wTarget) -and -not (Test-Path -LiteralPath $pTarget)) {
+                Write-Host "Creating junction: $pTarget -> $wTarget"
+                New-Item -ItemType Junction -Path $pTarget -Target $wTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
 
       - name: Install JS dependencies
         shell: bash
-        run: dev-exec yarn install --immutable
+        run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
@@ -1508,6 +1651,18 @@ jobs:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
 
+      # Pin the repro CLI release explicitly. setup-dev-env does not forward a
+      # version and installs `latest`; setup-reprobuild is a no-op when `repro`
+      # is already on PATH, so installing the pinned release first makes
+      # setup-dev-env reuse it. v0.2.3 is the first release whose Windows
+      # archive ships reprobuild's sources (`repro_interface_artifacts`);
+      # v0.2.0-v0.2.2 broke `dev-exec` on Windows.
+      - name: Install the pinned repro CLI
+        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        with:
+          repro-version: v0.2.3
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Set up the Reprobuild dev environment
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
@@ -1520,21 +1675,65 @@ jobs:
           $ws = $env:GITHUB_WORKSPACE
           $parentWs = Split-Path -Parent $ws
           if ($parentWs -and (Test-Path -LiteralPath $parentWs)) {
-            Write-Host "Ensuring sibling junctions from $ws to $parentWs..."
-            Get-ChildItem -Path $ws -Directory | ForEach-Object {
-              $siblingName = $_.Name
-              $target = $_.FullName
-              $junctionPath = Join-Path $parentWs $siblingName
-              if (-not (Test-Path -LiteralPath $junctionPath)) {
-                Write-Host "Creating junction: $junctionPath -> $target"
-                New-Item -ItemType Junction -Path $junctionPath -Target $target -ErrorAction SilentlyContinue | Out-Null
+            Write-Host "Ensuring sibling junctions between $ws and $parentWs..."
+            # Clean up codetracer if present to prevent older vendored libraries from conflicting
+            $removeDir = {
+              param($dir)
+              if (Test-Path -LiteralPath $dir) {
+                Get-ChildItem -Path $dir -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Attributes = 'Normal' }
+                Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
               }
             }
+            &$removeDir (Join-Path $parentWs "codetracer")
+            &$removeDir (Join-Path $ws "codetracer")
+
+            # Only junction actual sibling repository directories, NOT subdirectories of this repo
+            $siblingNames = @("reprobuild", "reprobuild-llm-agent-packages", "reprobuild-packages", "reprobuild-scoop-packages")
+            foreach ($s in $siblingNames) {
+              $pTarget = Join-Path $parentWs $s
+              $wTarget = Join-Path $ws $s
+              if ((Test-Path -LiteralPath $pTarget) -and -not (Test-Path -LiteralPath $wTarget)) {
+                Write-Host "Creating reverse junction: $wTarget -> $pTarget"
+                New-Item -ItemType Junction -Path $wTarget -Target $pTarget -ErrorAction SilentlyContinue | Out-Null
+              } elseif ((Test-Path -LiteralPath $wTarget) -and -not (Test-Path -LiteralPath $pTarget)) {
+                Write-Host "Creating junction: $pTarget -> $wTarget"
+                New-Item -ItemType Junction -Path $pTarget -Target $wTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+            }
+
+            # Ensure $ws/libs junctions to reprobuild/libs so relative "libs/..." lookups succeed from $ws
+            $reprobuildDir = if (Test-Path (Join-Path $parentWs "reprobuild\libs")) { Join-Path $parentWs "reprobuild" } elseif (Test-Path (Join-Path $ws "reprobuild\libs")) { Join-Path $ws "reprobuild" } else { $null }
+            if ($reprobuildDir) {
+              $libsTarget = Join-Path $reprobuildDir "libs"
+              $libsJunction = Join-Path $ws "libs"
+              if (-not (Test-Path -LiteralPath $libsJunction)) {
+                Write-Host "Creating libs junction: $libsJunction -> $libsTarget"
+                New-Item -ItemType Junction -Path $libsJunction -Target $libsTarget -ErrorAction SilentlyContinue | Out-Null
+              }
+
+              $reproResolved = (Resolve-Path $reprobuildDir).Path -replace '\\', '/'
+              $libsResolved = "$reproResolved/libs"
+              Write-Host "Configuring canonical Reprobuild environment paths from: $reproResolved"
+              "REPROBUILD_REPO_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "REPROBUILD_SOURCE_ROOT=$reproResolved" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "FASTSTREAMS_SRC=$libsResolved/nim-faststreams/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_STEW_SRC=$libsResolved/nim-stew/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_SERIALIZATION_SRC=$libsResolved/nim-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_JSON_SERIALIZATION_SRC=$libsResolved/nim-json-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIM_TOML_SERIALIZATION_SRC=$libsResolved/nim-toml-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "SSZ_SERIALIZATION_SRC=$libsResolved/nim-ssz-serialization/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "NIMCRYPTO_SRC=$libsResolved/nimcrypto" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "RESULTS_SRC=$libsResolved/results/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "STINT_SRC=$libsResolved/stint/src" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+
+            # Disable IPv6 on Windows ARM64 (QEMU HVF on macOS NAT drops outbound IPv6 packets)
+            Disable-NetAdapterBinding -Name * -ComponentId ms_tcpip6 -ErrorAction SilentlyContinue
           }
 
       - name: Install JS dependencies
         shell: bash
-        run: dev-exec yarn install --immutable
+        run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
         shell: bash
@@ -1691,10 +1890,19 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: release
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
@@ -1878,7 +2086,7 @@ jobs:
   generate-install-script:
     name: Generate install script
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 30
+    timeout-minutes: 120
 
     steps:
       - name: Generate token for internal submodules
@@ -1897,10 +2105,30 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
+          nix-collect-garbage --delete-older-than 1d || true
+          TARGET_DIR="/nix"
+          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
+          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
+            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
+            nix-collect-garbage --delete-older-than 6h || true
+          fi
+          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
+            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
+            nix-collect-garbage || true
+          fi
+          just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
+          echo "=== Disk space after reclamation ==="
+          df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Generate install script with embedded store paths
         run: |

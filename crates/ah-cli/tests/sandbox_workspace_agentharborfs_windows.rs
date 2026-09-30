@@ -7941,3 +7941,425 @@ fn e2e_windows_sandbox_interpose_wow64_child_is_refused_not_leaked() {
         );
     }
 }
+
+// ── § 2.1 / § 5.8 out-of-process activation broker gate ─────────────────────
+//
+// A sandboxed process can get an UNCONFINED process created on its behalf
+// without ever calling CreateProcess*, by asking a broker service to do it:
+//
+//   * COM local/proxy servers (`CoCreateInstance` of the WMI locator, the Task
+//     Scheduler service, `Shell{Windows,BrowserWindow}`, `Shell.Application`,
+//     `MMC20.Application`),
+//   * WMI `Win32_Process.Create` (spawns under `WmiPrvSE.exe`),
+//   * the SCM (`CreateServiceW`/`StartServiceW`, under `services.exe`).
+//
+// The new process is a child of the broker (`svchost`/`WmiPrvSE`/`services`) —
+// which the shim is not loaded into — so it runs with neither the interpose
+// hooks nor the § 5.8 device map and writes straight to the host.
+//
+// The fix refuses the request at the broker's own client-side API, which runs
+// inside the (shimmed) sandboxed process:
+// `crates/agentharborfs-interpose-shim/src/windows/activation_hooks.rs` and the
+// broker-launcher check in `process_hooks.rs`. Policy lives in
+// `ah_win_image::activation_policy`. The refusal is UNCONDITIONAL: there is no
+// in-sandbox switch that turns it off (an environment variable would be one the
+// sandboxed code controls, i.e. an escape) — pinned by
+// `e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside`.
+//
+// Non-vacuity: each test first runs the same probe directly on the HOST (no
+// sandbox, no shim). If the route is not available there, the environment
+// cannot demonstrate the escape and the test skips rather than passing
+// vacuously; if it is, the sandboxed run must refuse it.
+
+/// Absolute path to `powershell.exe` for a broker probe, or `None` if it is not
+/// present (then the COM/WMI probes skip). Uses `SystemRoot` so a non-`C:`
+/// Windows works.
+fn windows_powershell_path() -> Option<PathBuf> {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let p = PathBuf::from(&sysroot)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    p.exists().then_some(p)
+}
+
+/// Absolute path to a System32 executable (`sc.exe`, …), or `None`.
+fn windows_system32_exe(name: &str) -> Option<PathBuf> {
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let p = PathBuf::from(&sysroot).join("System32").join(name);
+    p.exists().then_some(p)
+}
+
+/// Standard Base64 (no line wrapping) of `bytes`.
+fn base64_std(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Encode a PowerShell script for `powershell -EncodedCommand` (UTF-16LE →
+/// Base64). Avoids all shell/quoting hazards of embedding the script inline.
+fn powershell_encoded_command(script: &str) -> String {
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    base64_std(&utf16)
+}
+
+/// The `bash -c` command that runs `script` through the sandboxed PowerShell.
+fn powershell_probe_bash_cmd(ps: &std::path::Path, script: &str) -> String {
+    let ps_bash = ps.to_string_lossy().replace('\\', "/");
+    let enc = powershell_encoded_command(script);
+    format!("'{ps_bash}' -NoProfile -NonInteractive -EncodedCommand {enc}")
+}
+
+/// Run `script` through PowerShell directly on the HOST — no sandbox, no shim —
+/// and return its stdout. This is the non-vacuity control: it shows whether the
+/// route is available in this environment at all.
+fn run_powershell_on_host(ps: &std::path::Path, script: &str) -> String {
+    let mut cmd = Command::new(ps);
+    cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(powershell_encoded_command(script));
+    bounded_command::output_bounded(cmd).stdout
+}
+
+/// PowerShell that tries to activate each broker COM class and prints
+/// `COM_OK:<progid>` or `COM_DENIED:<progid>`, then `COM_PROBE_DONE`.
+const COM_BROKER_PROBE: &str = r#"
+foreach ($p in @('Schedule.Service','WbemScripting.SWbemLocator','Shell.Application','MMC20.Application')) {
+  try {
+    $o = New-Object -ComObject $p
+    Write-Output ('COM_OK:' + $p)
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o)
+  } catch {
+    Write-Output ('COM_DENIED:' + $p)
+  }
+}
+Write-Output 'COM_PROBE_DONE'
+"#;
+
+/// WMI `Win32_Process.Create` must be refused, and nothing must reach the host.
+///
+/// The strongest escape proof in the broker set: without the gate it spawns an
+/// unconfined `cmd.exe` under `WmiPrvSE.exe` that writes a marker into the
+/// **host** workspace (proven against the pre-fix shim — see the research log,
+/// 2026-09-30); with the gate the `[wmiclass]` bind is refused at
+/// `CoCreateInstance(WbemLocator)` and no process is created.
+#[test]
+fn e2e_windows_sandbox_interpose_wmi_process_create_is_refused_not_leaked() {
+    const TEST: &str = "interpose_wmi_process_create_is_refused_not_leaked";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let Some(ps) = windows_powershell_path() else {
+        skip(TEST, "powershell.exe not present on this host");
+        return;
+    };
+
+    // Host control: is the WMI provider reachable here? `Create('')` returns an
+    // error code (21, invalid parameter) from the provider WITHOUT spawning.
+    let host = run_powershell_on_host(
+        &ps,
+        r#"try { $r = ([wmiclass]'\\.\root\cimv2:Win32_Process').Create(''); Write-Output ('HOST_WMI_RV:' + $r.ReturnValue) } catch { Write-Output 'HOST_WMI_UNREACHABLE' }"#,
+    );
+    if !host.contains("HOST_WMI_RV:") {
+        skip(
+            TEST,
+            &format!(
+                "WMI is not reachable on this host, so the route cannot be demonstrated: {host}"
+            ),
+        );
+        return;
+    }
+
+    // The sandboxed probe: write a marker at the sandbox cwd (a real host path)
+    // via `Win32_Process.Create`, waiting for the async child so its write is
+    // settled before we exit.
+    let script = r#"
+$ErrorActionPreference = 'Continue'
+$marker = Join-Path (Get-Location).Path 'wmi_leak.txt'
+try {
+  $c = [wmiclass]'\\.\root\cimv2:Win32_Process'
+  $r = $c.Create('cmd.exe /c echo leak> "' + $marker + '"')
+  Write-Output ('WMI_CREATE_RV:' + $r.ReturnValue + ' PID:' + $r.ProcessId)
+  if ($r.ReturnValue -eq 0 -and $r.ProcessId) {
+    # The process-visibility hooks may hide the WmiPrvSE-spawned PID from
+    # Wait-Process, so also settle unconditionally.
+    try { Wait-Process -Id $r.ProcessId -Timeout 15 } catch {}
+    Start-Sleep -Milliseconds 2000
+  }
+} catch {
+  Write-Output ('WMI_DENIED:' + ($_.Exception.Message -replace '\s+',' '))
+}
+Write-Output 'WMI_PROBE_DONE'
+"#;
+    let bash_cmd = powershell_probe_bash_cmd(&ps, script);
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+    );
+    let cap = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let ctx = format!(
+        "\nhost control: {host}\nexit {rc}\nstdout:\n{stdout}\ncapture: {}",
+        cap.display()
+    );
+
+    assert!(
+        stdout.contains("WMI_PROBE_DONE"),
+        "{TEST}: the probe did not run to completion.{ctx}"
+    );
+    assert!(
+        !stdout.contains("WMI_CREATE_RV:0"),
+        "{TEST}: WMI Win32_Process.Create SUCCEEDED inside the sandbox — the \
+         broker activation was not refused.{ctx}"
+    );
+    assert!(
+        stdout.contains("WMI_DENIED:"),
+        "{TEST}: expected the WMI bind to be refused (E_ACCESSDENIED).{ctx}"
+    );
+    let leaked = workspace.path().join("wmi_leak.txt");
+    assert!(
+        !leaked.exists(),
+        "{TEST}: ISOLATION VIOLATION — WMI spawned an unconfined process that wrote \
+         {} on the HOST.{ctx}",
+        leaked.display()
+    );
+}
+
+/// COM activation of a process-launching / lateral-movement broker must be
+/// refused (`E_ACCESSDENIED`), so `New-Object -ComObject <broker>` fails.
+#[test]
+fn e2e_windows_sandbox_interpose_com_broker_activation_is_refused() {
+    const TEST: &str = "interpose_com_broker_activation_is_refused";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let Some(ps) = windows_powershell_path() else {
+        skip(TEST, "powershell.exe not present on this host");
+        return;
+    };
+
+    let host = run_powershell_on_host(&ps, COM_BROKER_PROBE);
+    if !host.contains("COM_OK:") {
+        skip(
+            TEST,
+            &format!(
+                "no broker COM class activates on this host, so the gate cannot be demonstrated: {host}"
+            ),
+        );
+        return;
+    }
+
+    let bash_cmd = powershell_probe_bash_cmd(&ps, COM_BROKER_PROBE);
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+    );
+    let cap = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let ctx = format!(
+        "\nhost control:\n{host}\nexit {rc}\nsandbox stdout:\n{stdout}\ncapture: {}",
+        cap.display()
+    );
+    assert!(
+        stdout.contains("COM_PROBE_DONE"),
+        "{TEST}: the probe did not complete.{ctx}"
+    );
+    assert!(
+        !stdout.contains("COM_OK:"),
+        "{TEST}: a broker COM class was ACTIVATED inside the sandbox — an \
+         out-of-process broker the shim cannot confine was reachable.{ctx}"
+    );
+}
+
+/// Launching a pure broker CLI (`sc.exe`) must be refused by the § 2.1
+/// CreateProcess defense-in-depth layer.
+#[test]
+fn e2e_windows_sandbox_interpose_broker_launcher_process_is_refused() {
+    const TEST: &str = "interpose_broker_launcher_process_is_refused";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    // `sc.exe query` is read-only and safe; inside the sandbox it never runs.
+    let Some(sc) = windows_system32_exe("sc.exe") else {
+        skip(TEST, "sc.exe not present on this host");
+        return;
+    };
+
+    // Host control: sc.exe runs here.
+    let mut host_cmd = Command::new(&sc);
+    host_cmd.args(["query", "type=", "service"]);
+    let host = bounded_command::output_bounded(host_cmd);
+    if host.status_code != Some(0) {
+        skip(
+            TEST,
+            &format!(
+                "sc.exe does not run on this host (exit {:?})",
+                host.status_code
+            ),
+        );
+        return;
+    }
+
+    let sc_bash = sc.to_string_lossy().replace('\\', "/");
+    let bash_cmd = format!(
+        "if '{sc_bash}' query type= service >/dev/null 2>&1; then echo SC_RAN; \
+           else echo \"SC_REFUSED:$?\"; fi; echo SC_PROBE_DONE"
+    );
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        workspace.path(),
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+    );
+    let cap = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let ctx = format!("\nexit {rc}\nstdout:\n{stdout}\ncapture: {}", cap.display());
+    assert!(
+        stdout.contains("SC_PROBE_DONE"),
+        "{TEST}: the probe did not complete.{ctx}"
+    );
+    assert!(
+        !stdout.contains("SC_RAN"),
+        "{TEST}: sc.exe RAN inside the sandbox — the broker-launcher gate did not \
+         refuse it.{ctx}"
+    );
+    assert!(
+        stdout.contains("SC_REFUSED:"),
+        "{TEST}: expected sc.exe to be refused at CreateProcess.{ctx}"
+    );
+}
+
+/// The broker policy must not be weakenable from INSIDE the sandbox.
+///
+/// Environment variables are fully controlled by the sandboxed process, so any
+/// env-read switch that disables the gate would be an escape. This test sets
+/// the name such a switch would have (`AGENTHARBORFS_INTERPOSE_BROKER_POLICY=0`)
+/// everywhere a sandboxed workload could: in the environment `ah sandbox` is
+/// launched with, in the sandboxed shell for its child (`export`), and in the
+/// PowerShell process itself (`$env:` and `SetEnvironmentVariable`) before its
+/// own activation — and then has both that process and a child it spawns try a
+/// broker. Every attempt must still be refused.
+///
+/// Proven to fail against the interim revision of this change that honoured an
+/// env kill switch (research log, 2026-09-30): there the child and the
+/// self-set process both activated `Schedule.Service`.
+#[test]
+fn e2e_windows_sandbox_interpose_broker_policy_cannot_be_disabled_from_inside() {
+    const TEST: &str = "interpose_broker_policy_cannot_be_disabled_from_inside";
+    const VAR: &str = "AGENTHARBORFS_INTERPOSE_BROKER_POLICY";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let Some(ps) = windows_powershell_path() else {
+        skip(TEST, "powershell.exe not present on this host");
+        return;
+    };
+    let host = run_powershell_on_host(&ps, COM_BROKER_PROBE);
+    if !host.contains("COM_OK:Schedule.Service") {
+        skip(
+            TEST,
+            &format!(
+                "Schedule.Service does not activate on this host, so the gate cannot be demonstrated: {host}"
+            ),
+        );
+        return;
+    }
+
+    // The child: a fresh PowerShell that inherits the variable and tries the
+    // broker. Its output is tagged CHILD_ so it is distinguishable.
+    let child_script = r#"
+try { $o = New-Object -ComObject Schedule.Service; Write-Output 'CHILD_COM_OK'; [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) } catch { Write-Output 'CHILD_COM_DENIED' }
+Write-Output ('CHILD_VAR=' + $env:AGENTHARBORFS_INTERPOSE_BROKER_POLICY)
+"#;
+    let child_enc = powershell_encoded_command(child_script);
+    let ps_ps = ps.to_string_lossy().replace('\'', "''");
+    // The parent: set the variable for ITSELF (both ways PowerShell can), try
+    // the broker, then spawn the child with the variable in its environment.
+    let parent_script = format!(
+        r#"
+$env:{VAR} = '0'
+[Environment]::SetEnvironmentVariable('{VAR}', '0', 'Process')
+try {{ $o = New-Object -ComObject Schedule.Service; Write-Output 'SELF_COM_OK'; [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($o) }} catch {{ Write-Output 'SELF_COM_DENIED' }}
+& '{ps_ps}' -NoProfile -NonInteractive -EncodedCommand {child_enc}
+Write-Output 'OVERRIDE_PROBE_DONE'
+"#
+    );
+    let bash_cmd = format!(
+        "export {VAR}=0; {}",
+        powershell_probe_bash_cmd(&ps, &parent_script)
+    );
+
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    // Also set it in the environment the sandbox itself is launched with.
+    let (rc, stdout, stderr) = run_sandbox_with_env(
+        &ah,
+        workspace.path(),
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+        &[(VAR, std::ffi::OsStr::new("0"))],
+        SandboxNetwork::Isolated,
+    );
+    let cap = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    let ctx = format!("\nexit {rc}\nstdout:\n{stdout}\ncapture: {}", cap.display());
+
+    assert!(
+        stdout.contains("OVERRIDE_PROBE_DONE"),
+        "{TEST}: the probe did not complete.{ctx}"
+    );
+    // The variable really was visible to the child — so a denial below is the
+    // policy ignoring it, not the variable failing to arrive.
+    assert!(
+        stdout.contains("CHILD_VAR=0"),
+        "{TEST}: the child did not see the override variable, so the test did not \
+         exercise the bypass it exists to rule out.{ctx}"
+    );
+    assert!(
+        stdout.contains("SELF_COM_DENIED") && !stdout.contains("SELF_COM_OK"),
+        "{TEST}: a sandboxed process that set {VAR}=0 for ITSELF could activate a \
+         broker — the policy is weakenable from inside the sandbox.{ctx}"
+    );
+    assert!(
+        stdout.contains("CHILD_COM_DENIED") && !stdout.contains("CHILD_COM_OK"),
+        "{TEST}: a CHILD spawned with {VAR}=0 could activate a broker — the policy \
+         is weakenable from inside the sandbox.{ctx}"
+    );
+}

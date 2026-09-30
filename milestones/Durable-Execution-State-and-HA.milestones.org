@@ -7,7 +7,7 @@
   :PROPERTIES:
   :spec: Durable-Execution-State-and-HA.md
   :next_steps: Land the round-3 durability/HA hardening set — composite (cell_id, shard_id) fencing schema + ha_schema_fencing_invariant (M12), safe_for_crash_recovery admission (M13), deployment-mode matrix + CAS-on-shards.epoch (M14), durable shard_retirements (M15), SafetyDescriptorStore (M16), and the hosted event-spool numeric profile + inventory_leases ownership axis (M17).
-  :last_updated: 2026-07-07
+  :last_updated: 2026-09-30
   :current_milestone: M12
   :END:
 
@@ -956,11 +956,11 @@
       file: crates/ah-cli/tests/durable_execution_m8d.rs
       impl: restore_runbook_quarantine_only_does_not_reap in crates/ah-cli/tests/durable_execution_m8d.rs (RestoreMode + Reconciler::run_restore_runbook in crates/ah-cli/src/agent/reconciler.rs)
     - test_name: cross_tenant_attack_matrix
-      description: scripted cross-tenant access attempts across Postgres (RLS), object storage + signed URLs, caches, search indices, SSE/event streams, and executor filesystems all fail; no plane leaks another tenant's data.
+      description: scripted cross-tenant access attempts across the open-core planes (reconciler/tag inventory, lease identity fields, SSE/event cursors, executor filesystems) all fail; no plane leaks another tenant's data. Scope correction 2026-09-30 — this test does NOT prove database-level isolation. Plane (2) checks that a lease row carries A's tenant/team identity, not that B's request login cannot read or modify it. instance_leases has no row-level security yet (Batch 10, tracked in M9 and in Hosted-Tenant-Isolation.milestones.org M3). Object storage, signed URLs, caches and search are the platform M16 matrix.
       status: passing
       file: crates/ah-m8-faults-check/src/scenarios.rs
       impl: cross_tenant_attack_matrix in crates/ah-m8-faults-check/src/scenarios.rs (subcommand cross-tenant-attack-matrix).
-      note: Covers the planes the OPEN core owns (the full hosted commercial matrix — RLS-forced tenant tables, object storage/signed URLs, caches, search — is platform M16): (1) reconciler/tag inventory is owner-scoped — tenant A's owner-tagged resource is invisible to a deployment-B owner-filtered list, and a reconciler running as deployment B can never see/quarantine/reap it; (2) leases are tenant-scoped (tenant_id/team_id), so authz keys off A's identity and B cannot claim A's lease; (3) SSE/event-cursor scoping — reading session B's stream never returns session A's events, and a cursor acked on A does not leak into B; (4) executor filesystem roots are disjoint per tenant/session (no nesting). RAN GREEN against real PostgreSQL. Also runs inside the full multi-node NixOS VM cell (ah-m8-faults-test), which BOOTS GREEN (nix build .#checks.x86_64-linux.ah-m8-faults-test succeeds; zero assertion failures).
+      note: Covers the planes the OPEN core owns (the full hosted commercial matrix — RLS-forced tenant tables, object storage/signed URLs, caches, search — is platform M16; database-level tenant isolation of the product's own tables is proved per table by the ah-migrate convergence tests and the catalog guardrail every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap, see specs/Hosted-Tenant-Isolation.md): (1) reconciler/tag inventory is owner-scoped — tenant A's owner-tagged resource is invisible to a deployment-B owner-filtered list, and a reconciler running as deployment B can never see/quarantine/reap it; (2) a lease row carries tenant A's org_id (team_id NULL), which application authz keys off; the test does not attempt a claim by B and does not prove DB-level isolation (instance_leases has no RLS until Batch 10); (3) SSE/event-cursor scoping — reading session B's stream never returns session A's events, and a cursor acked on A does not leak into B; (4) executor filesystem roots are disjoint per tenant/session (no nesting). RAN GREEN against real PostgreSQL. Also runs inside the full multi-node NixOS VM cell (ah-m8-faults-test), which BOOTS GREEN (nix build .#checks.x86_64-linux.ah-m8-faults-test succeeds; zero assertion failures).
 
 *** Notes: Go-live release gates (review) → backing tests
     The reviewer's 10 non-negotiable launch gates, each mapped to the named
@@ -978,7 +978,18 @@
     6. Cross-tenant attacks across all planes → =cross_tenant_attack_matrix= (M8).
     7. Forced-RLS + DB-role boot assertions →
        =hosted_rls_forced_on_tenant_tables_or_boot_fails=,
-       =hosted_app_role_is_not_owner_superuser_or_bypassrls= (Platform-Commercial M15).
+       =hosted_app_role_is_not_owner_superuser_or_bypassrls= (Platform-Commercial M15)
+       for the platform-registered tables; the product boot posture refusals in
+       =crates/ah-rest-server/tests/hosted_rls_boot.rs= (e.g.
+       =hosted_server_refuses_drifted_signed_request_tenant_relation=,
+       =hosted_server_refuses_drifted_unserved_tenant_relation=,
+       =hosted_server_refuses_drifted_executor_gateway_control_plane=) for the
+       product-converged tables; and the catalog guardrail
+       =every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap= in CI.
+       *Gate not yet met* (2026-09-30): the catalog-wide boot refusal is pending
+       (Platform-Commercial M14 =hosted_boot_refuses_unregistered_tenant_column_table=,
+       Batch 14), and =vault_*=, =instance_leases= and =org_deletion_jobs= are
+       still open gaps (Hosted-Tenant-Isolation.milestones.org M2-M4).
     8. Single Stripe-consumer invariant + out-of-order projection →
        =billing_only_ah_billing_consumes_stripe_webhooks=,
        =billing_out_of_order_event_does_not_regress_snapshot= (Platform-Commercial M15).
@@ -987,10 +998,17 @@
     10. Rolling upgrade, old + new schema concurrent →
         =rolling_upgrade_mixed_schema_replicas= (M8).
 
-** M9: Cell-based topology (completed)
+** M9: Cell-based topology (partially completed — per-cell forced RLS reopened)
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :END:
+
+   *Reopened 2026-09-30.* The deliverable "Per-cell control plane reuses
+   M1–M8 unchanged (…, forced RLS, …)" was marked done while none of
+   =shards=, =operations=, =instance_leases=, =executor_gateways= or the
+   =org_cell_*= tables had row-level security. The cell topology itself is
+   complete. The forced-RLS clause is split out below, with evidence for the
+   tables that are now forced and a pending item for =instance_leases=.
 
    The single-cell HA design (M1–M8) is the first production trade-off, not
    the terminal architecture. The deferred evolution wraps the whole control
@@ -1019,13 +1037,35 @@
       `CellBoundarySignal` (`org_cell_directory.rs`); the org move is driven by
       it in `org_moves_between_cells_via_migration`.
     - [X] Per-cell control plane reuses M1–M8 unchanged (splittable shards,
-      gateways, operations/commands, leases, reconciliation, forced RLS,
-      partitioned append data); `cell_id` already rides on every fencing tuple.
+      gateways, operations/commands, leases, reconciliation, partitioned append
+      data); `cell_id` already rides on every fencing tuple.
       The routing layer (`OrgCellDirectory::route_for`) selects the cell, then
       the existing per-cell stores (`ShardStore`, `LeaseStore`,
       `OperationsStore`, `CommandStore`, `SessionEventStore`,
       `EventAppendStore`) operate unchanged — exercised verbatim in the M9
       tests against both cells.
+    - [ ] Per-cell control plane under forced tenant RLS in a hosted cell
+      database ([[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]]
+      registry). Done:
+      - [X] =operations=, =shards=, =org_cell_routes=, =org_cell_route_cache=,
+        =org_cell_route_history=: forced floor, no serving authority (class U).
+        Product =bfd3ae514=; tests
+        =migrator_forces_tenant_isolation_on_unserved_tenant_tables=,
+        =hosted_server_refuses_drifted_unserved_tenant_relation=.
+      - [X] =executor_gateways= (pure control plane, no org column, forced,
+        request-invisible) and =issued_svids= (forced on =tenant=), behind the
+        dedicated =ah_executor_gateway= login. Product =4103c73f6=, platform
+        =4e49af2=; tests =migrator_converges_the_executor_gateway_control_plane=,
+        =hosted_server_refuses_drifted_executor_gateway_control_plane=.
+      - [X] =commands=: platform-registered, forced. The gateway claims by
+        =(executor_id, org_id)= and requeues on a tenant change at dispatch.
+        Product =e3726eb6a=; tests
+        =shared_executor_id_commands_reach_only_their_own_org_connection=,
+        =dispatch_requeues_a_command_whose_connection_changed_tenant_after_claim=.
+      - [ ] =instance_leases=: still RLS-off with full request-role DML. Needs
+        the platform registry entry, a signed orchestrator, and a sweeper that
+        never maps a hidden lease to "terminated" (Batch 10;
+        Hosted-Tenant-Isolation.milestones.org M3).
     - [X] Asynchronous cross-cell aggregation for billing/analytics/fleet
       capacity; warm-region DR preferred over cross-region writes per org.
       `CrossCellAggregator` (`org_cell_directory.rs`) is a read-side per-cell /
@@ -1061,6 +1101,13 @@
       status: passing
       file: crates/ah-local-db/tests/durable_execution_m9.rs
       impl: cell_move_routing_epoch_fences_stale_writes in crates/ah-local-db/tests/durable_execution_m9.rs
+    - test_name: every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap
+      description: after a full-current migration every public relation with a tenant column (org_id / owner_org_id / tenant_id / tenant) is forced-RLS with ah_tenant_isolation, a reviewed no-request-access relation, or on the shrink-only known-gap list; the per-cell control-plane tables operations, shards, org_cell_*, issued_svids and commands are forced, and instance_leases is on the known-gap list until Batch 10.
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: instance_leases_forced_rls_through_the_request_login
+      description: instance_leases is forced-RLS on org_id; through the real request login a signed transaction for org B can neither read nor retarget org A's lease, an unsigned one sees none, and the platform orchestrator's provision/stop/start/terminate and the org-deletion sweeper still work (the sweeper reports a lease it cannot see as unconfirmed, never as terminated). Batch 10.
+      status: pending
 
 ** M10: Multi-tenant executor isolation posture (advisory + defaults)
    :PROPERTIES:

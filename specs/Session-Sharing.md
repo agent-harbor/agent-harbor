@@ -324,6 +324,36 @@ share_grant:
 
 ```
 
+### Hosted storage and resolution
+
+The record is the `share_grants` relation. The token is stored as issued:
+it is an opaque, revocable handle to one grant row, not a secret derived from
+anything. It is not hashed, and it is compared with plain equality. Access is
+split between two operations:
+
+- **Owner operations: mint, list, revoke.** Each runs in its own transaction
+  signed for the owning org. In hosted mode `share_grants` is under forced
+  row-level security on `org_id`
+  ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry)). The
+  request role holds SELECT, INSERT and UPDATE on it. Revocation sets
+  `revoked_at`, and nothing deletes a grant.
+- **Permalink resolution** crosses orgs by design: the grantee may be outside
+  the owning org, so there is no org context to sign. It resolves only by the
+  permalink's **`(session_id, token)` pair**, and only to a live grant (not
+  revoked, not expired in database time). In hosted mode this runs through the
+  SECURITY DEFINER resolver
+  `share_grant_for_session_token(p_session_id, p_token)`. It is owned by the
+  schema-owner role, pins its `search_path`, is
+  executable only by the request role, and reads through an owner-only SELECT
+  policy. It returns the scoped descriptor (grant id, org, mode, scope,
+  expiry, driver cap, approval policy). It never returns the token, the
+  creator or the revocation time.
+
+The resolver has **no lookup by token alone and no cross-org listing**. The
+request role cannot read another org's grants through the table. The hosted
+boot refuses to start if the resolver's ownership, `search_path`, body,
+signature or EXECUTE grants drift.
+
 ## Read-Only Viewer
 
 The read-only viewer is a **projection of the session event stream**, reusing the

@@ -17,8 +17,8 @@ use ah_local_db::{
     AdmissionController, CommandJournalStore, CommandState, CommandStore, ConnectionBudget,
     Database, DeliveryDecision, EnqueueCommand, EnqueueOp, EpochCheck, ExecutorEpochStore,
     ExecutorGatewayStore, IdentityTuple, InstanceLease, IntendParams, LeaseKind, LeaseState,
-    LeaseStore, OpState, OperationClass, OperationsStore, ServerNodeStore, SessionEventStore,
-    ShardStore, Workload, shard_id_for,
+    LeaseStore, OpState, OperationClass, OperationsStore, OwnedExecutor, ServerNodeStore,
+    SessionEventStore, ShardStore, Workload, shard_id_for,
 };
 use async_trait::async_trait;
 
@@ -465,7 +465,11 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
         })
         .await?;
     let claimed = store
-        .claim_next_for("gw-1", std::slice::from_ref(&executor), 300)
+        .claim_next_for(
+            "gw-1",
+            &[OwnedExecutor::in_org(executor.as_str(), org.as_str())],
+            300,
+        )
         .await?
         .ok_or_else(|| anyhow::anyhow!("gw-1 could not claim the command"))?;
     store.mark_sent(&claimed.command_id, "gw-1").await?;
@@ -507,7 +511,11 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
         "gw-2 should reclaim the dead gateway's expired command claim"
     );
     let redelivered = store
-        .claim_next_for("gw-2", std::slice::from_ref(&executor), 300)
+        .claim_next_for(
+            "gw-2",
+            &[OwnedExecutor::in_org(executor.as_str(), org.as_str())],
+            300,
+        )
         .await?
         .ok_or_else(|| anyhow::anyhow!("gw-2 could not redeliver the in-flight command"))?;
     anyhow::ensure!(
@@ -864,7 +872,11 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
     // post-failover sequence/identity intact).
     let store = CommandStore::new(&pool);
     let claimed = store
-        .claim_next_for("fo-node", std::slice::from_ref(&executor), 300)
+        .claim_next_for(
+            "fo-node",
+            &[OwnedExecutor::in_org(executor.as_str(), org.as_str())],
+            300,
+        )
         .await?
         .ok_or_else(|| anyhow::anyhow!("the in-flight command must be claimable post-failover"))?;
     anyhow::ensure!(

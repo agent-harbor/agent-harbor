@@ -1,0 +1,404 @@
+#+TITLE: Hosted Tenant Isolation Milestones
+
+* Document
+  :PROPERTIES:
+  :spec: Hosted-Tenant-Isolation.md
+  :next_steps: M3 (Batch 10, instance_leases in the platform registry with a signed orchestrator) is the highest-exposure open gap; M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) follow; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 needs an owner decision before any code.
+  :last_updated: 2026-09-30
+  :current_milestone: M3
+  :executive_summary: 76 tenant tables forced-RLS and 1 reviewed no-request-access; open: vault x3 (B9), instance_leases (B10), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch decision.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Every hosted relation that carries tenant rows is under forced row-level security keyed on its tenant column (or reviewed as unreachable by the request login); every principal holds exactly the privileges its accessors need; the posture is converged by ah-migrate and the platform, refused at boot when it drifts, and pinned by a shrink-only catalog guardrail — so that the State-Persistence rule "a tenant table absent from the registry fails the hosted boot" is true.
+  :related_specs: [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]], [[file:../specs/State-Persistence.md][State-Persistence.md]], [[file:../specs/Durable-Execution-State-and-HA.md][Durable-Execution-State-and-HA.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]], [[file:../specs/Session-Sharing.md][Session-Sharing.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]], [[file:../platform/specs/Platform-Commercial.md][Platform-Commercial.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  Execution ledger for the hosted RLS remediation program started
+  2026-09-24. After =ah-migrate run --phase full-current=, 25 relations with a
+  tenant column (plus =issued_svids=, keyed by =tenant=) had row-level
+  security off while the request login held full DML on them. That violated
+  =specs/State-Persistence.md=, whose catalog-wide boot refusal had never been
+  implemented: the platform boot assertion walks its own registry only.
+  Several milestones claimed otherwise; those claims are corrected in
+  Platform-Commercial M0/M14/M14a/M15 and Durable-Execution-State-and-HA
+  M8/M9.
+
+  The work is split into small batches. Each batch is:
+  - the accessor port (every hosted statement inside the signed org
+    transaction);
+  - the convergence in =ah-migrate= (or the platform =rls.sql= registry);
+  - a product boot posture check;
+  - removal from the guardrail's known-gap list;
+  - a real-PostgreSQL cross-tenant negative test through the request login.
+
+  Every batch is re-run under the production-shaped CREATEROLE,
+  non-superuser migration login, not only as a superuser. The registry these
+  batches produce is =specs/Hosted-Tenant-Isolation.md=.
+
+  Decisions taken by the owner (2026-09-24):
+  - the vault uses split user-scoped and org-scoped storage;
+  - =share_grants= resolves through a SECURITY DEFINER keyed by
+    =(session_id, token)=, with no token hashing;
+  - =executor_gateways= is pure control plane, per the HA spec;
+  - =org_deletion_jobs= gets an org policy plus a worker-pool sweeper.
+
+* Milestones
+
+** M1: Catalog guardrail and product convergence of the tenant registry
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: large
+   :END:
+
+   Batches 0-8d, 11, 11b, 12 and 12b. The known-gap list went from 26 to 5,
+   and 76 tenant tables are now forced.
+
+*** Deliverables
+    - [X] Batch 0: catalog guardrail
+      =every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap= with
+      the shrink-only =KNOWN_TENANT_RLS_GAPS=, plus a boot posture check for
+      the four supervision ledgers — product =ea4c12e2c=
+    - [X] Batch 1: =start_token_uses= request-role revoke
+      (=NO_REQUEST_ACCESS_TENANT_TABLES=) — product =092f81e1b=
+    - [X] Batch 2: =drafts=, =events= forced — product =d93322fc1=
+    - [X] Batch 3: =share_grants= forced behind the
+      =share_grant_for_session_token= definer; production-login rule for
+      creating definers — product =28a11a955=
+    - [X] Batch 4: =login_requests= forced; the store now works on PostgreSQL
+      and its transitions write first — product =b034045e3=
+    - [X] Batch 5: =org_executor_policies=, =policy_decision_log= forced; the
+      fail-open unsigned policy and rate-limit reads are closed; the decision
+      log is request SELECT+INSERT only — product =01f0dad54=
+    - [X] Batch 6: =agents=, =runtimes=, =operations=, =shards=, =org_cell_*=
+      forced with no serving authority; the helper also revokes column-only
+      grants — product =bfd3ae514=
+    - [X] Batch 7: =fs_snapshots=, =cloud_image_intents=,
+      =image_gc_reconciliation_runs= forced; all three stores were broken on
+      PostgreSQL before — product =df92b148e=
+    - [X] Batch 8: =workspaces= forced; a live cross-org workspace move is
+      closed — platform =c002e1e=, product =02da6dde8=
+    - [X] Batch 8b: all team management in one signed org transaction, with
+      the =lock_team_in_org= write guard — platform =da743ce=, product
+      =1f83ef171= and =60a023c56=
+    - [X] Batch 8c: the executor share in one signed transaction, with the
+      allow row atomic with its grant; team enrollment accepts only the org's
+      own executors; invitation accept locks the team, and its org lock is
+      =FOR NO KEY UPDATE= — product =ae475be99= and =fe6aa9cfc=, platform
+      =1d53feb=
+    - [X] Batch 8d: =executor_features= keyed and forced on the SVID's org;
+      hosted placement, the dry run and BYO selection read in the signed
+      transaction — product =198556c40=, platform =9bc5607=
+    - [X] Batch 11: dedicated =ah_executor_gateway= login; =executor_gateways=
+      as pure control plane (org column dropped); =issued_svids= forced on
+      =tenant=; the =executor_gateway_presence()= definer — product
+      =4103c73f6=, platform =4e49af2=
+    - [X] Batch 11b: gateway command claims keyed by =(executor_id, org_id)=;
+      a tenant change at dispatch requeues the command; the inventory key
+      includes =org_id= — product =e3726eb6a=
+    - [X] Batch 12: =resource_intents= forced on =owner_org_id= — product
+      =8ff3479c9=
+    - [X] Batch 12b: =resource_branches= gains =owner_org_id= and is forced;
+      no request DELETE, which closes the cross-org cascade — product
+      =331b8897f=
+    - [X] The registry and the design rules are recorded in
+      =specs/Hosted-Tenant-Isolation.md= and the owning specs; the false
+      milestone claims are corrected (this reconciliation batch)
+
+*** Verification
+    - test_name: every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap
+      description: after full-current every public relation with an org_id/owner_org_id/tenant_id/tenant column is forced with ah_tenant_isolation, a proven no-request-access relation, or on the shrink-only known-gap list (now vault x3, instance_leases, org_deletion_jobs)
+      status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
+      description: the whole convergence, definers included, runs and repairs drift under the production-shaped CREATEROLE non-superuser migration login
+      status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_drafts_and_events
+      description: Batch 2 posture and request-login probes
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_share_grants_with_definer_resolver
+      description: Batch 3 posture; the resolver returns only a live grant for its exact (session, token) pair
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_login_requests
+      description: Batch 4 posture and sequence ACL
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_executor_policy_and_decision_log
+      description: Batch 5 posture, request SELECT+INSERT only on the decision log, append-only trigger
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: hosted_self_enroll_fails_closed_on_revocation_and_rate_limit_through_request_role
+      description: an org-wide self-enroll revocation and the rate limit are honored through the real request login (the unsigned reads used to fail open)
+      status: passing
+      file: crates/ah-rest-server/tests/draft_store_request_role_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_unserved_tenant_tables
+      description: Batch 6 posture; no serving principal holds any authority
+      status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables
+      description: Batch 7 posture
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_workspaces
+      description: Batch 8 posture; request SELECT plus UPDATE (team_id) only
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: test_workspace_list_and_move_run_in_the_signed_org_context_pg
+      description: Batch 8 platform port; another org's workspace or team is 404, and an unsigned request sees and updates nothing
+      status: passing
+      file: platform/crates/ah-platform-api/tests/team_integration.rs
+    - test_name: team_mutations_write_first_and_wait_for_a_concurrent_sqlite_writer
+      description: Batch 8b; every team-management mutation writes first and waits for a concurrent SQLite writer
+      status: passing
+      file: platform/crates/ah-platform-api/tests/team_management_integration.rs
+    - test_name: enroll_executor_for_team_accepts_only_the_orgs_own_executors
+      description: Batch 8c; a foreign or unknown executor id is a 404 that writes nothing
+      status: passing
+      file: platform/crates/ah-platform-api/tests/team_management_integration.rs
+    - test_name: rest_server_executor_share_runs_in_one_signed_org_transaction
+      description: Batch 8c; the share's allow row and its grant commit or roll back together, through the real hosted server
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_executor_features
+      description: Batch 8d posture; the gateway writes through its scoped policy
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_converges_the_executor_gateway_control_plane
+      description: Batch 11; exact gateway privileges, issued_svids forced on tenant, the presence definer
+      status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: real_hosted_gateway_claims_only_the_connection_orgs_command_for_a_shared_executor_id
+      description: Batch 11b; with two orgs holding the same executor id, each connection claims only its own org's command
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_resource_intents
+      description: Batch 12 posture on owner_org_id; NULL-owner rows match no org
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: migrator_forces_tenant_isolation_on_resource_branches
+      description: Batch 12b posture, the adoption rule, and the refused cross-org cascade delete
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: hosted_server_refuses_drifted_signed_request_tenant_relation
+      description: the product boot check refuses a drifted request-signed relation (one of the per-class boot-refusal tests in the same file)
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+
+*** Key Source Files
+    - crates/ah-migrate/src/lib.rs — =REQUEST_SIGNED_TENANT_TABLES=, =UNSERVED_TENANT_TABLES=, =SESSION_SUPERVISION_LEDGER_TABLES=, the per-table privilege constants, =converge_forced_tenant_isolation=, =converge_executor_gateway_control_plane=
+    - crates/ah-rest-server/src/dependencies.rs — the real-hosted boot posture checks
+    - crates/ah-migrate/tests/migration_pg.rs — =KNOWN_TENANT_RLS_GAPS=, =NO_REQUEST_ACCESS_TENANT_TABLES=, the guardrail
+    - platform/crates/ah-platform-api/src/schema/rls.sql — the platform registry's forced floor and schema-wide grants
+
+** M2: Vault storage split (Batch 9)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+   Target design:
+   [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md §Hosted vault storage]].
+
+*** Deliverables
+    - [ ] New append-only migrations (both backends) split =vault_objects=,
+      =vault_devices= and =vault_team_members= into user-scoped personal
+      relations and org-scoped shared relations (=org_id NOT NULL=). The team
+      directory key includes =org_id=. Existing rows migrate by owner kind.
+    - [ ] Platform =ah-vault-sync= signs every statement: the user scope for
+      personal relations, =begin_org_user_tx= for shared ones. Its membership
+      check and its audit writes move into the signed transaction.
+    - [ ] Registry entries (platform user scope; org scope in the platform
+      registry or =ah-migrate=), boot posture checks, and the three relations
+      removed from =KNOWN_TENANT_RLS_GAPS=.
+
+*** Verification
+    - test_name: vault_personal_and_org_relations_isolate_through_request_login_pg
+      description: user A cannot read or write user B's personal devices or objects; org B cannot read org A's shared objects or team directory; unsigned requests see nothing; the vault_* entries leave the known-gap list
+      status: pending
+
+** M3: instance_leases in the platform registry (Batch 10)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =LeaseStore= gains a tenant-scoped mode (the =CommandStore= model).
+      Platform orchestrator lease statements (provision, stop, start,
+      terminate) run under =begin_org_tx=.
+    - [ ] =instance_leases= is registered in the platform registry (and
+      =rls.sql=), with a named reconciler/worker policy for the cross-org
+      reaper.
+    - [ ] The org-deletion sweeper stops mapping a lease NotFound to success
+      (=org_deletion.rs=). A lease it cannot see is unconfirmed, never
+      terminated, so billable hosts cannot leak silently.
+    - [ ] =hosted_boot_pg= exact registry counts and the m0b exact lists are
+      updated; =instance_leases= leaves =KNOWN_TENANT_RLS_GAPS=.
+
+*** Verification
+    - test_name: instance_leases_forced_rls_through_the_request_login
+      description: signed org B can neither read nor retarget org A's lease; unsigned sees none; the m10/m13 orchestrator suites stay green; the sweeper reports a hidden lease as unconfirmed
+      status: pending
+
+** M4: org_deletion_jobs under an org policy with a worker-pool sweeper (Batch 13)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: medium
+   :END:
+
+   Target design:
+   [[file:../platform/specs/Platform-Commercial.md][Platform-Commercial.md §Organization deletion is a saga]].
+
+*** Deliverables
+    - [ ] Enqueue and status run in a transaction signed for the path's org;
+      =org_deletion_jobs= gets the standard forced tenant policy.
+    - [ ] The sweeper moves to the worker pool with a named worker-only
+      cross-org policy, registered in the platform worker registry. The
+      request login loses cross-org read and DELETE.
+    - [ ] Org deletion clears the org's =resource_branches= (and their intents
+      by cascade) before the org row; the owner foreign keys have no
+      =ON DELETE= action.
+    - [ ] =org_deletion_jobs= leaves =KNOWN_TENANT_RLS_GAPS=.
+
+*** Verification
+    - test_name: org_deletion_jobs_org_scoped_and_swept_by_worker_pg
+      description: org B cannot read or cancel org A's deletion job; status stays readable by the org after its other rows are purged; the worker sweeper completes a stranded job; the request pool cannot scan other orgs' jobs
+      status: pending
+
+** M5: Catalog-scan boot refusal and enforcement hardening (Batch 14)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3 M4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Platform boot assertion scans the catalog. A relation matching the
+      tenant-column predicate that is neither registered, product-converged
+      with a boot check, nor in a reviewed exemption with a declared scope
+      kind refuses boot. Inverse check: the request login holds no DML on an
+      unclassified relation. =KNOWN_TENANT_RLS_GAPS= becomes empty.
+    - [ ] Classify =auth_sessions.acting_org_id= (proposal: user-scoped).
+    - [ ] Review the request login's DML on the 32 untenanted relations
+      without RLS, =ah_schema_migrations= included, and on the platform
+      auth/identity family (=user_identities=, =passkey_credentials=,
+      =refresh_token_families=, =totp_secrets=, =recovery_codes=,
+      =auth_transactions=), which Platform-Threat-Model declares user-scoped
+      but which are unregistered. Each gets a declared scope or a revoke.
+    - [ ] The guardrail also checks the =ah_tenant_isolation= expression, not
+      only its presence.
+    - [ ] Product boot checks cover the =start_token_uses= posture, the
+      =policy_decision_log= append-only trigger, and column-only grants on
+      every product relation.
+    - [ ] Converge the =audit_events= sequence ACL against =acldefault('s', …)=
+      (sequence type), not ='S'=.
+    - [ ] Remove the gateway's reliance on planner folding of the PUBLIC tenant
+      predicate: either audited EXECUTE on =current_org_id()= for the gateway,
+      or =ah_tenant_isolation= scoped =TO= the signing roles.
+    - [ ] =FeedbackRequestStore::update= reads before it writes in one SQLite
+      transaction (a =SQLITE_BUSY= hazard); make it write-first.
+
+*** Verification
+    - test_name: hosted_boot_refuses_unregistered_tenant_column_table
+      description: a tenant-column table that nobody registered or exempted makes hosted boot refuse (tracked as the pending platform M14 entry of the same name)
+      status: pending
+
+** M6: Hosted executor inventory and presence keyed by org
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+   An attested executor id is the cloud instance id, which is not unique
+   across orgs. The remaining executor-id-only paths are filed as issues:
+   [[file:../issues/2026-09-30-executor-inventory-and-presence-are-keyed-by-executor-id-alone.md][keyed by executor id alone]]
+   and
+   [[file:../issues/2026-09-30-hosted-executor-inventory-endpoints-read-unsigned-and-fail-closed.md][unsigned inventory endpoints]].
+
+*** Deliverables
+    - [ ] Move the unsigned inventory endpoints into the signed org
+      transaction: =GET /executors?features==, =/executors/{id}=, =…/features=,
+      =/executor-features/by-name/*=, reannounce, the chat-install placement
+      info and the cross-agent directory.
+    - [ ] Key =ExecutorPresenceRegistry.connections= by =(executor_id, org_id)=.
+    - [ ] Org-qualify =ExecutorFeaturesStore::apply_health_diff=,
+      =get_feature_set_hash= and =list_for_executor= before they gain a
+      production caller.
+
+*** Verification
+    - test_name: hosted_executor_inventory_endpoints_read_in_the_signed_org_context
+      description: each inventory endpoint returns the calling org's executors through the real request login and never another org's same-id executor
+      status: pending
+
+** M7: Hosted resource-intent reaper
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+   The deployment-wide reconciler and reaper for the Task-Resource-Management
+   ledger run only in the local daemon. A hosted obligation left by a crashed
+   request is reconciled only when its org acts on it again.
+
+*** Deliverables
+    - [ ] A hosted reaper principal (a product worker child role) with a named
+      cross-org policy on =resource_intents= and =resource_branches=, plus a
+      boot posture check.
+
+*** Verification
+    - test_name: hosted_resource_intent_reaper_reconciles_abandoned_obligations_pg
+      description: an intent abandoned by a crashed hosted request is reaped by the worker principal, which cannot write outside the ledger
+      status: pending
+
+** M8: Owner decision on where access_epoch lives
+   :PROPERTIES:
+   :status: blocked
+   :depends_on:
+   :END:
+
+   Blocked on an owner design decision recorded in
+   [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md §3.4.1 "Open decision: where access_epoch lives"]].
+   The specs put the epoch on the principal (ECP =principal_entitlement=,
+   bumped by the SCIM barrier). The product pins a per-org epoch in
+   =org_executor_policies= that nothing writes. So removing a user revokes
+   nothing through the epoch.
+
+*** Deliverables
+    - [ ] Decide between the principal epoch, a written per-org epoch, or both;
+      then plan the implementation.
+
+*** Verification
+    - test_name: removed_member_denied_at_next_access_epoch
+      description: the Executor-Enrollment release gate — a user removed from the org at access_epoch e is denied at e+1 even holding a still-cached token
+      status: pending
+
+** M9: Test and migration follow-ups found during the program
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   These are filed as issues. Each one names the batch whose review found it.
+
+*** Deliverables
+    - [ ] [[file:../issues/2026-09-30-hosted-local-executor-loop-runs-byo-sessions-on-the-worker-pool.md][Local executor loop runs hosted BYO sessions on the request pool]]
+      (the O18 race)
+    - [ ] [[file:../issues/2026-09-30-admin-request-role-tests-leak-the-crypto-executor-membership-on-abort.md][Admin request-role tests: release-on-abort guard and resolver deadline]]
+    - [ ] [[file:../issues/2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load.md][Flaky sharing test under load]]
+    - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.md][20260926000001 PostgreSQL down migration fails on a converged database]]
+    - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]
+
+*** Verification
+    - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
+      description: stable under load once the local executor loop no longer picks up hosted BYO sessions (currently flakes on permission denied for event_append_log)
+      status: pending
