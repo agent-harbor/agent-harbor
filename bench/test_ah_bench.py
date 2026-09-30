@@ -1532,6 +1532,49 @@ class FailedRunArtifactTests(LoggedBenchTestCase):
             snapshot_mode="taken",
         )
 
+    def test_custom_script_vanilla_failure_saves_failed_artifacts(self) -> None:
+        completed = ah_bench.subprocess.CompletedProcess(
+            args=[], returncode=17, stdout=b"script stdout", stderr=b"boom: fatal error",
+        )
+        config = ah_bench.BenchConfig(
+            name="vanilla-worktree",
+            description="test",
+            fs_snapshots=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "workload.sh"
+            script.write_text("#!/usr/bin/env bash\nexit 17\n", encoding="utf-8")
+            with (
+                patch.object(ah_bench.subprocess, "run", return_value=completed),
+                patch.object(
+                    ah_bench, "create_vanilla_worktree", return_value=root / "wt",
+                ),
+                patch.object(ah_bench, "remove_vanilla_worktree", return_value=None),
+                patch.object(ah_bench, "save_failed_run_logs") as save_logs,
+            ):
+                result = ah_bench.run_custom_script(
+                    script,
+                    root,
+                    config,
+                    Path("/fake/ah"),
+                    root / "work",
+                    snapshot_mode="none",
+                )
+
+        self.log(
+            f"result={result!r}\n"
+            f"save_call={save_logs.call_args!r}"
+        )
+        self.assertEqual(result.exit_code, 17, self.failure_hint())
+        save_logs.assert_called_once_with(
+            root.name,
+            "vanilla",
+            "script stdout",
+            "boom: fatal error",
+            snapshot_mode="none",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
