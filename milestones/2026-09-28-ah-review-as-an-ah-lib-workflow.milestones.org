@@ -1,9 +1,21 @@
-#+TITLE: `ah review` as an ah-lib workflow — finishing the M8–M11 migration
+#+TITLE: `ah review` as an ah-lib Workflow Milestones
+
 * Document
-:PROPERTIES:
-:status: planned
-:related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
-:END:
+  :PROPERTIES:
+  :next_steps: M1 — a conformance harness both the Rust and the ah-lib review paths must satisfy.
+  :last_updated: 2026-09-28
+  :current_milestone: M1
+  :status: planned
+  :executive_summary: Finish the M8–M11 migration for =ah review=: its fan-out loop body still lives in Rust (=crates/ah-cli/src/review.rs=) while =ah research=, =ah spec=, =ah plan= and =ah implement= moved to overridable ah-lib TypeScript. M1 adds a conformance harness both paths must satisfy, M2 makes the review-fan-out loop the single implementation, M3 has the loop-mode matrix cover isolated review.
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: One implementation of the review fan-out: =ah review= runs the ah-lib review-fan-out loop that the loop-mode matrix already exercises, so a fix to one path can no longer be missing from the other, and projects can override how reviewers fan out, not only what they are told.
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
+  :END:
+
 M8–M11 of =ah-workflow-commands= moved the loop bodies of =ah research=, =ah spec=,
 =ah plan= and =ah implement= out of Rust into overridable ah-lib TypeScript.
 =ah review= was not in that scope and remains a ~8,900-line Rust loop body in
@@ -31,6 +43,8 @@ migrating the others applies unchanged, and one of them has now been paid for:
 The point of this plan is to remove the duplication, not merely to copy the missing
 step across. Porting =collectReviewerBranches= into Rust stops the data loss and is
 tracked separately as an immediate fix; it leaves two implementations of one shape.
+
+* Milestones
 
 ** M1: A conformance harness both paths must satisfy
    :PROPERTIES:
