@@ -1245,6 +1245,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "flate2",
+ "fleet-connect-e2e",
  "fs2",
  "futures-core",
  "futures-util",
