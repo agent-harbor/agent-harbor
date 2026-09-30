@@ -60,9 +60,20 @@ flags=(
 
 [[ "${NIX_IMPURE:-}" == 1 ]] && flags+=(--impure)
 
-if [[ -n "${IN_NIX_SHELL:-}" ]]; then
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+  if [[ -n "${NIX_SSL_CERT_FILE:-}" ]]; then
+    export SSL_CERT_FILE="${NIX_SSL_CERT_FILE}"
+  elif [[ -f "/etc/ssl/certs/ca-certificates.crt" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+  elif [[ -f "/etc/ssl/certs/ca-bundle.crt" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+  fi
+fi
+
+if [[ -n "${IN_NIX_SHELL:-}" ]] || [[ -n "${CI:-}" ]]; then
   export AH_DEV_MODE=1
-  if [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
+  if [[ -z "${CI:-}" ]] &&
+    [[ "${AH_NIX_ENV_REENTERED:-}" != 1 ]] &&
     [[ "$(uname -s)" == "Linux" ]] &&
     ! pkg-config --exists fontconfig freetype2 2>/dev/null; then
     exec env AH_NIX_ENV_REENTERED=1 IN_NIX_SHELL= \

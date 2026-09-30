@@ -50,6 +50,13 @@ fi
 
 # Isolate runtime state so this never collides with a real install / daemon.
 TEST_HOME="$(mktemp -d)"
+# On macOS, /tmp and /var are symlinks to /private/tmp and /private/var.
+# Resolve the physical path so SecureFileWriter's O_NOFOLLOW checks do not
+# fail with ENOTDIR on the root /tmp symlink.
+if [ -d "$TEST_HOME" ]; then
+  TEST_HOME="$(cd -P "$TEST_HOME" && pwd)"
+fi
+mkdir -p "${TEST_HOME}/Library/Logs"
 SOCKET_DIR="${TEST_HOME}/sockets"
 mkdir -p "${SOCKET_DIR}"
 STDOUT_FILE="$(mktemp)"

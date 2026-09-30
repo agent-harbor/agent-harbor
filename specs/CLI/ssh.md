@@ -29,6 +29,7 @@ OPTIONS
 ```
 
 BEHAVIOR:
+
 - **Default Mode**: Operates in-place on the target host filesystem without sandboxing.
 - **PTY Forwarding**: Allocates an interactive remote PTY by default, handling terminal resizing (SIGWINCH) and raw input passthrough.
 - **Recording**: Transparently multiplexes remote execution into the local session recorder.

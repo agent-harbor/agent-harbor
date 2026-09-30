@@ -30,6 +30,7 @@ OPTIONS
 ```
 
 EXIT CODES:
+
 - `0`: Onboarding completed successfully and configuration written.
 - `1`: User aborted setup or unrecoverable error during prerequisite verification.
 

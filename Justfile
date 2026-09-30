@@ -324,6 +324,11 @@ RUST_TEST_UNIT_EXCLUDES := "--exclude ah-command-trace-shim-static"
 # library modules, so Cargo's --lib target selector alone cannot distinguish
 # them from hermetic unit tests. These packages and test families must run in
 # capability-specific workflows; the generic PR gate makes no claim about them.
+# `agentharborfs`'s `modes::fuse::tests::integration::*` mount a real FUSE
+# filesystem through `agentharborfs-fuse-host`, which this gate deliberately
+# builds WITHOUT `--features fuse` (see `build-rust-unit-test-binaries`). On a
+# host where FUSE looks available they drove that FUSE-less host, which exits
+# at once, and each timed out after 30 s; fs-tests.yml covers FUSE mounts.
 RUST_TEST_UNIT_FILTER := \
   "not (" + \
   "package(acp-client-runs-scenario) " + \
@@ -331,6 +336,7 @@ RUST_TEST_UNIT_FILTER := \
   "| package(agentharborfs-backstore-macos) " + \
   "| package(agentharborfs-daemon-backstore-integration) " + \
   "| package(agentharborfs-e2e-tests) " + \
+  "| package(agentharborfs) & test(/^modes::fuse::tests::integration::/) " + \
   "| package(sandbox-core) " + \
   "| package(ah-agents) & test(/^acp_pool::tests::test_(create|get|multiple|remove)_sessions?$/) " + \
   "| package(ah-cli) & test(/cloud_coding::performance_tests::/) " + \

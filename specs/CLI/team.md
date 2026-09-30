@@ -9,6 +9,7 @@
 Commands for managing commercial platform organizations, team memberships, and third-party BYOS (Bring-Your-Own-Storage) grants.
 
 Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines invocation syntax, options, and terminal formatting. For role-based access control, tenant isolation, and cryptographic consent boundaries, see the authoritative domain specifications:
+
 - [Platform-Commercial.md](../Platform-Commercial.md)
 - [Organizational-Context.md](../Organizational-Context.md)
 
@@ -42,6 +43,7 @@ OPTIONS
 ```
 
 BEHAVIOR:
+
 - **Independent Revocation**: `ah grants revoke` immediately closes relay sockets and terminates in-flight tool calls without requiring cooperation from the third-party client.
 
 ---

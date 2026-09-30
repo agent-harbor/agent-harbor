@@ -24,8 +24,9 @@ on:
         required: false
         default: ''
     secrets:
-      ATTIC_TOKEN:
-        description: Attic pull/push token for the private Nix cache (setup-nix attic-token).
+      # Pull-only Attic token for the private Nix cache (setup-nix
+      # attic-token); the push token stays with the Nix CI publishers.
+      ATTIC_PULL_TOKEN:
         required: false
       CLOUDFLARE_API_TOKEN:
         required: true
@@ -60,7 +61,11 @@ on:
 jobs:
   deploy-site:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 10
+    # Warm persistent runners finish in 4-9 min; a cold ephemeral guest spends
+    # most of 10 min substituting the devshell in Setup Nix and was cancelled
+    # there (Deploy Docs site, twice on 2026-09-27). Wide margin per
+    # ci-workflow-standards.md "Choosing runs-on labels" step 5.
+    timeout-minutes: 30
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       pages-deployment-id: ${{ steps.deploy-site.outputs.pages-deployment-id }}
@@ -81,8 +86,8 @@ jobs:
       # checkout reads. Checkout then drops it (`persist-credentials: false`),
       # so the build steps never see it.
       #
-      # Every caller in deploy-sites.yml runs on `pull_request`, `workflow_run`
-      # or `workflow_dispatch`, never on `pull_request_target`. A fork PR
+      # Every caller in deploy-sites.yml runs on `pull_request`, `merge_group`,
+      # `workflow_run` or `workflow_dispatch`, never on `pull_request_target`. A fork PR
       # therefore runs without secrets and fails here, before any PR code
       # runs. Without this step it would fail later, at the Cloudflare deploy.
       - name: Generate token for internal submodules
@@ -108,7 +113,7 @@ jobs:
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
@@ -122,6 +127,15 @@ jobs:
           NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
           NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
         run: ${{ inputs.build_command }}
+
+      # Setup Nix exports the devshell's LD_LIBRARY_PATH job-wide; the
+      # runner's host Node (which runs the Wrangler action and every post-job
+      # step) then loads Nix GCC libraries built against a newer glibc than
+      # the Ubuntu ephemeral runners carry and dies ("GLIBC_2.38 not found").
+      # The build above is done, so clear it before any JavaScript action.
+      - name: Restore host loader environment for Actions runtime
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
 
       - name: Deploy ${{ inputs.label }} to Cloudflare Pages
         id: deploy-site
