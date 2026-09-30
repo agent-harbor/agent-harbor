@@ -116,6 +116,18 @@
         sha256 = "1bhcl1sb8y7x29iy40v2gs23jkw6hyhqc3a3wbcq559jzmfqh49y";
       };
 
+      # TLA+ Tools jar for the Agent Session Supervision formal model
+      # suite (crates/ah-session-supervision). Pinned to the exact
+      # release the model runner hash-verifies before use: keep the
+      # version and hash in sync with TLA2TOOLS_VERSION /
+      # TLA2TOOLS_SHA256 in
+      # crates/ah-session-supervision/src/model_check.rs. The pin is
+      # asserted by test_session_supervision_tlc_model_and_negative_controls.
+      tla2toolsJar = pkgs.fetchurl {
+        url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.2/tla2tools.jar";
+        hash = "sha256-+hhUPkTtWXSoW9LGDA3BZiCuEXaA6o5pPSaRmZ7ZCyI=";
+      };
+
       # Common packages for all systems
       commonPackages =
         computerUseRuntimes
@@ -141,6 +153,12 @@
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
           pkgs.cacert
+
+          # Headless JRE for the TLA+ model checker (TLC) run by the
+          # session-supervision TLC test. The pinned tools
+          # jar itself is `tla2toolsJar` above, exported as
+          # AH_TLA2TOOLS_JAR by the shell hook below.
+          pkgs.jre_headless
 
           # gosti (`vm-harness`) — the VM backend library the Rust
           # `GostiOrchestrator` binding drives. Its package also ships
@@ -736,6 +754,12 @@
         # Load Yarn plugins
         export YARN_PLUGINS="${yarnOutdated}"
         echo "Loaded yarn-outdated plugin from Nix: $YARN_PLUGINS"
+
+        # Pinned TLA+ Tools jar for the session-supervision formal
+        # model suite. Interpolating the fetchurl output keeps the jar
+        # in the shell closure; the model runner hash-verifies it
+        # against TLA2TOOLS_SHA256 before every run.
+        export AH_TLA2TOOLS_JAR="${tla2toolsJar}"
 
         echo "Agent harbor ${variant} loaded${
           if isDarwin then
