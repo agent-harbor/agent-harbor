@@ -17,5 +17,6 @@
 //! that Detours loads into arbitrary processes, where pulling in a
 //! dependency tree would be a liability.
 
+pub mod activation_policy;
 pub mod launcher_stub;
 pub mod pe_arch;

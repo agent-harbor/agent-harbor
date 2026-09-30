@@ -3030,6 +3030,18 @@
     "recognised",
     "normalisation",
     "unleased",
-    "centralised"
+    "centralised",
+    "ACCESSDENIED",
+    "chokepoint",
+    "CLSCTX",
+    "clsid",
+    "CLSIDs",
+    "cscript",
+    "DCOM",
+    "rpcss",
+    "schtasks",
+    "UILIMIT",
+    "Wbem",
+    "winmgmts"
   ]
 }
