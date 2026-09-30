@@ -612,6 +612,45 @@ parent can only pin a platform commit that is already published:
    re-run `just check-workspace-dep-alignment` and the
    `platform_submodule_api_surface` test, then commit and publish as above.
 
+#### When the two `agents` branches depend on each other
+
+The platform's `agents` branch and this repository's can depend on each other:
+a platform change may use a crate API that so far exists only on this
+repository's `agents`, while this repository's `agents` pins the platform's
+`agents` work. Neither promotion pull request can then pass against the other
+repository's `dev`. Promote the two together:
+
+1. **Use the same branch name in both repositories.** Create the platform's
+   `agents-to-dev-<date>` with the same find-or-create step, on the same day.
+2. **Stabilize them as a pair.** Pin this repository to the platform
+   stabilization tip, moving the gitlink, `flake.lock` and the identity
+   oracles together (below), so the pair is tested exactly as it will land.
+3. **Open the platform's promotion pull request first.** Platform CI tests a
+   pull request whose head is `agents-to-dev-*` against this repository's
+   branch of the same name when one exists (the `Resolve parent ref` steps in
+   `platform/.github/workflows/ci.yml`), instead of this repository's `dev`,
+   which lacks the other half of the change.
+4. **After it lands, pin its merge commit** on platform `dev`. Because the
+   input follows `ref=dev`, `nix flake update platform` resolves it. Re-run
+   the pin checks, push, and open this repository's promotion pull request.
+5. **After both land**, merge `dev` back into `agents` in both repositories.
+
+A platform stabilization tip is not the tip of platform `dev`, so `nix flake
+update platform` cannot lock it. Take the values from `nix flake prefetch
+--json github:agent-harbor/platform/<rev>` instead: copy `locked.rev`,
+`hash` (as `narHash`) and `locked.lastModified` into the `platform` node of
+`flake.lock`, and leave its `original` (`ref = dev`) alone. The identity
+oracles that move with every pin are `PLATFORM_REV`, `PLATFORM_NAR` and
+`PLATFORM_LAST_MODIFIED` in `tests/nix_flake_output_contract.py` and
+`tests/ah_migrate_reproducibility_contract.py`, `EXPECTED_PLATFORM_REV` and
+the locked identity in `tests/devops_modules_ci_contract.py`, and the
+reviewed commit, NAR and `lastModified` in
+`milestones/Org-Team.milestones.org`. Verify with
+`just test-nix-flake-output-contract`,
+`just test-ah-migrate-reproducibility-contract`,
+`just test-devops-modules-ci-contract`, `just check-workspace-dep-alignment`
+and the `platform_submodule_api_surface` test.
+
 Do not pin the parent to an unmerged branch commit: a squash or merge rewrites
 the SHA and you will have to redo it. And do not leave the submodule checked out
 on a feature branch when you commit the parent — the gitlink records whatever
