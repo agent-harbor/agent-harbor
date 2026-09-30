@@ -3092,7 +3092,16 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
     // different `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
     let work_root = std::path::PathBuf::from("/tmp/ah-zfs-clones")
         .join(format!("ra-cursor-{}", uuid::Uuid::new_v4().as_simple()));
-    std::fs::create_dir_all(&work_root)?;
+    // Name the path on failure: this root is shared with the ZFS-clone mount
+    // namespace, so a stale root-owned mount parent surfaces here as EPERM.
+    // (Seen 2026-09-28: a leaked branch-clone mount left /tmp/ah-zfs-clones
+    // root-owned and every RA-Cursor run died with a bare os error 13.)
+    std::fs::create_dir_all(&work_root).with_context(|| {
+        format!(
+            "create RA-Cursor work root {} (check for a stale root-owned /tmp/ah-zfs-clones mount parent)",
+            work_root.display()
+        )
+    })?;
     struct DirGuard(std::path::PathBuf);
     impl Drop for DirGuard {
         fn drop(&mut self) {
