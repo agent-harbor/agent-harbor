@@ -424,7 +424,49 @@ impl CostHarness {
         &self,
         probe: FixtureLifecycleProbe,
     ) -> Result<(), BenchmarkError> {
-        self.runtime()?.block_on(self.probe_fixture_lifecycle_async(probe))
+        self.prepare_probe(probe, self.deadlines())?.run()
+    }
+
+    /// Spawns (and, unless initialization itself is probed, initializes) the
+    /// children of one lifecycle probe without starting the probed operation.
+    ///
+    /// Setup RPCs and waits use `setup_deadline`; the probed operation run by
+    /// [`PreparedLifecycleProbe::run`] uses the plan's fixture deadlines. A
+    /// caller can therefore bound exactly the operation under test instead of
+    /// also charging it with process creation, which a loaded host can stretch
+    /// by seconds.
+    pub fn prepare_fixture_lifecycle_probe(
+        &self,
+        probe: FixtureLifecycleProbe,
+        setup_deadline: Duration,
+    ) -> Result<PreparedLifecycleProbe, BenchmarkError> {
+        self.prepare_probe(
+            probe,
+            LifecycleDeadlines {
+                rpc: setup_deadline,
+                process: setup_deadline,
+            },
+        )
+    }
+
+    fn prepare_probe(
+        &self,
+        probe: FixtureLifecycleProbe,
+        setup: LifecycleDeadlines,
+    ) -> Result<PreparedLifecycleProbe, BenchmarkError> {
+        // Build the payload before any child starts: a fixture that stalls
+        // right after initialization must not also wait for this allocation.
+        let payload = "x".repeat(*self.plan.item_sizes_bytes.iter().max().unwrap_or(&1));
+        let runtime = self.runtime()?;
+        let children = runtime.block_on(self.prepare_probe_children(probe, setup))?;
+        Ok(PreparedLifecycleProbe {
+            children,
+            runtime,
+            probe,
+            deadlines: self.deadlines(),
+            payload,
+            timeout: Duration::from_millis(self.plan.timeout_millis),
+        })
     }
 
     fn runtime(&self) -> Result<tokio::runtime::Runtime, BenchmarkError> {
@@ -460,7 +502,14 @@ impl CostHarness {
     }
 
     async fn fixture(&self) -> Result<FixtureClient, BenchmarkError> {
-        FixtureClient::spawn(&self.fixture, self.deadlines()).await
+        self.fixture_with(self.deadlines()).await
+    }
+
+    async fn fixture_with(
+        &self,
+        deadlines: LifecycleDeadlines,
+    ) -> Result<FixtureClient, BenchmarkError> {
+        FixtureClient::spawn(&self.fixture, deadlines).await
     }
 
     async fn measure_cold_spawn_and_handshake(&self) -> Result<Measurement, BenchmarkError> {
@@ -598,7 +647,7 @@ impl CostHarness {
     async fn measure_concurrent_sessions(&self) -> Result<Vec<Measurement>, BenchmarkError> {
         let mut measurements = Vec::with_capacity(self.plan.concurrent_session_counts.len());
         for &session_count in &self.plan.concurrent_session_counts {
-            let mut children = self.initialized_clients(session_count).await?;
+            let mut children = self.initialized_clients(session_count, self.deadlines()).await?;
             let mut samples = Vec::with_capacity(session_count * self.plan.samples);
             let payload = "x".repeat(64 * 1024);
             for _ in 0..self.plan.samples {
@@ -700,10 +749,11 @@ impl CostHarness {
     async fn initialized_clients(
         &self,
         count: usize,
+        deadlines: LifecycleDeadlines,
     ) -> Result<Vec<FixtureClient>, BenchmarkError> {
         let mut children = Vec::with_capacity(count);
         for _ in 0..count {
-            let mut child = match self.fixture().await {
+            let mut child = match self.fixture_with(deadlines).await {
                 Ok(child) => child,
                 Err(error) => return cleanup_clients_after_error(&mut children, error).await,
             };
@@ -716,83 +766,131 @@ impl CostHarness {
         Ok(children)
     }
 
-    async fn probe_fixture_lifecycle_async(
+    async fn prepare_probe_children(
         &self,
         probe: FixtureLifecycleProbe,
-    ) -> Result<(), BenchmarkError> {
-        if matches!(
-            probe,
-            FixtureLifecycleProbe::ConcurrentEvaluate | FixtureLifecycleProbe::ConcurrentShutdown
-        ) {
-            let count = self.plan.concurrent_session_counts[0];
-            let mut children = self.initialized_clients(count).await?;
-            if probe == FixtureLifecycleProbe::ConcurrentShutdown {
-                return shutdown_clients(&mut children).await;
-            }
-            let payload = "x".repeat(*self.plan.item_sizes_bytes.iter().max().unwrap_or(&1));
-            let results = join_all(children.iter_mut().map(|child| child.evaluate(&payload))).await;
-            if let Some(error) = results.into_iter().find_map(Result::err) {
-                return cleanup_clients_after_error(&mut children, error).await;
-            }
-            return shutdown_clients(&mut children).await;
-        }
-
-        let mut child = self.fixture().await?;
-        child.initialize().await?;
+        setup: LifecycleDeadlines,
+    ) -> Result<Vec<FixtureClient>, BenchmarkError> {
         match probe {
-            FixtureLifecycleProbe::Initialize => child.shutdown().await,
-            FixtureLifecycleProbe::Evaluate => {
-                let payload = "x".repeat(*self.plan.item_sizes_bytes.iter().max().unwrap_or(&1));
-                child.evaluate(&payload).await?;
-                child.shutdown().await
-            }
-            FixtureLifecycleProbe::Cancellation => {
-                child.defer_then_cancel().await?;
-                child.shutdown().await
-            }
-            FixtureLifecycleProbe::Shutdown => child.shutdown().await,
-            FixtureLifecycleProbe::CrashWait => child.crash_and_wait().await,
-            FixtureLifecycleProbe::ForceTerminate => {
-                let child_pid = child.child.id();
-                child.force_terminate().await.map_err(|cleanup| {
-                    BenchmarkError::FixtureCleanupFailed {
-                        operation: FixtureOperation::ShutdownWait,
-                        child_pid,
-                        primary: "explicit forced-termination probe".to_owned(),
-                        cleanup,
-                    }
-                })?;
-                if !fixture_is_fully_terminated(
-                    child.terminated,
-                    child.stdin.is_some(),
-                    child.stdout.is_some(),
-                ) {
-                    return Err(BenchmarkError::Protocol(
-                        "forced fixture termination did not close pipes and reap the child"
-                            .to_owned(),
-                    ));
-                }
-                Ok(())
-            }
-            FixtureLifecycleProbe::TimeoutResponse => {
-                let timed_out = child
-                    .request_expected_timeout(Duration::from_millis(self.plan.timeout_millis))
-                    .await?;
-                if timed_out {
-                    return child
-                        .cleanup_after_error(
-                            BenchmarkError::Protocol(
-                                "fixture unexpectedly timed out during the fast-response probe"
-                                    .to_owned(),
-                            ),
-                            FixtureOperation::TimeoutProbe,
-                        )
-                        .await;
-                }
-                child.shutdown().await
-            }
             FixtureLifecycleProbe::ConcurrentEvaluate
-            | FixtureLifecycleProbe::ConcurrentShutdown => unreachable!(),
+            | FixtureLifecycleProbe::ConcurrentShutdown => {
+                self.initialized_clients(self.plan.concurrent_session_counts[0], setup).await
+            }
+            // Initialization is itself the probed operation.
+            FixtureLifecycleProbe::Initialize => Ok(vec![self.fixture_with(setup).await?]),
+            _ => self.initialized_clients(1, setup).await,
+        }
+    }
+}
+
+/// Children of one fixture lifecycle probe, spawned and ready, whose probed
+/// operation has not started yet. Created by
+/// [`CostHarness::prepare_fixture_lifecycle_probe`].
+pub struct PreparedLifecycleProbe {
+    // Declared before `runtime`: an unrun probe drops, and so `kill_on_drop`
+    // kills, its children while their runtime still exists.
+    children: Vec<FixtureClient>,
+    runtime: tokio::runtime::Runtime,
+    probe: FixtureLifecycleProbe,
+    deadlines: LifecycleDeadlines,
+    payload: String,
+    timeout: Duration,
+}
+
+impl PreparedLifecycleProbe {
+    /// Runs the probed operation under the plan's fixture deadlines. Returns
+    /// only after every child exited or was killed and reaped, so the caller
+    /// observes the operation's deadline and cleanup, not process creation.
+    pub fn run(self) -> Result<(), BenchmarkError> {
+        let Self {
+            mut children,
+            runtime,
+            probe,
+            deadlines,
+            payload,
+            timeout,
+        } = self;
+        for child in &mut children {
+            child.deadlines = deadlines;
+        }
+        runtime.block_on(run_probe_operation(&mut children, probe, &payload, timeout))
+    }
+}
+
+async fn run_probe_operation(
+    children: &mut [FixtureClient],
+    probe: FixtureLifecycleProbe,
+    payload: &str,
+    timeout: Duration,
+) -> Result<(), BenchmarkError> {
+    if matches!(
+        probe,
+        FixtureLifecycleProbe::ConcurrentEvaluate | FixtureLifecycleProbe::ConcurrentShutdown
+    ) {
+        if probe == FixtureLifecycleProbe::ConcurrentShutdown {
+            return shutdown_clients(children).await;
+        }
+        let results = join_all(children.iter_mut().map(|child| child.evaluate(payload))).await;
+        if let Some(error) = results.into_iter().find_map(Result::err) {
+            return cleanup_clients_after_error(children, error).await;
+        }
+        return shutdown_clients(children).await;
+    }
+
+    let child = &mut children[0];
+    match probe {
+        FixtureLifecycleProbe::Initialize => {
+            child.initialize().await?;
+            child.shutdown().await
+        }
+        FixtureLifecycleProbe::Evaluate => {
+            child.evaluate(payload).await?;
+            child.shutdown().await
+        }
+        FixtureLifecycleProbe::Cancellation => {
+            child.defer_then_cancel().await?;
+            child.shutdown().await
+        }
+        FixtureLifecycleProbe::Shutdown => child.shutdown().await,
+        FixtureLifecycleProbe::CrashWait => child.crash_and_wait().await,
+        FixtureLifecycleProbe::ForceTerminate => {
+            let child_pid = child.child.id();
+            child.force_terminate().await.map_err(|cleanup| {
+                BenchmarkError::FixtureCleanupFailed {
+                    operation: FixtureOperation::ShutdownWait,
+                    child_pid,
+                    primary: "explicit forced-termination probe".to_owned(),
+                    cleanup,
+                }
+            })?;
+            if !fixture_is_fully_terminated(
+                child.terminated,
+                child.stdin.is_some(),
+                child.stdout.is_some(),
+            ) {
+                return Err(BenchmarkError::Protocol(
+                    "forced fixture termination did not close pipes and reap the child".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        FixtureLifecycleProbe::TimeoutResponse => {
+            let timed_out = child.request_expected_timeout(timeout).await?;
+            if timed_out {
+                return child
+                    .cleanup_after_error(
+                        BenchmarkError::Protocol(
+                            "fixture unexpectedly timed out during the fast-response probe"
+                                .to_owned(),
+                        ),
+                        FixtureOperation::TimeoutProbe,
+                    )
+                    .await;
+            }
+            child.shutdown().await
+        }
+        FixtureLifecycleProbe::ConcurrentEvaluate | FixtureLifecycleProbe::ConcurrentShutdown => {
+            unreachable!()
         }
     }
 }

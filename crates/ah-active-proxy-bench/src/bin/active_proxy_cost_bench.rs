@@ -5,7 +5,7 @@
 
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::OpenOptions,
     io::{self, Write},
     path::PathBuf,
@@ -13,7 +13,9 @@ use std::{
 };
 
 use ah_active_proxy_bench::benchmark::{display_os, sibling_fixture_path};
-use ah_active_proxy_bench::{BenchmarkPlan, CostHarness, FixtureCommand};
+use ah_active_proxy_bench::{
+    COST_BENCH_USAGE, CostBenchCommand, CostHarness, FixtureCommand, parse_cost_bench_arguments,
+};
 
 fn main() {
     if let Err(error) = run() {
@@ -26,44 +28,17 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let arguments = env::args_os().skip(1).collect::<Vec<_>>();
-    let mut plan = BenchmarkPlan::baseline();
-    let mut fixture = None;
-    let mut output = None;
-    let mut index = 0;
-
-    while index < arguments.len() {
-        match arguments[index].to_string_lossy().as_ref() {
-            "--quick" => plan = BenchmarkPlan::smoke(),
-            "--samples" => {
-                let value = take_value(&arguments, &mut index, "--samples")?;
-                plan.samples = value
-                    .to_string_lossy()
-                    .parse()
-                    .map_err(|_| "--samples must be a positive integer")?;
-            }
-            "--fixture" => {
-                fixture = Some(PathBuf::from(take_value(
-                    &arguments,
-                    &mut index,
-                    "--fixture",
-                )?));
-            }
-            "--output" => {
-                output = Some(PathBuf::from(take_value(
-                    &arguments, &mut index, "--output",
-                )?));
-            }
-            "--help" | "-h" => {
-                writeln!(
-                    io::stdout().lock(),
-                    "Usage: active-proxy-cost-bench [--quick] [--samples N] [--fixture PATH] [--output PATH]"
-                )?;
-                return Ok(());
-            }
-            unknown => return Err(format!("unknown argument: {unknown}").into()),
+    let (plan, fixture, output) = match parse_cost_bench_arguments(&arguments)? {
+        CostBenchCommand::Help => {
+            writeln!(io::stdout().lock(), "{COST_BENCH_USAGE}")?;
+            return Ok(());
         }
-        index = index.checked_add(1).ok_or("argument index overflow")?;
-    }
+        CostBenchCommand::Run {
+            plan,
+            fixture,
+            output,
+        } => (plan, fixture, output),
+    };
 
     plan.validate()?;
     let current_executable = env::current_exe()?;
@@ -96,18 +71,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     file.sync_all()?;
     writeln!(io::stdout().lock(), "{}", output.display())?;
     Ok(())
-}
-
-fn take_value(
-    arguments: &[OsString],
-    index: &mut usize,
-    option: &str,
-) -> Result<OsString, Box<dyn std::error::Error>> {
-    *index = index.checked_add(1).ok_or("argument index overflow")?;
-    arguments
-        .get(*index)
-        .cloned()
-        .ok_or_else(|| format!("{option} requires a value").into())
 }
 
 fn default_output_path() -> PathBuf {

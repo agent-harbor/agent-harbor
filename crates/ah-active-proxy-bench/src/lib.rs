@@ -10,6 +10,7 @@
 
 pub mod architecture;
 pub mod benchmark;
+pub mod cli;
 
 pub use architecture::{
     ArchitectureContract, ArchitectureError, InvocationGranularity, ProcessTrust, ResponseDataPath,
@@ -18,5 +19,8 @@ pub use architecture::{
 pub use benchmark::{
     BenchmarkError, BenchmarkPlan, BenchmarkReport, CostHarness, Distribution, FixtureCommand,
     FixtureLifecycleProbe, FixtureOperation, Measurement, MeasurementKind, PlatformIdentity,
-    ReleaseBudget,
+    PreparedLifecycleProbe, ReleaseBudget,
+};
+pub use cli::{
+    COST_BENCH_USAGE, CostBenchArgumentError, CostBenchCommand, parse_cost_bench_arguments,
 };

@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite.
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite.
   :last_updated: 2026-09-30
   :current_milestone: M0
-  :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On native Windows at dev 179774230 the package passes 25/25 with 0 skipped, and the M0 mutation gate passes: 251 mutants, 222 caught, 0 missed, 0 timed out, 29 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the macOS =assert_recorded_children_reaped= liveness fix is open.
+  :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
   :END:
 
 * Introduction
@@ -90,23 +90,23 @@
     - test_name: test_active_proxy_architecture_contract_is_self_consistent
       description: The ADR, public spec, transport choice, lifecycle, trust boundary, and fallback semantics describe one non-conflicting v1 architecture.
       file: crates/ah-active-proxy-bench/tests/m0_acceptance.rs
-      status: passed 2026-09-29; dev 179774230 plus ported harness, native Windows, package 25/25, 0 skipped
+      status: passed 2026-09-30; ported harness plus load-robust timing fix, native Windows, package 26/26 in 16/16 loaded runs (6 with the final test file), 0 skipped
     - test_name: verify_active_proxy_subprocess_cost_baseline
       description: The benchmark records cold and warm costs, payload sizes, chain depths, concurrency, platform identity, and percentile distributions without reducing results to network-latency assumptions.
       file: crates/ah-active-proxy-bench/tests/m0_acceptance.rs
-      status: passed 2026-09-29; dev 179774230 plus ported harness, native Windows, package 25/25, 0 skipped
+      status: passed 2026-09-30; ported harness plus load-robust timing fix, native Windows, package 26/26 in 16/16 loaded runs (6 with the final test file), 0 skipped
     - test_name: test_active_proxy_invokes_only_complete_logical_items
       description: The architecture test rejects any proposed per-token, per-delta, or per-frame plugin invocation path.
       file: crates/ah-active-proxy-bench/tests/m0_acceptance.rs
-      status: passed 2026-09-29; dev 179774230 plus ported harness, native Windows, package 25/25, 0 skipped
+      status: passed 2026-09-30; ported harness plus load-robust timing fix, native Windows, package 26/26 in 16/16 loaded runs (6 with the final test file), 0 skipped
     - test_name: retained_active_proxy_m0_cost_evidence_matches_contract
       description: The checked-in create-only M0 report deserializes through the frozen schema and retains the exact baseline dimensions, lifecycle deadlines, platform identity, semantic outcomes, sample counts, and cited 64-KiB warm distribution.
       file: crates/ah-active-proxy-bench/tests/m0_acceptance.rs
-      status: passed 2026-09-29; dev 179774230 plus ported harness, native Windows, package 25/25, 0 skipped
+      status: passed 2026-09-30; ported harness plus load-robust timing fix, native Windows, package 26/26 in 16/16 loaded runs (6 with the final test file), 0 skipped
     - test_name: just test-active-proxy-m0-mutations
       description: Every viable semantic mutant in the M0 Rust source scope is killed; compiler-invalid mutants are enumerated and reviewed rather than hidden or treated as surviving behavior.
       file: Justfile
-      status: passed 2026-09-29; native Windows, 251 mutants, 222 caught, 0 missed, 0 timed out, 29 unviable
+      status: passed 2026-09-30; native Windows, 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable
 
 *** Implementation Notes — Codex direct-profile independent acceptance, 2026-09-11
     - Distinct review accepts only this bounded prerequisite. Fourteen finite
@@ -7150,12 +7150,179 @@
       gate (3/8) could not start because its unmutated baseline failed the
       same wall-clock bound twice on this host.
 
+*** Implementation Notes — M0 load-robust timing fix, 2026-09-30
+    - Root cause. Every load failure was a wall-clock bound that also timed
+      work it does not claim to bound. =run_deadline_regression= started its
+      2 s clock before =probe_fixture_lifecycle=, which spawns one or three
+      fixtures and initializes them under the 125 ms probe deadline before
+      the stalled operation starts. On a loaded host that setup alone took up to
+      6.6 s. The CLI test's 15 s bound covered two full =--quick= benchmark
+      runs, whose duration scales with process creation. Neither bound
+      measured the deadline under test.
+    - Harness (=benchmark.rs=).
+      =CostHarness::prepare_fixture_lifecycle_probe(probe, setup_deadline)=
+      spawns the probe's children, and initializes them unless initialization
+      is the probed operation, using its own setup deadline.
+      =PreparedLifecycleProbe::run= then runs only the probed operation under
+      the plan's deadlines. =probe_fixture_lifecycle= keeps its behaviour as
+      prepare-plus-run. The fixture's stall sites now go through =stall()=,
+      which writes =<pid>.resumed= to the PID directory after the stall ends.
+    - Deadline regressions (=m0_acceptance.rs=). The clock now brackets only
+      =prepared.run()=, and setup has a 30 s liveness bound. The 2 s bound is
+      gone. It is replaced by assertions that do not depend on host speed:
+      - the error is =FixtureDeadlineExceeded= for the exact operation, with
+        the exact configured timeout: 125 ms for RPCs, and 1000 ms for the
+        shutdown and crash waits. Previously either value was accepted.
+      - =elapsed >= timeout=. This is an exact lower bound: the clock starts
+        before Tokio arms the deadline, and Tokio never fires early.
+        Previously the floor was 75 ms.
+      - every child is reaped;
+      - an ordering oracle: no child wrote a =.resumed= marker. The fixture
+        stalls for 10 s, 80x the RPC deadline and 10x the process deadline.
+        A harness that does not enforce its deadline waits the stall out and
+        fails by assertion, not by a harness timeout.
+      =run_successful_lifecycle_probe= tests no deadline, only its outcome, so
+      its 25 ms, 250 ms and 1000 ms deadlines became 30 s.
+    - CLI. Argument parsing moved to the library
+      (=cli::parse_cost_bench_arguments=). A lib unit test,
+      =cost_cli_arguments_select_exactly_the_requested_plan=, asserts the
+      exact plan, fixture and output for 10 accepted and 7 rejected argument
+      vectors. It runs before the integration tests. The CLI test now runs
+      =--quick --samples 1= and asserts =report.plan= and the per-measurement
+      sample counts. Its 15 s bound is replaced by a 120 s liveness guard. The
+      scripted-fixture guard went from 5 s to 120 s as well; it is not a
+      latency claim.
+    - Windows reap check. =assert_recorded_children_reaped= now matches the
+      image name as well as the PID. During the gate, a loaded host gave a
+      reaped fixture's PID to an unrelated process (=cmd.exe=, =bash.exe=,
+      =gcc.exe=, =sleep.exe=, =vccexe.exe=; for example =cmd.exe= PID 89672).
+      Ten mutants that have nothing to do with reaping were "caught" that
+      way. A live/exited control confirmed the new row format:
+      =tasklist= shows ="active-proxy-bench-fixture.exe","<pid>",= while the
+      fixture lives, and nothing after it exits. The Linux =/proc/<pid>=
+      branch has the same theoretical PID-reuse exposure; it is not changed
+      here.
+    - Runner. The whole-package test deadline went from 120 s to 480 s. The
+      loaded unmutated package took 36-138 s under nextest and 133 s as the
+      cargo-mutants baseline, and one direct run took 233 s, so 120 s would
+      time out that baseline. A timeout remains a gate failure.
+    - Package: 26 tests (a new CLI argument test was added).
+    - Proof mutants, applied by hand, run with =--no-fail-fast=, restored in
+      the same step and verified by SHA-256
+      (=cli.rs= d0234fed…, =benchmark.rs= bc023d64…):
+      | Mutant | Result |
+      | =cli.rs= =while index < len= to =\=\== | 24/26; =cost_cli_arguments_select_exactly_the_requested_plan= fails its equality assertion in 0.10 s |
+      | =cli.rs= =while index < len= to =>= | 24/26; the same assertion, 0.11 s |
+      | all three fixture deadlines set to =Duration::MAX= | 9/9 deadline tests fail "stalled fixture unexpectedly completed its lifecycle probe" in 10.5-33.6 s |
+      | cleanup waits for the stalled child before killing it | 9/9 deadline tests fail "a fixture outlived its stall" in 10.7-32.2 s |
+      With both CLI mutants, the CLI integration test also ran the full
+      baseline plan until its 120 s liveness guard. That is expected, and it
+      is not the kill: the in-process assertion is. The unmutated deadline
+      subset passed 10/10 as a control.
+    - Robustness under load, on a native Windows host shared with unrelated
+      work. Across 1,076 samples during the package runs, CPU averaged 38.9%
+      (maximum 100%) and the processor queue averaged 10.
+      =just test-rust-package-focused ah-active-proxy-bench --no-fail-fast
+      --retries 0= passed 26/26 in 10 of 10 runs; nextest took 137.5, 137.6,
+      105.5, 71.7, 127.1, 117.0, 63.1, 65.0, 43.8 and 36.3 s. The runs used
+      =AH_TEST_MIN_FREE_DISK_GB=10= because =M:= then had 15.5 GiB free.
+      =reports_concurrent_shutdown= passed 30 of 30 isolated runs. Its setup
+      took 34 ms to 3.39 s, and its timed operation 408-426 ms: three
+      sequential 125 ms deadlines plus kills.
+      Those runs predate the Windows reap-check fix below. With the final
+      test file, 3 more recipe runs passed 26/26 (nextest 21.8, 30.8 and
+      20.0 s) and 10 more =reports_concurrent_shutdown= runs passed 10/10,
+      while CPU averaged 86% (maximum 100%, 67 samples).
+    - Mutation gate: =just test-active-proxy-m0-mutations= passed, taking
+      3 h 18 min under a mean CPU load of 39% (maximum 98%). cargo-mutants
+      27.1.0 found 261 mutants: 227 caught, 0 missed, 0 timed out, 34
+      unviable. The unmutated baseline took 22 s to build and 133 s to test,
+      and every source digest was restored. Log:
+      =target/test-logs/active-proxy-mutations/m0-20260930T122449Z-79748-1790771089527746600.log=,
+      archived with =mutants.out= at =M:/ap-m0-closeout/gate-interrupted-20260930/=.
+      That run completed; the directory name reflects a false report that it
+      had been interrupted.
+      Classification of the first failing test for each caught mutant:
+      - 215 were killed by a semantic assertion, or by a deterministic
+        panic or abort (an index out of bounds; =baseline()= recursing into
+        =Default=);
+      - 2 by the stall-marker ordering oracle: =prepare_probe_children='s
+        =Initialize= arm deleted, and =force_terminate= replaced by =Ok(())=;
+      - 10 were the false PID-reuse kills described above. The author first
+        counted 7; the review found three more in the same classification:
+        =architecture.rs:196:5= (=validate_normative_documents= to =Ok(())=)
+        and both =architecture.rs:244:5= (=normalize_document_whitespace=)
+        mutants.
+      No kill came from a wall-clock upper bound or the liveness guard.
+      After the image-name fix those seven were re-run alone, with the
+      gate's options and =--fail-fast=: 7 caught, 0 missed, and every source
+      digest was restored. Each is now killed first by the assertion that
+      targets it: the fixture line bound, =default_evidence_path=, the
+      architecture contract (twice), and the retained-report plan and
+      distribution (three times). Log:
+      =target/test-logs/active-proxy-mutations/m0-20260930T164856Z-47140-1790786936461696800.log=
+      and =M:/ap-m0-closeout/mut-rerun7/=. The full gate was not repeated
+      after the fix. The fix changes one test assertion, and it can alter
+      only the kills whose first failure was that assertion: exactly the
+      ten above. The author's re-run covered seven of them; the review
+      re-ran all ten (see the review note below).
+    - The 26 previously timing-only mutants. The two
+      =active_proxy_cost_bench.rs:34:17= mutants are now =cli.rs:63:17=, and
+      both are killed by the in-process CLI assertion. 21 of the others are
+      killed first by a semantic assertion, including the
+      architecture-contract, fixture-bounds, cost-report and
+      forced-termination assertions. The old =force_terminate= mutant is
+      caught by the stall-marker oracle. The last 3 (fixture =281:14=,
+      =architecture.rs:225:12= and =default_output_path=) are among the
+      ten PID-reuse kills above.
+    - Adversarial review, 2026-09-30, on the final sources (SHA-256
+      =benchmark.rs= bc023d64…, =m0_acceptance.rs= 5c052e8b…, =cli.rs=
+      d0234fed…), native Windows, CPU mean 82% (maximum 100%) during the
+      mutants and 73% (maximum 95%) during the package runs:
+      - Mutation sample through the gate runner's options and =--fail-fast=:
+        all ten PID-reuse kills, 11 random mutants across the five source
+        files, and three in the new prepared-probe code (the =Initialize=
+        arm, =force_terminate= to =Ok(())=, =PreparedLifecycleProbe::run= to
+        =Ok(())=). 24 caught, 0 missed, 0 timed out; every source digest was
+        restored. First kills: 22 by a semantic assertion, 2 by the
+        stall-marker oracle, none by the reap check, a wall-clock bound or
+        a liveness guard. The ten PID-reuse mutants are now killed first by
+        the architecture-contract, retained-report, fixture-bound and
+        default-path assertions.
+      - Hand mutants on the 9 deadline regressions, restored and verified by
+        SHA-256 (unmutated control 9/9 pass): cleanup waits for the stalled
+        child before killing it, 9/9 fail "a fixture outlived its stall";
+        the kill skipped, 9/9 fail with =FixtureCleanupFailed= instead of a
+        typed deadline; children leaked alive (no kill, no =kill_on_drop=),
+        9/9 fail, the crash-wait and shutdown-exit cases on the Windows reap
+        check. That last one is the positive control for the image-name
+        match: =tasklist /FO CSV= prints the untruncated
+        ="active-proxy-bench-fixture.exe"= name, which the table format cuts
+        to 25 characters.
+      - Known relaxation: a 3 s delay inserted before cleanup survives (9/9
+        pass). The removed 2 s bound caught it. The effective upper bound on
+        deadline-plus-cleanup is now the 10 s stall, so only a cleanup
+        slowdown beyond about 10 s fails. That is the price of dropping a
+        load-sensitive bound; the reported timeout is still checked exactly.
+      - =just test-rust-package-focused ah-active-proxy-bench --no-fail-fast
+        --retries 0= passed 26/26 three times (nextest 27.4, 23.4, 22.2 s).
+
 *** Outstanding Tasks
     - [ ] Make =assert_recorded_children_reaped= in the M0 acceptance suite
       meaningfully verify child liveness on supported macOS too. Its current
       non-Linux/non-Windows branch merely counts PID files. Add a positive live
       process control and semantic mutation evidence for the macOS assertion;
       keep this separate from the QEMU descendant-cleanup regression.
+      In the same function, harden the Linux branch against PID reuse as the
+      Windows branch was on 2026-09-30. It fails if =/proc/<pid>= exists at
+      all, so a recycled PID held by an unrelated process is a false kill.
+      Linux allocates PIDs sequentially and reuses one only after wrapping
+      =pid_max=, so this needs a wrap inside the few milliseconds between the
+      reap and the check: theoretical, never observed. Compare the command
+      name in =/proc/<pid>/stat= (15-byte truncated =active-proxy-be=), not
+      =/proc/<pid>/exe= or =cmdline=: both are unreadable or empty for a
+      zombie, so they would pass an unreaped child. Verify on native Linux
+      with a live-fixture control and a leak mutant.
     - Moved to M14 per =specs/Active-Proxy.md= §M0 cost budgets: produce and
       commit create-only macOS arm64 cost evidence (see M14 Outstanding Tasks).
     - Moved to M14 per =specs/Active-Proxy.md= §M0 cost budgets: settle Linux

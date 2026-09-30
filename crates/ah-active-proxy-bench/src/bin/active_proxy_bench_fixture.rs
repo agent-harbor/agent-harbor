@@ -74,7 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         if initialized && config.mode == FixtureMode::StopReadingAfterInitialize {
-            thread::sleep(config.stall);
+            stall(&config)?;
         }
         let Some(line) = read_bounded_request_line(&mut reader, MAX_FIXTURE_LINE_BYTES)? else {
             return Ok(());
@@ -95,7 +95,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "initialize" => {
                 initialized = true;
                 if config.mode == FixtureMode::HangInitialize {
-                    thread::sleep(config.stall);
+                    stall(&config)?;
                 }
                 if config.mode == FixtureMode::OversizedInitializeResponse {
                     // Used only by the harness's defensive-read regression.
@@ -110,7 +110,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "item/evaluate" if initialized => {
                 if config.mode == FixtureMode::HangEvaluate {
-                    thread::sleep(config.stall);
+                    stall(&config)?;
                 }
                 if params["defer"].as_bool() == Some(true) {
                     deferred.insert(id);
@@ -136,7 +136,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "item/cancel" if initialized => {
                 if config.mode == FixtureMode::HangCancel {
-                    thread::sleep(config.stall);
+                    stall(&config)?;
                 }
                 let request_id =
                     params["requestId"].as_u64().ok_or("item/cancel requires requestId")?;
@@ -155,18 +155,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "test/crash" if initialized => {
                 if config.mode == FixtureMode::HangCrashExit {
-                    thread::sleep(config.stall);
+                    stall(&config)?;
                 }
                 writer.flush()?;
                 std::process::exit(86);
             }
             "shutdown" if initialized => {
                 if config.mode == FixtureMode::HangShutdown {
-                    thread::sleep(config.stall);
+                    stall(&config)?;
                 }
                 respond(&mut writer, id, json!({ "accepted": true }))?;
                 if config.mode == FixtureMode::HangShutdownExit {
-                    thread::sleep(config.stall);
+                    stall(&config)?;
                 }
                 return Ok(());
             }
@@ -178,6 +178,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             )?,
         }
     }
+}
+
+/// Blocks for the configured stall, then records that this process resumed.
+///
+/// A harness that enforces its fixture deadlines kills the process while it
+/// is still stalled, so no marker is ever written. The acceptance suite
+/// asserts that ordering instead of a wall-clock latency: a present marker
+/// proves the harness waited out the stall rather than abandoning the stalled
+/// operation at its deadline.
+fn stall(config: &FixtureConfig) -> io::Result<()> {
+    thread::sleep(config.stall);
+    if let Some(directory) = &config.pid_directory {
+        fs::write(
+            directory.join(format!("{}.resumed", std::process::id())),
+            std::process::id().to_string(),
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_config() -> Result<FixtureConfig, Box<dyn std::error::Error>> {

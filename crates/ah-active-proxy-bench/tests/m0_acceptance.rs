@@ -27,6 +27,34 @@ const RETAINED_M0_BASELINE: &[u8] = include_bytes!(
     "../../../specs/evidence/active-proxy/m0/windows-x86_64-native-2026-08-27-final-review.json"
 );
 
+/// Deadlines configured for the operation under test in the deadline
+/// regressions: every fixture RPC, and every graceful/crash/forced exit wait.
+const PROBE_RPC_DEADLINE_MILLIS: u64 = 125;
+const PROBE_PROCESS_DEADLINE_MILLIS: u64 = 1_000;
+/// How long a deadline-regression fixture blocks in its stalled operation
+/// before it resumes and writes a `<pid>.resumed` marker. A harness that
+/// enforces its deadlines kills the child long before this; a harness that
+/// does not waits it out, and the marker then fails the test by assertion.
+/// It is 80x the RPC deadline and 10x the process deadline, so only a harness
+/// thread starved for about 9 s could lose that ordering. On a disabled-deadline
+/// regression it also bounds each stalled wait instead of orphaning a sleeper.
+const FIXTURE_STALL_MILLIS: u64 = 10_000;
+/// Liveness bound for spawning and initializing a probe's children before the
+/// probed operation starts. Process creation is not what the regressions
+/// measure, and a loaded Windows host was seen taking 4 s to spawn a trivial
+/// executable, so setup gets its own generous bound instead of the probe's.
+const PROBE_SETUP_DEADLINE: Duration = Duration::from_secs(30);
+/// Liveness guard for one child process run by this suite (the cost CLI or a
+/// scripted fixture). It is not a latency claim: each test asserts its
+/// semantic outcome, and the CLI's argument handling is asserted in-process by
+/// `cli::tests::cost_cli_arguments_select_exactly_the_requested_plan`. The
+/// guard only turns a hung child into a failure that retains its captured
+/// output. A `--quick --samples 1` CLI run creates 12 processes (itself and 11
+/// fixtures), so its duration scales with process-creation cost: about 24 s
+/// on the loaded Windows review host, where one spawn and handshake took up
+/// to 2-4 s. The guard is 5x that, so it fires only on a hang.
+const CHILD_LIVENESS_GUARD: Duration = Duration::from_secs(120);
+
 #[test]
 fn test_active_proxy_architecture_contract_is_self_consistent() {
     run_logged(
@@ -493,6 +521,8 @@ fn active_proxy_cost_cli_preserves_create_only_evidence() {
             let output_text = output_path.to_str().ok_or("artifact path is not valid Unicode")?;
             let arguments = [
                 "--quick",
+                "--samples",
+                "1",
                 "--fixture",
                 env!("CARGO_BIN_EXE_active-proxy-bench-fixture"),
                 "--output",
@@ -500,7 +530,7 @@ fn active_proxy_cost_cli_preserves_create_only_evidence() {
             ];
             let first = run_command_bounded(
                 Command::new(env!("CARGO_BIN_EXE_active-proxy-cost-bench")).args(arguments),
-                Duration::from_secs(15),
+                CHILD_LIVENESS_GUARD,
             )?;
             writeln!(
                 log,
@@ -517,10 +547,24 @@ fn active_proxy_cost_cli_preserves_create_only_evidence() {
                 report.release_budget_measurement().is_some(),
                 "CLI report omitted release-budget measurement",
             )?;
+            // End to end, the binary measured exactly the parsed plan: the
+            // smoke dimensions with the one requested sample.
+            let mut requested_plan = BenchmarkPlan::smoke();
+            requested_plan.samples = 1;
+            ensure(
+                report.plan == requested_plan,
+                "CLI report did not measure the requested --quick --samples 1 plan",
+            )?;
+            ensure(
+                report.measurements.iter().all(|measurement| {
+                    measurement.distribution.samples == measurement.concurrent_sessions.unwrap_or(1)
+                }),
+                "CLI report sample counts do not match the requested single sample",
+            )?;
 
             let second = run_command_bounded(
                 Command::new(env!("CARGO_BIN_EXE_active-proxy-cost-bench")).args(arguments),
-                Duration::from_secs(15),
+                CHILD_LIVENESS_GUARD,
             )?;
             writeln!(
                 log,
@@ -807,9 +851,14 @@ fn run_successful_lifecycle_probe(
         let mut plan = BenchmarkPlan::smoke();
         plan.samples = 1;
         plan.concurrent_session_counts = vec![1];
-        plan.fixture_rpc_timeout_millis = 250;
-        plan.fixture_process_timeout_millis = 1_000;
-        plan.timeout_millis = 25;
+        // No deadline is under test here. Each probe asserts an outcome: the
+        // forced termination closed the pipes and reaped the child, or a reply
+        // that arrived before the deadline was not classified as a timeout.
+        // Generous deadlines keep that outcome independent of host load; a
+        // harness that ignored the reply would still report a timeout and fail.
+        plan.fixture_rpc_timeout_millis = 30_000;
+        plan.fixture_process_timeout_millis = 30_000;
+        plan.timeout_millis = 30_000;
         let mut fixture = FixtureCommand::new(env!("CARGO_BIN_EXE_active-proxy-bench-fixture"));
         for argument in fixture_arguments {
             fixture = fixture.with_argument(argument);
@@ -844,35 +893,47 @@ fn run_deadline_regression(
         }];
         plan.ordered_chain_depths = vec![1];
         plan.concurrent_session_counts = vec![3];
-        plan.fixture_rpc_timeout_millis = 125;
-        plan.fixture_process_timeout_millis = 1_000;
+        plan.fixture_rpc_timeout_millis = PROBE_RPC_DEADLINE_MILLIS;
+        plan.fixture_process_timeout_millis = PROBE_PROCESS_DEADLINE_MILLIS;
         plan.timeout_millis = 25;
+        let expected_timeout_millis = match expected_operation {
+            FixtureOperation::ShutdownWait | FixtureOperation::CrashWait => {
+                PROBE_PROCESS_DEADLINE_MILLIS
+            }
+            _ => PROBE_RPC_DEADLINE_MILLIS,
+        };
         let fixture = FixtureCommand::new(env!("CARGO_BIN_EXE_active-proxy-bench-fixture"))
             .with_argument(fixture_mode)
-            // If the harness regresses, the fixture resumes after four seconds
-            // instead of orphaning a permanent sleeper in the test runner.
             .with_argument("--stall-millis")
-            .with_argument("4000")
+            .with_argument(FIXTURE_STALL_MILLIS.to_string())
             .with_argument("--pid-directory")
             .with_argument(pid_directory.as_os_str());
+
+        // Spawning and initializing the children is setup, not the operation
+        // under test, so it stays outside the timed region.
+        let setup_started = Instant::now();
+        let prepared = CostHarness::new(fixture, plan)?
+            .prepare_fixture_lifecycle_probe(probe, PROBE_SETUP_DEADLINE)?;
+        let setup_elapsed = setup_started.elapsed();
         let started = Instant::now();
-        let error = CostHarness::new(fixture, plan)?
-            .probe_fixture_lifecycle(probe)
-            .expect_err("stalled fixture unexpectedly completed its lifecycle probe");
+        let outcome = prepared.run();
         let elapsed = started.elapsed();
-        writeln!(log, "error={error:#}\nelapsed={elapsed:?}")?;
-        match error {
-            BenchmarkError::FixtureDeadlineExceeded {
+        writeln!(
+            log,
+            "setup_elapsed={setup_elapsed:?}\noutcome={outcome:?}\nelapsed={elapsed:?}"
+        )?;
+        match outcome {
+            Err(BenchmarkError::FixtureDeadlineExceeded {
                 operation,
                 timeout_millis,
                 child_pid,
-            } => {
+            }) => {
                 ensure(
                     operation == expected_operation,
                     "deadline named the wrong lifecycle phase",
                 )?;
                 ensure(
-                    timeout_millis == 125 || timeout_millis == 1_000,
+                    timeout_millis == expected_timeout_millis,
                     "deadline reported the wrong configured timeout",
                 )?;
                 ensure(
@@ -880,15 +941,19 @@ fn run_deadline_regression(
                     "deadline omitted the fixture process identifier",
                 )?;
             }
-            other => return Err(format!("expected typed fixture deadline, got {other:#}").into()),
+            Err(other) => {
+                return Err(format!("expected typed fixture deadline, got {other:#}").into());
+            }
+            Ok(()) => {
+                return Err("stalled fixture unexpectedly completed its lifecycle probe".into());
+            }
         }
+        // Exact lower bound, no tolerance: the clock started before the probed
+        // operation armed its Tokio deadline, and a Tokio timeout never
+        // completes before its deadline.
         ensure(
-            elapsed >= Duration::from_millis(75),
-            "deadline fired implausibly before the configured timeout",
-        )?;
-        ensure(
-            elapsed < Duration::from_secs(2),
-            "deadline/cleanup exceeded its CI-tolerant wall-clock bound",
+            elapsed >= Duration::from_millis(expected_timeout_millis),
+            "deadline fired before the configured timeout",
         )?;
         let expected_children = if matches!(
             probe,
@@ -899,8 +964,28 @@ fn run_deadline_regression(
             1
         };
         assert_recorded_children_reaped(&pid_directory, expected_children, log)?;
+        // Ordering instead of an upper wall-clock bound: every child is gone,
+        // and none ever left its stall. The harness therefore abandoned the
+        // stalled operation at its deadline and killed the child, rather than
+        // waiting until the fixture would have answered on its own.
+        assert_no_fixture_resumed(&pid_directory, log)?;
         Ok(())
     });
+}
+
+fn assert_no_fixture_resumed(directory: &std::path::Path, log: &mut File) -> TestResult {
+    let mut resumed = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "resumed") {
+            resumed.push(path);
+        }
+    }
+    writeln!(log, "resumed_markers={resumed:?}")?;
+    ensure(
+        resumed.is_empty(),
+        "a fixture outlived its stall: the harness waited out the stalled operation instead of enforcing its deadline",
+    )
 }
 
 fn assert_recorded_children_reaped(
@@ -911,6 +996,11 @@ fn assert_recorded_children_reaped(
     let mut pids = Vec::new();
     for entry in std::fs::read_dir(directory)? {
         let path = entry?.path();
+        // Only `<pid>.pid` files identify children; `<pid>.resumed` markers
+        // are checked separately by `assert_no_fixture_resumed`.
+        if path.extension().is_none_or(|extension| extension != "pid") {
+            continue;
+        }
         let pid = std::fs::read_to_string(&path)?.trim().parse::<u32>()?;
         pids.push(pid);
         #[cfg(target_os = "linux")]
@@ -935,9 +1025,19 @@ fn assert_recorded_children_reaped(
                 output.status.success(),
                 "tasklist failed while checking child cleanup",
             )?;
-            let pid_column = format!(",\"{pid}\",");
+            // Match the image as well as the PID. Windows reuses PIDs quickly
+            // on a busy host: the M0 mutation gate once found an unrelated
+            // `cmd.exe` holding a reaped fixture's PID and failed this check.
+            let image = PathBuf::from(env!("CARGO_BIN_EXE_active-proxy-bench-fixture"))
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("fixture executable has no UTF-8 file name")?
+                .to_owned();
+            let fixture_row = format!("\"{image}\",\"{pid}\",");
             ensure(
-                !String::from_utf8_lossy(&output.stdout).contains(&pid_column),
+                !String::from_utf8_lossy(&output.stdout)
+                    .to_ascii_lowercase()
+                    .contains(&fixture_row.to_ascii_lowercase()),
                 "a reaped fixture process is still present in the Windows process table",
             )?;
         }
@@ -1047,7 +1147,7 @@ fn run_fixture(
     }
     stdin.flush()?;
     drop(stdin);
-    wait_child_bounded(child, Duration::from_secs(5))
+    wait_child_bounded(child, CHILD_LIVENESS_GUARD)
 }
 
 fn parse_fixture_responses(bytes: &[u8]) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {

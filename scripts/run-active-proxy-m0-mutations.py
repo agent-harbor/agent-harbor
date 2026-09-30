@@ -80,10 +80,14 @@ def main() -> int:
         # takes about 38 s on native Windows under the Repro dev environment
         # and 70-77 s as the cargo-mutants baseline, so the former 30 s
         # deadline timed out the UNMUTATED baseline and no mutant was tested.
+        # On a loaded host the same package took 137-233 s (2026-09-30, CPU
+        # 40-100% busy with unrelated work), because its fixture tests are
+        # bound by process creation. 120 s would time out that baseline too,
+        # so the deadline is about 2x the worst observed run.
         # A timed-out mutant is still a hard failure: cargo-mutants exits
         # nonzero and that status is returned below.
         "--timeout",
-        "120",
+        "480",
         "--build-timeout",
         "120",
         "--minimum-test-timeout",
