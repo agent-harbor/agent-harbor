@@ -120,3 +120,66 @@ testing isolation. Each is now fail-closed and has a control:
   there is no record of the Windows isolation suites being stable in CI. They
   stay non-blocking until they have a self-hosted Windows lane and a record of
   consecutive green runs.
+
+## Mutation testing (scheduled)
+
+`just mutants-sandbox-isolation` runs [cargo-mutants](https://mutants.rs/)
+over the isolation modules. The scheduled `Sandbox isolation mutants` workflow
+(`.github/workflows/sandbox-mutants.yml`) runs it weekly and on demand; it is
+too slow for pull requests, because every mutant rebuilds sandbox-core and
+reruns the suites.
+
+- **Mutated:** `sandbox-fs` `policy.rs` (the static-mode planner) and
+  `mount_api.rs` (the mount syscalls); `sandbox-core` `process/fs_policy.rs`
+  (the policy executor) and `process/mod.rs` (the sandbox child: namespaces,
+  mounts, hiding, capability hardening, uid maps).
+- **Out of scope:** egress-allowlist code (EX8: nft rules, the DNS filter,
+  slirp4netns) and `namespaces::NamespaceManager`, which only the host-side
+  `Sandbox::start()` uses.
+- **Judged by:** the in-process suites of `sandbox-fs`, `sandbox-core` and
+  `sandbox-integration`. The orchestrator E2Es and the `ah agent sandbox`
+  suite are excluded because they need separately built binaries.
+- **Gate:** `scripts/check-mutation-score.py` computes
+  `(caught + timeout) / (caught + timeout + missed)`; unviable mutants do not
+  count. It fails when the score is below the threshold or when a surviving
+  mutant is not listed in `tests/mutants/sandbox-isolation-survivors.txt`.
+  That file records every reviewed survivor with the reason it cannot break an
+  invariant. So the gate enforces the AH4 rule that no surviving mutant may
+  break an isolation invariant; the threshold only guards against the
+  suites getting weaker.
+
+### Recorded result
+
+Recorded 2026-09-25 on Linux 6.12 (cargo-mutants 27.0.0, `--jobs 4`), 240 mutants:
+
+|                                                | Mutants                                                     |
+| ---------------------------------------------- | ----------------------------------------------------------- |
+| Caught                                         | 143                                                         |
+| Missed (all reviewed, none invariant-breaking) | 92                                                          |
+| Timed out                                      | 0                                                           |
+| Unviable                                       | 5                                                           |
+| **Score**                                      | **60.9%**, or 77.7% with the 51 equivalent mutants left out |
+| Scheduled-job threshold                        | 58%                                                         |
+
+The 92 reviewed survivors fall into these groups:
+
+| Group                                            | Count | Why it cannot break an invariant                                                               |
+| ------------------------------------------------ | ----- | ---------------------------------------------------------------------------------------------- |
+| Equivalent: `a ^ b` on disjoint single-bit flags | 24    | same value as `a \| b`                                                                         |
+| Equivalent: log-only                             | 24    | only chooses a log line or bumps a logging counter                                             |
+| Equivalent: other                                | 3     | a symlinked mount target, or an error path the syscall never takes                             |
+| Egress                                           | 8     | reachable only with `allow_internet`                                                           |
+| uid/gid map choice                               | 6     | the kernel accepts only the caller's own ids or its subordinate range                          |
+| Availability                                     | 25    | can make a sandbox fail to start or lose a convenience; cannot widen what the workload reaches |
+| Defense in depth                                 | 2     | flags on an empty hiding tmpfs that static mode seals anyway                                   |
+
+The first run, before the killing tests, stood at 49.6% (243 mutants, 118 caught, 120 missed). 22 of its survivors fit none of the reasons above. Most of them broke an invariant or removed one of its layers. Each now has a killing test in `tests/sandbox-integration`. The ones that touched isolation:
+
+- a lost securebit;
+- `slirp4netns` attached to every sandbox (egress without `allow_internet`);
+- loopback left down;
+- missing `nosuid`/`nodev`/`noexec` on `/proc`, `/tmp` and the hiding mounts;
+- bind mounts not set up;
+- a non-recursive clone of carried mounts.
+
+The rest ignored `tmpfs_size = "0"` or lost a carried file mountpoint.

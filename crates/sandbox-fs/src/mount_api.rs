@@ -242,3 +242,23 @@ pub fn detach(target: &Path) -> Result<()> {
     let _ = std::fs::remove_dir(target);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path overlayfs would split (',', ':' or '\') is refused before any
+    /// mount is attempted, with an error naming the path.
+    #[test]
+    fn overlay_rejects_option_string_separators() {
+        let scratch = tempfile::tempdir().unwrap();
+        for bad in ["/a,b", "/a:b", "/a\\b"] {
+            let err = mount_ephemeral_overlay(Path::new(bad), scratch.path(), 0)
+                .expect_err("separator accepted");
+            assert!(
+                err.to_string().contains("unsupported in an overlay option string"),
+                "{bad}: {err}"
+            );
+        }
+    }
+}
