@@ -562,7 +562,7 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =eb97ce7b7cb1e83a5aed39da7fe8cf3d51601971=.
+      reviewed platform commit =606f23ae62158404c2e4847690c6ff39797b6934=.
       The independently reviewed, signed hook repair =0353738=, one-edge
       lock repair =50a2ed5= and SQLx-core repin =aaea6ac= are landed by normal
       fast-forward on platform =dev=, and =74fc491= is the signed reconciliation
@@ -609,10 +609,13 @@
       M14-M16 among them), once more without moving the lock, and the
       2026-09-30 dev-into-agents reconciliation re-locks onto =eb97ce7b7= the
       same way (lock written by =nix flake lock= fetchTree; the independent
-      NAR-hash cross-check below predates this revision). The product
+      NAR-hash cross-check below predates this revision). =26ce1281b= then
+      advanced the gitlink to =606f23ae6= (two platform commits past
+      =eb97ce7b7=, the M17 ledger entry) without moving the lock again; the
+      lock and oracles were re-locked onto it the same way. The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-wGFjKxGl1CLjRsGHLsxRz+my0g+B85EqWUTUt9Ms1Q4== with lastModified =1790695972=.
+      reviewed platform lock NAR =sha256-cvW39+RsOqBl7aGMnA3UNaFlNAXytFYtGZDzGZlqwK4== with lastModified =1790792303=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
@@ -1102,9 +1105,9 @@
     - test_name: nix build --no-link .#webui-csr-deps
       description: Focused credential-free Linux Nix build realizes the dependency-only Yarn cache with explicit Linux/Darwin x64/arm64 glibc/musl optional-native package coverage and the reviewed manifest fingerprint. The real forced build with a temporary fake hash reports the hash to pin; no fake hash remains in source.
       status: passing locally on x86_64-linux (forced matrix fetch hash =sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM==; final pinned =nix build --no-link .#webui-csr-deps= succeeded with the cached FOD on source subsequently signed as =96fc0cf13=). Fresh =0b44c9527= real Mac Nix jobs passed checkout and Setup Nix. Package job =104555954258= failed later in =ah-cli= source because filtered =ah-rust-workspace-src= lacked the server plist for =include_str!=; the narrow corrected fileset was independently reviewed and signed as =2748d30fc=; on newer signed =fea8fe021= Mac package job =104591025606= COMPILED =ah-cli= with that plist, then FAILED the mandatory Attic push on repeated HTTP 504, so the complete package job still did not pass. The =0b44c9527= Mac devshell job was CANCELLED by workflow supersession, so it has no closure/Attic verdict. No usable Darwin package closure/Attic publication is established; independent CSR-deps-only Darwin realization remains pending.
-    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=eb97ce7b7cb1e83a5aed39da7fe8cf3d51601971&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
+    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=606f23ae62158404c2e4847690c6ff39797b6934&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
       description: A credential-free Linux Nix build overrides only the current private platform input with the authenticated exact local Git source at the locked revision, then realizes the current ah-migrate package check, current commercial access-point package check, and separately frozen exact-legacy bridge contract check together.
-      status: pending current-head Linux-runner realization for reviewed platform =eb97ce7b7cb1e83a5aed39da7fe8cf3d51601971=; every prior realization is historical and does not evidence this pin
+      status: pending current-head Linux-runner realization for reviewed platform =606f23ae62158404c2e4847690c6ff39797b6934=; every prior realization is historical and does not evidence this pin
     - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
       description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
