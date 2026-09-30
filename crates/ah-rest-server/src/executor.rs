@@ -2649,8 +2649,14 @@ impl TaskExecutor {
 
     /// Inject newline-terminated terminal input into a connected recorder.
     ///
-    /// This does not represent a structured agent turn. Structured follow-ups
-    /// use [`Self::send_prompt`] and require a dedicated launcher subscriber.
+    /// This is the fallback delivery route for a live session whose launcher
+    /// registered no structured-prompt consumer (every one-turn
+    /// `--non-interactive` REST launch). [`Self::send_prompt`] remains
+    /// preferred because its consumer acknowledges a complete frame; this
+    /// transport is byte-level and fire-and-forget, so a successful queue to
+    /// the recorder means the bytes reached the terminal, not that the agent
+    /// consumed them. A session with no recorder connection is an error, never
+    /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
         let sender = {
             let guard = self.recorder_senders.lock().await;
@@ -11384,13 +11390,19 @@ mod tests {
     }
 
     /// A REST-created direct launcher is live but has no ACP prompt side
-    /// connection. It must not turn a recorder/PTY queue into an accepted
-    /// structured follow-up or a durable user-delivery event.
+    /// connection. Delivery is liveness-agnostic, so the follow-up reaches it
+    /// through the PTY that wraps its TUI: the recorder receives exactly one
+    /// newline-terminated `InjectInput`, and the operation finalizes with the
+    /// message in durable history.
+    ///
+    /// The terminal transport cannot prove the agent consumed the bytes, so
+    /// `delivered` here means "handed to the terminal". That is the documented
+    /// contract, not an accident: see `specs/Session-Lifecycle.md`.
     #[tokio::test]
     #[serial_test::serial(env)]
-    async fn direct_noninteractive_delivery_rejects_without_recording() -> anyhow::Result<()> {
+    async fn direct_noninteractive_delivery_reaches_the_recorder_terminal() -> anyhow::Result<()> {
         let mut log =
-            ExecutorFailureLog::new("direct-noninteractive-delivery-rejects-without-recording");
+            ExecutorFailureLog::new("direct-noninteractive-delivery-reaches-recorder-terminal");
         let socket_dir = tempfile::tempdir()?;
         let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
@@ -11411,12 +11423,13 @@ mod tests {
         // it does not consume SendPrompt as a structured agent turn.
         let socket_path = executor.task_manager_socket_path.clone();
         let recorder_session_id = session_id.clone();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (frame_tx, frame_rx) = oneshot::channel::<TaskManagerMessage>();
         let recorder = tokio::spawn(async move {
             let mut stream = ipc_connect(&socket_path).await?;
             stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
             stream.write_all(recorder_session_id.as_bytes()).await?;
-            let _ = release_rx.await;
+            let frame = TaskManagerMessage::read_from(&mut stream).await?;
+            let _ = frame_tx.send(frame);
             anyhow::Ok(())
         });
         timeout(Duration::from_secs(1), async {
@@ -11446,6 +11459,7 @@ mod tests {
             ah_rest_api_contract::SessionDeliverer::Human,
         )
         .await;
+        let frame = timeout(Duration::from_secs(2), frame_rx).await??;
         let events = session_store.get_session_events(&session_id).await?;
         let delivered_logs = events
             .iter()
@@ -11459,22 +11473,24 @@ mod tests {
             .count();
         let _ = writeln!(
             log.file,
-            "session={session_id} result={result:?} delivered_logs={delivered_logs} events={events:?}"
+            "session={session_id} result={result:?} frame={frame:?} \
+             delivered_logs={delivered_logs} events={events:?}"
         );
 
         assert!(
-            matches!(
-                result,
-                Err(crate::error::ServerError::StructuredPromptUnavailable(ref detail))
-                    if detail.contains("no live prompt subscriber")
-            ),
-            "direct live session must reject structured delivery: {result:?}"
+            result.is_ok(),
+            "a live direct launcher is reachable through its terminal: {result:?}"
         );
+        match frame {
+            TaskManagerMessage::InjectInput(bytes) => {
+                assert_eq!(bytes, b"must have a real consumer\n");
+            }
+            other => panic!("terminal delivery must be InjectInput, got {other:?}"),
+        }
         assert_eq!(
-            delivered_logs, 0,
-            "failed delivery must not enter durable history"
+            delivered_logs, 1,
+            "an accepted delivery enters durable history exactly once"
         );
-        let _ = release_tx.send(());
         recorder.await??;
         Ok(())
     }
@@ -11596,8 +11612,11 @@ mod tests {
         let operations = ah_local_db::SessionDeliveryStore::new(db.pool())
             .list_for_session(&session_id)
             .await?;
-        let recorder_traffic =
-            std::iter::from_fn(|| message_rx.try_recv().ok()).collect::<Vec<_>>();
+        // The injection is queued to the recorder asynchronously; wait for the
+        // first frame rather than racing it.
+        let first = timeout(Duration::from_secs(2), message_rx.recv()).await?;
+        let mut recorder_traffic = first.into_iter().collect::<Vec<_>>();
+        recorder_traffic.extend(std::iter::from_fn(|| message_rx.try_recv().ok()));
         let _ = writeln!(
             log.file,
             "session={session_id} result={result:?} answered={answered:?} \
@@ -11608,6 +11627,18 @@ mod tests {
             result.is_ok(),
             "a live direct launcher must still answer its own pending request: {result:?}"
         );
+        assert_eq!(
+            recorder_traffic
+                .iter()
+                .map(|message| match message {
+                    TaskManagerMessage::InjectInput(bytes) =>
+                        String::from_utf8_lossy(bytes).to_string(),
+                    other => format!("unexpected: {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            vec!["Use SQLite.\n".to_string()],
+            "the answer must reach the agent's terminal exactly once"
+        );
         assert_eq!(answered.status, ah_local_db::FeedbackStatus::Answered);
         assert_eq!(
             operations
@@ -11615,10 +11646,6 @@ mod tests {
                 .map(|operation| (operation.source_kind.as_str(), operation.state.as_str()))
                 .collect::<Vec<_>>(),
             vec![("feedback", "delivered")]
-        );
-        assert!(
-            recorder_traffic.is_empty(),
-            "a recorder must receive neither SendPrompt nor InjectInput: {recorder_traffic:?}"
         );
         drop(message_rx);
         recorder.abort();

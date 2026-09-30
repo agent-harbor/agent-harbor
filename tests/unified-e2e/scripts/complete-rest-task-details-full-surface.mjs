@@ -253,16 +253,16 @@ try {
     );
   }
   // The M16 fixture is a live session with no structured-prompt consumer, the
-  // shape every REST-launched session has. `Session-Lifecycle` milestone M1
-  // specifies the stable rejection for a follow-up *prompt* there, so assert
-  // the JSON delivery contract rather than only the HTTP status: a 200 whose
-  // body silently dropped the follow-up is exactly what this gate must catch.
+  // shape every REST-launched session has. Delivery is liveness-agnostic, so
+  // the follow-up must reach the session's terminal rather than being dropped.
+  // Assert the JSON delivery contract, not only the HTTP status: a 200 whose
+  // body silently refused the follow-up is exactly what this gate must catch.
   promptBody = await promptResponse.json();
   if (
     typeof promptBody.operationId !== 'string' ||
-    promptBody.accepted !== false ||
-    promptBody.deliveryState !== 'rejected' ||
-    promptBody.stopReason !== 'structured_prompt_unavailable'
+    promptBody.accepted !== true ||
+    promptBody.deliveryState !== 'delivered' ||
+    promptBody.stopReason !== undefined
   ) {
     throw new Error(`Session prompt delivery contract broken: ${JSON.stringify(promptBody)}`);
   }

@@ -296,10 +296,19 @@ pub trait TaskController: Send + Sync {
 
     /// Inject newline-terminated bytes into a running task's PTY.
     ///
-    /// This is terminal input, not structured follow-up delivery. Callers that
-    /// need a new agent turn must use [`Self::send_prompt`].
-    async fn inject_message(&self, _session_id: &str, _message: &str) -> anyhow::Result<()> {
-        Ok(())
+    /// This is the delivery route for a `Live` session with no registered
+    /// structured-prompt consumer: [`Self::send_prompt`] is preferred because
+    /// its consumer acknowledges a complete frame, but a session whose
+    /// launcher never registers one is still reachable through the terminal
+    /// that wraps it.
+    ///
+    /// The transport is byte-level and fire-and-forget, so a successful write
+    /// means the bytes reached the terminal, not that the agent consumed them.
+    ///
+    /// The default errors rather than returning `Ok(())`: a controller with no
+    /// terminal must not report a delivery it did not make.
+    async fn inject_message(&self, session_id: &str, _message: &str) -> anyhow::Result<()> {
+        anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
     /// Snapshot whether a dedicated structured-prompt consumer is registered.

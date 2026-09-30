@@ -820,13 +820,12 @@ async fn run_browser_journey(
 /// consumer-less live session, so the durable journal is the ground truth for
 /// what each one actually did.
 ///
-/// A follow-up *prompt* keeps the stable rejection the `Session-Lifecycle` M1
-/// milestone specifies for a live session with no structured consumer. The
-/// *feedback answer* must reach `delivered`, because the pending request is
-/// the registered consumer of its own answer and
+/// Both must reach `delivered`: delivery is liveness-agnostic, so a live
+/// session with no structured-prompt consumer takes the terminal route for a
+/// follow-up prompt and for a feedback answer alike, and
 /// `specs/REST-Service/API.md` reports `answered` exactly when that operation
-/// finalized. Asserting the pair here stops a future change from turning
-/// either outcome into the other behind a green HTTP status.
+/// finalized. Asserting the pair here stops a future change from silently
+/// dropping either one behind a green HTTP status.
 async fn assert_delivery_journal(
     server: &RunningServer,
     session_id: &str,
@@ -852,7 +851,7 @@ async fn assert_delivery_journal(
         .collect::<Vec<_>>();
     if journal
         != vec![
-            ("direct".to_string(), "rejected".to_string()),
+            ("direct".to_string(), "delivered".to_string()),
             ("feedback".to_string(), "delivered".to_string()),
         ]
     {

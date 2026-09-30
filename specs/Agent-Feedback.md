@@ -313,7 +313,8 @@ above.
         │                           └─────────────────────┬────────────────────────┘
         │                                                 │
         │  (SSE feedback_responded event fires; agent's    │
-        │  blocking await resolves; or supervisor sees     │
+        │  blocking await resolves; the answer is also     │
+        │  delivered into the session; or supervisor sees  │
         │  the response on its next session.)              │
         ▼                                                  ▼
    Agent continues                              Response persisted in DB +
@@ -420,6 +421,17 @@ Poll until `status != "pending"`.
 **SSE.** Subscribe to the session event stream and watch for
 `feedback_responded` / `feedback_expired` / `feedback_withdrawn` events
 carrying the `feedbackId`. Lower latency, no polling load.
+
+**Blocking is safe for a session-bound request.** An agent that raised the
+request with a `sessionId` and then blocks on this row is not deadlocking
+itself: delivery of the answer is liveness-agnostic (see
+[Session-Lifecycle § Unified Delivery](Session-Lifecycle.md#unified-delivery)),
+so a live session with no registered structured-prompt consumer still receives
+the answer over the PTY that wraps its TUI, and the row reaches `answered` in
+the same transaction. The answer therefore arrives twice by design when the
+agent is both blocked on the row _and_ reachable on a transport: once as the
+row it is polling, and once as input in its session. Nothing requires the agent
+to consume the transport copy.
 
 ### 4. Read the response
 

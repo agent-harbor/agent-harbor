@@ -20,11 +20,10 @@
 //!    The live launcher or resume materializer consumes the same rows in order;
 //!    acknowledged rows are then projected to canonical lifecycle/roster and
 //!    user history. Failed attempts therefore leave no false delivered-user
-//!    event, and attribution ordering is stable. One live route has a second
-//!    registered consumer: when a live session has no structured-prompt
-//!    consumer, a *session-bound feedback answer* is acknowledged by the
-//!    pending feedback request that asked for it, so the blocked requester is
-//!    released instead of being left `pending` forever.
+//!    event, and attribution ordering is stable. Delivery to a `Live` session
+//!    prefers its registered structured-prompt consumer and falls back to the
+//!    PTY that wraps its TUI when there is none, so liveness -- not the
+//!    launcher's flavour -- decides the route.
 //! 3. [`RestSessionResumer`] — the resume hook. It materializes and resumes the
 //!    runtime, then moves the session to `Running` and returns a live handle the
 //!    `Session` adopts. The outer delivery boundary writes lifecycle events and
@@ -221,10 +220,9 @@ fn open_resume_generation(events: &[SessionEvent]) -> RunningAgentResult<Option<
 /// captured when the bridge was built from the session's persisted status, so
 /// the `Session` routes on authoritative state rather than probing a process.
 ///
-/// A known-not-delivered structured result (`Unavailable` / `Rejected`) is a
-/// rejection for every operation except a session-bound feedback answer, which
-/// the pending feedback request consumes itself; see
-/// [`RestSessionInbox::send_via`].
+/// When no structured-prompt consumer is registered, the input is delivered
+/// through the session's terminal instead of being refused; an explicit
+/// consumer rejection still is a refusal. See [`RestSessionInbox::send_via`].
 pub struct LiveAgentBridge {
     session_id: String,
     controller: Arc<dyn TaskController>,
@@ -799,43 +797,56 @@ impl RestSessionInbox {
                         operation.operation_id
                     ))
                 }),
-            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. })
-            | Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) => {
-                // Known-not-delivered, so nothing was pushed to a process. A
-                // session-bound feedback answer still has a registered
-                // consumer in that case: the pending request the asking agent
-                // is blocked on. Acknowledge through it under the journal's
-                // exact-match guard and let the ordinary `finalize` commit the
-                // row, the history and the operation together.
-                if let SessionDeliveryCompletion::Feedback { feedback_id, .. } =
-                    &operation.completion
-                {
-                    match store
-                        .mark_acknowledged_by_feedback_source(
-                            &operation.operation_id,
-                            owner,
-                            *feedback_id,
+            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. }) => {
+                // Delivery is liveness-agnostic: a `Live` session with no
+                // registered structured-prompt consumer is still reachable
+                // through the PTY that wraps its TUI, so the input goes there
+                // instead of being refused.
+                //
+                // This transport is byte-level and fire-and-forget. A
+                // successful write to the recorder *is* the delivery; unlike
+                // `SendPromptOperation` nothing acknowledges that the agent
+                // consumed it, so `delivered` here means "handed to the
+                // terminal", not "turned into an agent turn".
+                match controller.inject_message(&operation.session_id, message).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            operation_id = %operation.operation_id,
+                            session_id = %operation.session_id,
+                            transport_error = %error,
+                            "no structured prompt consumer; delivered through the session terminal"
+                        );
+                        store.mark_acknowledged(&operation.operation_id, owner).await.map_err(
+                            |db_error| {
+                                RunningAgentError::Transport(format!(
+                                    "terminal delivery of operation {} succeeded, but recording it failed: {db_error}",
+                                    operation.operation_id
+                                ))
+                            },
                         )
-                        .await
-                    {
-                        Ok(true) => {
-                            tracing::info!(
-                                operation_id = %operation.operation_id,
-                                session_id = %operation.session_id,
-                                feedback_id = *feedback_id,
-                                transport_error = %error,
-                                "no structured consumer; pending feedback request consumed the answer"
-                            );
-                            return Ok(());
-                        }
-                        Ok(false) => {}
-                        Err(db_error) => {
-                            return Err(RunningAgentError::Transport(format!(
-                                "{error}; failed to acknowledge through the pending feedback request: {db_error}"
-                            )));
-                        }
+                    }
+                    Err(terminal_error) => {
+                        // Neither transport exists for a session the store
+                        // still reports as running. Report both causes rather
+                        // than dropping the input silently.
+                        let detail =
+                            format!("{error}; terminal delivery also failed: {terminal_error}");
+                        store
+                            .mark_rejected(&operation.operation_id, owner, &detail)
+                            .await
+                            .map_err(|db_error| {
+                                RunningAgentError::Transport(format!(
+                                    "{detail}; failed to record the rejection: {db_error}"
+                                ))
+                            })?;
+                        Err(RunningAgentError::not_supported(detail))
                     }
                 }
+            }
+            Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) => {
+                // A registered consumer that explicitly refuses the frame is a
+                // real refusal, not an absent transport, so it is not retried
+                // through the terminal.
                 store
                     .mark_rejected(&operation.operation_id, owner, &error.to_string())
                     .await
@@ -2246,10 +2257,11 @@ pub(crate) async fn deliver_preframed_suggestion(
 /// the materializer completes it after the structured consumer acknowledges.
 ///
 /// A `Live` session whose launcher registered no structured-prompt consumer
-/// does **not** reject the answer: the pending request itself is the
-/// registered consumer, so the same finalization transaction commits it. Only
-/// an ambiguous transport (`uncertain`) or a genuinely lost reservation leaves
-/// the request unanswered.
+/// does **not** reject the answer: it is written to the session's terminal,
+/// which is the delivery, and the same finalization transaction commits the
+/// row. Only an ambiguous transport (`uncertain`), an explicit consumer
+/// rejection, or a session with no reachable transport at all leaves the
+/// request unanswered.
 pub(crate) async fn deliver_feedback_response(
     session_store: Arc<dyn SessionStore>,
     controller: Option<Arc<dyn TaskController>>,
@@ -2864,12 +2876,19 @@ mod tests {
 
     #[derive(Default)]
     struct DeliveryRecordingController {
+        /// Structured follow-ups accepted through `send_prompt`.
         injected: Mutex<Vec<(String, String)>>,
+        /// Terminal input accepted through `inject_message`, i.e. the PTY
+        /// route a live session without a structured consumer takes.
+        terminal: Mutex<Vec<(String, String)>>,
         resumed: Mutex<Vec<String>>,
         stopped: Mutex<Vec<String>>,
         refuse_injection: bool,
         refuse_resume: bool,
         prompt_unavailable: bool,
+        /// Models a live session with no recorder connection either, so no
+        /// transport at all can reach it.
+        terminal_unavailable: bool,
         readiness_checks_remaining: std::sync::atomic::AtomicUsize,
     }
 
@@ -2888,11 +2907,27 @@ mod tests {
             }
         }
 
+        /// A one-turn launcher: no structured-prompt consumer, but its
+        /// recorder is connected, so the terminal route is available.
         fn unavailable_prompt_consumer() -> Self {
             Self {
                 prompt_unavailable: true,
                 ..Self::default()
             }
+        }
+
+        /// Neither transport exists for a session the store still reports as
+        /// running -- the only case that must still be refused.
+        fn unreachable_session() -> Self {
+            Self {
+                prompt_unavailable: true,
+                terminal_unavailable: true,
+                ..Self::default()
+            }
+        }
+
+        fn terminal(&self) -> Vec<(String, String)> {
+            self.terminal.lock().expect("terminal records").clone()
         }
 
         fn delayed_prompt_registration(checks: usize) -> Self {
@@ -2949,37 +2984,6 @@ mod tests {
                 .expect("injection records")
                 .push((session_id.to_string(), message.to_string()));
             Ok(())
-        }
-    }
-
-    /// Models the window in which a session-bound request stops being pending
-    /// between its durable reservation and the transport result. The guarded
-    /// feedback-source acknowledgement must refuse it, so the answer keeps the
-    /// ordinary structured-prompt rejection.
-    struct WithdrawAtTransportController {
-        pool: sqlx::AnyPool,
-        feedback_id: i64,
-    }
-
-    #[async_trait]
-    impl TaskController for WithdrawAtTransportController {
-        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        async fn send_prompt(
-            &self,
-            session_id: &str,
-            _message: &str,
-        ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
-            // The product refuses to withdraw a reserved request, so this
-            // writes the state behind the store's back to exercise the guard.
-            sqlx::query("UPDATE feedback_requests SET status = 'withdrawn' WHERE id = ?")
-                .bind(self.feedback_id)
-                .execute(&self.pool)
-                .await
-                .expect("withdraw the reserved feedback row at the transport boundary");
-            Err(ah_core::structured_prompt::StructuredPromptDeliveryError::unavailable(session_id))
         }
     }
 
@@ -3043,9 +3047,13 @@ mod tests {
         }
 
         async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
-            self.injected
+            anyhow::ensure!(
+                !self.terminal_unavailable,
+                "no terminal transport is available for session {session_id}"
+            );
+            self.terminal
                 .lock()
-                .expect("injection records")
+                .expect("terminal records")
                 .push((session_id.to_string(), message.to_string()));
             anyhow::ensure!(!self.refuse_injection, "controller refused injection");
             Ok(())
@@ -3304,7 +3312,9 @@ mod tests {
     async fn explicit_direct_rejection_is_not_silently_drained_after_registration() {
         let log = FailureLog::new("direct-rejection-no-later-auto-delivery");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
-        let controller = Arc::new(DeliveryRecordingController::unavailable_prompt_consumer());
+        // Neither a structured consumer nor a terminal: the only shape that is
+        // still refused once delivery falls back to the PTY.
+        let controller = Arc::new(DeliveryRecordingController::unreachable_session());
         let before = store.get_session_events(&session_id).await.expect("read initial events");
 
         let delivery = deliver_to_session_as(
@@ -3492,20 +3502,18 @@ mod tests {
     }
 
     /// A REST-launched session is a one-turn, non-interactive ACP launch, so it
-    /// never registers a structured-prompt consumer. Its feedback answer must
-    /// still reach `answered`: `specs/REST-Service/API.md` admits `409` on this
-    /// route only for a request that is already `answered`, `expired` or
-    /// `withdrawn`, and `specs/Agent-Feedback.md` has the asking agent blocking
-    /// on this very row ("Poll until `status != \"pending\"`"), so a rejection
-    /// that leaves it pending deadlocks the requester by construction.
+    /// never registers a structured-prompt consumer. Delivery is
+    /// liveness-agnostic, so the answer goes to the PTY that wraps its TUI and
+    /// the request still reaches `answered`: `specs/REST-Service/API.md` admits
+    /// `409` on this route only for a request that is already `answered`,
+    /// `expired` or `withdrawn`, and `specs/Agent-Feedback.md` has the asking
+    /// agent blocking on this very row ("Poll until `status != \"pending\"`").
     ///
-    /// The pending request is the registered consumer of its own answer, and
-    /// `specs/Session-Lifecycle.md`'s ordering still holds: the row, the
-    /// canonical history and the durable operation finalize in one
-    /// transaction, and nothing is pushed to the recorder or the PTY.
+    /// The terminal write is the delivery, and the row, the canonical history
+    /// and the durable operation still finalize in one transaction.
     #[tokio::test]
-    async fn live_feedback_answer_without_prompt_consumer_is_acknowledged_by_the_pending_request() {
-        let log = FailureLog::new("feedback-response-consumed-by-pending-request");
+    async fn live_feedback_answer_without_prompt_consumer_is_delivered_through_the_terminal() {
+        let log = FailureLog::new("feedback-response-delivered-through-terminal");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
         let pool = session_store.session_delivery_pool().expect("durable test pool");
         let tenant = TenantContext::default();
@@ -3582,9 +3590,11 @@ mod tests {
             .expect("read finalized operation")
             .expect("operation exists");
         let injected = controller.injected.lock().expect("injection records").clone();
+        let terminal = controller.terminal();
         log.record(format!(
             "delivered={delivered:?} finalized={finalized:?} operation={operation:?} \
-             injected={injected:?} before={before:?} final_history={final_history:?}"
+             injected={injected:?} terminal={terminal:?} before={before:?} \
+             final_history={final_history:?}"
         ));
 
         assert!(matches!(
@@ -3607,7 +3617,12 @@ mod tests {
         );
         assert!(
             injected.is_empty(),
-            "a session without a structured consumer must receive no prompt: {injected:?}"
+            "a session without a structured consumer receives no structured prompt: {injected:?}"
+        );
+        assert_eq!(
+            terminal,
+            vec![(session_id.clone(), "yes\n\nbecause".to_string())],
+            "the answer must actually reach the agent through its terminal"
         );
     }
 
@@ -3770,8 +3785,9 @@ mod tests {
         assert!(after_rejection.response.is_none());
         assert_eq!(rejected_history, before);
         assert!(
-            rejecting_controller.injected.lock().expect("injection records").is_empty(),
-            "a pre-transport rejection must not reach the transport"
+            rejecting_controller.injected.lock().expect("injection records").is_empty()
+                && rejecting_controller.terminal().is_empty(),
+            "a pre-transport rejection must reach neither transport"
         );
 
         assert!(delivered.is_ok(), "the exact retry delivers: {delivered:?}");
@@ -3785,21 +3801,22 @@ mod tests {
         );
     }
 
-    /// The feedback-source acknowledgement is reserved for a request that is
-    /// still pending. If it stops being pending between the enqueue
-    /// reservation and the transport result, the answer keeps the ordinary
-    /// rejection and publishes no history.
+    /// The one shape that is still refused: the store reports the session
+    /// running, but it has neither a structured-prompt consumer nor a recorder
+    /// connection, so no transport can carry the answer. That must be an
+    /// honest error naming both causes -- never a silent drop and never a
+    /// finalized row.
     #[tokio::test]
-    async fn feedback_source_ack_is_not_used_when_the_request_is_no_longer_pending() {
-        let log = FailureLog::new("feedback-source-ack-requires-pending-request");
+    async fn live_delivery_without_consumer_or_terminal_is_rejected_without_history() {
+        let log = FailureLog::new("feedback-response-unreachable-session");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
         let pool = session_store.session_delivery_pool().expect("durable test pool");
         let tenant = TenantContext::default();
-        let task_id = format!("feedback-withdrawn-task-{}", uuid::Uuid::new_v4());
+        let task_id = format!("feedback-unreachable-task-{}", uuid::Uuid::new_v4());
         TaskStore::new(&pool, &tenant)
             .create(&CreateTaskParams {
                 id: Some(TaskId(task_id.clone())),
-                prompt: "withdrawn during transport".to_string(),
+                prompt: "unreachable live session".to_string(),
                 workspace_path: None,
                 created_by_user_id: None,
             })
@@ -3827,17 +3844,14 @@ mod tests {
 
         let rejected = deliver_feedback_response(
             session_store.clone(),
-            Some(Arc::new(WithdrawAtTransportController {
-                pool: pool.clone(),
-                feedback_id: feedback.id.0,
-            })),
+            Some(Arc::new(DeliveryRecordingController::unreachable_session())),
             FeedbackResponseRequest {
                 session_id: &session_id,
                 liveness_status: SessionStatus::Running,
                 message: "yes",
                 response_event: SessionEvent::log(
                     SessionLogLevel::Info,
-                    "feedback_responded withdrawn".to_string(),
+                    "feedback_responded unreachable".to_string(),
                     None,
                     100,
                 ),
@@ -3859,23 +3873,33 @@ mod tests {
             .await
             .expect("read rejected operation")
             .expect("operation exists");
+        let stored = FeedbackRequestStore::new(&pool, &tenant)
+            .get(FeedbackRequestId(feedback.id.0))
+            .await
+            .expect("read feedback after rejection")
+            .expect("feedback remains present");
         let after = session_store
             .get_session_events(&session_id)
             .await
             .expect("read history after rejection");
         log.record(format!(
-            "rejected={rejected:?} operation={operation:?} before={before:?} after={after:?}"
+            "rejected={rejected:?} operation={operation:?} stored={stored:?} \
+             before={before:?} after={after:?}"
         ));
 
-        assert!(matches!(
-            rejected,
-            Err(ServerError::StructuredPromptUnavailable(_))
-        ));
+        match rejected {
+            Err(ServerError::StructuredPromptUnavailable(detail)) => {
+                assert!(
+                    detail.contains("no live prompt subscriber")
+                        && detail.contains("terminal delivery also failed"),
+                    "the failure must name both transports: {detail}"
+                );
+            }
+            other => panic!("an unreachable live session must fail honestly: {other:?}"),
+        }
         assert_eq!(operation.state, SessionDeliveryState::Rejected);
-        assert_eq!(
-            after, before,
-            "a refused feedback-source acknowledgement must not publish history"
-        );
+        assert_eq!(stored.status, FeedbackStatus::Pending);
+        assert_eq!(after, before, "a refused delivery must not publish history");
     }
 
     /// An ambiguous transport outcome is never known-not-delivered, so it is

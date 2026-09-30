@@ -237,15 +237,15 @@ impl TaskController for RecordingController {
 /// session with `--non-interactive`, so its one-turn ACP launcher registers a
 /// recorder and never a structured-prompt consumer. Leaving `send_prompt` and
 /// `structured_prompt_ready` at their trait defaults reproduces that exactly,
-/// while still recording any PTY/recorder fallback that must not happen.
+/// and `inject_message` records the terminal route the delivery must take.
 #[derive(Default)]
 struct NoPromptConsumerController {
-    fallbacks: Mutex<Vec<(String, String)>>,
+    terminal: Mutex<Vec<(String, String)>>,
 }
 
 impl NoPromptConsumerController {
-    fn fallbacks(&self) -> Vec<(String, String)> {
-        self.fallbacks.lock().expect("fallback recorder is not poisoned").clone()
+    fn terminal(&self) -> Vec<(String, String)> {
+        self.terminal.lock().expect("terminal recorder is not poisoned").clone()
     }
 }
 
@@ -256,18 +256,10 @@ impl TaskController for NoPromptConsumerController {
     }
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
-        self.fallbacks
+        self.terminal
             .lock()
-            .expect("fallback recorder is not poisoned")
+            .expect("terminal recorder is not poisoned")
             .push((session_id.to_string(), message.to_string()));
-        Ok(())
-    }
-
-    async fn inject_bytes(&self, session_id: &str, bytes: &[u8]) -> anyhow::Result<()> {
-        self.fallbacks.lock().expect("fallback recorder is not poisoned").push((
-            session_id.to_string(),
-            String::from_utf8_lossy(bytes).to_string(),
-        ));
         Ok(())
     }
 }
@@ -695,16 +687,16 @@ async fn test_session_feedback_respond_delivers_over_live_transport() -> anyhow:
 
 /// `POST .../respond` for feedback bound to a **live** session whose launcher
 /// registered no structured-prompt consumer -- the shape of every
-/// REST-launched session -- reaches the documented `answered` outcome.
+/// REST-launched session -- reaches the documented `answered` outcome by
+/// delivering the answer over the session's terminal.
 ///
 /// `specs/REST-Service/API.md` admits `409 Conflict` on this route only for a
 /// request that is already `answered`, `expired` or `withdrawn`, and
 /// `specs/Agent-Feedback.md` has the asking agent blocking on
 /// `GET /feedback/{fid}` until the status leaves `pending`. A rejection here
-/// therefore strands the requester forever, so the pending request is treated
-/// as the registered consumer of its own answer: the row, the session history
-/// and the durable operation still finalize in one transaction, and nothing is
-/// pushed to a recorder or a PTY.
+/// therefore strands the requester forever, so delivery is liveness-agnostic:
+/// the answer goes to the PTY that wraps the TUI, and the row, the session
+/// history and the durable operation finalize in one transaction.
 #[tokio::test]
 async fn test_session_feedback_respond_to_live_session_without_prompt_consumer_is_answered()
 -> anyhow::Result<()> {
@@ -750,10 +742,10 @@ async fn test_session_feedback_respond_to_live_session_without_prompt_consumer_i
         .expect("a delivered answer reports its durable operation identity")
         .to_string();
 
-    assert!(
-        controller.fallbacks().is_empty(),
-        "a session without a structured consumer must receive nothing: {:?}",
-        controller.fallbacks()
+    assert_eq!(
+        controller.terminal(),
+        vec![(session_id.clone(), format!("{answer}\n\nship it"))],
+        "the answer must reach the agent over its terminal exactly once"
     );
 
     let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
@@ -836,10 +828,11 @@ async fn test_session_feedback_respond_to_live_session_without_prompt_consumer_i
         vec![(operation_id.as_str(), "delivered")],
         "the replay and the conflict must not create a second durable operation"
     );
-    assert!(
-        controller.fallbacks().is_empty(),
-        "no retry may fall back to the recorder: {:?}",
-        controller.fallbacks()
+    assert_eq!(
+        controller.terminal().len(),
+        1,
+        "neither the replay nor the conflict may deliver a second copy: {:?}",
+        controller.terminal()
     );
 
     log.record("live-without-consumer respond verified");
