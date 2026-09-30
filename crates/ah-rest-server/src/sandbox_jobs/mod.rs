@@ -1,0 +1,1169 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Direct (no-agent) sandbox jobs — AH2.
+//!
+//! Normative spec: `specs/REST-Service/Direct-Sandbox-Launch.md`. This module
+//! owns the job lifecycle (ledger, TTL/idle sweeper, idempotency, destroy,
+//! startup reconcile, cleanup tokens, capability manifest); the HTTP surface
+//! is `crate::handlers::sandbox_jobs`.
+//!
+//! Substrates are pluggable through [`SubstrateBackend`] — the same pattern as
+//! [`crate::vm_session_launcher::VmSessionLauncher`]: the daemon (the `ah`
+//! binary) installs the real `local-sandbox` backend, whose argv builder wraps
+//! every job in `ah agent sandbox`. Substrates without a backend answer
+//! `501 substrate-unavailable` before anything is recorded.
+//!
+//! Leak-safety rules R1–R7 of `specs/Using-Agent-Harbor-for-CI-Purposes.md`
+//! map onto this code as follows:
+//! - R1 record-before-create: [`SandboxJobManager::create`] writes the
+//!   `pending` ledger record before calling the backend.
+//! - R2 free on completion: the exit watcher frees the job's owned directory.
+//! - R3 TTL / idle: the sweeper ([`SandboxJobManager::sweep`]).
+//! - R4 resume-or-free: [`SandboxJobManager::open`] always FREEs.
+//! - R5/R7 orphan + idempotent teardown: [`SandboxJobManager::cleanup_token`].
+
+pub mod capabilities;
+pub mod ledger;
+pub mod process_backend;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ah_rest_api_contract::sandbox_jobs::{
+    CAPABILITY_MANIFEST_SCHEMA, CapabilityLimits, CapabilityManifest, CreateSandboxJobRequest,
+    SANDBOX_JOB_ID_PREFIX, SandboxCleanupOutcome, SandboxHostInfo, SandboxJob, SandboxJobLinks,
+    SandboxJobOptions, SandboxJobState, SandboxSubstrate, SandboxTerminationReason,
+    SignedCapabilityManifest, SubstrateCapability, derive_capability_labels,
+};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use chrono::Utc;
+
+pub use capabilities::{CapabilitySigner, verify_signed_manifest};
+use ledger::{Ledger, LedgerRecord, remove_dir_all_if_exists};
+pub use process_backend::{JOB_ID_ENV, JOB_NAME_ENV, ProcessSubstrateBackend};
+
+/// Everything a backend needs to start one job.
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub job_id: String,
+    pub name: String,
+    pub command: Vec<String>,
+    pub stdin: Option<String>,
+    /// Final environment (server base ⊕ request env ⊕ job owner tags).
+    pub env: BTreeMap<String, String>,
+    pub working_directory: PathBuf,
+    pub options: SandboxJobOptions,
+    pub labels: BTreeMap<String, String>,
+    pub stdout_path: PathBuf,
+    pub stderr_path: PathBuf,
+}
+
+/// How a job's process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobExit {
+    /// Exit code; `128 + signal` for signal deaths (shell convention).
+    pub exit_code: Option<i32>,
+    pub detail: Option<String>,
+}
+
+impl JobExit {
+    /// Convert an OS exit status.
+    pub fn from_status(status: std::process::ExitStatus) -> Self {
+        if let Some(code) = status.code() {
+            return Self {
+                exit_code: Some(code),
+                detail: None,
+            };
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            if let Some(sig) = status.signal() {
+                return Self {
+                    exit_code: Some(128 + sig),
+                    detail: Some(format!("terminated by signal {sig}")),
+                };
+            }
+        }
+        Self {
+            exit_code: None,
+            detail: Some(format!("unknown exit status {status:?}")),
+        }
+    }
+}
+
+/// Live control over a spawned job.
+#[async_trait]
+pub trait JobControl: Send + Sync {
+    /// Terminate gracefully, force after `grace`; returns once the job's
+    /// process tree is gone (bounded).
+    async fn terminate(&self, grace: Duration);
+}
+
+/// Result of a successful spawn.
+pub struct SpawnedJob {
+    /// Substrate-specific teardown payload; becomes the cleanup-token body.
+    pub cleanup_payload: serde_json::Value,
+    pub control: Arc<dyn JobControl>,
+    /// Resolves when the process exits.
+    pub exit: tokio::sync::oneshot::Receiver<JobExit>,
+}
+
+/// A substrate implementation (spec § Concepts "Substrate").
+#[async_trait]
+pub trait SubstrateBackend: Send + Sync {
+    fn substrate(&self) -> SandboxSubstrate;
+    /// Isolation features advertised in the capability manifest.
+    fn isolation(&self) -> Vec<String>;
+    async fn spawn(&self, spec: SpawnSpec) -> Result<SpawnedJob>;
+    /// Tear down from a cleanup payload alone (no ledger, no handle).
+    async fn cleanup_from_token(
+        &self,
+        payload: &serde_json::Value,
+        grace: Duration,
+    ) -> Result<SandboxCleanupOutcome>;
+}
+
+/// Tunables (spec defaults).
+#[derive(Debug, Clone)]
+pub struct SandboxJobConfig {
+    pub ledger_dir: PathBuf,
+    pub default_ttl_seconds: u64,
+    pub max_ttl_seconds: u64,
+    pub tombstone_retention: Duration,
+    pub destroy_grace: Duration,
+    pub max_concurrent_jobs: u32,
+    pub manifest_validity: Duration,
+    pub sweep_interval: Duration,
+    pub idempotency_window: Duration,
+    /// Operator-configured labels appended to the derived ones.
+    pub extra_labels: Vec<String>,
+    /// Server environment variables passed to every job's launcher.
+    pub base_env: BTreeMap<String, String>,
+}
+
+impl SandboxJobConfig {
+    /// Spec defaults rooted at `ledger_dir`.
+    pub fn new(ledger_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            ledger_dir: ledger_dir.into(),
+            default_ttl_seconds: 6 * 3600,
+            max_ttl_seconds: 24 * 3600,
+            tombstone_retention: Duration::from_secs(3600),
+            destroy_grace: Duration::from_secs(10),
+            max_concurrent_jobs: 64,
+            manifest_validity: Duration::from_secs(600),
+            sweep_interval: Duration::from_secs(1),
+            idempotency_window: Duration::from_secs(24 * 3600),
+            extra_labels: Vec::new(),
+            base_env: base_env_from_process(),
+        }
+    }
+}
+
+/// The allow-listed subset of the server's environment a job launcher
+/// inherits (spec § Launch `env`). Nothing else from the server leaks in.
+pub const BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "TMPDIR",
+    // Needed by the Linux launcher to create its delegated cgroup scope
+    // through the user's systemd manager.
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    // Windows equivalents of the above.
+    "SystemRoot",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+];
+
+/// Collect [`BASE_ENV_ALLOWLIST`] from this process.
+pub fn base_env_from_process() -> BTreeMap<String, String> {
+    BASE_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .collect()
+}
+
+/// Errors with a stable `code` (spec § Error model).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxJobError {
+    InvalidRequest {
+        field: String,
+        detail: String,
+    },
+    Forbidden(String),
+    NotFound(String),
+    NameConflict {
+        existing_job_id: String,
+    },
+    InvalidSandboxOption {
+        field: String,
+        detail: String,
+    },
+    SubstrateUnavailable {
+        substrate: SandboxSubstrate,
+        reason: String,
+    },
+    CapacityExhausted(String),
+    AdmissionShed,
+    Internal(String),
+}
+
+impl SandboxJobError {
+    /// HTTP status.
+    pub fn status(&self) -> u16 {
+        match self {
+            Self::InvalidRequest { .. } => 400,
+            Self::Forbidden(_) => 403,
+            Self::NotFound(_) => 404,
+            Self::NameConflict { .. } => 409,
+            Self::InvalidSandboxOption { .. } => 422,
+            Self::SubstrateUnavailable { .. } => 501,
+            Self::CapacityExhausted(_) | Self::AdmissionShed => 503,
+            Self::Internal(_) => 500,
+        }
+    }
+
+    /// Stable machine-readable code.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest { .. } => "invalid-request",
+            Self::Forbidden(_) => "forbidden",
+            Self::NotFound(_) => "not-found",
+            Self::NameConflict { .. } => "name-conflict",
+            Self::InvalidSandboxOption { .. } => "invalid-sandbox-option",
+            Self::SubstrateUnavailable { .. } => "substrate-unavailable",
+            Self::CapacityExhausted(_) => "capacity-exhausted",
+            Self::AdmissionShed => "admission-shed",
+            Self::Internal(_) => "internal",
+        }
+    }
+
+    /// Human-readable detail.
+    pub fn detail(&self) -> String {
+        match self {
+            Self::InvalidRequest { field, detail }
+            | Self::InvalidSandboxOption { field, detail } => format!("{field}: {detail}"),
+            Self::Forbidden(d) | Self::NotFound(d) | Self::CapacityExhausted(d) => d.clone(),
+            Self::Internal(_) => "internal error".into(),
+            Self::AdmissionShed => {
+                "control plane is saturated; new sandbox jobs are temporarily shed (retry later)"
+                    .into()
+            }
+            Self::NameConflict { existing_job_id } => {
+                format!("name is in use by live job {existing_job_id}")
+            }
+            Self::SubstrateUnavailable { substrate, reason } => {
+                format!("substrate '{substrate}' is not available on this server: {reason}")
+            }
+        }
+    }
+}
+
+/// Outcome of [`SandboxJobManager::create`].
+#[derive(Debug, Clone)]
+pub struct CreateOutcome {
+    pub job: SandboxJob,
+    /// `true` when an `Idempotency-Key` replay returned an existing job.
+    pub replayed: bool,
+}
+
+struct JobEntry {
+    record: LedgerRecord,
+    control: Option<Arc<dyn JobControl>>,
+    /// Combined stdout+stderr size at the last observed change, and when.
+    last_output: (u64, Instant),
+    /// Signals teardown completion to concurrent destroyers.
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Inner {
+    jobs: HashMap<String, JobEntry>,
+    /// (tenant, key) → (job id, first seen).
+    idempotency: HashMap<(String, String), (String, Instant)>,
+}
+
+/// See module docs.
+pub struct SandboxJobManager {
+    config: SandboxJobConfig,
+    ledger: Ledger,
+    backends: HashMap<SandboxSubstrate, Arc<dyn SubstrateBackend>>,
+    unavailable: HashMap<SandboxSubstrate, String>,
+    signer: CapabilitySigner,
+    inner: Mutex<Inner>,
+}
+
+impl std::fmt::Debug for SandboxJobManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxJobManager")
+            .field("ledger_dir", &self.config.ledger_dir)
+            .field("substrates", &self.backends.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+fn new_job_id() -> String {
+    format!("{SANDBOX_JOB_ID_PREFIX}{}", uuid::Uuid::new_v4().simple())
+}
+
+fn token_for(substrate: SandboxSubstrate, payload: &serde_json::Value) -> String {
+    format!(
+        "{}.v1.{}",
+        substrate.as_str(),
+        B64.encode(serde_json::to_vec(payload).unwrap_or_default())
+    )
+}
+
+/// Parse `<substrate>.v1.<base64url(JSON)>`.
+fn parse_token(token: &str) -> Option<(SandboxSubstrate, serde_json::Value)> {
+    let mut parts = token.splitn(3, '.');
+    let substrate = parts.next()?.parse().ok()?;
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let bytes = B64.decode(parts.next()?).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.is_object().then_some((substrate, value))
+}
+
+impl SandboxJobManager {
+    /// Open the ledger, run the startup reconcile (R4: FREE every job that was
+    /// live when the previous server instance stopped), and return the
+    /// manager. `unavailable` gives the manifest reason for substrates without
+    /// a backend.
+    pub async fn open(
+        config: SandboxJobConfig,
+        backends: Vec<Arc<dyn SubstrateBackend>>,
+        unavailable: HashMap<SandboxSubstrate, String>,
+        signer: CapabilitySigner,
+    ) -> Result<Arc<Self>> {
+        let ledger = Ledger::open(&config.ledger_dir)?;
+        let backends: HashMap<_, _> = backends.into_iter().map(|b| (b.substrate(), b)).collect();
+        let manager = Arc::new(Self {
+            config,
+            ledger,
+            backends,
+            unavailable,
+            signer,
+            inner: Mutex::new(Inner::default()),
+        });
+        manager.reconcile_on_startup().await?;
+        Ok(manager)
+    }
+
+    /// Spawn the periodic sweeper; it stops when the manager is dropped.
+    pub fn spawn_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        let interval = self.config.sweep_interval;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                manager.sweep().await;
+            }
+        })
+    }
+
+    /// Server id (stable, derived from the capability key).
+    pub fn server_id(&self) -> String {
+        self.signer.server_id()
+    }
+
+    /// The capability signer (for verification in tests / clients).
+    pub fn signer(&self) -> &CapabilitySigner {
+        &self.signer
+    }
+
+    fn host_info(&self) -> SandboxHostInfo {
+        SandboxHostInfo {
+            server_id: self.server_id(),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+        }
+    }
+
+    fn persist(&self, record: &LedgerRecord) {
+        if let Err(e) = self.ledger.write(record) {
+            tracing::error!(job_id = %record.job.id, error = %e, "failed to persist sandbox-job ledger record");
+        }
+    }
+
+    async fn reconcile_on_startup(&self) -> Result<()> {
+        let mut records = self.ledger.load_all()?;
+        let now = Utc::now();
+        for record in records.iter_mut().filter(|r| !r.job.state.is_terminal()) {
+            // R4: no substrate can RESUME in v1 → FREE. Under uncertainty (no
+            // backend for the substrate any more) the record is still marked
+            // destroyed so it stops counting as live; the resource itself can
+            // only be freed by a server that has the backend.
+            match self.backends.get(&record.job.substrate) {
+                Some(backend) => {
+                    if let Err(e) = backend
+                        .cleanup_from_token(&record.cleanup_payload, self.config.destroy_grace)
+                        .await
+                    {
+                        tracing::warn!(job_id = %record.job.id, error = %e, "startup reconcile teardown failed");
+                    }
+                }
+                None => tracing::warn!(
+                    job_id = %record.job.id,
+                    substrate = %record.job.substrate,
+                    "startup reconcile found a live job for a substrate this server has no backend for"
+                ),
+            }
+            if record.owns_working_directory {
+                let _ = remove_dir_all_if_exists(&record.working_directory);
+            }
+            record.job.state = SandboxJobState::Destroyed;
+            record.job.termination_reason = Some(SandboxTerminationReason::ServerRestart);
+            record.job.ended_at.get_or_insert(now);
+            record.job.tombstone_expires_at = Some(now + self.tombstone_retention_chrono());
+            self.persist(record);
+        }
+        let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+        for record in records {
+            if let Some(key) = record.idempotency_key.clone() {
+                inner.idempotency.insert(
+                    (record.tenant.clone(), key),
+                    (record.job.id.clone(), Instant::now()),
+                );
+            }
+            let (done, _) = tokio::sync::watch::channel(record.job.state.is_terminal());
+            inner.jobs.insert(
+                record.job.id.clone(),
+                JobEntry {
+                    record,
+                    control: None,
+                    last_output: (0, Instant::now()),
+                    done,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn tombstone_retention_chrono(&self) -> chrono::Duration {
+        chrono::Duration::from_std(self.config.tombstone_retention)
+            .unwrap_or_else(|_| chrono::Duration::hours(1))
+    }
+
+    /// Resolve `{job}` (id or name) within a tenant. Names resolve to the live
+    /// job first, then to the most recent tombstone.
+    fn resolve<'a>(inner: &'a Inner, tenant: &str, key: &str) -> Option<&'a JobEntry> {
+        if key.starts_with(SANDBOX_JOB_ID_PREFIX) {
+            return inner.jobs.get(key).filter(|e| e.record.tenant == tenant);
+        }
+        inner
+            .jobs
+            .values()
+            .filter(|e| e.record.tenant == tenant && e.record.job.name == key)
+            .max_by_key(|e| (!e.record.job.state.is_tombstone(), e.record.job.created_at))
+    }
+
+    /// `GET /sandbox-jobs/{job}`.
+    pub fn get(&self, tenant: &str, key: &str) -> Result<SandboxJob, SandboxJobError> {
+        let inner = self.inner.lock().expect("sandbox job lock poisoned");
+        Self::resolve(&inner, tenant, key)
+            .map(|e| e.record.job.clone())
+            .ok_or_else(|| SandboxJobError::NotFound(format!("no sandbox job '{key}'")))
+    }
+
+    /// `GET /sandbox-jobs`.
+    pub fn list(
+        &self,
+        tenant: &str,
+        labels: &[(String, String)],
+        state: Option<SandboxJobState>,
+        substrate: Option<SandboxSubstrate>,
+        include_tombstones: bool,
+    ) -> Vec<SandboxJob> {
+        let inner = self.inner.lock().expect("sandbox job lock poisoned");
+        let mut out: Vec<SandboxJob> = inner
+            .jobs
+            .values()
+            .map(|e| &e.record)
+            .filter(|r| r.tenant == tenant)
+            .map(|r| &r.job)
+            .filter(|j| include_tombstones || !j.state.is_tombstone())
+            .filter(|j| state.is_none_or(|s| j.state == s))
+            .filter(|j| substrate.is_none_or(|s| j.substrate == s))
+            .filter(|j| labels.iter().all(|(k, v)| j.labels.get(k) == Some(v)))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    /// Path of a job's log stream, after tenant resolution.
+    pub fn log_path(
+        &self,
+        tenant: &str,
+        key: &str,
+        stream: &str,
+    ) -> Result<PathBuf, SandboxJobError> {
+        let inner = self.inner.lock().expect("sandbox job lock poisoned");
+        let entry = Self::resolve(&inner, tenant, key)
+            .ok_or_else(|| SandboxJobError::NotFound(format!("no sandbox job '{key}'")))?;
+        let file = match stream {
+            "stdout" => "stdout.log",
+            "stderr" => "stderr.log",
+            other => {
+                return Err(SandboxJobError::InvalidRequest {
+                    field: "stream".into(),
+                    detail: format!("must be stdout or stderr, got '{other}'"),
+                });
+            }
+        };
+        Ok(self.ledger.job_dir(&entry.record.job.id).join(file))
+    }
+
+    /// `POST /sandbox-jobs`.
+    pub async fn create(
+        self: &Arc<Self>,
+        tenant: &str,
+        idempotency_key: Option<String>,
+        req: CreateSandboxJobRequest,
+    ) -> Result<CreateOutcome, SandboxJobError> {
+        req.validate()
+            .map_err(|(field, detail)| SandboxJobError::InvalidRequest { field, detail })?;
+        req.sandbox
+            .validate()
+            .map_err(|(field, detail)| SandboxJobError::InvalidSandboxOption { field, detail })?;
+        let ttl = req.ttl_seconds.unwrap_or(self.config.default_ttl_seconds);
+        if ttl > self.config.max_ttl_seconds {
+            return Err(SandboxJobError::InvalidSandboxOption {
+                field: "ttlSeconds".into(),
+                detail: format!(
+                    "exceeds this server's maximum of {}",
+                    self.config.max_ttl_seconds
+                ),
+            });
+        }
+        let Some(backend) = self.backends.get(&req.substrate).cloned() else {
+            // Nothing recorded: a 501 can never leak a resource.
+            return Err(SandboxJobError::SubstrateUnavailable {
+                substrate: req.substrate,
+                reason: self
+                    .unavailable
+                    .get(&req.substrate)
+                    .cloned()
+                    .unwrap_or_else(|| "no backend is configured".into()),
+            });
+        };
+        if req.substrate == SandboxSubstrate::LocalSandbox
+            && (req.image.is_some() || req.flavor.is_some())
+        {
+            return Err(SandboxJobError::InvalidSandboxOption {
+                field: if req.image.is_some() {
+                    "image"
+                } else {
+                    "flavor"
+                }
+                .into(),
+                detail: "not applicable to the local-sandbox substrate".into(),
+            });
+        }
+        if let Some(dir) = &req.working_directory {
+            if !std::path::Path::new(dir).is_dir() {
+                return Err(SandboxJobError::InvalidRequest {
+                    field: "workingDirectory".into(),
+                    detail: "is not an existing directory".into(),
+                });
+            }
+        }
+
+        let job_id = new_job_id();
+        let now = Utc::now();
+        let job_dir = self.ledger.job_dir(&job_id);
+        let (owns_wd, working_directory) = match &req.working_directory {
+            Some(dir) => (false, PathBuf::from(dir)),
+            None => (true, job_dir.join("work")),
+        };
+
+        // ---- R1: admission + record, atomically w.r.t. other creates ----
+        let record = {
+            let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+            if let Some(key) = &idempotency_key {
+                if let Some((existing, _)) =
+                    inner.idempotency.get(&(tenant.to_string(), key.clone()))
+                {
+                    if let Some(entry) = inner.jobs.get(existing) {
+                        return Ok(CreateOutcome {
+                            job: entry.record.job.clone(),
+                            replayed: true,
+                        });
+                    }
+                }
+            }
+            if let Some(live) = inner.jobs.values().find(|e| {
+                e.record.tenant == tenant
+                    && e.record.job.name == req.name
+                    && !e.record.job.state.is_tombstone()
+            }) {
+                return Err(SandboxJobError::NameConflict {
+                    existing_job_id: live.record.job.id.clone(),
+                });
+            }
+            let live = inner
+                .jobs
+                .values()
+                .filter(|e| {
+                    e.record.job.substrate == req.substrate && !e.record.job.state.is_terminal()
+                })
+                .count();
+            if live >= self.config.max_concurrent_jobs as usize {
+                return Err(SandboxJobError::CapacityExhausted(format!(
+                    "{} of {} concurrent {} jobs are running",
+                    live, self.config.max_concurrent_jobs, req.substrate
+                )));
+            }
+            let pre_spawn_payload = serde_json::json!({ "jobId": job_id, "tenant": tenant, "serverId": self.server_id() });
+            let record = LedgerRecord {
+                version: ledger::LEDGER_RECORD_VERSION,
+                tenant: tenant.to_string(),
+                idempotency_key: idempotency_key.clone(),
+                owns_working_directory: owns_wd,
+                working_directory: working_directory.clone(),
+                cleanup_payload: pre_spawn_payload.clone(),
+                job: SandboxJob {
+                    id: job_id.clone(),
+                    name: req.name.clone(),
+                    substrate: req.substrate,
+                    state: SandboxJobState::Pending,
+                    termination_reason: None,
+                    exit_code: None,
+                    error: None,
+                    labels: req.labels.clone(),
+                    command: req.command.clone(),
+                    created_at: now,
+                    started_at: None,
+                    ended_at: None,
+                    expires_at: now + chrono::Duration::seconds(ttl as i64),
+                    tombstone_expires_at: None,
+                    ttl_seconds: ttl,
+                    idle_timeout_seconds: req.idle_timeout_seconds,
+                    cleanup_token: token_for(req.substrate, &pre_spawn_payload),
+                    host: self.host_info(),
+                    addresses: Vec::new(),
+                    links: SandboxJobLinks {
+                        self_link: format!("/api/v1/sandbox-jobs/{job_id}"),
+                        logs: format!("/api/v1/sandbox-jobs/{job_id}/logs"),
+                    },
+                },
+            };
+            // Durable BEFORE the resource exists. If this fails, nothing was
+            // created and the request fails cleanly.
+            self.ledger
+                .write(&record)
+                .map_err(|e| SandboxJobError::Internal(format!("ledger write failed: {e:#}")))?;
+            if let Some(key) = &idempotency_key {
+                inner.idempotency.insert(
+                    (tenant.to_string(), key.clone()),
+                    (job_id.clone(), Instant::now()),
+                );
+            }
+            let (done, _) = tokio::sync::watch::channel(false);
+            inner.jobs.insert(
+                job_id.clone(),
+                JobEntry {
+                    record: record.clone(),
+                    control: None,
+                    last_output: (0, Instant::now()),
+                    done,
+                },
+            );
+            record
+        };
+
+        // ---- create the substrate resource ----
+        self.update(&job_id, |r| {
+            if r.job.state == SandboxJobState::Pending {
+                r.job.state = SandboxJobState::Starting;
+            }
+        });
+        let prepared = (|| -> Result<SpawnSpec> {
+            std::fs::create_dir_all(&job_dir)?;
+            if owns_wd {
+                std::fs::create_dir_all(&working_directory)?;
+            }
+            let mut env = self.config.base_env.clone();
+            env.extend(req.env.clone());
+            env.insert(JOB_ID_ENV.into(), job_id.clone());
+            env.insert(JOB_NAME_ENV.into(), req.name.clone());
+            Ok(SpawnSpec {
+                job_id: job_id.clone(),
+                name: req.name.clone(),
+                command: req.command.clone(),
+                stdin: req.stdin.clone(),
+                env,
+                working_directory: working_directory.clone(),
+                options: req.sandbox.clone(),
+                labels: req.labels.clone(),
+                stdout_path: job_dir.join("stdout.log"),
+                stderr_path: job_dir.join("stderr.log"),
+            })
+        })();
+        let spawned = match prepared {
+            Ok(spec) => backend.spawn(spec).await,
+            Err(e) => Err(e),
+        };
+        let spawned = match spawned {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(job_id = %job_id, error = %format!("{e:#}"), "sandbox job launch failed");
+                if record.owns_working_directory {
+                    let _ = remove_dir_all_if_exists(&working_directory);
+                }
+                let job = self.finish(&job_id, |r| {
+                    r.job.state = SandboxJobState::Failed;
+                    r.job.termination_reason = Some(SandboxTerminationReason::LaunchFailed);
+                    r.job.error = Some(format!("{e:#}"));
+                    r.job.ended_at = Some(Utc::now());
+                });
+                return Ok(CreateOutcome {
+                    job: job.ok_or_else(|| SandboxJobError::Internal("job vanished".into()))?,
+                    replayed: false,
+                });
+            }
+        };
+
+        // Bind the substrate payload to this tenant and server so a token can
+        // only be redeemed where it was issued.
+        let mut cleanup_payload = spawned.cleanup_payload;
+        if let Some(obj) = cleanup_payload.as_object_mut() {
+            obj.insert("tenant".into(), tenant.into());
+            obj.insert("serverId".into(), self.server_id().into());
+        }
+        let token = token_for(req.substrate, &cleanup_payload);
+        let destroy_raced = {
+            let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+            let entry = inner.jobs.get_mut(&job_id).expect("job recorded above");
+            entry.control = Some(spawned.control.clone());
+            entry.record.cleanup_payload = cleanup_payload;
+            entry.record.job.cleanup_token = token;
+            let raced = entry.record.job.state == SandboxJobState::Destroying;
+            if !raced {
+                entry.record.job.state = SandboxJobState::Running;
+                entry.record.job.started_at = Some(Utc::now());
+            }
+            self.persist(&entry.record);
+            raced
+        };
+        self.spawn_exit_watcher(job_id.clone(), spawned.exit);
+        if destroy_raced {
+            // A DELETE arrived while we were spawning; honour it now.
+            let _ = self.teardown(&job_id, SandboxTerminationReason::Destroyed).await;
+        }
+        let job = self.get(tenant, &job_id)?;
+        Ok(CreateOutcome {
+            job,
+            replayed: false,
+        })
+    }
+
+    /// Mutate a record under the lock and persist it.
+    fn update(&self, job_id: &str, f: impl FnOnce(&mut LedgerRecord)) -> Option<SandboxJob> {
+        let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+        let entry = inner.jobs.get_mut(job_id)?;
+        f(&mut entry.record);
+        self.persist(&entry.record);
+        Some(entry.record.job.clone())
+    }
+
+    /// Like [`Self::update`] for a transition into a terminal state: also
+    /// releases waiters.
+    fn finish(&self, job_id: &str, f: impl FnOnce(&mut LedgerRecord)) -> Option<SandboxJob> {
+        let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+        let entry = inner.jobs.get_mut(job_id)?;
+        f(&mut entry.record);
+        entry.control = None;
+        self.persist(&entry.record);
+        let _ = entry.done.send(true);
+        Some(entry.record.job.clone())
+    }
+
+    fn spawn_exit_watcher(
+        self: &Arc<Self>,
+        job_id: String,
+        exit: tokio::sync::oneshot::Receiver<JobExit>,
+    ) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let exit = exit.await.unwrap_or(JobExit {
+                exit_code: None,
+                detail: Some("job watcher lost".into()),
+            });
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            let owned_wd = {
+                let inner = manager.inner.lock().expect("sandbox job lock poisoned");
+                inner.jobs.get(&job_id).and_then(|e| {
+                    // A job being destroyed is finished by the teardown path.
+                    (e.record.job.state == SandboxJobState::Running
+                        || e.record.job.state == SandboxJobState::Starting)
+                        .then(|| {
+                            e.record
+                                .owns_working_directory
+                                .then(|| e.record.working_directory.clone())
+                        })
+                })
+            };
+            let Some(owned_wd) = owned_wd else {
+                return;
+            };
+            // R2: free the substrate on completion.
+            if let Some(dir) = owned_wd {
+                let _ = remove_dir_all_if_exists(&dir);
+            }
+            manager.finish(&job_id, |r| {
+                r.job.state = SandboxJobState::Exited;
+                r.job.termination_reason = Some(SandboxTerminationReason::Completed);
+                r.job.exit_code = exit.exit_code;
+                r.job.error = exit.detail;
+                r.job.ended_at = Some(Utc::now());
+            });
+        });
+    }
+
+    /// Tear down a job (idempotent). Returns the final record.
+    async fn teardown(
+        self: &Arc<Self>,
+        job_id: &str,
+        reason: SandboxTerminationReason,
+    ) -> Result<SandboxJob, SandboxJobError> {
+        enum Plan {
+            AlreadyDone(Box<SandboxJob>),
+            Tombstone,
+            Wait(tokio::sync::watch::Receiver<bool>),
+            Kill(
+                Option<Arc<dyn JobControl>>,
+                tokio::sync::watch::Receiver<bool>,
+            ),
+        }
+        let plan = {
+            let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+            let entry = inner
+                .jobs
+                .get_mut(job_id)
+                .ok_or_else(|| SandboxJobError::NotFound(format!("no sandbox job '{job_id}'")))?;
+            match entry.record.job.state {
+                SandboxJobState::Destroyed => Plan::AlreadyDone(Box::new(entry.record.job.clone())),
+                SandboxJobState::Exited | SandboxJobState::Failed => Plan::Tombstone,
+                SandboxJobState::Destroying => Plan::Wait(entry.done.subscribe()),
+                SandboxJobState::Pending | SandboxJobState::Starting => {
+                    // `create` is mid-spawn; it will observe Destroying and
+                    // call back into teardown once it holds the handle.
+                    entry.record.job.state = SandboxJobState::Destroying;
+                    entry.record.job.termination_reason = Some(reason);
+                    self.persist(&entry.record);
+                    Plan::Wait(entry.done.subscribe())
+                }
+                SandboxJobState::Running => {
+                    entry.record.job.state = SandboxJobState::Destroying;
+                    entry.record.job.termination_reason = Some(reason);
+                    self.persist(&entry.record);
+                    Plan::Kill(entry.control.clone(), entry.done.subscribe())
+                }
+            }
+        };
+        let retention = self.tombstone_retention_chrono();
+        match plan {
+            Plan::AlreadyDone(job) => Ok(*job),
+            Plan::Tombstone => self
+                .update(job_id, |r| {
+                    r.job.state = SandboxJobState::Destroyed;
+                    r.job.tombstone_expires_at = Some(Utc::now() + retention);
+                })
+                .ok_or_else(|| SandboxJobError::NotFound(job_id.into())),
+            Plan::Wait(mut done) => {
+                // The `create` path may still hold no handle (Pending/Starting)
+                // — if it is us who must finish (handle now present), do so.
+                let control = {
+                    let inner = self.inner.lock().expect("sandbox job lock poisoned");
+                    inner.jobs.get(job_id).and_then(|e| e.control.clone())
+                };
+                if let Some(control) = control {
+                    self.kill_and_finish(job_id, control).await;
+                } else {
+                    let _ = done.wait_for(|d| *d).await;
+                }
+                self.get_by_id(job_id)
+            }
+            Plan::Kill(control, _done) => {
+                match control {
+                    Some(control) => self.kill_and_finish(job_id, control).await,
+                    None => {
+                        self.finish_destroyed(job_id);
+                    }
+                }
+                self.get_by_id(job_id)
+            }
+        }
+    }
+
+    async fn kill_and_finish(&self, job_id: &str, control: Arc<dyn JobControl>) {
+        control.terminate(self.config.destroy_grace).await;
+        self.finish_destroyed(job_id);
+    }
+
+    fn finish_destroyed(&self, job_id: &str) {
+        let retention = self.tombstone_retention_chrono();
+        let owned = {
+            let inner = self.inner.lock().expect("sandbox job lock poisoned");
+            inner.jobs.get(job_id).and_then(|e| {
+                e.record.owns_working_directory.then(|| e.record.working_directory.clone())
+            })
+        };
+        if let Some(dir) = owned {
+            let _ = remove_dir_all_if_exists(&dir);
+        }
+        self.finish(job_id, |r| {
+            if r.job.state != SandboxJobState::Destroyed {
+                r.job.state = SandboxJobState::Destroyed;
+                r.job.ended_at.get_or_insert(Utc::now());
+                r.job.tombstone_expires_at = Some(Utc::now() + retention);
+            }
+        });
+    }
+
+    fn get_by_id(&self, job_id: &str) -> Result<SandboxJob, SandboxJobError> {
+        let inner = self.inner.lock().expect("sandbox job lock poisoned");
+        inner
+            .jobs
+            .get(job_id)
+            .map(|e| e.record.job.clone())
+            .ok_or_else(|| SandboxJobError::NotFound(job_id.into()))
+    }
+
+    /// `DELETE /sandbox-jobs/{job}`. With `wait == false` the teardown runs in
+    /// the background and the `destroying` record is returned.
+    pub async fn destroy(
+        self: &Arc<Self>,
+        tenant: &str,
+        key: &str,
+        wait: bool,
+    ) -> Result<SandboxJob, SandboxJobError> {
+        let job_id = {
+            let inner = self.inner.lock().expect("sandbox job lock poisoned");
+            Self::resolve(&inner, tenant, key)
+                .map(|e| e.record.job.id.clone())
+                .ok_or_else(|| SandboxJobError::NotFound(format!("no sandbox job '{key}'")))?
+        };
+        if wait {
+            return self.teardown(&job_id, SandboxTerminationReason::Destroyed).await;
+        }
+        let me = Arc::clone(self);
+        let id = job_id.clone();
+        tokio::spawn(async move {
+            let _ = me.teardown(&id, SandboxTerminationReason::Destroyed).await;
+        });
+        // Give the teardown task a chance to flip the state before replying.
+        tokio::task::yield_now().await;
+        self.get_by_id(&job_id)
+    }
+
+    /// `POST /sandbox-jobs/cleanup`.
+    pub async fn cleanup_token(
+        self: &Arc<Self>,
+        tenant: &str,
+        token: &str,
+    ) -> Result<SandboxCleanupOutcome, SandboxJobError> {
+        let (substrate, payload) =
+            parse_token(token).ok_or_else(|| SandboxJobError::InvalidRequest {
+                field: "cleanupToken".into(),
+                detail: "malformed cleanup token".into(),
+            })?;
+        let job_id = payload.get("jobId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let foreign = || {
+            SandboxJobError::NotFound(
+                "cleanup token was not issued to this tenant by this server".into(),
+            )
+        };
+        // Tokens minted before spawn carry tenant/server; the substrate
+        // payload minted after spawn is resolved through the ledger entry.
+        if let Some(t) = payload.get("tenant").and_then(|v| v.as_str()) {
+            if t != tenant {
+                return Err(foreign());
+            }
+        }
+        if let Some(s) = payload.get("serverId").and_then(|v| v.as_str()) {
+            if s != self.server_id() {
+                return Err(foreign());
+            }
+        }
+        let known = {
+            let inner = self.inner.lock().expect("sandbox job lock poisoned");
+            inner.jobs.get(&job_id).map(|e| (e.record.tenant.clone(), e.record.job.state))
+        };
+        match known {
+            Some((owner, _)) if owner != tenant => Err(foreign()),
+            Some((_, state)) => {
+                let already = state.is_terminal();
+                self.teardown(&job_id, SandboxTerminationReason::Reaped).await?;
+                Ok(if already {
+                    SandboxCleanupOutcome::AlreadyFreed
+                } else {
+                    SandboxCleanupOutcome::Freed
+                })
+            }
+            None => {
+                // No ledger entry (tombstone expired, or ledger lost): the
+                // substrate tears down from the token alone.
+                let backend = self.backends.get(&substrate).cloned().ok_or_else(|| {
+                    SandboxJobError::SubstrateUnavailable {
+                        substrate,
+                        reason: "no backend is configured".into(),
+                    }
+                })?;
+                backend
+                    .cleanup_from_token(&payload, self.config.destroy_grace)
+                    .await
+                    .map_err(|e| SandboxJobError::Internal(format!("{e:#}")))
+            }
+        }
+    }
+
+    /// One sweeper pass: TTL, idle timeout, tombstone expiry, idempotency GC.
+    pub async fn sweep(self: &Arc<Self>) {
+        let now = Utc::now();
+        let mut expire = Vec::new();
+        let mut idle = Vec::new();
+        let mut drop_tombstones = Vec::new();
+        let mut tombstone_expired_exits = Vec::new();
+        {
+            let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+            let window = self.config.idempotency_window;
+            inner.idempotency.retain(|_, (_, seen)| seen.elapsed() < window);
+            for (id, entry) in inner.jobs.iter_mut() {
+                let job = &entry.record.job;
+                match job.state {
+                    SandboxJobState::Running => {
+                        if now >= job.expires_at {
+                            expire.push(id.clone());
+                            continue;
+                        }
+                        if let Some(idle_s) = job.idle_timeout_seconds {
+                            let dir = self.ledger.job_dir(id);
+                            let size = ["stdout.log", "stderr.log"]
+                                .iter()
+                                .filter_map(|f| std::fs::metadata(dir.join(f)).ok())
+                                .map(|m| m.len())
+                                .sum::<u64>();
+                            if size != entry.last_output.0 {
+                                entry.last_output = (size, Instant::now());
+                            } else if entry.last_output.1.elapsed() >= Duration::from_secs(idle_s) {
+                                idle.push(id.clone());
+                            }
+                        }
+                    }
+                    SandboxJobState::Exited | SandboxJobState::Failed => {
+                        if now >= job.expires_at {
+                            tombstone_expired_exits.push(id.clone());
+                        }
+                    }
+                    SandboxJobState::Destroyed => {
+                        if job.tombstone_expires_at.is_some_and(|t| now >= t) {
+                            drop_tombstones.push(id.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for id in &drop_tombstones {
+                if let Some(entry) = inner.jobs.remove(id) {
+                    if let Some(key) = entry.record.idempotency_key {
+                        inner.idempotency.remove(&(entry.record.tenant, key));
+                    }
+                }
+            }
+        }
+        for id in drop_tombstones {
+            if let Err(e) = self.ledger.remove(&id) {
+                tracing::warn!(job_id = %id, error = %e, "failed to remove expired sandbox-job tombstone");
+            }
+        }
+        for id in tombstone_expired_exits {
+            let _ = self.teardown(&id, SandboxTerminationReason::TtlExpired).await;
+        }
+        for (ids, reason) in [
+            (expire, SandboxTerminationReason::TtlExpired),
+            (idle, SandboxTerminationReason::IdleTimeout),
+        ] {
+            for id in ids {
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = me.teardown(&id, reason).await;
+                });
+            }
+        }
+    }
+
+    /// Build and sign the capability manifest.
+    pub fn capabilities(&self) -> Result<SignedCapabilityManifest> {
+        let now = Utc::now();
+        let substrates: Vec<SubstrateCapability> = SandboxSubstrate::ALL
+            .into_iter()
+            .map(|name| match self.backends.get(&name) {
+                Some(b) => SubstrateCapability {
+                    name,
+                    available: true,
+                    isolation: b.isolation(),
+                    max_concurrent_jobs: Some(self.config.max_concurrent_jobs),
+                    reason: None,
+                },
+                None => SubstrateCapability {
+                    name,
+                    available: false,
+                    isolation: Vec::new(),
+                    max_concurrent_jobs: None,
+                    reason: Some(
+                        self.unavailable
+                            .get(&name)
+                            .cloned()
+                            .unwrap_or_else(|| "no backend is configured".into()),
+                    ),
+                },
+            })
+            .collect();
+        let os = std::env::consts::OS.to_string();
+        let arch = std::env::consts::ARCH.to_string();
+        let labels = derive_capability_labels(&os, &arch, &substrates, &self.config.extra_labels);
+        let manifest = CapabilityManifest {
+            schema: CAPABILITY_MANIFEST_SCHEMA.into(),
+            server_id: self.server_id(),
+            issued_at: now,
+            expires_at: now
+                + chrono::Duration::from_std(self.config.manifest_validity)
+                    .unwrap_or_else(|_| chrono::Duration::minutes(10)),
+            os,
+            arch,
+            substrates,
+            limits: CapabilityLimits {
+                max_ttl_seconds: self.config.max_ttl_seconds,
+                default_ttl_seconds: self.config.default_ttl_seconds,
+            },
+            labels,
+        };
+        self.signer.sign(&manifest).context("signing capability manifest")
+    }
+}
+
+#[cfg(test)]
+mod tests;

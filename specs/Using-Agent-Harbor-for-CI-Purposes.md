@@ -24,8 +24,9 @@ non-duplicated content is the cleanup policy in [Normative cleanup policies](#no
 
 **Consumers:** the GARM `garm-provider-agentharbor` adapter and the direct
 (no-agent) sandbox-launch endpoints added to the [REST Service](../milestones/REST-Service/REST-Service.status.md)
-(see [REST API](REST-Service/API.md)), specified in the fleet campaign
-`reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`.
+(see [Direct Sandbox Launch](REST-Service/Direct-Sandbox-Launch.md), which maps
+the cleanup policies below onto concrete endpoint semantics), specified in the
+fleet campaign `reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`.
 
 ## Why Agent Harbor is advantageous for CI
 
