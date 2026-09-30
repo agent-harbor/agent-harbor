@@ -384,6 +384,49 @@ impl ResourceIntentStore {
         Ok(sqlx::query(&sql).bind(branch_id).fetch_optional(&self.pool).await?.is_some())
     }
 
+    /// Bump a branch's last-activity timestamp because a user just did
+    /// something with it — entering it, or running a command in it
+    /// (`Task-Resource-Management.md` §6: an exec *is* activity, and an
+    /// actively used branch must not be flagged abandoned and reaped).
+    ///
+    /// UPDATE-only on purpose: it returns `false` for a branch the ledger does
+    /// not hold rather than inserting one. Every path that *creates* an
+    /// ownership root does so with [`ensure_branch`](Self::ensure_branch) before
+    /// recording an obligation; a heartbeat that could conjure a branch would
+    /// create a root with no intents, which the abandonment listing would then
+    /// report forever as a branch owning nothing.
+    ///
+    /// Unlike [`heartbeat_branch_if_intent_active`](Self::heartbeat_branch_if_intent_active)
+    /// this is not fenced on an intent, because it reports *user* activity on a
+    /// persistent branch rather than an owner process's liveness.
+    pub async fn touch_branch_activity(&self, branch_id: &str) -> Result<bool> {
+        let read_sql = portable(
+            &self.pool,
+            "SELECT last_seen FROM resource_branches WHERE id = ?",
+        )
+        .await?;
+        let update_sql = portable(
+            &self.pool,
+            "UPDATE resource_branches SET last_seen = ? WHERE id = ?",
+        )
+        .await?;
+
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(&read_sql).bind(branch_id).fetch_optional(&mut *tx).await?
+        else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let current = row.try_get::<String, _>("last_seen")?;
+        let now = db_now_conn(&mut tx).await?;
+        // Monotonic, like every other heartbeat writer: a clock that steps back
+        // must not make a branch look idler than it already was.
+        let next = monotonic_heartbeat_timestamp(&current, &now)?;
+        sqlx::query(&update_sql).bind(next).bind(branch_id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// **R1: persist intent before allocation.** Commit a `creating`-state
     /// intent row for `plan`, keyed idempotently by its idempotency token,
     /// **before** any provider create side effect runs.
