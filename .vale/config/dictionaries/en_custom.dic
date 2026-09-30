@@ -1,4 +1,4 @@
-3017
+3019
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -391,6 +391,7 @@ NEWUSER
 NEWUTS
 NILFS
 NOFILE
+NOINHERIT
 NONBLOCK
 NOPASSWD
 NOREPLACE
@@ -432,6 +433,7 @@ OpenHands
 Optimisation
 Orbstack
 Organisation
+Overridability
 PASSCRED
 PATHEXT
 PAYG
