@@ -42,11 +42,23 @@ class YarnIntegrityTests(unittest.TestCase):
             delete=False,
         ) as handle:
             log_path = Path(handle.name)
+            # Run the vendored release that `yarnPath` would dispatch to anyway.
+            # On Windows a bare `yarn` is a `yarn.cmd` shim that CreateProcess
+            # cannot find, and cmd.exe would re-parse its paths (see
+            # scripts/hooks/run-eslint.py). A missing Node still fails loudly.
             proc = subprocess.run(
-                ["yarn", "install", "--immutable", "--check-cache"],
+                [
+                    "node",
+                    str(ROOT / ".yarn/releases/yarn-4.13.0.cjs"),
+                    "install",
+                    "--immutable",
+                    "--check-cache",
+                ],
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             handle.write(proc.stdout)
             handle.write(proc.stderr)

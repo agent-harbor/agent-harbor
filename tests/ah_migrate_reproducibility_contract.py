@@ -28,9 +28,9 @@ OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "6aa6ab94d0cdd1da6a8b03490691753296a84ab4"
-PLATFORM_NAR = "sha256-VzjE254YcrmxH7+xVfCBswSM1PyYw2tGGxZKp+XjnHs="
-PLATFORM_LAST_MODIFIED = 1790199278
+PLATFORM_REV = "1d53feb3af8d67e46a54c04ed1363bcdcab0bfee"
+PLATFORM_NAR = "sha256-kq/NxtP9MLy5qXaB8vQJl+f20mq7y6zD7s6M33sXSvk="
+PLATFORM_LAST_MODIFIED = 1790410851
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
@@ -257,6 +257,13 @@ def validate_workflow(text: str) -> None:
         branches == ["dev"],
         "workflow: Nix pull-request gate must target exactly the active dev mainline",
     )
+    # Build devshell / Build package are required checks on `dev`, which merges
+    # through a merge queue: the workflow must report on merge_group commits.
+    merge_group = triggers.get("merge_group")
+    require(
+        merge_group == {"types": ["checks_requested"]},
+        "workflow: Nix gate must run on merge_group checks_requested",
+    )
 
     jobs = workflow.get("jobs")
     require(isinstance(jobs, dict), "workflow: jobs must be a mapping")
@@ -433,11 +440,33 @@ def validate_shallow_checkout() -> None:
             stderr=subprocess.PIPE,
             text=True,
         )
+        # An undeclared shallow repository must be refused; that refusal is why
+        # the gate declares `&shallow=1`. Nix <= 2.31 refuses it by policy
+        # ("... shallow repositories are only allowed when `shallow = true;`").
+        # Nix 2.35 (what setup-nix installs on the Ubuntu ephemeral runners)
+        # dropped that policy from libfetchers/git.cc, but the undeclared input
+        # still fails, now because a shallow clone cannot provide `revCount`
+        # ("... is a shallow Git repository, so 'revCount' is not available").
+        # Either wording is the same refusal; anything else, including success,
+        # fails this contract.
+        nix_version = subprocess.run(
+            ["nix", "--version"],
+            cwd=ROOT,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ).stdout
+        refusal_reasons = (
+            "shallow repositories are only allowed",
+            "so 'revCount' is not available",
+        )
         require(
             undeclared.returncode != 0
             and "is a shallow Git repository" in undeclared.stderr
-            and "shallow repositories are only allowed" in undeclared.stderr,
-            "shallow fixture: undeclared input did not fail for shallow-repository policy",
+            and any(reason in undeclared.stderr for reason in refusal_reasons),
+            "shallow fixture: undeclared input did not fail for shallow-repository policy "
+            f"(nix: {nix_version.strip()!r}, exit {undeclared.returncode})",
         )
 
         declared = subprocess.run(

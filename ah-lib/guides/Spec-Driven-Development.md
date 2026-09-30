@@ -20,10 +20,10 @@ Each document type answers exactly one fundamental question. Blurring this bound
 
 A common failure mode in modular specifications is burying domain architecture inside command-line interface documents, or conversely, cluttering architectural specifications with transient CLI flag mechanics.
 
-| Specification Class | Role | Owns | Does NOT Own |
-| :--- | :--- | :--- | :--- |
-| **CLI Specifications** (`specs/CLI/<cmd>.md`) | **Interface Contracts** | Command syntax, flags, argument types, ENV variable mappings (`AH_*`), interactive vs. non-interactive modes, TTY detection, pipe handling (e.g. `SIGPIPE`), exit code taxonomy, stdout/stderr formatting (`--json`), and local input validation. | Domain state machines, cryptographic algorithms, protocol wire frames, storage schemas, and backend business logic. |
-| **Domain Specifications** (`specs/<Subsystem>.md`) | **System Architecture** | Subsystem architecture, invariants, data models, state transitions, security boundaries, and wire protocols. | Transient command flags, shell completion scripts, and CLI formatting conventions. |
+| Specification Class                                | Role                    | Owns                                                                                                                                                                                                                                              | Does NOT Own                                                                                                        |
+| :------------------------------------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------ |
+| **CLI Specifications** (`specs/CLI/<cmd>.md`)      | **Interface Contracts** | Command syntax, flags, argument types, ENV variable mappings (`AH_*`), interactive vs. non-interactive modes, TTY detection, pipe handling (e.g. `SIGPIPE`), exit code taxonomy, stdout/stderr formatting (`--json`), and local input validation. | Domain state machines, cryptographic algorithms, protocol wire frames, storage schemas, and backend business logic. |
+| **Domain Specifications** (`specs/<Subsystem>.md`) | **System Architecture** | Subsystem architecture, invariants, data models, state transitions, security boundaries, and wire protocols.                                                                                                                                      | Transient command flags, shell completion scripts, and CLI formatting conventions.                                  |
 
 ### The Golden Rule of CLI Specifications
 

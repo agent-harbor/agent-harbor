@@ -52,15 +52,15 @@ to work identically regardless of agent type.
 
 ## Crate Organization
 
-| Component                   | Location                           | Notes                                                         |
-| --------------------------- | ---------------------------------- | ------------------------------------------------------------- |
-| `AgentActivitySource` trait | `ah-domain-types`                  | Producer interface (parameterized with `Event = SessionEvent`)|
-| `AgentActivitySink` trait   | `ah-domain-types`                  | Consumer interface (parameterized with `Event = SessionEvent`)|
-| `SessionEvent` enum         | `ah-domain-types`                  | Canonical domain event enum (re-exported by `ah-core`)        |
-| Wire `SessionEvent` union   | `ah-rest-api-contract`             | Flat SSZ/JSON wire schema for REST and SSE                    |
-| ACP client implementation   | `ah-agents/src/acp.rs`             | Shared by access point and TUI                                |
-| Access point server         | `ah-cli/src/agent/access_point.rs` | Uses `ah-agents`                                              |
-| ACP TUI client              | `ah-tui/src/acp_client.rs`         | Consumes `SessionEvent` for view model rendering              |
+| Component                   | Location                           | Notes                                                          |
+| --------------------------- | ---------------------------------- | -------------------------------------------------------------- |
+| `AgentActivitySource` trait | `ah-domain-types`                  | Producer interface (parameterized with `Event = SessionEvent`) |
+| `AgentActivitySink` trait   | `ah-domain-types`                  | Consumer interface (parameterized with `Event = SessionEvent`) |
+| `SessionEvent` enum         | `ah-domain-types`                  | Canonical domain event enum (re-exported by `ah-core`)         |
+| Wire `SessionEvent` union   | `ah-rest-api-contract`             | Flat SSZ/JSON wire schema for REST and SSE                     |
+| ACP client implementation   | `ah-agents/src/acp.rs`             | Shared by access point and TUI                                 |
+| Access point server         | `ah-cli/src/agent/access_point.rs` | Uses `ah-agents`                                               |
+| ACP TUI client              | `ah-tui/src/acp_client.rs`         | Consumes `SessionEvent` for view model rendering               |
 
 ### Dependency Graph
 
@@ -752,11 +752,11 @@ This section consolidates all known implementation gaps for easy tracking:
 
 ### High Priority (Core Functionality)
 
-| Gap                                       | Location                 | Description                                                                                                                                               |
-| ----------------------------------------- | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Incomplete ACP → SessionEvent translation | `acp_session.rs:775-792` | Only extracts `thought` from `session/update`; all other message types produce `RawAcpMessage`. Need to implement full translation in `ah-acp-bridge`.    |
-| Hardcoded exit code                       | `acp_session.rs:707-708` | `SandboxCommandCompleted` always reports `exit_code: Some(0)`. Need to propagate from `PassthroughRecorder::run()`.                                       |
-| Hardcoded output stats                    | `acp_session.rs:709-714` | Output stats (stdout_bytes, stderr_bytes, etc.) are zeros. `TerminalCommandExecutor` needs to expose this data.                                           |
+| Gap                                       | Location                 | Description                                                                                                                                            |
+| ----------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Incomplete ACP → SessionEvent translation | `acp_session.rs:775-792` | Only extracts `thought` from `session/update`; all other message types produce `RawAcpMessage`. Need to implement full translation in `ah-acp-bridge`. |
+| Hardcoded exit code                       | `acp_session.rs:707-708` | `SandboxCommandCompleted` always reports `exit_code: Some(0)`. Need to propagate from `PassthroughRecorder::run()`.                                    |
+| Hardcoded output stats                    | `acp_session.rs:709-714` | Output stats (stdout_bytes, stderr_bytes, etc.) are zeros. `TerminalCommandExecutor` needs to expose this data.                                        |
 
 ### Migration Work
 
@@ -768,9 +768,9 @@ This section consolidates all known implementation gaps for easy tracking:
 
 ### REST/SSE Integration
 
-| Gap                                        | Location    | Description                                                          |
-| ------------------------------------------ | ----------- | -------------------------------------------------------------------- |
-| SSE streaming of new SessionEvent variants | REST server | `SandboxCommandStarted`/`Completed` events need SSE serialization    |
+| Gap                                        | Location    | Description                                                       |
+| ------------------------------------------ | ----------- | ----------------------------------------------------------------- |
+| SSE streaming of new SessionEvent variants | REST server | `SandboxCommandStarted`/`Completed` events need SSE serialization |
 
 ### Code Duplication to Consolidate
 

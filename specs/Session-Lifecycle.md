@@ -145,12 +145,12 @@ The `Session` emits canonical, timestamped transition events into the recorded s
 (implemented as first-class variants in `ah-rest-api-contract::types::SessionEvent` and `.ahr` streams).
 These are the source of truth other subsystems consume:
 
-| Event                  | Emitted when                                                                                                                                             |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SessionStarted`       | The session's first live process starts (`SessionEvent::session_started`).                                                                               |
+| Event                  | Emitted when                                                                                                                                                         |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SessionStarted`       | The session's first live process starts (`SessionEvent::session_started`).                                                                                           |
 | `SessionAwaitingInput` | The session requests input and parks (goes `Dormant` waiting on a human/Manager reply). Carries the request that opened it (`SessionEvent::session_awaiting_input`). |
-| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, or system; `SessionEvent::session_resumed`).     |
-| `SessionEnded`         | The session terminates (completed / failed / cancelled; `SessionEvent::session_ended`).                                                                 |
+| `SessionResumed`       | A queued/delivered message causes the session to leave `Dormant` (carries the deliverer: human, Manager, or system; `SessionEvent::session_resumed`).                |
+| `SessionEnded`         | The session terminates (completed / failed / cancelled; `SessionEvent::session_ended`).                                                                              |
 
 These events let the UI show live-vs-dormant accurately, let the analytics
 [Session Activity Model](Session-Analytics.md#session-activity-model-idle-non-idle-turn)

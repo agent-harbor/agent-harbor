@@ -21,7 +21,7 @@ REAL_MKTEMP = shutil.which("mktemp")
 REAL_MV = shutil.which("mv")
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 HELPER_PATH = ROOT / "scripts" / "nix-pkg-build.sh"
-SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@main"
+SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
 # Named in failure messages so an author who has just added a workflow is told
 # exactly which files to edit, instead of having to find these oracles first.
 CONTRACT_FILE = "tests/attic_workflow_contract.py"
@@ -47,6 +47,7 @@ EXPECTED_CALLERS = {
     "gui-tests.yml": 3,
     "nix-ci.yml": 4,
     "packer-images.yml": 2,
+    "publish-release.yml": 1,
     "release.yml": 9,
     "reusable-deploy-site.yml": 1,
     "sync-openapi.yml": 1,
@@ -55,7 +56,12 @@ EXPECTED_CALLERS = {
     "webui-tests.yml": 6,
 }
 
+# `attic-token` is the PULL-only credential (ATTIC_PULL_TOKEN): ephemeral
+# runners carry no host Attic credential, so without it the private cache
+# answers 401 and every devshell rebuilds from source. The push credential
+# (ATTIC_TOKEN) stays confined to the two nix-ci.yml publishers' env.
 READ_INPUTS = {
+    "attic-token": "${{ secrets.ATTIC_PULL_TOKEN }}",
     "trusted-public-keys": "${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}",
     "substituters": "${{ vars.ATTIC_SUBSTITUTER }}",
 }
@@ -220,7 +226,6 @@ DEPRECATED_WORKFLOW_MARKERS = (
 )
 
 FORBIDDEN_SETUP_WRITE_INPUTS = (
-    "attic-token",
     "attic-cache",
     "attic-endpoint",
 )
@@ -421,8 +426,8 @@ def validate(workflows: dict[str, str], helper_text: str) -> int:
     # numbers are independent transcriptions of the same reviewed inventory, so
     # a typo in one of them cannot hide behind the other.
     require(
-        total_calls == 55,
-        f"expected 55 active setup-nix calls, found {total_calls}; update the "
+        total_calls == 56,
+        f"expected 56 active setup-nix calls, found {total_calls}; update the "
         f"literal in {CONTRACT_FILE} and EXPECTED_SETUP_CALLS in {TOTAL_SIBLING}",
     )
 

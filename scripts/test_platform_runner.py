@@ -43,14 +43,37 @@ class PlatformRunnerTests(unittest.TestCase):
             self.assertIsNotNone(bash)
             self.assertIsNotNone(just)
             (binaries / "bash").symlink_to(bash)
+            search_path = [str(binaries)]
+            if os.name == "nt":
+                # Windows `just` translates a recipe's `#!/usr/bin/env` shebang
+                # with `cygpath` looked up on PATH, where POSIX `exec` uses the
+                # absolute path, and the linked MSYS `bash` loads its runtime DLL
+                # through PATH. Git's `usr/bin` provides both, after the fixture.
+                cygpath = shutil.which("cygpath")
+                self.assertIsNotNone(cygpath)
+                search_path.append(str(Path(cygpath).parent))
             # A successful Cargo sentinel exposes the old false-green path;
             # it must never be reached when PostgreSQL cannot start.
             cargo = binaries / "cargo"
             cargo.write_text('#!/usr/bin/env bash\necho CARGO_REACHED\nexit 0\n')
             cargo.chmod(0o755)
-            env = dict(os.environ, PATH=str(binaries), AH_REQUIRE_PLATFORM=required)
+            env = dict(
+                os.environ, PATH=os.pathsep.join(search_path), AH_REQUIRE_PLATFORM=required
+            )
             for key in ("BASH_ENV", "ENV", "DATABASE_URL"):
                 env.pop(key, None)
+            # Nothing ambient may supply what this test withholds. Ask bash, not
+            # the list above: Git's `bin/bash.exe` launcher prepends its own and
+            # $HOME's directories. `command -v` is the PostgreSQL gate's lookup.
+            probe = subprocess.run(
+                [bash, "-c", "command -v initdb pg_ctl createdb psql; cargo"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(probe.stdout, "CARGO_REACHED\n", probe)
             result = subprocess.run(
                 [
                     just, "--justfile", str(fixture / "Justfile"),

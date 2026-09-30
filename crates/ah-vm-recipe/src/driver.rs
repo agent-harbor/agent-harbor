@@ -4395,14 +4395,16 @@ tags = ["latest"]
         let root = tmp.path();
         let pgid_file = root.join("watchdog-pgid.txt");
 
+        // `sh` + `ps` rather than a Perl one-liner: the test already needs
+        // `ps` below, while Perl is absent from the dev shell and from the
+        // persistent NixOS runners' PATH. `$$` is the watchdog process itself
+        // (sh is its executable); the VM id arrives as `$2` and is ignored.
         let command = BuildVmCleanupWatchdogCommand {
-            executable: PathBuf::from("perl"),
+            executable: PathBuf::from("sh"),
             args_before_vm_id: vec![
-                OsString::from("-MPOSIX=getpgrp"),
-                OsString::from("-e"),
-                OsString::from(
-                    "open my $fh, '>', $ARGV[0] or die $!; print {$fh} getpgrp(), qq(\\n);",
-                ),
+                OsString::from("-c"),
+                OsString::from(r#"ps -o pgid= -p $$ > "$1.tmp" && mv "$1.tmp" "$1""#),
+                OsString::from("watchdog-fixture"),
                 pgid_file.as_os_str().to_os_string(),
             ],
             args_after_vm_id: Vec::new(),
@@ -4414,7 +4416,7 @@ tags = ["latest"]
             .expect("watchdog should spawn");
 
         let mut child_pgid = String::new();
-        // A cold ephemeral runner may still be scheduling the Perl interpreter
+        // A cold ephemeral runner may still be scheduling the fixture shell
         // after one second while the workspace suite is saturated. The
         // watchdog contract is about process-group isolation, not sub-second
         // startup, so allow the same five-second window used by other

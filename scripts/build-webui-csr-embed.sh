@@ -9,7 +9,23 @@
 # Nix build of the image.
 set -euo pipefail
 
-(cd webui/app && yarn install && bash scripts/build-csr.sh)
+if [[ -z "${SSL_CERT_FILE:-}" ]]; then
+  if [[ -n "${NIX_SSL_CERT_FILE:-}" ]]; then
+    export SSL_CERT_FILE="${NIX_SSL_CERT_FILE}"
+  elif [[ -f "/etc/ssl/certs/ca-certificates.crt" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
+  elif [[ -f "/etc/ssl/certs/ca-bundle.crt" ]]; then
+    export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+  fi
+fi
+
+if [[ -z "${NODE_OPTIONS:-}" ]]; then
+  export NODE_OPTIONS="--dns-result-order=ipv4first"
+elif [[ "${NODE_OPTIONS}" != *"--dns-result-order=ipv4first"* ]]; then
+  export NODE_OPTIONS="--dns-result-order=ipv4first ${NODE_OPTIONS}"
+fi
+
+(cd webui/app && yarn install --mode=skip-build && bash scripts/build-csr.sh)
 
 # Fail loudly if the CSR build did not produce a usable bundle. Without this the
 # build script could exit 0 on a partial/empty `dist/client/`, and the Nix flake
