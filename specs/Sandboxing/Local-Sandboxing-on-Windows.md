@@ -774,30 +774,96 @@ host — proven to fail against a pre-fix shim.
 
 > **Remaining gaps in this class (tracked, not yet fixed).** The classifier
 > recognises a **volume** by the launcher-published or in-process-resolved
-> identity of a drive it knows about. Two aliasing mechanisms onto the same
-> volume are not yet covered and need their own change:
->
-> - **A second drive letter that aliases the workspace volume**, created
->   _inside_ the sandbox with `subst` / `DefineDosDevice` (e.g. `subst
-W: D:\`). `W:` is a fresh symlink in the process's own device map that the
->   launcher never redirected and no published identity names, so a workspace
->   path spelled `W:\<ws>\x` is classified as an out-of-workspace drive. The
->   general fix is to key classification on the resolved **(volume identity,
->   volume-relative path)** of _every_ drive letter, resolving unknown letters
->   through the process's live device map at classification time.
-> - **Mount points / directory junctions onto the workspace volume.** A
->   reparse point whose target is inside the workspace is followed by the
->   kernel, not the lexical classifier; § 5.6 already lists junctions and
->   symlinks as an aliasing mechanism the short-name rule does not resolve, and
->   the same limit applies here.
->
-> Both are in reach only of resolving the alias to the underlying object, which
-> the shim deliberately avoids on the hot path (it must not issue a hooked
-> `CreateFile`/`GetFinalPathNameByHandle` from inside the classifier). They are
-> lower-severity than the volume-namespace escape above because they require the
-> sandboxed process to first _create_ the alias (`subst`) or the host to have
-> _pre-placed_ a junction into the workspace, whereas the volume GUID/device is
-> simply readable.
+> identity of a drive it knows about. Two further aliasing mechanisms onto the
+> same volume were open until 2026-09-30, and are **closed** below.
+
+**A second drive letter aliasing the workspace volume (closed 2026-09-30).** A
+sandboxed process can create a _second_ drive letter that aliases the workspace
+volume — `subst X: D:\ws`, `DefineDosDeviceW("X:", …)`, or a direct
+`NtCreateSymbolicLinkObject` under its own device-map directory — and then reach
+the workspace as `X:\<ws-relative>\file`. `X:` is a fresh symlink in the
+process's own (shared § 5.8 private) device map that the launcher never
+redirected and no published identity names, so before this change the classifier
+labelled `X:\<ws>\x` as an out-of-workspace drive: a write escaped to the
+**host** workspace under the net-OFF posture, and a blacklisted file spelled
+through the alias skipped the blacklist deny. It is closed two ways, both in the
+shim (`crates/agentharborfs-interpose-shim/src/windows/`):
+
+- **Refuse creation.** Real developer tooling never creates a drive-letter
+  alias — MSYS2/Cygwin, gcc/MinGW, git and cargo build with ordinary files and
+  directories; none run `subst` or call `DefineDosDevice`. So the § 5.11
+  "refuse vs. resolve" decision is **refuse** for creation: the `DefineDosDeviceW`
+  / `DefineDosDeviceA` hooks refuse any drive-letter (re)definition or removal
+  (which also covers `subst.exe`, a same-architecture child the shim injects
+  into), and the `NtCreateSymbolicLinkObject` hook refuses a drive-letter object
+  name — each with `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`. This also
+  keeps such an alias out of the shared private device map entirely.
+- **Resolve at classification (defence in depth, and the primary line for a
+  host-placed alias visible through the `\GLOBAL??` fallback).** The general fix
+  the note above named: `canonicalize_for_daemon` now keys on the resolved
+  **(volume identity, volume-relative path)** of every drive letter. An unknown
+  letter is resolved through the process's **live** device map with
+  `QueryDosDeviceW` (`dealias_drive_letter_path`) — which reads the map and never
+  opens a file, so unlike `CreateFile` / `GetFinalPathNameByHandle` it is safe
+  on the hot path; the sandbox's own workspace/backstore letters are skipped, and
+  results are cached per letter (in-sandbox alias creation being refused, the map
+  is stable for the process lifetime). An alias onto a protected volume then
+  classifies exactly like its real drive-letter spelling; an unrelated alias
+  (`subst Y: C:\tools`) is left untouched.
+
+**Mount points / directory junctions / directory symlinks onto the workspace
+volume (closed 2026-09-30).** A reparse point whose target is inside the
+workspace or a blacklisted directory is followed by the kernel, not the lexical
+classifier (§ 5.6 lists junctions and symlinks as an aliasing mechanism the
+short-name rule does not resolve). A sandboxed process can plant one at a
+writable carve-out with `FSCTL_SET_REPARSE_POINT` (junction / mount point, the
+`mklink /J` primitive) or `CreateSymbolicLinkW` (directory symlink, `mklink /D`),
+and reach the host workspace / a blacklisted file through it. Closed with the
+same refuse-plus-resolve shape, and — per § 5.6's precedent (commit
+`0b86e605f`) — in both the shim and the adapter:
+
+- **Shim, refuse creation.** The `CreateSymbolicLinkW` hook and the
+  `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`, the code
+  `kernel32!DeviceIoControl` and `mklink /J` lower to) refuse to plant a reparse
+  point at an **out-of-workspace** location whose target resolves **into** the
+  workspace or a blacklisted directory (`reparse_creation_escapes`). A reparse
+  point created inside the workspace is mediated by the daemon (an overlay node)
+  and is not this vector.
+- **Daemon + adapter, resolve (defence in depth).** `FsCore::classify_path`
+  already canonicalised a symlink target for the blacklist in interpose mode;
+  it now also reclassifies a resolved target that lands in the **workspace**
+  (routing the access through the overlay instead of the host). The WinFsp
+  adapter's `classify_for_branch` resolves reparse points
+  (`resolve_reparse_target`, `std::fs::canonicalize`) before its own § 5.2
+  enforcement, for the lexically-outside classes that could hide one — the same
+  first-line-shim / defence-in-depth-adapter split the 8.3 short-name rule uses.
+  This covers a host-placed reparse point and any future hook gap.
+
+The daemon half also fixed a pre-existing Windows defect: the interpose
+"blacklist covers symlink targets" realpath check compared
+`std::fs::canonicalize`'s `\\?\` verbatim result against plain-spelled policy
+roots and so never matched on Windows; the verbatim prefix is now stripped
+before the comparison. Note also that with the net ON a `--mount-rw` drive is
+itself redirected into the WinFsp branch, which does not implement
+`FSCTL_SET_REPARSE_POINT` — an in-sandbox junction cannot be created there at
+all, so the junction vector is live only with the net OFF; the directory-symlink
+vector was live in both postures before this change.
+
+Regression coverage: unit tests in the shim's `windows/mod.rs`
+(`dealias_*`, `is_drive_letter_device_name`, `link_target_absolute`,
+`reparse_substitute_name`); defence-in-depth unit tests with real `mklink /J`
+junctions,
+`junctions_into_blacklist_or_workspace_are_reclassified_without_the_shim`
+(adapter) and
+`interpose_junction_is_classified_by_its_resolved_target_on_windows`
+(`FsCore`), each proven to fail with its half of the fix disabled; and
+end-to-end
+`e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+`drive_alias_escape_probe`), which — under both § 5.8 postures — creates each
+alias from inside the sandbox and writes / reads through it, asserting nothing
+reached the host workspace and the blacklist stayed denied; proven to fail
+against a pre-fix shim.
 
 ---
 

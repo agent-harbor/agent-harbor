@@ -4187,3 +4187,189 @@ bash exit 126. Host controls on this machine: `HOST_WMI_RV:21`, every broker
   sandboxed process clear the blacklist or widen the writable carve-outs for its
   children. Not measured here; it needs the same treatment (launcher-owned
   payload, not environment).
+
+### 2026-09-30 — The two remaining § 5.11 aliasing gaps are closed: a second drive letter, and junctions onto the workspace volume
+
+**Goal.** Close the two aliasing mechanisms the 2026-09-25 (later still) entry
+left documented in § 5.11 as "remaining gaps": (1) a **second drive letter that
+aliases the workspace volume**, created inside the sandbox with
+`subst` / `DefineDosDevice` / `NtCreateSymbolicLinkObject`, and (2) **junctions /
+mount points / directory symlinks onto the workspace volume**, created inside the
+sandbox with `FSCTL_SET_REPARSE_POINT` / `CreateSymbolicLinkW` (`mklink /J|/D`).
+Both are § 5.2 / § 5.11 classification gaps: the § 5.8 device map redirects only
+the workspace's drive **letter**, and the lexical classifier resolves neither a
+second letter aliasing the same volume nor a reparse point the kernel follows.
+
+**Machine state.** Windows 11 Pro 26200, `D:` ReFS Dev Drive (workspace and
+backstore volume), `C:` NTFS. This entry reasons in **spelling classification
+and host-file presence**, not wall-clock (aliasing is a correctness property,
+not a cost one; the classifier de-alias touches only non-workspace drive letters
+and caches per letter, so the hot path — everything on the workspace drive —
+pays nothing).
+
+#### 1. The escape, and why the drive-letter map does not cover it
+
+`subst X: D:\ws` (which calls `DefineDosDeviceW`) creates a symlink `X:` in the
+calling process's DOS device map — inside the sandbox, the shared § 5.8 private
+map. `X:` is a letter the launcher never redirected and no published identity
+names, so `X:\<ws-relative>\file` classified as an out-of-workspace drive
+(read-only passthrough). Under the net-OFF posture the passthrough reached the
+**host** workspace, and a blacklisted file spelled through the alias skipped the
+blacklist deny. A junction planted at a writable carve-out
+(`FSCTL_SET_REPARSE_POINT`) or a directory symlink (`CreateSymbolicLinkW`)
+pointing into the workspace / a blacklisted directory is the same class through a
+reparse point the kernel follows and the lexical classifier does not.
+
+The sandboxed process must first _create_ the alias — creating a reparse point
+needs a writable link location, which outside the workspace is only a
+`--mount-rw` carve-out — so this is a lower-severity class than the volume-GUID
+spelling (which was simply readable). But it is reachable, so it is closed.
+
+#### 2. The fix — refuse to create, resolve if it exists
+
+Real developer tooling never creates a boundary-crossing alias: MSYS2/Cygwin,
+gcc/MinGW, git and cargo build with ordinary files, directories and (rarely)
+in-tree symlinks; none run `subst`, call `DefineDosDevice`, create
+object-manager symlinks, or set reparse points from outside the workspace into
+it. So the § 5.11 "refuse vs. resolve" decision is **refuse** for creation, with
+classifier resolution as defence in depth (and the primary line for a host-placed
+alias visible through the object-manager `\GLOBAL??` fallback).
+
+- **Drive-letter alias — refuse:** the `DefineDosDeviceW` / `DefineDosDeviceA`
+  hooks refuse any drive-letter (re)definition or removal (covers `subst.exe`, a
+  same-architecture child the shim injects into), and the
+  `NtCreateSymbolicLinkObject` hook refuses a drive-letter object name.
+- **Drive-letter alias — resolve:** `canonicalize_for_daemon` keys on the
+  resolved (volume identity, volume-relative path) of every drive letter.
+  `dealias_drive_letter_path` resolves an unknown letter through the live device
+  map with `QueryDosDeviceW` (a map read, no file open — safe on the hot path,
+  unlike `GetFinalPathNameByHandleW`), maps a `subst` target (`\??\D:\ws`) or a
+  raw device / volume-GUID target back onto its real drive letter, follows a
+  bounded alias chain, and leaves an unrelated alias untouched. Own
+  (workspace/backstore) letters are skipped; results are cached per letter.
+- **Reparse point — refuse:** the `CreateSymbolicLinkW` hook and the
+  `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`) refuse planting a reparse
+  point at an out-of-workspace location whose target resolves into the workspace
+  or a blacklisted directory (`reparse_creation_escapes`,
+  `reparse_substitute_name`, `link_target_absolute`).
+- **Reparse point — resolve (defence in depth, both layers, per § 5.6 / commit
+  `0b86e605f`):** `FsCore::classify_path` (which already canonicalised a symlink
+  target for the blacklist in interpose mode) now also reclassifies a resolved
+  target into the **workspace**; and the WinFsp adapter's `classify_for_branch`
+  resolves reparse points (`resolve_reparse_target`) before its own § 5.2
+  enforcement, for the lexically-outside classes that could hide one.
+
+#### 3. Why there is no adapter-side half for the drive-letter alias
+
+A second drive letter aliases the volume in the **process's device map**, which
+only the shim (running in the process) can read; the adapter serves opens that
+already resolved through the branch, so it never sees the alias. The classifier
+is therefore the only place to catch it — exactly as the volume-namespace fix
+(47f7a9df3 / the 2026-09-25 entries) had no adapter half. The reparse class, by
+contrast, reaches the volume as a real host path, so it does have an adapter
+half.
+
+#### 4. Regression coverage
+
+- Unit tests (`crates/agentharborfs-interpose-shim/src/windows/mod.rs`):
+  `dealias_maps_a_subst_drive_onto_the_workspace_letter`,
+  `dealias_follows_a_namespaced_alias_spelling`,
+  `dealias_leaves_the_own_workspace_drive_untouched`,
+  `dealias_leaves_an_unrelated_alias_alone`,
+  `dealias_follows_a_bounded_chain_without_looping`,
+  `drive_letter_device_names_are_recognised`,
+  `link_target_absolute_joins_relative_targets_and_keeps_absolute_ones`,
+  `reparse_substitute_name_parses_mount_point_and_symlink_buffers`.
+- Unit, defence in depth (each with an ablation — the fix disabled, the test
+  fails on its first assertion; restored, it passes):
+  `junctions_into_blacklist_or_workspace_are_reclassified_without_the_shim`
+  (WinFsp adapter, `crates/agentharborfs-winfsp-host/src/main.rs`) and
+  `interpose_junction_is_classified_by_its_resolved_target_on_windows`
+  (`FsCore::classify_path`, `crates/agentharborfs-core/src/vfs.rs`). Both build
+  real `mklink /J` junctions (no privilege needed). The core ablation also
+  exposed a **pre-existing** Windows defect: the interpose "blacklist covers
+  symlink targets" realpath check compared `std::fs::canonicalize`'s `\\?\`
+  verbatim path against plain-spelled policy roots and therefore never matched
+  on Windows (its existing test is `#[cfg(unix)]`). `strip_verbatim_prefix`
+  fixes that.
+- End-to-end
+  `e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape`
+  (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+  `drive_alias_escape_probe`): under **both** § 5.8 postures, from inside the
+  sandbox, a `DefineDosDeviceW` drive alias onto the workspace and onto a
+  blacklisted directory, and a junction and a directory symlink from a
+  `--mount-rw` carve-out into the workspace and a blacklisted directory, each
+  then written / read through; plus a **control** junction that stays inside
+  the carve-out and must still be creatable (so the refusals are specific, and
+  the carve-out genuinely accepts reparse points). Asserts no marker on the host
+  workspace, the blacklisted contents never printed, the host blacklist file
+  unchanged.
+
+  **Safety of the probe itself.** Unhooked, `DefineDosDeviceW` is serviced by
+  CSRSS in the caller's _logon-session_ DOS device map — outside the sandbox's
+  private map, visible host-wide. So the probe first resolves the shim's
+  exported `agentharborfs_alias_guard_version` marker and issues
+  `DefineDosDeviceW` **only** under a shim that will intercept it; under a shim
+  without the marker it skips those cells and the test records a violation
+  ("the injected shim does not confine drive-letter alias creation"). No alias
+  is ever created outside the private map, in either run.
+
+  **Measured, fixed shim** (injected DLL confirmed from the sandbox log): every
+  boundary-crossing creation refused `ERROR_ACCESS_DENIED` (5) in both
+  postures; the control junction created with the net OFF. **PASS.**
+
+  **Measured, pre-fix shim** (`AGENTHARBORFS_INTERPOSE_SHIM_PATH` = the shim
+  built from `origin/agents` sources; injected DLL confirmed from the sandbox
+  log, and by content — it lacks the guard marker): **FAIL, 7 violations.**
+
+  | case (pre-fix shim)               | net OFF              | net ON              |
+  | --------------------------------- | -------------------- | ------------------- |
+  | alias guard                       | absent (violation)   | absent (violation)  |
+  | junction carve-out → workspace    | created; write HOST  | `ERR:1` (see below) |
+  | junction carve-out → blacklist    | created; secret read | `ERR:1`             |
+  | dir symlink carve-out → workspace | created; write HOST  | created; write HOST |
+
+  With the net ON a `--mount-rw` drive is itself § 5.8-redirected into the
+  WinFsp branch, which does not implement `FSCTL_SET_REPARSE_POINT`, so a
+  junction cannot be created there at all (`ERROR_INVALID_FUNCTION`) — the
+  junction vector is live only with the net OFF; the test accepts `ERR:1` for
+  the control junction in that posture and nothing else. The **directory
+  symlink** escaped in **both** postures pre-fix.
+
+**Suites.** Debug build in an isolated `CARGO_TARGET_DIR`, shim pinned by
+`AGENTHARBORFS_INTERPOSE_SHIM_PATH` and verified by content (the guard marker)
+before each run: `agentharborfs-interpose-shim` unit suite **257/257**; the
+whole `sandbox_workspace_agentharborfs_windows` e2e suite **52/52**; clippy
+`-D warnings` clean on the four touched crates. An earlier suite run reported
+this test failing with 7 violations — that run had silently injected the
+**pre-fix** DLL (a build aborted on a locked `agentharborfs-winfsp-host.exe`
+left running by a previous e2e, and the stale ablation DLL was copied in its
+place), i.e. an unplanned second pre-fix confirmation; hence the content check.
+
+**Pre-existing breakage repaired in passing.** `af473ca23` retired the
+`ah agent sandbox` spelling for `ah sandbox`, but three tests in
+`sandbox_workspace_agentharborfs_windows.rs` still invoked the old one and so
+failed immediately on `agents` (`unrecognized subcommand 'sandbox'`) — including
+`e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape` and
+`e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones`.
+They now use `ah sandbox` and pass.
+
+Docs: § 5.11 "Remaining gaps" replaced with the two "closed 2026-09-30"
+subsections.
+
+#### Where I may be wrong
+
+- `dealias_drive_letter_path` caches `QueryDosDeviceW` per letter (including
+  negatives, to keep the common `C:` path cheap). That is only sound because
+  in-sandbox alias _creation_ is refused, so the device map is stable for the
+  process lifetime after start; a host-placed alias present at start is stable
+  too. If a future change allowed in-sandbox alias creation, the cache would
+  need to drop the negative entries.
+- The reparse defence in the daemon / adapter calls `std::fs::canonicalize`,
+  which follows every reparse point and resolves case. It is confined to the
+  lexically-outside classes and reclassifies only into a stricter class, so a
+  non-reparse outside path (canonicalised only in case/prefix) is a no-op — but
+  the extra host stat is real, and is the reason the shim refuse-on-create is
+  the first line and the resolution is defence in depth.
+- Measured on the deterministic probe under both postures on this host; the
+  classification unit tests are the exact, host-independent coverage.

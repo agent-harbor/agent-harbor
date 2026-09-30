@@ -1853,6 +1853,23 @@ stackable_hooks::hook! {
         let link_abs = match workspace_path(&link_path) {
             Some(p) => p,
             None => {
+                // § 5.11: refuse a symbolic link planted OUTSIDE the workspace
+                // whose target resolves INTO the workspace or a blacklisted
+                // directory — the kernel would follow it and reach the host
+                // workspace / a blacklisted file, bypassing classification.
+                // (A directory symlink is exactly what `mklink /D` creates.)
+                if super::reparse_creation_escapes(&link_path, &target) {
+                    let combined = format!("{} -> {}", link_path, target);
+                    log_hook_str(
+                        "CreateSymbolicLinkW",
+                        Some(&combined),
+                        None,
+                        "refused-boundary-crossing",
+                        Outcome::Error(ERROR_ACCESS_DENIED),
+                    );
+                    set_last_error(ERROR_ACCESS_DENIED);
+                    return 0;
+                }
                 log_hook_str("CreateSymbolicLinkW", Some(&link_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     lpSymlinkFileName, lpTargetFileName, dwFlags
@@ -1880,6 +1897,63 @@ stackable_hooks::hook! {
                 0
             }
         }
+    }
+}
+
+// ─── Drive-letter alias creation (§ 5.11) ─────────────────────────────────
+//
+// `subst`, and any tool that calls `DefineDosDevice` directly, create a
+// drive-letter symbolic link in the calling process's DOS device map — inside
+// the sandbox that is the shared § 5.8 private map.  A drive letter that
+// aliases the workspace volume defeats the drive-letter-keyed classification,
+// so its creation is refused (see the module note in `mod.rs`).  Refusing
+// covers both the direct API and `subst.exe`, which is a same-architecture
+// child the shim is injected into and whose `DefineDosDeviceW` call lands
+// here.  Non-drive device definitions (COM-port remaps, etc.) pass through.
+
+stackable_hooks::hook! {
+    unsafe fn DefineDosDeviceW(
+        dwFlags: u32,
+        lpDeviceName: *const u16,
+        lpTargetPath: *const u16
+    ) -> i32 => agentharborfs_DefineDosDeviceW {
+        if let Some(name) = wide_to_string(lpDeviceName) {
+            if super::is_drive_letter_device_name(&name) {
+                log_hook_str(
+                    "DefineDosDeviceW",
+                    Some(&name),
+                    None,
+                    "refused-drive-alias",
+                    Outcome::Error(ERROR_ACCESS_DENIED),
+                );
+                set_last_error(ERROR_ACCESS_DENIED);
+                return 0;
+            }
+        }
+        stackable_hooks::call_next!(dwFlags, lpDeviceName, lpTargetPath)
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn DefineDosDeviceA(
+        dwFlags: u32,
+        lpDeviceName: *const u8,
+        lpTargetPath: *const u8
+    ) -> i32 => agentharborfs_DefineDosDeviceA {
+        if let Some(name) = ansi_to_string(lpDeviceName) {
+            if super::is_drive_letter_device_name(&name) {
+                log_hook_str(
+                    "DefineDosDeviceA",
+                    Some(&name),
+                    None,
+                    "refused-drive-alias",
+                    Outcome::Error(ERROR_ACCESS_DENIED),
+                );
+                set_last_error(ERROR_ACCESS_DENIED);
+                return 0;
+            }
+        }
+        stackable_hooks::call_next!(dwFlags, lpDeviceName, lpTargetPath)
     }
 }
 

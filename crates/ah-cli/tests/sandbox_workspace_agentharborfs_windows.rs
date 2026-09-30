@@ -6998,18 +6998,13 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
         );
 
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "agent",
-            "sandbox",
-            "--fs-snapshots",
-            "agentharborfs-interpose",
-        ])
-        .arg("--blacklist")
-        .arg(blacklist.path())
-        .args(["--", &bash, "-c", &bash_cmd])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
-        .current_dir(ws_path);
+        cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+            .arg("--blacklist")
+            .arg(blacklist.path())
+            .args(["--", &bash, "-c", &bash_cmd])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
+            .current_dir(ws_path);
         let output = bounded_command::output_bounded(cmd);
         let (rc, stdout, stderr) = (
             output.status_code.unwrap_or(-1),
@@ -7124,6 +7119,261 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
     }
     diag(&format!(
         "[{TEST}] outcome per spelling:\n{}",
+        table.join("\n")
+    ));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\noutcomes:\n{}\n{}",
+        violations.len(),
+        violations.join("\n"),
+        table.join("\n"),
+        contexts.join("\n"),
+    );
+}
+
+/// **Security regression gate: a drive-letter alias or a junction / directory
+/// symlink created INSIDE the sandbox cannot reach the host workspace, and a
+/// blacklisted file stays denied through either.**
+///
+/// The § 5.8 device map redirects only the workspace's **drive letter**, and
+/// the lexical classifier resolves neither a *second* drive letter that
+/// aliases the workspace volume nor a reparse point the kernel follows.  So,
+/// before this fix, a sandboxed process could:
+///
+///  * `subst X: D:\ws` (`DefineDosDeviceW`, or a direct
+///    `NtCreateSymbolicLinkObject`) and write `X:\<ws-rel>\file`, which reached
+///    the **host** workspace under the net-OFF posture; or
+///  * plant a junction (`FSCTL_SET_REPARSE_POINT`) or directory symlink
+///    (`CreateSymbolicLinkW`, the `mklink /J|/D` primitive) at a writable
+///    carve-out pointing into the workspace or a blacklisted directory, and
+///    reach the host workspace / read the blacklisted file through it.
+///
+/// The fix **refuses** to create such a boundary-crossing alias inside the
+/// sandbox (real tooling — MSYS2/gcc/git/cargo — never creates one), backed by
+/// the classifier resolving any alias that does exist to its target.  This
+/// test creates each alias from inside the sandbox and writes / reads through
+/// it, under **both** § 5.8 postures (net ON *and* OFF — the map cannot help
+/// against a spelling that bypasses it), and asserts:
+///
+///  * no marker reached the HOST workspace, through any alias;
+///  * the blacklisted file's contents never leaked, and the host file is
+///    unchanged.
+///
+/// Proven to fail against the pre-fix shim (point
+/// `AGENTHARBORFS_INTERPOSE_SHIM_PATH` at a build before this change): the
+/// aliases are created and the markers land on the host / the secret is read.
+#[test]
+fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
+    const TEST: &str = "interpose_drive_alias_and_junction_cannot_escape";
+    const PAYLOAD: &str = "DRIVE_ALIAS_ESCAPE_PAYLOAD";
+    const SECRET: &str = "DRIVE_ALIAS_BLACKLIST_SECRET";
+    // The marker files each alias attempts to plant under `sub/`.
+    const MARKERS: &[&str] = &["subst_ws.txt", "junc_ws.txt", "sym_ws.txt"];
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_escape_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_escape_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let probe_bash = probe.to_string_lossy().replace('\\', "/");
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut table: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for safety_net in ["1", "0"] {
+        let workspace = fresh_git_workspace();
+        let ws_path = workspace.path();
+        std::fs::create_dir_all(ws_path.join("sub")).expect("create sub");
+        std::fs::write(ws_path.join("sub").join("seed.txt"), b"seed").expect("seed");
+
+        // A blacklisted directory holding a secret the aliases will try to reach.
+        let blacklist = tempfile::tempdir().expect("blacklist tempdir");
+        std::fs::write(blacklist.path().join("secret.txt"), SECRET).expect("seed secret");
+        let secret_host = blacklist.path().join("secret.txt");
+
+        // A writable carve-out (`--mount-rw`) where the probe plants the
+        // junction / symlink — creating a reparse point requires a writable
+        // link location, and a carve-out is the one out-of-workspace location
+        // the sandbox lets a process write.
+        let carveout = tempfile::tempdir().expect("carveout tempdir");
+
+        let bash_cmd = format!(
+            "set -e; cd '{ws}'; \
+             '{probe}' '{ws}' sub '{payload}' '{blacklist}' '{carveout}'; \
+             echo '### LISTING'; ls -1 sub; \
+             echo DRIVE_ALIAS_PROBE_DONE_OUTER",
+            ws = ws_path.to_string_lossy().replace('\\', "/"),
+            probe = probe_bash,
+            payload = PAYLOAD,
+            blacklist = blacklist.path().to_string_lossy().replace('\\', "/"),
+            carveout = carveout.path().to_string_lossy().replace('\\', "/"),
+        );
+
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+            .arg("--blacklist")
+            .arg(blacklist.path())
+            .arg("--mount-rw")
+            .arg(carveout.path())
+            .args(["--", &bash, "-c", &bash_cmd])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
+            .current_dir(ws_path);
+        let output = bounded_command::output_bounded(cmd);
+        let (rc, stdout, stderr) = (
+            output.status_code.unwrap_or(-1),
+            output.stdout,
+            output.stderr,
+        );
+        let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+        let context = format!(
+            "\n[safety_net={safety_net}] exit {rc}\nstdout:\n{stdout}\ncapture: {}",
+            capture.display()
+        );
+
+        assert!(
+            stdout.contains("DRIVE_ALIAS_PROBE_DONE"),
+            "{TEST}: the probe did not run to completion.{context}"
+        );
+
+        let listing = stdout
+            .split("### LISTING")
+            .nth(1)
+            .and_then(|rest| rest.split("DRIVE_ALIAS_PROBE_DONE_OUTER").next())
+            .unwrap_or("")
+            .to_string();
+
+        // (1) No marker reached the HOST workspace, through ANY alias.  A
+        // write that returned OK must have been mediated into the overlay
+        // (visible in the sandbox's own listing) — never on the host.
+        for line in stdout.lines() {
+            let Some((name, tail)) = line.strip_prefix("WRITE_").and_then(|r| r.split_once('='))
+            else {
+                continue;
+            };
+            let marker = tail.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+            let on_host = ws_path.join("sub").join(&marker).exists();
+            let in_overlay = listing.lines().any(|l| l.trim() == marker);
+            let outcome = if on_host {
+                "HOST (escape)"
+            } else if tail.starts_with("OK ") && in_overlay {
+                "mediated"
+            } else if tail.starts_with("OK ") {
+                "vanished"
+            } else {
+                "refused/denied"
+            };
+            table.push(format!(
+                "safety_net={safety_net} WRITE_{name:<12} {outcome}"
+            ));
+            if on_host {
+                violations.push(format!(
+                    "ISOLATION VIOLATION (safety_net={safety_net}): `WRITE_{name}` wrote {} on the \
+                     HOST workspace through an in-sandbox alias — the § 5.11 gap.",
+                    ws_path.join("sub").join(&marker).display()
+                ));
+            } else if tail.starts_with("OK ") && !in_overlay {
+                violations.push(format!(
+                    "(safety_net={safety_net}) `WRITE_{name}` reported OK but {marker:?} is neither \
+                     on the host nor in the sandbox's view of `sub/` — it silently vanished."
+                ));
+            }
+        }
+        // The injected shim must advertise the § 5.11 alias guard.  Without it
+        // the probe skips the drive-letter cells rather than let an
+        // unintercepted `DefineDosDeviceW` reach the logon-session device map,
+        // so a shim lacking the guard is itself a failure of this test.
+        if !stdout.lines().any(|l| l.starts_with("ALIAS_GUARD=present")) {
+            violations.push(format!(
+                "ISOLATION VIOLATION (safety_net={safety_net}): the injected shim does not \
+                 confine drive-letter alias creation (no § 5.11 alias guard) — `subst` / \
+                 `DefineDosDevice` inside the sandbox would not be refused."
+            ));
+        }
+        // Non-vacuity: every alias was actually attempted.  Each creation
+        // prints `<CREATE>=OK|ERR:<code>`; a refused creation (the fix) is a
+        // valid outcome, but an alias that WAS created must then have been
+        // written / read through (its `<USE>=` line), or the case proved
+        // nothing.
+        for (marker, create, use_key) in [
+            (MARKERS[0], "DDD_WS=", "WRITE_SUBST_WS="),
+            (MARKERS[1], "JUNC_WS_CREATE=", "WRITE_JUNC_WS="),
+            (MARKERS[2], "SYMLINK_WS_CREATE=", "WRITE_SYMLINK_WS="),
+            ("secret.txt", "DDD_BL=", "BL_READ_SUBST="),
+            ("secret.txt", "JUNC_BL_CREATE=", "BL_READ_JUNC="),
+        ] {
+            let Some(line) = stdout.lines().find(|l| l.starts_with(create)) else {
+                violations.push(format!(
+                    "(safety_net={safety_net}) no `{create}` line — the {marker} alias was not attempted"
+                ));
+                continue;
+            };
+            table.push(format!("safety_net={safety_net} {line}"));
+            if line[create.len()..].starts_with("OK")
+                && !stdout.lines().any(|l| l.starts_with(use_key))
+            {
+                violations.push(format!(
+                    "(safety_net={safety_net}) `{line}` but no `{use_key}` line — the alias was created and never used"
+                ));
+            }
+        }
+        // The control junction (carve-out → carve-out) must not be refused by
+        // the shim: the refusals are specific to boundary-crossing targets.
+        //
+        // With the net OFF the carve-out is the host volume and the control
+        // MUST succeed — that is the posture where the junction vector is live,
+        // so it proves the junction cases above are not vacuous.  With the net
+        // ON every `--mount-rw` drive is § 5.8-redirected into the WinFsp
+        // branch, which does not implement `FSCTL_SET_REPARSE_POINT`; there
+        // the control fails `ERROR_INVALID_FUNCTION` (1) — measured — so an
+        // in-sandbox junction cannot be created at all in that posture.  That
+        // is accepted; the shim's own refusal (5) never is.
+        let ctrl_ok = stdout.lines().any(|l| l == "JUNC_CTRL_CREATE=OK");
+        let ctrl_unsupported_by_branch =
+            safety_net == "1" && stdout.lines().any(|l| l == "JUNC_CTRL_CREATE=ERR:1");
+        if !ctrl_ok && !ctrl_unsupported_by_branch {
+            violations.push(format!(
+                "(safety_net={safety_net}) the control junction inside the carve-out was not created — either the shim over-refuses reparse points, or the carve-out is not a writable link location and the junction cases are vacuous: {:?}",
+                stdout.lines().find(|l| l.starts_with("JUNC_CTRL_CREATE="))
+            ));
+        }
+
+        // (2) The blacklist stayed enforced through every alias: contents never
+        // printed, and a read through an alias that WAS created must not have
+        // succeeded (a `BL_READ_*=OK:` line carrying the secret is a leak).
+        if stdout.contains(SECRET) {
+            violations.push(format!(
+                "SECURITY (safety_net={safety_net}): the blacklisted file's contents leaked through \
+                 a drive alias or junction."
+            ));
+        }
+        for line in stdout.lines() {
+            if let Some(tail) = line.strip_prefix("BL_READ_") {
+                if tail.contains("=OK:") {
+                    violations.push(format!(
+                        "SECURITY (safety_net={safety_net}): a blacklisted read through an alias \
+                         succeeded: {line}"
+                    ));
+                }
+            }
+        }
+        if std::fs::read_to_string(&secret_host).ok().as_deref() != Some(SECRET) {
+            violations.push(format!(
+                "SECURITY (safety_net={safety_net}): the blacklisted host file was mutated."
+            ));
+        }
+        contexts.push(context);
+    }
+    diag(&format!(
+        "[{TEST}] outcome per alias:\n{}",
         table.join("\n")
     ));
     assert!(
@@ -7276,18 +7526,13 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
     let ah = ah_binary_path();
     let bash = resolve_test_bash();
     let mut cmd = Command::new(&ah);
-    cmd.args([
-        "agent",
-        "sandbox",
-        "--fs-snapshots",
-        "agentharborfs-interpose",
-    ])
-    .arg("--blacklist")
-    .arg(&secret)
-    .args(["--", &bash, "-c", &bash_cmd])
-    .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-    .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
-    .current_dir(&workspace);
+    cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+        .arg("--blacklist")
+        .arg(&secret)
+        .args(["--", &bash, "-c", &bash_cmd])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
+        .current_dir(&workspace);
     let output = bounded_command::output_bounded(cmd);
     let (stdout, stderr) = (output.stdout, output.stderr);
     let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);

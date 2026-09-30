@@ -128,6 +128,11 @@ windows-sys = { version = "0.60", features = [
   # over `NtQueryVirtualMemory(MemoryMappedFilenameInformation)`) to prove
   # a mapped section's name is rewritten off the backstore too.
   "Win32_System_ProcessStatus",
+  # `drive_alias_escape_probe` resolves the interpose shim's exported
+  # § 5.11 alias-guard marker with `GetProcAddress` before it is allowed to
+  # call `DefineDosDeviceW` (which, unhooked, would reach the logon-session
+  # device map rather than the sandbox's private one).
+  "Win32_System_LibraryLoader",
 ] }
 
 # Windows-only test helper used by
@@ -170,6 +175,21 @@ path = "src/bin/backstore_name_probe.rs"
 [[bin]]
 name = "volume_spelling_escape_probe"
 path = "src/bin/volume_spelling_escape_probe.rs"
+
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape`.
+# Runs inside the sandbox and, from within it, CREATES a second drive letter
+# aliasing the workspace volume (`DefineDosDeviceW`, the `subst` primitive) and
+# a junction / directory symlink from a writable carve-out into the workspace
+# and into a blacklisted directory, then writes / reads through each alias. The
+# test asserts nothing reached the host workspace and the blacklist stayed
+# denied. See § 5.11 and the `DefineDosDevice*` / `NtCreateSymbolicLinkObject` /
+# `NtFsControlFile` / `CreateSymbolicLinkW` hooks in
+# `crates/agentharborfs-interpose-shim/src/windows/`.
+[[bin]]
+name = "drive_alias_escape_probe"
+path = "src/bin/drive_alias_escape_probe.rs"
 
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from
