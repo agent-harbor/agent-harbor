@@ -498,6 +498,130 @@ package agentHarbor:
         "Install the npm-distributed coding agents from their lockfile")
 
     ## ---------------------------------------------------------------
+    ## The Windows Appium path (Computer-Use M4.a deliverable 1).
+    ## ---------------------------------------------------------------
+    ##
+    ## On macOS and Linux the Appium runtime is a Nix derivation
+    ## (`nix/package-sets/computer-use.nix`): `buildNpmPackage` over
+    ## `nix/npm/appium/`, which vendors the Mac2 driver as an ordinary
+    ## dependency of that lockfile and registers it into Appium's extension
+    ## manifest during the build. Windows has no Nix, so that derivation is
+    ## unreachable here -- but the thing it actually pins is the LOCKFILE, and
+    ## a lockfile is platform-neutral. So Windows reuses the artifact and
+    ## swaps the materializer: `scripts/appium-windows/` is the same shape of
+    ## committed package.json + package-lock.json pair, installed with
+    ## `npm ci` exactly like the coding agents above.
+    ##
+    ## **Why not a catalog package.** The catalog has no provisioning channel
+    ## for an npm dependency closure -- the same reason gemini/qwen/amp are a
+    ## lockfile here rather than `uses:` entries. Appium is worse than those:
+    ## it is a server plus out-of-tree driver packages, and Appium's own
+    ## mechanism for getting a driver (`appium driver install windows`)
+    ## resolves and downloads on first use. M3.a rejected that on macOS
+    ## because it pins nothing and puts the network on the path of every
+    ## desktop session; nothing about Windows changes that argument.
+    ##
+    ## **Why a second lockfile and not the Nix one.** Adding the Windows
+    ## drivers to `nix/npm/appium/` would make every Darwin and Linux build
+    ## fetch their closure -- koffi's per-platform natives and an aliased
+    ## `ffmpeg-static` among them -- and would register two Windows drivers
+    ## into the macOS extension manifest. The cost of the split is that the
+    ## Appium version is now written twice, so it is asserted equal in
+    ## `crates/ah-cli/src/use_cmd/desktop/appium_manager.rs`
+    ## (`windows_and_nix_lockfiles_pin_the_same_appium`) rather than trusted.
+    ##
+    ## **`--ignore-scripts` is load-bearing here, not hygiene.** Six packages
+    ## in this closure declare an install script, and three of them reach the
+    ## network or a compiler: the two aliased `ffmpeg-static` 4.1.0 optional
+    ## deps download an unhashed binary from
+    ## `github.com/eugeneware/ffmpeg-static/releases`, `sharp` 0.34.5 falls
+    ## back to a source build (`node install/check.js || npm run build`), and
+    ## koffi's `cnoke --prebuild` configures a CMake build whenever it finds no
+    ## prebuilt binary. Those are the runtime fetches this pin exists to
+    ## prevent. `appium`'s own postinstall,
+    ## `scripts/autoinstall-extensions.js`, is NOT among them, despite being
+    ## the obvious suspect: read from the pinned tarball, it installs
+    ## extensions only when npm is given `--drivers=`/`--plugins=`, and with
+    ## neither set it prints "No drivers or plugins to automatically install"
+    ## and returns. It is skipped with the rest, not because it would fetch.
+    ## The drivers survive without their install
+    ## scripts because the native code they need ships inside the npm
+    ## tarballs: `appium-novawindows-driver` uses koffi 2.16.3, whose tarball
+    ## carries prebuilt `win32_x64`/`win32_arm64` `koffi.node` binaries, and
+    ## the koffi 3.x that `appium-windows-driver` optionally uses resolves its
+    ## native half through integrity-pinned `@koromix/koffi-win32-*` packages.
+    ## Measured on this lockfile: 705 entries, every one of which carries an
+    ## sha512 or is `inBundle` inside a parent that does.
+    ##
+    ## **APPIUM_HOME.** Having a driver on disk is not enough; Appium only
+    ## loads what its extension manifest names, and with the postinstall
+    ## skipped no manifest is written. Appium auto-discovers extensions from
+    ## APPIUM_HOME the first time it runs without one, so the setup task ends
+    ## by running `appium driver list --installed` against the freshly
+    ## installed tree -- offline, from the tree itself -- which writes the
+    ## manifest. APPIUM_HOME is then SET rather than defaulted: an inherited
+    ## APPIUM_HOME would silently replace the pinned driver set with whatever
+    ## `appium driver install` last wrote into the user's profile. This is the
+    ## same reasoning as the launcher in `nix/package-sets/appium-launcher.sh`,
+    ## minus the store-path projection, because `.repro/` is already writable.
+    ##
+    ## **The legacy driver is pinned by half, and that is deliberate rather
+    ## than hidden.** `appium-windows-driver` is a bridge to Microsoft's
+    ## WinAppDriver; the npm package contains no automation binary. Its
+    ## `getWADExecutablePath` (build/lib/installer.js) checks
+    ## `APPIUM_WAD_PATH` first, then two Program Files locations, then the
+    ## MSI uninstall registry -- and the package's `install-wad` script, which
+    ## downloads the installer from the GitHub API, is an Appium driver script
+    ## (`appium driver run windows install-wad`), NOT an npm lifecycle hook.
+    ## So the pin above does not cause a download and no session path will
+    ## start one; the legacy driver simply fails with WADNotFoundError until
+    ## a WinAppDriver exists. `agentHarbor.winAppDriver` in
+    ## `scripts/appium-windows/package.json` records exactly which release
+    ## that must be (tag, per-arch URL, sha256), but does not fetch it: see
+    ## the M4.a Implementation Details for why that step cannot be written
+    ## honestly from a non-Windows host.
+    ##
+    ## Windows-only, and not merely as an optimisation: on macOS and Linux an
+    ## APPIUM_HOME set here would be inherited by the Nix-pinned launcher's
+    ## child processes, and that launcher sets the variable precisely so the
+    ## store-resident manifest wins over anything ambient. The tree this block
+    ## points at holds the Windows drivers, so exporting it on a Mac would
+    ## offer Appium a driver set that cannot run there.
+    when defined(windows):
+      setEnv "APPIUM_HOME", projectRoot / ".repro" / "appium-windows"
+
+      let appiumWindowsBin =
+        projectRoot / ".repro" / "appium-windows" / "node_modules" / ".bin"
+      if dirExists(appiumWindowsBin):
+        prependPath "PATH", appiumWindowsBin
+      else:
+        diagnostic(
+          "the pinned Appium runtime and its Windows drivers (NovaWindows by " &
+          "default, appium-windows-driver for compatibility) are not " &
+          "installed, so `ah desktop` suites that drive a real Appium " &
+          "session will fail rather than skip. Run " &
+          "`repro run setup-appium-windows` once. Appium is not a package " &
+          "because the catalog has no channel for an npm dependency closure.",
+          dedsInfo)
+
+    ## `npm ci` insists the lockfile sit beside the tree it installs into, so
+    ## the pinned pair is copied next to the install root, exactly as the
+    ## agent tools are. The trailing `driver list` is the manifest-generation
+    ## step described above; `--json` keeps its output machine-readable so a
+    ## failure to register the drivers is visible in the task log.
+    task("setup-appium-windows",
+      "mkdir -p .repro/appium-windows && " &
+      "cp scripts/appium-windows/package.json " &
+      "scripts/appium-windows/package-lock.json .repro/appium-windows/ && " &
+      "cd .repro/appium-windows && " &
+      "npm ci --ignore-scripts --no-audit --no-fund && " &
+      "APPIUM_HOME=\"$PWD\" node node_modules/appium/index.js " &
+      "driver list --installed --json",
+      description =
+        "Install the pinned Appium runtime and Windows drivers from their " &
+        "lockfile, and register them in Appium's extension manifest offline")
+
+    ## ---------------------------------------------------------------
     ## Dendrite — the Matrix-channel test fixture.
     ## ---------------------------------------------------------------
     ##
