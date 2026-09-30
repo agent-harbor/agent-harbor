@@ -1175,11 +1175,12 @@ impl SandboxRunArgs {
         // ("Git worktree path 'branch-…' does not exist"). Running in-place in
         // the branch view keeps the agent's writes in the branch (host-isolated)
         // and, critically, does NOT create or tear down a branch we don't own.
-        if let Some(branch_exec_path) = std::env::var("AH_BRANCH_EXEC_PATH")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+        // `AH_BRANCH_PATH` is the spec spelling and the one to prefer: inside a
+        // path-preserving branch view it names where the working copy is
+        // *visible* (the original repository path), which is where the agent must
+        // run, while `AH_BRANCH_EXEC_PATH` names where the provider created it.
+        if let Some(branch_exec_path) =
+            crate::branch_context::branch_path_from_env().filter(|p| p.is_dir())
         {
             tracing::info!(
                 branch_exec_path = %branch_exec_path.display(),
@@ -3216,7 +3217,8 @@ async fn prepare_durable_zfs_workspace(
     if existing_branch.is_some() {
         anyhow::bail!(
             "an existing ZFS branch must be entered through `ah branch create --exec` or \
-             `AH_BRANCH_EXEC_PATH`; refusing an untracked nested clone"
+             `ah branch exec`/`ah branch enter` (which export `AH_BRANCH_PATH`); \
+             refusing an untracked nested clone"
         );
     }
     let branch_id = crate::agent::branch::new_branch_owner_id();

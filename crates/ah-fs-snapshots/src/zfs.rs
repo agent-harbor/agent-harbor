@@ -1257,6 +1257,17 @@ impl ZfsProvider {
         root.join(Self::sanitize_mount_dir_component(clone_dataset))
     }
 
+    /// Where a dataset is currently mounted, or `None` when it is not mounted.
+    ///
+    /// Public because a clone's mount state is the difference between a usable
+    /// branch working copy and an empty directory: `ah branch exec` must refuse
+    /// to run in a recorded `exec_path` whose clone is not mounted, or it would
+    /// run the command in a bare directory under `/tmp` while reporting that it
+    /// was running in the branch.
+    pub fn mounted_dataset_mountpoint(dataset: &str) -> Result<Option<PathBuf>> {
+        Self::get_mounted_dataset_mountpoint(dataset)
+    }
+
     /// Resolve an already-mounted dataset through the unprivileged ZFS query
     /// interface. This never changes mount state; all privileged mount
     /// mutations remain owned daemon operations.

@@ -1366,6 +1366,27 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/tmp/ah-zfs-clones/",
 ];
 
+/// Whether `path` lies inside the branch working copy this process was launched
+/// into.
+///
+/// Path *patterns* cannot answer this. `ah branch exec` / `ah branch enter`
+/// establish a branch view at whatever path the branch's working copy occupies —
+/// an AgentHarborFS view under `$XDG_RUNTIME_DIR`, or, for a path-preserving
+/// view, the original repository path itself, which matches no isolation pattern
+/// by construction. An agent launched in such a branch would then prepare a
+/// SECOND workspace nested inside the first: two live clones, two cleanup
+/// obligations, and writes landing somewhere the caller is not looking. The
+/// branch context is the authoritative answer, so it is consulted first.
+///
+/// Canonicalized on both sides where possible, because the two paths routinely
+/// reach us through different routes (`$PWD`, a `--cwd` flag, an exported
+/// variable) and a symlinked repository would otherwise compare unequal to
+/// itself.
+fn path_is_inside_entered_branch(path: &Path, branch_path: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canonical(path).starts_with(canonical(branch_path))
+}
+
 /// Checks if a path is already within an Agent Harbor isolated workspace.
 ///
 /// This function detects whether the given path is under one of the Agent Harbor
@@ -1396,6 +1417,11 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
 /// assert!(!is_already_isolated_workspace(regular));
 /// ```
 pub fn is_already_isolated_workspace(path: &Path) -> bool {
+    if let Some(branch_path) = crate::branch_context::branch_path_from_env() {
+        if path_is_inside_entered_branch(path, &branch_path) {
+            return true;
+        }
+    }
     let path_str = path.to_string_lossy();
     ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
 }
