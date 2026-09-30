@@ -109,6 +109,28 @@
         export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
       '';
 
+      # Shell function the dev-shell hooks call to install prek's git hook.
+      #
+      # When Reprobuild owns this checkout's git hooks (`repro hooks ensure
+      # --vcs`), its dispatcher is `pre-commit` and prek already runs through
+      # it as the preserved user hook `pre-commit.repro-local`. Running
+      # `prek install` again would shadow the dispatcher — prek moves it aside
+      # to `pre-commit.legacy` and runs it in migration mode — so every shell
+      # entry would silently undo the managed hook set, and prek would run
+      # twice per commit (once directly, once through the moved dispatcher).
+      # With the dispatcher present, only prepare the hook environments.
+      prekHookInstaller = ''
+        ah_install_prek_hooks() {
+          local hook
+          hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
+          if [ -n "$hook" ] && grep -q 'reprobuild hook dispatcher' "$hook" 2>/dev/null; then
+            prek prepare-hooks >/dev/null 2>&1 || true
+          else
+            prek install --install-hooks 2>/dev/null || true
+          fi
+        }
+      '';
+
       # Yarn plugins
       yarnOutdated = pkgs.fetchurl {
         # mskelton's redirect for Yarn v4 bundle
@@ -637,6 +659,7 @@
       # environment") for the startup message. All devShells share the same
       # environment configuration — only the package set differs.
       mkDevShellHook = variant: ''
+        ${prekHookInstaller}
         # Keep Cargo's build output and registry cache OUT of the worktree.
         # A 186 GB in-tree target/ (plus a 55k-file .cargo-home) makes
         # file-scanning agents (e.g. `agy`) choke on startup and makes
@@ -745,7 +768,7 @@
           # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
           # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
           # This uses `language: system` hooks that rely on tools being in PATH.
-          prek install --install-hooks 2>/dev/null || true
+          ah_install_prek_hooks
         fi
 
         # Set default license for addlicense tool
@@ -969,8 +992,9 @@
         buildInputs = hooksPackages;
 
         shellHook = ''
+          ${prekHookInstaller}
           # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
-          prek install --install-hooks 2>/dev/null || true
+          ah_install_prek_hooks
           echo "Agent harbor hooks shell loaded."
         '';
       };
