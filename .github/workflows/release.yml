@@ -116,13 +116,13 @@ jobs:
       # access: all) so checkout can fetch the submodules.
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -350,7 +350,7 @@ jobs:
         run: just verify-lightweight-packages-m25
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-packages
           path: dist/*
@@ -359,7 +359,7 @@ jobs:
       # Upload lightweight repo packages specifically for APT/YUM/APK/Arch repo generation
       # to avoid downloading 7+ GB of offline closures / portable bundles in build-and-upload-repos.
       - name: Upload Linux repository packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-repo-packages
           path: |
@@ -372,7 +372,7 @@ jobs:
       # Upload portable binaries as a separate artifact to keep them distinct
       # from the distribution packages (.deb, .rpm, AppImage).
       - name: Upload portable binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: portable-linux-x86_64
           path: agent-harbor-portable-*.tar.gz
@@ -380,7 +380,7 @@ jobs:
 
       # Upload musl static binaries (M16) - fully static, works on ANY Linux.
       - name: Upload musl static binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: static-linux-x86_64
           path: agent-harbor-static-*.tar.gz
@@ -404,13 +404,13 @@ jobs:
       # can fetch the submodules.
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -453,7 +453,7 @@ jobs:
         run: just package-portable-linux-tarballs "${GITHUB_REF_NAME#v}" aarch64
 
       - name: Upload portable binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: portable-linux-aarch64
           path: agent-harbor-portable-*.tar.gz
@@ -485,13 +485,13 @@ jobs:
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -514,7 +514,7 @@ jobs:
         run: just collect-electron-artifacts x64
 
       - name: Upload Electron Linux x64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-linux-x64
           path: dist/*
@@ -529,13 +529,13 @@ jobs:
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -558,7 +558,7 @@ jobs:
         run: just collect-electron-artifacts arm64
 
       - name: Upload Electron Linux arm64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-linux-arm64
           path: dist/*
@@ -578,10 +578,10 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download Electron Linux x64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-x64
           path: dist/
@@ -622,13 +622,13 @@ jobs:
       # clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -688,13 +688,13 @@ jobs:
       # clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -808,13 +808,13 @@ jobs:
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -1202,7 +1202,7 @@ jobs:
           ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
 
       - name: Upload CLI tarball
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-cli-tarball
           path: ah-macos-*.tar.gz
@@ -1340,7 +1340,7 @@ jobs:
               ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "${{ env.DMG_FILENAME }}"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
           path: AgentHarbor-*.dmg
@@ -1390,13 +1390,13 @@ jobs:
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -1541,7 +1541,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-windows-x64
           path: dist/*
@@ -1559,13 +1559,13 @@ jobs:
       # CI Token Provider app token so checkout can clone it (default token cannot).
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -1698,7 +1698,7 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\collect-windows-artifacts.ps1
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-windows-arm64
           path: dist/*
@@ -1724,7 +1724,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Reclaim runner disk space
         run: |
@@ -1732,7 +1732,7 @@ jobs:
           just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist/
@@ -1810,7 +1810,7 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -1821,19 +1821,19 @@ jobs:
           devshell: default
 
       - name: Download Linux CLI packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-repo-packages
           path: dist/packages/
 
       - name: Download Electron Linux x64 packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-x64
           path: dist/packages/
 
       - name: Download Electron Linux arm64 packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-arm64
           path: dist/packages/
@@ -1970,16 +1970,16 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download macOS CLI tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-cli-tarball
           path: dist/
 
       - name: Download macOS DMG
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-dmg
           path: dist/
@@ -2007,13 +2007,13 @@ jobs:
     steps:
       - name: Generate token for internal submodules
         id: submodule-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: agent-harbor
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
           token: ${{ steps.submodule-token.outputs.token }}
@@ -2036,7 +2036,7 @@ jobs:
           printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' > dist/_headers
 
       - name: Upload install script
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-script
           path: dist/install.sh
@@ -2044,7 +2044,7 @@ jobs:
 
       - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
         if: ${{ !inputs.dry_run }}
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -2113,68 +2113,68 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download Linux CLI artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist/
 
       - name: Download Electron Linux x64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-x64
           path: dist/
 
       - name: Download Electron Linux arm64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-arm64
           path: dist/
 
       - name: Download macOS artifact
         if: needs.build-macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-dmg
           path: dist/
 
       - name: Download macOS CLI tarball
         if: needs.build-macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-cli-tarball
           path: dist/
 
       - name: Download Windows x64 installers
         if: needs.build-windows-x64.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-windows-x64
           path: dist/
 
       - name: Download Windows arm64 installers
         if: needs.build-windows-arm64.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-windows-arm64
           path: dist/
 
       - name: Download install script
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: install-script
           path: dist/
 
       - name: Download portable Linux binaries (x86_64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: portable-linux-x86_64
           path: dist/
 
       - name: Download portable Linux binaries (aarch64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: portable-linux-aarch64
           path: dist/
@@ -2221,7 +2221,7 @@ jobs:
           ls -la dist/ || true
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
@@ -2234,7 +2234,7 @@ jobs:
       - name: Generate cross-repo token
         id: app-token
         if: ${{ vars.ENABLE_PUBLIC_RELEASE != 'false' }}
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -2334,7 +2334,7 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Reclaim runner disk space
         run: |
@@ -2342,7 +2342,7 @@ jobs:
           just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: all-artifacts/
 
