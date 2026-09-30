@@ -57,17 +57,33 @@ migrations; the HA tables carry their own migration lineage in the HA spec.
 | `instance_leases`, `server_nodes`, `shards`, `executor_gateways`, `operations`, `commands`, `shard_retirements`, `inventory_leases`, `salvage_window_extensions`, `org_cell_routes` | [Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md) (durable-HA layer, PostgreSQL-normative) |
 
 **Hosted forced-RLS / security-scoped-tables coverage.** In hosted
-multi-tenant mode every table that carries tenant-scoped rows — the base local
-tenant tables **and** every durable-HA table above — MUST be registered in the
-hosted forced-RLS / security-scoped-tables set and enforced under the forced-RLS
+multi-tenant mode every table that carries tenant-scoped rows MUST be under
+forced row-level security, keyed on its tenant column, with the signed-org
+`ah_tenant_isolation` policy. That covers the base local tenant tables **and**
+every durable-HA table above. The alternative is an explicit review that the
+request login cannot reach the table at all. A table carries tenant-scoped rows
+when it has an `org_id`, `owner_org_id`, `tenant_id` or `tenant` column. A new
+tenant table cannot ship without its convergence, a boot posture check, its
+guardrail classification and a cross-tenant negative test through the real
+request login. A table present in the schema but absent from the registry fails
+the hosted boot assertion.
 
-- membership-checked-org model (see the forced-RLS design in
-  [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)
-  and the forced-RLS boot assertions in
-  [Durable-Execution-State-and-HA.milestones.org](../milestones/Durable-Execution-State-and-HA.milestones.org)).
-  A new HA table cannot ship without its RLS-registry entry and a cross-tenant
-  negative test; a table present in the schema but absent from the registry fails
-  the hosted boot assertion.
+The registry itself is
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry). It gives every
+tenant table's column, class and per-role privileges, how `ah-migrate` and the
+platform converge them, and how the boot checks and the catalog guardrail
+enforce them. It also lists the tables that are still
+[known gaps](Hosted-Tenant-Isolation.md#known-gaps). The catalog-wide boot
+refusal in the last sentence above is enforced today by the guardrail test, not
+yet at boot ([enforcement gaps](Hosted-Tenant-Isolation.md#enforcement-gaps)).
+
+The org→cell directory tables (`org_cell_routes` and its cache and history)
+are in scope even though they hold routing metadata only, never tenant
+execution state
+([Durable-Execution-State-and-HA.md](Durable-Execution-State-and-HA.md#scaling-evolution-a-cell-based-topology-target)).
+Each row is keyed by an org, so in a cell database they take the forced floor
+with no serving authority. The reasoning is in
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-orgcell-directory-tables).
 
 ## SQL Schema (SQLite dialect)
 
@@ -357,6 +373,14 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 ### Concurrency and Locking
 
 - SQLite operates in WAL mode to minimize writer contention. Multiple `ah` processes can write concurrently; all writes use transactions with retry on `SQLITE_BUSY`.
+- **A transaction that will write must write first.** A deferred SQLite transaction that reads before its first write holds a read snapshot. If another connection commits in between, the transaction cannot be promoted to a writer: it fails at once with `SQLITE_BUSY` (`SQLITE_BUSY_SNAPSHOT`), which the busy timeout cannot wait out. A read-then-write transaction therefore makes its first statement a write, so it takes the writer lock up front and waits its turn. That write is either the real, guarded write (`UPDATE … WHERE status = 'pending'`, then read back), or a no-op lock write, or `BEGIN IMMEDIATE`. Examples:
+  - `PolicyDecisionLogStore::lock_chain_on` (`UPDATE policy_decision_log SET seq = seq WHERE 1 = 0`) as the first statement of the executor share;
+  - the team-management guard `lock_team_in_org` (`UPDATE teams SET status = status`);
+  - the invitation accept's org lock;
+  - `LoginRequestStore::transition`'s guarded UPDATE;
+  - `TaskStore::update`.
+
+  On PostgreSQL the same statement is the row or advisory lock that serializes the operation under READ COMMITTED. A test for each such path holds the SQLite writer lock on a file-backed WAL database and requires the operation to wait and succeed. Example: `team_mutations_write_first_and_wait_for_a_concurrent_sqlite_writer`.
 
 ### Security and Privacy
 

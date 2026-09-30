@@ -388,6 +388,27 @@ event is the first-class signal the card keys off, correlated to the
 - Because the record is a top-level durable resource, it participates in the
   same tenant scoping as feedback requests (tenant-scoped stores), and survives
   executor migration and process death like any parked `Session`.
+- **Store contract.** `LoginRequestStore` runs every operation (create, get,
+  list, transition, expire) in its own transaction signed for the request's
+  org (`Database::begin_tenant_tx`), on both backends. In hosted mode
+  `login_requests` is under forced row-level security on `org_id`
+  ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry)), so the
+  database, not only the store's `WHERE org_id = ?`, keeps one org from
+  reading or transitioning another org's requests. The request role holds
+  SELECT, INSERT and UPDATE: a transition or expiry is an UPDATE of `status` and
+  `completed_at`, and nothing deletes a request. It holds USAGE and SELECT on
+  `login_requests_id_seq`, which it needs to create a request.
+- **Transitions write first.** A transition is one guarded UPDATE
+  (`… AND status = 'pending'`) as the transaction's first statement, followed
+  by a read-back in the same transaction. When nothing was written, the read
+  reports why, in this order: not found, not pending, invalid target. The
+  guard stops two concurrent transitions of one request from both succeeding
+  on PostgreSQL. The write-first order is what lets it wait for a concurrent
+  SQLite writer instead of failing with `SQLITE_BUSY`
+  ([State-Persistence.md](State-Persistence.md#concurrency-and-locking)).
+- Timestamps are stored as `TIMESTAMPTZ` on PostgreSQL. On the wire they are
+  always UTC ISO-8601 with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`),
+  the same form the SQLite store writes.
 
 ## Guarantees That Fix Current Bugs
 

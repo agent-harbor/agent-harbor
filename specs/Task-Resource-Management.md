@@ -278,6 +278,43 @@ Providers today: **Cloud VM adapters** (per
   R1–R3 invariants and reaper semantics apply; only the substrate and the
   inventory command differ.
 
+### Hosted ledger ownership
+
+A hosted server keeps the write-ahead ledger (`resource_branches` and
+`resource_intents`) in the shared PostgreSQL database. Every row there names
+the organization that owns it:
+
+- **Both relations carry a nullable `owner_org_id`.** A NULL owner means a
+  local daemon, CLI or deployment-level row. Hosted serving always writes the
+  requesting org, inside that org's signed transaction. It never writes NULL.
+  The REST branch ledger (`TenantResourceIntentStore`) and the supervision
+  continuation's resource plan (`SessionObligationStore`) both follow this.
+- **Both are under forced row-level security on `owner_org_id`**
+  ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry)). A NULL-owner
+  row matches no signed org, so no request can see or change a local or
+  deployment row, or another org's row.
+- **A branch is only ever attached to by its owner.** `ensure_branch` refreshes
+  `last_seen` only on a branch the caller already owns, and refuses a foreign
+  or NULL-owner one. `commit_intent` attaches an intent only to the caller's
+  own branch. The continuation admission checks ownership inside its
+  transaction and rolls back on a foreign branch.
+- **The request role cannot delete a branch.** Every intent references its
+  branch with `ON DELETE CASCADE`, and a cascade runs as the table owner,
+  around the intents' own row security. So the request role holds SELECT and
+  INSERT on `resource_branches` plus UPDATE of `last_seen` only. On
+  `resource_intents` it holds SELECT, INSERT and UPDATE; intents are advanced
+  to `terminated`, never deleted.
+
+The deployment-wide reconciler and reaper (§4) run only in the local daemon, on
+its SQLite database. **No hosted reaper exists yet**, so no worker principal
+holds authority on either relation. Until one ships, an obligation left by a
+crashed hosted request is reconciled only when its org acts on it again. A
+hosted reaper needs its own worker principal and a scoped policy (tracked in
+[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org)).
+Organization deletion must clear the org's `resource_branches` rows before the
+org row, and their intents go with them by cascade. Neither `owner_org_id`
+foreign key has an `ON DELETE` action.
+
 ## 8. Actor liveness, fencing, and split-brain-safe restart
 
 The reaper (§4) handles resources whose owner is _gone_. This section handles

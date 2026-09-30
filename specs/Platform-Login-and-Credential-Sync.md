@@ -562,6 +562,50 @@ login`, on demand via `ah credentials sync`, and on a background interval in the
   member added/removed, secret version rewrapped, refresher write). Contents are
   never logged; only attributable metadata.
 
+### Hosted vault storage
+
+The vault-sync server stores three kinds of records: devices (per-device
+wrapped UMKs and public keys), objects (versioned ciphertext) and team
+directory entries (the members and refresher of a sharing team). Each record
+has exactly one of the two owner kinds this spec defines: **a user** (the
+personal vault) or **a team inside an org** (a shared vault).
+
+**Target design (decided; not yet implemented).** Each kind of record is
+stored in **two relation families**, split by owner kind:
+
+- **User-scoped personal relations.** Personal devices and objects are keyed by
+  `user_id` alone and carry no org column. In hosted mode they are under forced
+  row-level security with the platform's user scope
+  (`current_user_id()`, `ScopeKind::User`). Every read and write runs in a
+  transaction signed for the authenticated user.
+- **Org-scoped shared relations.** Devices, objects and team directory entries
+  of a team vault carry a **non-null** `org_id` and the `team_id`. They are
+  under the standard forced tenant floor, and every access runs in a
+  transaction signed for the org and the user (platform
+  `security::begin_org_user_tx`). The team directory is readable by the whole
+  org, as the membership chain requires. Its uniqueness includes `org_id`.
+
+No row has a NULL owner, so no policy has to express "NULL org means personal
+vault". Each relation family becomes an ordinary entry in the
+[tenant isolation registry](Hosted-Tenant-Isolation.md#registry). The
+vault-sync service's membership check, which reads `org_members`, and its audit
+writes to `audit_events` also move into the signed transaction.
+
+**Current state.** Today one relation per kind (`vault_objects`,
+`vault_devices`, `vault_team_members`) holds both owner kinds, with a nullable
+`org_id` where NULL means personal. `ah-vault-sync` reaches them on the platform
+request pool without a signed context, filtering in its own queries. The
+relations are not under row-level security, and the request login holds full
+DML on them. They are listed as open gaps in
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#known-gaps) until the
+split lands (Batch 9, milestone M2 of
+[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org)).
+The unique key of `vault_team_members` is `(user_id, team_id, member_id)`,
+which omits the org. The split relation fixes that. The cryptographic
+guarantees above do not depend on this storage: the server stays blind to
+ciphertext, and membership authority stays in the admin-signed chain.
+Database isolation is defense in depth for the metadata the server can read.
+
 ## Credential Refresh Automation
 
 Every third-party agent has a different login/refresh procedure; the vault models
