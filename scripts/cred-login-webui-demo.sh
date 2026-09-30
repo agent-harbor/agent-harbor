@@ -40,22 +40,46 @@ AUTO_PROVISION=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --provider) PROVIDER="$2"; shift 2 ;;
-    --task) TASK_ID="$2"; shift 2 ;;
-    --rest-port) REST_PORT="$2"; shift 2 ;;
-    --web-port) WEB_PORT="$2"; shift 2 ;;
-    --no-auto-provision) AUTO_PROVISION=0; shift ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
-    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  --provider)
+    PROVIDER="$2"
+    shift 2
+    ;;
+  --task)
+    TASK_ID="$2"
+    shift 2
+    ;;
+  --rest-port)
+    REST_PORT="$2"
+    shift 2
+    ;;
+  --web-port)
+    WEB_PORT="$2"
+    shift 2
+    ;;
+  --no-auto-provision)
+    AUTO_PROVISION=0
+    shift
+    ;;
+  -h | --help)
+    sed -n '2,40p' "$0"
+    exit 0
+    ;;
+  *)
+    echo "unknown argument: $1" >&2
+    exit 2
+    ;;
   esac
 done
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-log()  { printf '\033[1;36m[demo]\033[0m %s\n' "$*"; }
+log() { printf '\033[1;36m[demo]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[demo] WARN:\033[0m %s\n' "$*"; }
-die()  { printf '\033[1;31m[demo] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+die() {
+  printf '\033[1;31m[demo] ERROR:\033[0m %s\n' "$*" >&2
+  exit 1
+}
 
 # --- 1. Prerequisite check -------------------------------------------------
 log "Checking prerequisites on PATH..."
@@ -105,8 +129,8 @@ PIDS+=("$!")
 
 # Wait for the REST port.
 for _ in $(seq 1 60); do
-  if curl -sf "http://127.0.0.1:$REST_PORT/api/v1/health" >/dev/null 2>&1 \
-     || curl -sf "http://127.0.0.1:$REST_PORT/" >/dev/null 2>&1; then
+  if curl -sf "http://127.0.0.1:$REST_PORT/api/v1/health" >/dev/null 2>&1 ||
+    curl -sf "http://127.0.0.1:$REST_PORT/" >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
@@ -137,16 +161,19 @@ REQ_ID="$(printf '%s' "$CREATE_RESP" | sed -n 's/.*"id":"\{0,1\}\([0-9]\{1,\}\).
 
 cat <<BANNER
 
-============================================================================
+  ==========================================================================
   WALK-THROUGH — complete the login in a real browser via the WebUI
-============================================================================
+  ==========================================================================
   Request id: ${REQ_ID:-<see response above>}   provider: $PROVIDER
 
   1. Open the WebUI:
-$( [[ -n "$TASK_ID" ]] \
-     && echo "        http://localhost:$WEB_PORT/tasks/$TASK_ID" \
-     || echo "        http://localhost:$WEB_PORT/   (open the task that owns the request; a" \
-  ; [[ -z "$TASK_ID" ]] && echo "        task-less request has no dedicated inbox route yet — pass --task <id>)" )
+$(
+  [[ -n "$TASK_ID" ]] &&
+    echo "        http://localhost:$WEB_PORT/tasks/$TASK_ID" ||
+    echo "        http://localhost:$WEB_PORT/   (open the task that owns the request; a" \
+    ;
+  [[ -z "$TASK_ID" ]] && echo "        task-less request has no dedicated inbox route yet — pass --task <id>)"
+)
 
   2. The amber "LOGIN REQUIRED" card mounts (it polls GET /login-requests?status=pending)
      and embeds the noVNC RemoteView iframe at:
@@ -154,7 +181,8 @@ $( [[ -n "$TASK_ID" ]] \
 
   3. A REAL Chromium login window for '$PROVIDER' is shown inside that iframe.
      Log in there as you normally would.
-$( [[ "$AUTO_PROVISION" != "1" ]] && cat <<MANUAL
+$(
+  [[ "$AUTO_PROVISION" != "1" ]] && cat <<MANUAL
      (auto-provision is OFF — in another terminal, run:
         $AH_BIN desktop login-session --request-id ${REQ_ID:-<id>} --service $PROVIDER --browser real-chromium
       add --owner <org-id> if the /novnc/ proxy rejects the caller)
@@ -164,7 +192,7 @@ MANUAL
      and the parked flow resumes automatically.
 
   Servers are running (Ctrl-C here to stop). REST: :$REST_PORT  WebUI: :$WEB_PORT
-============================================================================
+  ==========================================================================
 
 BANNER
 
