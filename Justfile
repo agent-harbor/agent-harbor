@@ -935,6 +935,21 @@ test-rust-package-focused pkg *args: clean-ci-skipped-tests
 test-gosti-binding *args: clean-ci-skipped-tests
     AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)" {{args}}'
 
+# Active Proxy M0 mutation gate. Run every generated semantic mutant in the
+# M0 architecture contract, cost harness, fixture, and report CLI. The
+# in-place mode is required while reviewing an uncommitted milestone; cargo-
+# mutants restores each source file before proceeding. A missed or timed-out
+# mutant is a hard failure. Compiler-invalid mutants are counted and must be
+# inspected individually; the complete trace is retained below target/.
+test-active-proxy-m0-mutations:
+    "{{root-dir}}/scripts/run-test-suite.sh" python3 "{{root-dir}}/scripts/run-active-proxy-m0-mutations.py"
+
+# Build both reviewed M0 binaries, then write a create-only 20-sample native
+# platform baseline. The CLI refuses to overwrite existing evidence.
+active-proxy-m0-baseline output:
+    cargo build --locked -p ah-active-proxy-bench --bins
+    cargo run --locked -p ah-active-proxy-bench --bin active-proxy-cost-bench -- --output "{{output}}"
+
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
 # BuildKit, the preloaded Git-capable base, a build, cache reuse, or cleanup is
