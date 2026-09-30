@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use ide_e2e_harness::ScenarioHarness;
+use ide_e2e_harness::{ScenarioHarness, resolve_or_build_workspace_binary};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
@@ -424,10 +424,9 @@ async fn post_task(
     assertion_id: &str,
     title: &str,
 ) -> Result<PostedTask> {
-    let repo = repo_root()?;
+    let _repo = repo_root()?;
     let workspace_path = prepare_workspace(evidence_name)?;
-    let mock_agent =
-        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let mock_agent = resolve_or_build_workspace_binary("mock-agent")?;
     let evidence_dir = harness.evidence_dir().join(evidence_name);
     std::fs::create_dir_all(&evidence_dir)?;
     let body = json!({
@@ -719,40 +718,6 @@ fn configure_short_socket_dir() -> Result<()> {
     std::fs::create_dir_all(&socket_dir)?;
     std::env::set_var("AH_SOCKET_DIR", socket_dir);
     Ok(())
-}
-
-fn resolve_workspace_binary(
-    repo: &Path,
-    package: &str,
-    binary: &str,
-    env_var: &str,
-) -> Result<PathBuf> {
-    if let Ok(path) = std::env::var(env_var) {
-        let path = PathBuf::from(path);
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-    let direct = repo
-        .join("target")
-        .join("debug")
-        .join(format!("{binary}{}", std::env::consts::EXE_SUFFIX));
-    if direct.exists() {
-        return Ok(direct);
-    }
-    let status = std::process::Command::new("cargo")
-        .arg("build")
-        .arg("-p")
-        .arg(package)
-        .arg("--bin")
-        .arg(binary)
-        .current_dir(repo)
-        .status()
-        .context("building workspace binary")?;
-    if !status.success() {
-        bail!("cargo build -p {package} --bin {binary} failed with {status}");
-    }
-    Ok(direct)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
