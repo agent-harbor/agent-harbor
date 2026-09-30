@@ -191,6 +191,14 @@ const GUIDES = [
 
 function copyDirectoryIfExists(sourceDir: string, destDir: string): number {
   if (!fs.existsSync(sourceDir)) return 0;
+  // `ahLibCandidates` roots the asset tree at `<cwd>/.ah/program-authoring`
+  // once its `workflows/` exists — which is exactly where this checkout lands
+  // when the loop runs with the campaign workspace as its cwd. A later
+  // checkout of the same tree then resolves its source to its own destination;
+  // deleting it with `rmSync` first makes `cpSync` fail with ENOENT on the
+  // path it just removed. A source that IS the destination is already checked
+  // out; count it instead of copying it onto itself.
+  if (path.resolve(sourceDir) === path.resolve(destDir)) return countFiles(destDir);
   fs.rmSync(destDir, { recursive: true, force: true });
   fs.cpSync(sourceDir, destDir, { recursive: true });
   return countFiles(destDir);
@@ -272,12 +280,11 @@ function checkOutGuides(root: string): string[] {
 function checkOutLoops(root: string): number {
   const source = ahLibPath('loops');
   const destination = path.join(root, 'loops');
-  if (!fs.existsSync(source)) return 0;
-  fs.rmSync(destination, { recursive: true, force: true });
   // Copied rather than linked: the Manager is invited to ADAPT a shipped loop,
-  // and an adaptation written through a link would edit the installation.
-  fs.cpSync(source, destination, { recursive: true });
-  return countFiles(destination);
+  // and an adaptation written through a link would edit the installation. Goes
+  // through the shared primitive so a re-run — where the source resolves to
+  // the already-checked-out destination — counts instead of deleting itself.
+  return copyDirectoryIfExists(source, destination);
 }
 
 function countFiles(dir: string): number {
