@@ -67,29 +67,21 @@ fn target_dir() -> std::path::PathBuf {
     }
 }
 
-/// Verifies basic sandbox namespace and filesystem configuration works on Linux.
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn test_sandbox_integration() {
-    use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
-    use sandbox_fs::{FilesystemConfig, FilesystemManager};
+/// Scratch space for Linux sandbox tests: under the Cargo target directory,
+/// NOT under `/tmp` (the sandbox mounts a private `/tmp`, so a host path under
+/// `/tmp` would not be the same file inside and outside).
+#[cfg(all(test, target_os = "linux"))]
+fn scratch_dir(prefix: &str) -> tempfile::TempDir {
+    let base = target_dir().join("tmp");
+    std::fs::create_dir_all(&base).expect("create target/tmp");
+    tempfile::Builder::new().prefix(prefix).tempdir_in(base).expect("scratch dir")
+}
 
-    // Create namespace configuration
-    let namespace_config = NamespaceConfig {
-        user_ns: true,
-        mount_ns: true,
-        pid_ns: true,
-        uts_ns: true,
-        ipc_ns: true,
-        net_ns: true,
-        time_ns: false,
-        uid_map: None,
-        gid_map: None,
-    };
-
-    // Create process configuration
-    let process_config = ProcessConfig {
-        command: vec!["echo".to_string(), "sandbox test".to_string()],
+/// A `ProcessConfig` running `sh -c <script>` with every optional feature off.
+#[cfg(all(test, target_os = "linux"))]
+fn sh_process(script: &str) -> sandbox_core::ProcessConfig {
+    sandbox_core::ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), script.to_string()],
         working_dir: None,
         env: vec![],
         tmpfs_size: None,
@@ -104,35 +96,266 @@ async fn test_sandbox_integration() {
         dns_upstream: None,
         dns_min_ttl_secs: None,
         resolver_control_fd: None,
-    };
+    }
+}
 
-    // Create filesystem configuration
-    let fs_config = FilesystemConfig {
-        readonly_paths: vec!["/etc".to_string()],
-        bind_mounts: vec![],
-        working_dir: Some("/tmp".to_string()),
+/// The full namespace set the product uses (`ah agent sandbox`).
+#[cfg(all(test, target_os = "linux"))]
+fn all_namespaces() -> sandbox_core::NamespaceConfig {
+    sandbox_core::NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    }
+}
+
+/// A filesystem config whose only rw bind is `out` (where probes report).
+#[cfg(all(test, target_os = "linux"))]
+fn fs_with_out(out: &std::path::Path, static_mode: bool) -> sandbox_fs::FilesystemConfig {
+    let out = out.to_string_lossy().to_string();
+    sandbox_fs::FilesystemConfig {
+        readonly_paths: vec![],
+        bind_mounts: vec![(out.clone(), out.clone())],
+        working_dir: Some(out),
         overlay_paths: vec![],
         blacklist_paths: vec![],
         session_state_dir: None,
-        static_mode: false,
+        static_mode,
+    }
+}
+
+/// Run `script` in a sandbox and return the result of `exec_process`.
+#[cfg(all(test, target_os = "linux"))]
+async fn run_sandboxed(
+    ns: sandbox_core::NamespaceConfig,
+    fs: Option<sandbox_fs::FilesystemConfig>,
+    script: &str,
+) -> sandbox_core::Result<()> {
+    let mut sandbox =
+        sandbox_core::Sandbox::with_namespace_config(ns).with_process_config(sh_process(script));
+    if let Some(fs) = fs {
+        sandbox = sandbox.with_filesystem(fs);
+    }
+    sandbox.exec_process().await
+}
+
+/// The sandbox child really runs in fresh pid/net/mnt/user/uts/ipc
+/// namespaces. Control: the identical probe with namespaces disabled reports
+/// the host's namespaces, so a probe that cannot tell them apart fails.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_sandbox_enters_fresh_namespaces() {
+    let out = scratch_dir("sbx-ns-");
+    let kinds = ["pid", "net", "mnt", "user", "uts", "ipc"];
+    let script = |file: &str| {
+        let lines: Vec<String> = kinds
+            .iter()
+            .map(|k| format!("echo {k}=$(readlink /proc/self/ns/{k})"))
+            .collect();
+        format!(
+            "{{ {}; }} > {}/{file}",
+            lines.join("; "),
+            out.path().display()
+        )
+    };
+    let host: std::collections::BTreeMap<&str, String> = kinds
+        .iter()
+        .map(|k| {
+            (
+                *k,
+                std::fs::read_link(format!("/proc/self/ns/{k}")).unwrap().display().to_string(),
+            )
+        })
+        .collect();
+    let parse = |file: &str| -> std::collections::BTreeMap<String, String> {
+        std::fs::read_to_string(out.path().join(file))
+            .unwrap_or_else(|e| panic!("probe output {file} missing: {e}"))
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect()
     };
 
-    // Initialize components
-    let mut sandbox =
-        Sandbox::with_namespace_config(namespace_config).with_process_config(process_config);
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), false)),
+        &script("sandboxed"),
+    )
+    .await
+    .expect("sandboxed probe");
+    let inside = parse("sandboxed");
+    for k in kinds {
+        assert_ne!(
+            inside.get(k),
+            host.get(k).map(String::to_string).as_ref(),
+            "{k} namespace shared with the host"
+        );
+    }
 
-    let fs_manager = FilesystemManager::with_config(fs_config);
+    // Control: without namespaces the probe must report the host's own.
+    let none = sandbox_core::NamespaceConfig {
+        user_ns: false,
+        mount_ns: false,
+        pid_ns: false,
+        uts_ns: false,
+        ipc_ns: false,
+        net_ns: false,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+    run_sandboxed(none, None, &script("control")).await.expect("control probe");
+    let control = parse("control");
+    for k in kinds {
+        assert_eq!(
+            control.get(k),
+            host.get(k).map(String::to_string).as_ref(),
+            "control probe blind for {k}"
+        );
+    }
+}
 
-    // Test that components can be created and configured
-    assert!(sandbox.start().await.is_ok());
-    assert!(fs_manager.setup_mounts().await.is_ok());
+/// Static mode (agent-harbor#589): a host directory that is not a writable
+/// area rejects writes, the rw bind accepts them. Control: the same probe in
+/// dynamic mode writes the host directory, so "denied" is a real denial.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_static_mode_seals_host_paths() {
+    let out = scratch_dir("sbx-seal-out-");
+    let host = scratch_dir("sbx-seal-host-");
+    let target = host.path().join("written");
+    let script = format!(
+        "if ( echo x > {t} ) 2>/dev/null; then echo allowed > {o}/result; else echo denied > {o}/result; fi",
+        t = target.display(),
+        o = out.path().display()
+    );
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), true)),
+        &script,
+    )
+    .await
+    .expect("static probe");
+    let result = std::fs::read_to_string(out.path().join("result")).expect("static probe result");
+    assert_eq!(
+        result.trim(),
+        "denied",
+        "static mode left a host path writable"
+    );
+    assert!(!target.exists(), "static-mode write reached the host");
 
-    // Verify configurations
-    assert!(sandbox.namespace_config().user_ns);
-    assert!(sandbox.namespace_config().mount_ns);
-    assert!(sandbox.namespace_config().pid_ns);
-    assert_eq!(fs_manager.config().readonly_paths.len(), 1);
-    assert_eq!(fs_manager.config().readonly_paths[0], "/etc");
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), false)),
+        &script,
+    )
+    .await
+    .expect("control probe");
+    let control = std::fs::read_to_string(out.path().join("result")).expect("control result");
+    assert_eq!(
+        control.trim(),
+        "allowed",
+        "control: the probe cannot write even unsealed"
+    );
+    assert!(target.exists(), "control write did not reach the host");
+}
+
+/// agent-harbor#589: a sandbox mount under the host `/tmp` (here the rw bind
+/// that stands in for a workspace) is carried into the private `/tmp`, so the
+/// sandbox keeps a private `/tmp` without losing its workspace. Host files
+/// next to it stay invisible. Control: with `/tmp` isolation disabled
+/// (`tmpfs_size = "0"`) the host file is visible, so "hidden" is not a blind
+/// probe.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_private_tmp_carries_sandbox_mounts() {
+    let host_tmp = tempfile::Builder::new().prefix("sbx-carry-").tempdir_in("/tmp").unwrap();
+    let out = host_tmp.path().join("ws");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(host_tmp.path().join("host-only"), "host").unwrap();
+    let script = format!(
+        "if [ -e {h}/host-only ]; then v=visible; else v=hidden; fi; echo $v > {o}/result",
+        h = host_tmp.path().display(),
+        o = out.display()
+    );
+    for static_mode in [false, true] {
+        run_sandboxed(
+            all_namespaces(),
+            Some(fs_with_out(&out, static_mode)),
+            &script,
+        )
+        .await
+        .expect("carried-mount probe");
+        let result = std::fs::read_to_string(out.join("result"))
+            .expect("the carried workspace write did not reach the host");
+        assert_eq!(
+            result.trim(),
+            "hidden",
+            "host /tmp visible (static_mode={static_mode})"
+        );
+        std::fs::remove_file(out.join("result")).unwrap();
+    }
+
+    let mut sandbox = sandbox_core::Sandbox::with_namespace_config(all_namespaces())
+        .with_process_config(sandbox_core::ProcessConfig {
+            tmpfs_size: Some("0".to_string()),
+            ..sh_process(&script)
+        })
+        .with_filesystem(fs_with_out(&out, false));
+    sandbox.exec_process().await.expect("control probe");
+    let control = std::fs::read_to_string(out.join("result")).unwrap();
+    assert_eq!(
+        control.trim(),
+        "visible",
+        "control: probe blind to the host /tmp"
+    );
+}
+
+/// Static mode hides a blacklisted directory but carries a sandbox mount that
+/// lives inside it (the workspace is never hidden by a blacklisted ancestor),
+/// and hides a blacklisted file behind `/dev/null`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_static_blacklist_hides_but_carries_sandbox_mounts() {
+    let root = scratch_dir("sbx-blacklist-");
+    let secret_dir = root.path().join("secret");
+    let out = secret_dir.join("ws");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(secret_dir.join("key"), "s3cret").unwrap();
+    let lone = root.path().join("lone-secret");
+    std::fs::write(&lone, "s3cret").unwrap();
+    let script = format!(
+        "a=$(cat {d}/key 2>/dev/null); b=$(cat {l} 2>/dev/null); echo \"dir=${{a:-hidden}} file=${{b:-hidden}}\" > {o}/result",
+        d = secret_dir.display(),
+        l = lone.display(),
+        o = out.display()
+    );
+    let mut fs = fs_with_out(&out, true);
+    fs.blacklist_paths = vec![
+        secret_dir.to_string_lossy().to_string(),
+        lone.to_string_lossy().to_string(),
+    ];
+    run_sandboxed(all_namespaces(), Some(fs), &script)
+        .await
+        .expect("blacklist probe");
+    let result = std::fs::read_to_string(out.join("result")).expect("carried workspace lost");
+    assert_eq!(result.trim(), "dir=hidden file=hidden");
+
+    // Control: without the blacklist both secrets are readable.
+    run_sandboxed(all_namespaces(), Some(fs_with_out(&out, true)), &script)
+        .await
+        .expect("control probe");
+    let control = std::fs::read_to_string(out.join("result")).unwrap();
+    assert_eq!(
+        control.trim(),
+        "dir=s3cret file=s3cret",
+        "control: probe blind"
+    );
 }
 
 /// Verifies macOS Seatbelt SBPL profile builder generates correct policy rules.
@@ -168,10 +391,13 @@ fn test_ah_macos_launcher_denies_write_outside_tmp() {
 
     let launcher_path = target_dir().join("debug/ah-macos-launcher");
 
-    if !launcher_path.exists() {
-        tracing::warn!(path = ?launcher_path, "Skipping macOS E2E - ah-macos-launcher not found. Build with: cargo build --bin ah-macos-launcher");
-        return;
-    }
+    // A missing launcher must fail the test, not pass it: this is the only
+    // assertion that Seatbelt blocks writes outside the allowed paths.
+    assert!(
+        launcher_path.exists(),
+        "ah-macos-launcher not found at {}; build it with `cargo build --bin ah-macos-launcher`",
+        launcher_path.display()
+    );
 
     // Try to write outside allowed path (/tmp) and expect denial under Seatbelt
     let script = r#"
@@ -183,7 +409,7 @@ fn test_ah_macos_launcher_denies_write_outside_tmp() {
         fi
     "#;
 
-    let _status = Command::new(&launcher_path)
+    let status = Command::new(&launcher_path)
         .args([
             "--allow-write",
             "/tmp",
@@ -199,7 +425,13 @@ fn test_ah_macos_launcher_denies_write_outside_tmp() {
         .status()
         .expect("failed to run ah-macos-launcher");
 
-    // Regardless of exit code, assert that the file was not created in $HOME
+    // The script exits 42 when its write succeeded and 0 when it was denied;
+    // anything else means the launcher never ran it (so nothing was tested).
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "sandboxed probe did not report a denied write (42 = write allowed)"
+    );
     let home = std::env::var("HOME").unwrap();
     let path = PathBuf::from(home).join("ah_macos_launcher_should_fail.txt");
     if path.exists() {
@@ -334,143 +566,65 @@ fn test_cgroups_manager_direct() {
     }
 }
 
-/// Runs E2E debugging enforcement tests (requires namespace privileges).
+/// Run a fail-closed enforcement orchestrator built into `<target>/debug`.
+///
+/// A missing orchestrator (or helper) fails the test: these suites used to
+/// print "skipping" and pass, which is how they passed without testing
+/// anything. Build them with `just build-sandbox-isolation-tests`.
+#[cfg(all(test, target_os = "linux"))]
+fn run_orchestrator(name: &str) {
+    let path = target_dir().join("debug").join(name);
+    assert!(
+        path.is_file(),
+        "{name} not found at {}; build it with `just build-sandbox-isolation-tests`",
+        path.display()
+    );
+    let output = std::process::Command::new(&path)
+        .env("RUST_LOG", "info")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {name}: {e}"));
+    let log_dir = target_dir().join("test-logs").join("sandbox-integration");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+    let log = log_dir.join(format!("{name}-{}.log", std::process::id()));
+    std::fs::write(
+        &log,
+        format!(
+            "status: {}\n-- stdout --\n{}\n-- stderr --\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .expect("write orchestrator log");
+    assert!(
+        output.status.success(),
+        "{name} failed ({}); full log: {} ({} bytes)",
+        output.status,
+        log.display(),
+        std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+    );
+}
+
+/// In-sandbox ptrace works and a host process is unreachable (see the
+/// orchestrator's module docs for the checks and their controls).
 #[cfg(target_os = "linux")]
 #[test]
 fn test_debugging_enforcement_e2e() {
-    // This test runs the full E2E debugging enforcement test suite
-    // It requires the test binaries to be built and available
-    // Note: This test requires privileges to create namespaces and mount filesystems
-
-    use std::process::Command;
-
-    // Resolve helper binaries under the Cargo target directory.
-    let target_debug = target_dir().join("debug");
-    let orchestrator_path = target_debug.join("debugging_test_orchestrator");
-    let helper_path = target_debug.join("sbx-helper");
-
-    println!("Looking for orchestrator at: {:?}", orchestrator_path);
-    println!(
-        "Current working directory: {:?}",
-        std::env::current_dir().unwrap_or_default()
-    );
-
-    // Verify the orchestrator binary exists
-    if !orchestrator_path.exists() {
-        panic!(
-            "Debugging test orchestrator not found at: {:?}. Run 'just build-debugging-tests' first.",
-            orchestrator_path
-        );
-    }
-
-    // Verify the helper binary exists
-    if !helper_path.exists() {
-        panic!(
-            "sbx-helper binary not found at: {:?}. Run 'just build-debugging-tests' first.",
-            helper_path
-        );
-    }
-
-    // Run the test orchestrator
-    println!("🧪 Running E2E debugging enforcement tests...");
-    let output = Command::new(orchestrator_path)
-        .output()
-        .expect("Failed to run debugging test orchestrator");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    println!("Debugging test orchestrator stdout:\n{}", stdout);
-    if !stderr.is_empty() {
-        eprintln!("Debugging test orchestrator stderr:\n{}", stderr);
-    }
-
-    // Check if the orchestrator succeeded
-    if output.status.success() {
-        println!("✅ E2E debugging enforcement tests PASSED");
-    } else {
-        println!("❌ E2E debugging enforcement tests FAILED");
-        println!("Exit code: {:?}", output.status.code());
-        panic!("Debugging enforcement E2E tests failed");
-    }
+    run_orchestrator("debugging_test_orchestrator");
 }
 
-/// Runs E2E overlay filesystem enforcement tests using orchestrator binary.
+/// Static-mode blacklist and ephemeral overlays, with host controls.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_overlay_enforcement_e2e() {
-    // This test runs the full E2E overlay enforcement test suite
-    // It requires the test binaries to be built and available
-    // Note: This test requires privileges to create namespaces and mount filesystems
+    run_orchestrator("overlay_test_orchestrator");
+}
 
-    use std::process::Command;
-
-    // Resolve helper binaries under the Cargo target directory.
-    let target_debug = target_dir().join("debug");
-    let orchestrator_path = target_debug.join("overlay_test_orchestrator");
-    let sbx_helper_path = target_debug.join("sbx-helper");
-
-    println!(
-        "Looking for overlay orchestrator at: {:?}",
-        orchestrator_path
-    );
-    println!(
-        "Current working directory: {:?}",
-        std::env::current_dir().unwrap_or_default()
-    );
-
-    if !orchestrator_path.exists() {
-        println!(
-            "⚠️  Skipping E2E overlay enforcement test - overlay_test_orchestrator binary not found"
-        );
-        println!("   Build with: cargo build --bin overlay_test_orchestrator");
-        println!("   Looking in: {:?}", orchestrator_path);
-        return;
-    }
-
-    if !sbx_helper_path.exists() {
-        println!("⚠️  Skipping E2E overlay enforcement test - sbx-helper binary not found");
-        println!("   Build with: cargo build --bin sbx-helper");
-        return;
-    }
-
-    // Check if we have the necessary privileges to run sandbox tests
-    // Try a simple namespace creation to see if we have privileges
-    let can_create_namespaces = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
-        .map(|s| s.trim().parse::<i32>().unwrap_or(0) > 0)
-        .unwrap_or(false);
-
-    if !can_create_namespaces {
-        println!("⚠️  Skipping E2E overlay enforcement test - no namespace privileges available");
-        println!(
-            "   This test requires privileges to create user namespaces and mount filesystems"
-        );
-        println!("   Run with appropriate privileges (e.g., sudo) or in a privileged environment");
-        return;
-    }
-
-    // Run the overlay test orchestrator
-    println!("🧪 Running E2E overlay enforcement tests...");
-    let output = Command::new(orchestrator_path)
-        .output()
-        .expect("Failed to run overlay test orchestrator");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    println!("Overlay test orchestrator stdout:\n{}", stdout);
-    if !stderr.is_empty() {
-        eprintln!("Overlay test orchestrator stderr:\n{}", stderr);
-    }
-
-    // Check if the orchestrator succeeded
-    if output.status.success() {
-        println!("✅ E2E overlay enforcement tests PASSED");
-    } else {
-        println!("❌ E2E overlay enforcement tests FAILED");
-        println!("Exit code: {:?}", output.status.code());
-        panic!("Overlay enforcement E2E tests failed");
-    }
+/// Host loopback unreachable, same-port illusion, no egress route.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_network_enforcement_e2e() {
+    run_orchestrator("network_test_orchestrator");
 }
 
 /// Verifies FilesystemConfig defaults include expected readonly and blacklist paths.
@@ -493,329 +647,91 @@ fn test_filesystem_config_defaults() {
     assert!(!config.static_mode);
 }
 
-/// Tests overlay filesystem isolates sandbox writes from the original filesystem.
+/// A static-mode overlay makes a host directory appear writable while the
+/// host copy stays untouched and the sandbox reads back its own write.
+/// Control: without the overlay (dynamic mode, where overlays are not
+/// applied) the same write reaches the host.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_filesystem_isolation_overlay() {
-    use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
-    use sandbox_fs::FilesystemConfig;
-    use std::fs;
-    use tempfile::TempDir;
-
-    // Create a temporary directory for our test
-    let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let test_file_path = temp_dir.path().join("test_file.txt");
-    let original_content = "original content outside sandbox";
-    let modified_content = "modified content inside sandbox";
-
-    // Create a test file outside the sandbox
-    fs::write(&test_file_path, original_content).expect("Failed to write test file");
-
-    // Verify the file exists and has the original content outside the sandbox
+    let out = scratch_dir("sbx-ovl-out-");
+    let lower = scratch_dir("sbx-ovl-lower-");
+    let file = lower.path().join("test_file.txt");
+    std::fs::write(&file, "original").unwrap();
+    let script = format!(
+        "echo modified > {f} && cat {f} > {o}/seen",
+        f = file.display(),
+        o = out.path().display()
+    );
+    let mut fs = fs_with_out(out.path(), true);
+    fs.overlay_paths = vec![lower.path().to_string_lossy().to_string()];
+    run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("overlay probe");
+    let seen = std::fs::read_to_string(out.path().join("seen")).expect("overlay probe output");
     assert_eq!(
-        fs::read_to_string(&test_file_path).unwrap(),
-        original_content
+        seen.trim(),
+        "modified",
+        "the sandbox did not see its own overlay write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "original",
+        "overlay write reached the host"
     );
 
-    // Create sandbox configuration with overlay on the temp directory
-    let namespace_config = NamespaceConfig {
-        user_ns: true,
-        mount_ns: true,
-        pid_ns: true,
-        uts_ns: true,
-        ipc_ns: true,
-        net_ns: true,
-        time_ns: false,
-        uid_map: None,
-        gid_map: None,
-    };
-
-    // Create a simple command that modifies the test file
-    let process_config = ProcessConfig {
-        command: vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            format!("echo '{}' > {}", modified_content, test_file_path.display()),
-        ],
-        working_dir: None,
-        env: vec![],
-        tmpfs_size: None,
-        net_isolation: true,
-        allow_internet: false,
-        agentharborfs_overlay: None,
-        agentharborfs_interpose_runtime_dir: None,
-        allow_containers: false,
-        init_files: vec![],
-        egress_allowlist_ips: vec![],
-        egress_allowlist_hosts: vec![],
-        dns_upstream: None,
-        dns_min_ttl_secs: None,
-        resolver_control_fd: None,
-    };
-
-    let fs_config = FilesystemConfig {
-        readonly_paths: vec![],
-        bind_mounts: vec![],
-        working_dir: None,
-        overlay_paths: vec![temp_dir.path().to_string_lossy().to_string()],
-        blacklist_paths: vec![],
-        session_state_dir: None,
-        static_mode: false,
-    };
-
-    // Initialize sandbox with overlay filesystem
-    let mut sandbox = Sandbox::with_namespace_config(namespace_config)
-        .with_process_config(process_config)
-        .with_filesystem(fs_config);
-
-    // Run the sandbox process
-    let result = sandbox.exec_process().await;
-    if let Err(ref e) = result {
-        println!("Sandbox execution failed: {:?}", e);
-        // In some test environments, this might fail due to permissions
-        // Skip the test rather than failing
-        println!(
-            "⚠️  Skipping filesystem isolation test - sandbox execution failed (likely insufficient privileges)"
-        );
-        return;
-    }
-
-    // Verify the file was modified during sandbox execution
-    let content_after_sandbox = fs::read_to_string(&test_file_path).unwrap();
+    let mut fs = fs_with_out(out.path(), false);
+    fs.overlay_paths = vec![lower.path().to_string_lossy().to_string()];
+    run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("control probe");
     assert_eq!(
-        content_after_sandbox,
-        format!("{}\n", modified_content),
-        "File should be modified after sandbox execution"
+        std::fs::read_to_string(&file).unwrap().trim(),
+        "modified",
+        "control: without an overlay the write should reach the host"
     );
-
-    // Check if overlay was actually mounted by looking for upper directory content
-    let session_dir = temp_dir.path().join("overlay_session");
-    let upper_dir = session_dir
-        .join("upper")
-        .join(test_file_path.strip_prefix(temp_dir.path()).unwrap());
-
-    let overlay_was_mounted = if upper_dir.exists() {
-        fs::read_to_string(&upper_dir).is_ok_and(|content| content.trim() == modified_content)
-    } else {
-        false
-    };
-
-    // Cleanup mounts
-    let _ = sandbox.cleanup().await;
-
-    // Check final file content
-    let final_content = fs::read_to_string(&test_file_path).unwrap();
-
-    if overlay_was_mounted {
-        // After overlay is unmounted, verify that the file content is back to original
-        // This proves the isolation worked - modifications were contained to the overlay
-        assert_eq!(
-            final_content, original_content,
-            "File content should be restored to original after overlay cleanup - isolation failed!"
-        );
-        println!(
-            "✅ Filesystem isolation test passed - overlay properly isolated writes and restored original state"
-        );
-    } else {
-        // If overlay wasn't mounted, file should remain modified (direct writes, no isolation)
-        assert_eq!(
-            final_content,
-            format!("{}\n", modified_content),
-            "File content should remain modified when overlay is not mounted"
-        );
-        println!(
-            "⚠️  Overlay not mounted (likely due to test environment permissions) - skipping isolation verification"
-        );
-    }
 }
 
-/// Verifies readonly mounts prevent sandbox processes from modifying files.
+/// Dynamic mode honors `readonly_paths`: a configured path rejects writes.
+/// Control: the same probe without the read-only path modifies the file.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_filesystem_isolation_readonly_mount() {
-    use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
-    use sandbox_fs::FilesystemConfig;
-    use std::fs;
-    use tempfile::TempDir;
-
-    // Create a temporary directory and file for testing readonly mounts
-    let temp_dir = TempDir::new().expect("Failed to create temp directory");
-    let test_file_path = temp_dir.path().join("readonly_test.txt");
-    let test_content = "This should be readonly in sandbox";
-
-    // Create a test file outside the sandbox
-    fs::write(&test_file_path, test_content).expect("Failed to write test file");
-
-    // Create a script that tries to modify the readonly file
-    let modify_script = format!(
-        r#"#!/bin/bash
-        echo "Attempting to modify readonly file: {}"
-        if echo "modified content" > {}; then
-            echo "ERROR: Successfully modified readonly file!"
-            exit 1
-        else
-            echo "Good: Failed to modify readonly file (expected)"
-            exit 0
-        fi
-        "#,
-        test_file_path.display(),
-        test_file_path.display()
+    let out = scratch_dir("sbx-ro-out-");
+    let ro = scratch_dir("sbx-ro-dir-");
+    let file = ro.path().join("readonly_test.txt");
+    std::fs::write(&file, "original").unwrap();
+    let script = format!(
+        "if ( echo modified > {f} ) 2>/dev/null; then echo allowed > {o}/result; else echo denied > {o}/result; fi",
+        f = file.display(),
+        o = out.path().display()
     );
-
-    let script_path = temp_dir.path().join("readonly_test.sh");
-    fs::write(&script_path, modify_script).expect("Failed to write script");
-
-    // Make the script executable
-    use std::os::unix::fs::PermissionsExt;
-    let mut perms = fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).unwrap();
-
-    // Create sandbox configuration with the temp directory as readonly
-    let namespace_config = NamespaceConfig {
-        user_ns: true,
-        mount_ns: true,
-        pid_ns: true,
-        uts_ns: true,
-        ipc_ns: true,
-        net_ns: true,
-        time_ns: false,
-        uid_map: None,
-        gid_map: None,
-    };
-
-    let process_config = ProcessConfig {
-        command: vec![
-            "bash".to_string(),
-            script_path.to_string_lossy().to_string(),
-        ],
-        working_dir: Some(temp_dir.path().to_string_lossy().to_string()),
-        env: vec![],
-        tmpfs_size: None,
-        net_isolation: true,
-        allow_internet: false,
-        agentharborfs_overlay: None,
-        agentharborfs_interpose_runtime_dir: None,
-        allow_containers: false,
-        init_files: vec![],
-        egress_allowlist_ips: vec![],
-        egress_allowlist_hosts: vec![],
-        dns_upstream: None,
-        dns_min_ttl_secs: None,
-        resolver_control_fd: None,
-    };
-
-    let fs_config = FilesystemConfig {
-        readonly_paths: vec![temp_dir.path().to_string_lossy().to_string()],
-        bind_mounts: vec![],
-        working_dir: Some(temp_dir.path().to_string_lossy().to_string()),
-        overlay_paths: vec![],
-        blacklist_paths: vec![],
-        session_state_dir: None,
-        static_mode: false,
-    };
-
-    // Initialize sandbox
-    let mut sandbox = Sandbox::with_namespace_config(namespace_config)
-        .with_process_config(process_config)
-        .with_filesystem(fs_config);
-
-    // Run the sandbox process
-    let result = sandbox.exec_process().await;
-    if let Err(ref e) = result {
-        println!("Sandbox execution failed: {:?}", e);
-        println!(
-            "⚠️  Skipping readonly filesystem test - sandbox execution failed (likely insufficient privileges)"
-        );
-        return;
-    }
-
-    // Verify the file content is still original (should not have been modified)
+    let mut fs = fs_with_out(out.path(), false);
+    fs.readonly_paths = vec![ro.path().to_string_lossy().to_string()];
+    run_sandboxed(all_namespaces(), Some(fs), &script)
+        .await
+        .expect("readonly probe");
     assert_eq!(
-        fs::read_to_string(&test_file_path).unwrap(),
-        test_content,
-        "Readonly file should not be modified by sandbox process"
-    );
-
-    println!(
-        "✅ Readonly filesystem isolation test passed - sandbox could not modify readonly files"
-    );
-}
-
-/// Tests FilesystemConfig correctly stores overlay path configuration.
-#[cfg(target_os = "linux")]
-#[test]
-fn test_filesystem_config_overlay_setup() {
-    use sandbox_fs::FilesystemConfig;
-
-    // Test that overlay paths are properly configured
-    let config = FilesystemConfig {
-        readonly_paths: vec!["/etc".to_string()],
-        bind_mounts: vec![],
-        working_dir: Some("/tmp/test".to_string()),
-        overlay_paths: vec![
-            "/tmp/workspace".to_string(),
-            "/home/user/project".to_string(),
-        ],
-        blacklist_paths: vec![],
-        session_state_dir: None,
-        static_mode: false,
-    };
-
-    // Verify overlay configuration
-    assert_eq!(config.overlay_paths.len(), 2);
-    assert!(config.overlay_paths.contains(&"/tmp/workspace".to_string()));
-    assert!(config.overlay_paths.contains(&"/home/user/project".to_string()));
-    assert_eq!(config.readonly_paths.len(), 1);
-    assert!(!config.static_mode);
-
-    println!("✅ Filesystem overlay configuration test passed");
-}
-
-/// Verifies conceptual overlay isolation behavior using in-memory simulation.
-#[test]
-fn test_filesystem_isolation_principles() {
-    // This test verifies the conceptual principles of filesystem isolation
-    // without requiring actual sandbox execution (works on all platforms)
-
-    // Simulate the concept: overlay filesystem should provide isolation
-    let original_filesystem = std::collections::HashMap::from([
-        ("file1.txt", "original content 1"),
-        ("file2.txt", "original content 2"),
-    ]);
-
-    // Simulate what happens in an overlay: the sandbox gets a writable copy
-    let mut sandbox_view = original_filesystem.clone();
-
-    // Sandbox modifies a file
-    sandbox_view.insert("file1.txt", "modified by sandbox");
-
-    // Sandbox creates a new file
-    sandbox_view.insert("new_file.txt", "created by sandbox");
-
-    // Verify isolation: original filesystem should be unchanged
-    assert_eq!(
-        original_filesystem.get("file1.txt").unwrap(),
-        &"original content 1"
+        std::fs::read_to_string(out.path().join("result")).unwrap().trim(),
+        "denied"
     );
     assert_eq!(
-        original_filesystem.get("file2.txt").unwrap(),
-        &"original content 2"
-    );
-    assert!(!original_filesystem.contains_key("new_file.txt")); // New file shouldn't exist in original
-
-    // Verify sandbox view has changes
-    assert_eq!(
-        sandbox_view.get("file1.txt").unwrap(),
-        &"modified by sandbox"
-    );
-    assert_eq!(
-        sandbox_view.get("new_file.txt").unwrap(),
-        &"created by sandbox"
+        std::fs::read_to_string(&file).unwrap(),
+        "original",
+        "read-only file modified"
     );
 
-    tracing::info!(
-        "Filesystem isolation principles test passed - conceptual overlay isolation verified"
+    run_sandboxed(
+        all_namespaces(),
+        Some(fs_with_out(out.path(), false)),
+        &script,
+    )
+    .await
+    .expect("control probe");
+    assert_eq!(
+        std::fs::read_to_string(out.path().join("result")).unwrap().trim(),
+        "allowed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap().trim(),
+        "modified",
+        "control probe blind"
     );
 }
 

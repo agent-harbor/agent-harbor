@@ -41,40 +41,36 @@ fn main() -> anyhow::Result<()> {
     info!("Current process PID: {}", std::process::id());
 
     match ptrace::attach(target_pid) {
-        Ok(_) => {
-            info!("Successfully attached to process {}", target_pid);
-
-            // Try to read some data to verify we can actually use ptrace
-            match ptrace::read(target_pid, std::ptr::null_mut()) {
-                Ok(_) => info!("Successfully read from target process"),
-                Err(e) => {
-                    error!("Failed to read from target process: {}", e);
+        Ok(()) => {
+            // PTRACE_ATTACH only queues a SIGSTOP; the attach is complete once
+            // the tracee reports the stop. Waiting for it proves we really are
+            // its tracer (a bare attach result is not enough evidence).
+            match nix::sys::wait::waitpid(target_pid, None) {
+                Ok(nix::sys::wait::WaitStatus::Stopped(_, _)) => {
+                    info!("Attached to process {} and observed its stop", target_pid);
+                }
+                other => {
+                    error!(
+                        "Attached to {} but did not observe a stop: {:?}",
+                        target_pid, other
+                    );
                     process::exit(1);
                 }
             }
-
-            // Detach cleanly
             if let Err(e) = ptrace::detach(target_pid, None) {
                 error!("Failed to detach from process: {}", e);
                 process::exit(1);
             }
-
             info!("Successfully detached from process {}", target_pid);
             Ok(())
         }
+        Err(nix::errno::Errno::EPERM) => {
+            error!("ptrace attach to {} denied (EPERM)", target_pid);
+            process::exit(2);
+        }
         Err(e) => {
-            error!("Failed to attach to process {}: {}", target_pid, e);
-            // Exit with specific codes for test verification
-            match e {
-                nix::errno::Errno::EPERM => {
-                    error!("Permission denied - ptrace blocked as expected in normal mode");
-                    process::exit(2); // EPERM exit code
-                }
-                _ => {
-                    error!("Unexpected error: {}", e);
-                    process::exit(1);
-                }
-            }
+            error!("ptrace attach to {} failed: {}", target_pid, e);
+            process::exit(1);
         }
     }
 }

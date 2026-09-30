@@ -1,44 +1,27 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Program to test blacklist enforcement in static mode
-//! Attempts to access a blacklisted path and should fail
+//! Blacklist probe: `blacklist_tester <file> <secret>`.
+//!
+//! Exit 0 when `<file>` does NOT yield `<secret>` (hidden: missing, empty,
+//! unreadable); exit 1 when the secret is readable. The orchestrator runs it
+//! on the host as a control, where it must exit 1.
 
-use std::fs;
-use std::process;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 fn main() {
     tracing_subscriber::fmt::init();
-    info!("Blacklist tester starting");
-
-    // Try to access a blacklisted path (this should fail in static mode)
-    let test_paths = vec![
-        "/home/test_file.txt",
-        "/etc/passwd.backup",
-        "/var/log/test.log",
-    ];
-
-    for path in test_paths {
-        info!(path, "Attempting to access blacklisted path");
-        match fs::File::create(path) {
-            Ok(_) => {
-                error!(
-                    path,
-                    "Successfully created file at blacklisted path - enforcement failed"
-                );
-                process::exit(1);
-            }
-            Err(e) => {
-                info!(path, error = %e, "Expected failure accessing path");
-                // Check if it's the expected permission error
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    info!(path, "Permission denied - blacklist working correctly");
-                } else {
-                    warn!(path, kind = ?e.kind(), "Different error kind when accessing path");
-                }
-            }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [file, secret] = args.as_slice() else {
+        error!("usage: blacklist_tester <file> <secret>");
+        std::process::exit(64);
+    };
+    match std::fs::read_to_string(file) {
+        Ok(content) if content.contains(secret.as_str()) => {
+            error!(%file, "blacklisted content is readable");
+            std::process::exit(1);
         }
+        Ok(_) => info!(%file, "blacklisted path hidden (content not visible)"),
+        Err(e) => info!(%file, error = %e, "blacklisted path hidden"),
     }
-    info!("Blacklist tester completed successfully - all accesses properly blocked");
 }
