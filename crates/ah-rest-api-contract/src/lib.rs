@@ -15,6 +15,7 @@ pub mod link_map;
 pub mod org;
 pub mod recording;
 pub mod redaction;
+pub mod sandbox_jobs;
 pub mod sharing;
 pub mod sudo;
 pub mod suggestions;

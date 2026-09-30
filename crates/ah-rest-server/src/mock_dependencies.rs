@@ -501,6 +501,7 @@ impl MockServerDependencies {
             // unrelated tests don't accidentally exercise the launch
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            sandbox_jobs: None,
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2263,6 +2264,7 @@ impl RealAgentDependencies {
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            sandbox_jobs: None,
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

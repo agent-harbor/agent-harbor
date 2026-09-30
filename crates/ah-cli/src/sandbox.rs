@@ -825,6 +825,36 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub branch_id: Option<String>,
 
+    /// Run through the local daemon's sandbox-job API (AH2) instead of in this
+    /// process. The daemon is started on demand; output is streamed back and
+    /// this command exits with the job's exit code. Equivalent to
+    /// `AH_SANDBOX_VIA_DAEMON=1`. See `specs/REST-Service/Direct-Sandbox-Launch.md`.
+    #[arg(long = "via-daemon")]
+    #[serde(skip)]
+    pub via_daemon: bool,
+
+    /// Launch through the daemon (implies `--via-daemon`), print the created
+    /// sandbox job as JSON and return immediately.
+    #[arg(long = "detach")]
+    #[serde(skip)]
+    pub detach: bool,
+
+    /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
+    /// when omitted); the job is destroyed when it elapses.
+    #[arg(long = "ttl", value_name = "SECONDS")]
+    #[serde(skip)]
+    pub ttl: Option<u64>,
+
+    /// Job name for `--via-daemon`/`--detach` (unique among live jobs).
+    #[arg(long = "job-name", value_name = "NAME")]
+    #[serde(skip)]
+    pub job_name: Option<String>,
+
+    /// Job label `KEY=VALUE` for `--via-daemon`/`--detach` (repeatable).
+    #[arg(long = "label", value_name = "KEY=VALUE")]
+    #[serde(skip)]
+    pub labels: Vec<String>,
+
     /// Command and arguments to run in the sandbox
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     #[serde(skip)]
@@ -7148,6 +7178,11 @@ mod tests {
             agentharborfs_socket: None,
             no_escape: false,
             branch_id: None,
+            via_daemon: false,
+            detach: false,
+            ttl: None,
+            job_name: None,
+            labels: Vec::new(),
             command: vec!["true".to_string()],
         }
     }
