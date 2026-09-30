@@ -1,0 +1,156 @@
+#+TITLE: `ah review --loop rigid|smart|agentic` — an agent resolves reviewer merge conflicts
+* Document
+:PROPERTIES:
+:status: planned
+:related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
+:END:
+Three passages of =specs/Long-Horizon-Task-Execution.md= assign reviewer-conflict
+resolution to an agent, not to the caller:
+
+- § "STEP 4": "The supervisor: 1. Merges fixes from review agents *(resolving
+  conflicts)*"
+- § Manager Agent inputs: "*Merge Fixes*: Apply reviewer patches, *resolving
+  conflicts if multiple reviewers modified the same files*"
+- § review isolation: "Fixes must be merged after all reviewers complete, *with
+  potential conflicts*" — the conflict is anticipated as normal, not exceptional.
+
+Standalone =ah review= instead stops and hands the caller a shell command.
+Measured on a real three-reviewer ZFS session (run =c80c1cd3=, 2026-09-30): all
+three reviewers passed, all three commits were collected into the caller's
+repository, and the coordinator merge stopped on a conflict in one file with
+"Resolve manually with =git -C … status= and finish the merge". Nothing was lost;
+landing the work needed a human where the spec says an agent.
+
+=--merge-policy manual= is *not* the relevant knob: it governs the *landing
+decision* (whether the coordinator branch merges into the invoking branch), not
+who resolves a conflict *between reviewers*. Conflating the two is the defect.
+
+The axis to extend already exists. § "Axis A — The Rigid↔Dynamic Spectrum"
+defines =--loop rigid|smart|agentic|program= for =ah implement=, =LoopMode= is
+already a Rust enum with those four variants, and =ah-lib/loops/= already has a
+directory per mode. This plan gives =ah review= the same axis rather than
+inventing a fourth vocabulary.
+
+*Default:* =smart=. A reviewer-conflict is exactly the "decision point" § Axis A
+says =smart= exists for, and =rigid= — today's behaviour — leaves a passing review
+un-landed on a conflict that the spec expects to happen routinely.
+
+** M1: `--loop` on `ah review`, with `rigid` preserving today's behaviour
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :END:
+
+*** Goal
+    Introduce the axis without changing any current outcome, so the later modes
+    have a stable baseline and a way to A/B against it (the reason § Axis A gives
+    for making the point selectable at all).
+
+*** Deliverables
+    - [ ] =ah review changes|codebase --loop rigid|smart|agentic= accepted, reusing
+      the existing =LoopMode= enum; =program= deliberately out of scope and rejected
+      with a reason rather than silently accepted
+    - [ ] =rigid= is byte-identical to today, including the conflict message and the
+      non-zero exit
+    - [ ] The resolved mode appears in the run manifest and in =ah session report=,
+      so a reader can tell which mode produced an outcome
+    - [ ] Documented in =specs/CLI.md= and =specs/Code-Review-Agents/Code-Review-Agents-Overview.md=,
+      including that =--loop= and =--merge-policy= are different decisions
+
+*** Verification
+    - test_name: test_rigid_is_unchanged_including_the_conflict_path
+      description: With --loop rigid a conflicting two-reviewer run produces the same message, the same exit code and the same preserved branches as today. Fails if introducing the axis perturbs the baseline
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+    - test_name: test_the_resolved_loop_mode_is_recorded_in_the_manifest_and_report
+      description: The manifest and `ah session report` name the mode. Fails if a reader cannot attribute an outcome to a mode, which is what makes the A/B comparison the spec asks for impossible
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+    - test_name: test_program_is_refused_with_a_reason
+      description: `--loop program` is rejected naming why, rather than accepted and silently behaving as rigid
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+** M2: `smart` — an agent resolves the conflict
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Goal
+    On a clean merge, =smart= is =rigid=: no agent is launched and nothing costs
+    anything. On a conflict, a Manager agent resolves it, and the run lands.
+
+*** Deliverables
+    - [ ] A clean merge launches *no* agent — the cost is paid only when the
+      decision point is reached
+    - [ ] On conflict, an agent is launched with the conflicting files, both sides'
+      reviewer reports, and the reviewers' verdicts, and resolves the merge
+    - [ ] The resolution is verified before it is accepted: the project's test suite
+      per § "Verify Integrity", and a refusal to accept a resolution that does not
+      build
+    - [ ] A resolution the agent cannot make falls back to *today's* behaviour —
+      preserved branches, a non-zero exit, and the manual instruction — rather than
+      landing something unverified
+    - [ ] The resolving agent's own commit is attributable: it is not attributed to
+      a reviewer, and the report says a conflict was resolved and by which mode
+    - [ ] `smart` becomes the default for `ah review`, and the default is stated in
+      the spec
+
+*** Verification
+    - test_name: test_a_clean_merge_launches_no_resolver
+      description: Two reviewers touching disjoint files land with no agent launched. Pins that smart costs nothing on the common path
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+    - test_name: test_a_conflict_is_resolved_and_the_run_lands
+      description: Two reviewers editing the same file produce a conflict that the resolver settles; the coordinator branch contains both fixes and the run's terminal state is success. This is the defect being fixed
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+    - test_name: test_an_unverified_resolution_is_refused
+      description: A resolution that fails the verification step is not landed; the run falls back to preserved branches and a non-zero exit. Fails if the mode can land a broken merge, which is worse than today's refusal
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+    - test_name: test_the_resolver_commit_is_attributable
+      description: The resolving commit is not attributed to a reviewer, and the report names the conflict and the mode that settled it
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+** M3: `agentic` — a session drives the whole review
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Goal
+    Per § Axis A's =agentic=: a capable session drives the process with no fixed
+    loop, using =ah= commands as tools. For review that means the session decides
+    which reviewers to spawn, watches them, handles conflicts and failures, and
+    decides when the review is done.
+
+*** Deliverables
+    - [ ] A prompt in =ah-lib/= instructing the session how to spawn sub-reviews,
+      collect their work, resolve conflicts, and land — reusing the existing
+      review-fan-out loop rather than describing a new one in prose
+    - [ ] The session is told how to *observe* its sub-reviews, which is the part a
+      prompt cannot infer: `ah session report`, and `ah agent monitor` for
+      `session.finished` / `session.slow`
+    - [ ] Escalation is bounded: a session that cannot land says so and preserves,
+      rather than retrying indefinitely
+
+*** Verification
+    - test_name: test_agentic_mode_hands_the_session_the_observation_commands
+      description: The rendered prompt names `ah session report` and `ah agent monitor`. Fails if the session is expected to infer how to watch its own children, which is how a driver ends up polling or guessing
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
+
+    - test_name: test_agentic_escalation_is_bounded
+      description: A session that cannot land preserves the branches and reports a non-zero outcome rather than looping. Pins the property that makes an unbounded mode safe to default nothing to
+      status: pending
+      file: crates/ah-cli/tests/review_loop_modes.rs
