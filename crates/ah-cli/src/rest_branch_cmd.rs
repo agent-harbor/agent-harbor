@@ -1916,8 +1916,14 @@ fn unenterable_reason(
     // An interposing provider's "working copy" IS the source path: the branch is
     // visible only to processes the provider has bound into its view. A launcher
     // that binds nothing would therefore write straight into the source.
-    let in_place = matches!(workspace.working_copy.as_str(), "in_place" | "in-place");
-    if !in_place && workspace.exec_path == workspace.source_path {
+    //
+    // A branch that never claimed to isolate anything is a different thing and
+    // is allowed: an in-place working copy, or a branch created with snapshots
+    // disabled (`provider = none`), is the source path by definition, and the
+    // user asked for exactly that.
+    let uninsulated_by_design = matches!(workspace.working_copy.as_str(), "in_place" | "in-place")
+        || workspace.provider == "none";
+    if !uninsulated_by_design && workspace.exec_path == workspace.source_path {
         return Some(UnenterableBranch::Interposed {
             path: PathBuf::from(&workspace.exec_path),
         });
