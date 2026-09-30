@@ -174,6 +174,8 @@ await mkdir(evidenceDir, { recursive: true });
 const apiResponses = [];
 const consoleMessages = [];
 const pageErrors = [];
+let promptBody = null;
+let respondBody = null;
 
 const useFirefox = process.env.PLAYWRIGHT_USE_FIREFOX === '1';
 const browserType = useFirefox ? firefox : chromium;
@@ -250,6 +252,20 @@ try {
       `Session prompt failed: ${apiPath(promptResponse)} -> ${promptResponse.status()}`,
     );
   }
+  // The M16 fixture is a live session with no structured-prompt consumer, the
+  // shape every REST-launched session has. `Session-Lifecycle` milestone M1
+  // specifies the stable rejection for a follow-up *prompt* there, so assert
+  // the JSON delivery contract rather than only the HTTP status: a 200 whose
+  // body silently dropped the follow-up is exactly what this gate must catch.
+  promptBody = await promptResponse.json();
+  if (
+    typeof promptBody.operationId !== 'string' ||
+    promptBody.accepted !== false ||
+    promptBody.deliveryState !== 'rejected' ||
+    promptBody.stopReason !== 'structured_prompt_unavailable'
+  ) {
+    throw new Error(`Session prompt delivery contract broken: ${JSON.stringify(promptBody)}`);
+  }
 
   await selectTaskDetailsSession(page, sessionId);
   const stopControl = page
@@ -297,16 +313,29 @@ try {
   await page.getByRole('heading', { name: 'Pending Feedback' }).waitFor();
   await page.getByText(feedbackQuestion).waitFor();
   await fillFeedbackResponse(page, 'Browser confirmed the full REST-backed surface.');
-  await Promise.all([
+  const [respondResponse] = await Promise.all([
     page.waitForResponse(
       response =>
         response.url().includes(`/api/v1/tasks/${taskId}/feedback/${feedbackId}/respond`) &&
-        response.request().method() === 'POST' &&
-        response.status() < 300,
+        response.request().method() === 'POST',
       { timeout: 30_000 },
     ),
     page.locator('[data-testid="feedback-response-submit"]').click(),
   ]);
+  if (respondResponse.status() >= 300) {
+    throw new Error(
+      `Feedback respond failed: ${apiPath(respondResponse)} -> ${respondResponse.status()}: ` +
+        `${await respondResponse.text()}`,
+    );
+  }
+  // The same live session *must* be able to receive the feedback answer:
+  // `specs/REST-Service/API.md` finalizes a session-bound answer in the
+  // durable operation's own transaction and reports `answered` only once that
+  // operation reached `delivered`.
+  respondBody = await respondResponse.json();
+  if (respondBody.status !== 'answered' || respondBody.delivery_operation_state !== 'delivered') {
+    throw new Error(`Feedback respond delivery contract broken: ${JSON.stringify(respondBody)}`);
+  }
 
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.locator('[data-testid="task-details"]').waitFor({ timeout: 30_000 });
@@ -322,6 +351,10 @@ try {
     downloads: {
       markdown: markdownDownload,
       html: htmlDownload,
+    },
+    delivery: {
+      prompt: promptBody,
+      feedbackRespond: respondBody,
     },
     apiResponses,
     consoleMessages,
