@@ -11479,6 +11479,152 @@ mod tests {
         Ok(())
     }
 
+    /// The same REST-created direct launcher -- live, recorder-registered, no
+    /// ACP prompt side connection -- must nonetheless be able to *answer* a
+    /// feedback request its agent raised.
+    ///
+    /// `specs/REST-Service/API.md` admits `409` on the respond route only for a
+    /// request that is already answered, expired or withdrawn, and
+    /// `specs/Agent-Feedback.md` has the asking agent blocking until the row
+    /// leaves `pending`. The pending request consumes its own answer, so the
+    /// row reaches `Answered` through one `delivered` operation -- and the
+    /// recorder socket still receives nothing, because a recorder is not a
+    /// structured-prompt consumer.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request()
+    -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new(
+            "direct-noninteractive-feedback-answer-consumed-by-pending-request",
+        );
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        let tenant = ah_local_db::TenantContext::default();
+        ah_local_db::TaskStore::new(db.pool(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(session_id.clone())),
+                prompt: "direct noninteractive feedback answer".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
+            .create(&ah_local_db::CreateFeedbackRequestParams {
+                task_id: session_id.clone(),
+                feedback_type: ah_local_db::FeedbackType::Question,
+                question: "Which database?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await?;
+
+        // The ordinary recorder registration of a direct noninteractive
+        // launcher. Anything written to it would be a false acknowledgement.
+        let socket_path = executor.task_manager_socket_path.clone();
+        let recorder_session_id = session_id.clone();
+        let (message_tx, mut message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = tokio::spawn(async move {
+            let mut stream = ipc_connect(&socket_path).await?;
+            stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
+            stream.write_all(recorder_session_id.as_bytes()).await?;
+            while let Ok(message) = TaskManagerMessage::read_from(&mut stream).await {
+                if message_tx.send(message).is_err() {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        });
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.recorder_senders.lock().await.contains_key(&session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recorder registration timeout");
+        assert!(
+            !executor.structured_prompt_ready(&session_id).await,
+            "an ordinary recorder must not advertise structured prompt readiness"
+        );
+
+        let store: Arc<dyn SessionStore> = session_store.clone();
+        let controller: Arc<dyn crate::dependencies::TaskController> = executor.clone();
+        let result = crate::session_delivery::deliver_feedback_response(
+            store,
+            Some(controller),
+            crate::session_delivery::FeedbackResponseRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message: "Use SQLite.",
+                response_event: SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    "feedback_responded direct noninteractive".to_string(),
+                    None,
+                    100,
+                ),
+                feedback_id: feedback.id.0,
+                response_json: "\"Use SQLite.\"".to_string(),
+                response_comment: None,
+                responder_user_id: None,
+            },
+        )
+        .await;
+        let answered = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
+            .get(feedback.id)
+            .await?
+            .expect("feedback remains present");
+        let operations = ah_local_db::SessionDeliveryStore::new(db.pool())
+            .list_for_session(&session_id)
+            .await?;
+        let recorder_traffic =
+            std::iter::from_fn(|| message_rx.try_recv().ok()).collect::<Vec<_>>();
+        let _ = writeln!(
+            log.file,
+            "session={session_id} result={result:?} answered={answered:?} \
+             operations={operations:?} recorder_traffic={recorder_traffic:?}"
+        );
+
+        assert!(
+            result.is_ok(),
+            "a live direct launcher must still answer its own pending request: {result:?}"
+        );
+        assert_eq!(answered.status, ah_local_db::FeedbackStatus::Answered);
+        assert_eq!(
+            operations
+                .iter()
+                .map(|operation| (operation.source_kind.as_str(), operation.state.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("feedback", "delivered")]
+        );
+        assert!(
+            recorder_traffic.is_empty(),
+            "a recorder must receive neither SendPrompt nor InjectInput: {recorder_traffic:?}"
+        );
+        drop(message_rx);
+        recorder.abort();
+        Ok(())
+    }
+
     /// Legacy recorder registrations are always recorders, even when the
     /// ordinary session id happens to begin with the prefix used by the
     /// pre-hardening ad-hoc prompt handshake.
