@@ -85,9 +85,18 @@ This became reportable only once `ah review` registered a parent session (M8 of
 gap was structural rather than a missing query — which is why it is filed now and not
 earlier.
 
-Not established: whether the remote/REST path exposes parentage where the CLI does
-not. `GET /sessions/{id}` was not checked for a children field, and if it has one
-this is a CLI gap rather than a model gap.
+**Established since filing: this is a CLI gap, not a model gap.** The REST contract's
+`Session` type already carries the field — `parent_session_ids`, serialized as
+`parentSessionIds` (`crates/ah-rest-api-contract/src/types.rs`) — so a REST client can
+already see a session's parentage, and `GET /sessions` can be filtered on it. What is
+missing is only the CLI surface over data the contract, the ledger and the API all
+already carry. That makes the fix smaller than this issue first suggested: no new
+field, no new endpoint, no model change.
+
+What remains genuinely unestablished is whether the *inverse* direction is served —
+whether anything answers "which sessions have this one as a parent" without the caller
+listing and filtering client-side. If it does not, that is the one piece of work beyond
+a CLI filter.
 
 ## Suggested direction (optional)
 
