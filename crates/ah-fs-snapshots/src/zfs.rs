@@ -1643,6 +1643,23 @@ impl ZfsProvider {
         cleanup_token: &str,
     ) -> anyhow::Result<ResourceIntent> {
         let intent = resolve_zfs_workspace_cleanup_intent(store, cleanup_token).await?;
+        // Delete retained snapshots taken inside the workspace before its
+        // clone: ZFS cannot destroy a dataset with children, and retained
+        // rows are deliberately invisible to async reconciliation, so
+        // without this cascade the teardown fails and the whole workspace
+        // leaks (there is no other deletion path). Each child is deleted
+        // by exact name — through its durable intent when the row is
+        // visible in this ledger, else through an exact-policy daemon
+        // delete verified against the child's own local properties —
+        // never via recursive destroy.
+        // (The sync `cleanup_workspace_exact` below cannot cascade: it has
+        // no store or daemon-listing access. Its callers only roll back
+        // failed provisions, which never hold snapshots.)
+        let targets = zfs_cleanup_targets(cleanup_token).map_err(anyhow::Error::from)?;
+        let clone = targets
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?;
+        self.cleanup_workspace_retained_children(store, clone).await?;
         let delete_provider = self.clone();
         let delete_token = cleanup_token.to_string();
         let delete_branch = intent.branch_id.clone();
@@ -1730,6 +1747,105 @@ impl ZfsProvider {
             );
         }
         Ok(promoted)
+    }
+
+    /// Delete retained snapshots living on a workspace clone ahead of its
+    /// teardown.
+    ///
+    /// See the call site in [`Self::cleanup_workspace_after_intent`] for why
+    /// explicit teardown cascades while async reconciliation stays hold-only.
+    ///
+    /// The cascade is substrate-driven: the resource-intent ledger is keyed
+    /// by the *invoking* worktree, so snapshots taken with a different
+    /// working directory (sandbox worktrees, nested checkouts) record their
+    /// intents in a ledger this cleanup cannot see. Listing the clone's
+    /// actual children through the daemon is the only complete inventory.
+    /// Each child is deleted by exact name: through its durable intent when
+    /// the row is visible in this ledger (which also closes the row), else
+    /// through an exact-policy daemon delete whose branch/lease come from
+    /// the child's own local properties and which the daemon re-verifies
+    /// before mutating. Children that are not AH retained snapshots are
+    /// left alone so the clone destroy fails loudly instead of
+    /// force-deleting foreign state.
+    async fn cleanup_workspace_retained_children(
+        &self,
+        store: &ResourceIntentStore,
+        clone: &str,
+    ) -> anyhow::Result<()> {
+        let intents = store.list_active(LedgerProvider::Zfs).await?;
+        let ledger_refs = workspace_retained_snapshot_refs(&intents, clone);
+        let ledger_by_identity: HashMap<&str, &SnapshotRef> =
+            ledger_refs.iter().map(|snapshot| (snapshot.id.as_str(), snapshot)).collect();
+        let list_provider = self.clone();
+        let list_clone = clone.to_string();
+        let children = tokio::task::spawn_blocking(move || {
+            list_provider.daemon_client.list_zfs_snapshots(&list_clone)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("ZFS snapshot-list worker failed: {error}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("failed to list ZFS snapshots of workspace clone: {error}")
+        })?;
+        // The daemon lists recursively; only direct snapshots of the clone
+        // block its destroy. Anything deeper belongs to a descendant
+        // dataset, which the destroy fails loudly on as before.
+        let prefix = format!("{clone}@");
+        for child in children.iter().filter(|name| name.starts_with(&prefix)) {
+            // R3.1: only AH snapshots participate. Anything else (foreign
+            // snapshots, other tooling) is left for the clone destroy to
+            // fail loudly on.
+            let Some(branch) =
+                crate::resource_provider::zfs_identity::zfs_snapshot_owning_branch(child)
+            else {
+                continue;
+            };
+            if let Some(snapshot) = ledger_by_identity.get(child.as_str()) {
+                self.delete_retained_snapshot_after_intent(store, snapshot).await?;
+                continue;
+            }
+            let read_child = child.clone();
+            let (prop_branch, lease_id) =
+                tokio::task::spawn_blocking(move || read_retained_child_identity(&read_child))
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("ZFS identity-read worker failed: {error}")
+                    })??;
+            if prop_branch != branch {
+                anyhow::bail!(
+                    "refusing cascade delete of {child}: name carries branch {branch:?} but \
+                     local properties carry {prop_branch:?}"
+                );
+            }
+            let delete_provider = self.clone();
+            let delete_child = child.clone();
+            let delete_branch = branch.clone();
+            let delete_lease = lease_id.clone();
+            tokio::task::spawn_blocking(move || {
+                delete_provider.cleanup_retained_snapshot_exact(
+                    &delete_child,
+                    &delete_branch,
+                    &delete_lease,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("retained ZFS delete worker failed: {error}"))?
+            .map_err(anyhow::Error::from)?;
+            let confirm_provider = self.clone();
+            let confirm_child = child.clone();
+            let confirm_branch = branch.clone();
+            let confirm_lease = lease_id.clone();
+            tokio::task::spawn_blocking(move || {
+                confirm_provider.confirm_retained_snapshot_absent_exact(
+                    &confirm_child,
+                    &confirm_branch,
+                    &confirm_lease,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("retained ZFS confirmation worker failed: {error}"))?
+            .map_err(anyhow::Error::from)?;
+        }
+        Ok(())
     }
 
     /// Confirm every member of an ephemeral workspace closure absent through
@@ -1968,6 +2084,132 @@ impl ZfsProvider {
 /// Persist a stable ZFS allocation plan before entering its uncertain external
 /// command boundary, then bind the exact returned cleanup identity at R2.
 pub use crate::zfs_write_ahead::allocate_zfs_after_intent;
+
+/// Reconstruct deletable refs for retained snapshots living on `clone`.
+///
+/// Only intents with the retained-snapshot resource kind, a recorded
+/// identity under exactly `{clone}@`, and an active lifecycle row qualify.
+/// Anything else (other datasets, other kinds, identity-less pre-R2 rows)
+/// is left for its own owner: the cascade must never delete by guess.
+fn workspace_retained_snapshot_refs(intents: &[ResourceIntent], clone: &str) -> Vec<SnapshotRef> {
+    let prefix = format!("{clone}@");
+    intents
+        .iter()
+        .filter(|intent| {
+            intent.resource_kind == "persistent-retained-snapshot"
+                && intent
+                    .resource_identity
+                    .as_deref()
+                    .is_some_and(|identity| identity.starts_with(&prefix))
+        })
+        .filter_map(|intent| {
+            let identity = intent.resource_identity.clone()?;
+            Some(SnapshotRef {
+                id: identity,
+                label: None,
+                provider: SnapshotProviderKind::Zfs,
+                meta: HashMap::from([
+                    ("resource_branch_id".to_string(), intent.branch_id.clone()),
+                    (
+                        "resource_intent_token".to_string(),
+                        intent.idempotency_token.clone(),
+                    ),
+                ]),
+            })
+        })
+        .collect()
+}
+
+/// Read the exact-identity branch/lease of a cascade-candidate child
+/// snapshot from its own local ZFS properties.
+///
+/// `zfs get` is an unprivileged read. Every property must be present with
+/// a `local` source and the lifecycle must be `retained-snapshot`;
+/// anything else fails closed so the cascade never deletes foreign or
+/// mis-tagged state. The daemon re-verifies the returned pair against the
+/// same local properties when the exact delete lands.
+fn read_retained_child_identity(child: &str) -> anyhow::Result<(String, String)> {
+    let output = std::process::Command::new("zfs")
+        .args([
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,source",
+            "ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle",
+            child,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| anyhow::anyhow!("failed to read AH identity of {child}: {error}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "failed to read AH identity of {child}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("invalid non-UTF-8 AH identity for {child}"))?;
+    parse_retained_child_identity(&stdout, child)
+}
+
+/// Pure parser for [`read_retained_child_identity`]: `(branch, lease-id)`
+/// from `zfs get -H -p -o property,value,source` output. Mirrors the
+/// daemon's canonical parse (tab-separated, exactly three fields, no
+/// duplicate properties).
+fn parse_retained_child_identity(output: &str, child: &str) -> anyhow::Result<(String, String)> {
+    let mut values: HashMap<String, (String, String)> = HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let (Some(property), Some(value), Some(source)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if fields.next().is_some()
+            || values
+                .insert(
+                    property.to_string(),
+                    (value.to_string(), source.to_string()),
+                )
+                .is_some()
+        {
+            anyhow::bail!("malformed AH identity for {child}");
+        }
+    }
+    for required in [
+        "ah:owner",
+        "ah:branch",
+        "ah:lease-id",
+        "ah:lease-expires",
+        "ah:lifecycle",
+    ] {
+        match values.get(required) {
+            Some((_, source)) if source == "local" => {}
+            Some((_, source)) => anyhow::bail!(
+                "refusing cascade delete of {child}: {required} is not locally set \
+                 (source {source})"
+            ),
+            None => anyhow::bail!("refusing cascade delete of {child}: {required} is missing"),
+        }
+    }
+    let lifecycle = values["ah:lifecycle"].0.as_str();
+    if lifecycle != ZFS_LIFECYCLE_RETAINED_SNAPSHOT {
+        anyhow::bail!(
+            "refusing cascade delete of {child}: lifecycle is {lifecycle}, not \
+             {ZFS_LIFECYCLE_RETAINED_SNAPSHOT}"
+        );
+    }
+    let branch = values["ah:branch"].0.clone();
+    let lease_id = values["ah:lease-id"].0.clone();
+    crate::resource_provider::validate_embeddable_branch_id(&branch)
+        .map_err(anyhow::Error::from)?;
+    if lease_id.is_empty() {
+        anyhow::bail!("refusing cascade delete of {child}: ah:lease-id is empty");
+    }
+    Ok((branch, lease_id))
+}
 
 async fn resolve_zfs_workspace_cleanup_intent(
     store: &ResourceIntentStore,
@@ -3602,6 +3844,168 @@ mod tests {
 
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Invalid ZFS cleanup token"));
+    }
+
+    /// Verifies the teardown cascade only reconstructs refs for retained
+    /// snapshots living on the workspace clone: same-dataset retained rows
+    /// qualify, while other datasets, other resource kinds, identity-less
+    /// pre-R2 rows, and sibling datasets sharing a name prefix are left
+    /// for their own owners.
+    #[test]
+    fn test_workspace_teardown_cascade_matches_only_clone_retained_children() {
+        let log = write_test_log(
+            "workspace-teardown-cascade-matcher",
+            "cascade must reconstruct refs for retained snapshots on the clone only\n",
+        );
+        let _failure_log = FailureLog(&log);
+        fn intent(
+            branch_id: &str,
+            token: &str,
+            kind: &str,
+            identity: Option<&str>,
+        ) -> ResourceIntent {
+            ResourceIntent {
+                id: format!("intent-{token}"),
+                branch_id: branch_id.to_string(),
+                provider: LedgerProvider::Zfs,
+                resource_kind: kind.to_string(),
+                planned_name: identity.unwrap_or("pool/work@pending").to_string(),
+                idempotency_token: token.to_string(),
+                state: ResourceIntentState::Running,
+                resource_identity: identity.map(str::to_string),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                last_seen: "2026-01-01T00:00:00Z".to_string(),
+            }
+        }
+        let clone = "pool/work-ah_branch_branch";
+        let intents = vec![
+            intent(
+                "retained-snapshot-op1",
+                "zfs-retained-snapshot-op1",
+                "persistent-retained-snapshot",
+                Some("pool/work-ah_branch_branch@ah_snapshot_retained-op1"),
+            ),
+            intent(
+                "retained-snapshot-op2",
+                "zfs-retained-snapshot-op2",
+                "persistent-retained-snapshot",
+                Some("pool/other@ah_snapshot_retained-op2"),
+            ),
+            intent(
+                "workspace-branch",
+                "zfs-workspace:workspace-branch",
+                "clone",
+                Some("pool/work-ah_branch_branch"),
+            ),
+            intent(
+                "retained-snapshot-op3",
+                "zfs-retained-snapshot-op3",
+                "persistent-retained-snapshot",
+                None,
+            ),
+            intent(
+                "retained-snapshot-op4",
+                "zfs-retained-snapshot-op4",
+                "persistent-retained-snapshot",
+                Some("pool/work-ah_branch_branch2@ah_snapshot_retained-op4"),
+            ),
+        ];
+        let refs = workspace_retained_snapshot_refs(&intents, clone);
+        std::fs::write(&log, format!("refs={refs:#?}\n")).expect("write cascade matcher log");
+        assert_eq!(refs.len(), 1, "log={}", log.display());
+        assert_eq!(
+            refs[0].id,
+            "pool/work-ah_branch_branch@ah_snapshot_retained-op1",
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refs[0].provider,
+            SnapshotProviderKind::Zfs,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refs[0].meta.get("resource_branch_id").map(String::as_str),
+            Some("retained-snapshot-op1"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refs[0].meta.get("resource_intent_token").map(String::as_str),
+            Some("zfs-retained-snapshot-op1"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn test_cascade_child_identity_parse_accepts_local_retained() {
+        let log = write_test_log(
+            "cascade-child-identity-parse",
+            "parser must accept local retained props and fail closed otherwise\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let child = "pool/work-ah_branch_b@ah_snapshot_retained-snapshot-op1";
+        let output = [
+            "ah:owner\tdepot\tlocal",
+            "ah:branch\tretained-snapshot-op1\tlocal",
+            "ah:lease-id\tzfs-retained-snapshot-op1\tlocal",
+            "ah:lease-expires\t1790710390\tlocal",
+            "ah:lifecycle\tretained-snapshot\tlocal",
+        ]
+        .join("\n");
+        let (branch, lease) =
+            parse_retained_child_identity(&output, child).expect("valid props must parse");
+        assert_eq!(branch, "retained-snapshot-op1", "log={}", log.display());
+        assert_eq!(lease, "zfs-retained-snapshot-op1", "log={}", log.display());
+
+        // Non-local source fails closed.
+        let inherited = output.replace(
+            "ah:branch\tretained-snapshot-op1\tlocal",
+            "ah:branch\tretained-snapshot-op1\tinherited from pool/work",
+        );
+        let error = parse_retained_child_identity(&inherited, child)
+            .expect_err("inherited source must fail closed");
+        assert!(
+            error.to_string().contains("not locally set"),
+            "log={}",
+            log.display()
+        );
+
+        // Wrong lifecycle fails closed.
+        let wrong_lifecycle = output.replace(
+            "ah:lifecycle\tretained-snapshot\tlocal",
+            "ah:lifecycle\tephemeral-workspace\tlocal",
+        );
+        let error = parse_retained_child_identity(&wrong_lifecycle, child)
+            .expect_err("non-retained lifecycle must fail closed");
+        assert!(
+            error.to_string().contains("not retained-snapshot"),
+            "log={}",
+            log.display()
+        );
+
+        // Missing property fails closed.
+        let missing: String = output
+            .lines()
+            .filter(|line| !line.starts_with("ah:lease-id"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = parse_retained_child_identity(&missing, child)
+            .expect_err("missing property must fail closed");
+        assert!(
+            error.to_string().contains("is missing"),
+            "log={}",
+            log.display()
+        );
+
+        // Malformed row (extra field) fails closed.
+        let malformed = format!("{output}\nah:branch\tretained-snapshot-op1\tlocal\textra");
+        parse_retained_child_identity(&malformed, child)
+            .expect_err("malformed row must fail closed");
+        std::fs::write(&log, "cascade child identity parse cases green\n")
+            .expect("write cascade parser log");
     }
 
     /// Verifies that cleanup succeeds for inplace tokens (no-op).
