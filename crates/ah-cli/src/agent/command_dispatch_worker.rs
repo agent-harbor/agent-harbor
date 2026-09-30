@@ -24,6 +24,11 @@
 //!    not unique across organizations (an attested id is the cloud instance
 //!    id), so another organization's command under the same id is never
 //!    claimed here: it waits for that organization's own connection.
+//!    The connection is read back for exactly the command's
+//!    `(executor_id, org_id)` ([`ExecutorPresenceRegistry::connection_in`]):
+//!    two organizations connected to this gateway under one executor id hold
+//!    two independent connections, and each receives only its own
+//!    organization's commands.
 //! 3. Marks it `sent` and dispatches it over the executor's QUIC connection as a
 //!    [`FencedPullRpcRequest`] stamped with the command's `{cell_id, shard_id,
 //!    shard_epoch, command_id}` — so the executor fences a stale-owner command
@@ -45,7 +50,7 @@ use ah_executor_control_proto::{
     STALE_EPOCH_CODE, unary_call_fenced,
 };
 use ah_local_db::{AnyPool, ClaimedCommand, CommandStore, ConnectionBudget, ErrorClass, Workload};
-use ah_rest_server::executor_presence::ExecutorPresenceRegistry;
+use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceScope};
 use serde::de::DeserializeOwned;
 use tracing::{info, warn};
 
@@ -114,12 +119,15 @@ pub async fn drain_once_budgeted(
 /// connection and record the result. [`drain_once`] is a claim followed by
 /// this; it is public so the tenant re-check below is testable on its own.
 ///
-/// The connection is re-read here, after the claim: the executor may have
-/// disconnected, or reconnected under another organization's SVID (the same
-/// executor id re-enrolled elsewhere), since the claim matched it. In both
-/// cases the command is never delivered over this connection; it is requeued
-/// as a retryable failure for its own organization's next connection (and
-/// dead-letters only on attempt exhaustion, like any retryable failure).
+/// The connection is re-read here, after the claim, for exactly the command's
+/// organization: the connection bound to `(executor_id, org_id)`, or an
+/// untenanted local one, never another organization's connection under the
+/// same executor id. Since the claim the executor may have disconnected, and
+/// only another organization's executor may be connected under that id now
+/// (the same executor id re-enrolled elsewhere). In both cases the command is
+/// never delivered; it is requeued as a retryable failure for its own
+/// organization's next connection (and dead-letters only on attempt
+/// exhaustion, like any retryable failure).
 pub async fn dispatch_claimed_command(
     pool: &AnyPool,
     presence: &ExecutorPresenceRegistry,
@@ -128,17 +136,36 @@ pub async fn dispatch_claimed_command(
 ) {
     let store = CommandStore::new(pool);
 
-    // Read the connection and the tenant bound to it under ONE lock
-    // acquisition, so the tenant checked below is the tenant of the very
-    // connection the command is sent over.
-    let Some((conn, connection_tenant)) = presence.connection_with_tenant(&cmd.executor_id).await
+    // Read the command's own organization's connection and the tenant bound
+    // to it under ONE lock acquisition, so the tenant checked below is the
+    // tenant of the very connection the command is sent over.
+    let scope = PresenceScope::org(cmd.org_id.clone());
+    let Some((conn, connection_tenant)) = presence.connection_in(&cmd.executor_id, &scope).await
     else {
-        // The connection vanished between the claim and dispatch — requeue (the
-        // gateway lost ownership). Backpressure: stays queued until reconnected.
+        // No connection of the command's organization: requeue (backpressure,
+        // it stays queued until that organization's executor reconnects).
+        // Record whether the executor id is connected under another
+        // organization instead: that connection is a different executor and
+        // is never used for this command.
+        let other_orgs = presence.connection_orgs(&cmd.executor_id).await;
+        let (reason, detail) = if other_orgs.is_empty() {
+            (
+                "M5: executor connection gone before dispatch; requeueing command",
+                r#"{"reason":"connection gone before dispatch"}"#,
+            )
+        } else {
+            (
+                "M7: only another organization's executor is connected under this executor id; \
+                 requeueing for the command's own organization",
+                r#"{"error":"executor_tenant_mismatch"}"#,
+            )
+        };
         warn!(
             command_id = %cmd.command_id,
             executor_id = %cmd.executor_id,
-            "M5: executor connection gone before dispatch; requeueing command"
+            command_tenant = %cmd.org_id,
+            connected_tenants = ?other_orgs,
+            "{reason}"
         );
         let _ = store
             .record_failure(
@@ -146,7 +173,7 @@ pub async fn dispatch_claimed_command(
                 ErrorClass::Retryable,
                 ah_local_db::DEFAULT_MAX_ATTEMPTS,
                 RETRY_BACKOFF_SECS,
-                Some(r#"{"reason":"connection gone before dispatch"}"#),
+                Some(detail),
                 gateway_node,
             )
             .await;
@@ -155,13 +182,12 @@ pub async fn dispatch_claimed_command(
 
     if let Some(org_id) = connection_tenant {
         if org_id != cmd.org_id {
-            // Never deliver one tenant's command over a same-id connection that
-            // authenticated with another tenant's SVID. The claim already
-            // matched the command's org against the connection it saw, so this
-            // fires only when the connection was replaced between the claim and
-            // now (the same executor id reconnecting under another org). The
-            // command is still valid for its own org: requeue it for that org's
-            // next connection rather than dead-letter it.
+            // Defense in depth: the lookup above answers with the command's
+            // own organization's connection or an untenanted one, so a
+            // connection bound to another tenant never reaches here. Never
+            // deliver one tenant's command over a connection that
+            // authenticated with another tenant's SVID; requeue it for its own
+            // tenant rather than dead-letter it.
             warn!(
                 command_id = %cmd.command_id,
                 executor_id = %cmd.executor_id,

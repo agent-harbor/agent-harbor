@@ -215,7 +215,7 @@ pub enum FeatureHealth {
 /// This type lives in `ah-domain-types` (rather than in the protocol
 /// crate `ah-connectivity`) so both the wire-format envelope
 /// (`ControlMessage::Heartbeat.feature_health_diff`) and the
-/// persistence layer (`ExecutorFeaturesStore::apply_health_diff`) can
+/// persistence layer (`ExecutorFeaturesStore::apply_health_diff_of_org`) can
 /// reference it without a dependency cycle.
 ///
 /// [Executor Enrollment §6.8 "Feature health updates"]: ../../../../specs/Executor-Enrollment.md

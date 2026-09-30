@@ -120,9 +120,9 @@ pub struct ExecutorsListQuery {
 ///
 /// In multi-tenant mode, the legacy view filters by the calling
 /// tenant via the host registry and the signed-org BYO gateway authority.
-/// The M8.g inventory view reads the org-keyed `executor_features` on the
-/// request pool (see the `handlers::executor_features` module docs: on
-/// hosted PostgreSQL it fails closed to an empty inventory).
+/// The M8.g inventory view reads the org-keyed `executor_features` in the
+/// caller's signed org transaction (see the `handlers::executor_features`
+/// module docs), so it lists the caller's executors only.
 pub async fn list_executors(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,

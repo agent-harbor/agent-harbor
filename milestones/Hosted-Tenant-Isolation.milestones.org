@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :spec: Hosted-Tenant-Isolation.md
-  :next_steps: M3 (Batch 10, instance_leases in the platform registry with a signed orchestrator) is the highest-exposure open gap; M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) follow; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 needs an owner decision before any code.
+  :next_steps: M3 (Batch 10, instance_leases in the platform registry with a signed orchestrator) is the highest-exposure open gap; M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) follow; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 and the executor_gateways ownership lease (filed issue) need owner decisions before any code.
   :last_updated: 2026-09-30
   :current_milestone: M3
-  :executive_summary: 76 tenant tables forced-RLS and 1 reviewed no-request-access; open: vault x3 (B9), instance_leases (B10), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch decision.
+  :executive_summary: 76 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory and presence org-keyed (B11c); open: vault x3 (B9), instance_leases (B10), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch and executor_gateways lease decisions.
   :END:
 
 * Introduction
@@ -313,31 +313,83 @@
 
 ** M6: Hosted executor inventory and presence keyed by org
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-09-30
    :depends_on: M1
    :complexity: medium
    :END:
 
-   An attested executor id is the cloud instance id, which is not unique
-   across orgs. The remaining executor-id-only paths are filed as issues:
-   [[file:../issues/2026-09-30-executor-inventory-and-presence-are-keyed-by-executor-id-alone.md][keyed by executor id alone]]
-   and
-   [[file:../issues/2026-09-30-hosted-executor-inventory-endpoints-read-unsigned-and-fail-closed.md][unsigned inventory endpoints]].
+   Batch 11c. An attested executor id is the cloud instance id, which is not
+   unique across orgs. Every hosted reader of executor state now reads in the
+   requesting org's signed transaction, and every structure or statement
+   outside one is keyed by =(executor_id, org_id)=. This closed the two issues
+   filed on 2026-09-30 (the unsigned inventory endpoints, and the inventory and
+   presence keyed by executor id alone). No grant, convergence or schema
+   changed.
+
+   One durable executor-id-only structure is left, and it needs an owner
+   decision: the =executor_gateways= ownership lease is keyed by
+   =(cell_id, executor_id)=, so two orgs' same-id executors still cannot both
+   hold a gateway connection. It is filed as
+   [[file:../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md][the ownership-lease issue]]
+   and listed under the open decisions of
+   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]].
+   The in-process structures that only matter once that lease allows two
+   orgs per id (the access point's fleet registry and its route cleanup, and
+   the reconciler's any-org lease liveness) are recorded with that issue and
+   rule 8 of the spec.
+   The heartbeat health-diff wiring the org-qualified store functions exist
+   for is Executor-Enrollment M8.e, recorded there as pending. The served
+   chat-install placement info still fails on hosted before it reads any
+   inventory, because chat org installs have no hosted store; that is filed as
+   [[file:../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.md][the chat-install store issue]].
 
 *** Deliverables
-    - [ ] Move the unsigned inventory endpoints into the signed org
-      transaction: =GET /executors?features==, =/executors/{id}=, =…/features=,
-      =/executor-features/by-name/*=, reannounce, the chat-install placement
-      info and the cross-agent directory.
-    - [ ] Key =ExecutorPresenceRegistry.connections= by =(executor_id, org_id)=.
-    - [ ] Org-qualify =ExecutorFeaturesStore::apply_health_diff=,
-      =get_feature_set_hash= and =list_for_executor= before they gain a
-      production caller.
+    - [X] The inventory endpoints read in the signed org transaction:
+      =GET /executors?features==, =/executors/{id}=, =…/features=,
+      =/executor-features/by-name/*= and reannounce (which reports =known= for
+      the caller's org), plus the chat-install placement evaluation
+      (=InstallPlacementService::evaluate_resolved_on=) and the cross-agent
+      directory's capability snapshot.
+    - [X] =ExecutorPresenceRegistry= keys its presence rows and live
+      connections by =(executor_id, org_id)=. The access point registers,
+      heartbeats and forgets its own binding; requests, placement and the
+      command worker look up their own org's executor (=PresenceScope=).
+    - [X] =ExecutorFeaturesStore= statements outside a signed transaction name
+      the org: =list_for_executor_of_org=, =get_feature_set_hash_of_org=,
+      =apply_health_diff_of_org=. The executor-id-only forms are removed.
+    - [X] The reaper revokes only the reaped org's SVIDs, in that org's signed
+      transaction (=revoke_by_tenant_and_vm_on=).
 
 *** Verification
     - test_name: hosted_executor_inventory_endpoints_read_in_the_signed_org_context
       description: each inventory endpoint returns the calling org's executors through the real request login and never another org's same-id executor
-      status: pending
+      status: passing 2026-09-30
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id
+      description: the gateway's org-qualified listing and hash, the chat-install placement evaluation and the cross-agent directory each see one org's inventory under a shared executor id; the gateway login cannot yet apply a health diff (M8.e)
+      status: passing 2026-09-30
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: same_executor_id_of_two_orgs_on_one_gateway_stays_present_and_dispatches_independently
+      description: two orgs' executors under one id on one gateway both stay connected; each org's commands go over its own connection; one org's disconnect leaves the other
+      status: passing 2026-09-30
+      file: crates/ah-cli/tests/durable_execution_m5.rs
+    - test_name: two_orgs_under_one_executor_id_keep_independent_presence_rows
+      description: presence rows, heartbeats, degradation and forgetting are per (executor_id, org_id)
+      status: passing 2026-09-30
+      file: crates/ah-rest-server/src/executor_presence.rs
+    - test_name: placement_gate_reads_the_placing_orgs_executor_under_a_shared_id
+      description: another org's degraded executor under the same id never withholds placement
+      status: passing 2026-09-30
+      file: crates/ah-rest-server/tests/fleet_connect_m3_presence.rs
+    - test_name: health_diff_hash_and_listing_stay_within_their_own_org
+      description: the org-qualified store functions on SQLite
+      status: passing 2026-09-30
+      file: crates/ah-local-db/tests/executor_features_health_diff.rs
+    - test_name: rest_heartbeat_touches_only_the_callers_org_row
+      description: a multi-tenant REST heartbeat registers and refreshes the caller's org's presence row and never another org's under the same id
+      status: passing 2026-10-01
+      file: crates/ah-rest-server/src/handlers/executor_enrollment.rs
 
 ** M7: Hosted resource-intent reaper
    :PROPERTIES:

@@ -225,10 +225,10 @@ policy keys on `org_id`; `tenant_id` is the older column name carried beside it.
 Two relations that the gateway principal reaches carry no tenant column. They
 are listed here because their posture is part of the same convergence:
 
-| Relation            | Forced RLS | `ah_request` | `ah_executor_gateway` | `ah_maintenance` | Notes                                                                                                                                                                                                        |
-| ------------------- | ---------- | ------------ | --------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `executor_gateways` | yes        | —            | S/I/U                 | —                | Pure connection ownership, keyed by `executor_id`. The gateway reaches it through `ah_executor_gateway` (`true`); the owner reads it through `ah_owner_executor_gateway_presence` for the presence resolver. |
-| `server_nodes`      | no         | —            | S/I/U                 | —                | The replica registry. The gateway registers and heartbeats; no other principal has a consumer.                                                                                                               |
+| Relation            | Forced RLS | `ah_request` | `ah_executor_gateway` | `ah_maintenance` | Notes                                                                                                                                                                                                                                                |
+| ------------------- | ---------- | ------------ | --------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `executor_gateways` | yes        | —            | S/I/U                 | —                | Pure connection ownership, keyed by `executor_id` (see [Open decisions](#open-decisions)). The gateway reaches it through `ah_executor_gateway` (`true`); the owner reads it through `ah_owner_executor_gateway_presence` for the presence resolver. |
+| `server_nodes`      | no         | —            | S/I/U                 | —                | The replica registry. The gateway registers and heartbeats; no other principal has a consumer.                                                                                                                                                       |
 
 The gateway's tenant binding for a connection is the `svid_serial` of its
 `executor_gateways` row. The authority is `issued_svids.tenant`, not a column
@@ -408,11 +408,32 @@ accessor can find them.
    so its claims match `(executor_id, org_id)` against the tenant of the SVID
    the connection presented
    ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
-   "Command-delivery contract").
+   "Command-delivery contract"), and every inventory statement it runs (replace,
+   clear, listing, hash, health diff) names the organization
+   ([Executor-Enrollment.md §6.8](Executor-Enrollment.md#feature-set-storage)).
 7. **Every nullable tenant column states what NULL means.** NULL must never
    mean "visible to every org". It means a local or deployment row
    (`resource_intents`, `resource_branches`), an unstamped single-user row
    (`executor_features` on SQLite) or, today, the personal vault.
+8. **An executor id alone does not name an executor.** An attested executor
+   id is the cloud instance id, which is not unique across organizations. So
+   every hosted reader of executor state runs in the requesting org's signed
+   transaction (the inventory endpoints, placement, the chat-install placement
+   info and the cross-agent directory;
+   [Executor-Enrollment.md §6.8](Executor-Enrollment.md#rest-endpoints)), and
+   every structure or statement outside one is keyed by
+   `(executor_id, org_id)`: the gateway's presence rows and live connections,
+   its command claims and dispatch, and the inventory statements of rule 6
+   ([Executor-Enrollment.md §6.7.1](Executor-Enrollment.md#671-presence-state-machine-and-connection-interrupt-handling)).
+   The durable exception left is the `executor_gateways` ownership lease; see
+   [Open decisions](#open-decisions). While the lease allows one connection
+   per executor id, three in-process structures are also still keyed by the id
+   alone: the access point's fleet registry (heartbeat counters and the HTTP
+   CONNECT relay), its disconnect's session-route cleanup, and the
+   reconciler's lease liveness, which counts an instance live while any
+   organization's presence row under its executor id is live (it never
+   under-reports, so the reaper never destroys a running instance). They are
+   recorded with the lease issue.
 
 ## Resolved spec conflicts
 
@@ -464,6 +485,14 @@ relies on. It is forced and request-invisible (see
   relations with request DML. See [Enforcement gaps](#enforcement-gaps).
 - **Serving model of the global org→cell directory.** See
   [The org→cell directory tables](#the-orgcell-directory-tables).
+- **Whether `executor_gateways` ownership is per organization.** The lease row
+  is keyed by `(cell_id, executor_id)`, so two organizations' executors under
+  one attested id cannot both hold a gateway connection: on one gateway the
+  second claim fences the first out at the next renewal, and on two gateways
+  the second is refused until the first lease lapses. Keying the row by the
+  SVID's organization would change a relation the owner decided to keep as
+  pure control plane (2026-09-24). See
+  [the ownership-lease issue](../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md).
 
 ## Cross-references
 

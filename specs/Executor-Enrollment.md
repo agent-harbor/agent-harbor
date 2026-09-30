@@ -1430,6 +1430,22 @@ Reaped` walk is the **normal** consequence of a closed laptop lid or a daemon
   process resurfacing on the original host can't re-attach as the
   same identity.
 
+**Presence identity is `(executor_id, org_id)`.** An attested executor id is
+the cloud instance id, which is not unique across organizations, and
+`issued_svids` does not make `vm_id` unique. So the server keys every presence
+row and every live connection by the executor id **and** the organization the
+connection's validated SVID authorizes. Two organizations' executors under one
+id, connected to one gateway, are two executors: each has its own state
+machine and heartbeats, its own reap (whose SVID revocation is limited to
+that organization), its own lease checkpoint, and its own connection, over which
+the command queue delivers only that organization's commands
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)).
+A request, placement or command reads the executor of its own organization and
+never another organization's under the same id; a single-user deployment has
+one organization. The gateway's connection-ownership lease
+(`executor_gateways`) is still keyed by the executor id alone; see
+[the ownership-lease issue](../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md).
+
 **Duplicate-identity (incarnation) fencing.** The presence model above
 assumes one live executor per identity. A **cloned or snapshot-restored
 VM** that skipped the in-guest identity scrub
@@ -1639,6 +1655,15 @@ pub struct FeatureHealthDiff {
 ```
 
 The server applies the diff in place and updates the hash deterministically.
+Both apply to the inventory of the organization whose SVID the connection
+presented: the store's diff, hash and listing statements name
+`(executor_id, org_id)`, because the gateway's inventory policy is
+organization-agnostic and one executor id can carry one inventory per
+organization (see [Feature-set storage](#feature-set-storage)). The access
+point does not yet apply heartbeat diffs or answer a hash mismatch with
+`FeaturesReannounce`; that is milestone M8.e in
+[Executor-Enrollment.plan.org](../milestones/Executor-Enrollment.plan.org),
+which is pending.
 
 #### Executor-side manifest
 
@@ -1763,14 +1788,22 @@ reads the inventory (`executor_features`), the enrollment records
 (`issued_svids`) and live presence (`executor_gateway_presence()`) under forced
 row-level security; see
 [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways).
-Placement, the placement dry run, BYO executor selection and
-`GET /executors/summary` do this. The endpoints listed above do not yet:
-`GET /executors?features=`, `/executors/{id}`, `…/features`,
-`/executor-features/by-name/*` and reannounce still read the bare request pool.
-So on hosted they fail closed (empty or 404) rather than serving the org's
-executors. The chat-install placement info and the cross-agent directory
-have the same gap. This is tracked in
-[the unsigned inventory issue](../issues/2026-09-30-hosted-executor-inventory-endpoints-read-unsigned-and-fail-closed.md).
+Every reader does this: placement, the placement dry run, BYO executor
+selection, `GET /executors/summary`, each endpoint listed above, the
+chat-install placement info (`GET /chat-installs/{id}/placement-info`) and the
+cross-agent directory's capability snapshot. None of them adds an org predicate
+of its own; row security is the boundary. So an endpoint answers for the
+caller's executors only, and another org's executor is absent (an empty list,
+`404` from `GET /executors/{id}`, or `known: false` from reannounce) even when
+it uses the same executor id. An attested executor id is the cloud instance id,
+which is not unique across organizations. A read on the bare request pool sees
+no row at all.
+
+A single-user (SQLite) deployment has one organization; its transaction
+carries no org context and these endpoints answer every advertising executor.
+On hosted, the chat-install placement info still fails before its inventory
+read, at the install lookup: chat org installs have no hosted store (see
+[the chat-install store issue](../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.md)).
 
 #### Manager-agent tool
 
@@ -1826,9 +1859,14 @@ another's inventory. For the same reason the key includes `org_id`: each
 organization's inventory of one executor id exists on its own, so an
 instance id re-enrolled into another organization writes its inventory
 even while the previous organization's rows are still stored (a gateway
-crash skips the disconnect clear). A single-user (SQLite) installation
-leaves the column nullable and does not filter on it; its unstamped rows
-stay unique per `(executor_id, feature_name)`.
+crash skips the disconnect clear). Every statement that names one executor
+outside a signed transaction (the gateway's replace and clear, and the
+listing, hash and health diff the heartbeat path uses) names the organization
+too, so it reads, hashes or updates that organization's inventory and never
+another's under the same id. A single-user (SQLite) installation
+leaves the column nullable and no request reader filters on it; its unstamped
+rows stay unique per `(executor_id, feature_name)` and belong to the one local
+fleet.
 
 #### Verification points
 

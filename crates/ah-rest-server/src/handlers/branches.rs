@@ -239,7 +239,13 @@ pub async fn read_branch_file(
     // access check before the routing check so a global executor route
     // cannot be used as an IDOR capability for another tenant's branch.
     if let Some(route) = route.as_ref() {
-        if let Some(response) = try_dispatch_read_branch_file(&state, &id, &path, route).await? {
+        let scope = crate::executor_presence::PresenceScope::for_request(
+            state.config.deployment_mode,
+            tenant_ctx.org_id().as_str(),
+        );
+        if let Some(response) =
+            try_dispatch_read_branch_file(&state, &id, &path, route, &scope).await?
+        {
             return Ok(response);
         }
     }
@@ -269,8 +275,12 @@ pub async fn write_branch_file(
 
     // M15: dispatch to the executor if the branch lives there.
     if let Some(route) = route.as_ref() {
+        let scope = crate::executor_presence::PresenceScope::for_request(
+            state.config.deployment_mode,
+            tenant_ctx.org_id().as_str(),
+        );
         if let Some(response) =
-            try_dispatch_write_branch_file(&state, &id, &path, body.as_ref(), route).await?
+            try_dispatch_write_branch_file(&state, &id, &path, body.as_ref(), route, &scope).await?
         {
             return Ok(response);
         }
@@ -329,6 +339,7 @@ async fn try_dispatch_read_branch_file(
     branch_id: &str,
     path: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
     let executor_id_for_presence = match route {
@@ -338,7 +349,7 @@ async fn try_dispatch_read_branch_file(
         crate::executor_routing::ExecutorRoute::Local => None,
     };
     let presence = match executor_id_for_presence.as_deref() {
-        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        Some(id) => current_presence(state.executor_presence.as_ref(), id, scope).await,
         None => None,
     };
     let decision = resolve_executor_dispatch(route, presence.as_ref());
@@ -396,6 +407,7 @@ async fn try_dispatch_write_branch_file(
     path: &str,
     body: &[u8],
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{DispatchDecision, current_presence, resolve_executor_dispatch};
     let executor_id_for_presence = match route {
@@ -405,7 +417,7 @@ async fn try_dispatch_write_branch_file(
         crate::executor_routing::ExecutorRoute::Local => None,
     };
     let presence = match executor_id_for_presence.as_deref() {
-        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        Some(id) => current_presence(state.executor_presence.as_ref(), id, scope).await,
         None => None,
     };
     let decision = resolve_executor_dispatch(route, presence.as_ref());

@@ -41,7 +41,9 @@ use ah_local_db::{
     OwnedExecutor, ServerNodeStore, SessionEventStore, ShardStore, TeamMembershipStore,
     shard_id_for,
 };
-use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+use ah_rest_server::executor_presence::{
+    EnrollmentProvenance, ExecutorPresence, ExecutorPresenceRegistry, PresenceConfig, PresenceScope,
+};
 use async_trait::async_trait;
 use quinn::{ClientConfig, Endpoint, ServerConfig};
 use rustls::RootCertStore;
@@ -259,10 +261,12 @@ async fn hosted_connection_never_executes_cross_tenant_command() {
     );
 }
 
-/// The dispatch tenant guard still re-checks the connection after the claim.
-/// If the same executor id reconnected under another tenant's SVID between the
-/// claim and the dispatch, the command is never sent over the new connection:
-/// it is requeued for its own tenant (retryable), not dead-lettered.
+/// The dispatch re-reads the connection after the claim, for the command's own
+/// tenant. If the claiming tenant's connection went away and the same executor
+/// id reconnected under another tenant's SVID between the claim and the
+/// dispatch, the command is never sent over the new connection: it is requeued
+/// for its own tenant (retryable), not dead-lettered, and the requeue records
+/// the tenant mismatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispatch_requeues_a_command_whose_connection_changed_tenant_after_claim() {
     let (_db, pool) = fresh_pool().await;
@@ -287,8 +291,19 @@ async fn dispatch_requeues_a_command_whose_connection_changed_tenant_after_claim
         .expect("tenant-a's connection claims tenant-a's command");
     assert_eq!(claimed.command_id, "cmd-rebound");
 
-    // The same executor id re-enrolled under tenant-b and reconnected before
-    // the dispatch.
+    // The same executor id re-enrolled under tenant-b: tenant-a's connection
+    // went away and tenant-b's connected before the dispatch. (Presence is
+    // keyed by `(executor_id, org_id)`, so tenant-b's connection alone would
+    // not replace tenant-a's.)
+    assert!(
+        presence
+            .forget_connection_if_matches(
+                &OwnedExecutor::in_org(executor_id, "tenant-a"),
+                &connection,
+            )
+            .await,
+        "tenant-a's own connection is the one bound for tenant-a"
+    );
     presence.set_authorized_connection(executor_id, "tenant-b", connection).await;
     command_dispatch_worker::dispatch_claimed_command(&pool, &presence, "gateway-hosted", &claimed)
         .await;
@@ -386,6 +401,161 @@ async fn shared_executor_id_commands_reach_only_their_own_org_connection() {
         store.count_in_state(executor_id, CommandState::DeadLetter).await.unwrap(),
         0,
         "no command of either organization is dead-lettered"
+    );
+}
+
+/// Hosted-Tenant-Isolation M6 (Batch 11c): an attested executor id is the cloud
+/// instance id, which is not unique across organizations, so two organizations'
+/// executors can connect to ONE gateway under the same id. Both stay present
+/// and independent: each is its own `(executor_id, org_id)` binding, each
+/// organization's commands go over that organization's connection only, and one
+/// organization's disconnect leaves the other's executor connected and
+/// dispatchable. When the presence registry was keyed by the executor id alone,
+/// the second connection replaced the first: org A's executor vanished from the
+/// gateway's owned set, org A's command was never claimed, and org B's
+/// disconnect then dropped the id altogether.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_executor_id_of_two_orgs_on_one_gateway_stays_present_and_dispatches_independently() {
+    let (_db, pool) = fresh_pool().await;
+    register_node(&pool, "gateway-1").await;
+    let executor_id = "i-0shared0one0gateway";
+    let store = CommandStore::new(&pool);
+    let enqueue_for = |command_id: &'static str, org: &'static str| {
+        let mut command = mk_cmd(
+            command_id,
+            executor_id,
+            &shard_id_for(org, "session", "0"),
+            1,
+            true,
+        );
+        command.org_id = org.to_string();
+        command
+    };
+    // Org A's command is the older one.
+    store.enqueue(&enqueue_for("cmd-org-a", "org-a")).await.unwrap();
+    store.enqueue(&enqueue_for("cmd-org-b", "org-b")).await.unwrap();
+
+    // Two executors (two QUIC connections) under one id; ONE gateway registry
+    // terminates both, each bound to the organization its SVID authorizes, in
+    // the access point's publish order.
+    let (gateway, _task_a, _client_a, connection_a, calls_a) =
+        stand_up_executor(&pool, executor_id).await;
+    let (_unused, _task_b, _client_b, connection_b, calls_b) =
+        stand_up_executor(&pool, executor_id).await;
+    for (org, connection) in [("org-a", &connection_a), ("org-b", &connection_b)] {
+        gateway
+            .register_in_org(
+                executor_id,
+                org,
+                executor_id,
+                EnrollmentProvenance::Operator,
+                Instant::now(),
+            )
+            .await;
+        gateway.set_authorized_connection(executor_id, org, connection.clone()).await;
+    }
+    let owned = |registry: Arc<ExecutorPresenceRegistry>| async move {
+        let mut owned = registry.owned_executors().await;
+        owned.sort_by(|a, b| a.org_id.cmp(&b.org_id));
+        owned
+    };
+    assert_eq!(
+        owned(gateway.clone()).await,
+        vec![
+            OwnedExecutor::in_org(executor_id, "org-a"),
+            OwnedExecutor::in_org(executor_id, "org-b"),
+        ],
+        "both organizations' executors stay connected under the shared id"
+    );
+
+    let drain_until = |targets: Vec<&'static str>| {
+        let pool = pool.clone();
+        let gateway = gateway.clone();
+        async move {
+            let store = CommandStore::new(&pool);
+            for _ in 0..6 {
+                command_dispatch_worker::drain_once(&pool, &gateway, "gateway-1").await;
+                let mut done = true;
+                for target in &targets {
+                    done &= store.state_of(target).await.unwrap() == Some(CommandState::Succeeded);
+                }
+                if done {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    };
+    drain_until(vec!["cmd-org-a", "cmd-org-b"]).await;
+    for command in ["cmd-org-a", "cmd-org-b"] {
+        assert_eq!(
+            store.state_of(command).await.unwrap(),
+            Some(CommandState::Succeeded),
+            "{command} is delivered by the one gateway"
+        );
+    }
+    assert_eq!(
+        (
+            calls_a.load(Ordering::SeqCst),
+            calls_b.load(Ordering::SeqCst)
+        ),
+        (1, 1),
+        "each organization's command ran once, over that organization's own connection"
+    );
+
+    // Org B's executor disconnects: the access point's epilogue for B's
+    // connection. It can remove only B's binding and row.
+    let binding_a = OwnedExecutor::in_org(executor_id, "org-a");
+    let binding_b = OwnedExecutor::in_org(executor_id, "org-b");
+    assert!(
+        !gateway.forget_connection_if_matches(&binding_a, &connection_b).await,
+        "org B's connection never matches org A's binding"
+    );
+    assert!(gateway.forget_connection_if_matches(&binding_b, &connection_b).await);
+    gateway.forget_binding(&binding_b).await;
+    assert_eq!(
+        owned(gateway.clone()).await,
+        vec![binding_a.clone()],
+        "org B's disconnect leaves org A's executor connected"
+    );
+    assert_eq!(
+        gateway
+            .snapshot_in(executor_id, &PresenceScope::org("org-a"))
+            .await
+            .map(|record| record.state.presence),
+        Some(ExecutorPresence::Available),
+        "org A's executor is still present"
+    );
+    assert!(
+        gateway.snapshot_in(executor_id, &PresenceScope::org("org-b")).await.is_none(),
+        "org B's executor is gone"
+    );
+
+    // Org A's next command still goes over org A's connection; org B's waits
+    // for org B's executor to reconnect, unclaimed.
+    store.enqueue(&enqueue_for("cmd-org-a-2", "org-a")).await.unwrap();
+    store.enqueue(&enqueue_for("cmd-org-b-2", "org-b")).await.unwrap();
+    drain_until(vec!["cmd-org-a-2"]).await;
+    assert_eq!(
+        store.state_of("cmd-org-a-2").await.unwrap(),
+        Some(CommandState::Succeeded)
+    );
+    assert_eq!(
+        store.state_of("cmd-org-b-2").await.unwrap(),
+        Some(CommandState::Queued),
+        "org B's command waits for org B's own executor"
+    );
+    assert_eq!(
+        store.attempt_count_of("cmd-org-b-2").await.unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        (
+            calls_a.load(Ordering::SeqCst),
+            calls_b.load(Ordering::SeqCst)
+        ),
+        (2, 1),
+        "org B's command never went over org A's connection"
     );
 }
 

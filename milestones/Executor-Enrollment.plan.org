@@ -855,7 +855,7 @@ References (specs + key source files):
 
 ** M8: Capability Advertisement
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :completed: 2026-06-09
    :depends_on: M0 M1 M2 M5
    :related_spec: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md §6.8]]
@@ -884,7 +884,9 @@ References (specs + key source files):
     - [X] M8.b — executor-side feature probe library
     - [X] M8.c — executor-side YAML manifest reader + merge
     - [X] M8.d — Hello extension transmits features + DB persistence
-    - [X] M8.e — feature health diff on heartbeat + =FeaturesReannounce= RPC
+    - [-] M8.e — feature health diff on heartbeat + =FeaturesReannounce= RPC
+      (the store and wire types exist; the heartbeat wiring was removed in
+      =a5aac6b20= and is pending, see M8.e)
     - [X] M8.f — placement matcher consumes =required_features=
     - [X] M8.g — REST inventory endpoints + manager-agent tools
 
@@ -1112,10 +1114,56 @@ References (specs + key source files):
 
 ** M8.e: Feature health diff on heartbeat + FeaturesReannounce RPC
    :PROPERTIES:
-   :status: completed
-   :completed: 2026-06-08
+   :status: partially_completed
    :depends_on: M8.d
    :END:
+
+   *Status correction (2026-09-30, Hosted-Tenant-Isolation Batch 11c).* This
+   milestone was marked completed on 2026-06-08, but the server side is not
+   wired. Commit =a5aac6b20= (SC3, 2026-06-12) rewrote the connection loop in
+   =handle_executor_connection= for the one-shot control-stream protocol and
+   dropped the heartbeat branch that called =apply_health_diff= and compared
+   =get_feature_set_hash=; =issue_features_reannounce= has been
+   =#[allow(dead_code)]= since. Today a follow-up =Heartbeat= frame only
+   updates the fleet registry's counters and the presence state machine: no
+   diff is applied, no hash is compared, and no =FeaturesReannounceRequest= is
+   sent. The store functions had no production caller. The behaviour is
+   spec-required ([[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md §6.8]]
+   "Feature health updates", verification points 2 and 3), so it stays in this
+   milestone as pending work.
+
+   Batch 11c made the store half organization-correct: the diff, the hash and
+   the listing are now =apply_health_diff_of_org=, =get_feature_set_hash_of_org=
+   and =list_for_executor_of_org=, keyed by =(executor_id, org_id)=, because
+   the gateway's inventory policy is organization-agnostic and one attested
+   executor id can hold one inventory per organization.
+
+   Plan for the remaining work:
+   1. In the follow-up =Heartbeat= arm of =handle_executor_connection=, after
+      the tenant check, call =apply_health_diff_of_org(executor_id,
+      authoritative_tenant_id, diff)= for a non-empty =feature_health_diff=,
+      and warn when it updates fewer rows than the diff names.
+   2. When =feature_set_hash= is non-zero, compare it with
+      =get_feature_set_hash_of_org(executor_id, authoritative_tenant_id)=. On a
+      mismatch, send =FeaturesReannounceRequest= and persist the reply with
+      =replace_features_for_org=. The executor must accept that request on a
+      server-opened stream, which it does not today (it serves only pull-RPCs
+      there), so either the enrollment client learns the control frame or the
+      request travels as a pull-RPC.
+   3. On hosted PostgreSQL the gateway login holds SELECT, INSERT and DELETE on
+      =executor_features= and no UPDATE, so step 1 fails with "permission
+      denied" there (asserted by
+      =hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id=).
+      Grant it UPDATE of =health=, =health_detail= and =updated_at= only: extend
+      the gateway privileges in the =ah-migrate= convergence and the boot
+      posture check (=validate_real_hosted_executor_features_relation=), update
+      the registry row in
+      [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]],
+      and re-run the production-shaped CREATEROLE migration login.
+   4. Tests: a heartbeat diff through the access point
+      (=crates/ah-cli/tests/access_point_executor_features.rs=), a hash
+      mismatch that re-announces, and a hosted gateway-login test that org A's
+      diff never touches org B's rows under the same id.
 
    Heartbeat carries =feature_set_hash= so the server detects drift
    cheaply. Hash mismatch → =FeaturesReannounce= RPC; executor
@@ -1166,8 +1214,10 @@ References (specs + key source files):
     - [X] =FeaturesReannounce= server→executor RPC
       (=FeaturesReannounceRequest= + =FeaturesReannounceResponse=
       envelope variants).
-    - [X] Server-side hash-mismatch handling + diff application
-      (in =handle_executor_connection=).
+    - [ ] Server-side hash-mismatch handling + diff application
+      (in =handle_executor_connection=). Removed in =a5aac6b20=; pending, see
+      the plan above. The store half is done and organization-qualified
+      (Batch 11c).
     - [X] Idempotency on duplicate diff application (the
       =apply_health_diff= WHERE clause excludes rows already at the
       target health; second apply returns 0 rows).
@@ -1179,29 +1229,27 @@ References (specs + key source files):
 *** Verification
     - test_name: heartbeat_hash_mismatch_triggers_reannounce
       description: Executor reports divergent hash; server issues FeaturesReannounce; reply replaces inventory; subsequent heartbeats match.
-      status: passing
-      notes: covered by the unit + integration test suite — the
-        =FeaturesReannounceRequest=/=Response= wire-format round-trip
-        in =features_reannounce_round_trips_json=, the
-        =get_feature_set_hash_after_replace= +
-        =get_feature_set_hash_unknown_executor= store-side checks
-        that drive the mismatch-detection branch, and the
-        =handle_executor_connection= wire-up code path itself
-        (logged-warn + RPC issuance + replace_features on response).
-        The full multi-message end-to-end test against the live AP
-        is gated by the pre-existing one-shot-stream control
-        protocol; see the integration-gap note in
-        =crates/ah-cli/tests/access_point_executor_features.rs=.
+      status: pending
+      notes: no test drives this; the =handle_executor_connection= branch
+        the earlier notes cited was removed in =a5aac6b20=. What exists is
+        the wire-format round-trip (=features_reannounce_round_trips_json=)
+        and the store-side hash
+        (=get_feature_set_hash_after_replace=,
+        =get_feature_set_hash_unknown_executor=). See the plan above.
 
     - test_name: feature_health_diff_in_place
       description: Heartbeat diff updates only the named feature's health; server hash recomputed; no FeaturesReannounce.
-      status: passing
-      notes: =health_diff_flips_single_feature_only= (in
-        =crates/ah-local-db/tests/executor_features_health_diff.rs=)
-        proves the diff updates exactly the named row at the SQL
-        level; the other rows are byte-for-byte untouched.
-        =apply_health_diff_updates_named_features= covers the
-        in-source typed-API contract.
+      status: pending
+      notes: the store half passes — =health_diff_flips_single_feature_only=
+        (in =crates/ah-local-db/tests/executor_features_health_diff.rs=)
+        proves the diff updates exactly the named row at the SQL level,
+        and =apply_health_diff_updates_named_features= covers the
+        in-source typed-API contract. No heartbeat applies a diff yet.
+
+    - test_name: health_diff_hash_and_listing_stay_within_their_own_org
+      description: Batch 11c; with two orgs holding an inventory under one executor id, org A's diff updates org A's rows only, and each org's hash and listing cover its own inventory
+      status: passing 2026-09-30
+      file: crates/ah-local-db/tests/executor_features_health_diff.rs
 
     - test_name: feature_health_diff_idempotent
       description: Same diff applied twice → no row changes after first apply.

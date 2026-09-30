@@ -4674,8 +4674,17 @@ async fn get_session_diff_scoped(
     // implementation; `Some(Executor)` either dispatches the RPC or
     // surfaces the `executor_unreachable` 503.
     if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
-        if let Some(response) =
-            try_dispatch_session_diff(state, &session_id, &route, policy).await?
+        if let Some(response) = try_dispatch_session_diff(
+            state,
+            &session_id,
+            &route,
+            &crate::executor_presence::PresenceScope::for_request(
+                state.config.deployment_mode,
+                tenant_ctx.org_id().as_str(),
+            ),
+            policy,
+        )
+        .await?
         {
             return Ok(response);
         }
@@ -4730,6 +4739,7 @@ async fn try_dispatch_session_diff(
     state: &AppState,
     session_id: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
     policy: RedactionPolicy,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{
@@ -4749,7 +4759,7 @@ async fn try_dispatch_session_diff(
     // it and wait up to `executor_activation_wait` for it to come
     // online before falling through to the existing `503` path.
     if let Some(id) = executor_id_for_presence.as_deref() {
-        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let current = current_presence(state.executor_presence.as_ref(), id, scope).await;
         let needs_activation = !matches!(
             current,
             Some(
@@ -4762,6 +4772,7 @@ async fn try_dispatch_session_diff(
                 state.executor_presence.as_ref(),
                 state.executor_activator.as_ref(),
                 id,
+                scope,
                 state.executor_activation_wait,
             )
             .await
@@ -4772,7 +4783,7 @@ async fn try_dispatch_session_diff(
     }
 
     let presence = match executor_id_for_presence.as_deref() {
-        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        Some(id) => current_presence(state.executor_presence.as_ref(), id, scope).await,
         None => None,
     };
     let decision = resolve_executor_dispatch(route, presence.as_ref());
@@ -5056,8 +5067,17 @@ async fn list_session_files_scoped(
     require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
-            if let Some(response) =
-                try_dispatch_session_files(state, &session_id, &route, &query).await?
+            if let Some(response) = try_dispatch_session_files(
+                state,
+                &session_id,
+                &route,
+                &crate::executor_presence::PresenceScope::for_request(
+                    state.config.deployment_mode,
+                    tenant_ctx.org_id().as_str(),
+                ),
+                &query,
+            )
+            .await?
             {
                 return Ok(redacted_json_response(response, policy));
             }
@@ -5218,9 +5238,10 @@ async fn try_dispatch_session_files(
     state: &AppState,
     session_id: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
     query: &ListSessionFilesQuery,
 ) -> ServerResult<Option<ListSessionFilesResponse>> {
-    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+    let Some(decision) = resolve_session_file_dispatch(state, route, scope).await? else {
         return Ok(None);
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
@@ -5287,6 +5308,7 @@ async fn try_dispatch_session_files(
 async fn resolve_session_file_dispatch<'a>(
     state: &AppState,
     route: &'a crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
 ) -> ServerResult<Option<crate::executor_routing::DispatchDecision<'a>>> {
     use crate::executor_routing::{
         DispatchDecision, current_presence, ensure_executor_available, resolve_executor_dispatch,
@@ -5300,7 +5322,7 @@ async fn resolve_session_file_dispatch<'a>(
     };
 
     if let Some(id) = executor_id_for_presence.as_deref() {
-        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let current = current_presence(state.executor_presence.as_ref(), id, scope).await;
         let needs_activation = !matches!(
             current,
             Some(
@@ -5313,6 +5335,7 @@ async fn resolve_session_file_dispatch<'a>(
                 state.executor_presence.as_ref(),
                 state.executor_activator.as_ref(),
                 id,
+                scope,
                 state.executor_activation_wait,
             )
             .await
@@ -5325,7 +5348,7 @@ async fn resolve_session_file_dispatch<'a>(
     }
 
     let presence = match executor_id_for_presence.as_deref() {
-        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        Some(id) => current_presence(state.executor_presence.as_ref(), id, scope).await,
         None => None,
     };
 
@@ -5384,8 +5407,9 @@ async fn try_dispatch_session_file_metadata(
     session_id: &str,
     requested_path: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
 ) -> ServerResult<Option<SessionFileMetadata>> {
-    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+    let Some(decision) = resolve_session_file_dispatch(state, route, scope).await? else {
         return Ok(None);
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
@@ -5427,9 +5451,10 @@ async fn try_dispatch_session_file_diff(
     session_id: &str,
     requested_path: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
     query: &SessionFileDiffQuery,
 ) -> ServerResult<Option<SessionFileDiffResponse>> {
-    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+    let Some(decision) = resolve_session_file_dispatch(state, route, scope).await? else {
         return Ok(None);
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
@@ -5485,9 +5510,10 @@ async fn try_dispatch_session_file_content(
     session_id: &str,
     requested_path: &str,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
     headers: HeaderMap,
 ) -> ServerResult<Option<Response>> {
-    let Some(decision) = resolve_session_file_dispatch(state, route).await? else {
+    let Some(decision) = resolve_session_file_dispatch(state, route, scope).await? else {
         return Ok(None);
     };
     let crate::executor_routing::DispatchDecision::Dispatch {
@@ -5556,9 +5582,17 @@ pub async fn get_session_file_metadata(
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
-            if let Some(metadata) =
-                try_dispatch_session_file_metadata(&state, &session_id, &requested_path, &route)
-                    .await?
+            if let Some(metadata) = try_dispatch_session_file_metadata(
+                &state,
+                &session_id,
+                &requested_path,
+                &route,
+                &crate::executor_presence::PresenceScope::for_request(
+                    state.config.deployment_mode,
+                    tenant_ctx.org_id().as_str(),
+                ),
+            )
+            .await?
             {
                 return Ok(Json(metadata));
             }
@@ -5712,6 +5746,10 @@ async fn read_session_file_content_scoped(
                 &session_id,
                 &requested_path,
                 &route,
+                &crate::executor_presence::PresenceScope::for_request(
+                    state.config.deployment_mode,
+                    tenant_ctx.org_id().as_str(),
+                ),
                 headers.clone(),
             )
             .await?
@@ -5853,9 +5891,18 @@ async fn get_session_file_diff_scoped(
     require_tenant_session(state, tenant_ctx, &session_id).await?;
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
-            if let Some(diff) =
-                try_dispatch_session_file_diff(state, &session_id, &requested_path, &route, &query)
-                    .await?
+            if let Some(diff) = try_dispatch_session_file_diff(
+                state,
+                &session_id,
+                &requested_path,
+                &route,
+                &crate::executor_presence::PresenceScope::for_request(
+                    state.config.deployment_mode,
+                    tenant_ctx.org_id().as_str(),
+                ),
+                &query,
+            )
+            .await?
             {
                 return Ok(redacted_json_response(diff, policy));
             }
@@ -7630,7 +7677,11 @@ pub async fn get_session_logs(
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
     if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
-        if let Some(response) = try_dispatch_session_logs(&state, &route, &query).await? {
+        let scope = crate::executor_presence::PresenceScope::for_request(
+            state.config.deployment_mode,
+            tenant_ctx.org_id().as_str(),
+        );
+        if let Some(response) = try_dispatch_session_logs(&state, &route, &scope, &query).await? {
             return Ok(response);
         }
     }
@@ -7688,6 +7739,7 @@ fn session_log_level_to_domain(level: SessionLogLevel) -> LogLevel {
 async fn try_dispatch_session_logs(
     state: &AppState,
     route: &crate::executor_routing::ExecutorRoute,
+    scope: &crate::executor_presence::PresenceScope,
     query: &LogQuery,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{
@@ -7702,7 +7754,7 @@ async fn try_dispatch_session_logs(
     };
 
     if let Some(id) = executor_id_for_presence.as_deref() {
-        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let current = current_presence(state.executor_presence.as_ref(), id, scope).await;
         let needs_activation = !matches!(
             current,
             Some(
@@ -7715,6 +7767,7 @@ async fn try_dispatch_session_logs(
                 state.executor_presence.as_ref(),
                 state.executor_activator.as_ref(),
                 id,
+                scope,
                 state.executor_activation_wait,
             )
             .await
@@ -7725,7 +7778,7 @@ async fn try_dispatch_session_logs(
     }
 
     let presence = match executor_id_for_presence.as_deref() {
-        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        Some(id) => current_presence(state.executor_presence.as_ref(), id, scope).await,
         None => None,
     };
     let decision = resolve_executor_dispatch(route, presence.as_ref());
@@ -9924,7 +9977,13 @@ async fn open_remote_attach(
     // unreachable. Attaching is the most latency-visible thing a user does;
     // diverging here would make the terminal the one surface that cannot
     // start a dormant machine.
-    let presence = current_presence(state.executor_presence.as_ref(), &executor_id).await;
+    // This org's executor: another organization's executor connected under the
+    // same id is never attached to.
+    let scope = crate::executor_presence::PresenceScope::for_request(
+        state.config.deployment_mode,
+        tenant_ctx.org_id().as_str(),
+    );
+    let presence = current_presence(state.executor_presence.as_ref(), &executor_id, &scope).await;
     let live = matches!(
         presence,
         Some(
@@ -9937,6 +9996,7 @@ async fn open_remote_attach(
             state.executor_presence.as_ref(),
             state.executor_activator.as_ref(),
             &executor_id,
+            &scope,
             state.executor_activation_wait,
         )
         .await
@@ -9945,7 +10005,8 @@ async fn open_remote_attach(
         }
     }
 
-    let Some(connection) = state.executor_presence.get_connection(&executor_id).await else {
+    let Some((connection, _)) = state.executor_presence.connection_in(&executor_id, &scope).await
+    else {
         // Registered but with no live connection: the peer went away between
         // the presence check and here, which is the same situation as `Lost`
         // from the caller's point of view and is reported as such.

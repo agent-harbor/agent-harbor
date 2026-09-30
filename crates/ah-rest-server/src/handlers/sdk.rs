@@ -708,6 +708,10 @@ pub(crate) async fn create_sub_session(
         state.db.as_ref(),
         &required_features,
         Some(state.executor_presence.as_ref()),
+        &crate::executor_presence::PresenceScope::for_request(
+            state.config.deployment_mode,
+            tenant_ctx.org_id().as_ref(),
+        ),
         &scope,
     )
     .await?;

@@ -57,7 +57,7 @@ use ah_local_db::{
     HostedExecutorAssignment, HostedExecutorAssignmentStore, TenantContext, shard_id_for,
 };
 
-use crate::executor_presence::{ExecutorPresence, ExecutorPresenceRegistry};
+use crate::executor_presence::{ExecutorPresence, ExecutorPresenceRegistry, PresenceScope};
 
 /// Outcome of [`ExecutorSessionRouter::route_session`].
 #[derive(Clone)]
@@ -1087,13 +1087,17 @@ pub fn resolve_executor_dispatch<'a>(
     }
 }
 
-/// Helper that looks up `executor_id` in the presence registry, returning
-/// the current `ExecutorPresence` value or `None` if absent.
+/// Helper that looks up the executor `scope` resolves `executor_id` to in the
+/// presence registry, returning the current `ExecutorPresence` value or `None`
+/// if absent. A request passes its own organization's scope
+/// ([`PresenceScope::for_request`]): another organization's executor under the
+/// same id never decides whether this organization's session is reachable.
 pub async fn current_presence(
     registry: &ExecutorPresenceRegistry,
     executor_id: &str,
+    scope: &PresenceScope,
 ) -> Option<ExecutorPresence> {
-    registry.snapshot(executor_id).await.map(|rec| rec.state.presence)
+    registry.snapshot_in(executor_id, scope).await.map(|rec| rec.state.presence)
 }
 
 /// LR1 helper: when the dispatcher is about to forward to `executor_id`
@@ -1111,10 +1115,11 @@ pub async fn ensure_executor_available(
     registry: &ExecutorPresenceRegistry,
     activator: &dyn crate::service_activator::ServiceActivator,
     executor_id: &str,
+    scope: &PresenceScope,
     wait: std::time::Duration,
 ) -> Result<(), &'static str> {
     // Fast-path: already up.
-    if let Some(p) = current_presence(registry, executor_id).await {
+    if let Some(p) = current_presence(registry, executor_id, scope).await {
         if matches!(p, ExecutorPresence::Available | ExecutorPresence::Degraded) {
             return Ok(());
         }
@@ -1143,7 +1148,7 @@ pub async fn ensure_executor_available(
     let deadline = tokio::time::Instant::now() + wait;
     let poll = std::time::Duration::from_millis(50);
     loop {
-        if let Some(p) = current_presence(registry, executor_id).await {
+        if let Some(p) = current_presence(registry, executor_id, scope).await {
             match p {
                 ExecutorPresence::Available | ExecutorPresence::Degraded => return Ok(()),
                 ExecutorPresence::Lost => {

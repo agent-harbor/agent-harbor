@@ -6,8 +6,9 @@
 //! Returns the [`InstallPlacement`] result for the given install id:
 //! resolves the bound adapter manifest's
 //! `capabilities.required_executor_features`, runs the
-//! [`ExecutorPlacementMatcher`] against the live `executor_features`
-//! table, and returns the typed result.
+//! [`ExecutorPlacementMatcher`](ah_local_db::placement::ExecutorPlacementMatcher)
+//! against the live `executor_features` table in the caller's signed org
+//! transaction, and returns the typed result.
 //!
 //! Response codes:
 //!
@@ -82,6 +83,14 @@ impl InstallChannelLookup for ChatOrgInstallChannelLookup {
 }
 
 /// `GET /api/v1/chat-installs/{install_id}/placement-info`
+///
+/// The install is resolved first (through its own store, and only for the
+/// caller's org); the executor inventory is then matched in the caller's
+/// signed org transaction ([`ah_local_db::Database::begin_tenant_tx`]). On
+/// hosted PostgreSQL the inventory is forced row-level security keyed on the
+/// org of each executor's SVID, so the candidates and the unmet report cover
+/// the caller's executors only, never another org's (not even under the same
+/// executor id), and a read on the bare request pool would see none at all.
 pub async fn get_install_placement_info(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -94,7 +103,25 @@ pub async fn get_install_placement_info(
     let service =
         InstallPlacementService::new(state.ampa_manifest_store.clone(), lookup, state.db.pool());
 
-    match service.evaluate(install_id).await {
+    let evaluated = match service.resolve_required_features(install_id).await {
+        Ok(resolved) => match state.db.begin_tenant_tx(tenant_ctx.org_id().as_ref()).await {
+            Ok(mut tx) => {
+                let evaluated = service.evaluate_resolved_on(&mut tx, install_id, resolved).await;
+                match tx.commit().await {
+                    Ok(()) => evaluated,
+                    Err(error) => Err(InstallPlacementError::Placement(
+                        ah_local_db::placement::PlacementError::StoreError(error.to_string()),
+                    )),
+                }
+            }
+            Err(error) => Err(InstallPlacementError::Placement(
+                ah_local_db::placement::PlacementError::StoreError(error.to_string()),
+            )),
+        },
+        Err(error) => Err(error),
+    };
+
+    match evaluated {
         Ok(placement) => render_placement(placement),
         Err(InstallPlacementError::InstallNotFound) => (
             StatusCode::NOT_FOUND,

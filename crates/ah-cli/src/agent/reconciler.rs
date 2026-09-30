@@ -1490,24 +1490,26 @@ impl SessionLiveness for PresenceLiveness {
         let Some(executor_id) = lease.executor_id.as_deref() else {
             return false;
         };
-        match self.registry.snapshot(executor_id).await {
-            Some(record) => {
-                // The presence FSM declares an executor `Reaped` only after the
-                // canonical `reattach_window` elapses. The reconciler's
-                // EFFECTIVE salvage window is `>= reattach_window` and may be
-                // EXTENDED for a coordinated upgrade (§6), so the executor is
-                // salvageable while it re-heartbeated within that (possibly
-                // longer) window — even if the FSM has already ticked it to
-                // `Reaped` on the shorter reattach window. A re-heartbeat within
-                // the salvage window therefore wins, so an in-flight session
-                // rides through the upgrade bounce untouched.
-                let recently_seen = std::time::Instant::now()
-                    .saturating_duration_since(record.state.last_heartbeat)
-                    <= salvage_window;
-                !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
-            }
-            None => false,
-        }
+        // The lease names one cloud instance, and an attested executor id is
+        // that instance's id. Presence is keyed by `(executor_id, org_id)`, so
+        // the id can have one row per organization; the instance is live when
+        // any of them is. Liveness must never be under-reported here: a false
+        // "dead" lets the reaper destroy a running instance.
+        self.registry.snapshots_of_executor(executor_id).await.iter().any(|record| {
+            // The presence FSM declares an executor `Reaped` only after the
+            // canonical `reattach_window` elapses. The reconciler's
+            // EFFECTIVE salvage window is `>= reattach_window` and may be
+            // EXTENDED for a coordinated upgrade (§6), so the executor is
+            // salvageable while it re-heartbeated within that (possibly
+            // longer) window — even if the FSM has already ticked it to
+            // `Reaped` on the shorter reattach window. A re-heartbeat within
+            // the salvage window therefore wins, so an in-flight session
+            // rides through the upgrade bounce untouched.
+            let recently_seen = std::time::Instant::now()
+                .saturating_duration_since(record.state.last_heartbeat)
+                <= salvage_window;
+            !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
+        })
     }
 }
 

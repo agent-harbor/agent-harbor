@@ -8299,3 +8299,621 @@ async fn real_hosted_executor_inventory_survives_reenrolment_into_another_org() 
          rows without touching them, and each organization must see only its own"
     );
 }
+
+/// Hosted-Tenant-Isolation M6 (Batch 11c): every executor inventory endpoint
+/// answers for the calling organization's executors, read in that
+/// organization's signed transaction on the restricted request login.
+///
+/// Org A and org B each hold an executor under the same attested instance id,
+/// with different inventories, plus one executor of their own. Before this
+/// batch every endpoint below read the bare request pool, where forced row
+/// security shows no row: each answered empty or 404 for the caller's own
+/// executors (failing closed). Now each answers the caller's own inventory and
+/// never the other organization's, not even for the shared id.
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
+    let mut log = TestLog::new("executor-inventory-signed-org-context");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedinv_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
+    let raw_request = admin_pool(&request_url).await;
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let email_a = format!("inv-alice-{suffix}@hb.test");
+    let email_b = format!("inv-bob-{suffix}@hb.test");
+    let alice = create_user(&seed, &email_a).await;
+    let bob = create_user(&seed, &email_b).await;
+    let org_a = create_org(&seed, &format!("hb-inv-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-inv-b-{suffix}"), &bob).await;
+    drop(seed);
+
+    // The same attested instance id is enrolled in both orgs, with different
+    // inventories; each org also has an executor of its own.
+    let shared = format!("i-0shared{suffix}");
+    let only_a = format!("exec-a-{suffix}");
+    let only_b = format!("exec-b-{suffix}");
+    let mut observed = Vec::new();
+    for (executor, org, features) in [
+        (&shared, &org_a, vec!["os.linux", "vm.kvm"]),
+        (&only_a, &org_a, vec!["os.linux"]),
+        (&shared, &org_b, vec!["os.windows"]),
+        (&only_b, &org_b, vec!["os.linux", "gpu.metal"]),
+    ] {
+        let outcome = write_executor_inventory(&gateway, executor, org, &features).await;
+        observed.push(format!("gateway writes {executor} for {org}: {outcome}"));
+    }
+
+    let (_executor_ca_dir, executor_ca_cert, executor_ca_key) = test_executor_ca();
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_path: request_url.clone(),
+        deployment_mode: DeploymentMode::MultiTenant,
+        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+        jwt_issuers: Some(vec!["https://platform.agentharbor.test".to_string()]),
+        jwt_audiences: Some(vec!["agent-harbor-rest".to_string()]),
+        platform: PlatformConfig {
+            enabled: true,
+            local_identity_fixtures_enabled: false,
+            billing_service_url: None,
+            serving_database_url: Some(request_url.clone()),
+            worker_database_url: Some(worker_url),
+            maintenance_database_url: Some(maintenance_url),
+            org_context_signer: Some(test_support::org_context_signer_for_tests()),
+            sso_secrets_kek: Some(test_sso_kek()),
+            canonical_origin: None,
+            front_door_origin_hosts: Vec::new(),
+            marketing_root: None,
+            executor_svid_ca_cert_path: Some(executor_ca_cert),
+            executor_svid_ca_key_path: Some(executor_ca_key),
+            executor_trust_domain: Some("executors.agentharbor.test".to_string()),
+            executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+            byo_executor_enabled: true,
+            managed_executor_enabled: false,
+            self_enroll_mints_per_minute: None,
+        },
+        hosted_pg_names: Some(names.clone()),
+        ..Default::default()
+    };
+    let server = Server::new(config)
+        .await
+        .expect("production hosted server must accept the restricted principals");
+    let bound = server.bind().await.expect("bind the production hosted server");
+    let base = format!("http://{}", bound.local_addr());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_handle = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("build HTTP client");
+    let bearer_a = bearer_for_org(&alice, &email_a, &org_a);
+    let bearer_b = bearer_for_org(&bob, &email_b, &org_b);
+    // "<status> <the part of the body that answers the question>".
+    let call = |bearer: String, org: String, method: reqwest::Method, path: String| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let response = client
+                .request(method, format!("{base}/api/v1{path}"))
+                .header("host", "agent-harbor.com")
+                .header(reqwest::header::AUTHORIZATION, &bearer)
+                .header("X-AH-Tenant", &org)
+                .send()
+                .await
+                .expect("send the inventory request");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("read the inventory response");
+            let body: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+            let answer = if let Some(executors) = body.get("executors") {
+                executors.to_string()
+            } else if let Some(features) = body.get("features") {
+                let names: Vec<&str> = features
+                    .as_array()
+                    .map(|features| {
+                        features.iter().filter_map(|feature| feature["name"].as_str()).collect()
+                    })
+                    .unwrap_or_default();
+                format!("features={names:?}")
+            } else if body.get("dispatched").is_some() {
+                format!("known={}", body["known"])
+            } else {
+                body.get("error").map(ToString::to_string).unwrap_or_else(|| body.to_string())
+            };
+            format!("{status} {answer}")
+        }
+    };
+
+    for (who, bearer, org, other_only) in [
+        ("A", &bearer_a, &org_a, &only_b),
+        ("B", &bearer_b, &org_b, &only_a),
+    ] {
+        for (label, method, path) in [
+            (
+                "list known",
+                reqwest::Method::GET,
+                "/executors?features=".to_string(),
+            ),
+            (
+                "list os.linux",
+                reqwest::Method::GET,
+                "/executors?features=os.linux".to_string(),
+            ),
+            (
+                "list os.windows",
+                reqwest::Method::GET,
+                "/executors?features=os.windows".to_string(),
+            ),
+            (
+                "detail shared",
+                reqwest::Method::GET,
+                format!("/executors/{shared}"),
+            ),
+            (
+                "detail other org's",
+                reqwest::Method::GET,
+                format!("/executors/{other_only}"),
+            ),
+            (
+                "features shared",
+                reqwest::Method::GET,
+                format!("/executors/{shared}/features"),
+            ),
+            (
+                "features other org's",
+                reqwest::Method::GET,
+                format!("/executors/{other_only}/features"),
+            ),
+            (
+                "by-name os.linux",
+                reqwest::Method::GET,
+                "/executor-features/by-name/os.linux".to_string(),
+            ),
+            (
+                "by-name os.windows",
+                reqwest::Method::GET,
+                "/executor-features/by-name/os.windows".to_string(),
+            ),
+            (
+                "reannounce shared",
+                reqwest::Method::POST,
+                format!("/executors/{shared}/features/reannounce"),
+            ),
+            (
+                "reannounce other org's",
+                reqwest::Method::POST,
+                format!("/executors/{other_only}/features/reannounce"),
+            ),
+        ] {
+            let outcome = call(bearer.clone(), org.clone(), method, path).await;
+            observed.push(format!("{who} {label}: {outcome}"));
+        }
+    }
+
+    // The request login with no org context sees no inventory at all.
+    let unsigned = ah_local_db::ExecutorFeaturesStore::new(&raw_request)
+        .list_known_executors()
+        .await
+        .map_err(|error| error.to_string());
+    observed.push(format!("unsigned list known: {unsigned:?}"));
+
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&shared, "<shared>"),
+                    (&only_a, "<a-only>"),
+                    (&only_b, "<b-only>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    shutdown_tx.send(()).expect("signal the production server shutdown");
+    server_handle
+        .await
+        .expect("hosted server task joins")
+        .expect("production structured shutdown succeeds");
+    raw_request.close().await;
+    gateway.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    let mut expected = vec![
+        "gateway writes <shared> for <org-a>: ok".to_string(),
+        "gateway writes <a-only> for <org-a>: ok".to_string(),
+        "gateway writes <shared> for <org-b>: ok".to_string(),
+        "gateway writes <b-only> for <org-b>: ok".to_string(),
+    ];
+    for line in [
+        "A list known: 200 [\"<a-only>\",\"<shared>\"]",
+        "A list os.linux: 200 [\"<a-only>\",\"<shared>\"]",
+        "A list os.windows: 200 []",
+        "A detail shared: 200 features=[\"os.linux\", \"vm.kvm\"]",
+        "A detail other org's: 404 \"executor_not_found\"",
+        "A features shared: 200 features=[\"os.linux\", \"vm.kvm\"]",
+        "A features other org's: 200 features=[]",
+        "A by-name os.linux: 200 [\"<a-only>\",\"<shared>\"]",
+        "A by-name os.windows: 200 []",
+        "A reannounce shared: 202 known=true",
+        "A reannounce other org's: 202 known=false",
+        "B list known: 200 [\"<b-only>\",\"<shared>\"]",
+        "B list os.linux: 200 [\"<b-only>\"]",
+        "B list os.windows: 200 [\"<shared>\"]",
+        "B detail shared: 200 features=[\"os.windows\"]",
+        "B detail other org's: 404 \"executor_not_found\"",
+        "B features shared: 200 features=[\"os.windows\"]",
+        "B features other org's: 200 features=[]",
+        "B by-name os.linux: 200 [\"<b-only>\"]",
+        "B by-name os.windows: 200 [\"<shared>\"]",
+        "B reannounce shared: 202 known=true",
+        "B reannounce other org's: 202 known=false",
+    ] {
+        expected.push(line.to_string());
+    }
+    expected.push("unsigned list known: Ok([])".to_string());
+    assert_eq!(
+        observed, expected,
+        "each inventory endpoint must answer the caller's own org and never the other org's \
+         executor under the same id"
+    );
+}
+
+/// Signs every `Database::begin_tenant_tx` of a test `Database` with the
+/// platform org-context signer, exactly as the hosted server's request
+/// database does.
+#[derive(Debug)]
+struct SignedOrgContext {
+    signer: ah_platform_api::security::OrgContextSigner,
+}
+
+#[async_trait::async_trait]
+impl ah_local_db::TenantTransactionContext for SignedOrgContext {
+    async fn establish(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        org_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        ah_platform_api::security::set_org_context(tx, &self.signer, org_id).await
+    }
+}
+
+/// An install lookup the signed evaluation never consults: the caller resolves
+/// the install before it opens the transaction.
+struct UnusedInstallLookup;
+
+#[async_trait::async_trait]
+impl ah_ampa_placement::InstallChannelLookup for UnusedInstallLookup {
+    async fn lookup_channel_type(
+        &self,
+        _install_id: i64,
+    ) -> Result<Option<String>, ah_ampa_placement::InstallPlacementError> {
+        Ok(None)
+    }
+}
+
+/// Hosted-Tenant-Isolation M6 (Batch 11c): the other executor inventory
+/// readers stay within one organization when two organizations hold an
+/// executor under the same attested instance id.
+///
+/// * The org-qualified store functions, read the way the executor gateway reads
+///   them (through its organization-agnostic inventory policy), list and hash
+///   one organization's inventory only. The gateway login holds no UPDATE on
+///   the inventory, so a heartbeat health diff cannot be applied on hosted yet
+///   (Executor-Enrollment M8.e, recorded as pending).
+/// * The chat-install placement evaluation and the cross-agent directory's
+///   capability snapshot, read in the organization's signed transaction on the
+///   restricted request login, see that organization's executors only. On the
+///   bare request pool the placement evaluation sees none (fail closed).
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id() {
+    let mut log = TestLog::new("inventory-readers-one-org");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedinvread_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let raw_request = admin_pool(&request_url).await;
+    let request_db = Arc::new(
+        Database::connect_existing_postgres(&request_url, &PoolConfig::default())
+            .await
+            .expect("connect as the prepared request login")
+            .with_tenant_transaction_context(Arc::new(SignedOrgContext {
+                signer: test_support::org_context_signer_for_names(&names),
+            })),
+    );
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let alice = create_user(&seed, &format!("invread-alice-{suffix}@hb.test")).await;
+    let bob = create_user(&seed, &format!("invread-bob-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-invread-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-invread-b-{suffix}"), &bob).await;
+    let shared = format!("i-0shared{suffix}");
+    let only_a = format!("exec-a-{suffix}");
+    let only_b = format!("exec-b-{suffix}");
+    let mut observed = Vec::new();
+    for (executor, org, features) in [
+        (&shared, &org_a, vec!["os.linux", "vm.kvm"]),
+        (&only_a, &org_a, vec!["os.linux"]),
+        (&shared, &org_b, vec!["os.windows"]),
+        (&only_b, &org_b, vec!["os.linux"]),
+    ] {
+        let outcome = write_executor_inventory(&gateway, executor, org, &features).await;
+        observed.push(format!("gateway writes {executor} for {org}: {outcome}"));
+    }
+
+    // Each org's shared executor runs one session (the cross-agent directory
+    // only lists an executor with a running session).
+    let mut session_fixtures = Vec::new();
+    for (org, owner, label) in [(&org_a, &alice, "a"), (&org_b, &bob, "b")] {
+        let team = create_team(
+            &seed,
+            org,
+            owner,
+            &uuid::Uuid::new_v4().to_string(),
+            &format!("invread-{label}"),
+            &format!("invread-{label}-{suffix}"),
+            "active",
+        )
+        .await;
+        let session_id = format!("sess-{label}-{suffix}");
+        let task_id = seed_team_session_with_id(&seed, org, &team, &session_id, label).await;
+        sqlx::query(
+            "INSERT INTO hosted_executor_assignments (session_id, org_id, executor_id, \
+               executor_session_id, command_id, request_payload, status, assigned_at, \
+               updated_at) \
+             VALUES ($1, $2, $3, $1, $4, '{}', 'running', 'now', 'now')",
+        )
+        .bind(&session_id)
+        .bind(org.as_str())
+        .bind(&shared)
+        .bind(format!("cmd-{label}-{suffix}"))
+        .execute(&seed)
+        .await
+        .expect("seed the org's executor assignment");
+        session_fixtures.push((session_id, task_id));
+    }
+
+    // The executor gateway's view: its inventory policy is
+    // organization-agnostic, so the organization predicate is the boundary.
+    let store = ah_local_db::ExecutorFeaturesStore::new(&gateway);
+    for org in [&org_a, &org_b] {
+        let listed = store
+            .list_for_executor_of_org(&shared, org)
+            .await
+            .map(|features| {
+                features
+                    .iter()
+                    .map(|feature| feature.name.as_str().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.to_string());
+        let hash = store.get_feature_set_hash_of_org(&shared, org).await.map_err(|e| e.to_string());
+        let own = store
+            .list_for_executor_of_org(&shared, org)
+            .await
+            .map(|features| ah_domain_types::executor_features::feature_set_hash(&features))
+            .map_err(|error| error.to_string());
+        observed.push(format!(
+            "gateway lists {org}'s shared executor: {listed:?}; its hash is its own \
+             inventory's: {}",
+            hash.map(|hash| hash == own.ok()).unwrap_or(false)
+        ));
+    }
+    let hash_a = store.get_feature_set_hash_of_org(&shared, &org_a).await.ok().flatten();
+    let hash_b = store.get_feature_set_hash_of_org(&shared, &org_b).await.ok().flatten();
+    observed.push(format!("the two orgs' hashes differ: {}", hash_a != hash_b));
+    let diff = ah_domain_types::executor_features::FeatureHealthDiff::new().with_change(
+        ah_domain_types::executor_features::FeatureName::new("vm.kvm").expect("feature name"),
+        ah_domain_types::executor_features::FeatureHealth::Degraded {
+            reason: "org A's kvm".to_string(),
+        },
+    );
+    let applied = store.apply_health_diff_of_org(&shared, &org_a, &diff).await.map_err(|error| {
+        let text = error.to_string();
+        if text.contains("permission denied for table executor_features") {
+            "permission denied".to_string()
+        } else {
+            text
+        }
+    });
+    observed.push(format!("gateway applies org A's health diff: {applied:?}"));
+
+    // The chat-install placement evaluation, in each org's signed transaction
+    // and on the bare request pool.
+    let service = ah_ampa_placement::InstallPlacementService::new(
+        ah_ampa_placement::ManifestStore::new(),
+        Arc::new(UnusedInstallLookup),
+        request_db.pool(),
+    );
+    let resolved = ah_ampa_placement::ResolvedFeatures {
+        channel_type: "b11c-test".to_string(),
+        manifest_registered: true,
+        required_features: vec![
+            serde_json::from_value(serde_json::json!({ "feature": "os.linux" }))
+                .expect("decode the os.linux requirement"),
+        ],
+        capabilities: None,
+    };
+    let render = |placement: Result<ah_ampa_placement::InstallPlacement, String>| match placement {
+        Ok(placement) => format!(
+            "candidates={:?} report={:?}",
+            placement.candidates.iter().map(|c| c.executor_id.clone()).collect::<Vec<_>>(),
+            placement
+                .unmet_report
+                .executors
+                .iter()
+                .map(|report| (report.executor_id.clone(), report.unmet.len()))
+                .collect::<Vec<_>>()
+        ),
+        Err(error) => format!("error: {error}"),
+    };
+    for (label, org) in [("A", &org_a), ("B", &org_b)] {
+        let mut tx = request_db.begin_tenant_tx(org).await.expect("signed org transaction");
+        let placement = service
+            .evaluate_resolved_on(&mut tx, 1, resolved.clone())
+            .await
+            .map_err(|error| error.to_string());
+        tx.commit().await.expect("end the signed read");
+        observed.push(format!(
+            "install placement for {label}: {}",
+            render(placement)
+        ));
+    }
+    let mut unsigned = raw_request.acquire().await.expect("a bare request connection");
+    let placement = service
+        .evaluate_resolved_on(&mut unsigned, 1, resolved.clone())
+        .await
+        .map_err(|error| error.to_string());
+    drop(unsigned);
+    observed.push(format!("install placement unsigned: {}", render(placement)));
+
+    // The cross-agent directory's capability snapshot for each org.
+    for (label, org) in [("A", &org_a), ("B", &org_b)] {
+        let sources = ah_rest_server::cross_agent_directory::LiveDirectorySources::new(
+            Arc::new(ah_rest_server::models::InMemorySessionStore::new()),
+            request_db.clone(),
+            org.as_str(),
+            false,
+            None,
+        );
+        use ah_rest_server::cross_agent_directory::DirectorySources as _;
+        let agents: Vec<(String, String, Vec<String>, bool)> = sources
+            .capability_agents()
+            .await
+            .into_iter()
+            .map(|agent| {
+                (
+                    agent.session_id,
+                    agent.display_name,
+                    agent.features.iter().map(|f| f.name.as_str().to_string()).collect(),
+                    agent.reachable,
+                )
+            })
+            .collect();
+        observed.push(format!(
+            "directory capability agents for {label}: {agents:?}"
+        ));
+    }
+
+    let (session_a, _) = session_fixtures[0].clone();
+    let (session_b, _) = session_fixtures[1].clone();
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&shared, "<shared>"),
+                    (&only_a, "<a-only>"),
+                    (&only_b, "<b-only>"),
+                    (&session_a, "<sess-a>"),
+                    (&session_b, "<sess-b>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    for (session_id, task_id) in &session_fixtures {
+        sqlx::query("DELETE FROM hosted_executor_assignments WHERE session_id = $1")
+            .bind(session_id)
+            .execute(&seed)
+            .await
+            .expect("remove the executor assignment fixture");
+        remove_team_session_with_id_fixture(&seed, session_id, task_id).await;
+    }
+    drop(seed);
+    request_db.pool().close().await;
+    raw_request.close().await;
+    gateway.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "gateway writes <shared> for <org-a>: ok".to_string(),
+            "gateway writes <a-only> for <org-a>: ok".to_string(),
+            "gateway writes <shared> for <org-b>: ok".to_string(),
+            "gateway writes <b-only> for <org-b>: ok".to_string(),
+            "gateway lists <org-a>'s shared executor: Ok([\"os.linux\", \"vm.kvm\"]); its hash \
+             is its own inventory's: true"
+                .to_string(),
+            "gateway lists <org-b>'s shared executor: Ok([\"os.windows\"]); its hash is its own \
+             inventory's: true"
+                .to_string(),
+            "the two orgs' hashes differ: true".to_string(),
+            "gateway applies org A's health diff: Err(\"permission denied\")".to_string(),
+            "install placement for A: candidates=[\"<a-only>\", \"<shared>\"] \
+             report=[(\"<a-only>\", 0), (\"<shared>\", 0)]"
+                .to_string(),
+            "install placement for B: candidates=[\"<b-only>\"] \
+             report=[(\"<b-only>\", 0), (\"<shared>\", 1)]"
+                .to_string(),
+            "install placement unsigned: candidates=[] report=[]".to_string(),
+            "directory capability agents for A: [(\"<sess-a>\", \"<shared>\", \
+             [\"os.linux\", \"vm.kvm\"], true)]"
+                .to_string(),
+            "directory capability agents for B: [(\"<sess-b>\", \"<shared>\", \
+             [\"os.windows\"], true)]"
+                .to_string(),
+        ],
+        "every inventory reader must stay within one organization under a shared executor id"
+    );
+}

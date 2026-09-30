@@ -469,9 +469,15 @@ pub async fn recording_moments(
 
     if !answer_from_local_aggregate(&state, &session_id, &local).await {
         if let Some(route) = route_for_session(&state, &route_tenant, &session_id).await {
-            if let Some(resp) =
-                try_delegate_recording(&state, &session_id, &route, RecordingRpc::Moments, policy)
-                    .await?
+            if let Some(resp) = try_delegate_recording(
+                &state,
+                &route_tenant,
+                &session_id,
+                &route,
+                RecordingRpc::Moments,
+                policy,
+            )
+            .await?
             {
                 return Ok(resp);
             }
@@ -581,6 +587,7 @@ pub async fn recording_seek(
         if let Some(route) = route_for_session(&state, &route_tenant, &session_id).await {
             if let Some(resp) = try_delegate_recording(
                 &state,
+                &route_tenant,
                 &session_id,
                 &route,
                 RecordingRpc::Seek(&request),
@@ -644,6 +651,7 @@ pub async fn recording_history(
             // redacts, so it delegates under `RedactionPolicy::None`.
             if let Some(resp) = try_delegate_recording(
                 &state,
+                &tenant_ctx,
                 &session_id,
                 &route,
                 RecordingRpc::History(&query),
@@ -867,12 +875,19 @@ async fn route_for_session(
 /// remote opinion) so the caller falls through to the local codepath.
 async fn try_delegate_recording(
     state: &AppState,
+    route_tenant: &TenantContext,
     session_id: &str,
     route: &ExecutorRoute,
     rpc: RecordingRpc<'_>,
     policy: RedactionPolicy,
 ) -> ServerResult<Option<Response>> {
     use crate::executor_routing::{current_presence, ensure_executor_available};
+    // The presence of the route tenant's executor: another organization's
+    // executor under the same id never decides this route's reachability.
+    let scope = crate::executor_presence::PresenceScope::for_request(
+        state.config.deployment_mode,
+        route_tenant.org_id().as_str(),
+    );
 
     let executor_id_for_presence = match route {
         ExecutorRoute::Executor { executor_id, .. } => Some(executor_id.clone()),
@@ -882,7 +897,7 @@ async fn try_delegate_recording(
     // LR1: materialize a socket-activated executor and wait for presence before
     // dispatching, exactly as the diff path does.
     if let Some(id) = executor_id_for_presence.as_deref() {
-        let current = current_presence(state.executor_presence.as_ref(), id).await;
+        let current = current_presence(state.executor_presence.as_ref(), id, &scope).await;
         let needs_activation = !matches!(
             current,
             Some(
@@ -895,6 +910,7 @@ async fn try_delegate_recording(
                 state.executor_presence.as_ref(),
                 state.executor_activator.as_ref(),
                 id,
+                &scope,
                 state.executor_activation_wait,
             )
             .await
@@ -905,7 +921,7 @@ async fn try_delegate_recording(
     }
 
     let presence = match executor_id_for_presence.as_deref() {
-        Some(id) => current_presence(state.executor_presence.as_ref(), id).await,
+        Some(id) => current_presence(state.executor_presence.as_ref(), id, &scope).await,
         None => None,
     };
 
