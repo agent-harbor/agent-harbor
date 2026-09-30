@@ -157,6 +157,16 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",
     },
+    PgcryptoMutationTarget {
+        // Support module with no nextest target of its own: it is compiled
+        // into hosted_rls_boot (its sole includer) and its migration calls
+        // execute inside that binary's process, so it shares that binary's
+        // singleton grouping and target selection.
+        source: "crates/ah-rest-server/tests/support/session_effect_namespaces.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PgcryptoMutationTarget {
@@ -534,6 +544,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
     CoveredPtySource {
         path: "crates/ah-cli/tests/show_execution_remote_via_daemon.rs",
         filter_fragments: &["package(ah-cli)", AH_CLI_PTY_BINARIES_FILTER],
+    },
+    CoveredPtySource {
+        // Drives the onboarding wizard through TestedTerminalProgram: two of
+        // the four tests stand up a platform server, auth proxy and daemon,
+        // then run the device grant on a pty and wait for fleet enrollment.
+        path: "crates/ah-cli/tests/onboard_wizard_e2e.rs",
+        filter_fragments: &["package(ah-cli) & binary(onboard_wizard_e2e)"],
     },
     CoveredPtySource {
         path: "crates/ah-cli/tests/remote_agent_matrix.rs",
