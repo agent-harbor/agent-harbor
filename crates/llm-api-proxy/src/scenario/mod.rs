@@ -4769,7 +4769,15 @@ impl ScenarioSession {
     fn classify_utility_instruction_text(text: &str) -> Option<UtilityRequestKind> {
         let normalized = Self::normalize_classification_text(text);
 
-        if normalized.contains("generate a title for this conversation")
+        // Claude Code 2.1.272 titles the session with an eager FIRST-turn
+        // request ("You are naming a coding session so the user can pick it
+        // out of a long list of sessions ...", user text `<session>`-wrapped).
+        // Without this pattern the titling call is not recognised as utility
+        // traffic and consumes the scenario's first scripted turn, so the real
+        // prompt that follows meets "scenario exhausted" and the agent reports
+        // an empty response.
+        if normalized.contains("naming a coding session")
+            || normalized.contains("generate a title for this conversation")
             || normalized.contains("create a title for this conversation")
             || normalized.contains("conversation title")
                 && (normalized.contains("generate")
@@ -10510,6 +10518,132 @@ timeline:
             "I will create a Button component for you."
         );
         assert!(session.scenario_started);
+    }
+
+    #[tokio::test]
+    async fn claude_2_1_272_naming_session_title_preserves_first_scripted_response() {
+        let mut log =
+            TestLog::new("claude_2_1_272_naming_session_title_preserves_first_scripted_response");
+        let scenario = parse_scenario(
+            r#"
+name: claude_2_1_272_naming_session_title
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add offline-first sync to the task manager'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The offline-first milestone plan.'
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "2.1.272".to_string(),
+            None,
+        );
+        // The observed Claude Code 2.1.272 eager session-titling call: a
+        // `<session>`-wrapped copy of the real prompt plus the "naming a
+        // coding session" system instruction. It must receive the synthetic
+        // title — not the scenario's first scripted turn.
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "<session>\nAdd offline-first sync to the task manager\n</session>"
+                    }]
+                }],
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "x-anthropic-billing-header: cc_version=2.1.272.5ba; cc_entrypoint=sdk-cli;"
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task: a short noun phrase of two to five words, in sentence case."
+                    }
+                ],
+                "tools": [],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-2.1.272-title".to_string(),
+            streaming: true,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("2.1.272 titling call should receive a synthetic response");
+        let title_sse =
+            title_response.sse_data.expect("streaming title response should include SSE");
+        let _ = writeln!(log.file, "title_sse={title_sse}");
+        assert_eq!(
+            collect_anthropic_sse_text(&title_sse),
+            r#"{"title":"Test session"}"#
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "titling call must not consume scenario events"
+        );
+        assert!(
+            !session.scenario_started,
+            "titling call must not start scenario playback"
+        );
+        assert_eq!(
+            session.requests_served, 0,
+            "utility requests should not count toward loop detection"
+        );
+
+        // The real planning turn that follows must still receive the first
+        // scripted response — not "scenario exhausted".
+        let prompt_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": "Add offline-first sync to the task manager"
+                }],
+                "system": [{
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-2.1.272-real-prompt".to_string(),
+            streaming: false,
+        };
+
+        let prompt_response = session
+            .process_request(&prompt_request, &scenario)
+            .await
+            .expect("real prompt should receive the first scripted response");
+        let payload = serde_json::to_value(&prompt_response.payload).expect("payload to JSON");
+        let _ = writeln!(log.file, "prompt_payload={payload}");
+        let texts = payload["content"]
+            .as_array()
+            .expect("Anthropic response content should be an array")
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            texts.contains("The offline-first milestone plan."),
+            "real prompt must receive the scripted plan, got: {texts}"
+        );
+        assert!(session.scenario_started);
+        assert_eq!(session.requests_served, 1);
     }
 
     #[tokio::test]
