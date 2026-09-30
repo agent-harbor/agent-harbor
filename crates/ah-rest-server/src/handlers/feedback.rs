@@ -702,6 +702,18 @@ pub async fn get_feedback(
 /// Respond to a feedback request.
 ///
 /// POST /api/v1/tasks/{id}/feedback/{fid}/respond
+///
+/// `specs/REST-Service/API.md` admits `409 Conflict` here only for a request
+/// that is already `answered`, `expired` or `withdrawn` (or for a different
+/// answer to one of those), so a *pending* request must never be refused
+/// because of how its session happens to be running. A session-bound answer is
+/// therefore `answered` when the durable operation reaches `delivered` and
+/// `pending` while it is still reserved — including for a `Live` session whose
+/// one-turn launcher registered no structured-prompt consumer, where the
+/// pending request consumes its own answer
+/// (`crate::session_delivery::RestSessionInbox::send_via`). Leaving it
+/// `pending` there would deadlock the requesting agent, which
+/// `specs/Agent-Feedback.md` has blocking on this very row.
 pub async fn respond_to_feedback(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(principal): Extension<RequestPrincipal>,

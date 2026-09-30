@@ -20,7 +20,11 @@
 //!    The live launcher or resume materializer consumes the same rows in order;
 //!    acknowledged rows are then projected to canonical lifecycle/roster and
 //!    user history. Failed attempts therefore leave no false delivered-user
-//!    event, and attribution ordering is stable.
+//!    event, and attribution ordering is stable. One live route has a second
+//!    registered consumer: when a live session has no structured-prompt
+//!    consumer, a *session-bound feedback answer* is acknowledged by the
+//!    pending feedback request that asked for it, so the blocked requester is
+//!    released instead of being left `pending` forever.
 //! 3. [`RestSessionResumer`] — the resume hook. It materializes and resumes the
 //!    runtime, then moves the session to `Running` and returns a live handle the
 //!    `Session` adopts. The outer delivery boundary writes lifecycle events and
@@ -216,6 +220,11 @@ fn open_resume_generation(events: &[SessionEvent]) -> RunningAgentResult<Option<
 /// best-effort no-op for `stop`). `is_running()` returns the fixed liveness
 /// captured when the bridge was built from the session's persisted status, so
 /// the `Session` routes on authoritative state rather than probing a process.
+///
+/// A known-not-delivered structured result (`Unavailable` / `Rejected`) is a
+/// rejection for every operation except a session-bound feedback answer, which
+/// the pending feedback request consumes itself; see
+/// [`RestSessionInbox::send_via`].
 pub struct LiveAgentBridge {
     session_id: String,
     controller: Arc<dyn TaskController>,
@@ -792,6 +801,41 @@ impl RestSessionInbox {
                 }),
             Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Unavailable { .. })
             | Err(error @ ah_core::structured_prompt::StructuredPromptDeliveryError::Rejected { .. }) => {
+                // Known-not-delivered, so nothing was pushed to a process. A
+                // session-bound feedback answer still has a registered
+                // consumer in that case: the pending request the asking agent
+                // is blocked on. Acknowledge through it under the journal's
+                // exact-match guard and let the ordinary `finalize` commit the
+                // row, the history and the operation together.
+                if let SessionDeliveryCompletion::Feedback { feedback_id, .. } =
+                    &operation.completion
+                {
+                    match store
+                        .mark_acknowledged_by_feedback_source(
+                            &operation.operation_id,
+                            owner,
+                            *feedback_id,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            tracing::info!(
+                                operation_id = %operation.operation_id,
+                                session_id = %operation.session_id,
+                                feedback_id = *feedback_id,
+                                transport_error = %error,
+                                "no structured consumer; pending feedback request consumed the answer"
+                            );
+                            return Ok(());
+                        }
+                        Ok(false) => {}
+                        Err(db_error) => {
+                            return Err(RunningAgentError::Transport(format!(
+                                "{error}; failed to acknowledge through the pending feedback request: {db_error}"
+                            )));
+                        }
+                    }
+                }
                 store
                     .mark_rejected(&operation.operation_id, owner, &error.to_string())
                     .await
@@ -2200,6 +2244,12 @@ pub(crate) async fn deliver_preframed_suggestion(
 /// state and its canonical history to the journal's acknowledged finalization
 /// transaction. A queued result intentionally leaves the feedback pending;
 /// the materializer completes it after the structured consumer acknowledges.
+///
+/// A `Live` session whose launcher registered no structured-prompt consumer
+/// does **not** reject the answer: the pending request itself is the
+/// registered consumer, so the same finalization transaction commits it. Only
+/// an ambiguous transport (`uncertain`) or a genuinely lost reservation leaves
+/// the request unanswered.
 pub(crate) async fn deliver_feedback_response(
     session_store: Arc<dyn SessionStore>,
     controller: Option<Arc<dyn TaskController>>,
@@ -2902,6 +2952,61 @@ mod tests {
         }
     }
 
+    /// Models the window in which a session-bound request stops being pending
+    /// between its durable reservation and the transport result. The guarded
+    /// feedback-source acknowledgement must refuse it, so the answer keeps the
+    /// ordinary structured-prompt rejection.
+    struct WithdrawAtTransportController {
+        pool: sqlx::AnyPool,
+        feedback_id: i64,
+    }
+
+    #[async_trait]
+    impl TaskController for WithdrawAtTransportController {
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn send_prompt(
+            &self,
+            session_id: &str,
+            _message: &str,
+        ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+            // The product refuses to withdraw a reserved request, so this
+            // writes the state behind the store's back to exercise the guard.
+            sqlx::query("UPDATE feedback_requests SET status = 'withdrawn' WHERE id = ?")
+                .bind(self.feedback_id)
+                .execute(&self.pool)
+                .await
+                .expect("withdraw the reserved feedback row at the transport boundary");
+            Err(ah_core::structured_prompt::StructuredPromptDeliveryError::unavailable(session_id))
+        }
+    }
+
+    /// A transport whose outcome is unknown: it may or may not have produced a
+    /// new agent turn, so it is never known-not-delivered.
+    struct AmbiguousPromptController;
+
+    #[async_trait]
+    impl TaskController for AmbiguousPromptController {
+        async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn send_prompt(
+            &self,
+            session_id: &str,
+            _message: &str,
+        ) -> Result<(), ah_core::structured_prompt::StructuredPromptDeliveryError> {
+            Err(
+                ah_core::structured_prompt::StructuredPromptDeliveryError::Ambiguous {
+                    session_id: session_id.to_string(),
+                    detail: "acknowledgement was never observed".to_string(),
+                },
+            )
+        }
+    }
+
     #[derive(Default)]
     struct ExternalLifecycleRecorder {
         events: Mutex<Vec<(String, SessionEvent)>>,
@@ -3386,9 +3491,21 @@ mod tests {
         );
     }
 
+    /// A REST-launched session is a one-turn, non-interactive ACP launch, so it
+    /// never registers a structured-prompt consumer. Its feedback answer must
+    /// still reach `answered`: `specs/REST-Service/API.md` admits `409` on this
+    /// route only for a request that is already `answered`, `expired` or
+    /// `withdrawn`, and `specs/Agent-Feedback.md` has the asking agent blocking
+    /// on this very row ("Poll until `status != \"pending\"`"), so a rejection
+    /// that leaves it pending deadlocks the requester by construction.
+    ///
+    /// The pending request is the registered consumer of its own answer, and
+    /// `specs/Session-Lifecycle.md`'s ordering still holds: the row, the
+    /// canonical history and the durable operation finalize in one
+    /// transaction, and nothing is pushed to the recorder or the PTY.
     #[tokio::test]
-    async fn feedback_response_and_history_finalize_only_after_acknowledged_delivery() {
-        let log = FailureLog::new("feedback-response-atomic-delivery");
+    async fn live_feedback_answer_without_prompt_consumer_is_acknowledged_by_the_pending_request() {
+        let log = FailureLog::new("feedback-response-consumed-by-pending-request");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
         let pool = session_store.session_delivery_pool().expect("durable test pool");
         let tenant = TenantContext::default();
@@ -3427,47 +3544,16 @@ mod tests {
             .get_session_events(&session_id)
             .await
             .expect("read history before response");
-        let rejected = deliver_feedback_response(
+
+        let controller = Arc::new(DeliveryRecordingController::unavailable_prompt_consumer());
+        let delivered = deliver_feedback_response(
             session_store.clone(),
-            Some(Arc::new(
-                DeliveryRecordingController::unavailable_prompt_consumer(),
-            )),
+            Some(controller.clone()),
             FeedbackResponseRequest {
                 session_id: &session_id,
                 liveness_status: SessionStatus::Running,
                 message: "yes\n\nbecause",
                 response_event: original_event.clone(),
-                feedback_id: feedback.id.0,
-                response_json: r#"{"text":"yes"}"#.to_string(),
-                response_comment: Some("because".to_string()),
-                responder_user_id: Some("user-42".to_string()),
-            },
-        )
-        .await;
-        let after_rejection = FeedbackRequestStore::new(&pool, &tenant)
-            .get(FeedbackRequestId(feedback.id.0))
-            .await
-            .expect("read feedback after rejection")
-            .expect("feedback remains present");
-        let rejected_history = session_store
-            .get_session_events(&session_id)
-            .await
-            .expect("read history after rejection");
-
-        let retry_event = SessionEvent::log(
-            SessionLogLevel::Info,
-            "feedback_responded regenerated metadata".to_string(),
-            None,
-            999,
-        );
-        let delivered = deliver_feedback_response(
-            session_store.clone(),
-            Some(Arc::new(DeliveryRecordingController::default())),
-            FeedbackResponseRequest {
-                session_id: &session_id,
-                liveness_status: SessionStatus::Running,
-                message: "yes\n\nbecause",
-                response_event: retry_event,
                 feedback_id: feedback.id.0,
                 response_json: r#"{"text":"yes"}"#.to_string(),
                 response_comment: Some("because".to_string()),
@@ -3495,19 +3581,12 @@ mod tests {
             .await
             .expect("read finalized operation")
             .expect("operation exists");
+        let injected = controller.injected.lock().expect("injection records").clone();
         log.record(format!(
-            "rejected={rejected:?} after_rejection={after_rejection:?} \
-             rejected_history={rejected_history:?} delivered={delivered:?} \
-             finalized={finalized:?} final_history={final_history:?} operation={operation:?}"
+            "delivered={delivered:?} finalized={finalized:?} operation={operation:?} \
+             injected={injected:?} before={before:?} final_history={final_history:?}"
         ));
 
-        assert!(matches!(
-            rejected,
-            Err(ServerError::StructuredPromptUnavailable(_))
-        ));
-        assert_eq!(after_rejection.status, FeedbackStatus::Pending);
-        assert!(after_rejection.response.is_none());
-        assert_eq!(rejected_history, before);
         assert!(matches!(
             delivered,
             Ok(SessionDeliveryOutcome::PushedToLive)
@@ -3521,9 +3600,374 @@ mod tests {
             operation.events[0].payload,
             serde_json::to_string(&original_event).unwrap()
         );
+        assert_eq!(
+            final_history.len(),
+            before.len() + operation.events.len(),
+            "the acknowledged answer publishes exactly its durable events"
+        );
         assert!(
-            final_history.len() > before.len(),
-            "acknowledged feedback must publish durable history"
+            injected.is_empty(),
+            "a session without a structured consumer must receive no prompt: {injected:?}"
+        );
+    }
+
+    /// The retry half of the feedback-delivery contract, kept from the test
+    /// that used to pin the (spec-contradicting) rejection of a live answer.
+    ///
+    /// A status flip at the transport boundary is still a pre-transport
+    /// rejection under the feedback-source acknowledgement, because nothing
+    /// was ever offered to the transport. The exact retry must then adopt the
+    /// first caller's immutable durable payload rather than its own
+    /// regenerated wall-clock metadata.
+    #[tokio::test]
+    async fn rejected_feedback_answer_retry_adopts_the_original_durable_payload() {
+        let log = FailureLog::new("feedback-response-retry-adopts-original-payload");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let tenant = TenantContext::default();
+        let org_id = tenant.org_id().as_str().to_string();
+        let task_id = format!("feedback-retry-task-{}", uuid::Uuid::new_v4());
+        TaskStore::new(&pool, &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "feedback retry payload".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create feedback task");
+        let feedback = FeedbackRequestStore::new(&pool, &tenant)
+            .create(&CreateFeedbackRequestParams {
+                task_id,
+                feedback_type: FeedbackType::Question,
+                question: "Proceed?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await
+            .expect("create pending feedback");
+        let operation_id = stable_session_delivery_operation_id(
+            &org_id,
+            &session_id,
+            "feedback",
+            &feedback.id.0.to_string(),
+        );
+        let completion = SessionDeliveryCompletion::Feedback {
+            feedback_id: feedback.id.0,
+            response_json: r#"{"text":"yes"}"#.to_string(),
+            response_comment: Some("because".to_string()),
+            responder_user_id: Some("user-42".to_string()),
+        };
+        let feedback_inbox = |context_event: SessionEvent| {
+            RestSessionInbox::new(RestSessionInboxConfig {
+                session_store: session_store.clone(),
+                operation_id: operation_id.clone(),
+                org_id: org_id.clone(),
+                recording: RecordingLifecycleSink::new(),
+                context_events: vec![context_event],
+                history_actor: "user",
+                completion: completion.clone(),
+                idempotency_key: "feedback retry exact payload".to_string(),
+            })
+        };
+
+        let original_event = SessionEvent::log(
+            SessionLogLevel::Info,
+            "feedback_responded original".to_string(),
+            None,
+            100,
+        );
+        let inbox = feedback_inbox(original_event.clone());
+        inbox
+            .enqueue(&session_id, "yes\n\nbecause")
+            .await
+            .expect("durably enqueue and claim the live answer");
+        let mut stopped = session_store
+            .get_session(&session_id)
+            .await
+            .expect("read live session")
+            .expect("live session exists");
+        stopped.session.status = SessionStatus::Stopped;
+        session_store
+            .update_session(&session_id, &stopped)
+            .await
+            .expect("stop the session before the transport check");
+        let before = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history before the rejected attempt");
+        let rejecting_controller =
+            Arc::new(DeliveryRecordingController::unavailable_prompt_consumer());
+        let rejected = LiveAgentBridge::new(&session_id, rejecting_controller.clone(), true, false)
+            .with_session_store(session_store.clone())
+            .with_durable_inbox(inbox.clone())
+            .send_input(AgentInput::Prompt("yes\n\nbecause".to_string()))
+            .await;
+        let after_rejection = FeedbackRequestStore::new(&pool, &tenant)
+            .get(FeedbackRequestId(feedback.id.0))
+            .await
+            .expect("read feedback after rejection")
+            .expect("feedback remains present");
+        let rejected_operation = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read rejected operation")
+            .expect("operation exists");
+        let rejected_history = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history after rejection");
+
+        let mut running = stopped;
+        running.session.status = SessionStatus::Running;
+        session_store
+            .update_session(&session_id, &running)
+            .await
+            .expect("restore the live session for the retry");
+        let retry_event = SessionEvent::log(
+            SessionLogLevel::Info,
+            "feedback_responded regenerated metadata".to_string(),
+            None,
+            999,
+        );
+        let retry_inbox = feedback_inbox(retry_event);
+        retry_inbox
+            .enqueue(&session_id, "yes\n\nbecause")
+            .await
+            .expect("re-arm the known-not-delivered operation");
+        let controller = Arc::new(DeliveryRecordingController::default());
+        let delivered = LiveAgentBridge::new(&session_id, controller.clone(), true, true)
+            .with_session_store(session_store.clone())
+            .with_durable_inbox(retry_inbox.clone())
+            .send_input(AgentInput::Prompt("yes\n\nbecause".to_string()))
+            .await;
+        let newly_finalized = retry_inbox.finalize().await;
+        let finalized = FeedbackRequestStore::new(&pool, &tenant)
+            .get(FeedbackRequestId(feedback.id.0))
+            .await
+            .expect("read finalized feedback")
+            .expect("feedback remains present");
+        let operation = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read finalized operation")
+            .expect("operation exists");
+        log.record(format!(
+            "rejected={rejected:?} after_rejection={after_rejection:?} \
+             rejected_operation={rejected_operation:?} rejected_history={rejected_history:?} \
+             before={before:?} delivered={delivered:?} newly_finalized={newly_finalized:?} \
+             finalized={finalized:?} operation={operation:?}"
+        ));
+
+        assert!(matches!(rejected, Err(RunningAgentError::NotRunning(_))));
+        assert_eq!(rejected_operation.state, SessionDeliveryState::Rejected);
+        assert_eq!(after_rejection.status, FeedbackStatus::Pending);
+        assert!(after_rejection.response.is_none());
+        assert_eq!(rejected_history, before);
+        assert!(
+            rejecting_controller.injected.lock().expect("injection records").is_empty(),
+            "a pre-transport rejection must not reach the transport"
+        );
+
+        assert!(delivered.is_ok(), "the exact retry delivers: {delivered:?}");
+        assert!(newly_finalized.expect("finalize the retried answer"));
+        assert_eq!(finalized.status, FeedbackStatus::Answered);
+        assert_eq!(operation.state, SessionDeliveryState::Delivered);
+        assert_eq!(
+            operation.events[0].payload,
+            serde_json::to_string(&original_event).unwrap(),
+            "an exact retry must adopt the first caller's immutable durable payload"
+        );
+    }
+
+    /// The feedback-source acknowledgement is reserved for a request that is
+    /// still pending. If it stops being pending between the enqueue
+    /// reservation and the transport result, the answer keeps the ordinary
+    /// rejection and publishes no history.
+    #[tokio::test]
+    async fn feedback_source_ack_is_not_used_when_the_request_is_no_longer_pending() {
+        let log = FailureLog::new("feedback-source-ack-requires-pending-request");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let tenant = TenantContext::default();
+        let task_id = format!("feedback-withdrawn-task-{}", uuid::Uuid::new_v4());
+        TaskStore::new(&pool, &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "withdrawn during transport".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create feedback task");
+        let feedback = FeedbackRequestStore::new(&pool, &tenant)
+            .create(&CreateFeedbackRequestParams {
+                task_id,
+                feedback_type: FeedbackType::Question,
+                question: "Proceed?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await
+            .expect("create pending feedback");
+        let before = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history before response");
+
+        let rejected = deliver_feedback_response(
+            session_store.clone(),
+            Some(Arc::new(WithdrawAtTransportController {
+                pool: pool.clone(),
+                feedback_id: feedback.id.0,
+            })),
+            FeedbackResponseRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message: "yes",
+                response_event: SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "feedback_responded withdrawn".to_string(),
+                    None,
+                    100,
+                ),
+                feedback_id: feedback.id.0,
+                response_json: r#"{"text":"yes"}"#.to_string(),
+                response_comment: None,
+                responder_user_id: None,
+            },
+        )
+        .await;
+        let operation_id = stable_session_delivery_operation_id(
+            tenant.org_id().as_str(),
+            &session_id,
+            "feedback",
+            &feedback.id.0.to_string(),
+        );
+        let operation = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read rejected operation")
+            .expect("operation exists");
+        let after = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history after rejection");
+        log.record(format!(
+            "rejected={rejected:?} operation={operation:?} before={before:?} after={after:?}"
+        ));
+
+        assert!(matches!(
+            rejected,
+            Err(ServerError::StructuredPromptUnavailable(_))
+        ));
+        assert_eq!(operation.state, SessionDeliveryState::Rejected);
+        assert_eq!(
+            after, before,
+            "a refused feedback-source acknowledgement must not publish history"
+        );
+    }
+
+    /// An ambiguous transport outcome is never known-not-delivered, so it is
+    /// quarantined for explicit reconciliation instead of being consumed by
+    /// the pending request.
+    #[tokio::test]
+    async fn ambiguous_feedback_transport_stays_uncertain_and_pending() {
+        let log = FailureLog::new("feedback-ambiguous-transport-stays-uncertain");
+        let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let pool = session_store.session_delivery_pool().expect("durable test pool");
+        let tenant = TenantContext::default();
+        let task_id = format!("feedback-ambiguous-task-{}", uuid::Uuid::new_v4());
+        TaskStore::new(&pool, &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "ambiguous feedback transport".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create feedback task");
+        let feedback = FeedbackRequestStore::new(&pool, &tenant)
+            .create(&CreateFeedbackRequestParams {
+                task_id,
+                feedback_type: FeedbackType::Question,
+                question: "Proceed?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await
+            .expect("create pending feedback");
+        let before = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history before response");
+
+        let uncertain = deliver_feedback_response(
+            session_store.clone(),
+            Some(Arc::new(AmbiguousPromptController)),
+            FeedbackResponseRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message: "yes",
+                response_event: SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "feedback_responded ambiguous".to_string(),
+                    None,
+                    100,
+                ),
+                feedback_id: feedback.id.0,
+                response_json: r#"{"text":"yes"}"#.to_string(),
+                response_comment: None,
+                responder_user_id: None,
+            },
+        )
+        .await;
+        let operation_id = stable_session_delivery_operation_id(
+            tenant.org_id().as_str(),
+            &session_id,
+            "feedback",
+            &feedback.id.0.to_string(),
+        );
+        let operation = SessionDeliveryStore::new(&pool)
+            .get(&operation_id)
+            .await
+            .expect("read quarantined operation")
+            .expect("operation exists");
+        let stored = FeedbackRequestStore::new(&pool, &tenant)
+            .get(FeedbackRequestId(feedback.id.0))
+            .await
+            .expect("read feedback after ambiguity")
+            .expect("feedback remains present");
+        let after = session_store
+            .get_session_events(&session_id)
+            .await
+            .expect("read history after ambiguity");
+        log.record(format!(
+            "uncertain={uncertain:?} operation={operation:?} stored={stored:?} \
+             before={before:?} after={after:?}"
+        ));
+
+        assert!(uncertain.is_err(), "an ambiguous send is not a success");
+        assert_eq!(operation.state, SessionDeliveryState::Uncertain);
+        assert_eq!(stored.status, FeedbackStatus::Pending);
+        assert_eq!(
+            after, before,
+            "an ambiguous outcome must not publish history"
         );
     }
 

@@ -11,7 +11,11 @@
 //! * `in_flight` means the side effect may have started, so an expired lease is
 //!   quarantined as `uncertain`, never blindly retried;
 //! * `acknowledged` means the structured consumer accepted the stable operation
-//!   id; finalization can be retried without repeating transport;
+//!   id; finalization can be retried without repeating transport.  The single
+//!   non-transport route into this state is
+//!   [`SessionDeliveryStore::mark_acknowledged_by_feedback_source`], where the
+//!   pending feedback request waiting for the answer is the registered
+//!   consumer;
 //! * `delivered` is committed in the same transaction as canonical history and
 //!   any suggestion/feedback terminal state.
 //!
@@ -1413,6 +1417,76 @@ impl<'a> SessionDeliveryStore<'a> {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Acknowledge a session-bound feedback answer through the pending
+    /// feedback request that is itself waiting for it.
+    ///
+    /// This is the **only** acknowledgement in this journal that is not a
+    /// downstream transport acknowledgement, and the guard below is the whole
+    /// safety argument for it. A pending session-bound feedback request is an
+    /// explicitly registered consumer of exactly one answer: it was created
+    /// with this session id, it reserved this operation at enqueue, and
+    /// [`Self::finalize`] commits the answer, the canonical history and the
+    /// terminal operation state in a single transaction. No recorder, PTY or
+    /// other unregistered endpoint can reach this path, because the operation
+    /// may only leave `in_flight` when *this* claim owner holds a `feedback`
+    /// operation whose reserved request is still `pending`, lives in the same
+    /// organization and is bound to the same session.
+    ///
+    /// Returns `false` without changing anything when that exact one-row match
+    /// does not hold; the caller then records the ordinary transport
+    /// rejection. A missing operation is `false` rather than an error for the
+    /// same reason.
+    pub async fn mark_acknowledged_by_feedback_source(
+        &self,
+        operation_id: &str,
+        owner: &str,
+        feedback_id: i64,
+    ) -> SessionDeliveryStoreResult<bool> {
+        let mut tx = self.begin_operation().await?;
+        if !Self::lock_operation(&mut tx, operation_id).await? {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+        let now = db_now_conn(tx.as_mut()).await?;
+        // `feedback_requests.org_id` is a UUID on PostgreSQL and the journal
+        // keeps the same organization as text, so the correlation is cast the
+        // same way `finalize` casts its own bound organization id.
+        let org_match = if conn_is_postgres(tx.as_mut()) {
+            "fr.org_id = CAST(target.org_id AS UUID)"
+        } else {
+            "fr.org_id = target.org_id"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE session_delivery_operations AS target \
+                 SET state = 'acknowledged', transport_acked_at = ?, claim_owner = NULL, \
+                     claim_deadline = NULL, last_error = NULL, updated_at = ? \
+                 WHERE target.operation_id = ? AND target.state = 'in_flight' \
+                   AND target.claim_owner = ? AND target.source_kind = 'feedback' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM feedback_requests fr \
+                        WHERE fr.id = ? AND {org_match} \
+                          AND fr.status = 'pending' \
+                          AND fr.delivery_operation_id = target.operation_id \
+                          AND fr.session_id = target.session_id \
+                   )"
+            ),
+        );
+        let acknowledged = sqlx::query(&sql)
+            .bind(&now)
+            .bind(&now)
+            .bind(operation_id)
+            .bind(owner)
+            .bind(feedback_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(acknowledged)
     }
 
     /// An explicit consumer rejection is known-not-delivered and remains
@@ -3297,6 +3371,356 @@ mod tests {
         assert_eq!(feedback_after.state, SessionDeliveryState::Uncertain);
     }
 
+    /// Create one pending question bound to `session_id`.
+    async fn seed_pending_feedback(pool: &AnyPool, task_id: &str, session_id: &str) -> i64 {
+        FeedbackRequestStore::new(pool, &TenantContext::default())
+            .create(&CreateFeedbackRequestParams {
+                task_id: task_id.to_string(),
+                feedback_type: FeedbackType::Question,
+                question: "Proceed?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.to_string()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await
+            .expect("create guard feedback")
+            .id
+            .0
+    }
+
+    /// Rewrite one column of a feedback row directly.
+    ///
+    /// The product deliberately refuses to withdraw, expire, update, or delete
+    /// a request that a delivery operation has reserved, so the only way to
+    /// build the states this guard must refuse is to write them behind the
+    /// store's back.
+    async fn force_feedback_column(pool: &AnyPool, feedback_id: i64, column: &str, value: &str) {
+        let sql = portable(
+            pool,
+            &format!("UPDATE feedback_requests SET {column} = ? WHERE id = ?"),
+        )
+        .await
+        .expect("prepare feedback fixture update");
+        let affected = sqlx::query(&sql)
+            .bind(value)
+            .bind(feedback_id)
+            .execute(pool)
+            .await
+            .expect("rewrite feedback fixture column")
+            .rows_affected();
+        assert_eq!(affected, 1, "feedback fixture column {column} must exist");
+    }
+
+    /// `mark_acknowledged_by_feedback_source` is the journal's only
+    /// non-transport acknowledgement, so its guard *is* the safety argument.
+    /// It must admit exactly one row: this claim owner's in-flight `feedback`
+    /// operation whose reserved request is still pending, in the same
+    /// organization and bound to the same session. Everything else keeps the
+    /// ordinary rejection, and the admitted case finalizes atomically.
+    async fn exercise_feedback_source_acknowledgement_guard(
+        pool: &AnyPool,
+        log: &mut FailureLog,
+        suffix: &str,
+    ) {
+        let tenant = TenantContext::default();
+        let org_id = tenant.org_id().as_str().to_string();
+        let task_id = format!("feedback-guard-task-{suffix}-{}", uuid::Uuid::new_v4());
+        TaskStore::new(pool, &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "feedback source acknowledgement guard".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create guard task");
+        // Ordering admits only one unresolved operation per session at the
+        // transport boundary, so every operation below owns its own session.
+        let session_id = format!("feedback-guard-session-{suffix}-{}", uuid::Uuid::new_v4());
+        let claimed_session_id = format!(
+            "feedback-guard-claimed-session-{suffix}-{}",
+            uuid::Uuid::new_v4()
+        );
+        let direct_session_id = format!(
+            "feedback-guard-direct-session-{suffix}-{}",
+            uuid::Uuid::new_v4()
+        );
+        let suggestion_session_id = format!(
+            "feedback-guard-suggestion-session-{suffix}-{}",
+            uuid::Uuid::new_v4()
+        );
+        let other_session_id = format!(
+            "feedback-guard-other-session-{suffix}-{}",
+            uuid::Uuid::new_v4()
+        );
+        for session in [
+            &session_id,
+            &claimed_session_id,
+            &direct_session_id,
+            &suggestion_session_id,
+            &other_session_id,
+        ] {
+            seed_session(pool, session, "running").await;
+        }
+
+        let guarded_id = seed_pending_feedback(pool, &task_id, &session_id).await;
+        let claimed_id = seed_pending_feedback(pool, &task_id, &claimed_session_id).await;
+
+        let store = SessionDeliveryStore::new(pool);
+        let owner = format!("feedback-guard-owner-{suffix}");
+        let feedback_delivery = |session: &str, feedback_id: i64| NewSessionDelivery {
+            operation_id: stable_session_delivery_operation_id(
+                &org_id,
+                session,
+                "feedback",
+                &feedback_id.to_string(),
+            ),
+            session_id: session.to_string(),
+            org_id: org_id.clone(),
+            message: "yes".to_string(),
+            idempotency_key: format!("feedback:{feedback_id}:yes"),
+            events: vec![SessionDeliveryEvent {
+                kind: "log".to_string(),
+                payload: "{}".to_string(),
+            }],
+            completion: SessionDeliveryCompletion::Feedback {
+                feedback_id,
+                response_json: "\"yes\"".to_string(),
+                response_comment: None,
+                responder_user_id: None,
+            },
+        };
+
+        // The operation under test: in-flight, owned, reserving a pending
+        // request bound to this session.
+        let guarded = feedback_delivery(&session_id, guarded_id);
+        store.enqueue(&guarded).await.expect("reserve guarded feedback operation");
+        assert!(matches!(
+            store.claim(&guarded.operation_id, &owner, 30).await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+        store
+            .mark_in_flight(&guarded.operation_id, &owner)
+            .await
+            .expect("enter the transport boundary");
+
+        // Claimed but not yet in flight: no transport was attempted, so the
+        // pre-send rejection path owns it.
+        let claimed = feedback_delivery(&claimed_session_id, claimed_id);
+        store.enqueue(&claimed).await.expect("reserve claimed feedback operation");
+        assert!(matches!(
+            store.claim(&claimed.operation_id, &owner, 30).await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+
+        // A direct follow-up prompt is never a feedback answer.
+        let direct_operation_id =
+            format!("feedback-guard-direct-{suffix}-{}", uuid::Uuid::new_v4());
+        let direct = direct_delivery(&direct_operation_id, &direct_session_id);
+        store.enqueue(&direct).await.expect("reserve direct operation");
+        assert!(matches!(
+            store.claim(&direct_operation_id, &owner, 30).await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+        store
+            .mark_in_flight(&direct_operation_id, &owner)
+            .await
+            .expect("mark direct operation in flight");
+
+        // Nor is a moderated suggestion.
+        let suggestion_id = format!(
+            "feedback-guard-suggestion-{suffix}-{}",
+            uuid::Uuid::new_v4()
+        );
+        SessionSuggestionStore::new(pool)
+            .create(&NewSessionSuggestion {
+                id: suggestion_id.clone(),
+                session_id: suggestion_session_id.clone(),
+                org_id: org_id.clone(),
+                grant_id: None,
+                suggester_id: "reviewer".to_string(),
+                suggester_kind: "collaborator".to_string(),
+                suggester_display: "Reviewer".to_string(),
+                suggester_trust: "trusted".to_string(),
+                category: None,
+                body: "original proposal".to_string(),
+                hold_reason: Some("manual approval".to_string()),
+                correlated_notification_id: None,
+                created_at: 1,
+            })
+            .await
+            .expect("create guard suggestion");
+        let suggestion_operation_id = stable_session_delivery_operation_id(
+            &org_id,
+            &suggestion_session_id,
+            "suggestion",
+            &suggestion_id,
+        );
+        store
+            .enqueue(&NewSessionDelivery {
+                operation_id: suggestion_operation_id.clone(),
+                session_id: suggestion_session_id.clone(),
+                org_id: org_id.clone(),
+                message: "approved proposal".to_string(),
+                idempotency_key: "suggestion:approved proposal".to_string(),
+                events: vec![SessionDeliveryEvent {
+                    kind: "log".to_string(),
+                    payload: "{}".to_string(),
+                }],
+                completion: SessionDeliveryCompletion::Suggestion {
+                    suggestion_id: suggestion_id.clone(),
+                    decided_by: "owner".to_string(),
+                    edited_body: Some("approved proposal".to_string()),
+                    decided_at: 2,
+                    audit_events: approval_audits("owner", "reviewer"),
+                },
+            })
+            .await
+            .expect("reserve suggestion operation");
+        assert!(matches!(
+            store.claim(&suggestion_operation_id, &owner, 30).await,
+            Ok(SessionDeliveryClaim::Send(_))
+        ));
+        store
+            .mark_in_flight(&suggestion_operation_id, &owner)
+            .await
+            .expect("mark suggestion operation in flight");
+
+        let acknowledge = |operation_id: String, owner: String, feedback_id: i64| async move {
+            SessionDeliveryStore::new(pool)
+                .mark_acknowledged_by_feedback_source(&operation_id, &owner, feedback_id)
+                .await
+                .expect("evaluate the feedback source acknowledgement guard")
+        };
+
+        let foreign_owner = acknowledge(
+            guarded.operation_id.clone(),
+            format!("{owner}-impostor"),
+            guarded_id,
+        )
+        .await;
+        let missing_operation = acknowledge(
+            format!("feedback-guard-absent-{}", uuid::Uuid::new_v4()),
+            owner.clone(),
+            guarded_id,
+        )
+        .await;
+        let claimed_state =
+            acknowledge(claimed.operation_id.clone(), owner.clone(), claimed_id).await;
+        let direct_source =
+            acknowledge(direct_operation_id.clone(), owner.clone(), guarded_id).await;
+        let suggestion_source =
+            acknowledge(suggestion_operation_id.clone(), owner.clone(), guarded_id).await;
+        let other_request =
+            acknowledge(guarded.operation_id.clone(), owner.clone(), claimed_id).await;
+
+        force_feedback_column(pool, guarded_id, "status", "withdrawn").await;
+        let withdrawn_request =
+            acknowledge(guarded.operation_id.clone(), owner.clone(), guarded_id).await;
+        force_feedback_column(pool, guarded_id, "status", "answered").await;
+        let answered_request =
+            acknowledge(guarded.operation_id.clone(), owner.clone(), guarded_id).await;
+        force_feedback_column(pool, guarded_id, "status", "pending").await;
+
+        force_feedback_column(
+            pool,
+            guarded_id,
+            "delivery_operation_id",
+            &format!("feedback-guard-foreign-{}", uuid::Uuid::new_v4()),
+        )
+        .await;
+        let foreign_reservation =
+            acknowledge(guarded.operation_id.clone(), owner.clone(), guarded_id).await;
+        force_feedback_column(
+            pool,
+            guarded_id,
+            "delivery_operation_id",
+            &guarded.operation_id,
+        )
+        .await;
+
+        force_feedback_column(pool, guarded_id, "session_id", &other_session_id).await;
+        let other_session =
+            acknowledge(guarded.operation_id.clone(), owner.clone(), guarded_id).await;
+        force_feedback_column(pool, guarded_id, "session_id", &session_id).await;
+
+        let refused = store.get(&guarded.operation_id).await.expect("read refused operation");
+        let admitted = acknowledge(guarded.operation_id.clone(), owner.clone(), guarded_id).await;
+        let acknowledged =
+            store.get(&guarded.operation_id).await.expect("read acknowledged operation");
+        let replayed = acknowledge(guarded.operation_id.clone(), owner.clone(), guarded_id).await;
+        let finalized = store
+            .finalize(&guarded.operation_id)
+            .await
+            .expect("finalize the feedback-source acknowledgement");
+        let answered = FeedbackRequestStore::new(pool, &tenant)
+            .get(crate::FeedbackRequestId(guarded_id))
+            .await
+            .expect("read finalized guard feedback")
+            .expect("guard feedback exists");
+        log.record(format!(
+            "feedback_source_guard foreign_owner={foreign_owner} \
+             missing_operation={missing_operation} claimed_state={claimed_state} \
+             direct_source={direct_source} suggestion_source={suggestion_source} \
+             other_request={other_request} withdrawn_request={withdrawn_request} \
+             answered_request={answered_request} foreign_reservation={foreign_reservation} \
+             other_session={other_session} refused={refused:?} admitted={admitted} \
+             acknowledged={acknowledged:?} replayed={replayed} finalized={finalized:?} \
+             answered_feedback={answered:?}"
+        ));
+
+        for (case, admitted) in [
+            ("a foreign claim owner", foreign_owner),
+            ("an absent operation", missing_operation),
+            ("a pre-transport claimed operation", claimed_state),
+            ("a direct follow-up prompt", direct_source),
+            ("a moderated suggestion", suggestion_source),
+            ("a different pending request", other_request),
+            ("a withdrawn request", withdrawn_request),
+            ("an already answered request", answered_request),
+            ("a foreign reservation", foreign_reservation),
+            ("a request bound to another session", other_session),
+        ] {
+            assert!(
+                !admitted,
+                "{case} must not acknowledge a delivery operation"
+            );
+        }
+        assert_eq!(
+            refused.expect("refused operation exists").state,
+            SessionDeliveryState::InFlight,
+            "a refused guard leaves the operation for the ordinary rejection"
+        );
+        assert!(
+            admitted,
+            "the pending request reserved by this in-flight operation is its own consumer"
+        );
+        let acknowledged = acknowledged.expect("acknowledged operation exists");
+        assert_eq!(acknowledged.state, SessionDeliveryState::Acknowledged);
+        assert!(acknowledged.transport_acked_at.is_some());
+        assert!(acknowledged.claim_owner.is_none());
+        assert!(acknowledged.claim_deadline.is_none());
+        assert!(
+            !replayed,
+            "the guard is not re-entrant once the operation has left in_flight"
+        );
+        assert!(finalized.newly_finalized);
+        assert_eq!(
+            finalized.operation.state,
+            SessionDeliveryState::Delivered,
+            "the row, its history, and the operation finalize together"
+        );
+        assert_eq!(answered.status, crate::FeedbackStatus::Answered);
+        assert_eq!(
+            answered.response,
+            Some(serde_json::Value::String("yes".to_string()))
+        );
+    }
+
     async fn exercise_sqlite_approval_audit_failure_is_atomic(
         pool: &AnyPool,
         log: &mut FailureLog,
@@ -3458,6 +3882,7 @@ mod tests {
         exercise_atomic_live_claim_ordering(db.pool(), &mut log, "sqlite").await;
         exercise_atomic_source_finalization(db.pool(), &mut log, "sqlite").await;
         exercise_source_projection_recovers_expired_lease(db.pool(), &mut log, "sqlite").await;
+        exercise_feedback_source_acknowledgement_guard(db.pool(), &mut log, "sqlite").await;
     }
 
     #[tokio::test]
@@ -3474,6 +3899,7 @@ mod tests {
         exercise_atomic_live_claim_ordering(db.pool(), &mut log, "postgres").await;
         exercise_atomic_source_finalization(db.pool(), &mut log, "postgres").await;
         exercise_source_projection_recovers_expired_lease(db.pool(), &mut log, "postgres").await;
+        exercise_feedback_source_acknowledgement_guard(db.pool(), &mut log, "postgres").await;
     }
 
     #[tokio::test]
