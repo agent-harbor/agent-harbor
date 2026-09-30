@@ -1579,8 +1579,15 @@ post-create = "..."    # runs INSIDE the new branch (cwd = exec_path), AFTER all
 
 Each key accepts either a single string (run via the shell) or an array of
 strings (run as an argv vector without shell interpretation). Hooks receive the
-branch context via environment variables: `AH_BRANCH_ID`, `AH_BRANCH_EXEC_PATH`,
-`AH_BRANCH_PROVIDER`, and `AH_BRANCH_TASK_ID` (when `--task-id` was given).
+same [branch context](Composable-Branch-Agent-Workflow.md#commands) that
+`ah branch exec` exports: `AH_BRANCH_ID`, `AH_BRANCH_PATH` and
+`AH_SNAPSHOT_PROVIDER` are the canonical names, with `AH_BRANCH_EXEC_PATH` and
+`AH_BRANCH_PROVIDER` as legacy aliases of the first two facts, plus
+`AH_BRANCH_TASK_ID` when `--task-id` was given. `pre-create` runs before a
+working copy exists, so both path variables are unset for it; `AH_SNAPSHOT_PROVIDER`
+is likewise unset whenever the branch has no snapshot provider, because the value
+`none` would switch snapshotting off rather than say "unknown". Read the canonical
+names and fall back to the aliases.
 
 Flag / ENV mapping:
 

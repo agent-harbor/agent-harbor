@@ -46,9 +46,22 @@ ah branch delete <BRANCH>           # delete a branch
 **Branch context:** When inside a branch, the following environment is set:
 
 - `AH_BRANCH_ID` — the branch identifier
-- `AH_BRANCH_PATH` — absolute path to the branch root
-- `AH_SNAPSHOT_PROVIDER` — the provider that created this branch (git, zfs, btrfs, agentharborfs)
+- `AH_BRANCH_PATH` — absolute path to the branch root, i.e. where the branch's
+  working copy is **visible** to this command
+- `AH_SNAPSHOT_PROVIDER` — the provider that created this branch (git, zfs,
+  btrfs, agentharborfs). It is **omitted** when the branch has no such provider
+  (an in-place branch, or a branch created with snapshots disabled), because the
+  value `none` would switch snapshotting off rather than say "unknown"
 - CWD is set to the branch path
+
+Three further variables are exported for compatibility and should be read only as
+fallbacks: `AH_BRANCH_EXEC_PATH` (where the **provider** created the working
+copy — equal to `AH_BRANCH_PATH` unless the branch view is bound over the source
+path, in which case a snapshot of the branch must resolve this path),
+`AH_BRANCH_PROVIDER` (the raw provider name, including `pending` and `none`), and
+`AH_BRANCH_TASK_ID` (the git task branch, when one was created).
+`AH_SNAPSHOT_CLEANUP_TOKEN` is **removed**: it names whichever workspace an outer
+launcher prepared, not this branch.
 
 ### `ah claude`, `ah codex`, `ah goose`, `ah opencode`, etc
 
@@ -91,11 +104,30 @@ ah branch exec my-feature -- ah claude "Implement login"
 
 This:
 
-1. Resolves the branch path
-2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER`
-3. Sets CWD to the branch path
-4. Executes the command
-5. Returns the command's exit code
+1. Resolves `<BRANCH>` against this host's branches — its id first, then the
+   `--name` it was created with. A handle that names no enterable working copy
+   fails with exit 1, saying which case it is: unknown, ambiguous, deleted,
+   reclaimed, being deleted, recorded without a path, a working copy that is not
+   there, or a branch isolated by process interposition (which a plain launcher
+   cannot enter).
+2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER` (plus the
+   compatibility aliases above)
+3. Sets CWD to the branch path. When the branch's working copy is a CoW clone
+   elsewhere, Linux builds a path-preserving view first — the clone is
+   bind-mounted over the original repository path in a private mount namespace —
+   so the branch path **is** the repository's usual path and absolute paths stay
+   valid. See
+   [`ah branch exec` in the CLI spec](CLI/snapshot.md#ah-branch-exec) for the
+   cases where that is not possible.
+4. Executes the command directly — no shell is involved, so use `-- sh -c '…'`
+   for shell syntax
+5. Returns the command's exit code, unchanged; a signal death is propagated as a
+   signal death, and a command that could not be started yields `127` (not found)
+   or `126` (not executable), as `sh` does
+
+`ah branch enter` is the same with the command defaulting to `$SHELL`, and its
+exit status is the shell's. Both are **local**: they enter branches created on
+this host, and `--remote-server` is not implemented for them.
 
 ## Planning Entry Point: `ah plan`
 
