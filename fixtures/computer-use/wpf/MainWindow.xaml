@@ -10,8 +10,33 @@
         Title="Agent Harbor Test Fixture"
         Width="480" Height="360">
 
+    <!--
+      Ctrl+S.  This used to read `Command="{Binding SaveCommand}"`, against a
+      window that has no DataContext and a code-behind that has no
+      SaveCommand: the binding resolved to null, WPF swallowed it as a binding
+      failure, and the shortcut did nothing.  M4.a's
+      e2e_windows_current_user_form_fill_and_shortcut drives Ctrl+S through
+      the production input path and then reads the status back, so the
+      shortcut has to be real behaviour.
+
+      Routed commands rather than a re-introduced binding, for two reasons.
+      A `CommandBinding` needs no DataContext, no ICommand implementation and
+      no view model — the fixture stays a form, not an MVVM sample.  And
+      `ApplicationCommands.Save` is a *framework* command: any production
+      input path that reaches the window (SendInput, UIA, an accelerator
+      table) executes it the same way.
+
+      The `KeyBinding` is redundant with the gesture WPF already registers for
+      ApplicationCommands.Save, and is kept anyway so the fixture states its
+      own shortcut instead of silently depending on that default — the same
+      reasoning as the AppKit fixture's explicit activation policy.
+    -->
+    <Window.CommandBindings>
+        <CommandBinding Command="ApplicationCommands.Save" Executed="SaveCommand_Executed" />
+    </Window.CommandBindings>
+
     <Window.InputBindings>
-        <KeyBinding Key="S" Modifiers="Control" Command="{Binding SaveCommand}" />
+        <KeyBinding Key="S" Modifiers="Control" Command="ApplicationCommands.Save" />
     </Window.InputBindings>
 
     <StackPanel Margin="24">
@@ -41,9 +66,18 @@
             </StackPanel>
         </GroupBox>
 
+        <!--
+          The status label.  Its AutomationProperties.Name used to be the
+          constant "Status", which no reader can reconcile with
+          golden-contract.json's `{ "role": "label", "name": "Status: Ready" }`
+          — and the contract is the frozen cross-platform expectation, so the
+          fixture is what has to move.  The name is therefore set in
+          code-behind, tracking the displayed text, exactly as the AppKit
+          fixture's `setStatusText:` does.  No name is declared here so there
+          is one place that owns it.
+        -->
         <TextBlock Name="StatusText"
                    Text="Status: Ready"
-                   AutomationProperties.Name="Status"
                    Margin="0,16,0,0"
                    FontWeight="Bold" />
     </StackPanel>

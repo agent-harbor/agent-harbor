@@ -7276,6 +7276,14 @@ computer-use-smoke:
 computer-use-fixtures-smoke:
     tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh
 
+# Build the WPF computer-use fixture (Windows only).
+#
+# `dotnet` comes from the Reprobuild dev environment that `windows-shell`
+# activates, which is why this recipe is one line: the toolchain is declared in
+# `repro.nim` (`dotnet-sdk >=10`), not installed by this recipe.
+computer-use-wpf-fixture-build:
+    scripts/build-computer-use-wpf-fixture.sh
+
 # Smoke test: verify the Appium Mac2 driver is Nix-pinned and loads without network access
 computer-use-macos-appium-mac2:
     tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh
