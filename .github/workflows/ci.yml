@@ -862,25 +862,14 @@ jobs:
             ide-plugins/vscode/test-results/wdio/
           if-no-files-found: ignore
 
-  # --------------------------------------------------------------------------
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch"). Whether the Windows jobs below run
-  # GitHub-hosted or self-hosted is decided by the org/repo Actions variable
-  # `CI_RUNNER_MODE`, not by this file: `github-hosted` -> `preferred`,
-  # `self-hosted` (or anything unrecognized, or no signal on this internal
-  # repo) -> the `fallback` capability-label array. Linux and macOS jobs already
-  # target self-hosted capability labels directly.
-  # --------------------------------------------------------------------------
-  choose-windows-runner:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: windows-latest
-      fallback: '["self-hosted","windows","x64"]'
-
+  # Runner-mode switch, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+  # any other value resolves to the self-hosted labels (fail-safe). No
+  # preflight job, so a saturated fleet does not queue a job twice.
   build-electron-windows:
     name: Build Electron Windows packages
-    needs: [choose-windows-runner]
-    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
     timeout-minutes: 120
 
@@ -1080,8 +1069,7 @@ jobs:
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
-    needs: [choose-windows-runner]
-    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
     continue-on-error: true

@@ -487,39 +487,18 @@ jobs:
           message: ${{ steps.pr-comment.outputs.body }}
 
   # ============================================================================
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch"): the org/repo variable
-  # `CI_RUNNER_MODE` decides whether the distro jobs below run GitHub-hosted
-  # (`preferred`) or on the self-hosted `fallback` labels. One call per label
-  # set, because the distro tests need a Docker daemon and the matrix generator
-  # does not.
-  # ============================================================================
-  choose-runner:
-    if: github.event_name != 'push'
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      fallback: '["self-hosted","linux","x64"]'
-
-  choose-docker-runner:
-    if: github.event_name != 'push'
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      # `nixos`: docker-test.sh drives a Docker daemon, which only the
-      # persistent NixOS hosts carry today (ephemeral GPU-host images lack it);
-      # drop it once the ephemeral images ship Docker again.
-      fallback: '["self-hosted","linux","x64","nixos"]'
-
-  # ============================================================================
   # Job 4: Generate the distro test matrix
   # ============================================================================
+  # Runner-mode switch, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+  # any other value resolves to the self-hosted labels (fail-safe). No
+  # preflight job, so a saturated fleet does not queue a job twice.
   generate-test-matrix:
     if: github.event_name != 'push'
     needs:
       - build-install-script
-      - choose-runner
-    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
@@ -548,8 +527,10 @@ jobs:
     needs:
       - generate-test-matrix
       - build-install-script
-      - choose-docker-runner
-    runs-on: ${{ fromJson(needs.choose-docker-runner.outputs.runs_on) }}
+    # `nixos`: docker-test.sh drives a Docker daemon, which only the
+    # persistent NixOS hosts carry today (ephemeral GPU-host images lack it);
+    # drop it once the ephemeral images ship Docker again.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","nixos"]') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}

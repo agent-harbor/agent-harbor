@@ -499,7 +499,6 @@ def validate(workflow_text: str, reusable_text: str) -> None:
             "deploy-webui-storybook",
             "deploy-website",
             "record-production-webui-deployment-evidence",
-            "choose-runner",
             "comment-deployments",
         },
         "unexpected job added to deployment workflow",
@@ -1008,34 +1007,22 @@ def validate(workflow_text: str, reusable_text: str) -> None:
         )
 
     # The PR comment job carries no deployment credential, so it follows the
-    # org runner-mode switch; the evidence jobs above stay GitHub-hosted.
-    chooser = jobs["choose-runner"]
-    require(
-        chooser
-        == {
-            "if": "github.event.pull_request.number",
-            "uses": "metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev",
-            "with": {
-                "preferred": "ubuntu-latest",
-                "fallback": '["self-hosted","linux","x64"]',
-            },
-        },
-        "PR comment runner-mode switch changed",
-    )
+    # org runner-mode switch (inline form, fail-safe to self-hosted); the
+    # evidence jobs above stay GitHub-hosted.
     comment = jobs["comment-deployments"]
     require(
-        comment["runs-on"] == "${{ fromJson(needs.choose-runner.outputs.runs_on) }}",
-        "PR comment runner changed",
+        comment["runs-on"]
+        == "${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' "
+        "|| fromJSON('[\"self-hosted\",\"linux\",\"x64\"]') }}",
+        "PR comment runner changed (must fail safe to self-hosted)",
     )
     require(
-        comment["if"]
-        == "github.event.pull_request.number && always() && needs.choose-runner.result == 'success'",
+        comment["if"] == "github.event.pull_request.number && always()",
         "PR comment event behavior changed",
     )
     require(
         comment["needs"]
         == [
-            "choose-runner",
             "deploy-docs-site",
             "deploy-webui",
             "deploy-webui-storybook",
