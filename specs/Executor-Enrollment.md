@@ -1685,7 +1685,7 @@ CREATE TABLE executor_features (
     health_detail   TEXT,
     updated_at      TEXT NOT NULL,
     org_id          TEXT,                    -- org of the executor's issued SVID
-    PRIMARY KEY (executor_id, feature_name)
+    PRIMARY KEY (executor_id, feature_name, org_id)
 );
 CREATE INDEX executor_features_name ON executor_features (feature_name, health);
 ```
@@ -1707,8 +1707,13 @@ The gateway replaces and clears only the rows stamped with the
 organization of the SVID its connection presented: an executor id is not
 unique across organizations (an attested cloud instance id is the
 provider's), so one organization's executor can never erase or overwrite
-another's inventory. A single-user (SQLite) installation leaves the
-column nullable and does not filter on it.
+another's inventory. For the same reason the key includes `org_id`: each
+organization's inventory of one executor id exists on its own, so an
+instance id re-enrolled into another organization writes its inventory
+even while the previous organization's rows are still stored (a gateway
+crash skips the disconnect clear). A single-user (SQLite) installation
+leaves the column nullable and does not filter on it; its unstamped rows
+stay unique per `(executor_id, feature_name)`.
 
 #### Verification points
 

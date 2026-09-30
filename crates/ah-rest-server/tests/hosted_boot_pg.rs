@@ -111,10 +111,10 @@ use ah_domain_types::scheduled_task::{
 use ah_executor_control_proto::{AgentExitPayload, PullRpcRequest, PullRpcResponse};
 use ah_local_db::{
     CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand, ExecutorGatewayStore,
-    HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore, NewSessionDelivery, PoolConfig,
-    RepoRecord, RepoStore, ScheduledTasksStore, ServerNodeStore, SessionDeliveryClaim,
-    SessionDeliveryCompletion, SessionDeliveryEvent, SessionDeliveryState, SessionDeliveryStore,
-    TeamId, TenantContext, TenantId, WakeupKind, shard_id_for,
+    HostedExecutorAssignmentStore, IssuedSvidRow, IssuedSvidStore, NewSessionDelivery,
+    OwnedExecutor, PoolConfig, RepoRecord, RepoStore, ScheduledTasksStore, ServerNodeStore,
+    SessionDeliveryClaim, SessionDeliveryCompletion, SessionDeliveryEvent, SessionDeliveryState,
+    SessionDeliveryStore, TeamId, TenantContext, TenantId, WakeupKind, shard_id_for,
 };
 use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
 use ah_platform_api::front_door::{
@@ -2523,12 +2523,17 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     let session_id = created.session_ids[0].clone();
 
     // The gateway login claims and completes the command the session
-    // workflow enqueued through the delivery worker.
+    // workflow enqueued through the delivery worker, through the executor's
+    // connection bound to the tenant of the SVID it presented.
     let commands = CommandStore::new(&gateway);
+    let connection = [OwnedExecutor::in_org(
+        executor_id.clone(),
+        presented.tenant.clone(),
+    )];
     let claimed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(command) = commands
-                .claim_next_for(&gateway_id, std::slice::from_ref(&executor_id), 60)
+                .claim_next_for(&gateway_id, &connection, 60)
                 .await
                 .expect("restricted gateway login claims hosted command")
             {
@@ -2628,11 +2633,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
 
     assert!(
         commands
-            .claim_next_for(
-                &format!("{gateway_id}-competitor"),
-                std::slice::from_ref(&executor_id),
-                60,
-            )
+            .claim_next_for(&format!("{gateway_id}-competitor"), &connection, 60)
             .await
             .expect("competing gateway claim remains valid")
             .is_none(),
@@ -7982,5 +7983,319 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
         ],
         "hosted BYO selection must read the team authorizations in the signed org context \
          and never select another org's executor"
+    );
+}
+
+/// Seed a live issuance row of `serial` for `instance_id` into `org_id`: the
+/// enrollment service's record of an executor SVID.
+async fn seed_instance_svid(seed: &AnyPool, serial: &str, org_id: &str, instance_id: &str) {
+    let now = chrono::Utc::now().timestamp();
+    IssuedSvidStore::new(seed)
+        .record_issued(&IssuedSvidRow {
+            serial_hex: serial.to_string(),
+            tenant: org_id.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: instance_id.to_string(),
+            spiffe_id: format!("spiffe://executors.agentharbor.test/ah/executor/{instance_id}"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the executor's issued SVID");
+}
+
+/// Batch 11b: one cloud instance id enrolled by two organizations. An attested
+/// executor id is the provider's instance id and `issued_svids` keys issuance
+/// by serial alone, so both organizations hold a live SVID for the same id.
+/// The gateway claims `commands` through a constant-true row policy (it serves
+/// every organization and cannot sign an org context), so the organization
+/// predicate lives in the claim itself: each connection, bound to the tenant
+/// of the SVID it presented, claims only its own organization's command.
+/// Before the claim matched `(executor_id, org_id)`, org B's connection claimed
+/// org A's older command, and the dispatch tenant guard then dead-lettered it.
+/// Runs on the converged catalog as the restricted gateway and delivery-worker
+/// logins.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_gateway_claims_only_the_connection_orgs_command_for_a_shared_executor_id() {
+    let mut log = TestLog::new("shared-executor-id-claim");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedsharedclaim_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let worker = admin_pool(&prepare_product_worker_login(&admin, &url, &names).await).await;
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let alice = create_user(&seed, &format!("shared-id-alice-{suffix}@hb.test")).await;
+    let bob = create_user(&seed, &format!("shared-id-bob-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-shared-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-shared-b-{suffix}"), &bob).await;
+    let instance_id = format!("i-0shared{suffix}");
+    let serial_a = format!("a11ce{suffix}");
+    let serial_b = format!("b0b{suffix}");
+    seed_instance_svid(&seed, &serial_a, &org_a, &instance_id).await;
+    seed_instance_svid(&seed, &serial_b, &org_b, &instance_id).await;
+    seed.close().await;
+
+    // Each connection's tenant is the tenant of the SVID it presented, which
+    // the gateway login resolves by serial (as `authoritative_executor_tenant`
+    // does at the handshake).
+    let svids = IssuedSvidStore::new(&gateway);
+    let tenant_a = svids.get_by_serial(&serial_a).await.expect("look up A").expect("A").tenant;
+    let tenant_b = svids.get_by_serial(&serial_b).await.expect("look up B").expect("B").tenant;
+
+    // Org A's command is the older one, then org B's; the delivery worker
+    // enqueues both, as the hosted BYO job does.
+    let command_a = format!("cmd-a-{suffix}");
+    let command_b = format!("cmd-b-{suffix}");
+    for (command_id, org_id) in [(&command_a, &org_a), (&command_b, &org_b)] {
+        CommandStore::new(&worker)
+            .enqueue(&EnqueueCommand {
+                command_id: command_id.clone(),
+                executor_id: instance_id.clone(),
+                cell_id: DEFAULT_CELL_ID.to_string(),
+                shard_id: shard_id_for(org_id, "session", command_id),
+                org_id: org_id.clone(),
+                shard_epoch: 1,
+                verb: "execute_agent".to_string(),
+                payload: None,
+                idempotent: false,
+                priority: 0,
+                expires_in_secs: Some(600),
+            })
+            .await
+            .expect("the delivery worker enqueues the org's command");
+    }
+
+    let commands = CommandStore::new(&gateway);
+    let connection_a = [OwnedExecutor::in_org(instance_id.clone(), tenant_a.clone())];
+    let connection_b = [OwnedExecutor::in_org(instance_id.clone(), tenant_b.clone())];
+    let render = |claimed: Option<ah_local_db::ClaimedCommand>| {
+        claimed.map(|command| format!("{} of {}", command.command_id, command.org_id))
+    };
+    let mut observed = Vec::new();
+    // Org B's gateway drains first: it must not take org A's older command.
+    for attempt in ["claims", "claims again"] {
+        let claimed = commands
+            .claim_next_for("gateway-b", &connection_b, 60)
+            .await
+            .expect("the gateway login claims");
+        observed.push(format!(
+            "org B's connection {attempt} {:?}",
+            render(claimed)
+        ));
+    }
+    let claimed = commands
+        .claim_next_for("gateway-a", &connection_a, 60)
+        .await
+        .expect("the gateway login claims");
+    observed.push(format!("org A's connection claims {:?}", render(claimed)));
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT command_id, org_id, state, claim_owner FROM commands \
+         WHERE executor_id = $1 ORDER BY command_id",
+    )
+    .bind(&instance_id)
+    .fetch_all(&worker)
+    .await
+    .expect("read the commands as the delivery worker");
+    observed.push(format!("rows {rows:?}"));
+
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&command_a, "<cmd-a>"),
+                    (&command_b, "<cmd-b>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    worker.close().await;
+    gateway.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "org B's connection claims Some(\"<cmd-b> of <org-b>\")".to_string(),
+            "org B's connection claims again None".to_string(),
+            "org A's connection claims Some(\"<cmd-a> of <org-a>\")".to_string(),
+            "rows [(\"<cmd-a>\", \"<org-a>\", \"claimed\", Some(\"gateway-a\")), \
+             (\"<cmd-b>\", \"<org-b>\", \"claimed\", Some(\"gateway-b\"))]"
+                .to_string(),
+        ],
+        "each connection must claim exactly its own organization's command; nothing is \
+         dead-lettered or lost"
+    );
+}
+
+/// `org_id`'s view of `executor_id`'s inventory, read the way hosted placement
+/// reads it: in that organization's signed transaction on the request login.
+async fn signed_inventory(
+    raw_request: &AnyPool,
+    signer: &ah_platform_api::security::OrgContextSigner,
+    org_id: &str,
+    executor_id: &str,
+) -> Result<Vec<String>, String> {
+    let mut tx = ah_platform_api::security::begin_org_tx(raw_request, signer, org_id)
+        .await
+        .expect("begin a signed org transaction on the request login");
+    let features = ah_local_db::ExecutorFeaturesStore::list_for_executor_on(&mut tx, executor_id)
+        .await
+        .map(|features| {
+            features.into_iter().map(|feature| feature.name.as_str().to_string()).collect()
+        })
+        .map_err(|error| error.to_string());
+    tx.rollback().await.expect("end the signed read");
+    features
+}
+
+/// Batch 11b: an instance id re-enrolled into another organization while the
+/// first organization's inventory rows still exist (its gateway crashed before
+/// the disconnect clear). The inventory key includes the organization, so the
+/// new organization's `Hello` write, as the gateway login, succeeds — it used
+/// to collide on the `(executor_id, feature_name)` key until the old rows were
+/// cleared — the old organization's rows are untouched, and each
+/// organization's signed context sees only its own inventory. Runs on the
+/// converged catalog as the restricted gateway and request logins.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_executor_inventory_survives_reenrolment_into_another_org() {
+    let mut log = TestLog::new("inventory-reenrolment");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedreenrol_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let raw_request =
+        admin_pool(&test_support::prepare_request_login(&admin, &url, &names).await).await;
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
+    let signer = test_support::org_context_signer_for_names(&names);
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let alice = create_user(&seed, &format!("reenrol-alice-{suffix}@hb.test")).await;
+    let bob = create_user(&seed, &format!("reenrol-bob-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-reenrol-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-reenrol-b-{suffix}"), &bob).await;
+    seed.close().await;
+    let instance_id = format!("i-0reenrol{suffix}");
+
+    let mut observed = vec![format!(
+        "org A's gateway writes: {}",
+        write_executor_inventory(&gateway, &instance_id, &org_a, &["os.linux", "vm.kvm"]).await
+    )];
+    // The gateway crashes: org A's rows are never cleared. The same instance
+    // id is re-enrolled into org B, whose gateway writes on `Hello` and later
+    // re-announces a changed set.
+    observed.push(format!(
+        "org B's gateway writes: {}",
+        write_executor_inventory(&gateway, &instance_id, &org_b, &["os.linux", "gpu.metal"]).await
+    ));
+    observed.push(format!(
+        "org B re-announces: {}",
+        write_executor_inventory(&gateway, &instance_id, &org_b, &["os.linux"]).await
+    ));
+    observed.push(format!(
+        "signed A sees {:?}",
+        signed_inventory(&raw_request, &signer, &org_a, &instance_id).await
+    ));
+    observed.push(format!(
+        "signed B sees {:?}",
+        signed_inventory(&raw_request, &signer, &org_b, &instance_id).await
+    ));
+    // Org B's connection closes: its clear leaves org A's rows alone.
+    let cleared = ah_local_db::ExecutorFeaturesStore::new(&gateway)
+        .clear_for_executor_of_org(&instance_id, &org_b)
+        .await
+        .map_err(|error| error.to_string());
+    observed.push(format!("org B clears: {cleared:?}"));
+    observed.push(format!(
+        "signed A sees {:?}",
+        signed_inventory(&raw_request, &signer, &org_a, &instance_id).await
+    ));
+    observed.push(format!(
+        "signed B sees {:?}",
+        signed_inventory(&raw_request, &signer, &org_b, &instance_id).await
+    ));
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(org_id AS TEXT), feature_name FROM executor_features \
+         WHERE executor_id = $1 ORDER BY 1, 2",
+    )
+    .bind(&instance_id)
+    .fetch_all(&admin)
+    .await
+    .expect("read every stored inventory row as the superuser");
+    observed.push(format!("stored {stored:?}"));
+
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| relabel(line, &[(&org_a, "<org-a>"), (&org_b, "<org-b>")]))
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    raw_request.close().await;
+    gateway.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "org A's gateway writes: ok".to_string(),
+            "org B's gateway writes: ok".to_string(),
+            "org B re-announces: ok".to_string(),
+            "signed A sees Ok([\"os.linux\", \"vm.kvm\"])".to_string(),
+            "signed B sees Ok([\"os.linux\"])".to_string(),
+            "org B clears: Ok(())".to_string(),
+            "signed A sees Ok([\"os.linux\", \"vm.kvm\"])".to_string(),
+            "signed B sees Ok([])".to_string(),
+            "stored [(\"<org-a>\", \"os.linux\"), (\"<org-a>\", \"vm.kvm\")]".to_string(),
+        ],
+        "a re-enrolled instance id's inventory must be written beside the old organization's \
+         rows without touching them, and each organization must see only its own"
     );
 }

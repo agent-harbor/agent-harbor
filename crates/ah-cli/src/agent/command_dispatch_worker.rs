@@ -12,14 +12,18 @@
 //! For each drain pass the worker:
 //!
 //! 1. Discovers the executors this gateway currently OWNS — exactly the set of
-//!    live QUIC connections it terminates ([`ExecutorPresenceRegistry::
-//!    list_connected_executor_ids`]). A command for an executor this gateway
-//!    does not own is left `queued` (backpressure, never spun on); a peer that
-//!    owns the connection drains it.
-//! 2. Claims one deliverable command for an owned executor with the leaderless
-//!    `FOR UPDATE SKIP LOCKED` claim ([`CommandStore::claim_next_for`]), which
-//!    also reclaims a dead gateway's expired claims and dead-letters TTL-expired
-//!    commands.
+//!    live QUIC connections it terminates, each with the tenant its validated
+//!    SVID authorizes ([`ExecutorPresenceRegistry::owned_executors`]). A
+//!    command for an executor this gateway does not own is left `queued`
+//!    (backpressure, never spun on); a peer that owns the connection drains
+//!    it.
+//! 2. Claims one deliverable command for an owned `(executor_id, org_id)`
+//!    connection with the leaderless `FOR UPDATE SKIP LOCKED` claim
+//!    ([`CommandStore::claim_next_for`]), which also reclaims a dead gateway's
+//!    expired claims and dead-letters TTL-expired commands. An executor id is
+//!    not unique across organizations (an attested id is the cloud instance
+//!    id), so another organization's command under the same id is never
+//!    claimed here: it waits for that organization's own connection.
 //! 3. Marks it `sent` and dispatches it over the executor's QUIC connection as a
 //!    [`FencedPullRpcRequest`] stamped with the command's `{cell_id, shard_id,
 //!    shard_epoch, command_id}` — so the executor fences a stale-owner command
@@ -87,7 +91,7 @@ pub async fn drain_once_budgeted(
         None => None,
     };
     let store = CommandStore::new(pool);
-    let owned = presence.list_connected_executor_ids().await;
+    let owned = presence.owned_executors().await;
     let mut dispatched = 0usize;
     // Bound per-pass work so a flood can't starve the loop.
     for _ in 0..256 {
@@ -99,15 +103,24 @@ pub async fn drain_once_budgeted(
                 break;
             }
         };
-        dispatch_command(pool, presence, gateway_node, &claimed).await;
+        dispatch_claimed_command(pool, presence, gateway_node, &claimed).await;
         dispatched += 1;
     }
     dispatched
 }
 
-/// Dispatch one claimed command over the owning executor's QUIC connection and
-/// record the result.
-async fn dispatch_command(
+/// Dispatch one command this gateway already claimed (under `gateway_node`,
+/// through [`CommandStore::claim_next_for`]) over the owning executor's QUIC
+/// connection and record the result. [`drain_once`] is a claim followed by
+/// this; it is public so the tenant re-check below is testable on its own.
+///
+/// The connection is re-read here, after the claim: the executor may have
+/// disconnected, or reconnected under another organization's SVID (the same
+/// executor id re-enrolled elsewhere), since the claim matched it. In both
+/// cases the command is never delivered over this connection; it is requeued
+/// as a retryable failure for its own organization's next connection (and
+/// dead-letters only on attempt exhaustion, like any retryable failure).
+pub async fn dispatch_claimed_command(
     pool: &AnyPool,
     presence: &ExecutorPresenceRegistry,
     gateway_node: &str,
@@ -115,7 +128,11 @@ async fn dispatch_command(
 ) {
     let store = CommandStore::new(pool);
 
-    let Some(conn) = presence.get_connection(&cmd.executor_id).await else {
+    // Read the connection and the tenant bound to it under ONE lock
+    // acquisition, so the tenant checked below is the tenant of the very
+    // connection the command is sent over.
+    let Some((conn, connection_tenant)) = presence.connection_with_tenant(&cmd.executor_id).await
+    else {
         // The connection vanished between the claim and dispatch — requeue (the
         // gateway lost ownership). Backpressure: stays queued until reconnected.
         warn!(
@@ -136,22 +153,26 @@ async fn dispatch_command(
         return;
     };
 
-    if let Some(org_id) = presence.connection_tenant(&cmd.executor_id).await {
+    if let Some(org_id) = connection_tenant {
         if org_id != cmd.org_id {
-            // The durable queue can outlive an executor disconnect/re-enrollment.
-            // Never deliver an old tenant's command over a same-id connection that
-            // authenticated with another tenant's SVID.
+            // Never deliver one tenant's command over a same-id connection that
+            // authenticated with another tenant's SVID. The claim already
+            // matched the command's org against the connection it saw, so this
+            // fires only when the connection was replaced between the claim and
+            // now (the same executor id reconnecting under another org). The
+            // command is still valid for its own org: requeue it for that org's
+            // next connection rather than dead-letter it.
             warn!(
                 command_id = %cmd.command_id,
                 executor_id = %cmd.executor_id,
                 command_tenant = %cmd.org_id,
                 connection_tenant = %org_id,
-                "M7: refusing cross-tenant executor command dispatch"
+                "M7: refusing cross-tenant executor command dispatch; requeueing for the command's own tenant"
             );
             let _ = store
                 .record_failure(
                     &cmd.command_id,
-                    ErrorClass::Terminal,
+                    ErrorClass::Retryable,
                     ah_local_db::DEFAULT_MAX_ATTEMPTS,
                     RETRY_BACKOFF_SECS,
                     Some(r#"{"error":"executor_tenant_mismatch"}"#),

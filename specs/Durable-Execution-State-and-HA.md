@@ -923,7 +923,14 @@ a real work queue, with explicit rules rather than a bare insert/consume:
 - **Claiming.** A gateway claims rows for executors it owns with `FOR UPDATE
 SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   gateway dies, its claims expire and a peer reclaims them — the same
-  leaderless pattern as shards.
+  leaderless pattern as shards. A row is claimed only through a connection
+  bound to the row's own organization, matching `(executor_id, org_id)`
+  against the tenant of the SVID the live connection presented: an executor
+  id is not unique across organizations (an attested id is the cloud
+  instance id), so another organization's command under the same id stays
+  `queued` for that organization's connection. The gateway's row policy on
+  `commands` is organization-agnostic, so this predicate is part of the
+  claim itself.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
 - **Cancellation vs delivery.** Cancel is a state transition that races

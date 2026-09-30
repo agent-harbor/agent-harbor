@@ -17,7 +17,9 @@
 //!   leaderless `FOR UPDATE SKIP LOCKED` (PostgreSQL) / atomic conditional
 //!   `UPDATE` (SQLite) pattern as the operations outbox, setting `claim_owner`
 //!   plus a DB-time `claim_deadline`. A dead gateway's claims expire (DB time)
-//!   and a peer reclaims them.
+//!   and a peer reclaims them. A row is claimed only through a connection
+//!   bound to the row's own organization ([`OwnedExecutor`]): executor ids are
+//!   not unique across organizations.
 //! - **Ordering.** Per-executor ordering is preserved: claims/dispatches are in
 //!   `priority DESC, created_at ASC` order **per `executor_id`**; there is no
 //!   global order.
@@ -152,6 +154,109 @@ pub struct EnqueueCommand {
     /// DB-time TTL offset (seconds from `db_now`) after which an undelivered
     /// command dead-letters. `None` ⇒ no TTL.
     pub expires_in_secs: Option<i64>,
+}
+
+/// One executor connection a gateway terminates, as the command claim scopes
+/// it (§4 "Claiming"): the executor id together with the organization the
+/// live connection's validated SVID authorizes.
+///
+/// An executor id alone does not name one executor. An attested executor id is
+/// the cloud instance id the provider chose, not namespaced by organization,
+/// and the SVID issuance table does not make it unique, so two organizations
+/// can each hold a live connection under the same id. A claim keyed on the id
+/// alone let one organization's connection take another organization's
+/// command, which the dispatch tenant guard then refused, so the command was
+/// never delivered to the organization that enqueued it.
+/// [`CommandStore::claim_next_for`] therefore matches the whole pair.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OwnedExecutor {
+    /// The executor whose live connection the gateway terminates.
+    pub executor_id: String,
+    /// The `commands.org_id` this connection may receive: the tenant its
+    /// validated SVID authorizes (on SQLite, the local fleet's tenant). It is
+    /// compared with the text the enqueuer stamped exactly, as the dispatch
+    /// tenant guard compares it. `None` is an untenanted local or development
+    /// connection with no tenant binding at all; it receives that executor's
+    /// commands of every organization, which is what the dispatch guard lets
+    /// such a connection execute. A hosted gateway always binds a tenant.
+    pub org_id: Option<String>,
+}
+
+impl OwnedExecutor {
+    /// A connection bound to `org_id`, the tenant its SVID authorizes.
+    pub fn in_org(executor_id: impl Into<String>, org_id: impl Into<String>) -> Self {
+        Self {
+            executor_id: executor_id.into(),
+            org_id: Some(org_id.into()),
+        }
+    }
+
+    /// An untenanted local or development connection (see [`Self::org_id`]).
+    pub fn untenanted(executor_id: impl Into<String>) -> Self {
+        Self {
+            executor_id: executor_id.into(),
+            org_id: None,
+        }
+    }
+}
+
+/// The connections a claim may serve, grouped by the organization they are
+/// bound to (`None`: untenanted), in a stable order. One group per distinct
+/// organization keeps the claim predicate as short as the number of
+/// organizations, not connections: SQLite refuses an expression deeper than
+/// 1000 terms, and a chain of `OR`s is as deep as it is long there.
+type OwnedExecutorGroups<'a> = Vec<(Option<&'a str>, Vec<&'a str>)>;
+
+fn group_owned_executors(owned: &[OwnedExecutor]) -> OwnedExecutorGroups<'_> {
+    let mut groups: std::collections::BTreeMap<Option<&str>, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for executor in owned {
+        groups
+            .entry(executor.org_id.as_deref())
+            .or_default()
+            .push(&executor.executor_id);
+    }
+    groups.into_iter().collect()
+}
+
+/// The claim predicate selecting the queued rows the grouped connections may
+/// take: `(org_id = … AND executor_id IN (…))` per organization and
+/// `executor_id IN (…)` alone for untenanted connections. `placeholder` yields
+/// the next bind marker; [`bind_owned_executors`] binds the values in the same
+/// order.
+fn owned_executor_predicate(
+    groups: &OwnedExecutorGroups<'_>,
+    mut placeholder: impl FnMut() -> String,
+) -> String {
+    let disjuncts: Vec<String> = groups
+        .iter()
+        .map(|(org_id, executor_ids)| {
+            let org = org_id.map(|_| placeholder());
+            let executors =
+                executor_ids.iter().map(|_| placeholder()).collect::<Vec<_>>().join(", ");
+            match org {
+                Some(org) => format!("(q.org_id = {org} AND q.executor_id IN ({executors}))"),
+                None => format!("q.executor_id IN ({executors})"),
+            }
+        })
+        .collect();
+    format!("({})", disjuncts.join(" OR "))
+}
+
+/// Bind the values of [`owned_executor_predicate`], in its order.
+fn bind_owned_executors<'q>(
+    mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+    groups: &OwnedExecutorGroups<'q>,
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+    for (org_id, executor_ids) in groups {
+        if let Some(org_id) = org_id {
+            query = query.bind(*org_id);
+        }
+        for executor_id in executor_ids {
+            query = query.bind(*executor_id);
+        }
+    }
+    query
 }
 
 /// A claimed command handed to a gateway for dispatch.
@@ -308,9 +413,13 @@ impl<'a> CommandStore<'a> {
     /// on SQLite — so exactly one gateway takes each row.
     ///
     /// Only `queued` rows whose `next_attempt_at` is due, that are NOT past
-    /// `expires_at`, and whose `executor_id` is in `owned_executors` are
-    /// considered. The claimed row moves to `claimed` with this gateway's
-    /// `claim_owner`/`claim_deadline` (DB time) and `attempt_count` bumped.
+    /// `expires_at`, and whose `(executor_id, org_id)` matches one of the
+    /// connections in `owned_executors` ([`OwnedExecutor`]) are considered: a
+    /// connection receives only the commands of the organization its SVID
+    /// authorizes, so another organization's command under the same executor
+    /// id stays `queued` for that organization's own connection. The claimed
+    /// row moves to `claimed` with this gateway's `claim_owner`/`claim_deadline`
+    /// (DB time) and `attempt_count` bumped.
     ///
     /// **Selection is weighted-fair across orgs, not bare priority/FIFO** (§4
     /// "Weighted fair dispatch across orgs … Age-based anti-starvation").
@@ -327,16 +436,23 @@ impl<'a> CommandStore<'a> {
     ///
     /// **Backpressure:** an executor not in `owned_executors` (e.g. currently
     /// disconnected) is never claimed — its commands stay `queued`, not spun on.
+    ///
+    /// The organization predicate lives here, in the claim, and not in the
+    /// row-level security policy through which the hosted executor gateway
+    /// reads `commands`: the gateway serves every organization, cannot sign an
+    /// organization context, and holds no EXECUTE on the tenant-context
+    /// function, so its policy is deliberately constant-true.
     pub async fn claim_next_for(
         &self,
         gateway_node: &str,
-        owned_executors: &[String],
+        owned_executors: &[OwnedExecutor],
         claim_ttl_secs: i64,
     ) -> CommandResult<Option<ClaimedCommand>> {
         self.require_worker_scope("claim_next_for")?;
         if owned_executors.is_empty() {
             return Ok(None);
         }
+        let groups = group_owned_executors(owned_executors);
         let now = db_now(self.pool).await?;
         let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
         // DB-time cutoff before which a row counts as "starving" and jumps the
@@ -351,23 +467,16 @@ impl<'a> CommandStore<'a> {
         // flip them back to queued so this (or any) gateway can re-claim.
         self.reclaim_expired_claims(&now).await?;
 
-        // Build the IN-list for the owned executors (bind each).
-        let placeholders = vec!["?"; owned_executors.len()].join(", ");
-
         if backend_is_postgres(self.pool).await? {
             // Postgres: SELECT … FOR UPDATE SKIP LOCKED inside the UPDATE.
-            // Rebuild with $n placeholders. $1..$4 are
-            // gateway/claim_deadline/now/starve_cutoff; executors start at $5.
+            // $1..$4 are gateway/claim_deadline/now/starve_cutoff; the owned
+            // connections, grouped by organization, start at $5.
             let mut idx = 5;
-            let pg_in = owned_executors
-                .iter()
-                .map(|_| {
-                    let p = format!("${idx}");
-                    idx += 1;
-                    p
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
+            let owned = owned_executor_predicate(&groups, || {
+                let p = format!("${idx}");
+                idx += 1;
+                p
+            });
             let sql = format!(
                 r#"
                 UPDATE commands SET
@@ -378,7 +487,7 @@ impl<'a> CommandStore<'a> {
                 WHERE command_id = (
                     SELECT q.command_id FROM commands q
                      WHERE q.state = 'queued'
-                       AND q.executor_id IN ({pg_in})
+                       AND {owned}
                        AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= $3)
                        AND (q.expires_at IS NULL OR q.expires_at > $3)
                      ORDER BY
@@ -395,25 +504,23 @@ impl<'a> CommandStore<'a> {
                           shard_epoch, verb, payload, idempotent, attempt_count
                 "#
             );
-            let mut q = sqlx::query(&sql)
+            let q = sqlx::query(&sql)
                 .bind(gateway_node)
                 .bind(&claim_deadline)
                 .bind(&now)
                 .bind(&starve_cutoff);
-            for e in owned_executors {
-                q = q.bind(e);
-            }
-            let row = q.fetch_optional(self.pool).await?;
+            let row = bind_owned_executors(q, &groups).fetch_optional(self.pool).await?;
             return row.as_ref().map(row_to_claimed).transpose();
         }
 
         // SQLite: serialized writers — pick a candidate then guard-claim it.
+        let owned = owned_executor_predicate(&groups, || "?".to_string());
         for _ in 0..32 {
             let select_sql = format!(
                 r#"
                 SELECT q.command_id FROM commands q
                  WHERE q.state = 'queued'
-                   AND q.executor_id IN ({placeholders})
+                   AND {owned}
                    AND (q.next_attempt_at IS NULL OR q.next_attempt_at <= ?)
                    AND (q.expires_at IS NULL OR q.expires_at > ?)
                  ORDER BY
@@ -426,11 +533,10 @@ impl<'a> CommandStore<'a> {
                  LIMIT 1
                 "#
             );
-            let mut sel = sqlx::query(&select_sql);
-            for e in owned_executors {
-                sel = sel.bind(e);
-            }
-            sel = sel.bind(&now).bind(&now).bind(&starve_cutoff);
+            let sel = bind_owned_executors(sqlx::query(&select_sql), &groups)
+                .bind(&now)
+                .bind(&now)
+                .bind(&starve_cutoff);
             let candidate: Option<String> = sel
                 .fetch_optional(self.pool)
                 .await?
@@ -965,6 +1071,88 @@ mod tests {
         }
     }
 
+    /// The live connection of `exec` bound to the org every [`cmd`] carries.
+    fn owns(exec: &str) -> [OwnedExecutor; 1] {
+        [OwnedExecutor::in_org(exec, "org")]
+    }
+
+    /// Batch 11b: an executor id is not unique across organizations, so a
+    /// connection receives only the commands of the organization its SVID
+    /// authorizes. Another organization's command under the same id stays
+    /// queued for that organization's own connection — never claimed, never
+    /// dead-lettered. An untenanted (local/development) connection keeps
+    /// receiving the executor's commands of every organization.
+    #[tokio::test]
+    async fn claim_is_scoped_to_the_connection_org_of_a_shared_executor_id() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        let mut for_a = cmd("for-a", "shared");
+        for_a.org_id = "org-a".to_string();
+        let mut for_b = cmd("for-b", "shared");
+        for_b.org_id = "org-b".to_string();
+        // A's command is older, so an id-only claim would hand it to B first.
+        store.enqueue(&for_a).await.unwrap();
+        store.enqueue(&for_b).await.unwrap();
+
+        let b_connection = [OwnedExecutor::in_org("shared", "org-b")];
+        let claimed = store.claim_next_for("gw-b", &b_connection, 60).await.unwrap();
+        assert_eq!(
+            claimed.map(|c| (c.command_id, c.org_id)),
+            Some(("for-b".into(), "org-b".into()))
+        );
+        assert!(
+            store.claim_next_for("gw-b", &b_connection, 60).await.unwrap().is_none(),
+            "org B's connection must never claim org A's command"
+        );
+        assert_eq!(
+            store.state_of("for-a").await.unwrap(),
+            Some(CommandState::Queued)
+        );
+
+        let a_connection = [OwnedExecutor::in_org("shared", "org-a")];
+        let claimed = store.claim_next_for("gw-a", &a_connection, 60).await.unwrap();
+        assert_eq!(
+            claimed.map(|c| (c.command_id, c.org_id)),
+            Some(("for-a".into(), "org-a".into()))
+        );
+        assert_eq!(
+            store.count_in_state("shared", CommandState::DeadLetter).await.unwrap(),
+            0
+        );
+
+        // The org match is exact text, as the dispatch guard compares it.
+        let mut upper = cmd("upper", "shared");
+        upper.org_id = "ORG-A".to_string();
+        store.enqueue(&upper).await.unwrap();
+        assert!(store.claim_next_for("gw-a", &a_connection, 60).await.unwrap().is_none());
+
+        // An untenanted connection is not org-scoped.
+        let local = [OwnedExecutor::untenanted("shared")];
+        let claimed = store.claim_next_for("gw-local", &local, 60).await.unwrap();
+        assert_eq!(claimed.map(|c| c.command_id), Some("upper".to_string()));
+
+        // No connection at all claims nothing.
+        assert!(store.claim_next_for("gw-none", &[], 60).await.unwrap().is_none());
+    }
+
+    /// A gateway terminating thousands of connections still claims: the
+    /// connections are grouped per organization, so the predicate does not grow
+    /// one `OR` term per connection (SQLite refuses expressions deeper than
+    /// 1000 terms).
+    #[tokio::test]
+    async fn claim_serves_a_gateway_with_thousands_of_connections() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("last", "e2999")).await.unwrap();
+        let owned: Vec<OwnedExecutor> = (0..3000)
+            .map(|i| {
+                OwnedExecutor::in_org(format!("e{i}"), if i % 2 == 0 { "org-even" } else { "org" })
+            })
+            .collect();
+        let claimed = store.claim_next_for("g1", &owned, 60).await.unwrap();
+        assert_eq!(claimed.map(|c| c.command_id), Some("last".to_string()));
+    }
+
     #[tokio::test]
     async fn enqueue_claim_dispatch_succeed_roundtrip_idempotent() {
         let db = Database::open_in_memory().await.unwrap();
@@ -978,10 +1166,10 @@ mod tests {
         );
 
         // A gateway that does NOT own e1 claims nothing (backpressure).
-        assert!(store.claim_next_for("g1", &["other".into()], 60).await.unwrap().is_none());
+        assert!(store.claim_next_for("g1", &owns("other"), 60).await.unwrap().is_none());
 
         // The owning gateway claims it.
-        let c = store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().expect("claim");
+        let c = store.claim_next_for("g1", &owns("e1"), 60).await.unwrap().expect("claim");
         assert_eq!(c.command_id, "k1");
         assert_eq!(c.attempt_count, 1);
         assert_eq!(
@@ -990,7 +1178,7 @@ mod tests {
         );
 
         // No second claim while claimed.
-        assert!(store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().is_none());
+        assert!(store.claim_next_for("g1", &owns("e1"), 60).await.unwrap().is_none());
 
         assert!(store.mark_sent("k1", "g1").await.unwrap());
         store.mark_succeeded("k1", Some(r#"{"ok":true}"#), "g1").await.unwrap();
@@ -1014,7 +1202,7 @@ mod tests {
         high.priority = 10;
         store.enqueue(&low).await.unwrap();
         store.enqueue(&high).await.unwrap();
-        let c = store.claim_next_for("g1", &["e1".into()], 60).await.unwrap().unwrap();
+        let c = store.claim_next_for("g1", &owns("e1"), 60).await.unwrap().unwrap();
         assert_eq!(c.command_id, "high", "higher priority claimed first");
     }
 
@@ -1031,7 +1219,7 @@ mod tests {
 
         // A sent command cannot be cancelled in flight.
         store.enqueue(&cmd("s", "e1")).await.unwrap();
-        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        store.claim_next_for("g1", &owns("e1"), 60).await.unwrap();
         store.mark_sent("s", "g1").await.unwrap();
         assert!(
             !store.cancel("s").await.unwrap(),
@@ -1044,7 +1232,7 @@ mod tests {
         let db = Database::open_in_memory().await.unwrap();
         let store = CommandStore::new(db.pool());
         store.enqueue(&cmd("t", "e1")).await.unwrap();
-        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        store.claim_next_for("g1", &owns("e1"), 60).await.unwrap();
         let st = store
             .record_failure(
                 "t",
@@ -1065,14 +1253,14 @@ mod tests {
         let store = CommandStore::new(db.pool());
         store.enqueue(&cmd("r", "e1")).await.unwrap();
         // Attempt 1.
-        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        store.claim_next_for("g1", &owns("e1"), 60).await.unwrap();
         let st = store
             .record_failure("r", ErrorClass::Retryable, 2, 0, None, "g1")
             .await
             .unwrap();
         assert_eq!(st, CommandState::Queued, "retryable requeues");
         // Attempt 2 reaches max_attempts → dead-letter.
-        store.claim_next_for("g1", &["e1".into()], 60).await.unwrap();
+        store.claim_next_for("g1", &owns("e1"), 60).await.unwrap();
         let st = store
             .record_failure("r", ErrorClass::Retryable, 2, 0, None, "g1")
             .await
@@ -1090,13 +1278,13 @@ mod tests {
         let store = CommandStore::new(db.pool());
         store.enqueue(&cmd("x", "e1")).await.unwrap();
         // Claim with a negative TTL so the claim is already expired in DB time.
-        store.claim_next_for("g-dead", &["e1".into()], -10).await.unwrap();
+        store.claim_next_for("g-dead", &owns("e1"), -10).await.unwrap();
         assert_eq!(
             store.state_of("x").await.unwrap(),
             Some(CommandState::Claimed)
         );
         // A peer's claim pass first reclaims the expired claim, then takes it.
-        let c = store.claim_next_for("g-new", &["e1".into()], 60).await.unwrap();
+        let c = store.claim_next_for("g-new", &owns("e1"), 60).await.unwrap();
         assert!(
             c.is_some(),
             "a peer reclaims the dead gateway's expired claim"
@@ -1113,14 +1301,10 @@ mod tests {
         let store = CommandStore::new(db.pool());
         store.enqueue(&cmd("cf", "e1")).await.unwrap();
         // Gateway A claims with an already-expired TTL (slow/dead gateway), sends.
-        store.claim_next_for("A", &["e1".into()], -10).await.unwrap().expect("A claims");
+        store.claim_next_for("A", &owns("e1"), -10).await.unwrap().expect("A claims");
         assert!(store.mark_sent("cf", "A").await.unwrap());
         // Peer B reclaims the expired claim and re-claims it.
-        let b = store
-            .claim_next_for("B", &["e1".into()], 60)
-            .await
-            .unwrap()
-            .expect("B re-claims");
+        let b = store.claim_next_for("B", &owns("e1"), 60).await.unwrap().expect("B re-claims");
         assert_eq!(b.command_id, "cf");
 
         // A's late terminal write is fenced — it is the stale owner now.
@@ -1156,12 +1340,8 @@ mod tests {
         let store = CommandStore::new(db.pool());
         store.enqueue(&cmd("rf", "e1")).await.unwrap();
         // A claims with expired TTL; B reclaims + re-claims.
-        store.claim_next_for("A", &["e1".into()], -10).await.unwrap().expect("A claims");
-        let b = store
-            .claim_next_for("B", &["e1".into()], 60)
-            .await
-            .unwrap()
-            .expect("B re-claims");
+        store.claim_next_for("A", &owns("e1"), -10).await.unwrap().expect("A claims");
+        let b = store.claim_next_for("B", &owns("e1"), 60).await.unwrap().expect("B re-claims");
         assert_eq!(b.attempt_count, 2, "attempt bumped once per actual claim");
 
         // A's stale failure is a fenced no-op (does NOT touch attempt/state).
