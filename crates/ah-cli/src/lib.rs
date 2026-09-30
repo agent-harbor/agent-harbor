@@ -82,6 +82,7 @@ pub mod role_extras;
 pub mod sandbox;
 pub mod scheduled_task;
 pub mod search;
+pub mod security_floor;
 pub mod server;
 pub mod server_catalog;
 pub mod service;

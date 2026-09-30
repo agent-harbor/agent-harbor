@@ -257,6 +257,21 @@ pub enum TrustClassRefusal {
         /// The marker that forbids it.
         marker_env: &'static str,
     },
+    /// A configuration scope asked for a weaker class than a **trusted scope**
+    /// already required, with no grant marker in force.
+    ///
+    /// TPWI M17 (M16 residual 3): the scope dimension of the floor. Separate from
+    /// [`Self::RelaxationUnderGrant`] because the two name different floors, and a
+    /// diagnostic that blamed `AH_THIRD_PARTY_GRANT` for a user-config floor would
+    /// send an operator looking for a variable that is not set.
+    RelaxationBelowScopeFloor {
+        /// What was asked for.
+        requested: &'static str,
+        /// The trust tier of the scope that asked.
+        requesting_tier: &'static str,
+        /// The class a trusted scope already required.
+        floor: &'static str,
+    },
 }
 
 impl fmt::Display for TrustClassRefusal {
@@ -272,6 +287,16 @@ impl fmt::Display for TrustClassRefusal {
                  under a third-party grant, and a third-party session must be \
                  {third_party}. A lower-trust request may make the class stricter, never weaker.",
                 third_party = SessionTrustClass::THIRD_PARTY_NO_STORE_ID
+            ),
+            Self::RelaxationBelowScopeFloor {
+                requested,
+                requesting_tier,
+                floor,
+            } => write!(
+                f,
+                "refusing to run this session as {requested:?}: a trusted configuration scope \
+                 already requires {floor:?}, and a {requesting_tier} scope may make the session \
+                 trust class stricter, never weaker."
             ),
         }
     }
@@ -348,6 +373,107 @@ pub fn resolve_session_trust_class(
                 marker_env: THIRD_PARTY_GRANT_ENV,
             })
         }
+    }
+}
+
+/// A request for a session trust class, together with the **trust tier of the
+/// scope that made it**.
+///
+/// TPWI M17 (M16 residual 3). M16's floor had two dimensions — the requested class
+/// and the executor's grant marker — and could not express the third: *which
+/// configuration scope asked*. A repo `.agents/config.toml` and a `--config` file
+/// and a flag all arrived at [`resolve_session_trust_class`] as the same
+/// `Option<&str>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrustClassRequest<'a> {
+    /// The requested class identifier, as written.
+    pub requested: &'a str,
+    /// The trust tier of the scope that wrote it.
+    pub tier: crate::policy_floor::ConfigScopeTier,
+}
+
+impl<'a> TrustClassRequest<'a> {
+    /// A request from a scope in the given tier.
+    pub const fn new(requested: &'a str, tier: crate::policy_floor::ConfigScopeTier) -> Self {
+        Self { requested, tier }
+    }
+}
+
+/// Resolve the effective trust class from a **scoped** request, the executor's
+/// grant marker, and the strictest class any *trusted* scope asked for.
+///
+/// # The scope dimension (TPWI M17, M16 residual 3)
+///
+/// [`resolve_session_trust_class`] is this function with `scope_floor = None` and
+/// the request's tier ignored, and it stays the shape every existing caller uses.
+/// What the scope dimension adds is one rule, in the same monotone direction as
+/// the marker:
+///
+/// > A scope may make the class **stricter** but never **weaker** — where "the
+/// > floor" is now the *maximum* of the executor's marker and the strictest class
+/// > any trusted scope requested.
+///
+/// So, over the closed domain (requested class × marker × requesting tier ×
+/// trusted-scope floor):
+///
+/// | requested | marker | trusted-scope floor | result |
+/// |---|---|---|---|
+/// | `trusted-local` | `Absent` | none | `trusted-local` — **honoured from any tier, including repo** |
+/// | `trusted-local` | `Absent` | `third-party-no-store` | **refused** — a scope may not weaken a trusted scope's stricter class |
+/// | `trusted-local` | `Present` | any | **refused** — the enforced floor is applied last |
+/// | `third-party-no-store` | any | any | honoured — stricter is always allowed |
+/// | *(none)* | `Absent` | none | `trusted-local` |
+/// | *(none)* | `Absent` | `third-party-no-store` | `third-party-no-store` |
+/// | *(none)* | `Present` | any | `third-party-no-store` |
+/// | unrecognized | any | any | refused |
+///
+/// **The first row is the load-bearing one, and it is a positive control rather
+/// than a permission.** A repo-scope `trusted-local` request with no grant and no
+/// stricter trusted scope *is* honoured, which is what makes the refusal in rows 2
+/// and 3 demonstrably about the floor rather than about repo scope being ignored
+/// wholesale. A rule that refused every repo-scope request would satisfy every
+/// negative assertion in this table and be wrong.
+///
+/// `scope_floor` is the strictest class any trusted scope requested, `None` when
+/// none did. It is a **parameter** for the same reason the marker is: the decision
+/// stays testable over its whole domain without reaching for global state.
+pub fn resolve_session_trust_class_with_scope(
+    request: Option<TrustClassRequest<'_>>,
+    marker: ThirdPartyGrantPresence,
+    scope_floor: Option<&str>,
+) -> Result<SessionTrustClass, TrustClassRefusal> {
+    // A trusted scope's stricter class raises the floor exactly as the marker
+    // does. Parsed rather than string-compared so an unrecognized floor spelling
+    // cannot silently lower it.
+    let floor_is_strict = match scope_floor {
+        None => false,
+        Some(id) => matches!(
+            SessionTrustClass::from_id(id).map_err(TrustClassRefusal::Unknown)?,
+            SessionTrustClass::ThirdPartyNoStore(_)
+        ),
+    };
+    let effective_marker = match (marker, floor_is_strict) {
+        (ThirdPartyGrantPresence::Present, _) | (_, true) => ThirdPartyGrantPresence::Present,
+        (ThirdPartyGrantPresence::Absent, false) => ThirdPartyGrantPresence::Absent,
+    };
+
+    let resolved =
+        resolve_session_trust_class(request.map(|request| request.requested), effective_marker);
+    match resolved {
+        // Re-attribute the refusal so the diagnostic names the *actual* floor: a
+        // trusted scope's stricter class is not the `AH_THIRD_PARTY_GRANT` marker,
+        // and reporting it as one would send an operator looking for an
+        // environment variable that is not set.
+        Err(TrustClassRefusal::RelaxationUnderGrant { requested, .. })
+            if marker == ThirdPartyGrantPresence::Absent =>
+        {
+            Err(TrustClassRefusal::RelaxationBelowScopeFloor {
+                requested,
+                requesting_tier: request.map(|request| request.tier.id()).unwrap_or("unknown"),
+                floor: SessionTrustClass::THIRD_PARTY_NO_STORE_ID,
+            })
+        }
+        other => other,
     }
 }
 
@@ -564,6 +690,14 @@ mod tests {
                 }),
                 Err(TrustClassRefusal::RelaxationUnderGrant { .. }) => RelaxationUnderGrant,
                 Err(TrustClassRefusal::Unknown(_)) => Unknown,
+                // M17 added the scope dimension. This arm exists so the sweep is
+                // exhaustive over the refusal enum: the marker-only entry point
+                // cannot produce it, and a build in which it can is a defect
+                // this assertion reports rather than a case the table absorbs.
+                Err(TrustClassRefusal::RelaxationBelowScopeFloor { .. }) => panic!(
+                    "resolve_session_trust_class has no scope input and must not \
+                     produce a scope-floor refusal"
+                ),
             };
             assert_eq!(&actual, expect, "requested={requested:?} marker={marker:?}");
         }
@@ -655,6 +789,149 @@ mod tests {
                 "{absent:?} must read as no grant"
             );
         }
+    }
+
+    /// **The scope dimension, swept over its whole closed domain** (TPWI M17,
+    /// M16 residual 3).
+    ///
+    /// The domain is (requested class × marker × requesting tier × trusted-scope
+    /// floor). The request spellings that matter are three (none, the weak class,
+    /// the strict class) plus the unrecognized case; the tiers are three; the
+    /// marker and the scope floor are two each. The table below is transcribed
+    /// from the doc-comment grid, which is transcribed from the requirement — the
+    /// implementation lifts the floor and delegates, so the two are different
+    /// shapes rather than the same computation twice.
+    #[test]
+    fn t_the_scope_floor_cannot_be_relaxed_by_a_lower_trust_scope() {
+        use crate::policy_floor::ConfigScopeTier;
+        use ThirdPartyGrantPresence::{Absent, Present};
+
+        #[derive(Debug, Eq, PartialEq)]
+        enum Expect {
+            Class(&'static str),
+            RelaxationUnderGrant,
+            RelaxationBelowScopeFloor,
+            Unknown,
+        }
+        use Expect::*;
+
+        const STRICT: &str = SessionTrustClass::THIRD_PARTY_NO_STORE_ID;
+        const WEAK: &str = SessionTrustClass::TRUSTED_LOCAL_ID;
+
+        // Every tier, so "the same request from a user/org/system scope is
+        // constrained identically" is asserted rather than assumed.
+        let tiers = [
+            ConfigScopeTier::Untrusted,
+            ConfigScopeTier::InvokingUser,
+            ConfigScopeTier::Configured,
+        ];
+
+        // (requested, marker, scope_floor, expected) — held for EVERY tier.
+        let rows: &[(Option<&str>, ThirdPartyGrantPresence, Option<&str>, Expect)] = &[
+            // THE POSITIVE CONTROL: no marker, no stricter trusted scope — the
+            // weak class is honoured, from every tier including repo.
+            (Some(WEAK), Absent, None, Class(WEAK)),
+            (Some(WEAK), Absent, Some(WEAK), Class(WEAK)),
+            // One variable changed from the control: a trusted scope requires the
+            // strict class → the weak request is refused, naming the SCOPE floor.
+            (Some(WEAK), Absent, Some(STRICT), RelaxationBelowScopeFloor),
+            // One variable changed the other way: the marker is present → refused,
+            // naming the MARKER.
+            (Some(WEAK), Present, None, RelaxationUnderGrant),
+            (Some(WEAK), Present, Some(WEAK), RelaxationUnderGrant),
+            (Some(WEAK), Present, Some(STRICT), RelaxationUnderGrant),
+            // Stricter than the floor is always allowed, from any tier.
+            (Some(STRICT), Absent, None, Class(STRICT)),
+            (Some(STRICT), Absent, Some(STRICT), Class(STRICT)),
+            (Some(STRICT), Present, None, Class(STRICT)),
+            (Some(STRICT), Present, Some(STRICT), Class(STRICT)),
+            // No request: the floor decides, from either source.
+            (None, Absent, None, Class(WEAK)),
+            (None, Absent, Some(WEAK), Class(WEAK)),
+            (None, Absent, Some(STRICT), Class(STRICT)),
+            (None, Present, None, Class(STRICT)),
+            (None, Present, Some(STRICT), Class(STRICT)),
+            // An unrecognized REQUEST is refused in every marker/floor state, so
+            // an absent floor cannot turn a typo into the weak class.
+            (Some("trusted_local"), Absent, None, Unknown),
+            (Some("Trusted-Local"), Absent, None, Unknown),
+            (Some("trusted-local-x"), Absent, Some(STRICT), Unknown),
+            (Some(""), Present, None, Unknown),
+            // An unrecognized FLOOR spelling is refused rather than read as "no
+            // floor" — the fail-closed direction. Without this, a typo in a
+            // trusted scope's value would silently lower the floor.
+            (Some(WEAK), Absent, Some("third_party_no_store"), Unknown),
+            (Some(WEAK), Absent, Some("THIRD-PARTY-NO-STORE"), Unknown),
+            (None, Absent, Some("nonsense"), Unknown),
+        ];
+
+        for tier in tiers {
+            for (requested, marker, floor, expect) in rows {
+                let request = requested.map(|id| TrustClassRequest::new(id, tier));
+                let got = resolve_session_trust_class_with_scope(request, *marker, *floor);
+                let actual = match &got {
+                    Ok(class) => Class(class.id()),
+                    Err(TrustClassRefusal::RelaxationUnderGrant { .. }) => RelaxationUnderGrant,
+                    Err(TrustClassRefusal::RelaxationBelowScopeFloor { .. }) => {
+                        RelaxationBelowScopeFloor
+                    }
+                    Err(TrustClassRefusal::Unknown(_)) => Unknown,
+                };
+                assert_eq!(
+                    &actual, expect,
+                    "tier={tier:?} requested={requested:?} marker={marker:?} floor={floor:?}"
+                );
+                // A refused resolution yields no class at all — never the
+                // permissive one. This is M16's LP04 shape asserted at the
+                // resolution site.
+                if !matches!(expect, Class(_)) {
+                    assert!(got.is_err(), "tier={tier:?} requested={requested:?}");
+                }
+            }
+        }
+
+        // 22 rows × 3 tiers. The count is asserted so a dropped row is visible;
+        // the product is asserted so the sweep is over the tier dimension rather
+        // than one tier repeated.
+        assert_eq!(rows.len(), 22);
+        assert_eq!(tiers.len(), 3);
+
+        // The scope-floor refusal must diagnose the scope floor, not the marker.
+        let refusal = resolve_session_trust_class_with_scope(
+            Some(TrustClassRequest::new(WEAK, ConfigScopeTier::Untrusted)),
+            Absent,
+            Some(STRICT),
+        )
+        .expect_err("a relaxation below the scope floor must be refused");
+        let rendered = refusal.to_string();
+        assert!(rendered.contains("trusted-local"), "{rendered}");
+        assert!(rendered.contains("third-party-no-store"), "{rendered}");
+        assert!(rendered.contains("untrusted"), "{rendered}");
+        assert!(
+            !rendered.contains(THIRD_PARTY_GRANT_ENV),
+            "a scope-floor refusal must not blame the env marker: {rendered}"
+        );
+        assert_eq!(
+            refusal,
+            TrustClassRefusal::RelaxationBelowScopeFloor {
+                requested: "trusted-local",
+                requesting_tier: "untrusted",
+                floor: "third-party-no-store",
+            }
+        );
+
+        // And the marker refusal still names the marker, so the two are
+        // distinguishable from the outside.
+        let marker_refusal = resolve_session_trust_class_with_scope(
+            Some(TrustClassRequest::new(WEAK, ConfigScopeTier::Configured)),
+            Present,
+            None,
+        )
+        .expect_err("a relaxation under a grant must be refused");
+        assert!(
+            marker_refusal.to_string().contains(THIRD_PARTY_GRANT_ENV),
+            "{marker_refusal}"
+        );
     }
 
     /// The decision function is not vacuous: at one fixed call site it must

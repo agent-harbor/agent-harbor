@@ -1875,6 +1875,7 @@ dependencies = [
 name = "ah-extensions"
 version = "0.6.1"
 dependencies = [
+ "ah-config-types",
  "ah-core",
  "ah-domain-types",
  "ah-org-context",
