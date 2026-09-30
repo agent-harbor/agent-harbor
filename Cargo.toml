@@ -34,6 +34,10 @@ members = [
   "crates/ah-access-pointd",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
+  # Active Proxy M0 architecture contract and subprocess cost-model harness.
+  # Production logical-item and plugin protocol types are intentionally deferred
+  # to the Active Proxy M2/M4 milestones.
+  "crates/ah-active-proxy-bench",
   "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
@@ -374,6 +378,7 @@ agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
+ah-active-proxy-bench = { path = "./crates/ah-active-proxy-bench" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }

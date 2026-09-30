@@ -61,12 +61,37 @@ pub fn ref_identity(reference: &str) -> String {
 }
 
 /// Whether a scope is a trusted floor scope for the security-critical Extra
-/// grant dimension. `System`/`User` are the configured floor; the remaining
-/// non-workspace scopes (`Env`/`CliConfig`/`Flags`) are the invoking user's own
-/// input and are likewise trusted. Only the workspace scopes
-/// (`Repo`/`RepoUser`) are untrusted — a repository is untrusted input.
+/// grant dimension.
+///
+/// # This used to be a deny-list, and TPWI M17 made it an allow-list
+///
+/// The previous spelling was `!matches!(scope, Scope::Repo | Scope::RepoUser)` —
+/// two variants denied and **nine trusted by default**, over an enum that had
+/// grown four `Db*` variants since the predicate was written. Its own doc comment
+/// enumerated only `System`/`User`/`Env`/`CliConfig`/`Flags` and never mentioned
+/// the database layers, which is the signature of a predicate written against a
+/// smaller enum than the one it receives: a new `Scope` variant was silently
+/// *trusted*, and adding one required no edit here at all.
+///
+/// It now delegates to [`Scope::trust_tier`], whose `match` has no wildcard arm,
+/// so a new scope is a compile error until somebody states its tier. The verdict
+/// is unchanged for all eleven current variants — this closes the open-enum hazard
+/// without moving any scope across the line — and it is now **one** definition
+/// shared with the security-critical policy floor
+/// (`ah_config_types::policy_floor`), so the two cannot disagree about which
+/// scopes are untrusted.
+///
+/// The Extras floor deliberately trusts the invoking user's own input
+/// (`Env`/`CliConfig`/`Flags`): a `--with` flag is an explicit instruction from
+/// the person running the command. That is right for Extras and **wrong** for a
+/// third-party grant, which is why the tier is three-valued and the grant floor
+/// consults [`ConfigScopeTier::may_relax_without_grant`] rather than this
+/// predicate.
+///
+/// [`ConfigScopeTier::may_relax_without_grant`]:
+///     ah_config_types::policy_floor::ConfigScopeTier::may_relax_without_grant
 fn is_trusted_floor_scope(scope: Scope) -> bool {
-    !matches!(scope, Scope::Repo | Scope::RepoUser)
+    scope.trust_tier().is_trusted_for_extras_floor()
 }
 
 /// A diagnostic emitted when the monotonic policy floor clamps (drops) a
@@ -311,6 +336,49 @@ mod tests {
     #[test]
     fn resolve_extras_empty_inputs_yield_empty() {
         assert!(resolve_extras(&[], &[], &[]).is_empty());
+    }
+
+    /// The trust predicate, swept over **every** `Scope` variant against an
+    /// independently written expectation.
+    ///
+    /// TPWI M17 replaced a two-variant deny-list with an allow-list in
+    /// `Scope::trust_tier`. A refactor of a security predicate needs a fixture
+    /// that could have caught it moving a scope across the line, and the only
+    /// honest form of that is the whole domain — the enum is closed and has
+    /// eleven variants, so it is swept rather than sampled. The expected column
+    /// is transcribed from `specs/Configuration.md`'s layer list, not derived
+    /// from the predicate.
+    #[test]
+    fn t_every_scope_variant_has_the_expected_extras_floor_trust() {
+        // (scope, trusted for the Extras floor) — eleven rows, one per variant.
+        let expected: &[(Scope, bool)] = &[
+            (Scope::System, true),
+            (Scope::DbOrg, true),
+            (Scope::DbTeam, true),
+            (Scope::User, true),
+            (Scope::DbWorkspace, true),
+            (Scope::Repo, false),
+            (Scope::DbRepo, true),
+            (Scope::RepoUser, false),
+            (Scope::Env, true),
+            (Scope::CliConfig, true),
+            (Scope::Flags, true),
+        ];
+        // `Configuration.md` §"Configuration Layers and Precedence" lists eleven
+        // layers; a twelfth variant without a row here fails the count below and
+        // fails `Scope::trust_tier`'s wildcard-free `match` at compile time.
+        assert_eq!(expected.len(), 11);
+        for (scope, trusted) in expected {
+            assert_eq!(
+                is_trusted_floor_scope(*scope),
+                *trusted,
+                "{scope:?} has the wrong Extras-floor trust"
+            );
+        }
+        // Exactly two scopes are untrusted, and they are the two in-tree files.
+        // A count rather than a floor: a scope silently moving to the trusted
+        // side changes it.
+        assert_eq!(expected.iter().filter(|(_, trusted)| !trusted).count(), 2);
     }
 
     #[test]

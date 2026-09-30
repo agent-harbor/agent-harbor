@@ -180,6 +180,22 @@ pub struct SandboxConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<SandboxMode>,
 
+    /// The **named, versioned** confinement profile this session runs under.
+    ///
+    /// Free-form on purpose: profiles are named artifacts with per-OS conformance
+    /// evidence (`specs/Sandbox-Profiles.md`), so the set is open and an unknown
+    /// name must be a *refusal at the gate that cares*, not a parse error that
+    /// stops the whole config from loading.
+    ///
+    /// A third-party BYOS grant accepts exactly one value here —
+    /// `third_party_native_minimal_v1` — and the generic modes above are rejected
+    /// in its favour. See
+    /// [`crate::policy_floor::THIRD_PARTY_SANDBOX_PROFILE`].
+    ///
+    /// Key: `sandbox.profile`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+
     /// Enable debugging/ptrace operations inside the sandbox.
     ///
     /// When enabled, allows debuggers like gdb to attach to processes within
@@ -420,6 +436,9 @@ impl SandboxConfig {
     /// Only non-None values from `other` are applied. This is used for config
     /// layer merging where higher-precedence layers override lower ones.
     pub fn merge(&mut self, other: &SandboxConfig) {
+        if other.profile.is_some() {
+            self.profile = other.profile.clone();
+        }
         if other.mode.is_some() {
             self.mode = other.mode;
         }
@@ -564,6 +583,11 @@ pub fn stable_test_sandbox_limits() -> SandboxLimits {
 pub fn stable_test_sandbox_config() -> SandboxConfig {
     SandboxConfig {
         mode: Some(SandboxMode::Dynamic),
+        // No named confinement profile: this fixture is a *trusted-local*
+        // baseline, and `third_party_native_minimal_v1` is exactly what a
+        // third-party grant requires. Naming it here would make every fixture
+        // built on this one satisfy the third-party floor by accident.
+        profile: None,
         debug: Some(true),
         allow_network: Some(false),
         containers: Some(false),
@@ -934,6 +958,7 @@ mod tests {
     fn test_sandbox_config_serialization() {
         let config = SandboxConfig {
             mode: Some(SandboxMode::Static),
+            profile: Some(crate::policy_floor::THIRD_PARTY_SANDBOX_PROFILE.to_string()),
             debug: Some(false),
             allow_network: Some(true),
             containers: Some(true),
@@ -973,6 +998,14 @@ mod tests {
         assert!(json.contains("\"cpu-max\""));
         assert!(json.contains("\"io-max\""));
         assert!(json.contains("\"allow-escape\""));
+        // TPWI M17: the named confinement profile is one word, so it has no
+        // kebab-case hazard — but it must survive the round-trip *by value*, and
+        // the exact spelling is what the third-party floor compares against.
+        assert!(json.contains("\"profile\""));
+        assert_eq!(
+            parsed.profile.as_deref(),
+            Some(crate::policy_floor::THIRD_PARTY_SANDBOX_PROFILE)
+        );
     }
 
     /// Verifies that `SandboxConfig` parses correctly from TOML with kebab-case keys.

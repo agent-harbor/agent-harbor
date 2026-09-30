@@ -5,6 +5,7 @@
 //! Configuration management commands
 use crate::config::Config;
 use crate::rest_cli::RestTargetArgs;
+use ah_config_types::policy_floor::{SecurityCriticalKey, SessionPolicy};
 use ah_rest_api_contract::{ConfigReloadRequest, ConfigReloadResponse};
 use anyhow::Result;
 use clap::Subcommand;
@@ -617,49 +618,17 @@ fn get_nested_json<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a se
 
 /// The security-critical key set surfaced by `ah config --explain-security`
 /// (Configuration.md §"Security-critical keys and the monotonic policy floor").
-/// Each entry is a dotted config path; the branch lifecycle hooks additionally
-/// report their consent state.
-const SECURITY_CRITICAL_KEYS: &[&str] = &[
-    "sandbox.mode",
-    "sandbox.allow-network",
-    "sandbox.debug",
-    "sandbox.containers",
-    "sandbox.vm",
-    "sandbox.allow-kvm",
-    "sandbox.rw-paths",
-    "sandbox.overlay-paths",
-    "sandbox.blacklist-paths",
-    "secret-shielding.mode",
-    "secret-shielding.patterns",
-    "branch.pre-create",
-    "branch.post-create",
-    // EX3: Extra grants carry code execution, network egress, and secret access,
-    // so `[extras] default` is security-critical and obeys the monotonic policy
-    // floor (a lower-trust scope may remove/narrow freely but may only add a
-    // privileged Extra within the user/org floor). See `crate::extras_resolve`.
-    "extras.default",
-    // EX7: the install-time trust policy governs whether an unsigned/untrusted
-    // Extra may be installed (signature verification). Relaxing it (e.g. to
-    // `allow`) weakens the trust posture, so it is security-critical and a
-    // lower-trust scope may only tighten it.
-    "extras.trust.unsigned",
-    "extras.trust.require-signature",
-    // EG0: granting a network domain WIDENS egress (the agent may request a
-    // host at runtime via the egress broker), so `[network] allow-dynamic-domains`
-    // is security-critical and obeys the monotonic policy floor — a lower-trust
-    // scope (repo/repo-user) may turn it OFF (narrow) but may not self-grant the
-    // dynamic-domain capability above the user/org floor. See
-    // `specs/Sandboxing/Egress-Broker.md`.
-    "network.allow-dynamic-domains",
-    // M13: `agent-session-user` selects the OS identity an agent session is
-    // spawned as. It is the most authoritative of the three identity sources,
-    // so a repo-scoped value naming a more privileged account is a
-    // privilege-escalation vector and must be visible to an operator running
-    // `ah config --explain-security`. See
-    // `crate::server::session_identity` and
-    // `specs/Configuration.md` §"Agent session identity".
-    "agent-session-user",
-];
+///
+/// TPWI **M17** replaced the hand-written list that used to live here with the
+/// closed set declared in [`SecurityCriticalKey`]. The list and the floor were two
+/// places a key had to be registered, and only one of them was enforced by the
+/// compiler — a key added to the floor and forgotten here was simply invisible in
+/// the report. Now there is one declaration: `SecurityCriticalKey::ALL` is emitted
+/// from the same macro invocation as the variants, their dotted spellings, their
+/// lattice classifications and their grant-floor rules.
+fn security_critical_keys() -> Vec<&'static str> {
+    SecurityCriticalKey::ALL.iter().map(|key| key.dotted()).collect()
+}
 
 /// Whether the winning scope is an untrusted workspace scope (repo/repo-user)
 /// for a security-critical key. Such a scope may only *narrow* a
@@ -709,9 +678,13 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
         consent.insert(key, state);
     }
 
+    // The session policy is read ONCE, here, from the executor-propagated
+    // marker. `--explain-security` must report the floor the next launch would
+    // actually apply, so the report is grant-aware rather than a static table.
+    let session = SessionPolicy::from_env();
     print!(
         "{}",
-        render_explain_security(json, prov, conflicts, &consent)
+        render_explain_security(json, prov, conflicts, &consent, session)
     );
     Ok(())
 }
@@ -741,30 +714,100 @@ fn render_explain_security(
     prov: &config_core::provenance::Provenance,
     conflicts: &[config_core::ConflictRecord],
     consent: &std::collections::HashMap<&'static str, HookConsent>,
+    session: SessionPolicy,
 ) -> String {
     use std::fmt::Write as _;
+    let floor = crate::security_floor::evaluate(prov, session);
+    let floor_rows = crate::security_floor::explain_rows(&floor);
     let mut out = String::new();
     let _ = writeln!(
         out,
         "Security-critical configuration (effective after the monotonic policy floor):"
     );
+    let _ = writeln!(
+        out,
+        "session: {}",
+        match session.grant {
+            ah_config_types::session_trust::ThirdPartyGrantPresence::Present =>
+                "THIRD-PARTY BYOS GRANT in force (the grant floor is applied last and cannot be relaxed)",
+            ah_config_types::session_trust::ThirdPartyGrantPresence::Absent =>
+                "no third-party grant",
+        }
+    );
     let _ = writeln!(out);
 
-    for key in SECURITY_CRITICAL_KEYS {
-        let requested = get_nested_json(json, key);
+    for key in security_critical_keys() {
+        let key = &key;
+        let merged = get_nested_json(json, key);
         let winner = prov.winner.get(*key).copied();
         let enforced = prov.enforced.contains(*key);
+        let row = floor_rows.iter().find(|row| row.key == *key);
 
         let _ = writeln!(out, "{key}:");
-        match requested {
-            Some(value) => {
-                let _ = writeln!(out, "  effective value: {value}");
+
+        // TPWI M17: the three columns the deliverable names, printed as three
+        // separate lines so a silent downgrade is visible rather than inferable.
+        // `requested value` is what the winning scope asked for; `effective
+        // value` is what survives the monotonic lattice and the enforced floor.
+        // They are the same line only when nothing constrained the key.
+        match row.and_then(|row| row.requested.as_deref()) {
+            Some(requested) => {
+                let _ = writeln!(out, "  requested value: {requested}");
             }
             None => {
-                let _ = writeln!(out, "  effective value: (unset)");
-                let _ = writeln!(out);
-                continue;
+                let _ = writeln!(out, "  requested value: (no scope set it)");
             }
+        }
+        match row.and_then(|row| row.requesting_scope.as_deref()) {
+            Some(scope) => {
+                let _ = writeln!(out, "  requesting scope: {scope}");
+            }
+            None => {
+                let _ = writeln!(out, "  requesting scope: (default)");
+            }
+        }
+        match row.and_then(|row| row.effective.as_deref()) {
+            Some(effective) => {
+                let _ = writeln!(out, "  constrained effective value: {effective}");
+            }
+            None if row.is_some_and(|row| row.note.is_some()) => {
+                // A refused key has NO effective value. Printing the requested
+                // one here would be the fail-open shape in report form.
+                let _ = writeln!(
+                    out,
+                    "  constrained effective value: (none — the launch is refused)"
+                );
+            }
+            None => match merged {
+                Some(value) => {
+                    let _ = writeln!(
+                        out,
+                        "  constrained effective value: {value} (schema default)"
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "  constrained effective value: (unset)");
+                }
+            },
+        }
+        if let Some(note) = row.and_then(|row| row.note.as_deref()) {
+            let _ = writeln!(out, "  floor: {note}");
+        }
+
+        // Neither a schema default nor a scope-requested value: say so once and
+        // move on. Written as one positive predicate rather than a negated
+        // `is_some_and`, which clippy correctly flags as a simplifiable double
+        // negative (and which reads as the opposite of what it means).
+        let requested = merged;
+        let nothing_at_all =
+            requested.is_none() && row.map(|row| row.requested.is_none()).unwrap_or(true);
+        if nothing_at_all {
+            let _ = writeln!(out, "  effective value: (unset)");
+            let _ = writeln!(out);
+            continue;
+        }
+        if let Some(value) = requested {
+            let _ = writeln!(out, "  effective value: {value}");
         }
         match winner {
             Some(scope) => {
@@ -1132,6 +1175,10 @@ mod tests {
             &resolved.provenance,
             &resolved.conflicts,
             &consent,
+            // These two fixtures are about the PIN mechanism, not the
+            // third-party floor, so they fix the session policy explicitly
+            // rather than letting an inherited `AH_THIRD_PARTY_GRANT` decide.
+            SessionPolicy::UNRESTRICTED,
         );
 
         assert!(
@@ -1242,6 +1289,10 @@ mod tests {
             &resolved.provenance,
             &resolved.conflicts,
             &consent,
+            // These two fixtures are about the PIN mechanism, not the
+            // third-party floor, so they fix the session policy explicitly
+            // rather than letting an inherited `AH_THIRD_PARTY_GRANT` decide.
+            SessionPolicy::UNRESTRICTED,
         );
         assert!(
             sec.contains("effective value: false")

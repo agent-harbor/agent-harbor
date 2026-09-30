@@ -2297,14 +2297,35 @@ impl FsCore {
         // FUSE mode is contained (the VFS resolves links itself within the
         // overlay), so this realpath probe is scoped to interpose mode to
         // avoid touching the host FS on the hot path otherwise.
+        //
+        // Defence in depth for § 5.11 "junctions / mount points / directory
+        // symlinks onto the workspace volume": the kernel follows a reparse
+        // point that the lexical classifier does not, so a junction / mount
+        // point / directory symlink whose target is inside the workspace or a
+        // blacklisted directory must be classified by its *resolved* target,
+        // not its lexical spelling.  `std::fs::canonicalize` follows every
+        // reparse point in the path, so the resolved host path is the object
+        // an access actually reaches.  A resolved blacklist target denies; a
+        // resolved workspace target routes the access through the overlay
+        // (mediated) instead of letting it reach the host workspace.  The
+        // shim refuses *creating* such a reparse point from inside the
+        // sandbox; this covers whatever still reaches the volume (host-placed
+        // reparse points, a future hook gap).
         if self.config.interpose.enabled {
             if let Ok(resolved) = std::fs::canonicalize(&path) {
-                let resolved = Self::lexically_normalize_path(&resolved);
+                let resolved =
+                    Self::strip_verbatim_prefix(&Self::lexically_normalize_path(&resolved));
                 if resolved != path {
                     for blacklisted in &policy.blacklisted_paths {
                         let blacklisted = Self::lexically_normalize_path(blacklisted);
                         if resolved == blacklisted || resolved.starts_with(&blacklisted) {
                             return PathCategory::Blacklisted;
+                        }
+                    }
+                    for workspace_root in &policy.workspace_roots {
+                        let workspace_root = Self::lexically_normalize_path(workspace_root);
+                        if resolved == workspace_root || resolved.starts_with(&workspace_root) {
+                            return PathCategory::Workspace;
                         }
                     }
                 }
@@ -2375,6 +2396,25 @@ impl FsCore {
     /// This intentionally differs from `canonicalize()`: symlinks are not followed and the path
     /// does not need to exist. Absolute paths are clamped at their root, matching normal path
     /// resolution inside a mounted filesystem.
+    /// Strip a Windows verbatim prefix (`\\?\D:\…` → `D:\…`,
+    /// `\\?\UNC\server\share` → `\\server\share`) that `std::fs::canonicalize`
+    /// prepends, so a canonicalized host path compares componentwise against
+    /// the policy roots (which are stored in their plain drive-letter / UNC
+    /// spelling).  A no-op on non-verbatim paths and on non-Windows targets.
+    fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let s = path.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
     fn lexically_normalize_path(path: &Path) -> PathBuf {
         let mut normalized = PathBuf::new();
         let mut normal_components = 0usize;
@@ -14238,6 +14278,72 @@ mod tests {
             normal_cat,
             PathCategory::Blacklisted,
             "a regular workspace file must not be blacklisted"
+        );
+    }
+
+    /// Windows counterpart of [`interpose_symlink_to_blacklisted_target_is_denied`]
+    /// for § 5.11 "junctions / mount points / directory symlinks onto the
+    /// workspace volume": in interpose mode a reparse point the kernel follows
+    /// is classified by its RESOLVED target.  A directory junction placed
+    /// OUTSIDE the workspace that points into a blacklisted directory must
+    /// classify as `Blacklisted`, and one that points into the workspace as
+    /// `Workspace` (so the access goes through the overlay, not the host).
+    ///
+    /// The policy roots are given in their plain drive-letter spelling on
+    /// purpose: `std::fs::canonicalize` returns a `\\?\` verbatim path on
+    /// Windows, and before `strip_verbatim_prefix` the realpath comparison
+    /// could never match such a root — so this also pins that the realpath
+    /// check works on Windows at all.  Junctions (`mklink /J`) need no
+    /// privilege, unlike symlinks.
+    #[cfg(windows)]
+    #[test]
+    fn interpose_junction_is_classified_by_its_resolved_target_on_windows() {
+        fn mklink_junction(link: &Path, target: &Path) -> bool {
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let secret_dir = tmp.path().join("secret");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("key.txt"), b"secret").unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("README.md"), b"readme").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let junc_bl = outside.join("to-secret");
+        let junc_ws = outside.join("to-work");
+        assert!(
+            mklink_junction(&junc_bl, &secret_dir) && mklink_junction(&junc_ws, &work),
+            "could not create a directory junction with `mklink /J`"
+        );
+
+        let mut config = crate::FsConfig::default();
+        config.interpose.enabled = true;
+        config.overlay.path_policy.blacklisted_paths = vec![secret_dir.clone()];
+        config.overlay.path_policy.workspace_roots = vec![work.clone()];
+        let fs = FsCore::new(config).unwrap();
+
+        assert_eq!(
+            fs.classify_path(BranchId::DEFAULT, &junc_bl.join("key.txt")),
+            PathCategory::Blacklisted,
+            "a junction from outside into a blacklisted directory must classify by its target"
+        );
+        assert_eq!(
+            fs.classify_path(BranchId::DEFAULT, &junc_ws.join("README.md")),
+            PathCategory::Workspace,
+            "a junction from outside into the workspace must route through the overlay"
+        );
+        // Non-vacuity: an ordinary outside path is untouched.
+        std::fs::write(outside.join("plain.txt"), b"x").unwrap();
+        assert_eq!(
+            fs.classify_path(BranchId::DEFAULT, &outside.join("plain.txt")),
+            PathCategory::ReadOnlyPassthrough,
         );
     }
 

@@ -152,6 +152,31 @@ pinned to `third_party_no_store`. A merged config that would violate the floor c
 launch to be **refused**, never silently downgraded. The normative floor lives in
 [Third-Party-Web-Integration.md → Third-party-grant policy floor](../platform/specs/Third-Party-Web-Integration.md#third-party-grant-policy-floor-non-overridable).
 
+**The key set is closed, and the compiler holds it closed.** The security-critical
+classification lives in exactly one declaration —
+`ah_config_types::policy_floor::SecurityCriticalKey`, built by the
+`security_critical_keys!` macro — which emits, from the same lines, the variant list,
+`SecurityCriticalKey::ALL`, each key's dotted spelling, each key's lattice ordering
+(which direction is "stricter"), and each key's third-party-grant rule. A key cannot be
+added without stating all four, and it cannot be added to the enum without appearing in
+`ALL`. Scope trust is likewise a single wildcard-free `match`
+(`config_core::Scope::trust_tier`), so a new configuration scope is a **compile error**
+until somebody states its tier rather than being silently trusted; the Extras
+layered-default floor consumes that same mapping.
+
+Three sections exist primarily so the floor has keys to constrain:
+`sandbox.profile` (the named, versioned confinement profile), `[monitoring]`
+(`profile`, `plaintext-artifacts`, `record-llm-bodies`) and `[session]`
+(`trust-class`). Every key in the latter two is security-critical.
+
+**Scope trust is three-valued, and the grant is not a scope.** Untrusted workspace
+scopes (`repo`, `repo-user`) may narrow and never relax. The invoking user's own input
+(`ENV`, `--config`, flags) may relax for their own session but **not** under a
+third-party grant — `--no-monitoring` is refused outright there. The enforced
+system/org/**grant** policy is applied **after** every scope has resolved, so
+"non-overridable" is structural rather than a precedence number: the grant never enters
+the precedence list at all.
+
 **`ah config --explain-security`.** In addition to `ah config <key> --explain` (which
 shows scope resolution and admin-enforcement for a single key), `ah config
 --explain-security` prints, for **every** security-critical key: the **requested** value,
@@ -982,9 +1007,9 @@ full-prompt = "ah-lib://roles/implementation/full-prompt.md"
 system-prompt-mode = "full"
 full-prompt = "ah-lib://roles/reviewer/full-prompt.md"
 
-[prompts.roles.coordinator]
+[prompts.roles.auditor]
 system-prompt-mode = "lite"
-lite-prompt = "ah-lib://roles/coordinator/lite-prompt.md"
+lite-prompt = "ah-lib://roles/auditor/lite-prompt.md"
 
 [prompts.roles.research]
 system-prompt-mode = "lite"

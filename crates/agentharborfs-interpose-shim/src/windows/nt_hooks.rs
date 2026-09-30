@@ -2939,6 +2939,94 @@ stackable_hooks::hook! {
     }
 }
 
+// ─── Alias-creation refusal at the NT layer (§ 5.11) ──────────────────────
+//
+// `DefineDosDevice` and `subst` are the Win32 route to a drive-letter alias;
+// a process can reach the same object-manager symlink directly through
+// `NtCreateSymbolicLinkObject`.  A junction / mount point is set with
+// `FSCTL_SET_REPARSE_POINT`, which `kernel32!DeviceIoControl` and `mklink /J`
+// lower to `NtFsControlFile`.  Hooking these two NT entry points refuses the
+// same boundary-crossing aliases the Win32 hooks refuse, so a tool that skips
+// kernel32 (Go, an MSYS2 fork child, a direct-`Nt*` caller) cannot slip past.
+
+/// `FSCTL_SET_REPARSE_POINT` — the file-system control code that writes a
+/// reparse point (junction, mount point or symlink) onto an open handle.
+/// (`CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 41, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)`.)
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+
+stackable_hooks::hook! {
+    unsafe fn NtCreateSymbolicLinkObject(
+        LinkHandle: *mut HANDLE,
+        DesiredAccess: u32,
+        ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        LinkTarget: *const UNICODE_STRING
+    ) -> NTSTATUS => agentharborfs_NtCreateSymbolicLinkObject {
+        // The object-manager symlink NAME (e.g. `\??\X:` or a relative `X:`
+        // under a device-map directory handle).  A drive-letter symlink is a
+        // second drive letter aliasing a volume — refused (§ 5.11).
+        if !ObjectAttributes.is_null() {
+            if let Some(name) = unicode_string_to_string(unsafe { (*ObjectAttributes).ObjectName }) {
+                if super::is_drive_letter_device_name(&name) {
+                    log_hook_str(
+                        "NtCreateSymbolicLinkObject",
+                        Some(&name),
+                        None,
+                        "refused-drive-alias",
+                        Outcome::Error(STATUS_ACCESS_DENIED as u32),
+                    );
+                    return STATUS_ACCESS_DENIED;
+                }
+            }
+        }
+        stackable_hooks::call_next!(LinkHandle, DesiredAccess, ObjectAttributes, LinkTarget)
+    }
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtFsControlFile(
+        FileHandle: HANDLE,
+        Event: HANDLE,
+        ApcRoutine: *const core::ffi::c_void,
+        ApcContext: *const core::ffi::c_void,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FsControlCode: u32,
+        InputBuffer: *const core::ffi::c_void,
+        InputBufferLength: u32,
+        OutputBuffer: *mut core::ffi::c_void,
+        OutputBufferLength: u32
+    ) -> NTSTATUS => agentharborfs_NtFsControlFile {
+        // Only inspect a reparse-point write; everything else passes through.
+        if FsControlCode == FSCTL_SET_REPARSE_POINT
+            && !InputBuffer.is_null()
+            && InputBufferLength as usize >= 8
+        {
+            let buf = unsafe {
+                std::slice::from_raw_parts(InputBuffer as *const u8, InputBufferLength as usize)
+            };
+            if let Some(target) = super::reparse_substitute_name(buf) {
+                // The link object is the file the handle already names.
+                if let Some(link_nt_name) = query_handle_nt_name(FileHandle) {
+                    if super::reparse_creation_escapes(&link_nt_name, &target) {
+                        log_hook_str(
+                            "NtFsControlFile",
+                            Some(&link_nt_name),
+                            Some(&target),
+                            "refused-boundary-crossing-reparse",
+                            Outcome::Error(STATUS_ACCESS_DENIED as u32),
+                        );
+                        write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
+                        return STATUS_ACCESS_DENIED;
+                    }
+                }
+            }
+        }
+        stackable_hooks::call_next!(
+            FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FsControlCode,
+            InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength
+        )
+    }
+}
+
 // ─── Tests ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]

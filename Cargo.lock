@@ -772,6 +772,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-active-proxy-bench"
+version = "0.6.1"
+dependencies = [
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ah-admin-api"
 version = "0.6.1"
 dependencies = [
@@ -1875,6 +1886,7 @@ dependencies = [
 name = "ah-extensions"
 version = "0.6.1"
 dependencies = [
+ "ah-config-types",
  "ah-core",
  "ah-domain-types",
  "ah-org-context",

@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-active-proxy-bench"
+description = "Active Proxy v1 architecture contract and platform-tagged subprocess cost harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[[bin]]
+name = "active-proxy-cost-bench"
+path = "src/bin/active_proxy_cost_bench.rs"
+
+[[bin]]
+name = "active-proxy-bench-fixture"
+path = "src/bin/active_proxy_bench_fixture.rs"

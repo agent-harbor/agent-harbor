@@ -685,6 +685,14 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
         p.to_string()
     };
 
+    // Resolve a second drive letter that aliases the workspace volume
+    // (`subst X: D:\ws`, `DefineDosDevice`, a device-map object symlink) back
+    // to its real drive letter, so the § 5.2 classification below sees the
+    // workspace/backstore/blacklist object rather than an unrecognised drive.
+    // See `dealias_drive_letter_path` and § 5.11.  Only the *classification*
+    // uses the resolved spelling; the real syscall still names the alias.
+    let abs = resolve_aliased_drive_path(&abs).unwrap_or(abs);
+
     // Collapse `.` and `..` segments before shipping the path to the daemon.
     // Without this pass, a process running in `<ws>/sub` that opens
     // `../bin/target` ships `<ws>/sub/../bin/target` to the daemon, and the
@@ -1505,6 +1513,168 @@ pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
     map_nt_device_path_with_mappings(path, interpose_dos_device_mappings())
 }
 
+// ─── Drive-letter alias resolution (§ 5.11 "second drive letter") ──────────
+//
+// A DOS device map redirects a whole drive **letter**, never the underlying
+// volume, and the § 5.8 map only redirects the *workspace's* letter.  A
+// sandboxed process can therefore create a *second* drive letter that aliases
+// the workspace volume — `subst X: D:\ws`, `DefineDosDeviceW("X:", …)`, or a
+// direct `NtCreateSymbolicLinkObject` under its own device-map directory — and
+// then reach the workspace as `X:\<ws-relative>\file`, a spelling the launcher
+// never redirected and no published identity names.  Before this resolution,
+// the classifier saw an unrecognised drive letter and labelled the path as an
+// out-of-workspace drive (read-only passthrough), so the write escaped to the
+// **host** workspace under the net-OFF posture (and a blacklisted file spelled
+// through the alias skipped the blacklist deny).  See
+// `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.11, "A second drive
+// letter aliasing the workspace volume".
+//
+// The general fix the spec names is to key classification on the resolved
+// **(volume identity, volume-relative path)** of *every* drive letter,
+// resolving an unknown letter through the process's **live** device map at
+// classification time.  `QueryDosDeviceW` does exactly that read and never
+// opens a file, so it is safe to call from inside the classifier (no hook
+// re-entrancy, unlike `CreateFileW` / `GetFinalPathNameByHandleW`).  Creation
+// of such an alias inside the sandbox is *also* refused up front (see the
+// `DefineDosDevice*` / `NtCreateSymbolicLinkObject` hooks), so this resolution
+// is defence in depth and, for a host-placed alias visible through the
+// object-manager `\GLOBAL??` fallback, the primary line.
+//
+// The sandbox's own workspace/backstore letters are never de-aliased: they are
+// classified directly, and the workspace letter is § 5.8-redirected, so
+// `QueryDosDeviceW` would return the branch target rather than the host
+// volume.
+
+/// The sandbox's own workspace and backstore drive letters (`"D:"`), which
+/// must never be de-aliased.  Latched: the workspace/backstore roots are a
+/// launch-time property, so the env reads happen once, not per classification.
+static OWN_DRIVE_LETTERS: OnceCell<Vec<String>> = OnceCell::new();
+
+fn own_drive_letters() -> &'static [String] {
+    OWN_DRIVE_LETTERS
+        .get_or_init(|| {
+            let mut letters = Vec::new();
+            for value in [
+                std::env::var("AGENTHARBORFS_INTERPOSE_WORKDIR").ok(),
+                std::env::var(ENV_INTERPOSE_BACKSTORE).ok(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(drive) = drive_prefix(&value) {
+                    if !letters.iter().any(|d: &String| d.eq_ignore_ascii_case(&drive)) {
+                        letters.push(drive);
+                    }
+                }
+            }
+            letters
+        })
+        .as_slice()
+}
+
+/// If `dos_path`'s leading drive letter is an **alias** that resolves onto one
+/// of the sandbox's own (workspace/backstore) volumes, return the equivalent
+/// path spelled through that volume's real drive letter; otherwise `None`
+/// (the path keeps its original letter and classifies as before).
+///
+/// `own_drives` are the letters that must not be de-aliased.  `resolver(drive)`
+/// yields the drive letter's DOS-device target exactly as `QueryDosDeviceW`
+/// reports it from the calling process's live device map — e.g. `\??\D:\ws`
+/// for a `subst`, `\Device\HarddiskVolumeN` (optionally with a sub-path) for a
+/// raw `DefineDosDevice` / object-manager symlink, or `\??\Volume{…}` — or
+/// `None` when the letter names nothing.  The function is pure in `resolver`
+/// so it is exhaustively unit-tested without creating a real alias (which the
+/// creation hooks refuse anyway).
+///
+/// Chained aliases (a `subst` onto another `subst`) are followed with a small
+/// bound; a path that never reaches an own volume returns `None` and is left
+/// untouched, so an unrelated `subst X: C:\tools` still classifies exactly as
+/// `C:\tools\…` would (which for the real syscall is still opened through `X:`
+/// — only the *classification* consults the resolved spelling).
+fn dealias_drive_letter_path<F>(
+    dos_path: &str,
+    own_drives: &[String],
+    resolver: &F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let start = strip_windows_namespace_prefix(dos_path).replace('/', "\\");
+    // Only DOS drive-letter paths can carry a drive-letter alias.
+    let first_drive = drive_prefix(&start)?;
+    if own_drives.iter().any(|d| d.eq_ignore_ascii_case(&first_drive)) {
+        return None;
+    }
+
+    let mut current = start;
+    for _ in 0..8 {
+        let drive = drive_prefix(&current)?;
+        if own_drives.iter().any(|d| d.eq_ignore_ascii_case(&drive)) {
+            // Reached one of our own volumes by following the alias chain —
+            // `current` now names the object through the real drive letter.
+            return Some(current);
+        }
+        let target = resolver(&drive)?;
+        // Everything after the drive letter, separators preserved (`\ws\x`).
+        // Owned so it does not borrow `current` across the reassignment below.
+        let rest = strip_windows_namespace_prefix(&current)[drive.len()..].to_string();
+        let peeled = peel_nt_volume_wrappers(&target);
+        let peeled_trimmed = peeled.trim_end_matches('\\');
+        if peeled_trimmed.is_empty() {
+            return None;
+        }
+        if drive_prefix(peeled_trimmed).is_some() {
+            // `subst`-style target: another DOS drive-letter base path.
+            current = format!("{peeled_trimmed}{rest}");
+            continue;
+        }
+        // A device / volume-GUID target: reassemble and try the existing
+        // NT-device → drive-letter mapping (which knows the workspace and
+        // backstore volumes).
+        let device_path = if peeled_trimmed.to_ascii_lowercase().starts_with(r"device\") {
+            format!(r"\{peeled_trimmed}{rest}")
+        } else {
+            format!("{peeled_trimmed}{rest}")
+        };
+        // `None`: the alias does not reach a protected volume — leave it alone.
+        return nt_device_path_to_dos_path(&device_path);
+    }
+    None
+}
+
+/// Live `QueryDosDeviceW` lookups memoised per drive letter.  In-sandbox
+/// alias *creation* is refused, so the device map is stable for the life of
+/// the process after start and caching (including negative results, to keep
+/// the common `C:`/UNC path cheap) cannot go stale within a session.
+static DRIVE_ALIAS_CACHE: once_cell::sync::Lazy<
+    Mutex<std::collections::HashMap<String, Option<String>>>,
+> = once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// [`dealias_drive_letter_path`] wired to the live device map, cached.
+fn resolve_aliased_drive_path(dos_path: &str) -> Option<String> {
+    // Fast reject: nothing to do for a non-drive path or one already on an
+    // own volume, without touching the cache lock.
+    let drive = drive_prefix(strip_windows_namespace_prefix(dos_path))?;
+    let own = own_drive_letters();
+    if own.iter().any(|d| d.eq_ignore_ascii_case(&drive)) {
+        return None;
+    }
+    let resolver = |d: &str| -> Option<String> {
+        let key = d.to_ascii_uppercase();
+        if let Ok(cache) = DRIVE_ALIAS_CACHE.lock() {
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+        let answer = query_dos_device(&key);
+        if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
+            cache.insert(key, answer.clone());
+        }
+        answer
+    };
+    dealias_drive_letter_path(dos_path, own, &resolver)
+}
+
 // ─── Device-map-independent respelling of read-only passthrough ────────────
 //
 // Spec §5.2 row 3 (`ReadOnlyPassthrough`, "Read-only host access"):
@@ -1703,6 +1873,131 @@ pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
         out.push(relative);
     }
     Some(out.to_string_lossy().into_owned())
+}
+
+// ─── Alias-creation refusal (§ 5.11) ──────────────────────────────────────
+//
+// The classifier resolves an already-existing drive-letter alias
+// (`dealias_drive_letter_path`), but the sandbox should also refuse to *create*
+// a new boundary-crossing alias in the first place — defence in depth, and the
+// only line that keeps such an alias out of the shared private device map at
+// all.  Real developer tooling never creates drive-letter aliases or junctions
+// that cross the workspace boundary: MSYS2/Cygwin, gcc/MinGW, git and cargo
+// build with ordinary files, directories and (occasionally) in-tree symlinks —
+// none of them run `subst`, call `DefineDosDevice`, create object-manager
+// symbolic links, or set reparse points that point from outside the workspace
+// into it.  So the § 5.11 decision "refuse vs. resolve" is **refuse** for
+// creation: a `DefineDosDevice*` that (re)defines or removes a drive letter,
+// an `NtCreateSymbolicLinkObject` that names a drive-letter object, a
+// `CreateSymbolicLink*` / `FSCTL_SET_REPARSE_POINT` that plants a reparse point
+// at an out-of-workspace path whose target resolves into the workspace or a
+// blacklisted directory — each is refused with `ACCESS_DENIED`.
+
+/// Capability marker: this shim confines alias creation (§ 5.11) — the
+/// `DefineDosDevice*` / `NtCreateSymbolicLinkObject` refusals are installed.
+///
+/// Exported so a test probe running inside the sandbox can verify, *before*
+/// calling `DefineDosDeviceW`, that the call will be intercepted.  Without the
+/// hook, `DefineDosDeviceW` is serviced by CSRSS in the caller's logon-session
+/// DOS device map — outside the sandbox's private map — so a probe must never
+/// issue it under a shim that lacks this marker.  Returns the guard version.
+#[no_mangle]
+pub extern "C" fn agentharborfs_alias_guard_version() -> u32 {
+    1
+}
+
+/// Is `name` a DOS **drive-letter** device name (`"X:"`, case-insensitive,
+/// with any `\??\` / `\\?\` prefix and trailing separator ignored)?  This is
+/// exactly the shape `subst` and a drive-letter `DefineDosDevice` operate on,
+/// and the shape a boundary-crossing object-manager symlink names.  Non-drive
+/// device names (`"COM5"`, a mailslot, …) are left alone.
+pub(crate) fn is_drive_letter_device_name(name: &str) -> bool {
+    let n = strip_windows_namespace_prefix(name).trim_end_matches(['\\', '/']);
+    let b = n.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Resolve a reparse/symlink `target` (as named at creation) to an absolute
+/// host path, relative to the directory of `link_path` when it is not itself
+/// absolute.  `\??\`/`\\?\` prefixes on the target are stripped (an
+/// `FSCTL_SET_REPARSE_POINT` SubstituteName is an NT path).  Pure, so the
+/// join rule is unit-tested without touching the filesystem.
+pub(crate) fn link_target_absolute(link_path: &str, target: &str) -> String {
+    let t = strip_windows_namespace_prefix(target).replace('/', "\\");
+    let is_absolute = drive_prefix(&t).is_some()
+        || t.starts_with(r"\\")
+        || std::path::Path::new(&t).is_absolute();
+    if is_absolute {
+        return t;
+    }
+    let link = strip_windows_namespace_prefix(link_path).replace('/', "\\");
+    match std::path::Path::new(&link).parent() {
+        // Collapse `..` so `C:\out\link` → `..\ws\x` compares as `C:\ws\x`.
+        Some(parent) => self::nt_hooks::lexical_normalize_path(parent.join(&t))
+            .to_string_lossy()
+            .into_owned(),
+        None => t,
+    }
+}
+
+/// The `IO_REPARSE_TAG_MOUNT_POINT` (junction) reparse tag.
+pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+/// The `IO_REPARSE_TAG_SYMLINK` (directory/file symbolic link) reparse tag.
+pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// Extract the SubstituteName (the reparse target, an NT `\??\…` path) from a
+/// `REPARSE_DATA_BUFFER` as passed to `FSCTL_SET_REPARSE_POINT`, for the two
+/// name-surface tags that can alias the workspace volume — mount point
+/// (junction) and symlink.  Returns `None` for any other tag or a buffer too
+/// short to be well-formed.  Pure, so the little-endian layout is
+/// unit-tested.  Layout per MS-FSCC 2.1.2
+/// (<https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/>).
+pub(crate) fn reparse_substitute_name(buf: &[u8]) -> Option<String> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    // Offset of the variable-length `PathBuffer` within the reparse buffer:
+    // both layouts share SubstituteNameOffset/Length + PrintNameOffset/Length
+    // (8 bytes) after the 8-byte header; the symlink layout has an extra
+    // 4-byte `Flags` field before `PathBuffer`.
+    let path_buffer_offset = match tag {
+        IO_REPARSE_TAG_MOUNT_POINT => 16usize,
+        IO_REPARSE_TAG_SYMLINK => 20usize,
+        _ => return None,
+    };
+    if buf.len() < path_buffer_offset {
+        return None;
+    }
+    let subst_off = u16::from_le_bytes([buf[8], buf[9]]) as usize;
+    let subst_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+    let start = path_buffer_offset.checked_add(subst_off)?;
+    let end = start.checked_add(subst_len)?;
+    if subst_len == 0 || !subst_len.is_multiple_of(2) || end > buf.len() {
+        return None;
+    }
+    let units: Vec<u16> = buf[start..end]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Does creating a reparse point / symlink whose link object is at
+/// `link_path` and whose target is `target` cross the sandbox boundary from
+/// **outside** the workspace **into** the workspace or a blacklisted
+/// directory?  Such a link, placed where the shim does not mediate it, would
+/// let a later access reach the host workspace or a blacklisted file through
+/// the kernel's reparse resolution — so it is refused.  A link created inside
+/// the workspace is mediated by the daemon (overlay node) and is not this
+/// vector.
+pub(crate) fn reparse_creation_escapes(link_path: &str, target: &str) -> bool {
+    // Only an out-of-workspace link location is the escape vector.
+    if workspace_absolute(link_path).is_some() {
+        return false;
+    }
+    let resolved = link_target_absolute(link_path, target);
+    workspace_absolute(&resolved).is_some() || is_blacklisted(&resolved)
 }
 
 /// Verification probe for the Cygwin-fork DllMain question.
@@ -3748,6 +4043,158 @@ mod tests {
                 "the GUID form must be registered prefix-free, got {guid}"
             );
         }
+    }
+
+    #[test]
+    fn dealias_maps_a_subst_drive_onto_the_workspace_letter() {
+        // `subst X: D:\ws` — `QueryDosDeviceW("X:")` reports `\??\D:\ws`.
+        // A path through `X:` must classify as the workspace object `D:\ws\…`.
+        let own = vec!["D:".to_string()];
+        let resolver = |d: &str| -> Option<String> {
+            (d.eq_ignore_ascii_case("X:")).then(|| r"\??\D:\ws".to_string())
+        };
+        assert_eq!(
+            dealias_drive_letter_path(r"X:\sub\file.txt", &own, &resolver).as_deref(),
+            Some(r"D:\ws\sub\file.txt")
+        );
+        // The bare aliased root resolves to the target root (the trailing
+        // separator is carried through and is harmless for classification,
+        // which normalises it).
+        assert_eq!(
+            dealias_drive_letter_path(r"X:\", &own, &resolver).as_deref(),
+            Some(r"D:\ws\")
+        );
+    }
+
+    #[test]
+    fn dealias_follows_a_namespaced_alias_spelling() {
+        // The NT (`\??\X:\…`) and Win32 long-path (`\\?\X:\…`) spellings an
+        // `NtCreateFile` / `CreateFileW` caller can carry must de-alias too.
+        let own = vec!["D:".to_string()];
+        let resolver = |d: &str| -> Option<String> {
+            (d.eq_ignore_ascii_case("X:")).then(|| r"\??\D:\ws".to_string())
+        };
+        assert_eq!(
+            dealias_drive_letter_path(r"\??\X:\a\b", &own, &resolver).as_deref(),
+            Some(r"D:\ws\a\b")
+        );
+        assert_eq!(
+            dealias_drive_letter_path(r"\\?\X:\a\b", &own, &resolver).as_deref(),
+            Some(r"D:\ws\a\b")
+        );
+    }
+
+    #[test]
+    fn dealias_leaves_the_own_workspace_drive_untouched() {
+        // The workspace's own letter is § 5.8-redirected; resolving it would
+        // return the branch target, so it must never be de-aliased.
+        let own = vec!["D:".to_string()];
+        let resolver = |_: &str| -> Option<String> { panic!("own drive must not be resolved") };
+        assert_eq!(
+            dealias_drive_letter_path(r"D:\ws\file", &own, &resolver),
+            None
+        );
+    }
+
+    #[test]
+    fn dealias_leaves_an_unrelated_alias_alone() {
+        // `subst Y: C:\tools` does not reach a protected volume, so the path
+        // keeps its original letter (and is opened through it) — the resolver
+        // returns a target that maps to no own drive.
+        let own = vec!["D:".to_string()];
+        let resolver = |d: &str| -> Option<String> {
+            (d.eq_ignore_ascii_case("Y:")).then(|| r"\??\C:\tools".to_string())
+        };
+        assert_eq!(
+            dealias_drive_letter_path(r"Y:\pkg\x", &own, &resolver),
+            None
+        );
+        // A letter that names nothing (no alias) is left alone as well.
+        let none = |_: &str| -> Option<String> { None };
+        assert_eq!(dealias_drive_letter_path(r"Z:\x", &own, &none), None);
+    }
+
+    #[test]
+    fn dealias_follows_a_bounded_chain_without_looping() {
+        // `subst X: Y:\a` then `subst Y: D:\ws` — X → Y → D.
+        let own = vec!["D:".to_string()];
+        let resolver = |d: &str| -> Option<String> {
+            match d.to_ascii_uppercase().as_str() {
+                "X:" => Some(r"\??\Y:\a".to_string()),
+                "Y:" => Some(r"\??\D:\ws".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            dealias_drive_letter_path(r"X:\b\c", &own, &resolver).as_deref(),
+            Some(r"D:\ws\a\b\c")
+        );
+        // A self-referential cycle terminates (bound) and yields None.
+        let cycle = |d: &str| -> Option<String> {
+            match d.to_ascii_uppercase().as_str() {
+                "X:" => Some(r"\??\W:\a".to_string()),
+                "W:" => Some(r"\??\X:\a".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(dealias_drive_letter_path(r"X:\z", &own, &cycle), None);
+    }
+
+    #[test]
+    fn drive_letter_device_names_are_recognised() {
+        assert!(is_drive_letter_device_name("X:"));
+        assert!(is_drive_letter_device_name("x:"));
+        assert!(is_drive_letter_device_name(r"\??\Z:"));
+        assert!(is_drive_letter_device_name(r"\\?\W:\"));
+        // Not a drive letter — a named device, a path, a bare letter.
+        assert!(!is_drive_letter_device_name("COM5"));
+        assert!(!is_drive_letter_device_name(r"X:\sub"));
+        assert!(!is_drive_letter_device_name("X"));
+        assert!(!is_drive_letter_device_name("MyDevice"));
+    }
+
+    #[test]
+    fn link_target_absolute_joins_relative_targets_and_keeps_absolute_ones() {
+        assert_eq!(link_target_absolute(r"C:\out\link", r"D:\ws\x"), r"D:\ws\x");
+        // An NT SubstituteName is stripped of its `\??\` prefix.
+        assert_eq!(link_target_absolute(r"C:\out\link", r"\??\D:\ws"), r"D:\ws");
+        // A relative target resolves against the LINK's parent directory.
+        assert_eq!(link_target_absolute(r"C:\out\link", r"..\ws\x"), r"C:\ws\x");
+        // A UNC target is absolute.
+        assert_eq!(
+            link_target_absolute(r"C:\out\link", r"\\srv\share\x"),
+            r"\\srv\share\x"
+        );
+    }
+
+    #[test]
+    fn reparse_substitute_name_parses_mount_point_and_symlink_buffers() {
+        // Build a minimal well-formed REPARSE_DATA_BUFFER for each tag whose
+        // SubstituteName is `\??\D:\ws`.
+        fn build(tag: u32, path_buffer_offset: usize) -> Vec<u8> {
+            let subst: Vec<u16> = r"\??\D:\ws".encode_utf16().collect();
+            let subst_bytes: Vec<u8> = subst.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let mut buf = vec![0u8; path_buffer_offset + subst_bytes.len()];
+            buf[0..4].copy_from_slice(&tag.to_le_bytes());
+            let data_len = (path_buffer_offset - 8 + subst_bytes.len()) as u16;
+            buf[4..6].copy_from_slice(&data_len.to_le_bytes());
+            // SubstituteNameOffset = 0, SubstituteNameLength = subst_bytes.len().
+            buf[8..10].copy_from_slice(&0u16.to_le_bytes());
+            buf[10..12].copy_from_slice(&(subst_bytes.len() as u16).to_le_bytes());
+            buf[path_buffer_offset..].copy_from_slice(&subst_bytes);
+            buf
+        }
+        assert_eq!(
+            reparse_substitute_name(&build(IO_REPARSE_TAG_MOUNT_POINT, 16)).as_deref(),
+            Some(r"\??\D:\ws")
+        );
+        assert_eq!(
+            reparse_substitute_name(&build(IO_REPARSE_TAG_SYMLINK, 20)).as_deref(),
+            Some(r"\??\D:\ws")
+        );
+        // An unrelated tag and a truncated buffer yield None.
+        assert_eq!(reparse_substitute_name(&build(0xA000_0013, 16)), None);
+        assert_eq!(reparse_substitute_name(&[0u8; 4]), None);
     }
 
     #[test]
