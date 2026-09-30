@@ -1,4 +1,4 @@
-2977
+3017
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -6,6 +6,7 @@ ACCES
 ACPI
 ACPs
 ADDFD
+AHBD
 AHRC
 AKIA
 ALPC
@@ -51,6 +52,7 @@ Axxxx
 Ayron
 BACKSTORE
 BIGSERIAL
+BLACKL
 BYDAY
 BYHOUR
 BYMINUTE
@@ -88,6 +90,8 @@ CLOUDHV
 CMDTRACE
 CMSG
 COMPREPLY
+CONIN
+CONOUT
 CONSOLAS
 COSE
 CRIU
@@ -195,6 +199,7 @@ EVFILT
 EVTONLY
 EWMA
 EXDEV
+EXITWOW
 EXTSN
 EXWM
 Ediff
@@ -239,7 +244,9 @@ GBRP
 GETINFO
 GETLK
 GETPATH
+GFIBH
 GHES
+GLOBALROOT
 GOARCH
 GOCACHE
 GOPATH
@@ -328,6 +335,7 @@ LOCALAPPDATA
 LOCALSTACK
 LOCKPRG
 LOGNAME
+LONGUS
 LPTSTR
 LUID
 Landlock
@@ -451,6 +459,7 @@ PRIVMSGs
 PRIVS
 PRNG
 PRNGs
+PROGRA
 PSAPI
 PSEUDOCONSOLE
 PSIRT
@@ -748,6 +757,7 @@ affordances
 agenix
 agentapi
 agentclientprotocol
+agentfs
 agentharbor
 agentharborbot
 agentharborfs
@@ -779,6 +789,7 @@ amortise
 amortised
 amortises
 ampcode
+analysed
 anotherword
 anthropics
 apikey
@@ -930,6 +941,8 @@ callsite
 callsites
 camelCase
 cand
+canonicalised
+canonicalises
 capamb
 capbnd
 capget
@@ -945,6 +958,7 @@ cdrkit
 cdrom
 cdylib
 cdylibs
+centralised
 cestef
 cfgs
 cflags
@@ -1035,9 +1049,12 @@ condvar
 configmap
 configurator
 configurer
+confinability
+confinable
 conformances
 conhost
 conninfo
+conout
 consola
 containerd
 containerdisks
@@ -1150,6 +1167,8 @@ didchange
 diegetic
 diffable
 diffthis
+dirbuf
+dirctl
 dired
 direnv
 dirfd
@@ -1272,6 +1291,7 @@ exfil
 exfiltrating
 exfiltration
 exitstatus
+exitwow
 expectrl
 explainability
 explorable
@@ -1365,6 +1385,7 @@ fskit
 fskitd
 fslckout
 fsmodule
+fsop
 fsprogs
 fstat
 fstatat
@@ -1530,6 +1551,7 @@ infallible
 infobars
 init
 initdb
+initialisation
 initialise
 initialised
 initialprompt
@@ -1740,7 +1762,9 @@ mangen
 manpages
 manylinux
 marimo
+materialisation
 materialises
+materialising
 materializer
 matplotlib
 matrixed
@@ -1813,6 +1837,7 @@ mortems
 moto
 mountpoint
 mountpoints
+mountprobe
 movabs
 mpim
 mprotect
@@ -1926,6 +1951,7 @@ noninteractive
 nonroot
 noout
 norestart
+normalisation
 northeurope
 nosandbox
 nosniff
@@ -2240,6 +2266,7 @@ rebindable
 rebornix
 recentering
 recognise
+recognised
 recompiles
 recomputable
 reconnections
@@ -2339,6 +2366,7 @@ rollups
 rolname
 rootfs
 rpath
+rpool
 rprivate
 rstest
 ruamel
@@ -2348,6 +2376,7 @@ runas
 runbook
 runbooks
 runcmd
+rundll
 runloop
 runonce
 runtimepath
@@ -2425,6 +2454,7 @@ setresgid
 setresuid
 setrlimit
 setsecurity
+setshortname
 setsid
 setsockopt
 setuid
@@ -2580,12 +2610,14 @@ sysctls
 sysex
 sysfs
 sysinfo
+sysnative
 sysstat
 systemextension
 systemextensions
 systemextensionsctl
 systempreferences
 systemprofile
+syswow
 tablename
 tabnew
 tagid
@@ -2629,6 +2661,7 @@ textview
 textwrap
 theevilbit
 thinked
+thirding
 thiserror
 threadactor
 threadgroup
@@ -2713,6 +2746,7 @@ unattend
 unbuilt
 uncollectible
 unconfigured
+unconfinable
 unconverged
 unddownloaded
 undecryptable
@@ -2724,6 +2758,7 @@ unentitled
 unfinalized
 unflushed
 unforgeable
+unhookable
 unidiff
 uniffi
 unikernels
@@ -2734,8 +2769,10 @@ unittests
 unixepoch
 unixio
 unkillable
+unleased
 unlimiteds
 unlinkat
+unlistable
 unlogged
 unmapping
 unmodeled
@@ -2746,6 +2783,7 @@ unpersistable
 unreapable
 unresponded
 unreviewable
+unrewritten
 unsanitized
 unscannable
 unscanned
@@ -2786,6 +2824,7 @@ userlist
 usermod
 usermode
 userns
+userprop
 usize
 ustack
 utime
@@ -2839,6 +2878,7 @@ vitest
 vkms
 vmlinux
 vmmap
+vmmem
 vmpackage
 vmpackages
 vmstate

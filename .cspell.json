@@ -37,6 +37,7 @@
     "agenix",
     "agentapi",
     "agentclientprotocol",
+    "agentfs",
     "agentharbor",
     "agentharborbot",
     "agentharborfs",
