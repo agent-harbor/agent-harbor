@@ -200,6 +200,26 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
     move_only_self_to_supervisor(&current)
 }
 
+/// Escape one argv element for `systemd-run`'s command line: every `$`
+/// becomes `$$` so systemd's environment expansion passes it through
+/// literally. Byte-oriented so non-UTF-8 argv survives unchanged.
+#[cfg(target_os = "linux")]
+fn escape_systemd_run_arg(arg: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = arg.as_bytes();
+    if !bytes.contains(&b'$') {
+        return arg.to_os_string();
+    }
+    let mut escaped = Vec::with_capacity(bytes.len() + 2);
+    for &byte in bytes {
+        if byte == b'$' {
+            escaped.push(b'$');
+        }
+        escaped.push(byte);
+    }
+    std::ffi::OsString::from_vec(escaped)
+}
+
 #[cfg(target_os = "linux")]
 fn relaunch_in_delegated_scope() -> Result<PathBuf> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -235,14 +255,22 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         })
         .collect::<Result<Vec<_>>>()?;
 
+    // systemd-run performs `$VAR`/`${VAR}` environment expansion on the
+    // command it runs (warning about invalid names and substituting empty
+    // for them — which corrupts bash `${#var}` length operators and any
+    // other literal `$` in argv). Escape every `$` as `$$` so the inner ah
+    // receives its argv byte-identical.
+    let escaped_exe = escape_systemd_run_arg(current_exe.as_os_str());
+    let escaped_args: Vec<_> =
+        original_args.iter().map(|arg| escape_systemd_run_arg(arg)).collect();
     let mut child = std::process::Command::new(&systemd_run)
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={unit_name}"))
         .arg("--property=Delegate=yes")
         .arg("--property=KillMode=control-group")
         .arg("--")
-        .arg(&current_exe)
-        .args(original_args)
+        .arg(&escaped_exe)
+        .args(escaped_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
         .spawn()
         .with_context(|| {
@@ -7077,6 +7105,42 @@ mod tests {
             no_escape: false,
             branch_id: None,
             command: vec!["true".to_string()],
+        }
+    }
+
+    /// `systemd-run` expands `$VAR`/`${VAR}` in the command it runs —
+    /// warning and substituting empty for invalid names, which corrupts
+    /// bash `${#var}` length operators and any other literal `$` in argv
+    /// (the delegated-scope relaunch passes ah's own argv through it).
+    /// Every `$` must therefore be escaped as `$$`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_run_arg_escape_doubles_every_dollar() {
+        use std::ffi::OsStr;
+        for (input, expected) in [
+            ("bash", "bash"),
+            ("${#payload}", "$${#payload}"),
+            ("$HOME/x", "$$HOME/x"),
+            ("a$$b", "a$$$$b"),
+            ("$", "$$"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                escape_systemd_run_arg(OsStr::new(input)),
+                std::ffi::OsString::from(expected),
+                "input {input:?} must round-trip through systemd-run"
+            );
+        }
+        // Non-UTF-8 argv survives byte-identical apart from the doubling.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let input = OsStr::from_bytes(b"\xff$\xfe");
+            assert_eq!(
+                escape_systemd_run_arg(input),
+                std::ffi::OsString::from_vec(b"\xff$$\xfe".to_vec()),
+                "non-UTF-8 argv must survive"
+            );
         }
     }
 
