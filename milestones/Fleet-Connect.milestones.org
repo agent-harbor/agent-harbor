@@ -2640,8 +2640,13 @@
       commit.
 
       Everything else needed to build `ah` for this guest is solved and
-      recorded below, so the next attempt after the disk grows should be a
-      single `nix-store --realise` of the already-copied derivation.
+      recorded below. After the disk grows, the retry is: re-copy whatever the
+      guest's auto-GC has reclaimed from the seed, then `nix-store --realise`
+      the derivation, which is already on the guest. Expect to re-copy a large
+      part of it — the guest collected 646 of the 1,672 seeded paths while the
+      failing build pushed it against `min-free`, and nothing in the guest
+      roots them. Re-copying is cheap because the host side is gcrooted, so it
+      is transfer only, with no re-fetching and no crates.io work.
 
   *** What it took to get the guest that far
       Recorded because every one of these was a real obstacle and none of
