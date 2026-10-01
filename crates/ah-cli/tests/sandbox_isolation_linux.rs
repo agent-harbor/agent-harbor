@@ -556,19 +556,8 @@ fn footprint(scratch: &Path, tag: &str, scope_prefix: Option<&str>) -> HostFootp
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let scratch_s = scratch.to_string_lossy();
     let mounts_under_scratch = mountinfo.lines().filter(|l| l.contains(scratch_s.as_ref())).count();
-    // Count `ah-sandbox-*.scope` units anywhere under this user's systemd
-    // manager (`.../user@<uid>.service`), where the sandbox's delegated
-    // cgroup is created.
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let manager = cgroup.lines().find_map(|l| l.strip_prefix("0::")).and_then(|p| {
-        let components: Vec<&str> = p.split('/').collect();
-        let idx = components.iter().position(|c| c.starts_with("user@"))?;
-        Some(components[..=idx].join("/"))
-    });
-    let own_scopes = match (manager, scope_prefix) {
-        (Some(m), Some(prefix)) => {
-            count_scopes(&PathBuf::from(format!("/sys/fs/cgroup{m}")), prefix, 0)
-        }
+    let own_scopes = match (user_manager_cgroup(), scope_prefix) {
+        (Some(m), Some(prefix)) => count_scopes(&m, prefix, 0),
         // Before the sandbox is spawned its scope name cannot exist yet.
         _ => 0,
     };
@@ -577,6 +566,30 @@ fn footprint(scratch: &Path, tag: &str, scope_prefix: Option<&str>) -> HostFootp
         mounts_under_scratch,
         own_scopes,
     }
+}
+
+/// The cgroup of this user's systemd manager (`user@<uid>.service`), where
+/// `systemd-run --user` creates the sandbox's delegated scope.
+///
+/// It is NOT derived from this process's own cgroup: under a CI runner the
+/// test runs inside the runner's system service, which has no `user@`
+/// ancestor, and deriving it from there silently yielded no directory -- so
+/// every scope count was 0 and the residue check compared 0 with 0.
+fn user_manager_cgroup() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = std::fs::metadata("/proc/self").ok()?.uid();
+    let by_uid = PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    ));
+    if by_uid.is_dir() {
+        return Some(by_uid);
+    }
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let components: Vec<&str> = own.split('/').collect();
+    let idx = components.iter().position(|c| c.starts_with("user@"))?;
+    let dir = PathBuf::from(format!("/sys/fs/cgroup{}", components[..=idx].join("/")));
+    dir.is_dir().then_some(dir)
 }
 
 fn count_scopes(dir: &Path, prefix: &str, depth: usize) -> usize {
@@ -605,6 +618,10 @@ fn no_residue_after_exit() {
     let mut h = Harness::new("no_residue_after_exit");
     let tag = format!("{}", std::process::id());
     let scratch = h.scratch.path().to_path_buf();
+    h.check(
+        user_manager_cgroup().is_some(),
+        "prerequisite: cannot locate this user's systemd manager cgroup (user@<uid>.service)",
+    );
     let before = footprint(&scratch, &tag, None);
     h.note(format!("before: {before:?}"));
     // The workload daemonizes a sleeper and then lingers briefly so the
@@ -622,7 +639,9 @@ fn no_residue_after_exit() {
     // `ah agent sandbox` names its delegated scope after its own pid, and the
     // child IS that `ah` process.
     let scope_prefix = format!("ah-sandbox-{}-", child.id());
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Bounded well inside the nextest timeout so a missing scope fails with
+    // the control's message instead of a bare TIMEOUT.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut during = footprint(&scratch, &tag, Some(&scope_prefix));
     while (during.marker_processes == 0 || during.own_scopes == 0) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
