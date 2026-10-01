@@ -1,0 +1,291 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Design-First Product Development Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start at M1. Annotation is the capability the whole design depends on, because an unanchored "this isn't quite right" costs a round trip to disambiguate and a human round trip is the most expensive thing in the loop. M2 then makes a request reach a user who is not watching a browser tab, which is what makes the asynchronous model work at all. M3 and M4 serve the existing-product entry path and can proceed in parallel. M5 is the largest and the most speculative; it is last deliberately.
+  :last_updated: 2026-10-01
+  :current_milestone: M1
+  :executive_summary: Builds the capabilities design-first product development needs and does not have: annotated visual feedback, desktop-notification and tray delivery that works when the agent is on another machine, a screenshot-to-mockup pipeline for existing products with an enforced "this is a mockup" disclaimer, and research that explores every answer the user might give and prunes when they answer.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the earliest possible test of a product premise cheap and routine. An agent asked to build or change a product should get a visual mockup in front of the user before elaborating a feature catalog, collect feedback precise enough to act on without a second round trip, and keep research running speculatively while the user thinks. Deliver the missing pieces of that loop, and teach both third-party agents and Agent Harbor's own roles to use it.
+  :related_specs: [[file:../specs/Design-First-Product-Development.md][Design-First-Product-Development.md]], [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :END:
+
+  [[file:../specs/Design-First-Product-Development.md][Design-First-Product-Development.md]]
+  states the principle and the reasoning: research narrows a space of
+  possibilities while a mockup tests whether the space is the right one, so the
+  earliest test of the premise beats the most thorough elaboration of it. An agent
+  can research a product thoroughly and produce an excellent feature catalog for
+  the *wrong product*, with nothing in the research revealing the error.
+
+  Much of what that design needs already exists.
+  [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] is a 613-line subsystem
+  with =image= attachments documented for "screenshots, mockups, charts,
+  diagrams", iframe rendering over a =postMessage= protocol, the
+  request/wait/respond lifecycle with withdrawal, content upload for remote agents,
+  and TypeScript and Python wrappers. Screen capture exists as the
+  desktop-automation capability's =desktop_screenshot=. Storybook mockups in later
+  milestones are specified in Long-Horizon-Task-Execution § Phase 5.
+
+  Five things do not exist, and they are this campaign.
+
+** What is missing, measured
+
+  - *Annotation.* Nothing in =specs/= covers drawing on an attachment or anchoring
+    a comment to a location. The feedback types are text, choice and structured
+    responses; a user who wants to circle a region cannot.
+  - *Desktop delivery.* =Agent-Feedback.md= routes announcements to "the user's
+    active channel (Slack, Telegram, voice)" and mentions neither a desktop
+    notification nor the tray. =Communication-Channels.md= has no desktop or tray
+    content either.
+  - *The screenshot-to-mockup pipeline.* =desktop_screenshot= captures an image;
+    nothing says where captures live, how a mockup records which screen it derives
+    from, or how the two stay associated.
+  - *The disclaimer.* A mockup derived from a user's own software looks almost
+    right, so every approximation reads as a defect or an unrequested redesign.
+    Nothing makes the disclaimer a property of the artifact rather than a habit.
+  - *Speculative research.* Nothing expresses "explore all four answers now and
+    cancel three when the user replies".
+
+** Why the ordering
+
+  M1 first because the quality of the answer bounds everything downstream. M2
+  second because an asynchronous model in which the user must be watching a browser
+  tab is not asynchronous. M3 and M4 are the existing-product path and are
+  independent of each other. M5 last because it is the largest, and because it is
+  only worth building once there is something worth waiting for.
+
+* Milestones
+
+** M1: Annotated visual feedback
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Goal
+    Let a user answer a visual question by marking the design rather than by
+    describing what is wrong. "This isn't quite right" is not actionable; a region
+    plus two words usually is, and the difference is one human round trip — the most
+    expensive thing in this loop.
+
+*** Deliverables
+    - [ ] A feedback response may carry *annotations* over an =image= or rendered
+      HTML attachment: freehand marks, shapes, and strikethrough
+    - [ ] A comment may be *anchored to a location* on an attachment, so the remark
+      and its subject arrive together rather than requiring the agent to guess
+    - [ ] Annotations are expressed in a coordinate space that survives the
+      attachment being re-rendered at another size, since § "Viewport behaviour"
+      already makes the rendered width depend on the display
+    - [ ] The =postMessage= envelope in § "Iframe rendering" carries annotations
+      back, so the existing one renderer shared by the WebUI and the editor
+      extensions keeps parity rather than forking
+    - [ ] Variant comparison: several candidate designs in one request, annotated
+      independently, with the user's preference expressible
+    - [ ] An agent reads annotations as structured data, not as an image it must
+      interpret. A returned bitmap of scribbles would reproduce the problem this
+      milestone exists to solve
+    - [ ] =specs/Agent-Feedback.md= gains the annotation type and the coordinate
+      contract
+
+*** Verification
+    - test_name: test_an_anchored_comment_round_trips_with_its_location
+      description: A comment placed at a point on an attachment is returned with that location in a coordinate space the agent can resolve. Fails if the anchor is lost, which leaves the agent with prose it must disambiguate -- the round trip this milestone removes
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_annotation.rs
+
+    - test_name: test_annotations_survive_a_re_render_at_a_different_width
+      description: Annotations made at one rendered width resolve to the same image locations at another. Fails if coordinates are stored in display pixels, which the spec's own viewport behaviour makes variable
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_annotation.rs
+
+    - test_name: test_annotations_are_returned_as_structured_data
+      description: The response exposes marks and anchors as data an agent can enumerate, not as a composited image. Fails if an agent has to look at a picture of the feedback to act on it
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_annotation.rs
+
+    - test_name: test_the_webui_and_editor_renderers_stay_at_parity
+      description: Both consumers of the postMessage contract handle annotated responses identically. Fails if annotation forks the single shared renderer the spec requires
+      status: pending
+      file: webui/shared/src/viewmodel/feedback-annotation.test.ts
+
+** M2: Desktop notification and tray delivery, including from another machine
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Reach a user who is not watching a browser tab, and do it whether the session
+    runs on this workstation or on an executor elsewhere.
+
+*** Deliverables
+    - [ ] A pending feedback request raises a *desktop notification* on the user's
+      workstation
+    - [ ] Activating it opens either the Agent Harbor UI or a *popup anchored to the
+      tray icon* — the same request at two weights, the user's choice
+    - [ ] Delivery is independent of where the session runs: the agent authoring the
+      request does not know and does not need to. Agent-Feedback § "Upload content
+      files (optional, remote agents)" already anticipates the remote case for
+      content; the notification and interaction surface get the same treatment
+    - [ ] Announcements remain routed to the existing channels as well, so this is
+      an added surface and not a replacement
+    - [ ] Withdrawal retracts the notification, since § "Feedback lifecycle" already
+      allows an agent to withdraw a pending request and a stale notification would
+      send the user to a dead request
+    - [ ] Documented in =specs/Communication-Channels.md= alongside the other
+      channels
+
+*** Verification
+    - test_name: test_a_request_from_a_remote_executor_notifies_the_local_workstation
+      description: A session on another executor raises a request and the workstation's desktop notification appears with its content reachable. Fails if delivery works only for a local session, which is the case the client-server-executor plumbing exists to handle
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_desktop_delivery.rs
+
+    - test_name: test_the_tray_popup_and_the_webui_present_the_same_request
+      description: Both surfaces render one request identically, including attachments. Fails if the lightweight surface silently drops content the user needs to answer
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_desktop_delivery.rs
+
+    - test_name: test_withdrawing_a_request_retracts_its_notification
+      description: An agent withdrawing a pending request removes the desktop notification. Fails if a user can click through to a request that no longer exists
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_desktop_delivery.rs
+
+** M3: Screenshots of an existing product become mockup source material
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    When the task is to change existing software, make capturing its screens the
+    first step, and keep each mockup tied to the screen it came from.
+
+*** Deliverables
+    - [ ] A capture pass over a running application through the desktop-automation
+      capability, producing a durable set of screens with the navigation that
+      reached each one recorded
+    - [ ] Captures live in the feedback content directory's conventions, so a mockup
+      built from them needs no bespoke plumbing to be attachable
+    - [ ] Each derived mockup records *which* capture it derives from, so a user's
+      annotation can be related back to the real screen
+    - [ ] The Desktop-Automation skill is corrected: it currently tells agents to
+      prefer the accessibility tree and to use screenshots "for visual verification
+      only", which is right for *understanding* a UI and wrong for gathering
+      *visual source material*. Both uses are legitimate; the skill must say which
+      is which
+    - [ ] Capture works headless where the platform allows it, and fails with a
+      clear reason where it does not, rather than producing blank images
+
+*** Verification
+    - test_name: test_a_capture_pass_records_screens_with_their_navigation
+      description: Capturing an application yields images plus the route to each screen. Fails if screens arrive without provenance, leaving an agent unable to say which screen a mockup or an annotation refers to
+      status: pending
+      file: crates/ah-cli/tests/screen_capture_pipeline.rs
+
+    - test_name: test_a_derived_mockup_names_its_source_capture
+      description: A mockup built from a capture carries that association through to the feedback request. Fails if the link is lost, which is what makes an annotation unmappable back to the real product
+      status: pending
+      file: crates/ah-cli/tests/screen_capture_pipeline.rs
+
+    - test_name: test_capture_fails_loudly_rather_than_returning_blank_images
+      description: On a platform or display configuration where capture cannot work, the pass errors with the reason. Fails if blank or black images are returned, which an agent will mistake for a sparse UI
+      status: pending
+      file: crates/ah-cli/tests/screen_capture_pipeline.rs
+
+** M4: A derived mockup cannot be shown without its disclaimer
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :END:
+
+*** Goal
+    Make the "this is a visual mockup, not your actual product" statement a property
+    of the artifact rather than a habit of whoever assembled it.
+
+    The failure it prevents is specific. A mockup derived from the user's own
+    software looks almost right, so every place it approximates reads as a defect or
+    as an unrequested redesign — and the feedback the user then gives is about the
+    wrong thing, which wastes the round trip this whole design is built to spend
+    carefully.
+
+*** Deliverables
+    - [ ] A mockup attachment is marked as *derived*, and a derived attachment
+      renders an unmissable disclaimer in every surface that can show it — WebUI,
+      tray popup and editor extensions
+    - [ ] The disclaimer states both halves: that this is a mockup rather than a
+      rendering of the real product, and that differences are mockup artifacts
+      rather than proposed changes
+    - [ ] A derived attachment presented without the disclaimer is a *failure*, not
+      a lint warning: the renderer refuses or the request is rejected at creation
+    - [ ] The guidance for agents says to mark it, and the enforcement does not
+      depend on their doing so
+
+*** Verification
+    - test_name: test_a_derived_attachment_cannot_render_without_its_disclaimer
+      description: Attempting to present a derived mockup with the disclaimer suppressed fails. Fails if the disclaimer is advisory, since the whole point is that a well-meaning agent forgetting it corrupts the feedback
+      status: pending
+      file: crates/ah-rest-server/tests/mockup_disclaimer.rs
+
+    - test_name: test_every_surface_shows_the_disclaimer
+      description: WebUI, tray popup and editor rendering all display it for the same attachment. Fails if the lightweight surface omits it, which is where a user is most likely to glance and misread
+      status: pending
+      file: webui/shared/src/viewmodel/mockup-disclaimer.test.ts
+
+** M5: Research that explores every possible answer and prunes on reply
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Goal
+    Make the time a user spends thinking productive. While a feedback request is
+    outstanding, research continues across the branches the answer might open, and
+    an arriving answer prunes the tree rather than starting it.
+
+    This is affordable for one reason, and the campaign in
+    =milestones/2026-10-01-agentic-ux-improvements.milestones.org= is where it is
+    measured: isolation is copy-on-write, so exploring four candidate answers costs
+    four branches rather than four checkouts. The cost of a rejected branch is the
+    work already done, not the serialized delay that asking-then-researching incurs.
+
+*** Deliverables
+    - [ ] A pending feedback request can carry the set of answers being explored, so
+      the speculation is recorded rather than implicit in which sessions happen to
+      be running
+    - [ ] An arriving answer *cancels* the sessions exploring the excluded branches,
+      releasing their workspaces — not merely annotates a catalog
+    - [ ] Surviving research is re-aimed by the answer, so a reply that rules out a
+      direction narrows what remains rather than only deleting work
+    - [ ] The feature map presented to the user is assembled *downstream* of the
+      feedback. A catalog built before the answers and then patched is the failure
+      this design exists to prevent, so the ordering is enforced rather than
+      recommended
+    - [ ] A bound on speculation, because branches are cheap and not free: a limit
+      on concurrent speculative sessions, with the excess queued
+    - [ ] Long-Horizon-Task-Execution's phase ordering is amended so the first
+      mockup runs concurrently with Phase 1 research and ahead of Phase 4, without
+      removing the Storybook mockups later milestones produce
+
+*** Verification
+    - test_name: test_an_answer_cancels_the_branches_it_excludes
+      description: Four speculative sessions, one answer, and the three excluded sessions are cancelled with their workspaces released. Fails if rejected speculation keeps running or keeps its branch, which turns cheap exploration into an accumulating cost
+      status: pending
+      file: ah-lib/tests/speculative-research.test.ts
+
+    - test_name: test_the_feature_catalog_is_assembled_after_the_feedback
+      description: A catalog produced for user prioritization reflects the mockup answers. Fails if a catalog assembled beforehand is patched afterwards, which is the ordering this design inverts
+      status: pending
+      file: ah-lib/tests/speculative-research.test.ts
+
+    - test_name: test_speculation_respects_a_concurrency_bound
+      description: More candidate answers than the configured bound queues the excess rather than launching all of them. Fails if "isolation is cheap" is read as "isolation is free"
+      status: pending
+      file: ah-lib/tests/speculative-research.test.ts
