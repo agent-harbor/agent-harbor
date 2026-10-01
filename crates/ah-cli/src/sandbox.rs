@@ -200,24 +200,37 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
     move_only_self_to_supervisor(&current)
 }
 
-/// Escape one argv element for `systemd-run`'s command line: every `$`
-/// becomes `$$` so systemd's environment expansion passes it through
-/// literally. Byte-oriented so non-UTF-8 argv survives unchanged.
+/// The first systemd release whose `systemd-run` expands `$VAR`/`${VAR}` in
+/// the command it runs, and so the first that accepts
+/// `--expand-environment=`. Before v254, `systemd-run` passes argv through
+/// unchanged and rejects that option.
 #[cfg(target_os = "linux")]
-fn escape_systemd_run_arg(arg: &std::ffi::OsStr) -> std::ffi::OsString {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let bytes = arg.as_bytes();
-    if !bytes.contains(&b'$') {
-        return arg.to_os_string();
+const SYSTEMD_RUN_EXPANDS_ENVIRONMENT_SINCE: u32 = 254;
+
+/// Parse the major version from `systemd-run --version`'s first line
+/// (`systemd 255 (255.4-1ubuntu8)`).
+#[cfg(target_os = "linux")]
+fn parse_systemd_major_version(version_output: &str) -> Option<u32> {
+    let first = version_output.lines().next()?;
+    let mut words = first.split_whitespace();
+    if words.next()? != "systemd" {
+        return None;
     }
-    let mut escaped = Vec::with_capacity(bytes.len() + 2);
-    for &byte in bytes {
-        if byte == b'$' {
-            escaped.push(b'$');
-        }
-        escaped.push(byte);
-    }
-    std::ffi::OsString::from_vec(escaped)
+    words.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Whether `systemd-run` must be told not to expand `$` in the relaunched
+/// argv. An unreadable version is treated as a modern systemd: the option is
+/// then passed, and a systemd too old to know it refuses loudly instead of
+/// silently rewriting the sandboxed command.
+#[cfg(target_os = "linux")]
+fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
+    std::process::Command::new(systemd_run)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|out| parse_systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
+        .is_none_or(|major| major >= SYSTEMD_RUN_EXPANDS_ENVIRONMENT_SINCE)
 }
 
 #[cfg(target_os = "linux")]
@@ -255,22 +268,26 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // systemd-run performs `$VAR`/`${VAR}` environment expansion on the
-    // command it runs (warning about invalid names and substituting empty
-    // for them — which corrupts bash `${#var}` length operators and any
-    // other literal `$` in argv). Escape every `$` as `$$` so the inner ah
-    // receives its argv byte-identical.
-    let escaped_exe = escape_systemd_run_arg(current_exe.as_os_str());
-    let escaped_args: Vec<_> =
-        original_args.iter().map(|arg| escape_systemd_run_arg(arg)).collect();
-    let mut child = std::process::Command::new(&systemd_run)
-        .args(["--user", "--scope", "--quiet", "--collect"])
+    // systemd-run >= 254 performs `$VAR`/`${VAR}` environment expansion on
+    // the command it runs (substituting empty for unset or invalid names,
+    // which corrupts bash `${#var}` length operators and any other literal
+    // `$` in argv). Turn that off so the inner ah receives its argv
+    // byte-identical. Older systemd-run does not expand and does not know
+    // the option, so it gets the argv as-is. Escaping `$` as `$$` instead is
+    // wrong on those older releases: the doubled `$$` reaches the sandboxed
+    // shell verbatim, where it is the shell's PID.
+    let mut command = std::process::Command::new(&systemd_run);
+    command.args(["--user", "--scope", "--quiet", "--collect"]);
+    if systemd_run_needs_expand_environment_off(&systemd_run) {
+        command.arg("--expand-environment=no");
+    }
+    let mut child = command
         .arg(format!("--unit={unit_name}"))
         .arg("--property=Delegate=yes")
         .arg("--property=KillMode=control-group")
         .arg("--")
-        .arg(&escaped_exe)
-        .args(escaped_args)
+        .arg(&current_exe)
+        .args(&original_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
         .spawn()
         .with_context(|| {
@@ -7187,38 +7204,27 @@ mod tests {
         }
     }
 
-    /// `systemd-run` expands `$VAR`/`${VAR}` in the command it runs —
-    /// warning and substituting empty for invalid names, which corrupts
-    /// bash `${#var}` length operators and any other literal `$` in argv
-    /// (the delegated-scope relaunch passes ah's own argv through it).
-    /// Every `$` must therefore be escaped as `$$`.
+    /// The delegated-scope relaunch passes ah's own argv through
+    /// `systemd-run`, which expands `$` from v254 on. The version gate
+    /// decides whether `--expand-environment=no` is passed, so it must read
+    /// the release correctly from real `--version` output.
     #[cfg(target_os = "linux")]
     #[test]
-    fn systemd_run_arg_escape_doubles_every_dollar() {
-        use std::ffi::OsStr;
-        for (input, expected) in [
-            ("bash", "bash"),
-            ("${#payload}", "$${#payload}"),
-            ("$HOME/x", "$$HOME/x"),
-            ("a$$b", "a$$$$b"),
-            ("$", "$$"),
-            ("", ""),
+    fn systemd_major_version_parses_real_version_banners() {
+        for (banner, expected) in [
+            ("systemd 258 (258.7)\n+PAM +AUDIT", Some(258)),
+            ("systemd 255 (255.4-1ubuntu8.6)\n+PAM", Some(255)),
+            ("systemd 254 (254)", Some(254)),
+            ("systemd 249 (249.11-0ubuntu3.12)\n+PAM", Some(249)),
+            ("systemd 253~rc1 (253~rc1)", Some(253)),
+            ("", None),
+            ("not-systemd 300", None),
+            ("systemd", None),
         ] {
             assert_eq!(
-                escape_systemd_run_arg(OsStr::new(input)),
-                std::ffi::OsString::from(expected),
-                "input {input:?} must round-trip through systemd-run"
-            );
-        }
-        // Non-UTF-8 argv survives byte-identical apart from the doubling.
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::{OsStrExt, OsStringExt};
-            let input = OsStr::from_bytes(b"\xff$\xfe");
-            assert_eq!(
-                escape_systemd_run_arg(input),
-                std::ffi::OsString::from_vec(b"\xff$$\xfe".to_vec()),
-                "non-UTF-8 argv must survive"
+                parse_systemd_major_version(banner),
+                expected,
+                "banner {banner:?}"
             );
         }
     }

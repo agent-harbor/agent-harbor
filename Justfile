@@ -1102,10 +1102,17 @@ check-cross-tree-generated-artifacts:
     # same normalization the committed copy went through. Without this the job
     # would report drift for a reformatting difference, which is the failure
     # mode that gets a check disabled.
-    yarn prettier --write \
+    # yarn reports its own errors on stdout, so a failure must print what it
+    # captured; silencing stdout made a missing `yarn install` fail with no
+    # message at all.
+    if ! prettier_out="$(yarn prettier --write \
       js-libs/embed-protocol/src/generated/redteam-catalog.ts \
       js-libs/embed-protocol/src/generated/manifest-vectors.ts \
-      js-libs/embed-protocol/src/generated/manifest-fold-table.ts >/dev/null
+      js-libs/embed-protocol/src/generated/manifest-fold-table.ts 2>&1)"; then
+      echo "$prettier_out" >&2
+      echo "ERROR: prettier could not normalize the re-rendered .ts copies (run \`yarn install\` first)." >&2
+      exit 1
+    fi
     status=0
     for copy in "${copies[@]}"; do
       if ! cmp -s "$copy" "$snapshot/$(echo "$copy" | tr '/' '_')"; then
