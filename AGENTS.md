@@ -18,6 +18,42 @@ Top-level `ah` subcommands relevant to agent-driven work:
   coding agent with AHR session recording enabled.
 - `ah tui` — open the dashboard TUI.
 
+# Using Agent Harbor agentically
+
+When the operator **explicitly asks** for Agent Harbor's agentic CLI interface to
+be used for a task — "use agent harbor for this", "run it through the `ah` CLI",
+"spawn an AH session" — read the skill
+[`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`](ah-lib/skills/Agentic-Development-With-Agent-Harbor.md)
+first and follow it. It covers the branch → empty session → `ah session prompt`
+loop, executor discovery, monitoring without polling, and how to debug a session
+from its logs, recordings and locally instrumented builds.
+
+Do not reach for it unprompted. Driving a task through `ah` costs more than doing
+the work directly, and it is the operator's call whether that cost buys something
+— isolation, parallelism, another operating system, a durable recording.
+
+Three obligations come with using it, and they are the reason this paragraph is in
+AGENTS.md rather than only in the skill:
+
+1. **Expect to find problems, and file them.** This interface is new and
+   under-exercised. The bar for an issue is not a crash: *any situation in which
+   you ended up confused is a UX defect*. Accurate output that led you to a
+   confident wrong conclusion counts. Follow
+   [`ah-lib/guides/Recording-Issues.md`](ah-lib/guides/Recording-Issues.md), ground
+   the expectation in a verbatim spec quote, and report what you measured rather
+   than what you inferred. If no spec covers the case, say the spec is incomplete
+   and argue why it should.
+2. **Replicate a confirmed issue as a minimized integration test**, exercising the
+   real path rather than a mock of it, before fixing it.
+3. **Prove the test with a mutation.** Revert the fix, watch the test fail, restore
+   the fix. A test you have not seen fail is a test whose meaning you do not know,
+   and two fixes in this repository shipped with tests that passed without
+   exercising what they claimed.
+
+Gaps that are already tracked in
+[`milestones/2026-10-01-agentic-ux-improvements.milestones.org`](milestones/2026-10-01-agentic-ux-improvements.milestones.org)
+are not new issues — the skill lists them. Anything else is.
+
 # Testing your changes
 
 **On native Windows, invoke `just` directly.** Recipes already use `repro exec`

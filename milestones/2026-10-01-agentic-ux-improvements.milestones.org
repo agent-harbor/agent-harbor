@@ -1,19 +1,19 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-#+TITLE: Sub-Session Agentic UX Milestones
+#+TITLE: Agentic UX Improvements Milestones
 
 * Document
   :PROPERTIES:
-  :next_steps: Start at M1, which is a prerequisite rather than a preference: M2 adds a query surface, and a query surface over unrecorded parentage answers confidently and wrongly. M1-M2 together are the slice that makes a fan-out visible at all, and they can be validated by running the next review session under them. M3 must land before the batching workaround in `ReviewRunSessions::finish_reviewer` is touched, because that batch currently protects a real invariant. M4 is the largest and is independent of M1-M3, so it can proceed in parallel. M5 is a small, self-contained fix worth taking early for the measurement value it restores.
+  :next_steps: M8 and M9 are the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M1 then precedes M2 as a prerequisite rather than a preference: M2 adds a query surface, and a query surface over unrecorded parentage answers confidently and wrongly. M1-M2 together are the slice that makes a fan-out visible at all, and they can be validated by running the next review session under them. M3 must land before the batching workaround in `ReviewRunSessions::finish_reviewer` is touched, because that batch currently protects a real invariant. M4 is the largest and is independent of M1-M3, so it can proceed in parallel. M5 is a small, self-contained fix worth taking early for the measurement value it restores.
   :last_updated: 2026-10-01
   :current_milestone: M1
-  :executive_summary: Lifts the sub-session primitives `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication -- into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Make the relationship between a session and the sessions it spawns a property of the substrate rather than something each command reimplements or omits. Record parentage at the single spawn point every workflow already funnels through, expose it through `ah session`, give the status taxonomy a terminal state that distinguishes finished work from released resources, and implement the one shared detach helper `specs/Auto-Daemonization.md` asks for so an agent caller keeps its turn free whichever command it invoked. Treat a caller's confusion as a defect of the same kind as a crash.
+  :initiative_goals: Make Agent Harbor as usable by an agent caller as it is by a person at a terminal. An agent must be able to create a branch, start a session in it with no initial prompt, drive it incrementally, discover which executors it may run on, and learn what its sessions spawned -- all without a terminal and without polling. Make the relationship between a session and the sessions it spawns a property of the substrate rather than something each command reimplements or omits. Record parentage at the single spawn point every workflow already funnels through, expose it through `ah session`, give the status taxonomy a terminal state that distinguishes finished work from released resources, and implement the one shared detach helper `specs/Auto-Daemonization.md` asks for so an agent caller keeps its turn free whichever command it invoked. Treat a caller's confusion as a defect of the same kind as a crash.
   :related_specs: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/CLI/review.md][review.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
   :END:
 
@@ -419,3 +419,123 @@
       description: A run that nudged a reviewer four times reports four attempts and the remaining budget. Fails if retries stay invisible, leaving a slow run and a retried run indistinguishable to the caller
       status: pending
       file: crates/ah-cli/tests/review_outcome_truthfulness.rs
+
+** M8: An empty session in a branch, driven by `ah session prompt`
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Goal
+    Let an agent create a branch, start a session inside it with *no initial
+    prompt*, and drive that session forward in steps — the shape a person already
+    gets by launching =claude= or =codex= bare in a checkout, and the shape an agent
+    cannot get at all today.
+
+    The pieces exist and do not join up. =ah branch create= provisions an isolated
+    workspace (=--working-copy=, =--fs-snapshots=, =--task-id=). =ah session prompt=
+    drives a session. The role prompt registry exists
+    (=ah-lib/roles/{auditor,implementation,planning,research,reviewer,supervisor}=,
+    keyed =[prompts.roles.*]= in =specs/Configuration.md=). What is missing is the
+    middle: *no launching command accepts an existing branch*, and =ah task= refuses
+    to start without work — "Non-interactive mode requires =--prompt= or
+    =--prompt-file=" (=crates/ah-cli/src/task.rs:1369=), with an empty prompt
+    aborting outright (=:1380=).
+
+    So an agent's only way in is to decide the whole task up front, which is the
+    opposite of how an agent works: it wants a workspace, then a conversation.
+
+*** Deliverables
+    - [ ] A launching command accepts an existing branch created by =ah branch
+      create=, rather than only provisioning its own
+    - [ ] A session may start with *no prompt*. The session is live, has an id, and
+      waits. This is a supported state, not an error path
+    - [ ] =--role <name>= selects the system prompt from the existing registry, so an
+      empty session is still a *configured* session. An unknown role fails with the
+      list of known roles rather than silently running unconfigured
+    - [ ] The two callers diverge on *one* decision, resolved by the shared helper
+      from M4: a person gets an interactive TUI attached to the session; an agent
+      gets the session id printed and the process returns
+    - [ ] =ah session prompt <id> "…"= drives an empty session as it drives any other,
+      with no special case for "was started without a prompt"
+    - [ ] Documented in =specs/CLI.md= and the role registry's own documentation, and
+      exercised by the skill in =ah-lib/skills/= so the documented flow is the tested
+      flow
+
+*** Verification
+    - test_name: test_a_session_starts_empty_in_an_existing_branch_and_waits
+      description: A session created against a branch from `ah branch create` with no prompt is live, has an id, and has run no turn. Fails if an empty start is rejected, which is today's behaviour and the reason an agent must decide the whole task up front
+      status: pending
+      file: crates/ah-cli/tests/empty_session_in_branch.rs
+
+    - test_name: test_an_agent_caller_gets_an_id_and_a_person_gets_a_tui
+      description: With IN_AGENT_SHELL set the command prints the session id and exits; without it a TUI is attached. Fails if the two callers diverge anywhere but the one decision the shared detach helper owns
+      status: pending
+      file: crates/ah-cli/tests/empty_session_in_branch.rs
+
+    - test_name: test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly
+      description: `--role reviewer` applies that registry entry; `--role nonsense` fails naming the known roles. Fails if an unknown role silently yields an unconfigured session, which is indistinguishable from a working one until its output is wrong
+      status: pending
+      file: crates/ah-cli/tests/empty_session_in_branch.rs
+
+    - test_name: test_session_prompt_drives_an_empty_session_with_no_special_case
+      description: Two successive prompts to a session started empty behave as they would to a session started with work. Fails if an empty session needs a different driving command, which would make the skill's documented flow branch on how the session began
+      status: pending
+      file: crates/ah-cli/tests/empty_session_in_branch.rs
+
+** M9: Executors and their capabilities are discoverable, and usable as targets
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Let an agent find out which executors it may run on, what each can do, and then
+    create a branch and a session on one of them through an Agent Harbor server.
+
+    The server side largely exists: =/api/v1/executors=, =/api/v1/executors/summary=
+    and =/api/v1/executors/fleet-availability= are routed, and =Executor= already
+    carries =snapshotCapabilities=
+    (=crates/ah-rest-api-contract/src/types.rs:5456=). The CLI side does not:
+    =ah executor= offers =provision= and =enroll= and nothing else — no =list=, no
+    =show=, no capability query. An agent therefore cannot discover a fleet it is
+    entitled to use, which is the same CLI-plumbing-over-existing-endpoints gap
+    =specs/Auto-Daemonization.md= § "Implementation gap" describes for launches.
+
+*** Deliverables
+    - [ ] =ah executor list= and =ah executor show <id>= over the existing endpoints,
+      with =--json=
+    - [ ] Capabilities are reported in a form an agent can *match against* rather
+      than read: OS and architecture, snapshot providers, sandbox profiles available,
+      and whether the caller is entitled to use it
+    - [ ] =ah branch create --executor <id>= and the M8 session start accept an
+      executor target, so a branch and a session can be created on a machine other
+      than this one
+    - [ ] Capability mismatch fails *before* provisioning, naming the unmet
+      requirement — a =cow-overlay= request against an executor without a ZFS
+      provider is the worked example, since this campaign hit exactly that as
+      "packaged daemon cannot serve cow-overlay"
+    - [ ] Discovery output distinguishes "no executors" from "no entitlement to see
+      them", which this campaign's hosted-inventory issues show are easy to confuse
+      and have opposite remedies
+
+*** Verification
+    - test_name: test_executor_list_and_show_report_matchable_capabilities
+      description: list and show report OS, architecture, snapshot providers and entitlement in --json. Fails if capabilities come back as prose an agent must parse, which makes automated target selection guesswork
+      status: pending
+      file: crates/ah-cli/tests/executor_discovery.rs
+
+    - test_name: test_a_branch_and_session_can_be_created_on_a_remote_executor
+      description: With an executor target, the branch and the session are created there and the printed session id drives it from here. Fails if remote targeting works for branches but not sessions, leaving a workspace an agent cannot use
+      status: pending
+      file: crates/ah-cli/tests/executor_discovery.rs
+
+    - test_name: test_an_unsatisfiable_capability_fails_before_provisioning
+      description: Requesting cow-overlay against an executor with no ZFS provider fails naming the unmet requirement, before any resource is created. Fails if the mismatch surfaces as a late runtime error, the shape that produced this campaign's cow-overlay issue
+      status: pending
+      file: crates/ah-cli/tests/executor_discovery.rs
+
+    - test_name: test_no_executors_is_distinguishable_from_no_entitlement
+      description: An empty fleet and an unentitled caller produce different, actionable messages. Fails if both render as an empty list, which sends the reader to the wrong remedy
+      status: pending
+      file: crates/ah-cli/tests/executor_discovery.rs
