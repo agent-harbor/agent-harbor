@@ -440,6 +440,7 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Definition**: The subset of a project's spec content that is **authoritatively the developer's** — things we are _certain_ the developer wants (stated intent, mandated features, non-negotiable constraints) — as opposed to content the agents decided or inferred. Captured in designated spec files / provenance markers (see [Spec-Writing.md](Spec-Writing.md), [Feature-Catalog.md](Feature-Catalog.md)).
 - **Notes**: The Manager Agent must stay aligned with the authoritative requirements; it reads them from the project's spec files rather than having them injected ad hoc. See [Manager-Agent.md](Manager-Agent.md).
 - **Writing and reviewing them**: State them as outcomes, and label any required means a _non-negotiable constraint_. Everything else in a spec is **design**, which names the requirements it serves and which review may replace. A finding that would change an authoritative requirement goes to the developer and is never applied. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
+- **Soft areqs**: Targets, typically numeric budgets, that planning and review never change, but that the implementer may relax by up to a stated tolerance (25% by default) on recorded measurements, notifying the developer. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
 
 ## Usage Guidance
 
