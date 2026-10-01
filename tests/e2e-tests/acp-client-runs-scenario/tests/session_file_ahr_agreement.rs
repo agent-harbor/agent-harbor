@@ -5549,8 +5549,8 @@ mod change_point_resolution_tests {
     fn real_corpus_resolves_uncaptured_versions_to_change_points() {
         let mut log = TestLog::new("real_corpus_resolves_uncaptured_versions_to_change_points");
         // No copilot fallback probe: the agent window has rolled past every
-        // copilot archive (baseline 1.0.48 is out of window and 1.0.70 left the
-        // window too), so no (uncaptured version, prior baseline) pair exists
+        // copilot archive (the only archive is 1.0.48; the window is 1.0.78+),
+        // so no (uncaptured version, prior baseline) pair exists
         // to resolve. Re-add a copilot probe when `just record-agent-archive`
         // captures an in-window baseline; fallback stays covered by the
         // codex and claude-code probes below, and any matrix cell
@@ -5597,7 +5597,7 @@ mod change_point_resolution_tests {
         // newest captured schema at or below it.
         //
         // This used to probe 2.1.150, which has since rolled OUT of the nix
-        // window (it now jumps from 2.1.149 to 2.1.214). Out-of-window
+        // window (it now jumps from 2.1.149 to 2.1.221). Out-of-window
         // versions intentionally resolve to nothing so the matrices fail
         // closed with the recording diagnostic, hence the move to a version
         // that really is in-window and uncaptured.
@@ -5612,7 +5612,7 @@ mod change_point_resolution_tests {
         );
 
         // No opencode probe: the agent window has rolled past every opencode
-        // archive (the window is 1.18.4+, the newest archive is 1.17.18), so
+        // archive (the window is 1.18.12+, the newest archive is 1.17.18), so
         // no (uncaptured version, prior baseline) pair exists to resolve.
         // Re-add an opencode probe when `just record-agent-archive` captures
         // an in-window baseline; fallback stays covered by the codex and
