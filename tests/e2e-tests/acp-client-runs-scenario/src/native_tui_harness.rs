@@ -2512,13 +2512,16 @@ impl NativeTuiHarness {
         }
 
         // Thread the REAL native-agent version to the proxy. Its question-capability
-        // model is version-EXACT for some agents (e.g. Claude `AskUserQuestion` is
-        // absent from `-acp` builds, so the registry only marks specific CLI
-        // versions Supported). Without the version the proxy resolves it to
-        // "unknown", `classify(...)` returns Invalid, and the scripted question tool
-        // call is NEVER emitted — the agent silently skips straight to the follow-up,
-        // so a native-TUI question round-trip can appear to "continue" without any
-        // real question ever being asked. Detect it from the native binary.
+        // model is version-AWARE (e.g. Claude `AskUserQuestion` is absent from the
+        // older `-acp` builds, which are a different artifact with their own
+        // descriptor). Without the version the proxy resolves it to "unknown", which
+        // matches no change-point range, so `classify(...)` returns Invalid and the
+        // scripted question tool call is NEVER emitted — the agent would skip
+        // straight to the follow-up and a native-TUI question round-trip could
+        // appear to "continue" without any real question ever being asked. The proxy
+        // now REFUSES that turn outright when the agent's live request declares the
+        // question tool, so a missing version fails loudly instead; detect it from
+        // the native binary so it never comes to that.
         //
         // The probe MUST use the same launch the agent will actually run under:
         // with a pinned build (M8 latest-version matrix) probing the bare name

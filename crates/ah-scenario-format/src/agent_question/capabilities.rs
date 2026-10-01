@@ -300,37 +300,248 @@ impl AgentCapability {
 
 /// A version scope for an [`AgentCapability`] entry.
 ///
-/// Version strings are matched against the fixture directory names under
-/// `agent-requests/{agent}/`. The registry deliberately matches on the *exact*
-/// captured version strings (including suffixes like `-acp`) so the
-/// fixture-validation test can key on the same names.
+/// Version strings are the ones Agent Harbor actually drives: the fixture
+/// directory names under `agent-requests/{agent}/` and the release ids listed
+/// in `nix/agent-versions.nix` (the two agree by construction — the archives are
+/// recorded per window version).
+///
+/// The captured corpus is a **change-point corpus**: `project_change_points`
+/// (`crates/llm-api-proxy/src/request_recorder.rs`) keeps an archive ONLY where
+/// an agent's canonical tool schema first changes, and prunes every version in
+/// between because "it resolves to the previous change point at test time". So
+/// the registry cannot enumerate versions exactly — most versions deliberately
+/// have no directory of their own. [`VersionScope::From`] is the scope that
+/// matches how the corpus is built: a change point holds from the version where
+/// the schema appeared until the next change point for the same agent.
 #[derive(Debug, Clone)]
 pub enum VersionScope {
     /// Applies to every version of the agent.
     Any,
     /// Applies only to the listed exact version strings.
+    ///
+    /// Reserved for versions that are NOT a point on a rolling release line —
+    /// most importantly the `-acp` adapter builds, which are a *different
+    /// artifact* with their own version numbering (claude-agent-acp `v0.16.1`
+    /// genuinely lacks `AskUserQuestion` while the Claude Code CLI of the same
+    /// era has it). An `Exact` entry always wins over a [`VersionScope::From`]
+    /// range, and a `From` range can never reach across artifact channels.
     Exact(&'static [&'static str]),
+    /// Applies from this version onward — the **change point** encoding.
+    ///
+    /// The capability holds for every version at or above the anchor, within the
+    /// same artifact channel, until a later `From` entry for the same agent
+    /// takes over. This is exactly what a captured change point asserts, and it
+    /// mirrors `resolve_change_point`
+    /// (`tests/e2e-tests/acp-client-runs-scenario/src/version_matrix.rs`), which
+    /// resolves an uncaptured version to the newest archive at or below it.
+    From(&'static str),
     /// Applies to every version EXCEPT the listed exact version strings.
     Except(&'static [&'static str]),
 }
 
 impl VersionScope {
-    /// Whether this scope matches the given (fixture-directory) version string.
+    /// Whether this scope matches the given version string **on its own**.
+    ///
+    /// NOTE: for [`VersionScope::From`] this answers "is `version` at or above
+    /// the anchor, in the same artifact channel" — it does NOT know whether a
+    /// LATER `From` entry for the same agent supersedes this one. Resolution
+    /// across a set of entries is [`resolve_version_scoped`], which is what
+    /// [`capability_for`] and the mode model use; call that rather than folding
+    /// `matches` over an entry list.
     pub fn matches(&self, version: &str) -> bool {
         match self {
             VersionScope::Any => true,
             VersionScope::Exact(vs) => vs.contains(&version),
+            VersionScope::From(anchor) => version_at_or_above(version, anchor),
             VersionScope::Except(vs) => !vs.contains(&version),
         }
     }
+}
+
+/// The artifact line a version string belongs to.
+///
+/// An `-acp` build is a DIFFERENT ARTIFACT from the agent's own CLI, not a later
+/// release of it: `claude-agent-acp v0.32.0` and `codex-acp v0.11.1` carry their
+/// own version numbering and wrap some CLI build inside. Their capabilities
+/// genuinely differ (`v0.16.1-acp` has no `AskUserQuestion`; the CLI of that era
+/// has one), so version ORDER across the two lines is meaningless and a
+/// [`VersionScope::From`] range on one line must never swallow the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactChannel {
+    /// The agent's own CLI release line (`2.1.272`, `0.154.0`, `1.0.46`, …).
+    Cli,
+    /// An ACP adapter build (`v0.16.1-acp`, `v0.11.1-acp`, `v0.2.82-acp`, …).
+    Acp,
+}
+
+/// The artifact channel a version string names.
+///
+/// Keyed on the `acp` marker exactly the way the proxy already decides a
+/// session's question transport (`agent_version.contains("acp")` in
+/// `llm_api_proxy::scenario`), so the two cannot drift apart.
+fn artifact_channel(version: &str) -> ArtifactChannel {
+    let lowered = version.to_ascii_lowercase();
+    if lowered.split(['-', '+', '_']).any(|segment| segment == "acp") {
+        ArtifactChannel::Acp
+    } else {
+        ArtifactChannel::Cli
+    }
+}
+
+/// A total ordering key for an agent version string: the leading dotted numeric
+/// run, plus whatever trailing build tag follows it.
+///
+/// Deliberately lenient rather than strict `semver`, because the real version
+/// strings in `nix/agent-versions.nix` are NOT all semver:
+///
+/// - `v`-prefixed ACP builds — `v0.16.1-acp`.
+/// - amp's continuous-deployment ids — `0.0.1785701947-g840756`, which order by
+///   the epoch in the patch field.
+/// - cursor's calendar ids — `2026.09.28-64d2043`, whose zero-padded `09`
+///   component a strict semver parse rejects outright.
+///
+/// Numeric components compare numerically (so `0.21.10` > `0.21.9`), shorter
+/// prefixes compare as if zero-padded, and the build tag only breaks ties
+/// between identical numeric cores. `real_window_order_matches_version_ordering`
+/// asserts this agrees with the authoritative chronological order in
+/// `nix/agent-versions.nix` for every tracked agent.
+fn version_order_key(version: &str) -> (Vec<u64>, &str) {
+    let core = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let split = core.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(core.len());
+    let (numeric, tag) = core.split_at(split);
+    let numbers = numeric
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.parse::<u64>().unwrap_or(0))
+        .collect();
+    (numbers, tag.trim_start_matches(['-', '.', '+', '_']))
+}
+
+/// Compare two version strings on the same artifact channel.
+fn compare_versions(left: &str, right: &str) -> core::cmp::Ordering {
+    let (left_numbers, left_tag) = version_order_key(left);
+    let (right_numbers, right_tag) = version_order_key(right);
+    let width = left_numbers.len().max(right_numbers.len());
+    for index in 0..width {
+        let l = left_numbers.get(index).copied().unwrap_or(0);
+        let r = right_numbers.get(index).copied().unwrap_or(0);
+        match l.cmp(&r) {
+            core::cmp::Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    left_tag.cmp(right_tag)
+}
+
+/// Whether `version` is at or above `anchor` **on the same artifact channel** —
+/// i.e. whether a [`VersionScope::From`] anchored at `anchor` can reach
+/// `version` at all.
+///
+/// A version with no numeric core at all (`"unknown"`) is never at or above a
+/// real anchor, so an unidentified build falls through to the agent's
+/// version-independent entry (or to `UnknownAgentVersion`) instead of silently
+/// inheriting the newest change point.
+///
+/// Public so the window test can assert this ordering agrees with the
+/// authoritative chronological order in `nix/agent-versions.nix` — the order
+/// `resolve_change_point` resolves archives by. If the two ever disagree, a
+/// `From` scope would resolve to a different change point than the corpus does.
+pub fn version_at_or_above(version: &str, anchor: &str) -> bool {
+    if artifact_channel(version) != artifact_channel(anchor) {
+        return false;
+    }
+    if version_order_key(version).0.is_empty() {
+        return false;
+    }
+    compare_versions(version, anchor) != core::cmp::Ordering::Less
+}
+
+/// Resolve which of `entries` governs `version`, using the same change-point
+/// rule the captured corpus is built around.
+///
+/// `entries` are the version-scoped entries for ONE agent, in registry order.
+/// The rule, in order:
+///
+/// 1. `version: None` — the caller has no version in hand, so only a
+///    version-independent ([`VersionScope::Any`]) entry can answer.
+/// 2. An [`VersionScope::Exact`] entry naming the version wins outright. This is
+///    what keeps an `-acp` build pinned to its own descriptor.
+/// 3. Otherwise the [`VersionScope::From`] entry with the GREATEST anchor at or
+///    below the version wins — the newest change point at or below it, exactly
+///    as `resolve_change_point` picks the newest archive at or below a version.
+/// 4. Otherwise the first `Any` / `Except` entry that matches, i.e. the agent's
+///    version-independent fallback.
+///
+/// A version below every anchor with no fallback entry resolves to nothing, the
+/// same way the corpus leaves a version before the first archived baseline
+/// unresolved rather than inventing a schema for it.
+pub fn resolve_version_scoped<'a, T, F>(
+    entries: impl Iterator<Item = &'a T> + Clone,
+    version: Option<&str>,
+    scope_of: F,
+) -> Option<&'a T>
+where
+    T: 'a,
+    F: Fn(&'a T) -> &'a VersionScope,
+{
+    let Some(version) = version else {
+        for entry in entries {
+            if matches!(scope_of(entry), VersionScope::Any) {
+                return Some(entry);
+            }
+        }
+        return None;
+    };
+
+    for entry in entries.clone() {
+        if let VersionScope::Exact(versions) = scope_of(entry) {
+            if versions.contains(&version) {
+                return Some(entry);
+            }
+        }
+    }
+
+    let mut newest_change_point: Option<(&'static str, &'a T)> = None;
+    for entry in entries.clone() {
+        let VersionScope::From(anchor) = scope_of(entry) else {
+            continue;
+        };
+        if !version_at_or_above(version, anchor) {
+            continue;
+        }
+        let supersedes = newest_change_point.is_none_or(|(current, _)| {
+            compare_versions(anchor, current) == core::cmp::Ordering::Greater
+        });
+        if supersedes {
+            newest_change_point = Some((*anchor, entry));
+        }
+    }
+    if let Some((_, entry)) = newest_change_point {
+        return Some(entry);
+    }
+
+    for entry in entries {
+        let fallback = match scope_of(entry) {
+            VersionScope::Any => true,
+            VersionScope::Except(versions) => !versions.contains(&version),
+            VersionScope::Exact(_) | VersionScope::From(_) => false,
+        };
+        if fallback {
+            return Some(entry);
+        }
+    }
+    None
 }
 
 /// The authored capability registry — the SOURCE OF TRUTH.
 ///
 /// Each entry is a `(agent, version-scope) -> capability` claim. The
 /// fixture-validation test asserts these claims match the captured tool
-/// declarations. Entries are ordered so the FIRST matching entry for an
-/// `(agent, version)` wins (more specific version scopes listed before `Any`).
+/// declarations. Resolution is [`resolve_version_scoped`]: an
+/// [`VersionScope::Exact`] hit wins outright, else the newest
+/// [`VersionScope::From`] change point at or below the version, else the
+/// agent's version-independent `Any` / `Except` fallback. Entries are still
+/// listed specific-first so the table reads in resolution order.
 pub const REGISTRY: &[AgentCapability] = &[
     // --- Codex: request_user_input, present in ALL captured versions incl. -acp.
     // Plan-mode-only; 1-3 single-choice options; free_form via auto-"Other";
@@ -358,23 +569,27 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // --- Claude Code: AskUserQuestion, present through 2.1.186, absent from the
-    // captured 2.1.187-2.1.207 window, and present again in 2.1.220. Up to 4
-    // questions, single/multi choice, option descriptions, header. free_form via
-    // auto-"Other".
+    // --- Claude Code CLI: AskUserQuestion. Up to 4 questions, single/multi
+    // choice, option descriptions, header. free_form via auto-"Other".
     AgentCapability {
         agent: QuestionAgent::Claude,
-        // Every entry is grounded by its captured tool profile. Keep the exact
-        // rolling set explicit so fixture drift forces a deliberate capability
-        // review whenever a new Claude Code version enters the test window.
-        versions: VersionScope::Exact(&[
-            "2.0.5", "2.1.77", "2.1.123", "2.1.137", "2.1.140", "2.1.141", "2.1.142", "2.1.143",
-            "2.1.144", "2.1.145", "2.1.146", "2.1.147", "2.1.148", "2.1.149", "2.1.150", "2.1.152",
-            "2.1.153", "2.1.154", "2.1.156", "2.1.157", "2.1.158", "2.1.159", "2.1.160", "2.1.161",
-            "2.1.162", "2.1.163", "2.1.165", "2.1.166", "2.1.167", "2.1.168", "2.1.169", "2.1.170",
-            "2.1.172", "2.1.173", "2.1.174", "2.1.175", "2.1.176", "2.1.177", "2.1.178", "2.1.179",
-            "2.1.181", "2.1.183", "2.1.185", "2.1.186", "2.1.220",
-        ]),
+        // CHANGE POINT, not an enumeration. 2.1.140 is the earliest version in
+        // the `claude-code` window (nix/agent-versions.nix) and carries the
+        // baseline archive; 2.1.141 and 2.1.142 are the two later change points,
+        // and all three declare `AskUserQuestion`
+        // (agent-requests/claude-code/*/tools.json). Every later in-window
+        // release — up to and including the `claude-code-default` pin the
+        // native-TUI tests actually drive — resolves to the newest change point
+        // at or below it, which is the same rule `project_change_points` prunes
+        // the corpus by.
+        //
+        // This entry used to enumerate 45 exact version strings. That list could
+        // only ever rot: the corpus deliberately keeps no directory for a
+        // version whose schema is unchanged, so 44 of those versions had no
+        // surviving evidence while the version actually on PATH was missing
+        // from the list and classified `UnknownAgentVersion` — which the proxy
+        // turned into a silently dropped question.
+        versions: VersionScope::From("2.1.140"),
         question_tool: Some("AskUserQuestion"),
         mechanism: Some(QuestionMechanism::QuestionTool {
             tool_name: "AskUserQuestion",
@@ -725,23 +940,41 @@ pub const REGISTRY: &[AgentCapability] = &[
     },
 ];
 
-/// Look up the capability descriptor for an `(agent, version)` — the FIRST
-/// registry entry whose agent matches and whose version scope matches.
+/// Look up the capability descriptor for an `(agent, version)`, resolving the
+/// version the same way the captured corpus is built — see
+/// [`resolve_version_scoped`] for the rule.
 ///
-/// `version` is the fixture-directory version string (e.g. `"0.2.73"`,
-/// `"v0.16.1-acp"`). Pass `None` to match the agent's version-independent
-/// (`Any`) entry — used when the caller has no specific version in hand.
+/// `version` is the version string Agent Harbor drives the agent at: a release
+/// id from `nix/agent-versions.nix` (`"2.1.272"`, `"0.154.0"`) or an ACP
+/// adapter build (`"v0.16.1-acp"`). Pass `None` to match the agent's
+/// version-independent (`Any`) entry — used when the caller has no specific
+/// version in hand.
 pub fn capability_for(
     agent: QuestionAgent,
     version: Option<&str>,
 ) -> Option<&'static AgentCapability> {
-    REGISTRY.iter().find(|entry| {
-        entry.agent == agent
-            && match version {
-                Some(v) => entry.versions.matches(v),
-                None => matches!(entry.versions, VersionScope::Any),
-            }
-    })
+    resolve_version_scoped(
+        REGISTRY.iter().filter(|entry| entry.agent == agent),
+        version,
+        |entry| &entry.versions,
+    )
+}
+
+/// Every genuine question-tool name the registry records for `agent`, across
+/// all version scopes.
+///
+/// This is the agent FAMILY's question surface, independent of version: it is
+/// what lets a caller ask "does the live agent advertise a tool this registry
+/// knows this family can have?". The ONE source for that question — the
+/// playback guard in `llm_api_proxy::scenario` and the fixture-drift survey in
+/// `crates/llm-api-proxy/tests/capability_registry_fixtures.rs` both read it
+/// here rather than keeping private copies that can disagree with the table
+/// they are supposed to be checking.
+pub fn genuine_question_tool_names(agent: QuestionAgent) -> impl Iterator<Item = &'static str> {
+    REGISTRY
+        .iter()
+        .filter(move |entry| entry.agent == agent)
+        .filter_map(|entry| entry.question_tool)
 }
 
 /// The runtime mode an agent is being driven in, a precondition for validity.
@@ -1427,16 +1660,20 @@ mod tests {
         let v = classify_question(
             &q(QuestionKind::MultiChoice),
             QuestionAgent::Claude,
-            Some("2.1.77"),
+            Some("2.1.142"),
             AgentMode::Default,
             QuestionTransport::Native,
         );
         assert!(v.is_supported());
     }
 
+    /// The whole `claude-code` window resolves to the `AskUserQuestion` change
+    /// point — including the `claude-code-default` pin the native-TUI question
+    /// tests actually drive, which has no archive of its own and used to land
+    /// on `UnknownAgentVersion`.
     #[test]
     fn claude_rolling_cli_question_capability_covers_window_boundaries() {
-        for version in ["2.1.140", "2.1.186", "2.1.220"] {
+        for version in ["2.1.140", "2.1.142", "2.1.221", "2.1.272", "2.1.286"] {
             let capability = capability_for(QuestionAgent::Claude, Some(version))
                 .unwrap_or_else(|| panic!("missing Claude capability for {version}"));
             assert_eq!(capability.question_tool, Some("AskUserQuestion"));
@@ -1446,14 +1683,140 @@ mod tests {
             );
         }
 
-        for version in ["2.1.187", "2.1.207"] {
-            assert_eq!(
-                capability_for(QuestionAgent::Claude, Some(version))
-                    .and_then(|capability| capability.question_tool),
-                None,
-                "Claude {version} does not expose AskUserQuestion in its captured tool catalog"
-            );
+        // Below the baseline change point there is no captured evidence, and the
+        // corpus leaves such a version unresolved rather than inventing a
+        // schema for it (`resolve_change_point` returns None before the first
+        // archive). The registry must do the same instead of extrapolating
+        // backwards.
+        assert!(
+            capability_for(QuestionAgent::Claude, Some("2.1.77")).is_none(),
+            "a version below the baseline change point has no evidence and must not resolve"
+        );
+    }
+
+    /// A `From` range on the CLI line must never swallow an `-acp` build: the
+    /// adapter is a different artifact with its own version numbering, and
+    /// `v0.16.1-acp` genuinely has no question tool while every CLI release at
+    /// or above 2.1.140 does.
+    #[test]
+    fn from_scope_never_crosses_into_acp_builds() {
+        assert_eq!(
+            capability_for(QuestionAgent::Claude, Some("v0.16.1-acp"))
+                .and_then(|c| c.question_tool),
+            None
+        );
+        assert_eq!(
+            capability_for(QuestionAgent::Claude, Some("v0.32.0-acp"))
+                .and_then(|c| c.question_tool),
+            Some("AskUserQuestion")
+        );
+        // The numeric core of `v0.32.0-acp` is far BELOW 2.1.140, so a
+        // channel-blind comparison would not have caught a leak here; make the
+        // channel rule itself explicit.
+        assert!(!version_at_or_above("v99.0.0-acp", "2.1.140"));
+        assert!(!version_at_or_above("2.1.272", "v0.16.1-acp"));
+        assert!(version_at_or_above("v0.32.0-acp", "v0.16.1-acp"));
+    }
+
+    /// Resolution must pick the NEWEST change point at or below a version, the
+    /// way `resolve_change_point` picks the newest archive at or below it —
+    /// never the first `From` entry that happens to match. Exercised on a
+    /// standalone table because today's registry carries a single `From` entry.
+    #[test]
+    fn change_point_resolution_picks_the_newest_anchor_at_or_below() {
+        struct Entry {
+            label: &'static str,
+            versions: VersionScope,
         }
+        let table = [
+            Entry {
+                label: "pinned-acp",
+                versions: VersionScope::Exact(&["v0.16.1-acp"]),
+            },
+            Entry {
+                label: "baseline",
+                versions: VersionScope::From("1.2.0"),
+            },
+            Entry {
+                label: "second-change-point",
+                versions: VersionScope::From("1.10.0"),
+            },
+            Entry {
+                label: "fallback",
+                versions: VersionScope::Any,
+            },
+        ];
+        let resolve = |version: Option<&str>| {
+            resolve_version_scoped(table.iter(), version, |entry| &entry.versions)
+                .map(|entry| entry.label)
+        };
+
+        // Below the baseline → the version-independent fallback, not the
+        // baseline extrapolated backwards.
+        assert_eq!(resolve(Some("1.1.9")), Some("fallback"));
+        assert_eq!(resolve(Some("1.2.0")), Some("baseline"));
+        // Between the two change points → the earlier one.
+        assert_eq!(resolve(Some("1.9.99")), Some("baseline"));
+        // At and above the later change point → the later one, even though the
+        // earlier entry also matches and is listed first.
+        assert_eq!(resolve(Some("1.10.0")), Some("second-change-point"));
+        assert_eq!(resolve(Some("2.0.0")), Some("second-change-point"));
+        // An exact pin wins outright over every range.
+        assert_eq!(resolve(Some("v0.16.1-acp")), Some("pinned-acp"));
+        // No version in hand → only a version-independent entry can answer.
+        assert_eq!(resolve(None), Some("fallback"));
+    }
+
+    /// Ordering must agree with the corpus order for the version shapes this
+    /// repo actually pins — not just plain semver.
+    #[test]
+    fn version_ordering_handles_amp_acp_and_calendar_shapes() {
+        use core::cmp::Ordering;
+
+        // amp's continuous-deployment ids order by the epoch in the patch
+        // field, with the `-g<sha>` build tag along for the ride.
+        assert_eq!(
+            compare_versions("0.0.1785701947-g840756", "0.0.1785775571-g90a48e"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("0.0.1790820109-g3273db", "0.0.1785701947-g840756"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("0.0.1785701947-g840756", "0.0.1785701947-g840756"),
+            Ordering::Equal
+        );
+        assert_eq!(
+            artifact_channel("0.0.1785701947-g840756"),
+            ArtifactChannel::Cli
+        );
+
+        // `v`-prefixed ACP builds order among themselves.
+        assert_eq!(
+            compare_versions("v0.9.2-acp", "v0.11.1-acp"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_versions("v0.16.1-acp", "v0.32.0-acp"),
+            Ordering::Less
+        );
+        assert_eq!(artifact_channel("v0.16.1-acp"), ArtifactChannel::Acp);
+        assert_eq!(artifact_channel("v0.2.82-acp"), ArtifactChannel::Acp);
+
+        // Numeric, not lexical: 0.21.10 is newer than 0.21.9 (qwen's window).
+        assert_eq!(compare_versions("0.21.9", "0.21.10"), Ordering::Less);
+        assert_eq!(compare_versions("2.1.149", "2.1.221"), Ordering::Less);
+
+        // cursor's calendar ids carry a zero-padded component a strict semver
+        // parse rejects outright.
+        assert_eq!(
+            compare_versions("2026.09.10-fd3934a", "2026.09.28-64d2043"),
+            Ordering::Less
+        );
+
+        // An unidentifiable build never inherits a change point.
+        assert!(!version_at_or_above("unknown", "2.1.140"));
     }
 
     #[test]

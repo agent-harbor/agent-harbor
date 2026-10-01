@@ -5719,6 +5719,131 @@ mod change_point_resolution_tests {
             log.hint()
         );
     }
+
+    /// The `nix/agent-versions.nix` window order for an agent, plus the scalar
+    /// `<slug>-default` pin, keyed by the question-capability agent axis.
+    ///
+    /// Claude is the one agent whose nix attribute (`claude-code`) differs from
+    /// its `software_key` (`claude`); every other key is identical. Spelled out
+    /// here rather than guessed so a rename surfaces as the empty-window
+    /// assertion below instead of silently skipping an agent.
+    fn nix_window_key(agent: ah_scenario_format::agent_question::QuestionAgent) -> &'static str {
+        use ah_scenario_format::agent_question::QuestionAgent;
+        match agent {
+            QuestionAgent::Claude => "claude-code",
+            other => other.software_key(),
+        }
+    }
+
+    /// EVERY version Agent Harbor can actually drive must map to a capability
+    /// descriptor — the product ruling "all versions should have correctly
+    /// mapped out capabilities", made durable.
+    ///
+    /// Without this the registry rots silently in one direction only. The
+    /// fixture survey
+    /// (`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`) iterates
+    /// the CAPTURED versions, so it can only check registry claims against
+    /// archives that exist; it can never notice that a version AH installs has
+    /// no descriptor at all. An unmapped version classifies as
+    /// `UnknownAgentVersion`, and the proxy turns that into a scripted question
+    /// that is never emitted — a scenario that proceeds as though it had never
+    /// asked. Walking the real window from the authoritative pin file is the
+    /// assertion that closes that direction, so the next window refresh cannot
+    /// re-open the hole.
+    #[test]
+    fn every_in_window_agent_version_resolves_to_a_question_capability() {
+        use acp_client_runs_scenario::version_matrix::nix_scalar_pin;
+        use ah_scenario_format::agent_question::QuestionAgent;
+        use ah_scenario_format::agent_question::capabilities::capability_for;
+
+        let mut log =
+            TestLog::new("every_in_window_agent_version_resolves_to_a_question_capability");
+        let mut unmapped: Vec<String> = Vec::new();
+
+        for &agent in QuestionAgent::ALL {
+            let key = nix_window_key(agent);
+            let mut window = nix_window_order(key);
+            assert!(
+                !window.is_empty(),
+                "no `{key} = [ … ]` version window in nix/agent-versions.nix for {}; the \
+                 registry cannot be checked against an agent whose window cannot be read \
+                 (renamed attribute?); {}",
+                agent.label(),
+                log.hint()
+            );
+            // The installed default is the build the native-TUI and
+            // real-agent tests actually drive, so it is checked explicitly
+            // even though it is also a window member.
+            let default_pin = nix_scalar_pin(&format!("{key}-default"))
+                .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+            assert!(
+                window.contains(&default_pin),
+                "{key}-default = {default_pin:?} is not a member of the {key} window; {}",
+                log.hint()
+            );
+            window.push(default_pin);
+
+            for version in &window {
+                match capability_for(agent, Some(version)) {
+                    Some(capability) => log.record(format_args!(
+                        "{key} {version} -> question_tool={:?}",
+                        capability.question_tool
+                    )),
+                    None => unmapped.push(format!("{key} {version}")),
+                }
+            }
+        }
+
+        assert!(
+            unmapped.is_empty(),
+            "{} in-window agent version(s) resolve to NO capability descriptor \
+             (`UnknownAgentVersion`), so a scripted agentQuestion would be silently dropped \
+             for them: {unmapped:?}. Add or extend the governing entry in \
+             crates/ah-scenario-format/src/agent_question/capabilities.rs — a \
+             `VersionScope::From(<earliest in-window version>)` change point covers a whole \
+             release line. {}",
+            unmapped.len(),
+            log.hint()
+        );
+    }
+
+    /// The registry's version ordering must agree with the authoritative
+    /// chronological order in `nix/agent-versions.nix`.
+    ///
+    /// `VersionScope::From` resolves a version to the newest change point at or
+    /// below it, which is only the same thing the corpus does if "below" means
+    /// the same thing in both places. The nix list order is the corpus order
+    /// (`resolve_change_point` indexes into it directly), so this pins the
+    /// registry's comparison against it for every shape the repo pins — amp's
+    /// `0.0.<epoch>-g<sha>`, cursor's calendar ids, qwen's two-digit patches.
+    #[test]
+    fn real_window_order_matches_registry_version_ordering() {
+        use ah_scenario_format::agent_question::QuestionAgent;
+        use ah_scenario_format::agent_question::capabilities::version_at_or_above;
+
+        for &agent in QuestionAgent::ALL {
+            let key = nix_window_key(agent);
+            let window = nix_window_order(key);
+            assert!(!window.is_empty(), "no version window for {key}");
+            for pair in window.windows(2) {
+                let (earlier, later) = (&pair[0], &pair[1]);
+                assert!(
+                    version_at_or_above(later, earlier),
+                    "nix window order says {key} {later} comes after {earlier}, but the \
+                     capability registry's version ordering disagrees. `VersionScope::From` \
+                     resolution would then pick the wrong change point. Fix \
+                     `version_order_key` in \
+                     crates/ah-scenario-format/src/agent_question/capabilities.rs, or the \
+                     window list order."
+                );
+                assert!(
+                    !version_at_or_above(earlier, later),
+                    "{key} {earlier} must NOT resolve forward to the later change point \
+                     {later}"
+                );
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
