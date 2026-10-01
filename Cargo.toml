@@ -34,6 +34,10 @@ members = [
   "crates/ah-access-pointd",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
+  # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
+  # assembler (Active Proxy M2). Leaf library: the proxy, the plugin protocol
+  # (M4), and plugin SDKs share it without depending on llm-api-proxy.
+  "crates/ah-active-proxy",
   # Active Proxy M0 architecture contract and subprocess cost-model harness.
   # Production logical-item and plugin protocol types are intentionally deferred
   # to the Active Proxy M2/M4 milestones.
@@ -378,6 +382,7 @@ agentharborfs-winfsp-host = { path = "./crates/agentharborfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-activation-store = { path = "./crates/ah-activation-store" }
+ah-active-proxy = { path = "./crates/ah-active-proxy" }
 ah-active-proxy-bench = { path = "./crates/ah-active-proxy-bench" }
 ah-agents = { path = "./crates/ah-agents" }
 ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }

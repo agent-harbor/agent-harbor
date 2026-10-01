@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-active-proxy"
+description = "Active Proxy provider-neutral logical items and item-scoped JSON/SSE response assembler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ah-domain-types = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+# `raw_value` recovers the exact byte span of each item inside a JSON body so
+# the raw-frame correlation of non-streaming responses is byte-precise.
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Schema oracles only: every fixture event must deserialize through the same
+# provider SDK types llm-api-proxy already uses, so the fragmentation corpus
+# cannot drift into shapes a real provider never emits.
+anthropic-ai-sdk = "0.2"
+async-openai = "0.29"

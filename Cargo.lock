@@ -772,6 +772,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-active-proxy"
+version = "0.6.1"
+dependencies = [
+ "ah-domain-types",
+ "anthropic-ai-sdk",
+ "async-openai",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-active-proxy-bench"
 version = "0.6.1"
 dependencies = [
