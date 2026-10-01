@@ -598,6 +598,13 @@ AMP_CACHE_FILENAME = "amp-releases.json"
 AMP_NIX_LIST_KEY = "amp"
 AMP_NIX_DEFAULT_KEY = "amp-default"
 AMP_NIX_SHA_KEY = "amp-sources"
+
+# AntiGravity CLI (`agy`): a nix-only agent whose window is maintained by hand
+# (no release-feed discovery, so update-agent-versions.py has no apply arm for
+# it). Its pins are still pins, and still have to sit inside its window — see
+# channel_stale_pins in update-agent-versions.py.
+AGY_NIX_LIST_KEY = "agy"
+AGY_NIX_DEFAULT_KEY = "agy-default"
 # The cadence-cap policy name (see the block comment above). Kept as a named
 # constant so the discover/update scripts and docs reference one string.
 AMP_WINDOW_CADENCE = "latest-per-day"
