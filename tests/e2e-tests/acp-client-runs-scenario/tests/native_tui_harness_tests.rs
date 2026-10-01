@@ -2448,6 +2448,84 @@ fn assert_current_codex_rollout(
     Ok(())
 }
 
+/// Report the version `binary` prints, as the single trimmed token it emits.
+///
+/// Goose answers `--version` with a bare `" 1.50.1"` — no product name — so the
+/// whole trimmed line IS the version. Parsing it that way (instead of taking
+/// the last whitespace-separated token of a longer banner) makes an upstream
+/// change to the banner a visible failure rather than a silently-wrong match.
+fn agent_reported_version(binary: &Path, log: &PersistentTestLog) -> Result<String> {
+    let output = std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("run {} --version", binary.display()))?;
+    let stdout =
+        String::from_utf8(output.stdout).context("agent --version stdout was not UTF-8")?;
+    let stderr =
+        String::from_utf8(output.stderr).context("agent --version stderr was not UTF-8")?;
+    log.append(format!(
+        "version_binary={}\nversion_status={}\nversion_stdout={stdout:?}\nversion_stderr={stderr:?}",
+        binary.display(),
+        output.status
+    ))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{} --version failed; {}",
+        binary.display(),
+        log.failure_hint()
+    );
+    Ok(stdout.trim().to_string())
+}
+
+/// The Goose the harness drives must be the Goose this repo pins.
+///
+/// `goose-default` in `nix/agent-versions.nix` named 1.50.1 and
+/// `goose-versions."1.50.1"` was buildable, but the dev shell put
+/// `pkgs.goose-cli` on `PATH` — 1.28.0 on the pinned nixpkgs, far below the
+/// declared rolling window — and `goose-local` exec'd that same binary. So
+/// every live-Goose assertion in this file described a build this repo does
+/// not pin, and nothing failed when the two disagreed. The Claude, Codex,
+/// Gemini and Qwen arms each close that gap already
+/// (`assert_claude_path_image_is_pinned`,
+/// `assert_codex_version_matches_flake_pin`, `current_packaged_gemini`,
+/// `current_packaged_qwen`); Goose now does too.
+///
+/// Both entry points are checked because the harness uses both:
+/// `native_tui_binary()` resolves the bare `goose` the native-TUI recorder
+/// launches, and `resolve_binary()` resolves the `goose-local` wrapper the ACP
+/// matrix prefers. A fix that pointed only one of them at the pin would leave
+/// the other driving 1.28.0.
+#[test]
+fn goose_on_path_matches_flake_pin() -> Result<()> {
+    let log = PersistentTestLog::new("goose-on-path-matches-flake-pin")?;
+    let pin = unique_nix_agent_version_pin("goose-default", &log)?;
+
+    let native = AgentType::Goose.native_tui_binary().context("Goose has a native TUI binary")?;
+    let native_path = which::which(native)
+        .with_context(|| format!("resolve native-TUI Goose binary {native:?} from PATH"))?;
+    let wrapper_path = AgentType::Goose
+        .resolve_binary()
+        .context("resolve the Goose binary the ACP matrix launches from PATH")?;
+    log.append(format!(
+        "goose_pin={pin}\nnative_tui_binary={native}\nnative_tui_path={}\nresolved_path={}",
+        native_path.display(),
+        wrapper_path.display()
+    ))?;
+
+    for (role, binary) in [("native-TUI", &native_path), ("ACP-matrix", &wrapper_path)] {
+        let reported = agent_reported_version(binary, &log)?;
+        anyhow::ensure!(
+            reported == pin,
+            "the {role} Goose on PATH is {reported:?}, not the goose-default pin {pin:?} \
+             ({}); point it at goose-versions.${{agentVersions.goose-default}} in \
+             nix/package-sets/tools.nix; {}",
+            binary.display(),
+            log.failure_hint()
+        );
+    }
+    Ok(())
+}
+
 fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseDatabaseState>> {
     if !database.is_file() {
         return Ok(None);

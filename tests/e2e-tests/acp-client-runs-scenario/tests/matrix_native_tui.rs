@@ -1408,7 +1408,7 @@ async fn e2e_native_tui_consent_real_agent_copilot() -> Result<()> {
     }
 }
 
-/// RA-Goose: real goose (goose-cli 1.28.0) runs in its NATIVE TERMINAL UI pointed
+/// RA-Goose: real goose (the `goose-default` pin) runs in its NATIVE TERMINAL UI pointed
 /// at the mock LLM proxy over the OpenAI wire (OPENAI_HOST → mock proxy,
 /// GOOSE_PROVIDER=openai, GOOSE_MODEL=gpt-4o) with `GOOSE_MODE=approve`, the
 /// scripted LLM emits an assistant turn that calls a shell tool (proxy-mapped to
@@ -1416,8 +1416,8 @@ async fn e2e_native_tui_consent_real_agent_copilot() -> Result<()> {
 /// tool execution — goose GATES the shell execution behind its on-screen
 /// tool-confirmation prompt ("Goose would like to call the above tool, do you
 /// allow?" with a cliclack `select` of Allow / Deny / Cancel / Always Allow;
-/// default focus "Allow", Enter confirms — strings captured first-hand from the
-/// goose 1.28.0 binary). The production `ah agent record --native-tui-auto-answer`
+/// default focus "Allow", Enter confirms — strings captured first-hand from a
+/// real goose binary). The production `ah agent record --native-tui-auto-answer`
 /// recorder pipe recognizes that approval surface (`recognize` →
 /// `recognize_goose_tool_confirmation`), answers "Allow" (a bare Enter on the
 /// default-focused option), and the SAME real goose continues: the shell tool runs

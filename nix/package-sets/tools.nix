@@ -631,6 +631,16 @@
         );
 
       goose-versions = mkGithubVersions "goose";
+      # The one Goose the interactive dev shell and the live-Goose tests drive.
+      # It must come from the rolling window, not from `pkgs.goose-cli`: the
+      # pinned nixpkgs carries 1.28.0, which is far outside the declared window
+      # (currently 1.46.0+), so every "real goose" assertion was really being
+      # made about a build this repo does not pin. Building ONE version at shell
+      # entry is cheap; the rest of the window stays in `agentVersionMatrix`,
+      # which is why goose is excluded from `agentVersionSymlinks` below.
+      goose-default-package =
+        assert builtins.elem agentVersions.goose-default agentVersions.goose;
+        goose-versions.${agentVersions.goose-default};
       opencode-versions = mkGithubVersions "opencode";
 
       # copilot: the runnable CLI is a ~140 MB self-contained native binary
@@ -996,8 +1006,12 @@
       # locally-built Goose binary as `goose-local`. AgentType::Goose prefers
       # this name so the matrix harness can target a specific Goose build
       # without competing with system-installed `goose` shells.
+      #
+      # Both this alias and the bare `goose` on the dev-shell PATH resolve to
+      # `goose-default-package`, so "the Goose the harness drives" and "the
+      # Goose this repo pins" are the same binary.
       goose-local = pkgs.writeShellScriptBin "goose-local" ''
-        exec ${pkgs.goose-cli}/bin/goose "$@"
+        exec ${goose-default-package}/bin/goose "$@"
       '';
 
       # Grok Build is xAI's coding-agent CLI. nixpkgs does not package it, but
@@ -1182,6 +1196,7 @@
           claude-code-versions
           codex-versions
           goose-versions
+          goose-default-package
           opencode-versions
           gemini-versions
           qwen-versions
@@ -1203,32 +1218,31 @@
         # in ordinary Linux VM starting-point builds. The full developer and
         # CI bundles below can include heavier or less-cached interactive tools,
         # but this shared subset keeps the common agent surface consistent.
-        reviewCodingAgents =
-          lib.optional (pkgs ? goose-cli) pkgs.goose-cli
-          ++ lib.optional (pkgs ? goose-cli) goose-local
-          ++ [
-            claude-code-default-package
-            pkgs.gemini-cli
-            opencode-package
-            opencode-local
-            qwen-default-package
-            cursor-default-package
-            codex-default-package
-            agy-default-package
-            claude-with-playwright
-            pkgs.github-copilot-cli
-            # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
-            # is Jordan MacDonald's modal text editor, which shadowed the agent and
-            # broke `ah agent start --agent amp` (it resolved `which amp` to the
-            # editor). `amp-cli` is sourced from nixpkgs-agents via the overlay in
-            # nix/package-sets/rust-toolchain.nix (absent in the pinned nixpkgs).
-            pkgs.amp-cli
-            claude-code-acp-package
-            claude-code-acp-alias
-            pkgs.codex-acp
-          ]
-          ++ lib.optional (grok-build != null) grok-build
-          ++ lib.optional (grok-build == null) grok-install-note;
+        reviewCodingAgents = [
+          goose-default-package
+          goose-local
+          claude-code-default-package
+          pkgs.gemini-cli
+          opencode-package
+          opencode-local
+          qwen-default-package
+          cursor-default-package
+          codex-default-package
+          agy-default-package
+          claude-with-playwright
+          pkgs.github-copilot-cli
+          # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
+          # is Jordan MacDonald's modal text editor, which shadowed the agent and
+          # broke `ah agent start --agent amp` (it resolved `which amp` to the
+          # editor). `amp-cli` is sourced from nixpkgs-agents via the overlay in
+          # nix/package-sets/rust-toolchain.nix (absent in the pinned nixpkgs).
+          pkgs.amp-cli
+          claude-code-acp-package
+          claude-code-acp-alias
+          pkgs.codex-acp
+        ]
+        ++ lib.optional (grok-build != null) grok-build
+        ++ lib.optional (grok-build == null) grok-install-note;
 
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary
