@@ -307,11 +307,26 @@ pub fn core_dumps_disabled() -> bool {
 /// same-uid reader wins; a non-dumpable one has them owned by root. This is the
 /// one hardening step that matters even after the uids differ, because it also
 /// removes the `SUID_DUMP_USER` core dump.
+#[cfg(target_os = "linux")]
 pub fn process_is_dumpable() -> bool {
     // SAFETY: `PR_GET_DUMPABLE` takes no out-parameters; the value is the return.
     let rc = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
     // A failed `prctl` reads as dumpable, for the same fail-safe reason as above.
     rc != 0
+}
+
+/// Whether this process is `dumpable` — the non-Linux answer, which is always
+/// "yes".
+///
+/// `prctl(PR_GET_DUMPABLE)` is Linux-only, and the property it reports is a
+/// Linux one: it governs the ownership of `/proc/<pid>`, which does not exist
+/// here. So there is nothing to query, and the fail-safe direction is the same
+/// as for a failed `prctl` — an unknown dumpable bit is not a cleared one.
+/// Reporting `false` would tell a caller this process had been hardened against
+/// a mechanism this OS does not even expose.
+#[cfg(not(target_os = "linux"))]
+pub fn process_is_dumpable() -> bool {
+    true
 }
 
 /// Harden the calling process: disable core dumps and clear `dumpable`.
@@ -329,11 +344,22 @@ pub fn harden_current_process() -> Result<(), HardeningError> {
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
         return Err(HardeningError::CoreLimit(std::io::Error::last_os_error()));
     }
-    // SAFETY: `PR_SET_DUMPABLE` with `SUID_DUMP_DISABLE` takes no pointers.
-    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-        return Err(HardeningError::Dumpable(std::io::Error::last_os_error()));
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `PR_SET_DUMPABLE` with `SUID_DUMP_DISABLE` takes no pointers.
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(HardeningError::Dumpable(std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
-    Ok(())
+    // Clearing `dumpable` has no non-Linux equivalent, and this function's
+    // contract is that `Ok` means the process is hardened enough to hold a
+    // credential. Returning `Ok` after doing half the work would hand the
+    // caller that guarantee without the part that closes `/proc` and the
+    // `SUID_DUMP_USER` dump, so the whole call refuses instead — which is the
+    // action the caller already takes on error (it declines the launch).
+    #[cfg(not(target_os = "linux"))]
+    Err(HardeningError::Unsupported)
 }
 
 /// Why hardening failed.
@@ -343,6 +369,9 @@ pub enum HardeningError {
     CoreLimit(std::io::Error),
     /// `prctl(PR_SET_DUMPABLE, 0)` failed.
     Dumpable(std::io::Error),
+    /// This OS cannot clear `dumpable`, so the process cannot be hardened to
+    /// the standard the broker requires before it holds a credential.
+    Unsupported,
 }
 
 impl fmt::Display for HardeningError {
@@ -350,6 +379,10 @@ impl fmt::Display for HardeningError {
         match self {
             Self::CoreLimit(e) => write!(f, "broker_hardening_core_limit_failed: {e}"),
             Self::Dumpable(e) => write!(f, "broker_hardening_set_dumpable_failed: {e}"),
+            Self::Unsupported => write!(
+                f,
+                "broker_hardening_unsupported_on_this_os: clearing `dumpable` is Linux-only"
+            ),
         }
     }
 }
@@ -381,6 +414,7 @@ pub fn read_proc_file(pid: Pid, file: &str) -> std::io::Result<Vec<u8>> {
 /// Returns `Ok(())` only if the attach **succeeded**, which for the agent uid must
 /// never happen. On success the tracee is immediately detached, so a probe that
 /// unexpectedly succeeds does not leave a stopped process behind.
+#[cfg(target_os = "linux")]
 pub fn try_ptrace_attach(pid: Pid) -> std::io::Result<()> {
     // SAFETY: `ptrace` is variadic; `PTRACE_ATTACH` uses only the pid argument.
     let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid.0 as libc::pid_t, 0, 0) };
@@ -390,6 +424,22 @@ pub fn try_ptrace_attach(pid: Pid) -> std::io::Result<()> {
     // SAFETY: same call shape; detaching a process we just attached to.
     unsafe { libc::ptrace(libc::PTRACE_DETACH, pid.0 as libc::pid_t, 0, 0) };
     Ok(())
+}
+
+/// Attempt `PTRACE_ATTACH` — the non-Linux answer, which is "cannot tell".
+///
+/// `PTRACE_ATTACH` and `PTRACE_DETACH` are Linux names, and the probe that
+/// calls this is Linux-only because its other half reads `/proc`. The important
+/// part is which error this returns: `Err` from the Linux version means *the
+/// attach was refused*, which is the isolation holding, so a plain `Err` here
+/// would read as a passing probe on an OS where nothing was checked.
+/// `ErrorKind::Unsupported` lets a caller tell "refused" from "never asked".
+#[cfg(not(target_os = "linux"))]
+pub fn try_ptrace_attach(_pid: Pid) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "ptrace attach probe is implemented for Linux only; this is not a refused attach",
+    ))
 }
 
 /// The real uid of another process, read from `/proc/<pid>/status`.
