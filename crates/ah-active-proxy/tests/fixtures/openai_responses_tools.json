@@ -1,0 +1,94 @@
+{
+  "id": "resp_68dd3a1f5e0c8191b7a2c4d6e8f0a1b30c9d2e4f6a8b0c1d",
+  "object": "response",
+  "created_at": 1759305600,
+  "status": "completed",
+  "background": false,
+  "error": null,
+  "incomplete_details": null,
+  "instructions": null,
+  "max_output_tokens": null,
+  "max_tool_calls": null,
+  "model": "gpt-5-codex",
+  "output": [
+    {
+      "id": "rs_68dd3a1fe3d48191a0b1c2d3e4f5a6b70c9d2e4f6a8b0c1d",
+      "type": "reasoning",
+      "summary": [],
+      "encrypted_content": "gAAAAABo3ToiQ2h5bGxvLXJlYXNvbmluZy1ibG9iLWVuY3J5cHRlZC1wYXlsb2Fk"
+    },
+    {
+      "id": "msg_68dd3a20417c8191b2c3d4e5f6a7b8c90c9d2e4f6a8b0c1d",
+      "type": "message",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "annotations": [],
+          "logprobs": [],
+          "text": "I'll inspect the sources and add the greeting helper."
+        }
+      ],
+      "role": "assistant"
+    },
+    {
+      "id": "fc_68dd3a20a6f48191c3d4e5f6a7b8c9d00c9d2e4f6a8b0c1d",
+      "type": "function_call",
+      "status": "completed",
+      "arguments": "{\"command\":[\"bash\",\"-lc\",\"ls -la src && grep -rn \\\"TODO\\\" src | head -20\"],\"workdir\":\"/workspace/app\",\"timeout_ms\":120000}",
+      "call_id": "call_V2mK8pQ4sX7nR1tY5wZ9bC3d",
+      "name": "shell"
+    },
+    {
+      "id": "fc_68dd3a21091c8191d4e5f6a7b8c9d0e10c9d2e4f6a8b0c1d",
+      "type": "function_call",
+      "status": "completed",
+      "arguments": "{\"explanation\":\"Add the helper, then run the tests.\",\"plan\":[{\"step\":\"Add greet() in src/greeting.rs\",\"status\":\"in_progress\"},{\"step\":\"Run cargo test\",\"status\":\"pending\"}]}",
+      "call_id": "call_N6hJ2rT8vL4pQ0sW3yB7cF1g",
+      "name": "update_plan"
+    },
+    {
+      "id": "ctc_68dd3a21735c8191e5f6a7b8c9d0e1f20c9d2e4f6a8b0c1d",
+      "type": "custom_tool_call",
+      "status": "completed",
+      "call_id": "call_T9kP3wM6xR0vN2sQ8zD4fH5j",
+      "input": "*** Begin Patch\n*** Add File: src/greeting.rs\n+pub fn greet(name: &str) -> String {\n+    format!(\"Héllo, {name} ✓\")\n+}\n*** End Patch\n",
+      "name": "apply_patch"
+    }
+  ],
+  "parallel_tool_calls": true,
+  "previous_response_id": null,
+  "prompt_cache_key": "019a1f2e-7c4d-7b3a-9e8f-1a2b3c4d5e6f",
+  "reasoning": {
+    "effort": "medium",
+    "summary": "auto"
+  },
+  "safety_identifier": null,
+  "service_tier": "auto",
+  "store": false,
+  "temperature": 1.0,
+  "text": {
+    "format": {
+      "type": "text"
+    },
+    "verbosity": "medium"
+  },
+  "tool_choice": "auto",
+  "tools": [],
+  "top_logprobs": 0,
+  "top_p": 1.0,
+  "truncation": "disabled",
+  "usage": {
+    "input_tokens": 9241,
+    "input_tokens_details": {
+      "cached_tokens": 8960
+    },
+    "output_tokens": 412,
+    "output_tokens_details": {
+      "reasoning_tokens": 192
+    },
+    "total_tokens": 9653
+  },
+  "user": null,
+  "metadata": {}
+}
