@@ -88,6 +88,8 @@ members = [
   "crates/ah-core",
   # Credentials management
   "crates/ah-cred-test-server",
+  # TPWI M18: the out-of-TCB BYOS credential broker + the credential isolation profile
+  "crates/ah-credential-broker",
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
   # Shared schema-migration runner (normalized-SQL checksums, forward-only
@@ -414,6 +416,7 @@ ah-config-types = { path = "./crates/ah-config-types" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-container-runtime = { path = "./crates/ah-container-runtime" }
 ah-core = { path = "./crates/ah-core" }
+ah-credential-broker = { path = "./crates/ah-credential-broker" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
 ah-db-migrations = { path = "./crates/ah-db-migrations" }

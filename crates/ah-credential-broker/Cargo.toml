@@ -1,0 +1,49 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-credential-broker"
+description = "Out-of-TCB BYOS credential broker: the credential never enters the agent's security context, and provider auth is injected at egress after destination validation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ah_credential_broker"
+path = "src/lib.rs"
+
+[features]
+default = []
+# The broker's introspection surface. It exists ONLY so the crate's own tests can
+# assert what it would expose; enabling it outside a test build is a compile
+# error (see `admin.rs`), which is what makes "no debug endpoints in production" a
+# reachability property rather than a checked flag.
+insecure-debug-endpoints = []
+
+[dependencies]
+# The closed credential-storage mode set, the session trust class, and the
+# policy floor whose `credentials.*` keys this broker is the consumer of.
+ah-config-types = { workspace = true }
+# `AgentSoftware::provider_model()` — the independently-maintained provider-host
+# table this crate's allowlist is cross-checked against, so the allowlist is not
+# validated only by itself.
+ah-domain-types = { workspace = true }
+# The isolation profile is enforced with real syscalls: `prctl(PR_SET_DUMPABLE)`,
+# `setrlimit(RLIMIT_CORE)`, `getuid`, `ptrace`. A mock in the isolation path lets
+# the walk pass while proving nothing about the isolation the profile exists to
+# establish.
+libc = { workspace = true }
+
+[dev-dependencies]
+ci-skip-tracker = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+# The two-UID isolation probe. It is a real binary because the property under test
+# is a property of two processes with different real UIDs; there is no in-process
+# form of it.
+[[bin]]
+name = "ah-credential-broker-isolation-probe"
+path = "src/bin/isolation_probe.rs"

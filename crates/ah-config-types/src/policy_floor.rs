@@ -261,6 +261,21 @@ pub enum FloorRefusalKind {
     /// An untrusted scope declared a secret-shielding source outside the
     /// workspace — the host-secret ingestion oracle.
     UntrustedSecretSourceForbidden,
+    /// TPWI **M18**: `{third_party_grant, credential_storage = plaintext}` is
+    /// invalid, and invalid *even with an explicit user opt-in* — so this refusal
+    /// has to come from the grant floor, which is applied after every scope.
+    ThirdPartyPlaintextCredentialStorageForbidden,
+    /// TPWI **M18**: a third-party grant may not run the credential broker in the
+    /// agent's own security context. Same-UID co-location lets a prompt-injected
+    /// agent `ptrace` the broker, read `/proc/$PID/{environ,mem,maps}`, open its
+    /// admin socket, or trigger a core dump — so "the agent process cannot read
+    /// the credential" is a claim about the OS, and a single-UID launch makes it
+    /// false.
+    ThirdPartySingleUidLaunchForbidden,
+    /// TPWI **M18**: native credential projection into
+    /// `$AH_HOME/agents/<agent>/…` writes the provider credential into a file the
+    /// agent's own UID can read, which is the co-location defect in file form.
+    ThirdPartyNativeCredentialProjectionForbidden,
 }
 
 impl FloorRefusalKind {
@@ -276,6 +291,9 @@ impl FloorRefusalKind {
         Self::ThirdPartyRepoHookForbidden,
         Self::ThirdPartyTrustClassRelaxation,
         Self::UntrustedSecretSourceForbidden,
+        Self::ThirdPartyPlaintextCredentialStorageForbidden,
+        Self::ThirdPartySingleUidLaunchForbidden,
+        Self::ThirdPartyNativeCredentialProjectionForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -294,6 +312,13 @@ impl FloorRefusalKind {
             Self::ThirdPartyRepoHookForbidden => "third_party_repo_hook_forbidden",
             Self::ThirdPartyTrustClassRelaxation => "third_party_trust_class_relaxation",
             Self::UntrustedSecretSourceForbidden => "untrusted_secret_source_forbidden",
+            Self::ThirdPartyPlaintextCredentialStorageForbidden => {
+                "third_party_plaintext_credential_storage_forbidden"
+            }
+            Self::ThirdPartySingleUidLaunchForbidden => "third_party_single_uid_launch_forbidden",
+            Self::ThirdPartyNativeCredentialProjectionForbidden => {
+                "third_party_native_credential_projection_forbidden"
+            }
         }
     }
 }
@@ -677,6 +702,70 @@ security_critical_keys! {
         // absent floor: the egress broker is disarmed by default.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyNetworkBrokeredOnly };
+    /// `[credentials] storage` — where BYOS credential material lives (TPWI M18).
+    ///
+    /// The ladder is [`crate::credential_storage::CredentialStorageMode::ALL`],
+    /// weakest first; the two transcriptions are diffed as sequences by
+    /// `the_mode_order_and_the_policy_floor_ladder_agree` rather than by eye.
+    ///
+    /// # Why `LowerScopeStands` and not `SafeValueIsTheDefault`
+    ///
+    /// **Stated, not inferred** — M17's own lesson. The key's default is
+    /// `os-keychain`, a *middle* rung, so neither `AbsentFloor` variant is the
+    /// default: `SafeValueIsTheDefault` would clamp a lone untrusted `plaintext`
+    /// up to `broker-only`, enabling the broker profile for a session nobody
+    /// configured it for, which is exactly the mistake M17 made with
+    /// `secret-shielding.mode` and caught with its own positive control. So the
+    /// lattice lets a lone request stand and the refusal comes from the two rules
+    /// a per-key lattice cannot express — a trusted requesting scope and an
+    /// explicit acknowledgement — in
+    /// [`crate::credential_storage::resolve_credential_storage`].
+    CredentialsStorage => "credentials.storage",
+        Monotonicity::Ladder(&["plaintext", "encrypted-file", "os-keychain", "broker-only"]),
+        // absent floor: the default is `os-keychain`, a middle rung, so there is
+        // no safe value the lattice may substitute; see above.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::Forbid {
+            forbidden: "plaintext",
+            floor: "broker-only",
+            refusal: FloorRefusalKind::ThirdPartyPlaintextCredentialStorageForbidden,
+        };
+    /// `[credentials] broker-isolation` — whether the credential broker runs in
+    /// its own security context (TPWI M18 deliverables 2 and 3).
+    ///
+    /// `false` is a **single-UID launch**: the broker and the agent share a UID, so
+    /// the agent can `ptrace` it, read its `/proc`, and open its admin socket. That
+    /// is forbidden under a grant, whoever asks.
+    CredentialsBrokerIsolation => "credentials.broker-isolation",
+        Monotonicity::BoolSafe(true),
+        // absent floor: an ordinary local session does not run a separate broker
+        // account, so `true` is not this key's default and a repo writing `false`
+        // is not relaxing a default. The grant floor pins it.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::PinBool {
+            required: true,
+            refusal: FloorRefusalKind::ThirdPartySingleUidLaunchForbidden,
+        };
+    /// `[credentials] native-projection` — projecting the provider credential into
+    /// `$AH_HOME/agents/<agent>/…` so a native agent finds it where it expects
+    /// (TPWI M18 deliverable 6).
+    ///
+    /// Under a grant this is forbidden unless that provider/version has a reviewed
+    /// proof the credential is unreadable by agent or tool code. No such proof
+    /// exists for any provider today, so the floor is an unconditional pin to
+    /// `false` rather than a knob a reviewer can flip in config — a reviewed
+    /// exemption has to arrive as code, in the projection path, next to the
+    /// evidence for it.
+    CredentialsNativeProjection => "credentials.native-projection",
+        Monotonicity::BoolSafe(false),
+        // absent floor: projection is what `ah agent start` does today for a native
+        // agent that needs a credential file, so `false` is NOT the default and a
+        // lower-trust `true` relaxes nothing. The grant floor pins it.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::PinBool {
+            required: false,
+            refusal: FloorRefusalKind::ThirdPartyNativeCredentialProjectionForbidden,
+        };
     /// `agent-session-user` (M13) — no ordering over account names, so disclosure
     /// plus a pin rather than a clamp.
     AgentSessionUser => "agent-session-user",
@@ -1402,10 +1491,11 @@ mod tests {
         // rw-paths, overlay-paths, blacklist-paths), 3 secret-shielding
         // (mode, patterns, secrets), 3 monitoring (profile, plaintext-artifacts,
         // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extras
-        // (default, trust.unsigned, trust.require-signature), 1 network, 1
-        // agent-session-user.
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 1, 24);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 24);
+        // (default, trust.unsigned, trust.require-signature), 1 network, 3
+        // credentials (storage, broker-isolation, native-projection — TPWI M18),
+        // 1 agent-session-user.
+        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1, 27);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 27);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -1790,6 +1880,12 @@ mod tests {
                 K::NetworkAllowDynamicDomains,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            (K::CredentialsStorage, AbsentFloor::LowerScopeStands),
+            (K::CredentialsBrokerIsolation, AbsentFloor::LowerScopeStands),
+            (
+                K::CredentialsNativeProjection,
+                AbsentFloor::LowerScopeStands,
+            ),
             (K::AgentSessionUser, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
@@ -2114,9 +2210,12 @@ mod tests {
     /// `snake_case` shape the CLI contract promises.
     #[test]
     fn t_refusal_ids_are_unique_and_stable() {
-        // Independently transcribed: the ledger names one id normatively and this
-        // module adds nine more, one per distinct floor item.
-        assert_eq!(FloorRefusalKind::ALL.len(), 10);
+        // Independently transcribed: the ledger names one id normatively, M17
+        // added nine more (one per distinct floor item), and TPWI M18 adds three
+        // — plaintext credential storage, the single-UID launch, and native
+        // credential projection.
+        assert_eq!(1 + 9 + 3, 13);
+        assert_eq!(FloorRefusalKind::ALL.len(), 13);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();

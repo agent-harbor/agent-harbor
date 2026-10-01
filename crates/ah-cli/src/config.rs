@@ -344,6 +344,16 @@ pub struct ConfigResult {
     /// **configuration loading**, not the build that would later have silently
     /// run under the wrong interpreter.
     pub command_execution: CommandExecutionConfig,
+    /// Layers that were present and could not contribute (TPWI **M17 residual 3**).
+    ///
+    /// Empty for a healthy tree. Non-empty means a file exists at a configuration
+    /// path and did not become a layer — because it could not be read, or because it
+    /// did not validate. Two consumers, and they want different things from it:
+    /// `ah config --explain-security` reports it so the audit surface does not lie
+    /// about a repository whose config was silently discarded, and the third-party
+    /// launch gate **refuses**, because under a grant the policy floor cannot certify
+    /// a configuration it never saw.
+    pub layer_errors: Vec<config_core::LayerLoadError>,
 }
 
 /// Load and merge configuration from all sources (system, user, repo, repo-user, env, CLI)
@@ -408,6 +418,7 @@ pub fn load_config_with_injected(
         paths,
         conflicts: resolved.conflicts,
         command_execution,
+        layer_errors: resolved.layer_errors,
     })
 }
 

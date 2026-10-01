@@ -1668,6 +1668,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-credential-broker"
+version = "0.6.1"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ci-skip-tracker",
+ "libc",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-credentials"
 version = "0.6.1"
 dependencies = [
@@ -11655,6 +11667,7 @@ dependencies = [
  "ah-command-trace-server",
  "ah-config-types",
  "ah-core",
+ "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",
  "ah-ipc",

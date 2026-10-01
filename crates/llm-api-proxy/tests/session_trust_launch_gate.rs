@@ -184,8 +184,27 @@ fn t_a_refused_trust_class_fails_the_launch_before_any_side_effect() {
     // `--route` check, which itself precedes CA generation. So the trust class is
     // decided before the launcher validates its own arguments, let alone before it
     // writes a private key.
+    //
+    // # Why the control is `trusted-local` + NO grant (TPWI M18)
+    //
+    // It used to be `third-party-no-store` + a grant, and M18 made that shape
+    // unreachable: a **co-location refusal** now sits immediately after the trust-class
+    // resolution, because this launcher runs the proxy and the agent in one process tree
+    // under one uid and so cannot serve a third-party grant at all. The old control
+    // therefore stopped being "the trust class is accepted, so the next check speaks" —
+    // it became "a different, later refusal speaks", which pins nothing.
+    //
+    // Substituted rather than dropped, per the standard: the claim is unchanged, and the
+    // new shape is *better* one-variable discipline, because the refused case in step 1
+    // is `trusted-local` + grant and this changes only the grant marker. What it
+    // establishes is identical: the trust-class refusal precedes the `--route` check,
+    // which itself precedes CA generation.
+    //
+    // The M18 refusal gets its own precedence pair in
+    // `t_a_single_uid_launch_is_refused_under_a_third_party_grant`, which asserts that it
+    // is NOT the trust-class refusal speaking and that nothing was written.
     let dir = tempfile::tempdir().expect("tempdir");
-    let out = launch("third-party-no-store", dir.path(), Some("1"));
+    let out = launch("trusted-local", dir.path(), None);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
@@ -194,7 +213,12 @@ fn t_a_refused_trust_class_fails_the_launch_before_any_side_effect() {
     assert!(
         !stderr.contains("unknown session trust class")
             && !stderr.contains("refusing to run this session as"),
-        "the strict class is always honourable and must not be refused: {stderr}"
+        "a trusted-local class with no grant is always honourable and must not be \
+         refused: {stderr}"
+    );
+    assert!(
+        !stderr.contains("broker_colocated_with_agent"),
+        "a session with no grant must not hit M18's co-location refusal: {stderr}"
     );
     assert!(
         stderr.contains("--route"),
@@ -227,11 +251,27 @@ fn t_a_refused_trust_class_fails_the_launch_before_any_side_effect() {
     // not exist on every platform) and its exit status is deliberately NOT
     // asserted: the claim is about what reached the disk before the trust class
     // would have been consulted, not about the session succeeding.
+    //
+    // # Why this control is `trusted-local` + NO grant, and not `third-party-no-store`
+    //   + a grant (TPWI M18)
+    //
+    // It used to be the latter. M18 added a **co-location refusal** immediately after the
+    // trust-class resolution: this launcher runs the proxy and the agent in one process
+    // tree under one uid, so under a third-party grant it now declines before
+    // `generate_ca` — which is the point of the refusal, and which makes the old control
+    // unreachable.
+    //
+    // The standard's rule when a fix makes a probe's shape inexpressible is to
+    // *substitute*, not drop. The substitution is strictly better one-variable discipline:
+    // the refused case above is `trusted-local` + grant, so a control that changes **only
+    // the grant marker** isolates the variable the gate decides on. The claim the control
+    // exists for is unchanged — "a launch that passes the trust-class gate writes exactly
+    // one CA private key, so the zero-artefact assertions above are not vacuous."
     let dir = tempfile::tempdir().expect("tempdir");
     let _ = launch_with(
-        "third-party-no-store",
+        "trusted-local",
         dir.path(),
-        Some("1"),
+        None,
         &["--route", "api.anthropic.com=https://api.anthropic.com"],
     );
     let keys: Vec<String> = std::fs::read_dir(dir.path())
@@ -267,4 +307,118 @@ fn t_a_refused_trust_class_fails_the_launch_before_any_side_effect() {
         let mode = std::fs::metadata(&key).expect("key metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "the CA private key must be owner-only");
     }
+}
+
+// ===========================================================================
+// TPWI M18 — the co-location refusal
+// ===========================================================================
+
+/// `raw-tls-mitm-launch` must **refuse** a third-party grant, because it runs the proxy
+/// and the agent in one process tree under one uid.
+///
+/// # This is the live defect the milestone exists to close
+///
+/// "The agent process cannot read the credential" is true only if the OS enforces it, and
+/// at one uid it does not: a prompt-injected child can `ptrace` its parent, read
+/// `/proc/$PPID/{environ,mem,maps}`, open any socket the parent bound, and trigger a core
+/// dump. This launcher did exactly that for a third-party session until M18.
+///
+/// The refusal is not configurable and not a flag. It is
+/// `CredentialIsolationProfile::establish` applied to the uid this process actually runs
+/// as, and the two uids it is handed are the same value *by construction* — so the
+/// refusal is structural. The launcher cannot pass its own gate by being configured
+/// differently; it can only decline.
+#[test]
+fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // `third-party-no-store` is the class the grant REQUIRES, so this invocation passes
+    // M16's trust-class gate. Whatever refuses it is therefore M18's check and not M16's
+    // — which is what makes the assertion about the right stage.
+    let out = launch("third-party-no-store", dir.path(), Some("1"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a single-uid launch under a third-party grant MUST be refused; stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("broker_colocated_with_agent"),
+        "the refusal must be the co-location one, named by its id so an operator can \
+         grep it; got: {stderr}"
+    );
+    // It must NOT be M16's trust-class refusal: this class is the one the grant wants.
+    assert!(
+        !stderr.contains("third_party_trust_class_relaxation"),
+        "the refusal was attributed to the wrong stage: {stderr}"
+    );
+    // And the message must say what to do instead, because "refused" without a remedy is
+    // how a gate gets bypassed with `--no-verify`-shaped workarounds.
+    assert!(
+        stderr.contains("broker daemon") || stderr.contains("privileged launcher"),
+        "the refusal must name the two supported deployment models: {stderr}"
+    );
+
+    // NOTHING WAS CREATED. The refusal sits above `create_dir_all` + `generate_ca` +
+    // `write_ca_to_dir`, which is the position M16's census row LP04 was about: a refusal
+    // after the side effect is not a refusal, and the artefact must be *counted* rather
+    // than the verdict read.
+    let entries: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("out dir readable")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "the co-location refusal must precede every side effect; found {entries:?}"
+    );
+
+    // ---- WHICH VARIABLE THE GATE ACTUALLY DECIDES ON -------------------------
+    //
+    // Not the grant marker: the **trust class**. `SessionTrustClass::from_id(
+    // "third-party-no-store")` constructs the strict class whatever the marker says
+    // (`resolve_session_trust_class`: *"a request for the strict class is always
+    // honoured"*), and the refusal is keyed on `session_trust.third_party_no_store()`.
+    //
+    // So the same class with the marker explicitly REMOVED is refused too, and asserting
+    // that is the real one-variable cell. It also matters on its own: an operator cannot
+    // get a co-located credential path by unsetting an environment variable.
+    let dir_no_marker = tempfile::tempdir().expect("tempdir");
+    let out_no_marker = launch("third-party-no-store", dir_no_marker.path(), None);
+    let stderr_no_marker = String::from_utf8_lossy(&out_no_marker.stderr);
+    assert!(
+        stderr_no_marker.contains("broker_colocated_with_agent"),
+        "the refusal is keyed on the trust CLASS, not on AH_THIRD_PARTY_GRANT, so \
+         removing the marker must not reach a co-located launch: {stderr_no_marker}"
+    );
+    assert!(
+        std::fs::read_dir(dir_no_marker.path())
+            .expect("out dir readable")
+            .next()
+            .is_none(),
+        "the refusal must precede every side effect in this cell too"
+    );
+
+    // THE POSITIVE CONTROL, and the variable it changes is the **trust class** — stated
+    // precisely, because a control described as changing one thing and changing two is a
+    // false claim about which check is load-bearing. A trusted-local session is allowed to
+    // be co-located, which is what "trusted local" means, so the launch must get past this
+    // gate. Without this, the refusals above are consistent with a launcher that refuses
+    // everything. (The marker is removed here as well, because `trusted-local` + a grant is
+    // M16's refusal and would answer first; the cell above is what isolates the marker.)
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let out2 = launch_with(
+        "trusted-local",
+        dir2.path(),
+        None,
+        &["--route", "api.anthropic.com=https://api.anthropic.com"],
+    );
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("broker_colocated_with_agent"),
+        "a non-grant session must not hit the co-location refusal: {stderr2}"
+    );
+    assert!(
+        dir2.path().join("ca-key.pem").is_file(),
+        "the control must get far enough to write the CA key, or it proves nothing"
+    );
 }

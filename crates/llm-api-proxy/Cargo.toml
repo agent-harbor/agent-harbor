@@ -107,3 +107,10 @@ serial_test = "3.5"
 tempfile = "3.0"
 tokio-test = "0.4"
 x509-parser = "0.16"
+
+# TPWI M18: the credential isolation profile, so this launcher can REFUSE to serve a
+# third-party grant from a single-uid process tree rather than silently doing it.
+# Unix-only because the mechanism is (`getuid`/`prctl`/`ptrace`); the non-unix branch of
+# the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
+[target.'cfg(unix)'.dependencies]
+ah-credential-broker = { workspace = true }

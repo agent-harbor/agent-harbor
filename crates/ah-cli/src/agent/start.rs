@@ -4493,21 +4493,23 @@ impl AgentStartArgs {
     /// starting directory. The walk is bounded by the filesystem root, so it
     /// terminates on any path; it touches only directory metadata, so it is cheap
     /// enough to run before every launch.
+    /// TPWI **M18** moved the walk itself into
+    /// [`config_core::paths::discover_repo_root`], because M18 discharges M17
+    /// residual 2 by giving `ah config --explain-security` the same discovery — and
+    /// two independent copies of "which repository is this" is how the gate and the
+    /// report stop describing the same one.
+    ///
+    /// The fallback to `start` is kept here and deliberately *not* in the shared
+    /// function: for the gate, `Some(<a directory with no .agents>)` and `None` are
+    /// equivalent (`load_config` finds no layer either way), whereas the report needs
+    /// them distinguished so that "outside any repository" can print
+    /// `(no scope set it)` rather than a scope it invented.
     fn policy_floor_repo_root(cwd: Option<&Path>) -> Option<PathBuf> {
         let start = match cwd {
             Some(path) => path.to_path_buf(),
             None => std::env::current_dir().ok()?,
         };
-        let mut candidate: &Path = &start;
-        loop {
-            if candidate.join(".agents").is_dir() {
-                return Some(candidate.to_path_buf());
-            }
-            match candidate.parent() {
-                Some(parent) => candidate = parent,
-                None => return Some(start),
-            }
-        }
+        config_core::paths::discover_repo_root(&start).or(Some(start))
     }
 
     /// TPWI **M17**: the third-party-grant policy floor, evaluated over the
@@ -4568,9 +4570,45 @@ impl AgentStartArgs {
         let repo = Self::policy_floor_repo_root(self.cwd.as_deref())
             .map(|p| p.to_string_lossy().into_owned());
 
+        let mut credential_storage =
+            ah_config_types::credential_storage::CredentialStorageRequest::default();
         let mut requests: Vec<KeyRequest> =
             match crate::config::load_config(repo.as_deref(), None, None) {
                 Ok(resolved) => {
+                    // TPWI **M18**, discharging M17 residual 3. A layer that was
+                    // present and could not contribute used to resolve as though the
+                    // file were absent, with no diagnostic — so a repo
+                    // `.agents/config.toml` carrying a security-critical relaxation
+                    // *alongside one unrelated typo* was dropped wholesale and the
+                    // refusal it should have triggered never fired.
+                    //
+                    // Under a grant that is a refusal: the floor cannot certify a
+                    // configuration it never saw, and "the file did not parse" is not
+                    // evidence that the file was benign. With no grant the errors are
+                    // left to `--explain-security` to report, so this gate does not
+                    // change the diagnostics of an ordinary session.
+                    //
+                    // The refusal names the WHOLE FILE, not a key: the defect is that a
+                    // layer is discarded wholesale, so a diagnostic about one key would
+                    // be a diagnostic about the half of the file that did parse.
+                    if session.grant
+                        == ah_config_types::session_trust::ThirdPartyGrantPresence::Present
+                    {
+                        if let Some(error) = resolved.layer_errors.first() {
+                            anyhow::bail!(
+                                "third_party_configuration_layer_not_loaded: refusing to launch \
+                                 under a third-party BYOS grant because a configuration layer was \
+                                 present and did not load, so its security-critical keys were \
+                                 never checked against the grant's policy floor.\n{error}\nRun \
+                                 `ah config --explain-security` to see every layer's load \
+                                 outcome."
+                            );
+                        }
+                    }
+                    credential_storage =
+                        crate::security_floor::credential_storage_request_from_provenance(
+                            &resolved.provenance,
+                        );
                     crate::security_floor::key_requests_from_provenance(&resolved.provenance)
                 }
                 Err(err) => {
@@ -4633,18 +4671,40 @@ impl AgentStartArgs {
         }
 
         let report = ah_config_types::policy_floor::apply_policy_floor(&requests, session);
-        match report.into_result() {
-            Ok(()) => Ok(()),
-            // The refusal id leads the message so an operator (and a test) can
-            // grep for it without parsing prose, and `ah config
-            // --explain-security` is named because it is the surface that shows
-            // which scope asked for what.
-            Err(refusal) => Err(anyhow::anyhow!(
+        // The per-key floor speaks FIRST. `credentials.storage = "plaintext"` under a
+        // grant is refused *here*, by the key's own declared
+        // `GrantFloor::Forbid { forbidden: "plaintext", … }` — so the id an operator
+        // greps is the same whichever of the two stages reports it, and M17's refusal
+        // precedence is unchanged by this milestone.
+        if let Err(refusal) = report.into_result() {
+            // The refusal id leads the message so an operator (and a test) can grep
+            // for it without parsing prose, and `ah config --explain-security` is
+            // named because it is the surface that shows which scope asked for what.
+            return Err(anyhow::anyhow!(
                 "{refusal}\nRun `ah config --explain-security` to see the requested value, \
                  the requesting scope, and the constrained effective value for every \
                  security-critical key."
-            )),
+            ));
         }
+
+        // TPWI **M18** deliverable 7: the rest of the compound credential-storage
+        // invariant, which a per-key lattice cannot express because two of its three
+        // rules are about *who asked* rather than about the value — a trusted requesting
+        // scope, and an explicit acknowledgement from a trusted scope.
+        //
+        // The grant rule is not restated: `resolve_credential_storage` calls the same
+        // `apply_policy_floor` the line above does, on the same declared floor, so there
+        // is one grant rule and not two that can drift.
+        if let Err(refusal) = ah_config_types::credential_storage::resolve_credential_storage(
+            &credential_storage,
+            session,
+        ) {
+            return Err(anyhow::anyhow!(
+                "{refusal}\nRun `ah config --explain-security` to see the effective credential \
+                 storage mode and the claim it licenses."
+            ));
+        }
+        Ok(())
     }
 
     /// Run the agent start command.
