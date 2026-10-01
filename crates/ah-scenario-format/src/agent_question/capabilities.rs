@@ -589,10 +589,14 @@ pub const REGISTRY: &[AgentCapability] = &[
     // enum and NO Claude-style per-option `preview`. Options are 2-4 with an
     // auto-added "Other", so free-form is reachable via that "Other" (like Claude /
     // Codex). Renders as the same Ink radio/checkbox picker, so it shares the
-    // Gemini/Qwen TUI recognizer.
+    // Gemini/Qwen TUI recognizer. Present in 0.14.5 and 0.16.0, DROPPED by
+    // 0.21.4 — the 64-tool catalog that version declares has no question tool
+    // at all (agent-requests/qwen/0.21.4/tools.json), so the scope is exact and
+    // the fallback below records what current Qwen actually offers. Same shape
+    // as OpenCode's dropped `question`.
     AgentCapability {
         agent: QuestionAgent::Qwen,
-        versions: VersionScope::Any,
+        versions: VersionScope::Exact(&["0.14.5", "0.16.0"]),
         question_tool: Some("ask_user_question"),
         mechanism: Some(QuestionMechanism::QuestionTool {
             tool_name: "ask_user_question",
@@ -609,6 +613,23 @@ pub const REGISTRY: &[AgentCapability] = &[
         transport: Some(AnswerTransport::ToolResult),
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
+    },
+    // Qwen Code >=0.21.4 dropped `ask_user_question`: no genuine question
+    // capability; the Gemini-CLI tool-approval prompt remains.
+    AgentCapability {
+        agent: QuestionAgent::Qwen,
+        versions: VersionScope::Any,
+        question_tool: None,
+        mechanism: None,
+        supported_kinds: &[],
+        plan_mode_only: false,
+        max_questions: 0,
+        option_descriptions: false,
+        header_char_limit: None,
+        transport: None,
+        // No genuine question tool → transport surfacing is irrelevant.
+        surfaced_over: &[],
+        request_permission_gate: true,
     },
     // --- Goose: elicitation / tool-confirmation. No named question tool in the
     // corpus; schema-form free/enum choice, confirmation via tool-confirmation.
@@ -1330,14 +1351,31 @@ mod tests {
     fn qwen_gemini_lineage_single_choice_supported() {
         // Qwen supports single-choice via its captured `ask_user_question`
         // surface, which is Claude-shaped even though Qwen is a Gemini CLI fork.
+        // Version-pinned: 0.21.4 dropped the tool, so an UNVERSIONED Qwen now
+        // resolves to the approval-gate-only fallback, as OpenCode already does.
         let v = classify_question(
             &q(QuestionKind::SingleChoice),
             QuestionAgent::Qwen,
-            None,
+            Some("0.14.5"),
             AgentMode::Default,
             QuestionTransport::Native,
         );
         assert!(v.is_supported());
+    }
+
+    #[test]
+    fn qwen_question_dropped_in_0_21_4() {
+        let v = classify_question(
+            &q(QuestionKind::SingleChoice),
+            QuestionAgent::Qwen,
+            Some("0.21.4"),
+            AgentMode::Default,
+            QuestionTransport::Native,
+        );
+        assert!(matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::ApprovalGateOnly { .. })
+        ));
     }
 
     #[test]

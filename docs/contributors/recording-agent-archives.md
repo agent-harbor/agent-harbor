@@ -135,6 +135,18 @@ What the recipe does, per version:
 binaries through `AH_INSTALLED_*_VERSIONS` rather than a single
 `AH_<AGENT>_BINARY` override, so they still use the manual recipe below.
 
+Two failures are worth recognizing:
+
+- **`no built binary (store=)`** — step 1 could not produce the per-version
+  binary. Re-run the `nix build` by hand to see why and fix the packaging in
+  `nix/package-sets/tools.nix`; a version the matrix cannot build is a version
+  the matrix cannot test, so there is nothing to record until it builds.
+  (Copilot 1.0.78+ hit exactly this: a bundled GUI webview module auto-patchelf
+  could not satisfy.)
+- **`refusing to write … content from the capturing machine`** — the recorder's
+  personal-content guard. Something the agent could read from the capturing
+  host reached the request. Fix where the capture ran; never edit the fixture.
+
 ## Capturing a fresh request body by hand
 
 The fallback for an agent `just capture-agent-archive` does not drive.

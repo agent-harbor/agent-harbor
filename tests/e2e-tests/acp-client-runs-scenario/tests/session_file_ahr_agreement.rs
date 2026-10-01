@@ -5628,14 +5628,21 @@ mod change_point_resolution_tests {
     #[test]
     fn real_corpus_resolves_uncaptured_versions_to_change_points() {
         let mut log = TestLog::new("real_corpus_resolves_uncaptured_versions_to_change_points");
-        // No copilot fallback probe: the agent window has rolled past every
-        // copilot archive (the only archive is 1.0.48; the window is 1.0.78+),
-        // so no (uncaptured version, prior baseline) pair exists
-        // to resolve. Re-add a copilot probe when `just record-agent-archive`
-        // captures an in-window baseline; fallback stays covered by the
-        // codex and claude-code probes below, and any matrix cell
-        // that needs copilot resolution fails closed via
-        // require_agent_archive_dir with the recording diagnostic.
+
+        // copilot: the probe this test lost when the window rolled past the
+        // only archive (1.0.48, against a 1.0.78+ window) is back, because
+        // `just capture-agent-archive copilot 1.0.78` recorded the in-window
+        // baseline. 1.0.85 has no archive of its own, so it must resolve DOWN
+        // to that baseline.
+        let dir = require_agent_archive_dir("copilot", "1.0.85")
+            .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+        log.record(format_args!("copilot 1.0.85 -> {}", dir.display()));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "1.0.78",
+            "copilot 1.0.85 is uncaptured and must resolve to the 1.0.78 baseline; {}",
+            log.hint()
+        );
 
         // Exercise the exact helper used by the resume matrix on a codex
         // version that has NO archive of its own: 0.142.0 sits between the
@@ -5672,9 +5679,9 @@ mod change_point_resolution_tests {
         );
 
         // claude-code: an in-window version WITHOUT its own archive resolves
-        // to the right prior schema. 2.1.145 sits between the change points
-        // 2.1.142 and 2.1.152, so it must resolve DOWN to 2.1.142 — the
-        // newest captured schema at or below it.
+        // to the right prior schema. 2.1.145 sits above the newest captured
+        // change point (2.1.142) and below the next in-window version with an
+        // archive, so it must resolve DOWN to 2.1.142.
         //
         // This used to probe 2.1.150, which has since rolled OUT of the nix
         // window (it now jumps from 2.1.149 to 2.1.221). Out-of-window
@@ -5691,14 +5698,19 @@ mod change_point_resolution_tests {
             log.hint()
         );
 
-        // No opencode probe: the agent window has rolled past every opencode
-        // archive (the window is 1.18.12+, the newest archive is 1.17.18), so
-        // no (uncaptured version, prior baseline) pair exists to resolve.
-        // Re-add an opencode probe when `just record-agent-archive` captures
-        // an in-window baseline; fallback stays covered by the codex and
-        // claude-code probes above, and any matrix cell that needs opencode
-        // resolution fails closed via require_agent_archive_dir with the
-        // recording diagnostic.
+        // opencode: likewise restored. The window rolled past every opencode
+        // archive (1.18.12+ against a newest archive of 1.17.18) until
+        // `just capture-agent-archive opencode 1.18.12` recorded the in-window
+        // baseline; 1.18.20 is uncaptured and must resolve DOWN to it.
+        let dir = require_agent_archive_dir("opencode", "1.18.20")
+            .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+        log.record(format_args!("opencode 1.18.20 -> {}", dir.display()));
+        assert_eq!(
+            dir.file_name().unwrap().to_string_lossy(),
+            "1.18.12",
+            "opencode 1.18.20 is uncaptured and must resolve to the 1.18.12 baseline; {}",
+            log.hint()
+        );
 
         // The window order must be non-empty for a gated agent (sanity).
         assert!(
