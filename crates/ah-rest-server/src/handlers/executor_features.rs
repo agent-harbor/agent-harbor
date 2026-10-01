@@ -39,23 +39,27 @@
 //! # Tenant scoping
 //!
 //! These endpoints run under the regular tenant middleware (the
-//! `Extension<TenantContext>` extractor confirms presence). Every
+//! `Extension<TenantContext>` extractor names the caller's org). Every
 //! `executor_features` row carries `org_id`, the organization its
 //! executor's issued SVID authorizes (stamped by the executor gateway,
 //! migration `20260926000002_executor_features_org`), and on hosted
 //! PostgreSQL the relation is under forced tenant row-level security keyed
-//! on it:
+//! on it.
 //!
-//! * the placement dry run reads inside the caller's signed org
-//!   transaction, exactly like real placement, so it answers for the
-//!   caller's executors only;
-//! * the inventory endpoints still read on the bare request pool, where
-//!   hosted row security shows them no row at all (they fail closed: an
-//!   empty inventory, never another org's). Moving them into the signed
-//!   transaction is a follow-up.
+//! Every endpoint here, the placement dry run and each inventory read, runs
+//! inside the caller's signed org transaction
+//! ([`ah_local_db::Database::begin_tenant_tx`]), exactly like real
+//! placement, and reads through the store's `_on` forms. It answers for the
+//! caller's executors only: another organization's executor is absent (an
+//! empty list, `known: false`, or 404 from `GET /executors/{id}`), even under
+//! the same executor id (an attested executor id is the cloud instance id,
+//! which is not unique across organizations). No handler adds an organization
+//! predicate of its own; row security is the boundary, so a read on the bare
+//! request pool would see no row at all rather than another org's.
 //!
-//! Locally (SQLite) nothing filters by tenant: a single-user deployment
-//! has one org, and these endpoints return every advertising executor.
+//! Locally (SQLite) the transaction carries no org context and nothing
+//! filters by tenant: a single-user deployment has one org, and these
+//! endpoints return every advertising executor.
 //!
 //! # Catalog shape
 //!
@@ -118,7 +122,7 @@ use axum::{
     Json,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -246,6 +250,53 @@ pub async fn placement_dryrun(
 // M8.g: inventory endpoints
 // =========================================================================
 
+/// The `500 store_error` response every inventory endpoint returns when the
+/// store or its transaction fails. Boxed, because it travels as the error
+/// variant of the read helpers' results.
+fn inventory_store_error(operation: &str, detail: String) -> Box<Response> {
+    tracing::warn!(error = %detail, operation, "executor inventory store error");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": "store_error",
+            "detail": detail,
+        })),
+    )
+        .into_response()
+        .into()
+}
+
+/// Open the caller's signed org transaction for one inventory read.
+///
+/// On hosted PostgreSQL the inventory is forced row-level security keyed on
+/// the org of each executor's SVID, so a read answers for the caller's
+/// executors inside this transaction and for none on the bare request pool.
+/// Locally (SQLite) it is a plain transaction. The transaction only reads;
+/// [`end_inventory_read`] commits it before the response is built.
+async fn begin_inventory_read<'s>(
+    state: &'s AppState,
+    tenant_ctx: &TenantContext,
+    operation: &str,
+) -> Result<sqlx::Transaction<'s, sqlx::Any>, Box<Response>> {
+    state
+        .db
+        .begin_tenant_tx(tenant_ctx.org_id().as_ref())
+        .await
+        .map_err(|error| inventory_store_error(operation, error.to_string()))
+}
+
+/// End the read [`begin_inventory_read`] opened and hand back its result.
+async fn end_inventory_read<T>(
+    tx: sqlx::Transaction<'_, sqlx::Any>,
+    read: ah_local_db::Result<T>,
+    operation: &str,
+) -> Result<T, Box<Response>> {
+    tx.commit()
+        .await
+        .map_err(|error| inventory_store_error(operation, error.to_string()))?;
+    read.map_err(|error| inventory_store_error(operation, error.to_string()))
+}
+
 /// Query parameters for `GET /api/v1/executors`.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ListExecutorsQuery {
@@ -271,6 +322,32 @@ pub struct ExecutorListBody {
     pub executors: Vec<String>,
 }
 
+/// The executors of the caller's org that advertise every feature in
+/// `feature_names` (all of them when it is empty), read on `conn`.
+async fn executors_advertising_all(
+    conn: &mut sqlx::AnyConnection,
+    feature_names: &[FeatureName],
+    healthy_only: bool,
+) -> ah_local_db::Result<Vec<String>> {
+    if feature_names.is_empty() {
+        // No filter — every executor known to the store.
+        return ExecutorFeaturesStore::list_known_executors_on(conn).await;
+    }
+    // Intersect across features. Each lookup returns lex-sorted
+    // executor IDs, so we keep a BTreeSet for O(N log N) intersection.
+    let mut intersection: Option<BTreeSet<String>> = None;
+    for name in feature_names {
+        let ids =
+            ExecutorFeaturesStore::find_executors_by_feature_on(conn, name, healthy_only).await?;
+        let set: BTreeSet<String> = ids.into_iter().collect();
+        intersection = Some(match intersection {
+            None => set,
+            Some(prior) => prior.intersection(&set).cloned().collect(),
+        });
+    }
+    Ok(intersection.unwrap_or_default().into_iter().collect())
+}
+
 /// `GET /api/v1/executors?features=<name>&healthy=true`
 ///
 /// List executor IDs filtered by advertised features. With no
@@ -278,15 +355,14 @@ pub struct ExecutorListBody {
 /// row in `executor_features` — this is the "show me everyone you
 /// know about" view used by the manager-agent inventory tool.
 ///
-/// Tenant scoping: see module docs — on hosted PostgreSQL this reads
-/// the forced-RLS inventory on the bare request pool and so returns no
-/// executor (fail closed) until it moves into the signed transaction.
+/// Tenant scoping: read in the caller's signed org transaction (see the
+/// module docs), so the list names the caller's executors only.
 pub async fn list_executors_by_features(
-    Extension(_tenant_ctx): Extension<TenantContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<ListExecutorsQuery>,
 ) -> impl IntoResponse {
-    let store = ExecutorFeaturesStore::new(state.db.pool());
+    const OPERATION: &str = "list-executors";
     let healthy_only = query.healthy.unwrap_or(false);
 
     let names: Vec<String> = query
@@ -300,28 +376,6 @@ pub async fn list_executors_by_features(
                 .collect()
         })
         .unwrap_or_default();
-
-    if names.is_empty() {
-        // No filter — return every executor known to the store.
-        return match store.list_known_executors().await {
-            Ok(executors) => (
-                StatusCode::OK,
-                Json(serde_json::to_value(ExecutorListBody { executors }).unwrap()),
-            )
-                .into_response(),
-            Err(e) => {
-                tracing::warn!(error = %e, "list-executors store error");
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": "store_error",
-                        "detail": e.to_string(),
-                    })),
-                )
-                    .into_response()
-            }
-        };
-    }
 
     // Validate every name; bail with 400 on any failure so the caller
     // sees the offending one rather than an empty intersection.
@@ -343,38 +397,19 @@ pub async fn list_executors_by_features(
         }
     }
 
-    // Intersect across features. Each lookup returns lex-sorted
-    // executor IDs, so we keep a BTreeSet for O(N log N) intersection.
-    let mut intersection: Option<BTreeSet<String>> = None;
-    for name in &feature_names {
-        match store.find_executors_by_feature(name, healthy_only).await {
-            Ok(ids) => {
-                let set: BTreeSet<String> = ids.into_iter().collect();
-                intersection = Some(match intersection {
-                    None => set,
-                    Some(prior) => prior.intersection(&set).cloned().collect(),
-                });
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, name = name.as_str(), "find_executors_by_feature failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": "store_error",
-                        "detail": e.to_string(),
-                    })),
-                )
-                    .into_response();
-            }
-        }
+    let mut tx = match begin_inventory_read(&state, &tenant_ctx, OPERATION).await {
+        Ok(tx) => tx,
+        Err(response) => return *response,
+    };
+    let read = executors_advertising_all(&mut tx, &feature_names, healthy_only).await;
+    match end_inventory_read(tx, read, OPERATION).await {
+        Ok(executors) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(ExecutorListBody { executors }).unwrap()),
+        )
+            .into_response(),
+        Err(response) => *response,
     }
-
-    let executors: Vec<String> = intersection.unwrap_or_default().into_iter().collect();
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(ExecutorListBody { executors }).unwrap()),
-    )
-        .into_response()
 }
 
 /// Response body for `GET /api/v1/executors/{id}`.
@@ -384,48 +419,51 @@ pub struct ExecutorDetailBody {
     pub features: Vec<FeatureDescriptor>,
 }
 
+/// `executor_id`'s advertised features in the caller's org, read in its
+/// signed org transaction.
+async fn caller_org_executor_features(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    executor_id: &str,
+    operation: &str,
+) -> Result<Vec<FeatureDescriptor>, Box<Response>> {
+    let mut tx = begin_inventory_read(state, tenant_ctx, operation).await?;
+    let read = ExecutorFeaturesStore::list_for_executor_on(&mut tx, executor_id).await;
+    end_inventory_read(tx, read, operation).await
+}
+
 /// `GET /api/v1/executors/{id}`
 ///
 /// Returns the executor's full feature list. 404 if no features are
-/// advertised for the given ID (the executor is either unknown or
-/// has been cleared on disconnect). Use the `/features` sibling
+/// advertised for the given ID (the executor is either unknown, another
+/// org's, or has been cleared on disconnect). Use the `/features` sibling
 /// endpoint for "exists with zero features" semantics.
+///
+/// Tenant scoping: read in the caller's signed org transaction (see the
+/// module docs), so the features are the caller's executor's even when
+/// another org holds an executor under the same id.
 pub async fn get_executor_detail(
-    Extension(_tenant_ctx): Extension<TenantContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(executor_id): Path<String>,
 ) -> impl IntoResponse {
-    let store = ExecutorFeaturesStore::new(state.db.pool());
-    match store.list_for_executor(&executor_id).await {
+    match caller_org_executor_features(&state, &tenant_ctx, &executor_id, "executor-detail").await {
+        Ok(features) if features.is_empty() => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "executor_not_found",
+                "executor_id": executor_id,
+            })),
+        )
+            .into_response(),
         Ok(features) => {
-            if features.is_empty() {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({
-                        "error": "executor_not_found",
-                        "executor_id": executor_id,
-                    })),
-                )
-                    .into_response()
-            } else {
-                let body = ExecutorDetailBody {
-                    executor_id,
-                    features,
-                };
-                (StatusCode::OK, Json(serde_json::to_value(body).unwrap())).into_response()
-            }
+            let body = ExecutorDetailBody {
+                executor_id,
+                features,
+            };
+            (StatusCode::OK, Json(serde_json::to_value(body).unwrap())).into_response()
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "list_for_executor failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "store_error",
-                    "detail": e.to_string(),
-                })),
-            )
-                .into_response()
-        }
+        Err(response) => *response,
     }
 }
 
@@ -442,28 +480,21 @@ pub struct ExecutorFeaturesBody {
 /// (possibly empty). Callers polling for changes on a connected
 /// executor want to distinguish "still alive, zero advertised" from
 /// "gone".
+///
+/// Tenant scoping: read in the caller's signed org transaction (see the
+/// module docs); another org's executor reads as an empty list.
 pub async fn get_executor_features(
-    Extension(_tenant_ctx): Extension<TenantContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(executor_id): Path<String>,
 ) -> impl IntoResponse {
-    let store = ExecutorFeaturesStore::new(state.db.pool());
-    match store.list_for_executor(&executor_id).await {
+    match caller_org_executor_features(&state, &tenant_ctx, &executor_id, "executor-features").await
+    {
         Ok(features) => {
             let body = ExecutorFeaturesBody { features };
             (StatusCode::OK, Json(serde_json::to_value(body).unwrap())).into_response()
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "list_for_executor failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "store_error",
-                    "detail": e.to_string(),
-                })),
-            )
-                .into_response()
-        }
+        Err(response) => *response,
     }
 }
 
@@ -507,12 +538,15 @@ pub async fn get_catalog(
 /// Returns the executor IDs advertising a given feature. The name
 /// must validate as a [`FeatureName`] (group-dot-name shape). 404
 /// is returned for unparseable names; an empty list is returned for
-/// validly-shaped names that simply have no advertisers.
+/// validly-shaped names that simply have no advertisers in the caller's
+/// org (the lookup is read in its signed org transaction, see the module
+/// docs).
 pub async fn list_executors_by_feature_name(
-    Extension(_tenant_ctx): Extension<TenantContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
+    const OPERATION: &str = "executors-by-feature";
     let feature_name = match FeatureName::new(name.clone()) {
         Ok(n) => n,
         Err(e) => {
@@ -528,24 +562,19 @@ pub async fn list_executors_by_feature_name(
         }
     };
 
-    let store = ExecutorFeaturesStore::new(state.db.pool());
-    match store.find_executors_by_feature(&feature_name, false).await {
+    let mut tx = match begin_inventory_read(&state, &tenant_ctx, OPERATION).await {
+        Ok(tx) => tx,
+        Err(response) => return *response,
+    };
+    let read =
+        ExecutorFeaturesStore::find_executors_by_feature_on(&mut tx, &feature_name, false).await;
+    match end_inventory_read(tx, read, OPERATION).await {
         Ok(executors) => (
             StatusCode::OK,
             Json(serde_json::to_value(ExecutorListBody { executors }).unwrap()),
         )
             .into_response(),
-        Err(e) => {
-            tracing::warn!(error = %e, "find_executors_by_feature failed");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": "store_error",
-                    "detail": e.to_string(),
-                })),
-            )
-                .into_response()
-        }
+        Err(response) => *response,
     }
 }
 
@@ -561,6 +590,13 @@ pub struct ReannounceResponseBody {
     /// Whether the RPC was actually queued for dispatch to the
     /// executor. Currently always `false` (see module docs).
     pub dispatched: bool,
+    /// Whether the caller's org has an advertised inventory for this
+    /// executor id, read in its signed org transaction. `false` for an
+    /// executor that has not sent its `Hello` yet and for another org's
+    /// executor: the trigger is still accepted (an admin may re-announce
+    /// ahead of a `Hello`), but it never confirms another org's executor.
+    #[serde(default)]
+    pub known: bool,
     /// Human-readable note describing the trigger's disposition.
     pub note: &'static str,
 }
@@ -578,17 +614,16 @@ pub struct ReannounceResponseBody {
 /// dispatches once the cross-process trigger lands (planned for
 /// the next milestone).
 pub async fn trigger_features_reannounce(
-    Extension(_tenant_ctx): Extension<TenantContext>,
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(executor_id): Path<String>,
 ) -> impl IntoResponse {
-    // Best-effort: confirm the executor is at least known to the
-    // store. We do not 404 unknown executors — the admin may be
-    // triggering a re-announce ahead of a Hello.
-    let store = ExecutorFeaturesStore::new(state.db.pool());
+    // Best-effort: confirm the executor is at least known to the caller's
+    // org. We do not 404 unknown executors — the admin may be triggering a
+    // re-announce ahead of a Hello.
     let known = matches!(
-        store.list_for_executor(&executor_id).await,
-        Ok(v) if !v.is_empty()
+        caller_org_executor_features(&state, &tenant_ctx, &executor_id, "reannounce").await,
+        Ok(features) if !features.is_empty()
     );
 
     debug!(
@@ -600,6 +635,7 @@ pub async fn trigger_features_reannounce(
     let body = ReannounceResponseBody {
         executor_id,
         dispatched: false,
+        known,
         note: "trigger recorded; dispatch requires the access point's RPC channel, which is not yet wired into the REST server (planned follow-up to M8.g)",
     };
     (

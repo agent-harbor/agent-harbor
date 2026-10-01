@@ -479,7 +479,10 @@ impl VmSessionLauncher for TerminalFixtureLauncher {
         let runtime = self.quic.lock().expect("fixture QUIC runtime mutex").take();
         if let Some(runtime) = runtime {
             self.presence
-                .forget_connection_if_matches(&spec.vm_name, &runtime.host_connection)
+                .forget_connection_if_matches(
+                    &ah_local_db::OwnedExecutor::in_org(spec.vm_name.clone(), spec.org_id.clone()),
+                    &runtime.host_connection,
+                )
                 .await;
             runtime
                 .stop()

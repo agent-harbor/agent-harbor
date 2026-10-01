@@ -43,13 +43,28 @@
 //! * request traffic may only read, and only inside the requesting
 //!   organization's signed transaction
 //!   ([`crate::Database::begin_tenant_tx`]), so its readers take a caller-owned
-//!   connection ([`ExecutorFeaturesStore::list_for_executor_on`]). A read on a
-//!   bare request-pool connection sees no row at all.
+//!   connection ([`ExecutorFeaturesStore::list_for_executor_on`],
+//!   [`ExecutorFeaturesStore::list_known_executors_on`],
+//!   [`ExecutorFeaturesStore::find_executors_by_feature_on`]) and row security
+//!   answers for that organization only. A read on a bare request-pool
+//!   connection sees no row at all.
 //!
-//! Locally (SQLite) the column is nullable and unused by every reader: the
-//! local placement matcher scopes candidates through `issued_svids`. The local
-//! gateway stamps one tenant (its fleet's), so a local executor holds one
-//! inventory; unstamped rows stay unique per `(executor_id, feature_name)`.
+//! Every statement that names one executor outside a signed transaction also
+//! names its organization ([`ExecutorFeaturesStore::list_for_executor_of_org`],
+//! [`ExecutorFeaturesStore::get_feature_set_hash_of_org`],
+//! [`ExecutorFeaturesStore::apply_health_diff_of_org`], and the gateway's
+//! replace and clear). Such a caller either bypasses row security (the
+//! gateway's inventory policy is organization-agnostic) or has none to rely on
+//! (SQLite), so a statement keyed by the executor id alone would read, hash or
+//! update two organizations' inventories of one instance id as one.
+//!
+//! Locally (SQLite) the column is nullable and no request reader filters on
+//! it: the local placement matcher scopes candidates through `issued_svids`,
+//! and a single-user deployment has one organization. The local gateway stamps
+//! one tenant (its fleet's), so a local executor holds one inventory;
+//! unstamped rows stay unique per `(executor_id, feature_name)` and belong to
+//! the one local fleet, so every organization-qualified statement includes
+//! them.
 //!
 //! Every statement is written with `?` placeholders and passes through
 //! [`portable`] / [`portable_conn`], so the same SQL runs on both backends.
@@ -96,13 +111,56 @@ use crate::{Error, Result};
 /// ([`crate::hosted_executor_gateway_role`]) and nothing else.
 pub const HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY: &str = "ah_gateway_inventory";
 
-/// Delete one executor's rows stamped with one organization, and its legacy
-/// unstamped rows. The organization comparison is textual: `org_id` is UUID on
+/// The predicate selecting one executor's rows stamped with one organization,
+/// and its legacy unstamped rows. It binds the executor id, then the
+/// organization. The organization comparison is textual: `org_id` is UUID on
 /// the hosted backend and TEXT locally. Hosted rows are never unstamped (the
 /// column is NOT NULL there); locally the rows written before the column
 /// existed are NULL and belong to the one local fleet.
-const DELETE_EXECUTOR_ROWS_OF_ORG: &str = "DELETE FROM executor_features \
-     WHERE executor_id = ? AND (org_id IS NULL OR CAST(org_id AS TEXT) = ?)";
+///
+/// Every statement that names an executor outside a signed transaction uses
+/// it, because an executor id alone does not name one executor (see the module
+/// docs).
+macro_rules! executor_rows_of_org {
+    () => {
+        "executor_id = ? AND (org_id IS NULL OR CAST(org_id AS TEXT) = ?)"
+    };
+}
+
+/// Delete one executor's rows of one organization (`executor_rows_of_org!`).
+const DELETE_EXECUTOR_ROWS_OF_ORG: &str = concat!(
+    "DELETE FROM executor_features WHERE ",
+    executor_rows_of_org!()
+);
+
+/// One executor's advertised features of one organization, in `feature_name`
+/// order (`executor_rows_of_org!`).
+const SELECT_EXECUTOR_ROWS_OF_ORG: &str = concat!(
+    "SELECT feature_name, feature_version, attributes, scope, health, health_detail \
+     FROM executor_features WHERE ",
+    executor_rows_of_org!(),
+    " ORDER BY feature_name ASC"
+);
+
+/// Set one feature of one executor of one organization to a `Degraded` or
+/// `Unavailable` health, unless it is already there with the same reason. Binds
+/// the health tag, the detail, `updated_at`, the executor id, the organization,
+/// the feature name, then the health tag and the detail again.
+const UPDATE_HEALTH_WITH_DETAIL_OF_ORG: &str = concat!(
+    "UPDATE executor_features SET health = ?, health_detail = ?, updated_at = ? WHERE ",
+    executor_rows_of_org!(),
+    " AND feature_name = ? \
+     AND NOT (health = ? AND health_detail IS NOT NULL AND health_detail = ?)"
+);
+
+/// Set one feature of one executor of one organization `Available`, unless it
+/// already is. Binds the health tag, `updated_at`, the executor id, the
+/// organization, the feature name, then the health tag again.
+const UPDATE_HEALTH_AVAILABLE_OF_ORG: &str = concat!(
+    "UPDATE executor_features SET health = ?, health_detail = NULL, updated_at = ? WHERE ",
+    executor_rows_of_org!(),
+    " AND feature_name = ? AND NOT (health = ? AND health_detail IS NULL)"
+);
 
 /// Database operations for the `executor_features` table.
 ///
@@ -228,25 +286,39 @@ impl<'a> ExecutorFeaturesStore<'a> {
         Ok(())
     }
 
-    /// List all advertised features for one executor.
+    /// List the features one organization's executor advertises: the rows of
+    /// `executor_id` stamped with `org_id`, plus legacy unstamped local rows.
     ///
     /// Returns the rows in `feature_name` ascending order so test
     /// assertions and admin tooling get a deterministic shape. Empty if
-    /// the executor has nothing advertised (including: disconnected
-    /// executors that have been cleared via [`Self::clear_for_executor`]).
+    /// the executor has nothing advertised for that organization (including:
+    /// disconnected executors that have been cleared via
+    /// [`Self::clear_for_executor_of_org`]).
     ///
-    /// Runs on a pooled connection with no org context; see
-    /// [`Self::list_for_executor_on`] for the transaction-scoped form a hosted
-    /// reader needs.
-    pub async fn list_for_executor(&self, executor_id: &str) -> Result<Vec<FeatureDescriptor>> {
-        let mut conn = self.pool.acquire().await?;
-        Self::list_for_executor_on(&mut conn, executor_id).await
+    /// The organization predicate is explicit, so the answer does not depend on
+    /// row security: this is the form for a caller that bypasses it (the
+    /// gateway, whose inventory policy is organization-agnostic) or has none
+    /// (SQLite). Another organization's inventory of the same executor id is
+    /// never part of the answer. A hosted request reads through
+    /// [`Self::list_for_executor_on`] in its signed transaction instead.
+    pub async fn list_for_executor_of_org(
+        &self,
+        executor_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<FeatureDescriptor>> {
+        let sql = portable(self.pool, SELECT_EXECUTOR_ROWS_OF_ORG).await?;
+        let rows = sqlx::query(&sql).bind(executor_id).bind(org_id).fetch_all(self.pool).await?;
+        rows.iter().map(Self::map_row).collect()
     }
 
-    /// [`Self::list_for_executor`] on a caller-owned connection, normally the
-    /// requesting organization's signed transaction
+    /// List `executor_id`'s advertised features on a caller-owned connection,
+    /// normally the requesting organization's signed transaction
     /// ([`crate::Database::begin_tenant_tx`]). On the hosted backend forced
-    /// row-level security then returns only that organization's rows.
+    /// row-level security then returns only that organization's rows, and on a
+    /// bare request-pool connection none at all. On SQLite (a single-user
+    /// deployment with one organization) every row of the executor.
+    ///
+    /// Returns the rows in `feature_name` ascending order.
     pub async fn list_for_executor_on(
         conn: &mut sqlx::AnyConnection,
         executor_id: &str,
@@ -268,20 +340,48 @@ impl<'a> ExecutorFeaturesStore<'a> {
 
     /// List every executor that has at least one advertised feature row.
     ///
-    /// Returns the executor IDs in lexicographic order. This is the
-    /// backing query for the M8.g `GET /api/v1/executors` inventory
-    /// endpoint when no `features=` filter is supplied — "show me
-    /// everyone you know about".
+    /// Returns the executor IDs in lexicographic order. Runs on a pooled
+    /// connection with no org context: every executor locally, none on the
+    /// hosted request pool. A hosted reader uses
+    /// [`Self::list_known_executors_on`] in its signed transaction.
     pub async fn list_known_executors(&self) -> Result<Vec<String>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::list_known_executors_on(&mut conn).await
+    }
+
+    /// [`Self::list_known_executors`] on a caller-owned connection, normally
+    /// the requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]). This is the backing query for
+    /// the M8.g `GET /api/v1/executors` inventory endpoint when no `features=`
+    /// filter is supplied — "show me everyone you know about" — and on the
+    /// hosted backend row security answers it for that organization only.
+    pub async fn list_known_executors_on(conn: &mut sqlx::AnyConnection) -> Result<Vec<String>> {
         let rows = sqlx::query(
             "SELECT DISTINCT executor_id FROM executor_features ORDER BY executor_id ASC",
         )
-        .fetch_all(self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         rows.iter().map(|r| Ok(r.try_get::<String, _>("executor_id")?)).collect()
     }
 
     /// Find executors advertising a specific feature.
+    ///
+    /// Runs on a pooled connection with no org context: locally every
+    /// advertiser, on the hosted request pool none. A hosted reader uses
+    /// [`Self::find_executors_by_feature_on`] in its signed transaction.
+    pub async fn find_executors_by_feature(
+        &self,
+        feature_name: &FeatureName,
+        healthy_only: bool,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::find_executors_by_feature_on(&mut conn, feature_name, healthy_only).await
+    }
+
+    /// [`Self::find_executors_by_feature`] on a caller-owned connection,
+    /// normally the requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]); on the hosted backend row
+    /// security answers it for that organization only.
     ///
     /// Returns the `executor_id`s in lexicographic order. When
     /// `healthy_only` is `true`, only rows whose `health` column is
@@ -289,8 +389,8 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// (M8.f). When `false`, degraded and unavailable advertisements are
     /// included; this is what the admin REST surface uses to surface
     /// "this executor advertises X but it's currently down".
-    pub async fn find_executors_by_feature(
-        &self,
+    pub async fn find_executors_by_feature_on(
+        conn: &mut sqlx::AnyConnection,
         feature_name: &FeatureName,
         healthy_only: bool,
     ) -> Result<Vec<String>> {
@@ -310,8 +410,8 @@ impl<'a> ExecutorFeaturesStore<'a> {
             "#
         };
 
-        let sql = portable(self.pool, sql).await?;
-        let rows = sqlx::query(&sql).bind(feature_name.as_str()).fetch_all(self.pool).await?;
+        let sql = portable_conn(conn, sql);
+        let rows = sqlx::query(&sql).bind(feature_name.as_str()).fetch_all(&mut *conn).await?;
 
         rows.iter().map(|r| Ok(r.try_get::<String, _>("executor_id")?)).collect()
     }
@@ -350,17 +450,20 @@ impl<'a> ExecutorFeaturesStore<'a> {
         Ok(())
     }
 
-    /// Read the stored canonical feature-set hash for `executor_id` (M8.e).
+    /// Read the canonical feature-set hash of one organization's executor
+    /// (M8.e): the hash of [`Self::list_for_executor_of_org`].
     ///
-    /// Returns `Some(hash)` if the executor has at least one feature row,
-    /// or `None` if the executor has no advertised features at all
+    /// Returns `Some(hash)` if that organization's executor has at least one
+    /// feature row, or `None` if it has no advertised features at all
     /// (either it was never seen, or its rows were cleared via
-    /// [`Self::clear_for_executor`]).
+    /// [`Self::clear_for_executor_of_org`]). Another organization's inventory
+    /// under the same executor id never enters the hash: the heartbeat
+    /// drift check compares the hash an executor reports with the inventory
+    /// of the organization its SVID authorizes.
     ///
     /// **Storage strategy**: this implementation **recomputes** the
-    /// hash from the stored rows on every call (loads the executor's
-    /// rows via [`Self::list_for_executor`] and runs
-    /// [`feature_set_hash`] over them). Pros: zero extra schema, no
+    /// hash from the stored rows on every call and runs
+    /// [`feature_set_hash`] over them. Pros: zero extra schema, no
     /// risk of the hash column drifting from the row contents. Cons:
     /// O(rows-per-executor) work per call. This is fine for the
     /// heartbeat-time mismatch check (one query per heartbeat per
@@ -369,10 +472,14 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// under 100 rows in practice). If profiling later shows this on
     /// the hot path, the migration step is straightforward: add a
     /// `feature_set_hash` column on a per-executor metadata row and
-    /// update it at the end of [`Self::replace_features`] /
-    /// [`Self::apply_health_diff`].
-    pub async fn get_feature_set_hash(&self, executor_id: &str) -> Result<Option<FeatureSetHash>> {
-        let features = self.list_for_executor(executor_id).await?;
+    /// update it at the end of [`Self::replace_features_for_org`] /
+    /// [`Self::apply_health_diff_of_org`].
+    pub async fn get_feature_set_hash_of_org(
+        &self,
+        executor_id: &str,
+        org_id: &str,
+    ) -> Result<Option<FeatureSetHash>> {
+        let features = self.list_for_executor_of_org(executor_id, org_id).await?;
         if features.is_empty() {
             Ok(None)
         } else {
@@ -380,7 +487,10 @@ impl<'a> ExecutorFeaturesStore<'a> {
         }
     }
 
-    /// Apply a feature-health diff in place for `executor_id` (M8.e).
+    /// Apply a feature-health diff in place to one organization's executor
+    /// (M8.e): the rows of `executor_id` stamped with `org_id`, plus legacy
+    /// unstamped local rows. Another organization's inventory under the same
+    /// executor id is never touched, whatever the diff names.
     ///
     /// For each `(name, health)` pair in `diff.changes`, updates the
     /// matching row's `health` + `health_detail` columns. Rows whose
@@ -404,9 +514,10 @@ impl<'a> ExecutorFeaturesStore<'a> {
     /// count with `diff.changes.len()` to decide whether to log a warn
     /// about divergence between the executor's advertised set and what
     /// the server thinks it knows.
-    pub async fn apply_health_diff(
+    pub async fn apply_health_diff_of_org(
         &self,
         executor_id: &str,
+        org_id: &str,
         diff: &FeatureHealthDiff,
     ) -> Result<usize> {
         if diff.is_empty() {
@@ -418,8 +529,8 @@ impl<'a> ExecutorFeaturesStore<'a> {
         let updated_at = chrono::Utc::now().to_rfc3339();
         for (name, health) in &diff.changes {
             let (health_tag, health_detail) = encode_health(health);
-            // The UPDATE keys on (executor_id, feature_name) and only
-            // touches the health columns; we deliberately leave the
+            // The UPDATE keys on (executor_id, organization, feature_name) and
+            // only touches the health columns; we deliberately leave the
             // attribute bag and scope untouched (those only mutate on
             // a full replace_features / FeaturesReannounce reply).
             //
@@ -430,39 +541,25 @@ impl<'a> ExecutorFeaturesStore<'a> {
             // the detail is NULL on the row, so we use IS NULL to
             // match (sqlite's three-valued logic rejects `= NULL`).
             let result = if let Some(detail) = health_detail.as_deref() {
-                let sql = portable_conn(
-                    &mut tx,
-                    r#"
-                    UPDATE executor_features
-                    SET health = ?, health_detail = ?, updated_at = ?
-                    WHERE executor_id = ? AND feature_name = ?
-                      AND NOT (health = ? AND health_detail IS NOT NULL AND health_detail = ?)
-                    "#,
-                );
+                let sql = portable_conn(&mut tx, UPDATE_HEALTH_WITH_DETAIL_OF_ORG);
                 sqlx::query(&sql)
                     .bind(health_tag)
                     .bind(detail)
                     .bind(&updated_at)
                     .bind(executor_id)
+                    .bind(org_id)
                     .bind(name.as_str())
                     .bind(health_tag)
                     .bind(detail)
                     .execute(&mut *tx)
                     .await?
             } else {
-                let sql = portable_conn(
-                    &mut tx,
-                    r#"
-                    UPDATE executor_features
-                    SET health = ?, health_detail = NULL, updated_at = ?
-                    WHERE executor_id = ? AND feature_name = ?
-                      AND NOT (health = ? AND health_detail IS NULL)
-                    "#,
-                );
+                let sql = portable_conn(&mut tx, UPDATE_HEALTH_AVAILABLE_OF_ORG);
                 sqlx::query(&sql)
                     .bind(health_tag)
                     .bind(&updated_at)
                     .bind(executor_id)
+                    .bind(org_id)
                     .bind(name.as_str())
                     .bind(health_tag)
                     .execute(&mut *tx)
@@ -617,10 +714,13 @@ mod tests {
     }
 
     // =========================================================================
-    // M8.e: get_feature_set_hash + apply_health_diff
+    // M8.e: get_feature_set_hash_of_org + apply_health_diff_of_org
     // =========================================================================
 
     use crate::{Database, PoolConfig};
+
+    /// The organization the executors in these tests belong to.
+    const ORG: &str = "org-under-test";
 
     /// Open a brand-new on-disk SQLite database in a tempdir. Mirrors
     /// the per-test-file pattern used in
@@ -647,7 +747,7 @@ mod tests {
         }
     }
 
-    /// `get_feature_set_hash` returns `Some(hash)` matching
+    /// `get_feature_set_hash_of_org` returns `Some(hash)` matching
     /// `feature_set_hash(&stored)` after `replace_features` writes a
     /// three-feature set.
     #[tokio::test]
@@ -660,12 +760,18 @@ mod tests {
             make_descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
             make_descriptor("container.docker", "1.0.0", FeatureHealth::Available),
         ];
-        store.replace_features("executor-1", &features).await.expect("replace_features");
+        store
+            .replace_features_for_org("executor-1", ORG, &features)
+            .await
+            .expect("replace_features");
 
-        let stored = store.list_for_executor("executor-1").await.expect("list");
+        let stored = store.list_for_executor_of_org("executor-1", ORG).await.expect("list");
         let expected_hash = feature_set_hash(&stored);
 
-        let got = store.get_feature_set_hash("executor-1").await.expect("get_feature_set_hash");
+        let got = store
+            .get_feature_set_hash_of_org("executor-1", ORG)
+            .await
+            .expect("get_feature_set_hash");
         assert_eq!(
             got,
             Some(expected_hash),
@@ -673,7 +779,7 @@ mod tests {
         );
     }
 
-    /// `get_feature_set_hash` returns `None` for an executor that has
+    /// `get_feature_set_hash_of_org` returns `None` for an executor that has
     /// no rows (either never seen or cleared).
     #[tokio::test]
     async fn get_feature_set_hash_unknown_executor() {
@@ -682,7 +788,7 @@ mod tests {
 
         assert_eq!(
             store
-                .get_feature_set_hash("executor-never-seen")
+                .get_feature_set_hash_of_org("executor-never-seen", ORG)
                 .await
                 .expect("get_feature_set_hash on unknown executor"),
             None,
@@ -696,20 +802,20 @@ mod tests {
             "1.0.0",
             FeatureHealth::Available,
         )];
-        store.replace_features("executor-2", &features).await.unwrap();
+        store.replace_features_for_org("executor-2", ORG, &features).await.unwrap();
         assert!(
-            store.get_feature_set_hash("executor-2").await.unwrap().is_some(),
+            store.get_feature_set_hash_of_org("executor-2", ORG).await.unwrap().is_some(),
             "sanity: replacing then reading hash must succeed"
         );
-        store.clear_for_executor("executor-2").await.unwrap();
+        store.clear_for_executor_of_org("executor-2", ORG).await.unwrap();
         assert_eq!(
-            store.get_feature_set_hash("executor-2").await.unwrap(),
+            store.get_feature_set_hash_of_org("executor-2", ORG).await.unwrap(),
             None,
             "cleared executor must report None"
         );
     }
 
-    /// `apply_health_diff` updates only the named features; rows not
+    /// `apply_health_diff_of_org` updates only the named features; rows not
     /// in the diff are untouched.
     #[tokio::test]
     async fn apply_health_diff_updates_named_features() {
@@ -722,7 +828,7 @@ mod tests {
             make_descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
             make_descriptor("container.docker", "1.0.0", FeatureHealth::Available),
         ];
-        store.replace_features("executor-1", &features).await.unwrap();
+        store.replace_features_for_org("executor-1", ORG, &features).await.unwrap();
 
         // Diff flips browser.automation to Degraded and vm.kvm to
         // Unavailable; container.docker is left alone.
@@ -740,10 +846,10 @@ mod tests {
                 },
             );
 
-        let rows = store.apply_health_diff("executor-1", &diff).await.expect("apply");
+        let rows = store.apply_health_diff_of_org("executor-1", ORG, &diff).await.expect("apply");
         assert_eq!(rows, 2, "exactly two rows must be updated");
 
-        let listed = store.list_for_executor("executor-1").await.unwrap();
+        let listed = store.list_for_executor_of_org("executor-1", ORG).await.unwrap();
         let browser = listed
             .iter()
             .find(|f| f.name.as_str() == "browser.automation")
@@ -780,7 +886,7 @@ mod tests {
             make_descriptor("browser.automation", "1.0.0", FeatureHealth::Available),
             make_descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
         ];
-        store.replace_features("executor-1", &features).await.unwrap();
+        store.replace_features_for_org("executor-1", ORG, &features).await.unwrap();
 
         let diff = FeatureHealthDiff::new().with_change(
             FeatureName::new("browser.automation").unwrap(),
@@ -789,10 +895,10 @@ mod tests {
             },
         );
 
-        let first = store.apply_health_diff("executor-1", &diff).await.unwrap();
+        let first = store.apply_health_diff_of_org("executor-1", ORG, &diff).await.unwrap();
         assert_eq!(first, 1, "first apply must update one row");
 
-        let second = store.apply_health_diff("executor-1", &diff).await.unwrap();
+        let second = store.apply_health_diff_of_org("executor-1", ORG, &diff).await.unwrap();
         assert_eq!(
             second, 0,
             "second apply must be a no-op: row already at target health"
@@ -813,7 +919,7 @@ mod tests {
             "1.0.0",
             FeatureHealth::Available,
         )];
-        store.replace_features("executor-1", &features).await.unwrap();
+        store.replace_features_for_org("executor-1", ORG, &features).await.unwrap();
 
         // Diff: one known feature + one feature the executor never
         // advertised. The known one updates; the unknown one is a no-op.
@@ -831,14 +937,14 @@ mod tests {
                 },
             );
 
-        let rows = store.apply_health_diff("executor-1", &diff).await.expect("apply");
+        let rows = store.apply_health_diff_of_org("executor-1", ORG, &diff).await.expect("apply");
         assert_eq!(
             rows, 1,
             "only the matching pair counts; the unknown name is silently ignored"
         );
 
         // browser.automation's health was actually applied.
-        let listed = store.list_for_executor("executor-1").await.unwrap();
+        let listed = store.list_for_executor_of_org("executor-1", ORG).await.unwrap();
         let browser = listed.iter().find(|f| f.name.as_str() == "browser.automation").unwrap();
         assert!(
             matches!(browser.health, FeatureHealth::Degraded { ref reason } if reason == "test")
@@ -862,10 +968,10 @@ mod tests {
             "1.0.0",
             FeatureHealth::Available,
         )];
-        store.replace_features("executor-1", &features).await.unwrap();
+        store.replace_features_for_org("executor-1", ORG, &features).await.unwrap();
 
         let empty = FeatureHealthDiff::new();
-        let rows = store.apply_health_diff("executor-1", &empty).await.unwrap();
+        let rows = store.apply_health_diff_of_org("executor-1", ORG, &empty).await.unwrap();
         assert_eq!(rows, 0, "empty diff updates zero rows");
     }
 }

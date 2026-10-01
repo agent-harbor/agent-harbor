@@ -1521,9 +1521,10 @@ impl Server {
                 "/chat-installs/:install_id/placement-info",
                 get(handlers::chat_install_placement::get_install_placement_info),
             )
-            // Capability inventory endpoints (M8.g).  See
-            // `handlers::executor_features` module docs for the
-            // tenant-scoping gap and the reannounce dispatch gap.
+            // Capability inventory endpoints (M8.g).  Each reads in the
+            // caller's signed org transaction; see the
+            // `handlers::executor_features` module docs for the tenant
+            // scoping and the reannounce dispatch gap.
             //
             // Note: `GET /executors` (with optional `?features=`)
             // is served by `capabilities::list_executors` above,

@@ -415,22 +415,52 @@ impl<'pool> InstallPlacementService<'pool> {
     /// * Underlying [`PlacementError::StoreError`] propagated as
     ///   [`InstallPlacementError::Placement`] for the REST handler
     ///   to render as 5xx.
+    ///
+    /// The inventory is read on one pooled connection with no org
+    /// context: correct for a single-user (SQLite) deployment, empty on
+    /// the hosted request pool, where every executor inventory relation
+    /// is under forced row-level security. A hosted caller resolves the
+    /// features first and evaluates them in the requesting organization's
+    /// signed transaction with [`Self::evaluate_resolved_on`].
     pub async fn evaluate(
         &self,
         install_id: i64,
     ) -> Result<InstallPlacement, InstallPlacementError> {
         let resolved = self.resolve_required_features(install_id).await?;
+        let mut conn = self.pool.acquire().await.map_err(|error| {
+            InstallPlacementError::Placement(PlacementError::StoreError(error.to_string()))
+        })?;
+        self.evaluate_resolved_on(&mut conn, install_id, resolved).await
+    }
+
+    /// Evaluate already-resolved install features against the executor
+    /// inventory visible on `conn`, normally the requesting organization's
+    /// signed transaction (`ah_local_db::Database::begin_tenant_tx`). Every
+    /// matcher query runs on `conn`, so on the hosted backend the candidates
+    /// and the unmet report cover that organization's executors only and
+    /// never another organization's, even under the same executor id.
+    ///
+    /// The install lookup is not part of this call: it reads its own store,
+    /// and the caller resolves it ([`Self::resolve_required_features`])
+    /// before opening the transaction, so nothing reads on a side connection
+    /// while the transaction is open.
+    pub async fn evaluate_resolved_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        install_id: i64,
+        resolved: ResolvedFeatures,
+    ) -> Result<InstallPlacement, InstallPlacementError> {
         let matcher = ExecutorPlacementMatcher::new(self.pool);
         let request = SessionPlacementRequest::new(resolved.required_features.clone());
 
-        let candidates_result = matcher.find_candidates_for_request(&request).await;
+        let candidates_result = matcher.find_candidates_for_request_on(conn, &request).await;
         let candidates = match candidates_result {
             Ok(c) => c.into_iter().map(PlacementCandidateView::from).collect(),
             Err(PlacementError::NoMatchingExecutor { .. }) => Vec::new(),
             Err(e) => return Err(InstallPlacementError::Placement(e)),
         };
 
-        let unmet_report = matcher.explain_unmet_constraints(&request).await?;
+        let unmet_report = matcher.explain_unmet_constraints_on(conn, &request).await?;
 
         Ok(InstallPlacement {
             install_id,

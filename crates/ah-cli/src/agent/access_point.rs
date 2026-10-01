@@ -3836,6 +3836,11 @@ pub async fn handle_executor_connection(
     let executor =
         EnrolledExecutor::from_hello(&hello_data, &authoritative_tenant_id, connection.clone());
     let executor_id = executor.executor_id.clone();
+    // The presence identity of this connection: the executor id AND the
+    // organization its validated SVID authorizes. Its heartbeats, its
+    // disconnect and its command claims name exactly this binding.
+    let presence_binding =
+        ah_local_db::OwnedExecutor::in_org(executor_id.clone(), authoritative_tenant_id.clone());
 
     info!(
         executor_id = %executor_id,
@@ -3984,8 +3989,17 @@ pub async fn handle_executor_connection(
             &cert_identity.serial_hex,
         )
         .await;
+        // The row is this organization's own: an attested executor id is
+        // not unique across organizations, so another organization's
+        // executor connected here under the same id keeps its own row.
         presence_registry
-            .register_with_source(&executor_id, &executor_id, source, now)
+            .register_in_org(
+                &executor_id,
+                &authoritative_tenant_id,
+                &executor_id,
+                source,
+                now,
+            )
             .await;
         debug!(
             executor_id = %executor_id,
@@ -4101,7 +4115,7 @@ pub async fn handle_executor_connection(
                         );
                         if let Some(presence_registry) = presence.as_ref() {
                             let _ = presence_registry
-                                .record_heartbeat(&executor_id, Instant::now())
+                                .record_heartbeat_for(&presence_binding, Instant::now())
                                 .await;
                         }
                     }
@@ -4135,7 +4149,10 @@ pub async fn handle_executor_connection(
                                     }
                                     if let Some(presence_registry) = presence.as_ref() {
                                         let _ = presence_registry
-                                            .record_heartbeat(&executor_id, Instant::now())
+                                            .record_heartbeat_for(
+                                                &presence_binding,
+                                                Instant::now(),
+                                            )
                                             .await;
                                     }
                                 }
@@ -4211,9 +4228,13 @@ pub async fn handle_executor_connection(
     if let Some(presence_registry) = presence.as_ref() {
         // Only the exact connection being torn down may remove the binding and
         // presence row. A newer same-node reconnect may already own a higher
-        // durable epoch under the same executor id.
-        if presence_registry.forget_connection_if_matches(&executor_id, &connection).await {
-            presence_registry.forget(&executor_id).await;
+        // durable epoch under the same executor id, and another organization's
+        // executor under the same id is a different binding altogether.
+        if presence_registry
+            .forget_connection_if_matches(&presence_binding, &connection)
+            .await
+        {
+            presence_registry.forget_binding(&presence_binding).await;
         }
     }
 

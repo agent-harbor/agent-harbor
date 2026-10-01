@@ -19,9 +19,14 @@
 //!   backing `SessionStore::list_sessions_for_tenant`).
 //! - **Capability agents** ← the `ah-local-db` executor-features store (the same
 //!   table `ExecutorFeaturesStore::find_executors_by_feature` queries for
-//!   placement); every known executor is snapshotted with its advertised
-//!   [`FeatureDescriptor`]s so the pure resolver can match `os=windows` /
-//!   `engines=chromium` capability queries.
+//!   placement); every known executor of the requester's organization is
+//!   snapshotted with its advertised [`FeatureDescriptor`]s so the pure resolver
+//!   can match `os=windows` / `engines=chromium` capability queries. The
+//!   snapshot is read in the organization's signed transaction
+//!   ([`Database::begin_tenant_tx`]): on hosted PostgreSQL the inventory and the
+//!   executor assignments are forced row-level security, so it names that
+//!   organization's executors only, never another organization's executor under
+//!   the same id, and on the bare request pool it would name none.
 //! - **Org members** ← Organizational Context (the merged `[org]` configuration
 //!   via [`crate::config::resolve_session_org_context`]) — people, the roles
 //!   they hold, and their bound chat channel.
@@ -39,7 +44,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use ah_domain_types::executor_features::FeatureHealth;
+use ah_domain_types::executor_features::{FeatureDescriptor, FeatureHealth};
 use ah_local_db::{Database, ExecutorFeaturesStore};
 use ah_org_context::OrgContext;
 use ah_rest_api_contract::FilterQuery;
@@ -176,10 +181,16 @@ impl LiveDirectorySources {
     }
 
     /// Resolve an advertising executor id to an actual, non-terminal **session**
-    /// id. Returns `None` when the executor has no running session, so a
-    /// capability match with no live session is dropped rather than mis-delivered
-    /// into the [`CapabilityAgent::session_id`] slot.
-    async fn resolve_executor_to_running_session(&self, executor_id: &str) -> Option<String> {
+    /// id. `assigned_sessions` are the sessions the organization's hosted
+    /// executor assignments place on it ([`OrgExecutorInventory`]). Returns
+    /// `None` when the executor has no running session, so a capability match
+    /// with no live session is dropped rather than mis-delivered into the
+    /// [`CapabilityAgent::session_id`] slot.
+    async fn resolve_executor_to_running_session(
+        &self,
+        executor_id: &str,
+        assigned_sessions: &[String],
+    ) -> Option<String> {
         use ah_local_db::models::SessionStore as DbSessionStore;
         let tenant = ah_local_db::TenantContext::new(
             ah_local_db::TenantId::new(self.org_id.clone()).unwrap_or_default(),
@@ -192,18 +203,10 @@ impl LiveDirectorySources {
                 return Some(record.id);
             }
         }
-        // (b) Otherwise, find a running session placed on this executor via the
+        // (b) Otherwise, a running session placed on this executor via the
         //     hosted executor-assignment table.
-        let assigned: Vec<(String,)> = sqlx::query_as(
-            "SELECT session_id FROM hosted_executor_assignments \
-             WHERE executor_id = ? AND status IN ('assigned', 'running')",
-        )
-        .bind(executor_id)
-        .fetch_all(self.db.pool())
-        .await
-        .unwrap_or_default();
-        for (session_id,) in assigned {
-            if let Ok(Some(record)) = store.get(&session_id).await {
+        for session_id in assigned_sessions {
+            if let Ok(Some(record)) = store.get(session_id).await {
                 if !status_is_terminal(&record.status) {
                     return Some(record.id);
                 }
@@ -211,6 +214,50 @@ impl LiveDirectorySources {
         }
         None
     }
+
+    /// Snapshot the organization's executor inventory: every executor it
+    /// knows, with its advertised features and the sessions its hosted
+    /// executor assignments place on it.
+    ///
+    /// Every read runs in the organization's signed transaction
+    /// ([`Database::begin_tenant_tx`]), which only reads. On hosted PostgreSQL
+    /// `executor_features` and `hosted_executor_assignments` are forced
+    /// row-level security keyed on the organization, so the snapshot holds this
+    /// organization's executors only; another organization's executor under the
+    /// same id is not part of it. Locally (SQLite) the transaction carries no
+    /// org context: a single-user deployment has one organization.
+    async fn org_executor_inventory(&self) -> ah_local_db::Result<Vec<OrgExecutorInventory>> {
+        let mut tx = self.db.begin_tenant_tx(&self.org_id).await?;
+        let executors = ExecutorFeaturesStore::list_known_executors_on(&mut tx).await?;
+        let assignments_sql = ah_local_db::dialect::portable_conn(
+            &mut tx,
+            "SELECT session_id FROM hosted_executor_assignments \
+             WHERE executor_id = ? AND status IN ('assigned', 'running')",
+        );
+        let mut inventory = Vec::with_capacity(executors.len());
+        for executor_id in executors {
+            let features =
+                ExecutorFeaturesStore::list_for_executor_on(&mut tx, &executor_id).await?;
+            let assigned: Vec<(String,)> =
+                sqlx::query_as(&assignments_sql).bind(&executor_id).fetch_all(&mut *tx).await?;
+            inventory.push(OrgExecutorInventory {
+                executor_id,
+                features,
+                assigned_sessions: assigned.into_iter().map(|(session_id,)| session_id).collect(),
+            });
+        }
+        tx.commit().await?;
+        Ok(inventory)
+    }
+}
+
+/// One executor of the requester's organization, as
+/// [`LiveDirectorySources::org_executor_inventory`] snapshots it.
+struct OrgExecutorInventory {
+    executor_id: String,
+    features: Vec<FeatureDescriptor>,
+    /// Sessions the organization's hosted executor assignments place on it.
+    assigned_sessions: Vec<String>,
 }
 
 /// A session in a terminal status (`completed`, `failed`, `cancelled`) is not
@@ -248,30 +295,46 @@ impl DirectorySources for LiveDirectorySources {
     }
 
     async fn capability_agents(&self) -> Vec<CapabilityAgent> {
-        let store = ExecutorFeaturesStore::new(self.db.pool());
-        let executors = store.list_known_executors().await.unwrap_or_default();
-        let mut out = Vec::with_capacity(executors.len());
-        for executor_id in executors {
+        // Fails open like every source: an unreadable inventory is no
+        // capability agent, not a failed send.
+        let inventory = match self.org_executor_inventory().await {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                tracing::warn!(
+                    org_id = %self.org_id,
+                    error = %error,
+                    "cross-agent directory could not read the org's executor inventory"
+                );
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::with_capacity(inventory.len());
+        for executor in inventory {
             // Bug-fix: [`find_executors_by_feature`]/`list_known_executors` return
             // *executor* ids, which are NOT necessarily live sessions. Resolve each
             // advertising executor to an actual, non-terminal **session** before it
             // becomes a deliverable recipient; an executor with no running session
             // is SKIPPED (never routed to via the bare executor id in the
             // `session_id` slot).
-            let Some(session_id) = self.resolve_executor_to_running_session(&executor_id).await
+            let Some(session_id) = self
+                .resolve_executor_to_running_session(
+                    &executor.executor_id,
+                    &executor.assigned_sessions,
+                )
+                .await
             else {
                 continue;
             };
-            let features = store.list_for_executor(&executor_id).await.unwrap_or_default();
             // An executor with at least one available feature is reachable; one
             // whose whole advertised set is degraded/unavailable is omitted.
-            let reachable = features
+            let reachable = executor
+                .features
                 .iter()
                 .any(|feature| matches!(feature.health, FeatureHealth::Available));
             out.push(CapabilityAgent {
                 session_id,
-                display_name: executor_id,
-                features,
+                display_name: executor.executor_id,
+                features: executor.features,
                 reachable,
             });
         }

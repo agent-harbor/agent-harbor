@@ -56,6 +56,7 @@ use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ServerError, ServerResult};
+use crate::executor_presence::PresenceScope;
 
 /// The label a tier-resolved session carries.
 ///
@@ -254,7 +255,10 @@ pub fn effective_requirements(
 /// `presence`, when supplied, applies Executor-Enrollment.md §6.7.1's placement
 /// rule on top of the capability match: an executor that is **not** `Available`
 /// receives no new placements. See [`drop_executors_not_accepting_placements`]
-/// for why a *missing* presence row is not a refusal.
+/// for why a *missing* presence row is not a refusal. `presence_scope` names
+/// whose executor a candidate id is ([`PresenceScope::for_request`] of the
+/// placing org), so another organization's executor under the same id never
+/// decides this placement.
 ///
 /// `scope` carries the org and the **requesting principal**, and applies
 /// Executor-Enrollment.md §2.4.5's owner scoping through
@@ -280,6 +284,7 @@ pub async fn choose_executor(
     db: &ah_local_db::Database,
     required_features: &[RequiredFeature],
     presence: Option<&crate::executor_presence::ExecutorPresenceRegistry>,
+    presence_scope: &PresenceScope,
     scope: &ah_local_db::placement::PlacementScope,
 ) -> ServerResult<Option<String>> {
     if required_features.is_empty() {
@@ -299,7 +304,8 @@ pub async fn choose_executor(
         // head is the placement and the order is stable across runs.
         Ok(candidates) => {
             let matched = candidates.len();
-            let eligible = drop_executors_not_accepting_placements(candidates, presence).await;
+            let eligible =
+                drop_executors_not_accepting_placements(candidates, presence, presence_scope).await;
             if eligible.is_empty() && matched > 0 {
                 // Every executor that COULD do this work is degraded or worse.
                 // That is not "no executor advertises the feature" — saying so
@@ -337,16 +343,23 @@ pub async fn choose_executor(
 /// deployment whose work runs on locally-configured hosts has an empty registry,
 /// and treating "absent" as "degraded" there would refuse every placement in the
 /// name of a liveness signal nobody is producing.
+///
+/// A candidate's presence is the presence of the executor `scope` resolves its
+/// id to: the placing organization's (or an untenanted local one). An attested
+/// executor id is not unique across organizations, so another organization's
+/// degraded executor under the same id never withholds this organization's
+/// placement, and its available one never admits it.
 pub async fn drop_executors_not_accepting_placements(
     candidates: Vec<ah_local_db::placement::PlacementCandidate>,
     presence: Option<&crate::executor_presence::ExecutorPresenceRegistry>,
+    scope: &PresenceScope,
 ) -> Vec<ah_local_db::placement::PlacementCandidate> {
     let Some(presence) = presence else {
         return candidates;
     };
     let mut kept = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        match presence.accepts_new_placements(&candidate.executor_id).await {
+        match presence.accepts_new_placements_in(&candidate.executor_id, scope).await {
             Some(false) => {
                 tracing::info!(
                     component = "placement",

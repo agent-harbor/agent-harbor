@@ -489,7 +489,10 @@ async fn hello_features_persisted_and_cleared_via_access_point() {
     let store = ExecutorFeaturesStore::new(db.pool());
     let mut saw_persisted_rows = false;
     for _ in 0..50 {
-        let listed = store.list_for_executor("executor-1").await.expect("list");
+        let listed = store
+            .list_for_executor_of_org("executor-1", TEST_TENANT_ID)
+            .await
+            .expect("list");
         if listed.len() == 3 {
             saw_persisted_rows = true;
             break;
@@ -531,14 +534,17 @@ async fn hello_features_persisted_and_cleared_via_access_point() {
     // combined — the clear cannot run unless the Hello path also ran
     // (same database handle, same code path).
     let store = ExecutorFeaturesStore::new(db.pool());
-    let after = store.list_for_executor("executor-1").await.expect("list after");
+    let after = store
+        .list_for_executor_of_org("executor-1", TEST_TENANT_ID)
+        .await
+        .expect("list after");
     assert!(
         after.is_empty(),
         "executor features must be cleared on disconnect (got {} rows)",
         after.len()
     );
     assert_eq!(
-        store.get_feature_set_hash("executor-1").await.unwrap(),
+        store.get_feature_set_hash_of_org("executor-1", TEST_TENANT_ID).await.unwrap(),
         None,
         "feature_set_hash must report None after disconnect+clear"
     );

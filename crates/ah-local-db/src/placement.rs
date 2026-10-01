@@ -34,7 +34,7 @@
 //!    [`ExecutorFeaturesStore::clear_for_executor`] drop out of this
 //!    set immediately.
 //! 2. For each executor, load its advertised features via
-//!    [`ExecutorFeaturesStore::list_for_executor`].
+//!    [`ExecutorFeaturesStore::list_for_executor_on`].
 //! 3. For each `RequiredFeature`, find a matching descriptor by
 //!    name and run [`RequiredFeature::matches`] (version range +
 //!    attribute constraints + scope shape) plus an explicit
@@ -481,7 +481,10 @@ impl InFlightSessionCounts {
 /// while the transaction is open. The pool entry points
 /// ([`Self::find_candidates`], [`Self::explain_unmet_constraints`]) run the
 /// same code on one pooled connection with no org context: correct locally,
-/// and on the hosted request pool they see no inventory at all.
+/// and on the hosted request pool they see no inventory at all. Every pool
+/// entry point has an `_on` form for the signed transaction
+/// ([`Self::find_candidates_on`], [`Self::find_candidates_for_request_on`],
+/// [`Self::explain_unmet_constraints_on`]).
 ///
 /// The enrollment and widening predicates also name the org explicitly
 /// (`issued_svids.tenant`, the authorization's `org_id`). The owner-only scope
@@ -670,6 +673,17 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
         self.find_candidates(&request.required_executor_features).await
     }
 
+    /// [`Self::find_candidates_for_request`] on a caller-owned connection,
+    /// normally the requesting organization's signed transaction (see
+    /// [`Self::find_candidates_on`]).
+    pub async fn find_candidates_for_request_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        request: &SessionPlacementRequest,
+    ) -> std::result::Result<Vec<PlacementCandidate>, PlacementError> {
+        self.find_candidates_on(conn, &request.required_executor_features).await
+    }
+
     /// Phase E.2: per-executor diagnostic report.
     ///
     /// Returns the typed [`ExplainUnmetReport`] enumerating every
@@ -687,7 +701,19 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
         request: &SessionPlacementRequest,
     ) -> std::result::Result<ExplainUnmetReport, PlacementError> {
         let mut conn = self.pool.acquire().await.map_err(Error::from)?;
-        let conn = &mut *conn;
+        self.explain_unmet_constraints_on(&mut conn, request).await
+    }
+
+    /// [`Self::explain_unmet_constraints`] on a caller-owned connection,
+    /// normally the requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]); see the type docs for why a
+    /// hosted report must use this form. Every query runs on `conn`, so on the
+    /// hosted backend the report lists that organization's executors only.
+    pub async fn explain_unmet_constraints_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        request: &SessionPlacementRequest,
+    ) -> std::result::Result<ExplainUnmetReport, PlacementError> {
         let executor_ids = self.list_executor_ids_on(conn).await?;
         let mut executors: Vec<ExecutorUnmetReport> = Vec::with_capacity(executor_ids.len());
 

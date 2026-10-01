@@ -931,16 +931,39 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   `queued` for that organization's connection. The gateway's row policy on
   `commands` is organization-agnostic, so this predicate is part of the
   claim itself.
-- **Dispatch re-checks the tenant.** Between claim and dispatch the live
-  connection for that executor id can be replaced by another organization's.
-  So the dispatcher reads the connection and its tenant under one lock and
-  refuses delivery when the connection's hosted tenant, if it has one, differs
-  from the command's `org_id`. On a mismatch, or when the connection is gone,
-  the command is **requeued as retryable** for its own organization's
-  connection. It is never delivered across organizations, and it is not
+- **Gateway presence is keyed by `(executor_id, org_id)`.** The gateway's
+  in-memory presence registry holds one binding per executor id **and**
+  organization of the SVID the connection presented, for both the presence
+  state machine and the live connection. Two organizations' executors
+  connected to one gateway under the same id are independent: each keeps its
+  own row, heartbeats, reap and connection, and one's disconnect never drops
+  the other. The set of connections the gateway owns for claiming is the set
+  of these pairs.
+- **Dispatch re-reads the command's own organization's connection.** Between
+  claim and dispatch the connection the claim matched can go away. So the
+  dispatcher reads, under one lock, the connection bound to the command's
+  `(executor_id, org_id)` (or an untenanted local one) together with its
+  tenant; another organization's connection under the same id is never a
+  candidate, and a connection whose hosted tenant differs from the command's
+  `org_id` is refused as defense in depth. When the command's organization has
+  no connection (it disconnected, and perhaps only another organization's
+  executor is connected under the id now), the command is **requeued as
+  retryable** for its own organization's connection; the requeue records
+  `executor_tenant_mismatch` when another organization's executor is connected
+  under the id. It is never delivered across organizations, and it is not
   dead-lettered as a poison command. The requeue is bounded by the attempt
   limit (`DEFAULT_MAX_ATTEMPTS`) and the command's TTL, like any other
   retryable failure.
+- **Connection ownership is still keyed by `executor_id` alone.** The
+  `executor_gateways` lease has one row per `(cell_id, executor_id)`. When a
+  second organization's executor under the same id connects to the **same**
+  gateway, its claim re-takes the row at a higher epoch and the first
+  connection's next renewal is fenced out, which closes it; on **another**
+  gateway, the second claim is refused until the first lease lapses. So two
+  organizations' same-id executors cannot yet stay connected at once. Keying
+  the lease by organization changes a pure control-plane relation and needs an
+  owner decision; see
+  [the ownership-lease issue](../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md).
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
 - **Cancellation vs delivery.** Cancel is a state transition that races

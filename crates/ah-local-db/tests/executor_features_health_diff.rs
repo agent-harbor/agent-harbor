@@ -1,13 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration tests for the M8.e `apply_health_diff` persistence path.
+//! Integration tests for the M8.e `apply_health_diff_of_org` persistence path.
 //!
 //! These tests prove the end-to-end data flow expected by the
 //! M8.e server-side heartbeat handler:
 //!
 //! * Heartbeat carries a `FeatureHealthDiff` referencing N feature
-//!   names; the server calls `store.apply_health_diff(executor, &diff)`;
+//!   names; the server calls
+//!   `store.apply_health_diff_of_org(executor, org, &diff)` with the
+//!   organization the connection's SVID authorizes;
 //!   only the named rows' `health` + `health_detail` columns mutate.
 //! * Applying the same diff a second time changes 0 rows
 //!   (idempotency contract).
@@ -22,9 +24,15 @@ use std::collections::BTreeMap;
 
 use ah_domain_types::executor_features::{
     FeatureDescriptor, FeatureHealth, FeatureHealthDiff, FeatureName, FeatureScope,
+    feature_set_hash,
 };
 use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
 use tempfile::TempDir;
+
+/// The organization the diffs below name. `replace_features` writes the
+/// unstamped local inventory, which belongs to the one local fleet and so to
+/// every organization-qualified statement.
+const LOCAL_FLEET_ORG: &str = "local-fleet";
 
 /// Open a brand-new on-disk SQLite database in a tempdir. Mirrors the
 /// helper in `executor_features_persistence.rs`.
@@ -50,7 +58,7 @@ fn descriptor(name: &str, version: &str, health: FeatureHealth) -> FeatureDescri
 
 /// Read the raw `(health, health_detail)` pair for a single executor
 /// feature row. Used to assert the SQL-level state after a diff apply
-/// (rather than re-decoding through `list_for_executor`).
+/// (rather than re-decoding through `list_for_executor_of_org`).
 async fn read_raw_health(
     db: &Database,
     executor_id: &str,
@@ -103,7 +111,10 @@ async fn health_diff_flips_single_feature_only() {
         },
     );
 
-    let rows = store.apply_health_diff("executor-1", &diff).await.expect("apply");
+    let rows = store
+        .apply_health_diff_of_org("executor-1", LOCAL_FLEET_ORG, &diff)
+        .await
+        .expect("apply");
     assert_eq!(rows, 1, "exactly one row flipped");
 
     // vm.kvm is now Degraded with the diff's reason.
@@ -149,10 +160,16 @@ async fn health_diff_apply_twice_changes_zero_rows_second_time() {
             },
         );
 
-    let first = store.apply_health_diff("executor-1", &diff).await.expect("first apply");
+    let first = store
+        .apply_health_diff_of_org("executor-1", LOCAL_FLEET_ORG, &diff)
+        .await
+        .expect("first apply");
     assert_eq!(first, 2, "first apply must update both rows");
 
-    let second = store.apply_health_diff("executor-1", &diff).await.expect("second apply");
+    let second = store
+        .apply_health_diff_of_org("executor-1", LOCAL_FLEET_ORG, &diff)
+        .await
+        .expect("second apply");
     assert_eq!(
         second, 0,
         "second apply must be a no-op (idempotency: rows already at target health)"
@@ -194,7 +211,10 @@ async fn health_diff_round_trip_through_degraded_back_to_available() {
             reason: "transient".to_string(),
         },
     );
-    let n = store.apply_health_diff("executor-1", &forward).await.unwrap();
+    let n = store
+        .apply_health_diff_of_org("executor-1", LOCAL_FLEET_ORG, &forward)
+        .await
+        .unwrap();
     assert_eq!(n, 1);
     let (h, d) = read_raw_health(&db, "executor-1", "browser.automation").await;
     assert_eq!(h, "degraded");
@@ -205,7 +225,10 @@ async fn health_diff_round_trip_through_degraded_back_to_available() {
         FeatureName::new("browser.automation").unwrap(),
         FeatureHealth::Available,
     );
-    let n = store.apply_health_diff("executor-1", &reverse).await.unwrap();
+    let n = store
+        .apply_health_diff_of_org("executor-1", LOCAL_FLEET_ORG, &reverse)
+        .await
+        .unwrap();
     assert_eq!(n, 1);
     let (h, d) = read_raw_health(&db, "executor-1", "browser.automation").await;
     assert_eq!(h, "available");
@@ -216,9 +239,111 @@ async fn health_diff_round_trip_through_degraded_back_to_available() {
 
     // Idempotency for the Available case too: applying the same
     // reverse diff again should change zero rows.
-    let n = store.apply_health_diff("executor-1", &reverse).await.unwrap();
+    let n = store
+        .apply_health_diff_of_org("executor-1", LOCAL_FLEET_ORG, &reverse)
+        .await
+        .unwrap();
     assert_eq!(
         n, 0,
         "reapplying the Available diff must not change any rows"
+    );
+}
+
+/// Hosted-Tenant-Isolation M6 (Batch 11c): an attested executor id is the
+/// cloud instance id, which is not unique across organizations, and the
+/// inventory key includes the organization. So two organizations can each
+/// hold an inventory under one executor id, and every statement that names
+/// the executor outside a signed transaction must name the organization too.
+///
+/// Org A's heartbeat diff updates org A's rows only, each organization's hash
+/// is the hash of its own inventory, and each organization's listing is its
+/// own. When these functions keyed on the executor id alone, org A's diff
+/// degraded org B's `vm.kvm` too, the hash covered both inventories (so no
+/// heartbeat hash could ever match it), and the listing merged them.
+#[tokio::test]
+async fn health_diff_hash_and_listing_stay_within_their_own_org() {
+    let (db, _dir) = fresh_db().await;
+    let store = ExecutorFeaturesStore::new(db.pool());
+
+    let org_a = vec![descriptor("vm.kvm", "1.0.0", FeatureHealth::Available)];
+    let org_b = vec![
+        descriptor("os.linux", "1.0.0", FeatureHealth::Available),
+        descriptor("vm.kvm", "1.0.0", FeatureHealth::Available),
+    ];
+    store.replace_features_for_org("i-0shared", "org-a", &org_a).await.unwrap();
+    store.replace_features_for_org("i-0shared", "org-b", &org_b).await.unwrap();
+
+    let names = |features: Vec<FeatureDescriptor>| -> Vec<String> {
+        features.into_iter().map(|feature| feature.name.as_str().to_string()).collect()
+    };
+    assert_eq!(
+        names(store.list_for_executor_of_org("i-0shared", "org-a").await.unwrap()),
+        vec!["vm.kvm".to_string()],
+        "org A's listing is org A's inventory only"
+    );
+    assert_eq!(
+        names(store.list_for_executor_of_org("i-0shared", "org-b").await.unwrap()),
+        vec!["os.linux".to_string(), "vm.kvm".to_string()],
+        "org B's listing is org B's inventory only"
+    );
+    assert_eq!(
+        store.get_feature_set_hash_of_org("i-0shared", "org-a").await.unwrap(),
+        Some(feature_set_hash(&org_a)),
+        "org A's hash is the hash org A's executor reports"
+    );
+    assert_eq!(
+        store.get_feature_set_hash_of_org("i-0shared", "org-b").await.unwrap(),
+        Some(feature_set_hash(&org_b)),
+        "org B's hash is the hash org B's executor reports"
+    );
+    assert_eq!(
+        store.get_feature_set_hash_of_org("i-0shared", "org-c").await.unwrap(),
+        None,
+        "an organization with no inventory under the id has no hash"
+    );
+
+    // Org A's executor reports its kvm degraded.
+    let diff = FeatureHealthDiff::new().with_change(
+        FeatureName::new("vm.kvm").unwrap(),
+        FeatureHealth::Degraded {
+            reason: "org A's /dev/kvm is gone".to_string(),
+        },
+    );
+    let updated = store.apply_health_diff_of_org("i-0shared", "org-a", &diff).await.unwrap();
+    assert_eq!(updated, 1, "exactly org A's vm.kvm row is updated");
+
+    let health = |features: Vec<FeatureDescriptor>| -> Vec<(String, FeatureHealth)> {
+        features
+            .into_iter()
+            .map(|feature| (feature.name.as_str().to_string(), feature.health))
+            .collect()
+    };
+    assert_eq!(
+        health(store.list_for_executor_of_org("i-0shared", "org-a").await.unwrap()),
+        vec![(
+            "vm.kvm".to_string(),
+            FeatureHealth::Degraded {
+                reason: "org A's /dev/kvm is gone".to_string()
+            }
+        )],
+        "org A's row carries the diff"
+    );
+    assert_eq!(
+        health(store.list_for_executor_of_org("i-0shared", "org-b").await.unwrap()),
+        vec![
+            ("os.linux".to_string(), FeatureHealth::Available),
+            ("vm.kvm".to_string(), FeatureHealth::Available),
+        ],
+        "org B's inventory under the same executor id is untouched by org A's diff"
+    );
+    assert_eq!(
+        store.get_feature_set_hash_of_org("i-0shared", "org-b").await.unwrap(),
+        Some(feature_set_hash(&org_b)),
+        "org B's hash does not move when org A's executor reports a health change"
+    );
+    assert_ne!(
+        store.get_feature_set_hash_of_org("i-0shared", "org-a").await.unwrap(),
+        Some(feature_set_hash(&org_a)),
+        "org A's hash follows its own diff"
     );
 }

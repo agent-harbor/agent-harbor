@@ -32,11 +32,12 @@
 //!    by the unit tests at the bottom of the file.
 //!
 //! 2. A registry ([`ExecutorPresenceRegistry`]) that owns one
-//!    [`ExecutorRecord`] per enrolled executor, drives transitions on
-//!    timer ticks + heartbeat arrivals, applies the configured
-//!    [`RestartPolicy`] to running sessions when the FSM reaches
-//!    `Reaped`, and emits structured `tracing` events on every
-//!    transition.
+//!    [`ExecutorRecord`] per enrolled executor, keyed by
+//!    `(executor_id, org_id)` (an attested executor id is not unique across
+//!    organizations), drives transitions on timer ticks + heartbeat
+//!    arrivals, applies the configured [`RestartPolicy`] to running sessions
+//!    when the FSM reaches `Reaped`, and emits structured `tracing` events on
+//!    every transition.
 //!
 //! ## Tuning knobs
 //!
@@ -46,11 +47,11 @@
 //! `Available → Degraded → Lost → Reaped` cycle completes in well
 //! under a second.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ah_local_db::{Database, IssuedSvidStore};
+use ah_local_db::{Database, IssuedSvidStore, OwnedExecutor};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -433,6 +434,10 @@ pub fn transition(state: PresenceState, event: Event, cfg: &PresenceConfig) -> P
 #[derive(Debug, Clone)]
 pub struct ExecutorRecord {
     pub executor_id: String,
+    /// The organization the executor's validated SVID authorizes, which is
+    /// half of the row's identity (see [`ExecutorPresenceRegistry`]). `None`
+    /// is an untenanted local or development row.
+    pub org_id: Option<String>,
     pub vm_id: String,
     pub state: PresenceState,
     /// Running sessions on this executor. Indexed by session_id.
@@ -453,12 +458,19 @@ impl ExecutorRecord {
     pub fn new(executor_id: impl Into<String>, vm_id: impl Into<String>, now: Instant) -> Self {
         Self {
             executor_id: executor_id.into(),
+            org_id: None,
             vm_id: vm_id.into(),
             state: PresenceState::newly_available(now),
             sessions: HashMap::new(),
             lease_id: None,
             source: EnrollmentProvenance::Unknown,
         }
+    }
+
+    /// Builder: bind the row to the organization its SVID authorizes.
+    pub fn in_org(mut self, org_id: impl Into<String>) -> Self {
+        self.org_id = Some(org_id.into());
+        self
     }
 
     /// Builder: attach the durable lease id the periodic checkpoint touches.
@@ -471,6 +483,173 @@ impl ExecutorRecord {
     pub fn with_source(mut self, source: EnrollmentProvenance) -> Self {
         self.source = source;
         self
+    }
+
+    /// The `(executor_id, org_id)` identity this row is registered under.
+    pub fn binding(&self) -> OwnedExecutor {
+        OwnedExecutor {
+            executor_id: self.executor_id.clone(),
+            org_id: self.org_id.clone(),
+        }
+    }
+}
+
+/// Which of an executor id's presence bindings a lookup may answer with.
+///
+/// An executor id alone does not name one executor: an attested id is the
+/// cloud instance id, which is not unique across organizations, so two
+/// organizations can each have a live executor under one id on one gateway
+/// (Durable-Execution-State-and-HA.md §4). The registry therefore keys every
+/// row and connection by `(executor_id, org_id)`, and a lookup states whose
+/// executor it wants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresenceScope {
+    /// A caller acting for one organization: every hosted request, placement
+    /// and command. It answers with that organization's binding, or else an
+    /// untenanted local binding, and never another organization's.
+    Org(String),
+    /// A caller with no organization of its own: a single-user deployment,
+    /// whose one organization's request tenant need not match the label the
+    /// local gateway stamps, and the local daemon's own loops. It answers with
+    /// the executor id's only binding, and with nothing when several
+    /// organizations hold the id, so it can never pick one of them at random.
+    Unscoped,
+}
+
+impl PresenceScope {
+    /// The scope of a caller acting for `org_id`.
+    pub fn org(org_id: impl Into<String>) -> Self {
+        Self::Org(org_id.into())
+    }
+
+    /// The scope of a REST request authenticated for `org_id` in
+    /// `deployment_mode`. A multi-tenant request acts for its organization. A
+    /// single-user deployment has one organization, and every request resolves
+    /// to tenant zero whatever label the local gateway stamped on its
+    /// connections, so its requests are [`Self::Unscoped`].
+    pub fn for_request(deployment_mode: crate::config::DeploymentMode, org_id: &str) -> Self {
+        match deployment_mode {
+            crate::config::DeploymentMode::MultiTenant => Self::org(org_id),
+            crate::config::DeploymentMode::SingleUser => Self::Unscoped,
+        }
+    }
+}
+
+/// Values of one kind (presence rows or live connections) keyed by
+/// `(executor_id, org_id)`.
+///
+/// An untenanted binding (`org_id` `None`) and tenanted bindings never coexist
+/// for one executor id. An untenanted binding means the publisher has no
+/// tenant model at all (a local, test or development path), so publishing a
+/// tenanted binding replaces an untenanted one, and publishing an untenanted
+/// binding replaces the tenanted ones. Tenanted bindings of different
+/// organizations under one id coexist independently.
+struct Bindings<V> {
+    by_executor: HashMap<String, BTreeMap<Option<String>, V>>,
+}
+
+impl<V> Bindings<V> {
+    fn new() -> Self {
+        Self {
+            by_executor: HashMap::new(),
+        }
+    }
+
+    /// Publish `value` under `binding`, returning the value it replaces.
+    fn insert(&mut self, binding: &OwnedExecutor, value: V) -> Option<V> {
+        let orgs = self.by_executor.entry(binding.executor_id.clone()).or_default();
+        match binding.org_id {
+            Some(_) => {
+                orgs.remove(&None);
+            }
+            None => orgs.retain(|org, _| org.is_none()),
+        }
+        orgs.insert(binding.org_id.clone(), value)
+    }
+
+    fn get_mut(&mut self, binding: &OwnedExecutor) -> Option<&mut V> {
+        self.by_executor.get_mut(&binding.executor_id)?.get_mut(&binding.org_id)
+    }
+
+    fn get(&self, binding: &OwnedExecutor) -> Option<&V> {
+        self.by_executor.get(&binding.executor_id)?.get(&binding.org_id)
+    }
+
+    fn remove(&mut self, binding: &OwnedExecutor) -> Option<V> {
+        let orgs = self.by_executor.get_mut(&binding.executor_id)?;
+        let removed = orgs.remove(&binding.org_id);
+        if orgs.is_empty() {
+            self.by_executor.remove(&binding.executor_id);
+        }
+        removed
+    }
+
+    /// The binding a lookup of `executor_id` in `scope` answers with (see
+    /// [`PresenceScope`]).
+    fn resolve(&self, executor_id: &str, scope: &PresenceScope) -> Option<OwnedExecutor> {
+        let orgs = self.by_executor.get(executor_id)?;
+        let org_id = match scope {
+            PresenceScope::Org(org_id) => orgs
+                .keys()
+                .find(|bound| bound.as_deref() == Some(org_id.as_str()))
+                .or_else(|| orgs.keys().find(|bound| bound.is_none()))?
+                .clone(),
+            PresenceScope::Unscoped => {
+                let mut bound = orgs.keys();
+                match (bound.next(), bound.next()) {
+                    (Some(only), None) => only.clone(),
+                    (Some(_), Some(_)) => {
+                        warn!(
+                            component = "executor-presence",
+                            executor_id = %executor_id,
+                            organizations = orgs.len(),
+                            "an unscoped presence lookup matched several organizations' \
+                             executors under one executor id; answering with none"
+                        );
+                        return None;
+                    }
+                    (None, _) => return None,
+                }
+            }
+        };
+        Some(OwnedExecutor {
+            executor_id: executor_id.to_string(),
+            org_id,
+        })
+    }
+
+    fn resolve_value(
+        &self,
+        executor_id: &str,
+        scope: &PresenceScope,
+    ) -> Option<(OwnedExecutor, &V)> {
+        let binding = self.resolve(executor_id, scope)?;
+        let value = self.get(&binding)?;
+        Some((binding, value))
+    }
+
+    /// The organizations bound under `executor_id` (`None`: untenanted).
+    fn orgs_of(&self, executor_id: &str) -> Vec<Option<String>> {
+        self.by_executor
+            .get(executor_id)
+            .map(|orgs| orgs.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn bindings(&self) -> Vec<OwnedExecutor> {
+        self.by_executor
+            .iter()
+            .flat_map(|(executor_id, orgs)| {
+                orgs.keys().map(move |org_id| OwnedExecutor {
+                    executor_id: executor_id.clone(),
+                    org_id: org_id.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.by_executor.values().flat_map(BTreeMap::values)
     }
 }
 
@@ -526,6 +705,9 @@ impl PresenceCheckpointSink for LeaseLastSeenCheckpointSink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitionOutcome {
     pub executor_id: String,
+    /// The organization of the executor that transitioned (`None`:
+    /// untenanted); with `executor_id` it names exactly one executor.
+    pub org_id: Option<String>,
     pub from: ExecutorPresence,
     pub to: ExecutorPresence,
     /// Actions the reaper requested for the executor's sessions
@@ -547,9 +729,30 @@ pub struct TransitionOutcome {
 /// Shared via `Arc` across the heartbeat ingest path, the periodic
 /// tick task, and the integration tests. All public methods take
 /// `&self` and use an internal `RwLock` for state.
+///
+/// ## Identity: `(executor_id, org_id)`
+///
+/// Every presence row and every live connection is keyed by the executor id
+/// **and** the organization its validated SVID authorizes (an
+/// [`OwnedExecutor`]). An attested executor id is the cloud instance id, which
+/// is not unique across organizations, so two organizations' executors can be
+/// connected to one gateway under the same id. Each keeps its own binding: its
+/// own presence FSM, heartbeats, reap, checkpoint and connection, and the
+/// command worker delivers each organization's commands over that
+/// organization's connection only (Durable-Execution-State-and-HA.md §4,
+/// "Command-delivery contract"). A binding with no organization is an
+/// untenanted local or development one; the access point always binds the
+/// organization.
+///
+/// Writers name the exact binding (`*_for`, [`Self::register_in_org`],
+/// [`Self::set_authorized_connection`]). Readers name a [`PresenceScope`]
+/// (`*_in`). The executor-id-only methods (`snapshot`, `get_connection`,
+/// `record_heartbeat`, `forget`, …) are the [`PresenceScope::Unscoped`]
+/// forms for callers with no organization; they answer only when the id is
+/// held by one binding, and register untenanted rows.
 pub struct ExecutorPresenceRegistry {
     cfg: PresenceConfig,
-    rows: RwLock<HashMap<String, ExecutorRecord>>,
+    rows: RwLock<Bindings<ExecutorRecord>>,
     /// Optional handle to the issued-SVID table so the reaper can
     /// revoke a reaped executor's SVIDs durably. `None` in pure-FSM
     /// tests; set in production.
@@ -562,13 +765,13 @@ pub struct ExecutorPresenceRegistry {
     /// wiring installs the same activator as `AppState::executor_activator`.
     activator: RwLock<Option<Arc<dyn crate::service_activator::ServiceActivator>>>,
     /// SC7: live `quinn::Connection` handles for currently-enrolled
-    /// executors, indexed by `executor_id`. Populated by the
+    /// executors, keyed by `(executor_id, org_id)`. Populated by the
     /// access-point's `handle_executor_connection` immediately after a
     /// successful Hello/HelloAck handshake; consulted by REST handlers
     /// (notably `POST /api/v1/vm-sessions/launch`) that want to dispatch
     /// pull-RPC calls (e.g. `ExecuteAgent`) into the executor over the
-    /// existing QUIC channel.
-    connections: RwLock<HashMap<String, ExecutorConnectionBinding>>,
+    /// existing QUIC channel, and by the command worker.
+    connections: RwLock<Bindings<quinn::Connection>>,
     /// M8d: periodic minimum-durable-state checkpoint sink. `None` means no
     /// durable checkpoint (pure in-memory tests / single-node). When set, the
     /// periodic [`checkpoint_presence`](Self::checkpoint_presence) call persists
@@ -577,22 +780,14 @@ pub struct ExecutorPresenceRegistry {
     checkpoint_sink: RwLock<Option<Arc<dyn PresenceCheckpointSink>>>,
 }
 
-#[derive(Clone)]
-struct ExecutorConnectionBinding {
-    connection: quinn::Connection,
-    /// `None` is retained only for local/single-user test and workstation
-    /// paths. Hosted gateways always set the SVID-authorized tenant.
-    org_id: Option<String>,
-}
-
 impl ExecutorPresenceRegistry {
     pub fn new(cfg: PresenceConfig) -> Self {
         Self {
             cfg,
-            rows: RwLock::new(HashMap::new()),
+            rows: RwLock::new(Bindings::new()),
             db: None,
             activator: RwLock::new(None),
-            connections: RwLock::new(HashMap::new()),
+            connections: RwLock::new(Bindings::new()),
             checkpoint_sink: RwLock::new(None),
         }
     }
@@ -611,6 +806,9 @@ impl ExecutorPresenceRegistry {
     /// [`PresenceCheckpointSink`]. This is the ONLY presence write the OLTP
     /// primary sees — transient heartbeat health never reaches it. Returns the
     /// number of executors checkpointed.
+    ///
+    /// Every organization's executor is its own row, so two organizations'
+    /// executors under one id checkpoint their own leases.
     ///
     /// Callers run this on a SLOW timer (production: tens of seconds), decoupled
     /// from the heartbeat cadence, so a burst of N heartbeats produces zero
@@ -658,109 +856,121 @@ impl ExecutorPresenceRegistry {
         checkpointed
     }
 
-    /// SC7: stash the live QUIC connection for `executor_id` so REST
-    /// handlers can dispatch pull-RPC calls against it. Replaces any
-    /// existing entry (a fresh Hello on the same executor_id supersedes
-    /// the prior connection). Called by the access point's
-    /// `handle_executor_connection` after a successful HelloAck.
+    /// SC7: stash the live QUIC connection for `executor_id` as an
+    /// **untenanted** binding (local, test and development paths) so REST
+    /// handlers can dispatch pull-RPC calls against it. Replaces any existing
+    /// binding of that executor id (a fresh Hello supersedes the prior
+    /// connection). A hosted gateway publishes through
+    /// [`Self::set_authorized_connection`] instead.
     pub async fn set_connection(&self, executor_id: &str, conn: quinn::Connection) {
-        self.connections.write().await.insert(
-            executor_id.to_string(),
-            ExecutorConnectionBinding {
-                connection: conn,
-                org_id: None,
-            },
-        );
+        self.connections
+            .write()
+            .await
+            .insert(&OwnedExecutor::untenanted(executor_id), conn);
     }
 
-    /// Publish a hosted connection together with the server-authoritative
-    /// tenant resolved from its exact active SVID issuance row.
+    /// Publish a connection together with the server-authoritative tenant
+    /// resolved from its exact active SVID issuance row. The connection is
+    /// bound to `(executor_id, org_id)`: it supersedes only this
+    /// organization's previous connection under the id (and an untenanted
+    /// one), never another organization's.
     pub async fn set_authorized_connection(
         &self,
         executor_id: &str,
         org_id: &str,
         conn: quinn::Connection,
     ) {
-        self.connections.write().await.insert(
-            executor_id.to_string(),
-            ExecutorConnectionBinding {
-                connection: conn,
-                org_id: Some(org_id.to_string()),
-            },
-        );
+        self.connections
+            .write()
+            .await
+            .insert(&OwnedExecutor::in_org(executor_id, org_id), conn);
     }
 
-    /// SC7: drop the live QUIC connection for `executor_id` (on
-    /// disconnect / Goodbye). Called by the access point's
-    /// `handle_executor_connection` after the connection tear-down loop
-    /// exits.
+    /// SC7: drop the live QUIC connection the unscoped lookup of
+    /// `executor_id` resolves to (see [`PresenceScope::Unscoped`]).
     pub async fn forget_connection(&self, executor_id: &str) {
-        self.connections.write().await.remove(executor_id);
+        let mut connections = self.connections.write().await;
+        if let Some(binding) = connections.resolve(executor_id, &PresenceScope::Unscoped) {
+            connections.remove(&binding);
+        }
     }
 
-    /// Forget a connection only if the registry still points at this exact
-    /// QUIC connection. A stale disconnect must not erase a newer same-node
-    /// reconnect that already advanced the durable gateway epoch.
+    /// Forget `binding`'s connection only if the registry still points at this
+    /// exact QUIC connection. A stale disconnect must not erase a newer
+    /// same-node reconnect that already advanced the durable gateway epoch, and
+    /// it never touches another organization's connection under the same
+    /// executor id.
     pub async fn forget_connection_if_matches(
         &self,
-        executor_id: &str,
+        binding: &OwnedExecutor,
         expected: &quinn::Connection,
     ) -> bool {
         let mut connections = self.connections.write().await;
         let matches = connections
-            .get(executor_id)
-            .is_some_and(|binding| binding.connection.stable_id() == expected.stable_id());
+            .get(binding)
+            .is_some_and(|connection| connection.stable_id() == expected.stable_id());
         if matches {
-            connections.remove(executor_id);
+            connections.remove(binding);
         }
         matches
     }
 
-    /// SC7: look up the live QUIC connection for `executor_id`.
-    /// Returns `None` when no executor has registered with that id or
-    /// when its connection has already been forgotten. Callers should
-    /// also check the presence FSM via [`snapshot`] before using the
-    /// connection — the connection may still appear here briefly after
-    /// the peer has closed it.
+    /// SC7: look up the live QUIC connection the unscoped lookup of
+    /// `executor_id` resolves to. Returns `None` when no executor has
+    /// registered with that id, when its connection has already been
+    /// forgotten, or when several organizations hold the id (a caller acting
+    /// for one of them uses [`Self::connection_in`]). Callers should also
+    /// check the presence FSM via [`Self::snapshot`] before using the
+    /// connection — the connection may still appear here briefly after the
+    /// peer has closed it.
     ///
     /// `quinn::Connection` is cheap to clone (refcounted handle), so
     /// returning a clone is fine.
     pub async fn get_connection(&self, executor_id: &str) -> Option<quinn::Connection> {
-        self.connections
-            .read()
+        self.connection_in(executor_id, &PresenceScope::Unscoped)
             .await
-            .get(executor_id)
-            .map(|binding| binding.connection.clone())
+            .map(|(conn, _)| conn)
     }
 
-    /// Return the live connection for `executor_id` together with the hosted
-    /// tenant authorized on it, read under a **single** lock acquisition.
+    /// Return the live connection `scope` resolves `executor_id` to, together
+    /// with the hosted tenant bound to it, read under a **single** lock
+    /// acquisition.
     ///
-    /// Reattach (`Executor-Enrollment.md` §6.7.1) needs both facts to be about
-    /// the *same* binding: validating one connection's tenant and then using
-    /// another connection — which two separate `get_connection` /
-    /// `connection_tenant` calls permit if a reconnect lands between them —
-    /// would defeat the identity check that keeps one executor's buffered
-    /// `ExecuteAgent` result away from another.
+    /// Reattach (`Executor-Enrollment.md` §6.7.1) and command dispatch need
+    /// both facts to be about the *same* binding. In [`PresenceScope::Org`]
+    /// the connection is that organization's (or an untenanted one), never
+    /// another organization's under the same id.
+    pub async fn connection_in(
+        &self,
+        executor_id: &str,
+        scope: &PresenceScope,
+    ) -> Option<(quinn::Connection, Option<String>)> {
+        let connections = self.connections.read().await;
+        connections
+            .resolve_value(executor_id, scope)
+            .map(|(binding, conn)| (conn.clone(), binding.org_id))
+    }
+
+    /// [`Self::connection_in`] for the unscoped lookup of `executor_id`.
     pub async fn connection_with_tenant(
         &self,
         executor_id: &str,
     ) -> Option<(quinn::Connection, Option<String>)> {
-        self.connections
-            .read()
-            .await
-            .get(executor_id)
-            .map(|binding| (binding.connection.clone(), binding.org_id.clone()))
+        self.connection_in(executor_id, &PresenceScope::Unscoped).await
     }
 
-    /// Return the hosted tenant authorization bound to the current connection.
-    /// `None` denotes a local/development connection with no hosted tenant.
+    /// Return the hosted tenant bound to the connection the unscoped lookup of
+    /// `executor_id` resolves to. `None` denotes a local/development connection
+    /// with no hosted tenant, or no single connection.
     pub async fn connection_tenant(&self, executor_id: &str) -> Option<String> {
-        self.connections
-            .read()
-            .await
-            .get(executor_id)
-            .and_then(|binding| binding.org_id.clone())
+        self.connection_with_tenant(executor_id).await.and_then(|(_, org_id)| org_id)
+    }
+
+    /// The organizations with a live connection under `executor_id` (`None`:
+    /// untenanted). The command worker reports a command that waits for its
+    /// own organization's connection while another organization's is live.
+    pub async fn connection_orgs(&self, executor_id: &str) -> Vec<Option<String>> {
+        self.connections.read().await.orgs_of(executor_id)
     }
 
     /// Durable-Execution-State-and-HA M5 (§4): the live QUIC connections this
@@ -770,17 +980,10 @@ impl ExecutorPresenceRegistry {
     /// one of these `(executor_id, org_id)` pairs, so a command for a
     /// disconnected executor stays `queued` (backpressure, never spun on), and
     /// so does another organization's command under the same executor id (an
-    /// attested executor id is not unique across organizations).
-    pub async fn owned_executors(&self) -> Vec<ah_local_db::OwnedExecutor> {
-        self.connections
-            .read()
-            .await
-            .iter()
-            .map(|(executor_id, binding)| ah_local_db::OwnedExecutor {
-                executor_id: executor_id.clone(),
-                org_id: binding.org_id.clone(),
-            })
-            .collect()
+    /// attested executor id is not unique across organizations). Two
+    /// organizations connected under one id are two entries.
+    pub async fn owned_executors(&self) -> Vec<OwnedExecutor> {
+        self.connections.read().await.bindings()
     }
 
     pub fn with_database(mut self, db: Arc<Database>) -> Self {
@@ -802,25 +1005,25 @@ impl ExecutorPresenceRegistry {
         &self.cfg
     }
 
-    /// Register a freshly-enrolled executor. Subsequent heartbeats
-    /// keep its `last_heartbeat` current.
-    ///
-    /// Provenance is left [`EnrollmentProvenance::Unknown`], which alerts on
-    /// loss. Callers that can resolve it — the access point, which holds the
-    /// presented SVID's serial — should use [`register_with_source`].
-    ///
-    /// [`register_with_source`]: Self::register_with_source
-    pub async fn register(&self, executor_id: &str, vm_id: &str, now: Instant) {
-        let mut rows = self.rows.write().await;
-        rows.insert(
-            executor_id.to_string(),
-            ExecutorRecord::new(executor_id, vm_id, now),
-        );
+    /// Insert `record` under its own binding, replacing that binding's row.
+    async fn insert_row(&self, record: ExecutorRecord) {
+        let binding = record.binding();
+        self.rows.write().await.insert(&binding, record);
     }
 
-    /// Register a freshly-enrolled executor together with how it joined the
-    /// fleet (§2.4.4), so its `Degraded → Lost → Reaped` walk is alerted on
-    /// correctly.
+    /// Register a freshly-enrolled **untenanted** executor (local, test and
+    /// development paths). Subsequent heartbeats keep its `last_heartbeat`
+    /// current.
+    ///
+    /// Provenance is left [`EnrollmentProvenance::Unknown`], which alerts on
+    /// loss. The access point registers through [`Self::register_in_org`].
+    pub async fn register(&self, executor_id: &str, vm_id: &str, now: Instant) {
+        self.insert_row(ExecutorRecord::new(executor_id, vm_id, now)).await;
+    }
+
+    /// Register a freshly-enrolled untenanted executor together with how it
+    /// joined the fleet (§2.4.4), so its `Degraded → Lost → Reaped` walk is
+    /// alerted on correctly.
     pub async fn register_with_source(
         &self,
         executor_id: &str,
@@ -828,29 +1031,58 @@ impl ExecutorPresenceRegistry {
         source: EnrollmentProvenance,
         now: Instant,
     ) {
-        let mut rows = self.rows.write().await;
-        rows.insert(
-            executor_id.to_string(),
-            ExecutorRecord::new(executor_id, vm_id, now).with_source(source),
-        );
+        self.insert_row(ExecutorRecord::new(executor_id, vm_id, now).with_source(source))
+            .await;
+    }
+
+    /// Register a freshly-enrolled executor of `org_id`, the organization its
+    /// validated SVID authorizes, together with how it joined the fleet
+    /// (§2.4.4). This is what the access point calls: the row is
+    /// `(executor_id, org_id)`'s own, so another organization's executor under
+    /// the same id keeps its row, its FSM and its heartbeats.
+    pub async fn register_in_org(
+        &self,
+        executor_id: &str,
+        org_id: &str,
+        vm_id: &str,
+        source: EnrollmentProvenance,
+        now: Instant,
+    ) {
+        self.insert_row(
+            ExecutorRecord::new(executor_id, vm_id, now).in_org(org_id).with_source(source),
+        )
+        .await;
     }
 
     /// Fleet Connect M3: may new work be placed on `executor_id` right now?
+    /// The unscoped form of [`Self::accepts_new_placements_in`].
+    pub async fn accepts_new_placements(&self, executor_id: &str) -> Option<bool> {
+        self.accepts_new_placements_in(executor_id, &PresenceScope::Unscoped).await
+    }
+
+    /// Fleet Connect M3: may new work be placed on the executor `scope`
+    /// resolves `executor_id` to right now?
     ///
     /// `Some(false)` is a tracked executor that is not `Available`
     /// ([`accepts_new_placements`]); `None` is an executor this registry has no
     /// row for at all, which callers must treat as "no opinion" rather than as
     /// a refusal — most deployments place work on executors that never enter
-    /// this registry.
-    pub async fn accepts_new_placements(&self, executor_id: &str) -> Option<bool> {
+    /// this registry. In [`PresenceScope::Org`] another organization's
+    /// executor under the same id never answers.
+    pub async fn accepts_new_placements_in(
+        &self,
+        executor_id: &str,
+        scope: &PresenceScope,
+    ) -> Option<bool> {
         let rows = self.rows.read().await;
-        rows.get(executor_id)
-            .map(|record| accepts_new_placements(record.state.presence))
+        rows.resolve_value(executor_id, scope)
+            .map(|(_, record)| accepts_new_placements(record.state.presence))
     }
 
-    /// Register a freshly-enrolled executor together with the durable lease id
-    /// it backs, so the periodic checkpoint (M8d) can persist its minimum
-    /// durable state. Otherwise identical to [`register`](Self::register).
+    /// Register a freshly-enrolled untenanted executor together with the
+    /// durable lease id it backs, so the periodic checkpoint (M8d) can persist
+    /// its minimum durable state. Otherwise identical to
+    /// [`register`](Self::register).
     pub async fn register_with_lease(
         &self,
         executor_id: &str,
@@ -858,28 +1090,57 @@ impl ExecutorPresenceRegistry {
         lease_id: &str,
         now: Instant,
     ) {
-        let mut rows = self.rows.write().await;
-        rows.insert(
-            executor_id.to_string(),
-            ExecutorRecord::new(executor_id, vm_id, now).with_lease_id(lease_id),
-        );
+        self.insert_row(ExecutorRecord::new(executor_id, vm_id, now).with_lease_id(lease_id))
+            .await;
     }
 
-    /// Insert one running session belonging to `executor_id`.
+    /// Insert one running session belonging to the executor the unscoped
+    /// lookup of `executor_id` resolves to.
     pub async fn add_session(&self, executor_id: &str, entry: SessionEntry) {
         let mut rows = self.rows.write().await;
-        if let Some(record) = rows.get_mut(executor_id) {
-            record.sessions.insert(entry.session_id.clone(), entry);
+        if let Some(binding) = rows.resolve(executor_id, &PresenceScope::Unscoped) {
+            if let Some(record) = rows.get_mut(&binding) {
+                record.sessions.insert(entry.session_id.clone(), entry);
+            }
         }
     }
 
-    /// Read the current presence + session list for `executor_id`.
+    /// Read the current presence + session list the unscoped lookup of
+    /// `executor_id` resolves to (see [`PresenceScope::Unscoped`]).
     pub async fn snapshot(&self, executor_id: &str) -> Option<ExecutorRecord> {
-        let rows = self.rows.read().await;
-        rows.get(executor_id).cloned()
+        self.snapshot_in(executor_id, &PresenceScope::Unscoped).await
     }
 
-    /// Apply a [`Event::Heartbeat`] for `executor_id`.
+    /// Read the current presence + session list of the executor `scope`
+    /// resolves `executor_id` to.
+    pub async fn snapshot_in(
+        &self,
+        executor_id: &str,
+        scope: &PresenceScope,
+    ) -> Option<ExecutorRecord> {
+        let rows = self.rows.read().await;
+        rows.resolve_value(executor_id, scope).map(|(_, record)| record.clone())
+    }
+
+    /// Every organization's row under `executor_id`. For a caller that asks
+    /// about the physical host behind an id rather than about one
+    /// organization's executor (the reconciler's lease liveness).
+    pub async fn snapshots_of_executor(&self, executor_id: &str) -> Vec<ExecutorRecord> {
+        let rows = self.rows.read().await;
+        rows.orgs_of(executor_id)
+            .into_iter()
+            .filter_map(|org_id| {
+                rows.get(&OwnedExecutor {
+                    executor_id: executor_id.to_string(),
+                    org_id,
+                })
+                .cloned()
+            })
+            .collect()
+    }
+
+    /// Apply a [`Event::Heartbeat`] for the executor the unscoped lookup of
+    /// `executor_id` resolves to.
     ///
     /// Returns the outcome so callers (and tests) can inspect the
     /// state delta. A heartbeat in `Degraded` returns the executor
@@ -889,19 +1150,43 @@ impl ExecutorPresenceRegistry {
         executor_id: &str,
         now: Instant,
     ) -> Option<TransitionOutcome> {
-        self.apply_event(executor_id, Event::Heartbeat { now }).await
+        self.record_heartbeat_in(executor_id, &PresenceScope::Unscoped, now).await
     }
 
-    /// Apply a [`Event::ResumeWithSameSvid`] for `executor_id`.
-    /// Used when a `Lost` executor reconnects within its reattach
-    /// window with the same SVID — the presence layer must accept
-    /// the resume and report `Available` again.
+    /// Apply a [`Event::Heartbeat`] for the executor `scope` resolves
+    /// `executor_id` to.
+    pub async fn record_heartbeat_in(
+        &self,
+        executor_id: &str,
+        scope: &PresenceScope,
+        now: Instant,
+    ) -> Option<TransitionOutcome> {
+        let binding = self.rows.read().await.resolve(executor_id, scope)?;
+        self.apply_event(&binding, Event::Heartbeat { now }).await
+    }
+
+    /// Apply a [`Event::Heartbeat`] to exactly `binding`'s row. The access
+    /// point feeds each connection's heartbeats here, so one organization's
+    /// heartbeats never keep another organization's same-id executor alive.
+    pub async fn record_heartbeat_for(
+        &self,
+        binding: &OwnedExecutor,
+        now: Instant,
+    ) -> Option<TransitionOutcome> {
+        self.apply_event(binding, Event::Heartbeat { now }).await
+    }
+
+    /// Apply a [`Event::ResumeWithSameSvid`] for the executor the unscoped
+    /// lookup of `executor_id` resolves to. Used when a `Lost` executor
+    /// reconnects within its reattach window with the same SVID — the
+    /// presence layer must accept the resume and report `Available` again.
     pub async fn record_resume_with_same_svid(
         &self,
         executor_id: &str,
         now: Instant,
     ) -> Option<TransitionOutcome> {
-        self.apply_event(executor_id, Event::ResumeWithSameSvid { now }).await
+        let binding = self.rows.read().await.resolve(executor_id, &PresenceScope::Unscoped)?;
+        self.apply_event(&binding, Event::ResumeWithSameSvid { now }).await
     }
 
     /// Apply a [`Event::Tick`] to every registered executor and
@@ -909,36 +1194,47 @@ impl ExecutorPresenceRegistry {
     /// this on a periodic timer (production: every ~500 ms; tests:
     /// every ~25 ms).
     pub async fn tick_all(&self, now: Instant) -> Vec<TransitionOutcome> {
-        let executor_ids: Vec<String> = {
-            let rows = self.rows.read().await;
-            rows.keys().cloned().collect()
-        };
+        let bindings = self.rows.read().await.bindings();
 
         let mut outcomes = Vec::new();
-        for id in executor_ids {
-            if let Some(outcome) = self.apply_event(&id, Event::Tick { now }).await {
+        for binding in bindings {
+            if let Some(outcome) = self.apply_event(&binding, Event::Tick { now }).await {
                 outcomes.push(outcome);
             }
         }
         outcomes
     }
 
-    /// Drop an executor row outright — used by tests + by the reap
-    /// epilogue once `Reaped` actions have been applied. Production
-    /// keeps the row briefly so a duplicate Hello during tear-down
-    /// gets a clean 409.
+    /// Drop the executor row the unscoped lookup of `executor_id` resolves to
+    /// — used by tests + by the reap epilogue once `Reaped` actions have been
+    /// applied. Production keeps the row briefly so a duplicate Hello during
+    /// tear-down gets a clean 409.
     pub async fn forget(&self, executor_id: &str) {
-        self.rows.write().await.remove(executor_id);
+        let mut rows = self.rows.write().await;
+        if let Some(binding) = rows.resolve(executor_id, &PresenceScope::Unscoped) {
+            rows.remove(&binding);
+        }
+    }
+
+    /// Drop exactly `binding`'s row. The access point's disconnect epilogue
+    /// uses this, so tearing down one organization's connection never drops
+    /// another organization's same-id executor.
+    pub async fn forget_binding(&self, binding: &OwnedExecutor) {
+        self.rows.write().await.remove(binding);
     }
 
     /// Internal: apply one event to one executor's FSM, emit the
     /// side-effect epilogue, and return the outcome.
-    async fn apply_event(&self, executor_id: &str, event: Event) -> Option<TransitionOutcome> {
+    async fn apply_event(
+        &self,
+        binding: &OwnedExecutor,
+        event: Event,
+    ) -> Option<TransitionOutcome> {
         // Lock for write — we may both inspect the current state and
         // mutate it. Holding the write lock across `transition`'s pure
         // logic is cheap (no awaits inside).
         let mut rows = self.rows.write().await;
-        let record = rows.get_mut(executor_id)?;
+        let record = rows.get_mut(binding)?;
         let from = record.state.presence;
         let next = transition(record.state, event, &self.cfg);
         record.state = next;
@@ -955,6 +1251,7 @@ impl ExecutorPresenceRegistry {
         let sessions: Vec<SessionEntry> = record.sessions.values().cloned().collect();
         let vm_id = record.vm_id.clone();
         let exec_id = record.executor_id.clone();
+        let org_id = record.org_id.clone();
         let source = record.source;
 
         drop(rows);
@@ -966,6 +1263,7 @@ impl ExecutorPresenceRegistry {
         // Emit the structured log line for this transition.
         emit_transition_log(
             &exec_id,
+            org_id.as_deref(),
             from,
             next.presence,
             next.missed_heartbeats,
@@ -979,7 +1277,7 @@ impl ExecutorPresenceRegistry {
         // state back to Available and cancel the Reap.
         if matches!(from, ExecutorPresence::Lost)
             && matches!(next.presence, ExecutorPresence::Reaped)
-            && self.try_activation_before_reap(&exec_id).await
+            && self.try_activation_before_reap(binding).await
         {
             // Activation succeeded; the executor is back online.
             // The Available state was restored by the activation
@@ -988,6 +1286,7 @@ impl ExecutorPresenceRegistry {
             // RestartPolicy actions.
             return Some(TransitionOutcome {
                 executor_id: exec_id,
+                org_id,
                 from,
                 to: ExecutorPresence::Available,
                 actions: Vec::new(),
@@ -1004,13 +1303,12 @@ impl ExecutorPresenceRegistry {
             // Revoke any active SVIDs the reaped executor still holds.
             // Best-effort: failures are logged but don't block the FSM.
             if let Some(db) = &self.db {
-                let store = IssuedSvidStore::new(db.pool());
-                let now_unix = chrono::Utc::now().timestamp();
-                match store.revoke_by_vm(&vm_id, now_unix).await {
+                match revoke_reaped_executor_svids(db, org_id.as_deref(), &vm_id).await {
                     Ok(n) => {
                         info!(
                             component = "executor-presence",
                             executor_id = %exec_id,
+                            org_id = org_id.as_deref().unwrap_or("<untenanted>"),
                             vm_id = %vm_id,
                             revoked_count = n,
                             "reaped executor; revoked SVIDs"
@@ -1020,6 +1318,7 @@ impl ExecutorPresenceRegistry {
                         warn!(
                             component = "executor-presence",
                             executor_id = %exec_id,
+                            org_id = org_id.as_deref().unwrap_or("<untenanted>"),
                             vm_id = %vm_id,
                             error = %e,
                             "failed to revoke SVIDs for reaped executor"
@@ -1031,6 +1330,7 @@ impl ExecutorPresenceRegistry {
 
         Some(TransitionOutcome {
             executor_id: exec_id,
+            org_id,
             from,
             to: next.presence,
             actions,
@@ -1045,7 +1345,7 @@ impl ExecutorPresenceRegistry {
     /// `Available`/`Degraded` again by the deadline; `false`
     /// otherwise. On success the registry state is rewritten back to
     /// Available so subsequent ticks don't re-Reap.
-    async fn try_activation_before_reap(&self, executor_id: &str) -> bool {
+    async fn try_activation_before_reap(&self, binding: &OwnedExecutor) -> bool {
         let activator = {
             let guard = self.activator.read().await;
             guard.clone()
@@ -1053,6 +1353,7 @@ impl ExecutorPresenceRegistry {
         let Some(activator) = activator else {
             return false;
         };
+        let executor_id = binding.executor_id.as_str();
 
         if let Err(err) = activator.activate(executor_id).await {
             tracing::warn!(
@@ -1076,7 +1377,7 @@ impl ExecutorPresenceRegistry {
             // race with a heartbeat that races in concurrently.
             let presence = {
                 let rows = self.rows.read().await;
-                rows.get(executor_id).map(|r| r.state.presence)
+                rows.get(binding).map(|r| r.state.presence)
             };
             match presence {
                 Some(ExecutorPresence::Available | ExecutorPresence::Degraded) => {
@@ -1093,14 +1394,41 @@ impl ExecutorPresenceRegistry {
     }
 }
 
+/// Revoke the SVIDs a reaped executor still holds: only those of the
+/// organization its row is bound to, in that organization's signed
+/// transaction ([`Database::begin_tenant_tx`]), so reaping one organization's
+/// executor never revokes another organization's identity under the same
+/// `vm_id`. An untenanted local row revokes the `vm_id`'s identities of the
+/// one local fleet.
+async fn revoke_reaped_executor_svids(
+    db: &Database,
+    org_id: Option<&str>,
+    vm_id: &str,
+) -> ah_local_db::Result<u64> {
+    let now_unix = chrono::Utc::now().timestamp();
+    match org_id {
+        Some(org_id) => {
+            let mut tx = db.begin_tenant_tx(org_id).await?;
+            let revoked =
+                IssuedSvidStore::revoke_by_tenant_and_vm_on(&mut tx, org_id, vm_id, now_unix)
+                    .await?;
+            tx.commit().await?;
+            Ok(revoked)
+        }
+        None => IssuedSvidStore::new(db.pool()).revoke_by_vm(vm_id, now_unix).await,
+    }
+}
+
 fn emit_transition_log(
     executor_id: &str,
+    org_id: Option<&str>,
     from: ExecutorPresence,
     to: ExecutorPresence,
     missed_heartbeats: u32,
     source: EnrollmentProvenance,
     operator_alert: bool,
 ) {
+    let org_id = org_id.unwrap_or("<untenanted>");
     // Losing an operator-enrolled host is operator-actionable, and warns. Losing
     // an auto-enrolled desktop is a closed laptop lid (§6.7.1) — the transition
     // is identical, the telling is not: it stays at info, carries
@@ -1109,6 +1437,7 @@ fn emit_transition_log(
         warn!(
             component = "executor-presence",
             executor_id = %executor_id,
+            org_id,
             from_state = from.as_str(),
             to_state = to.as_str(),
             missed_heartbeats,
@@ -1122,6 +1451,7 @@ fn emit_transition_log(
         info!(
             component = "executor-presence",
             executor_id = %executor_id,
+            org_id,
             from_state = from.as_str(),
             to_state = to.as_str(),
             missed_heartbeats,
@@ -1135,6 +1465,7 @@ fn emit_transition_log(
     info!(
         component = "executor-presence",
         executor_id = %executor_id,
+        org_id,
         from_state = from.as_str(),
         to_state = to.as_str(),
         missed_heartbeats,
@@ -1333,6 +1664,169 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, SessionAction::Fail { session_id } if session_id == "s3"))
+        );
+    }
+
+    // =========================================================================
+    // Registry identity: (executor_id, org_id)
+    // =========================================================================
+
+    fn org_a() -> PresenceScope {
+        PresenceScope::org("org-a")
+    }
+
+    fn org_b() -> PresenceScope {
+        PresenceScope::org("org-b")
+    }
+
+    /// Hosted-Tenant-Isolation M6 (Batch 11c): two organizations' executors
+    /// under one attested instance id, registered on one gateway, are two
+    /// independent presence rows. Each has its own FSM and heartbeats, each
+    /// is forgotten on its own, and a lookup for one organization never
+    /// answers with the other's. When the rows were keyed by the executor id
+    /// alone, the second registration replaced the first, org B's heartbeats
+    /// kept org A's row alive, and org B's disconnect dropped org A's row.
+    #[tokio::test]
+    async fn two_orgs_under_one_executor_id_keep_independent_presence_rows() {
+        let cfg = cfg_tests();
+        let registry = ExecutorPresenceRegistry::new(cfg);
+        let start = Instant::now();
+        registry
+            .register_in_org(
+                "i-0shared",
+                "org-a",
+                "i-0shared",
+                EnrollmentProvenance::Operator,
+                start,
+            )
+            .await;
+        registry
+            .register_in_org(
+                "i-0shared",
+                "org-b",
+                "i-0shared",
+                EnrollmentProvenance::Auto,
+                start,
+            )
+            .await;
+
+        let presence = |scope: PresenceScope| {
+            let registry = &registry;
+            async move {
+                registry
+                    .snapshot_in("i-0shared", &scope)
+                    .await
+                    .map(|record| (record.org_id, record.source, record.state.presence))
+            }
+        };
+        assert_eq!(
+            presence(org_a()).await,
+            Some((
+                Some("org-a".to_string()),
+                EnrollmentProvenance::Operator,
+                ExecutorPresence::Available
+            )),
+            "org A's row survives org B's registration under the same id"
+        );
+        assert_eq!(
+            presence(org_b()).await,
+            Some((
+                Some("org-b".to_string()),
+                EnrollmentProvenance::Auto,
+                ExecutorPresence::Available
+            ))
+        );
+        assert_eq!(
+            registry.snapshot("i-0shared").await.map(|record| record.org_id),
+            None,
+            "an unscoped lookup never picks one of two organizations' executors"
+        );
+        assert_eq!(
+            presence(PresenceScope::org("org-c")).await,
+            None,
+            "a third organization sees neither"
+        );
+
+        // Only org B's executor keeps heartbeating. Org A's degrades on its own.
+        let later = start + cfg.degraded_after + Duration::from_millis(10);
+        registry
+            .record_heartbeat_for(&OwnedExecutor::in_org("i-0shared", "org-b"), later)
+            .await;
+        let outcomes = registry.tick_all(later).await;
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|outcome| (outcome.org_id.clone(), outcome.to))
+                .collect::<Vec<_>>(),
+            vec![(Some("org-a".to_string()), ExecutorPresence::Degraded)],
+            "org B's heartbeat never keeps org A's executor alive"
+        );
+        assert_eq!(
+            registry.accepts_new_placements_in("i-0shared", &org_a()).await,
+            Some(false)
+        );
+        assert_eq!(
+            registry.accepts_new_placements_in("i-0shared", &org_b()).await,
+            Some(true),
+            "org A's degraded executor does not stop placement on org B's"
+        );
+
+        // Org B's executor disconnects; org A's row stays.
+        registry.forget_binding(&OwnedExecutor::in_org("i-0shared", "org-b")).await;
+        assert_eq!(presence(org_b()).await, None);
+        assert_eq!(
+            presence(org_a()).await.map(|(org, _, presence)| (org, presence)),
+            Some((Some("org-a".to_string()), ExecutorPresence::Degraded)),
+            "org B's disconnect does not drop org A's executor"
+        );
+        assert_eq!(
+            registry.snapshot("i-0shared").await.map(|record| record.org_id),
+            Some(Some("org-a".to_string())),
+            "with one organization left, the unscoped lookup answers with it"
+        );
+    }
+
+    /// An untenanted (local, test or development) binding and tenanted
+    /// bindings never coexist under one executor id, and an organization's
+    /// lookup falls back to an untenanted binding but never to another
+    /// organization's.
+    #[tokio::test]
+    async fn an_org_lookup_falls_back_to_an_untenanted_binding_only() {
+        let registry = ExecutorPresenceRegistry::new(cfg_tests());
+        let now = Instant::now();
+        registry.register("exec-local", "vm-local", now).await;
+        assert_eq!(
+            registry.snapshot_in("exec-local", &org_a()).await.map(|record| record.org_id),
+            Some(None),
+            "an untenanted local row answers any organization's lookup"
+        );
+
+        // A tenanted registration replaces the untenanted row.
+        registry
+            .register_in_org(
+                "exec-local",
+                "org-a",
+                "vm-local",
+                EnrollmentProvenance::Unknown,
+                now,
+            )
+            .await;
+        assert_eq!(
+            registry.snapshot_in("exec-local", &org_a()).await.map(|record| record.org_id),
+            Some(Some("org-a".to_string()))
+        );
+        assert_eq!(
+            registry.snapshot_in("exec-local", &org_b()).await.map(|record| record.org_id),
+            None,
+            "org A's row never answers org B's lookup"
+        );
+
+        // An untenanted registration replaces the tenanted rows.
+        registry.register("exec-local", "vm-local", now).await;
+        assert_eq!(
+            registry.snapshots_of_executor("exec-local").await.len(),
+            1,
+            "one untenanted row, and no tenanted one beside it"
         );
     }
 }

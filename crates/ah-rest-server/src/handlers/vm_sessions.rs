@@ -49,7 +49,7 @@ use tracing::{debug, warn};
 
 use crate::durable_session_inspection::{DurableSessionInspectionStore, MAX_ROUTE_ALIASES};
 use crate::enrollment::tokens::BootstrapTokenScope;
-use crate::executor_presence::ExecutorPresence;
+use crate::executor_presence::{ExecutorPresence, PresenceScope};
 use crate::executor_routing::ExecutorRoute;
 use crate::handlers::sessions::legacy_session_material_exists;
 use crate::models::InternalSession;
@@ -653,9 +653,13 @@ pub async fn launch(
     let timeout = enrollment_timeout_for_request(&req, minted.exp_unix);
     let registry = state.executor_presence.clone();
     let vm_id = req.vm_name.clone();
+    // The launching org's executor: another organization's executor under
+    // the same id never answers this launch's enrollment wait.
+    let presence_scope = PresenceScope::for_request(state.config.deployment_mode, &org_id);
     let await_result = await_enrollment(
         &registry,
         &vm_id,
+        &presence_scope,
         timeout,
         Some(EnrollmentCancellationWatch {
             state: &state,
@@ -2321,28 +2325,34 @@ async fn dispatch_execute_agent(
     req: &VmSessionLaunchRequest,
     bootstrap_jti: &str,
 ) -> VmSessionLaunchResponse {
-    let conn = match state.executor_presence.get_connection(vm_id).await {
-        Some(c) => c,
-        None => {
-            warn!(
-                vm_id = %vm_id,
-                "vm-sessions/launch: executor enrolled but no QUIC connection retained — \
-                 cannot dispatch ExecuteAgent"
-            );
-            return VmSessionLaunchResponse {
-                session_id: session_id.to_string(),
-                executor_id: vm_id.to_string(),
-                status: "error".to_string(),
-                bootstrap_jti: bootstrap_jti.to_string(),
-                detail: "executor enrolled but no QUIC connection retained on presence registry"
-                    .to_string(),
-                exit_code: None,
-                stdout: None,
-                stderr: None,
-                output_files: Vec::new(),
-            };
-        }
-    };
+    // The route tenant's executor. Its connection and the tenant bound to it
+    // are read under one lock; another organization's executor under the same
+    // id is never dispatched to.
+    let presence_scope = PresenceScope::for_request(state.config.deployment_mode, route_tenant_id);
+    let (conn, dispatch_tenant) =
+        match state.executor_presence.connection_in(vm_id, &presence_scope).await {
+            Some(c) => c,
+            None => {
+                warn!(
+                    vm_id = %vm_id,
+                    "vm-sessions/launch: executor enrolled but no QUIC connection retained — \
+                     cannot dispatch ExecuteAgent"
+                );
+                return VmSessionLaunchResponse {
+                    session_id: session_id.to_string(),
+                    executor_id: vm_id.to_string(),
+                    status: "error".to_string(),
+                    bootstrap_jti: bootstrap_jti.to_string(),
+                    detail:
+                        "executor enrolled but no QUIC connection retained on presence registry"
+                            .to_string(),
+                    exit_code: None,
+                    stdout: None,
+                    stderr: None,
+                    output_files: Vec::new(),
+                };
+            }
+        };
 
     // SC9: register the session in the executor-session router so subsequent
     // pull-RPC-backed REST endpoints (notably
@@ -2394,10 +2404,11 @@ async fn dispatch_execute_agent(
     let dispatch_outcome = execute_agent_with_reattach(
         state.executor_presence.clone(),
         vm_id,
+        &presence_scope,
         session_id,
         &rpc_request,
         conn,
-        state.executor_presence.connection_tenant(vm_id).await,
+        dispatch_tenant,
     )
     .await;
 
@@ -2770,6 +2781,7 @@ enum ReattachAttempt {
 async fn execute_agent_with_reattach(
     registry: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
     executor_id: &str,
+    scope: &PresenceScope,
     session_id: &str,
     execute_request: &PullRpcRequest,
     initial_conn: quinn::Connection,
@@ -2787,6 +2799,7 @@ async fn execute_agent_with_reattach(
             wait_for_executor_gone(
                 registry.clone(),
                 executor_id.to_string(),
+                scope.clone(),
                 Some(conn.stable_id()),
             ),
         )
@@ -2832,6 +2845,7 @@ async fn execute_agent_with_reattach(
         match await_reattached_connection(
             &registry,
             executor_id,
+            scope,
             conn.stable_id(),
             &dispatch_tenant,
         )
@@ -2869,6 +2883,7 @@ async fn execute_agent_with_reattach(
 async fn await_reattached_connection(
     registry: &std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
     executor_id: &str,
+    scope: &PresenceScope,
     superseded_connection_id: usize,
     dispatch_tenant: &Option<String>,
 ) -> ReattachAttempt {
@@ -2877,7 +2892,7 @@ async fn await_reattached_connection(
     let deadline = Instant::now() + window;
     loop {
         registry.tick_all(Instant::now()).await;
-        match registry.snapshot(executor_id).await.map(|row| row.state.presence) {
+        match registry.snapshot_in(executor_id, scope).await.map(|row| row.state.presence) {
             // A MISSING row is the normal shape of a reconnect here, not a
             // refusal. §6.7.1 asks the server to keep the row for the
             // `reattach_window`, but the access point's disconnect epilogue
@@ -2900,8 +2915,10 @@ async fn await_reattached_connection(
         }
         // Read the connection and its authorized tenant together: taking them
         // from two separate locks would let a reconnect land in between and have
-        // us validate one connection's tenant while using another's.
-        if let Some((candidate, tenant)) = registry.connection_with_tenant(executor_id).await {
+        // us validate one connection's tenant while using another's. The scope
+        // is the dispatch's own organization, so another organization's
+        // executor connected under the same id is never a candidate at all.
+        if let Some((candidate, tenant)) = registry.connection_in(executor_id, scope).await {
             if candidate.stable_id() != superseded_connection_id
                 && candidate.close_reason().is_none()
             {
@@ -2918,16 +2935,40 @@ async fn await_reattached_connection(
                         "vm-sessions/launch: refusing to collect a buffered ExecuteAgent result \
                          over a reconnect whose authorized tenant differs from the dispatch's"
                     );
-                    return ReattachAttempt::Refused(format!(
-                        "the reconnecting executor's authorized tenant ({tenant:?}) is not the \
-                         one this ExecuteAgent was dispatched under ({dispatch_tenant:?}), so it \
-                         is not the same logical executor and must not receive the buffered result"
-                    ));
+                    // The detail reaches the launching caller's response, so it
+                    // names no tenant: the tenants are in the log line above.
+                    return ReattachAttempt::Refused(
+                        "the reconnecting executor's authorized tenant is not the one this \
+                         ExecuteAgent was dispatched under, so it is not the same logical \
+                         executor and must not receive the buffered result"
+                            .to_string(),
+                    );
                 }
                 return ReattachAttempt::Reattached(candidate);
             }
         }
         if Instant::now() >= deadline {
+            // Say so when the id is connected only under another organization:
+            // that connection is a different logical executor, which is why it
+            // was never used. The detail reaches the launching caller's
+            // response, so it names no other organization (not even that one
+            // exists by id): the organizations go to the operator log only.
+            let connected = registry.connection_orgs(executor_id).await;
+            if connected.iter().any(|org| org != dispatch_tenant) {
+                warn!(
+                    executor_id = %executor_id,
+                    dispatch_tenant = ?dispatch_tenant,
+                    connected_tenants = ?connected,
+                    "vm-sessions/launch: no connection of the dispatch's own tenant was rebound \
+                     within the reattach window; the executor id is connected only under another \
+                     authorized tenant"
+                );
+                return ReattachAttempt::Refused(format!(
+                    "no connection of the same logical executor was rebound within the {window:?} \
+                     reattach window; a connection under another authorized tenant is a \
+                     different executor and must not receive the buffered result"
+                ));
+            }
             return ReattachAttempt::Refused(format!(
                 "no usable connection was rebound within the {window:?} reattach window"
             ));
@@ -3001,6 +3042,7 @@ async fn await_reattached_connection(
 async fn wait_for_executor_gone(
     registry: std::sync::Arc<crate::executor_presence::ExecutorPresenceRegistry>,
     executor_id: String,
+    scope: PresenceScope,
     dispatched_connection_id: Option<usize>,
 ) -> ExecutorGone {
     let poll = execute_agent_presence_poll_interval(registry.cfg());
@@ -3009,7 +3051,10 @@ async fn wait_for_executor_gone(
     loop {
         registry.tick_all(Instant::now()).await;
         if let Some(dispatched) = dispatched_connection_id {
-            let bound = registry.get_connection(&executor_id).await.map(|conn| conn.stable_id());
+            let bound = registry
+                .connection_in(&executor_id, &scope)
+                .await
+                .map(|(conn, _)| conn.stable_id());
             if bound != Some(dispatched) {
                 return ExecutorGone {
                     reason: ExecutorGoneReason::Superseded,
@@ -3017,28 +3062,29 @@ async fn wait_for_executor_gone(
                 };
             }
         }
-        let reason = match registry.snapshot(&executor_id).await.map(|row| row.state.presence) {
-            Some(ExecutorPresence::Available) => None,
-            Some(presence @ (ExecutorPresence::Degraded | ExecutorPresence::Lost)) => {
-                saw_heartbeat_lapse = true;
-                // Advisory, once per dispatch: the operator should be able to
-                // see that heartbeats flatlined under a long agent run without
-                // that observation costing them the run.
-                if matches!(presence, ExecutorPresence::Lost) && !logged_lapse {
-                    logged_lapse = true;
-                    warn!(
-                        executor_id = %executor_id,
-                        presence = presence.as_str(),
-                        "executor heartbeats lapsed while ExecuteAgent was in flight; \
-                         continuing to await the agent's result (the QUIC connection, not the \
-                         heartbeat, decides whether the response can still arrive)"
-                    );
+        let reason =
+            match registry.snapshot_in(&executor_id, &scope).await.map(|row| row.state.presence) {
+                Some(ExecutorPresence::Available) => None,
+                Some(presence @ (ExecutorPresence::Degraded | ExecutorPresence::Lost)) => {
+                    saw_heartbeat_lapse = true;
+                    // Advisory, once per dispatch: the operator should be able to
+                    // see that heartbeats flatlined under a long agent run without
+                    // that observation costing them the run.
+                    if matches!(presence, ExecutorPresence::Lost) && !logged_lapse {
+                        logged_lapse = true;
+                        warn!(
+                            executor_id = %executor_id,
+                            presence = presence.as_str(),
+                            "executor heartbeats lapsed while ExecuteAgent was in flight; \
+                             continuing to await the agent's result (the QUIC connection, not the \
+                             heartbeat, decides whether the response can still arrive)"
+                        );
+                    }
+                    None
                 }
-                None
-            }
-            Some(ExecutorPresence::Reaped) => Some(ExecutorGoneReason::Reaped),
-            None => Some(ExecutorGoneReason::Forgotten),
-        };
+                Some(ExecutorPresence::Reaped) => Some(ExecutorGoneReason::Reaped),
+                None => Some(ExecutorGoneReason::Forgotten),
+            };
         if let Some(reason) = reason {
             return ExecutorGone {
                 reason,
@@ -3098,6 +3144,7 @@ impl EnrollmentCancellationWatch<'_> {
 async fn await_enrollment(
     registry: &crate::executor_presence::ExecutorPresenceRegistry,
     vm_id: &str,
+    scope: &PresenceScope,
     timeout: Option<Duration>,
     cancellation: Option<EnrollmentCancellationWatch<'_>>,
 ) -> Result<(), AwaitEnrollmentError> {
@@ -3111,7 +3158,7 @@ async fn await_enrollment(
                 )));
             }
         }
-        if let Some(record) = registry.snapshot(vm_id).await {
+        if let Some(record) = registry.snapshot_in(vm_id, scope).await {
             match record.state.presence {
                 ExecutorPresence::Available | ExecutorPresence::Degraded => return Ok(()),
                 ExecutorPresence::Lost | ExecutorPresence::Reaped => {
@@ -3426,7 +3473,12 @@ mod tests {
             Duration::from_secs(20),
             execute_agent_rpc_with_presence_guard(
                 rpc,
-                wait_for_executor_gone(registry.clone(), "executor-busy".to_string(), None),
+                wait_for_executor_gone(
+                    registry.clone(),
+                    "executor-busy".to_string(),
+                    PresenceScope::Unscoped,
+                    None,
+                ),
             ),
         )
         .await
@@ -3525,7 +3577,12 @@ mod tests {
             Duration::from_secs(20),
             execute_agent_rpc_with_presence_guard(
                 std::future::pending::<Result<PullRpcResponse, CodecError>>(),
-                wait_for_executor_gone(registry, "executor-gone".to_string(), None),
+                wait_for_executor_gone(
+                    registry,
+                    "executor-gone".to_string(),
+                    PresenceScope::Unscoped,
+                    None,
+                ),
             ),
         )
         .await
@@ -3593,7 +3650,12 @@ mod tests {
             Duration::from_secs(20),
             execute_agent_rpc_with_presence_guard(
                 std::future::pending::<Result<PullRpcResponse, CodecError>>(),
-                wait_for_executor_gone(registry, "executor-dropped".to_string(), None),
+                wait_for_executor_gone(
+                    registry,
+                    "executor-dropped".to_string(),
+                    PresenceScope::Unscoped,
+                    None,
+                ),
             ),
         )
         .await
@@ -3729,7 +3791,12 @@ mod tests {
             Duration::from_secs(30),
             execute_agent_rpc_with_presence_guard(
                 ah_executor_control_proto::unary_call(&conn, &request),
-                wait_for_executor_gone(registry, "executor-quic".to_string(), None),
+                wait_for_executor_gone(
+                    registry,
+                    "executor-quic".to_string(),
+                    PresenceScope::Unscoped,
+                    None,
+                ),
             ),
         )
         .await
@@ -3846,6 +3913,7 @@ mod tests {
                 wait_for_executor_gone(
                     registry,
                     "executor-reconnect".to_string(),
+                    PresenceScope::Unscoped,
                     Some(first.stable_id()),
                 ),
             ),
@@ -4036,6 +4104,7 @@ mod tests {
             execute_agent_with_reattach(
                 registry.clone(),
                 "executor-reattach",
+                &PresenceScope::org("org-fixture"),
                 "sess-reattach",
                 &request,
                 first.clone(),
@@ -4143,6 +4212,7 @@ mod tests {
             execute_agent_with_reattach(
                 registry.clone(),
                 "executor-window",
+                &PresenceScope::Unscoped,
                 "sess-window",
                 &request,
                 first.clone(),
@@ -4254,8 +4324,14 @@ mod tests {
             .set_authorized_connection("executor-tenant", "org-victim", first.clone())
             .await;
 
+        // The victim's connection drops mid-run and an executor authorized for
+        // ANOTHER tenant connects under the same executor id. Presence is keyed
+        // by `(executor_id, org_id)` (Hosted-Tenant-Isolation M6), so the
+        // impostor's binding is its own and never replaces or stands in for
+        // the victim's: the reattach waits only for the victim's own tenant.
         let impostor_registry = registry.clone();
         let impostor_client = client.clone();
+        let victim_connection = first.clone();
         let impostor = tokio::spawn(async move {
             execute_agent_rx.await.expect("guest must observe the ExecuteAgent dispatch");
             let second = impostor_client
@@ -4263,6 +4339,15 @@ mod tests {
                 .expect("re-dial loopback executor")
                 .await
                 .expect("impostor executor connection");
+            assert!(
+                impostor_registry
+                    .forget_connection_if_matches(
+                        &ah_local_db::OwnedExecutor::in_org("executor-tenant", "org-victim"),
+                        &victim_connection,
+                    )
+                    .await,
+                "the victim's own connection is the one bound for the victim's tenant"
+            );
             impostor_registry
                 .set_authorized_connection("executor-tenant", "org-attacker", second.clone())
                 .await;
@@ -4276,6 +4361,7 @@ mod tests {
             execute_agent_with_reattach(
                 registry.clone(),
                 "executor-tenant",
+                &PresenceScope::org("org-victim"),
                 "sess-tenant",
                 &request,
                 first.clone(),
@@ -4309,6 +4395,15 @@ mod tests {
                 assert!(
                     failure.detail.contains("same logical executor"),
                     "the refusal must name the identity boundary, got '{}'; log={}",
+                    failure.detail,
+                    log.display()
+                );
+                // The detail reaches the launching caller's response: it must
+                // not disclose the other tenant (nor echo the caller's own).
+                assert!(
+                    !failure.detail.contains("org-attacker")
+                        && !failure.detail.contains("org-victim"),
+                    "the refusal must not name any tenant, got '{}'; log={}",
                     failure.detail,
                     log.display()
                 );
@@ -6055,10 +6150,13 @@ mod tests {
         let vm_id = "vm-late-enroll";
 
         tokio::time::timeout(Duration::from_millis(250), async {
-            tokio::join!(await_enrollment(&registry, vm_id, None, None), async {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                registry.register(vm_id, vm_id, Instant::now()).await;
-            })
+            tokio::join!(
+                await_enrollment(&registry, vm_id, &PresenceScope::Unscoped, None, None),
+                async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    registry.register(vm_id, vm_id, Instant::now()).await;
+                }
+            )
             .0
         })
         .await
@@ -6075,6 +6173,7 @@ mod tests {
         let err = await_enrollment(
             &registry,
             "vm-never-enrolls",
+            &PresenceScope::Unscoped,
             Some(Duration::from_millis(1)),
             None,
         )
@@ -6108,6 +6207,7 @@ mod tests {
         let wait = await_enrollment(
             &registry,
             "vm-cancelled-before-enrollment",
+            &PresenceScope::Unscoped,
             Some(Duration::from_secs(30)),
             Some(EnrollmentCancellationWatch {
                 state: &state,

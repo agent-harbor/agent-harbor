@@ -2290,20 +2290,46 @@ pub struct HeartbeatResponse {
 /// (using the optional `vm_id` from the body, or `executor_id` as a
 /// fallback so the row has a label). The response carries the
 /// post-heartbeat presence state.
+///
+/// The row is the caller's organization's executor: presence is keyed by
+/// `(executor_id, org_id)` (an attested executor id is not unique across
+/// organizations), so a multi-tenant heartbeat registers and refreshes the
+/// caller's org's row and can never keep another organization's executor
+/// under the same id alive. A single-user deployment has one organization.
 pub async fn heartbeat(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(executor_id): Path<String>,
     Json(body): Json<HeartbeatRequest>,
 ) -> impl IntoResponse {
     let now = std::time::Instant::now();
     let registry = state.executor_presence.clone();
-    if registry.snapshot(&executor_id).await.is_none() {
+    let scope = crate::executor_presence::PresenceScope::for_request(
+        state.config.deployment_mode,
+        tenant_ctx.org_id().as_str(),
+    );
+    if registry.snapshot_in(&executor_id, &scope).await.is_none() {
         let vm_id = body.vm_id.unwrap_or_else(|| executor_id.clone());
-        registry.register(&executor_id, &vm_id, now).await;
+        match &scope {
+            crate::executor_presence::PresenceScope::Org(org_id) => {
+                registry
+                    .register_in_org(
+                        &executor_id,
+                        org_id,
+                        &vm_id,
+                        crate::executor_presence::EnrollmentProvenance::Unknown,
+                        now,
+                    )
+                    .await;
+            }
+            crate::executor_presence::PresenceScope::Unscoped => {
+                registry.register(&executor_id, &vm_id, now).await;
+            }
+        }
     }
-    let _ = registry.record_heartbeat(&executor_id, now).await;
+    let _ = registry.record_heartbeat_in(&executor_id, &scope, now).await;
     let presence = registry
-        .snapshot(&executor_id)
+        .snapshot_in(&executor_id, &scope)
         .await
         .map(|r| r.state.presence)
         .map(|p| p.as_str().to_string())
@@ -2504,5 +2530,67 @@ mod byo_tests {
                 .revoked_at
                 .is_none()
         );
+    }
+
+    /// Hosted-Tenant-Isolation M6 (Batch 11c): a multi-tenant REST heartbeat
+    /// registers and refreshes the calling organization's own presence row. An
+    /// attested executor id is not unique across organizations, so org A's
+    /// heartbeat under an id org B's executor holds must neither refresh org
+    /// B's row (keeping it alive) nor report org B's presence to org A.
+    #[tokio::test]
+    async fn rest_heartbeat_touches_only_the_callers_org_row() {
+        use crate::executor_presence::{EnrollmentProvenance, PresenceScope};
+        use axum::response::IntoResponse;
+
+        let config = ServerConfig {
+            deployment_mode: crate::config::DeploymentMode::MultiTenant,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config).await.expect("mock deps");
+        let state = deps.into_state();
+        let registry = state.executor_presence.clone();
+        let org_a = "0a0a0a0a-0000-4000-8000-00000000000a";
+        let org_b = "0b0b0b0b-0000-4000-8000-00000000000b";
+        let tenant = |org: &str| {
+            TenantContext::new(ah_local_db::TenantId::new(org.to_string()).expect("uuid org"))
+        };
+        let executor_id = "i-0shared";
+        let start = std::time::Instant::now();
+        registry
+            .register_in_org(
+                executor_id,
+                org_b,
+                executor_id,
+                EnrollmentProvenance::Operator,
+                start,
+            )
+            .await;
+
+        let response = super::heartbeat(
+            Extension(tenant(org_a)),
+            State(state.clone()),
+            Path(executor_id.to_string()),
+            Json(super::HeartbeatRequest::default()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let org_a_row = registry
+            .snapshot_in(executor_id, &PresenceScope::org(org_a))
+            .await
+            .expect("org A's heartbeat registers org A's own row");
+        assert_eq!(org_a_row.org_id.as_deref(), Some(org_a));
+        let org_b_row = registry
+            .snapshot_in(executor_id, &PresenceScope::org(org_b))
+            .await
+            .expect("org B's row survives org A's heartbeat");
+        assert_eq!(org_b_row.org_id.as_deref(), Some(org_b));
+        assert_eq!(
+            org_b_row.state.last_heartbeat, start,
+            "org A's heartbeat must never refresh org B's executor under the same id"
+        );
+        assert_eq!(org_b_row.source, EnrollmentProvenance::Operator);
+        assert_eq!(registry.snapshots_of_executor(executor_id).await.len(), 2);
     }
 }

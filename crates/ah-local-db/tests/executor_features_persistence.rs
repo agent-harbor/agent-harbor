@@ -18,6 +18,11 @@ use ah_local_db::{Database, ExecutorFeaturesStore, PoolConfig};
 use serde_json::json;
 use tempfile::TempDir;
 
+/// The organization every read below names. `replace_features` writes the
+/// unstamped local inventory, which belongs to the one local fleet and so to
+/// every organization-qualified statement.
+const LOCAL_FLEET_ORG: &str = "local-fleet";
+
 /// Open a brand-new on-disk SQLite database in a tempdir.
 ///
 /// Returns the [`Database`] handle alongside the [`TempDir`] so the
@@ -207,7 +212,10 @@ async fn hello_features_replace_prior() {
         .expect("first replace");
 
     // Sanity: A and B v1 present.
-    let initial = store.list_for_executor("executor-1").await.expect("list initial");
+    let initial = store
+        .list_for_executor_of_org("executor-1", LOCAL_FLEET_ORG)
+        .await
+        .expect("list initial");
     assert_eq!(initial.len(), 2);
     assert!(initial.iter().any(|f| f.name.as_str() == "browser.automation"));
     assert!(initial.iter().any(|f| f.name.as_str() == "vm.kvm"));
@@ -233,7 +241,10 @@ async fn hello_features_replace_prior() {
         .await
         .expect("second replace");
 
-    let after = store.list_for_executor("executor-1").await.expect("list after");
+    let after = store
+        .list_for_executor_of_org("executor-1", LOCAL_FLEET_ORG)
+        .await
+        .expect("list after");
     assert_eq!(
         after.len(),
         2,
@@ -301,7 +312,10 @@ async fn list_for_executor_round_trips_features() {
 
     store.replace_features("executor-1", &features).await.expect("replace_features");
 
-    let mut listed = store.list_for_executor("executor-1").await.expect("list_for_executor");
+    let mut listed = store
+        .list_for_executor_of_org("executor-1", LOCAL_FLEET_ORG)
+        .await
+        .expect("list_for_executor");
 
     // Compare as sets (the store sorts by name; the input order was
     // different, so we sort both sides before equality).
@@ -457,7 +471,10 @@ async fn simulated_hello_to_store_persists_features() {
         .expect("replace_features for simulated Hello");
 
     // Round-trip: stored set's hash matches what the executor advertised.
-    let stored = store.list_for_executor("executor-sim").await.expect("list_for_executor");
+    let stored = store
+        .list_for_executor_of_org("executor-sim", LOCAL_FLEET_ORG)
+        .await
+        .expect("list_for_executor");
     assert_eq!(stored.len(), features.len());
     let stored_hash = feature_set_hash(&stored);
     assert_eq!(
@@ -491,13 +508,21 @@ async fn clear_for_executor_removes_all_rows() {
     ];
     store.replace_features("executor-1", &features).await.unwrap();
     assert_eq!(
-        store.list_for_executor("executor-1").await.unwrap().len(),
+        store
+            .list_for_executor_of_org("executor-1", LOCAL_FLEET_ORG)
+            .await
+            .unwrap()
+            .len(),
         2
     );
 
     store.clear_for_executor("executor-1").await.unwrap();
     assert!(
-        store.list_for_executor("executor-1").await.unwrap().is_empty(),
+        store
+            .list_for_executor_of_org("executor-1", LOCAL_FLEET_ORG)
+            .await
+            .unwrap()
+            .is_empty(),
         "clear_for_executor must remove every row for the executor"
     );
 
