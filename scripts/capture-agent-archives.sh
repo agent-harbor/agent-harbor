@@ -103,7 +103,12 @@ grok)
   exit 2
   ;;
 esac
-LOG="$ROOT/tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/${NAME}-requests.jsonl"
+# Where the agreement harness writes its consolidated request log. The name
+# carries a per-run uuid (agreement_diagnostic_paths in
+# session_file_ahr_agreement.rs), so the loop clears this agent's logs before
+# each run and takes the newest one afterwards rather than naming a fixed file.
+LOGDIR="$ROOT/target/test-logs/acp-client-runs-scenario/session-file-agreement"
+LOGGLOB="$LOGDIR/${NAME}-*.requests.jsonl"
 
 # Resolve the version list. With args, capture exactly those (in the given
 # order). Otherwise read the CHRONOLOGICAL in-window order straight from the
@@ -131,7 +136,16 @@ echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS} (change-point mode
 # ---- BUILD ONCE (the rule) -------------------------------------------------
 echo "=== build capture-agent-request-fixtures once ==="
 cargo build -p llm-api-proxy --bin capture-agent-request-fixtures || exit 1
-FIXTURES="$ROOT/target/debug/capture-agent-request-fixtures"
+# Ask cargo where it put the binary. The dev shell points CARGO_TARGET_DIR at a
+# shared cache outside the worktree, and `.cargo/config.toml` can move it too,
+# so a hardcoded "$ROOT/target/debug" silently misses it.
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+FIXTURES="$TARGET_DIR/debug/capture-agent-request-fixtures"
+if [ ! -x "$FIXTURES" ]; then
+  echo "error: capture-agent-request-fixtures not found at $FIXTURES" >&2
+  exit 1
+fi
 echo "=== build acp-client-runs-scenario test binary once ==="
 cargo build --tests -p acp-client-runs-scenario || exit 1
 
@@ -152,7 +166,8 @@ for V in "${VERSIONS[@]}"; do
     fail=1
     continue
   fi
-  rm -f "$LOG"
+  # shellcheck disable=SC2086  # LOGGLOB must stay unquoted: it is a glob.
+  rm -f $LOGGLOB
   # Re-run the PRE-BUILT test binary; only the env var changes -> no rebuild.
   # Keep the output: a failed capture is diagnosed from the agreement run, and
   # discarding it turns every failure into "rc=N" with nowhere to look.
@@ -167,8 +182,10 @@ for V in "${VERSIONS[@]}"; do
     fail=1
     continue
   fi
-  if [ ! -f "$LOG" ]; then
-    echo "!!! [$V] no request log produced"
+  # shellcheck disable=SC2086  # LOGGLOB must stay unquoted: it is a glob.
+  LOG="$(ls -t $LOGGLOB 2>/dev/null | head -1)"
+  if [ -z "$LOG" ] || [ ! -f "$LOG" ]; then
+    echo "!!! [$V] no request log produced under $LOGDIR (run log: $RUNLOG)"
     fail=1
     continue
   fi

@@ -2313,6 +2313,23 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         ),
     ];
 
+    // A capture also has to move the agent's TEMP directory. The harness fakes
+    // HOME and the XDG roots but lets TMPDIR through, and on Linux
+    // scripts/run-test-suite.sh points that at $HOME/.aht-<hash>/run-<pid> —
+    // which opencode (for one) quotes verbatim into its bash tool description
+    // ("Use `<tmp>/opencode` for temporary work"). That lands in the `tools`
+    // array, so it reaches the canonical archive and not just the recorded
+    // prompt. Ordinary runs keep the suite's TMPDIR so their agent scratch
+    // stays where cleanup-test-processes.sh looks for it.
+    if std::env::var_os(CAPTURE_RUN_ENV).is_some() {
+        let capture_tmp = temp_dir.path().join("tmp");
+        std::fs::create_dir_all(&capture_tmp)?;
+        let capture_tmp = capture_tmp.to_string_lossy().to_string();
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            agent_env_overrides.push((key.to_string(), capture_tmp.clone()));
+        }
+    }
+
     // Multi-Version-Agent-Compatibility M4: when the caller pinned a
     // per-version binary (`AH_INSTALLED_*_VERSIONS` matrix), route the
     // agent CLI resolution through `resolve_preferred_binary` inside the

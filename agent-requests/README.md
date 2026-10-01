@@ -52,9 +52,10 @@ Invariants are enforced by `scripts/check-agent-archive-coverage.py`
   adapter captures, OpenCode's `question`-tool history, `gemini-cli/0.40.1`, and
   `qwen/0.14.5`). `cursor` is exempt (client-side tool schema, no wire request).
 
-`scripts/capture-agent-archives.sh` captures on-change: it walks the Nix window
-list order (authoritative; not a naive semver sort) and keeps an archive for a
-version only when its canonical `tools.json` differs from the previous kept one.
+`just capture-agent-archive <agent> [version...]` captures on-change: it walks
+the Nix window list order (authoritative; not a naive semver sort) and keeps an
+archive for a version only when its canonical `tools.json` differs from the
+previous kept one.
 
 ## What a fixture contains
 
@@ -134,10 +135,26 @@ run in CI; a clean tree after running it means every fixture is up to date.
 
 ## Capturing new requests from a live agent (manual / opt-in)
 
-Capturing brand-new requests from a real agent is a manual step and is never run
-in CI. Point a real agent at the scenario mock backend with
-`--strict-tools-validation` and `FORCE_TOOLS_VALIDATION_FAILURE=1` set; the mock
-backend writes the raw request into the recorded corpus above. Then run
-`just capture-agent-request-fixtures` to canonicalize it into a `tools.json`
-fixture here and commit the result if the diff is a genuine tool-definition
-change.
+Capturing brand-new requests from a real agent is a developer step and is never
+run in CI. For every agent the agreement harness drives — opencode, goose,
+gemini, qwen, copilot, amp, grok — it is one command, and it needs no provider
+credentials because the agent talks to the mock backend:
+
+```bash
+just capture-agent-archive <agent> <version>
+```
+
+**Where the capture runs matters.** Agents walk their ancestor directories for
+instruction files and send what they find to the model, so a capture started
+under `$HOME` records the capturing developer's own files into a committed
+fixture — which is what happened to 26 of them
+([`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`](../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md)).
+The recipe roots the agent's workspace outside `$HOME`, and
+`llm_api_proxy::request_recorder` refuses to write a fixture that carries an
+absolute home path or a quoted instruction-file body. If a capture is refused,
+re-run it somewhere the agent cannot reach your files; never hand-edit the
+fixture.
+
+See [`docs/contributors/recording-agent-archives.md`](../docs/contributors/recording-agent-archives.md)
+for the full walkthrough, including the manual fallback for `claude-code` and
+`codex`.
