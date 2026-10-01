@@ -614,117 +614,127 @@ mod tests {
 
     #[test]
     fn equivalence_ignores_framing_but_not_content_or_identity() {
-        let streamed = call(
-            "Write",
-            r#"{"file_path": "a.rs", "content": "x"}"#,
-            ArgumentCarrier::JsonValue,
-        );
-        let compact = call(
-            "Write",
-            r#"{"file_path":"a.rs","content":"x"}"#,
-            ArgumentCarrier::JsonValue,
-        );
-        assert!(streamed.equivalent(&compact));
+        crate::test_log::run_logged(
+            "equivalence_ignores_framing_but_not_content_or_identity",
+            |_log| {
+                let streamed = call(
+                    "Write",
+                    r#"{"file_path": "a.rs", "content": "x"}"#,
+                    ArgumentCarrier::JsonValue,
+                );
+                let compact = call(
+                    "Write",
+                    r#"{"file_path":"a.rs","content":"x"}"#,
+                    ArgumentCarrier::JsonValue,
+                );
+                assert!(streamed.equivalent(&compact));
 
-        let other_value = call(
-            "Write",
-            r#"{"file_path":"b.rs","content":"x"}"#,
-            ArgumentCarrier::JsonValue,
-        );
-        let other_name = call(
-            "Edit",
-            r#"{"file_path":"a.rs","content":"x"}"#,
-            ArgumentCarrier::JsonValue,
-        );
-        let mut other_call = compact.clone();
-        other_call.identity.call_id = Some("toolu_2".to_owned());
-        let mut other_format = compact.clone();
-        other_format.format = WireFormat::GeminiGenerateContent;
-        for different in [&other_value, &other_name, &other_call, &other_format] {
-            assert!(!compact.equivalent(different));
-        }
+                let other_value = call(
+                    "Write",
+                    r#"{"file_path":"b.rs","content":"x"}"#,
+                    ArgumentCarrier::JsonValue,
+                );
+                let other_name = call(
+                    "Edit",
+                    r#"{"file_path":"a.rs","content":"x"}"#,
+                    ArgumentCarrier::JsonValue,
+                );
+                let mut other_call = compact.clone();
+                other_call.identity.call_id = Some("toolu_2".to_owned());
+                let mut other_format = compact.clone();
+                other_format.format = WireFormat::GeminiGenerateContent;
+                for different in [&other_value, &other_name, &other_call, &other_format] {
+                    assert!(!compact.equivalent(different));
+                }
 
-        // Malformed arguments compare by exact text.
-        let broken = call(
-            "Write",
-            r#"{"file_path": "a.rs""#,
-            ArgumentCarrier::JsonValue,
-        );
-        let broken_compact = call(
-            "Write",
-            r#"{"file_path":"a.rs""#,
-            ArgumentCarrier::JsonValue,
-        );
-        assert!(broken.equivalent(&broken.clone()));
-        assert!(!broken.equivalent(&broken_compact));
-        assert!(!broken.equivalent(&compact));
+                // Malformed arguments compare by exact text.
+                let broken = call(
+                    "Write",
+                    r#"{"file_path": "a.rs""#,
+                    ArgumentCarrier::JsonValue,
+                );
+                let broken_compact = call(
+                    "Write",
+                    r#"{"file_path":"a.rs""#,
+                    ArgumentCarrier::JsonValue,
+                );
+                assert!(broken.equivalent(&broken.clone()));
+                assert!(!broken.equivalent(&broken_compact));
+                assert!(!broken.equivalent(&compact));
 
-        // Free-form and text bodies.
-        let freeform = |text: &str| ToolInput::Freeform {
-            text: text.to_owned(),
-        };
-        assert!(freeform("patch").equivalent(&freeform("patch")));
-        assert!(!freeform("patch").equivalent(&freeform("other")));
-        let json = ToolInput::Json(JsonArguments::new(
-            "{}".to_owned(),
-            ArgumentCarrier::JsonString,
-        ));
-        assert!(!freeform("{}").equivalent(&json));
-        assert!(!json.equivalent(&freeform("{}")));
-        let text = |t: &str| {
-            ItemBody::Text(TextItem {
-                channel: TextChannel::Output,
-                text: t.to_owned(),
-            })
-        };
-        assert!(text("a").equivalent(&text("a")));
-        assert!(!text("a").equivalent(&text("b")));
-        assert!(!text("a").equivalent(&compact.body));
-        assert!(!compact.body.equivalent(&text("a")));
+                // Free-form and text bodies.
+                let freeform = |text: &str| ToolInput::Freeform {
+                    text: text.to_owned(),
+                };
+                assert!(freeform("patch").equivalent(&freeform("patch")));
+                assert!(!freeform("patch").equivalent(&freeform("other")));
+                let json = ToolInput::Json(JsonArguments::new(
+                    "{}".to_owned(),
+                    ArgumentCarrier::JsonString,
+                ));
+                assert!(!freeform("{}").equivalent(&json));
+                assert!(!json.equivalent(&freeform("{}")));
+                let text = |t: &str| {
+                    ItemBody::Text(TextItem {
+                        channel: TextChannel::Output,
+                        text: t.to_owned(),
+                    })
+                };
+                assert!(text("a").equivalent(&text("a")));
+                assert!(!text("a").equivalent(&text("b")));
+                assert!(!text("a").equivalent(&compact.body));
+                assert!(!compact.body.equivalent(&text("a")));
+            },
+        );
     }
 
     #[test]
     fn file_write_candidates_match_name_and_both_pointers() {
-        let shapes = FileWriteShape::builtin_agent_shapes();
-        let opencode = call(
-            "write",
-            r#"{"filePath":"a.rs","content":"x"}"#,
-            ArgumentCarrier::JsonString,
+        crate::test_log::run_logged(
+            "file_write_candidates_match_name_and_both_pointers",
+            |_log| {
+                let shapes = FileWriteShape::builtin_agent_shapes();
+                let opencode = call(
+                    "write",
+                    r#"{"filePath":"a.rs","content":"x"}"#,
+                    ArgumentCarrier::JsonString,
+                );
+                let candidate = opencode.file_write_candidate(&shapes).expect("OpenCode write");
+                assert_eq!(
+                    (candidate.path.as_str(), candidate.content.as_str()),
+                    ("a.rs", "x")
+                );
+                assert_eq!(candidate.path_pointer, "/filePath");
+                assert_eq!(candidate.call_id.as_deref(), Some("toolu_1"));
+                let grok = call(
+                    "write",
+                    r#"{"file_path":"b.rs","content":"y"}"#,
+                    ArgumentCarrier::JsonString,
+                );
+                assert_eq!(
+                    grok.file_write_candidate(&shapes).map(|c| c.path),
+                    Some("b.rs".to_owned())
+                );
+                // Same argument names on a tool that is not a whole-file write.
+                let shell = call(
+                    "shell",
+                    r#"{"file_path":"a.rs","content":"x"}"#,
+                    ArgumentCarrier::JsonString,
+                );
+                assert!(shell.file_write_candidate(&shapes).is_none());
+                // Missing content, non-string content, and malformed arguments.
+                for args in [
+                    r#"{"file_path":"a.rs"}"#,
+                    r#"{"file_path":"a.rs","content":1}"#,
+                    r#"{"file_path":"#,
+                ] {
+                    assert!(
+                        call("Write", args, ArgumentCarrier::JsonValue)
+                            .file_write_candidate(&shapes)
+                            .is_none()
+                    );
+                }
+            },
         );
-        let candidate = opencode.file_write_candidate(&shapes).expect("OpenCode write");
-        assert_eq!(
-            (candidate.path.as_str(), candidate.content.as_str()),
-            ("a.rs", "x")
-        );
-        assert_eq!(candidate.path_pointer, "/filePath");
-        assert_eq!(candidate.call_id.as_deref(), Some("toolu_1"));
-        let grok = call(
-            "write",
-            r#"{"file_path":"b.rs","content":"y"}"#,
-            ArgumentCarrier::JsonString,
-        );
-        assert_eq!(
-            grok.file_write_candidate(&shapes).map(|c| c.path),
-            Some("b.rs".to_owned())
-        );
-        // Same argument names on a tool that is not a whole-file write.
-        let shell = call(
-            "shell",
-            r#"{"file_path":"a.rs","content":"x"}"#,
-            ArgumentCarrier::JsonString,
-        );
-        assert!(shell.file_write_candidate(&shapes).is_none());
-        // Missing content, non-string content, and malformed arguments.
-        for args in [
-            r#"{"file_path":"a.rs"}"#,
-            r#"{"file_path":"a.rs","content":1}"#,
-            r#"{"file_path":"#,
-        ] {
-            assert!(
-                call("Write", args, ArgumentCarrier::JsonValue)
-                    .file_write_candidate(&shapes)
-                    .is_none()
-            );
-        }
     }
 }

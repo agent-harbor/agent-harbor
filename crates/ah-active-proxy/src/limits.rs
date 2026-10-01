@@ -217,42 +217,55 @@ mod tests {
 
     #[test]
     fn json_shape_meter_counts_tokens_independently_of_fragmentation() {
-        let text = r#"{"command": ["bash", "-lc", "echo \"a,b\" [x]"], "n": -12.5e3, "ok": true}"#;
-        let whole = meter_split(text, 0, 64, 1_000).expect("within limits");
-        // { "command" : [ "bash" , "-lc" , "echo…" ] , "n" : -12.5e3 , "ok" : true }
-        assert_eq!(whole, 19);
-        for split in 0..=text.len() {
-            assert_eq!(
-                meter_split(text, split, 64, 1_000),
-                Ok(whole),
-                "split {split}"
-            );
-        }
+        crate::test_log::run_logged(
+            "json_shape_meter_counts_tokens_independently_of_fragmentation",
+            |_log| {
+                let text =
+                    r#"{"command": ["bash", "-lc", "echo \"a,b\" [x]"], "n": -12.5e3, "ok": true}"#;
+                let whole = meter_split(text, 0, 64, 1_000).expect("within limits");
+                // { "command" : [ "bash" , "-lc" , "echo…" ] , "n" : -12.5e3 , "ok" : true }
+                assert_eq!(whole, 19);
+                for split in 0..=text.len() {
+                    assert_eq!(
+                        meter_split(text, split, 64, 1_000),
+                        Ok(whole),
+                        "split {split}"
+                    );
+                }
+            },
+        );
     }
 
     #[test]
     fn json_shape_meter_reports_first_violation_value() {
-        let deep = "[[[[[1]]]]]";
-        for split in 0..=deep.len() {
-            assert_eq!(
-                meter_split(deep, split, 4, 1_000),
-                Err(LimitViolation::new(LimitKind::JsonDepth, 4, 5)),
-                "split {split}"
-            );
-        }
-        let many = "[1,2,3,4,5]";
-        for split in 0..=many.len() {
-            assert_eq!(
-                meter_split(many, split, 8, 6),
-                Err(LimitViolation::new(LimitKind::JsonTokens, 6, 7)),
-                "split {split}"
-            );
-        }
+        crate::test_log::run_logged("json_shape_meter_reports_first_violation_value", |_log| {
+            let deep = "[[[[[1]]]]]";
+            for split in 0..=deep.len() {
+                assert_eq!(
+                    meter_split(deep, split, 4, 1_000),
+                    Err(LimitViolation::new(LimitKind::JsonDepth, 4, 5)),
+                    "split {split}"
+                );
+            }
+            let many = "[1,2,3,4,5]";
+            for split in 0..=many.len() {
+                assert_eq!(
+                    meter_split(many, split, 8, 6),
+                    Err(LimitViolation::new(LimitKind::JsonTokens, 6, 7)),
+                    "split {split}"
+                );
+            }
+        });
     }
 
     #[test]
     fn json_shape_meter_ignores_structure_inside_strings() {
-        let text = r#""{[{[\"]}]}""#;
-        assert_eq!(meter_split(text, 5, 1, 1), Ok(1));
+        crate::test_log::run_logged(
+            "json_shape_meter_ignores_structure_inside_strings",
+            |_log| {
+                let text = r#""{[{[\"]}]}""#;
+                assert_eq!(meter_split(text, 5, 1, 1), Ok(1));
+            },
+        );
     }
 }

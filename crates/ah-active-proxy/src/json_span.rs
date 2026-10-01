@@ -48,12 +48,14 @@ mod tests {
 
     #[test]
     fn value_span_returns_exact_source_bytes() {
-        let doc = "{\n  \"a\": [1, {\"b/c\": { \"x\" : \"y\" }}],\n  \"z\": null\n}";
-        assert_eq!(value_text(doc, ""), Some(doc));
-        assert_eq!(value_text(doc, "/a/1/b~1c"), Some("{ \"x\" : \"y\" }"));
-        assert_eq!(value_text(doc, "/a/0"), Some("1"));
-        assert_eq!(value_text(doc, "/z"), Some("null"));
-        assert_eq!(value_text(doc, "/missing"), None);
-        assert_eq!(value_text(doc, "/a/9"), None);
+        crate::test_log::run_logged("value_span_returns_exact_source_bytes", |_log| {
+            let doc = "{\n  \"a\": [1, {\"b/c\": { \"x\" : \"y\" }}],\n  \"z\": null\n}";
+            assert_eq!(value_text(doc, ""), Some(doc));
+            assert_eq!(value_text(doc, "/a/1/b~1c"), Some("{ \"x\" : \"y\" }"));
+            assert_eq!(value_text(doc, "/a/0"), Some("1"));
+            assert_eq!(value_text(doc, "/z"), Some("null"));
+            assert_eq!(value_text(doc, "/missing"), None);
+            assert_eq!(value_text(doc, "/a/9"), None);
+        });
     }
 }

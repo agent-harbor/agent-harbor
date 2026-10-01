@@ -34,6 +34,8 @@ mod json_span;
 mod limits;
 mod release;
 mod sse;
+#[cfg(test)]
+mod test_log;
 mod wire;
 
 pub use assembler::{ItemAssembler, ItemSelection};

@@ -229,92 +229,112 @@ mod tests {
 
     #[test]
     fn sse_framer_handles_every_line_terminator_and_split_point() {
-        let input: &[u8] = b"\xEF\xBB\xBFevent: a\r\ndata: 1\r\ndata:2\r\n\r\n: comment\n\ndata: x\r\rid: 7\ndata\n\ntail";
-        let (whole, residual) = frame_all(input, &[]);
-        assert_eq!(whole.len(), 4);
-        assert_eq!(whole[0].event.as_deref(), Some("a"));
-        assert_eq!(whole[0].data.as_deref(), Some(&b"1\n2"[..]));
-        assert_eq!(whole[1].data, None);
-        assert_eq!(whole[2].data.as_deref(), Some(&b"x"[..]));
-        assert_eq!(whole[3].data.as_deref(), Some(&b""[..]));
-        assert_eq!(
-            residual,
-            Some(Residual {
-                start: input.len() as u64 - 4,
-                bytes: b"tail".to_vec()
-            })
-        );
-        let mut rebuilt: Vec<u8> = whole.iter().flat_map(|e| e.raw.clone()).collect();
-        rebuilt.extend_from_slice(b"tail");
-        assert_eq!(rebuilt, input);
-        for a in 0..=input.len() {
-            for b in a..=input.len() {
+        crate::test_log::run_logged(
+            "sse_framer_handles_every_line_terminator_and_split_point",
+            |_log| {
+                let input: &[u8] = b"\xEF\xBB\xBFevent: a\r\ndata: 1\r\ndata:2\r\n\r\n: comment\n\ndata: x\r\rid: 7\ndata\n\ntail";
+                let (whole, residual) = frame_all(input, &[]);
+                assert_eq!(whole.len(), 4);
+                assert_eq!(whole[0].event.as_deref(), Some("a"));
+                assert_eq!(whole[0].data.as_deref(), Some(&b"1\n2"[..]));
+                assert_eq!(whole[1].data, None);
+                assert_eq!(whole[2].data.as_deref(), Some(&b"x"[..]));
+                assert_eq!(whole[3].data.as_deref(), Some(&b""[..]));
                 assert_eq!(
-                    frame_all(input, &[a, b]),
-                    (whole.clone(), residual.clone()),
-                    "cuts {a},{b}"
+                    residual,
+                    Some(Residual {
+                        start: input.len() as u64 - 4,
+                        bytes: b"tail".to_vec()
+                    })
                 );
-            }
-        }
+                let mut rebuilt: Vec<u8> = whole.iter().flat_map(|e| e.raw.clone()).collect();
+                rebuilt.extend_from_slice(b"tail");
+                assert_eq!(rebuilt, input);
+                for a in 0..=input.len() {
+                    for b in a..=input.len() {
+                        assert_eq!(
+                            frame_all(input, &[a, b]),
+                            (whole.clone(), residual.clone()),
+                            "cuts {a},{b}"
+                        );
+                    }
+                }
+            },
+        );
     }
 
     #[test]
     fn sse_framer_frame_limit_is_an_exclusive_bound_on_buffered_bytes() {
-        // A block of exactly the limit whose final CR is still undecided is
-        // buffered, not rejected.
-        let mut framer = SseFramer::new(9);
-        let (events, overflow) = framer.push(b"data: x\r\r");
-        assert_eq!((events.len(), overflow), (0, None));
-        let (events, overflow) = framer.push(b"data: y\r\r");
-        assert_eq!((events.len(), overflow), (1, None));
-        let (events, overflow, residual) = framer.finish();
-        assert_eq!((events.len(), overflow, residual), (1, None, None));
-        // An unterminated block over the limit is rejected immediately.
-        let mut framer = SseFramer::new(4);
-        let (events, overflow) = framer.push(b"data: xxxxxxxx");
-        assert!(events.is_empty());
-        assert_eq!(
-            overflow.map(|o| (o.offset, o.violation.observed)),
-            Some((4, 5))
+        crate::test_log::run_logged(
+            "sse_framer_frame_limit_is_an_exclusive_bound_on_buffered_bytes",
+            |_log| {
+                // A block of exactly the limit whose final CR is still undecided is
+                // buffered, not rejected.
+                let mut framer = SseFramer::new(9);
+                let (events, overflow) = framer.push(b"data: x\r\r");
+                assert_eq!((events.len(), overflow), (0, None));
+                let (events, overflow) = framer.push(b"data: y\r\r");
+                assert_eq!((events.len(), overflow), (1, None));
+                let (events, overflow, residual) = framer.finish();
+                assert_eq!((events.len(), overflow, residual), (1, None, None));
+                // An unterminated block over the limit is rejected immediately.
+                let mut framer = SseFramer::new(4);
+                let (events, overflow) = framer.push(b"data: xxxxxxxx");
+                assert!(events.is_empty());
+                assert_eq!(
+                    overflow.map(|o| (o.offset, o.violation.observed)),
+                    Some((4, 5))
+                );
+            },
         );
     }
 
     #[test]
     fn sse_framer_offsets_continue_after_a_residual_is_taken() {
-        let mut framer = SseFramer::new(1 << 20);
-        let (events, _) = framer.push(b"data: a\n\npart");
-        assert_eq!(events.len(), 1);
-        let residual = framer.take_residual().expect("unterminated block");
-        assert_eq!(
-            (residual.start, residual.bytes.as_slice()),
-            (9, &b"part"[..])
+        crate::test_log::run_logged(
+            "sse_framer_offsets_continue_after_a_residual_is_taken",
+            |_log| {
+                let mut framer = SseFramer::new(1 << 20);
+                let (events, _) = framer.push(b"data: a\n\npart");
+                assert_eq!(events.len(), 1);
+                let residual = framer.take_residual().expect("unterminated block");
+                assert_eq!(
+                    (residual.start, residual.bytes.as_slice()),
+                    (9, &b"part"[..])
+                );
+                assert_eq!(framer.take_residual(), None);
+                let (events, _) = framer.push(b"data: b\n\n");
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].start, 13);
+                assert_eq!(events[0].data.as_deref(), Some(&b"b"[..]));
+            },
         );
-        assert_eq!(framer.take_residual(), None);
-        let (events, _) = framer.push(b"data: b\n\n");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].start, 13);
-        assert_eq!(events[0].data.as_deref(), Some(&b"b"[..]));
     }
 
     #[test]
     fn sse_framer_reports_overflow_at_a_fragmentation_independent_offset() {
-        let input = b"data: ok\n\ndata: 0123456789abcdef\n\n";
-        let mut whole = SseFramer::new(12);
-        let (events, overflow) = whole.push(input);
-        assert_eq!(events.len(), 1);
-        let overflow = overflow.expect("second block exceeds 12 bytes");
-        assert_eq!(overflow.offset, 10 + 12);
-        assert_eq!(overflow.violation.observed, 13);
-        for cut in 0..=input.len() {
-            let mut framer = SseFramer::new(12);
-            let (mut events, mut seen) = framer.push(&input[..cut]);
-            if seen.is_none() {
-                let (more, overflow) = framer.push(&input[cut..]);
-                events.extend(more);
-                seen = overflow;
-            }
-            assert_eq!(events.len(), 1, "cut {cut}");
-            assert_eq!(seen, Some(overflow), "cut {cut}");
-        }
+        crate::test_log::run_logged(
+            "sse_framer_reports_overflow_at_a_fragmentation_independent_offset",
+            |_log| {
+                let input = b"data: ok\n\ndata: 0123456789abcdef\n\n";
+                let mut whole = SseFramer::new(12);
+                let (events, overflow) = whole.push(input);
+                assert_eq!(events.len(), 1);
+                let overflow = overflow.expect("second block exceeds 12 bytes");
+                assert_eq!(overflow.offset, 10 + 12);
+                assert_eq!(overflow.violation.observed, 13);
+                for cut in 0..=input.len() {
+                    let mut framer = SseFramer::new(12);
+                    let (mut events, mut seen) = framer.push(&input[..cut]);
+                    if seen.is_none() {
+                        let (more, overflow) = framer.push(&input[cut..]);
+                        events.extend(more);
+                        seen = overflow;
+                    }
+                    assert_eq!(events.len(), 1, "cut {cut}");
+                    assert_eq!(seen, Some(overflow), "cut {cut}");
+                }
+            },
+        );
     }
 }
