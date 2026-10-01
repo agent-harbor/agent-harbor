@@ -77,6 +77,69 @@ const SESSION_FILE_AGREEMENT_TIMEOUT_HEADROOM: Duration = Duration::from_secs(12
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Set by the archive-capture driver (`just capture-agent-archive` /
+/// `scripts/capture-agent-archives.sh`) to mark a run whose recorded request
+/// becomes a COMMITTED fixture.
+const CAPTURE_RUN_ENV: &str = "AH_AGENT_ARCHIVE_CAPTURE";
+
+/// This run's scratch tree, rooted so the capture cannot record personal files.
+///
+/// Agents discover instruction files by walking their ancestor directories and
+/// send what they find to the model — correct agent behavior. On Linux
+/// `scripts/run-test-suite.sh` roots `AH_TEST_TMPDIR` (and therefore `TMPDIR`)
+/// at `$HOME/.aht-<hash>/run-<pid>`, so that walk runs straight through the
+/// developer's home directory. A capture turns whatever the agent sent into a
+/// committed fixture, which is how 26 of them came to carry the capturing
+/// developer's `~/.claude/CLAUDE.md` — see
+/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`.
+///
+/// A capture run therefore roots its scratch tree outside `$HOME`, where no
+/// personal instruction file can be an ancestor. An ORDINARY run keeps the
+/// suite's shared root: it writes no committed artifact, and
+/// `scripts/cleanup-test-processes.sh` finds its strays by matching
+/// `/.aht-<hash>/run-` in process arguments, which only works while the tree
+/// stays where the wrapper put it.
+fn agreement_scratch_dir() -> Result<tempfile::TempDir> {
+    if std::env::var_os(CAPTURE_RUN_ENV).is_none() {
+        return Ok(tempfile::tempdir()?);
+    }
+
+    let base = capture_scratch_base();
+    std::fs::create_dir_all(&base)
+        .with_context(|| format!("create capture scratch base {}", base.display()))?;
+    let dir = tempfile::Builder::new()
+        .prefix("ah-capture-")
+        .tempdir_in(&base)
+        .with_context(|| format!("create capture scratch dir under {}", base.display()))?;
+    tracing::info!(
+        "{CAPTURE_RUN_ENV} set: rooting the agent workspace at {} so no personal \
+         instruction file is an ancestor",
+        dir.path().display(),
+    );
+    Ok(dir)
+}
+
+/// A scratch base with no user home directory above it.
+///
+/// `/var/tmp` rather than `/tmp`: it is disk-backed where `/tmp` is commonly a
+/// tmpfs sized for a fraction of RAM, and it is short, which matters because
+/// the suite binds unix sockets roughly 66 bytes below this base and Linux
+/// stops at 108 (`sockaddr_un`). The override exists for hosts where
+/// `/var/tmp` is unwritable or too small.
+fn capture_scratch_base() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("AH_AGENT_ARCHIVE_CAPTURE_BASE") {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\ah-capture")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/var/tmp/ah-capture")
+    }
+}
+
 /// Initialize tracing (idempotent).
 fn init_tracing() {
     let _ = FmtSubscriber::builder()
@@ -2139,7 +2202,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     let scenario_path = scenarios_dir().join(config.scenario);
     require_agreement_scenario(&scenario_path)?;
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = agreement_scratch_dir()?;
     let ah_binary = ah_core::agent_executor::ah_full_path()
         .map(PathBuf::from)
         .map_err(anyhow::Error::msg)

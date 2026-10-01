@@ -1833,6 +1833,28 @@ record-agent-archive tool version:
         --out "{{root-dir}}/agent-requests" \
         --agent "{{tool}}" --version "{{version}}"
 
+# Multi-Version-Agent-Compatibility M5: CAPTURE the recorded request bodies a
+# `record-agent-archive` replay needs, by driving the real per-version agent
+# binaries through the session_file_ahr_agreement harness against the mock LLM
+# backend. No provider credentials: the agent talks to the mock, which is what
+# makes this reproducible for every agent the harness supports (opencode,
+# goose, gemini, qwen, copilot, amp, grok).
+#
+# With no versions, captures every in-window version the Nix matrix builds for
+# this platform, then runs the change-point projection over the whole window.
+#
+# Routed through run-test-suite.sh — NOT bare cargo. The capture runs the full
+# agreement suite per version, so it needs the per-worktree tmux socket and the
+# cgroup cap exactly as much as any other test run; the script refuses to start
+# otherwise. The wrapper also makes the capture mark itself
+# (AH_AGENT_ARCHIVE_CAPTURE), which is what roots the agent workspace outside
+# $HOME so the recording cannot pick up personal instruction files — see
+# docs/contributors/recording-agent-archives.md.
+[doc('Capture recorded request bodies for an agent: just capture-agent-archive <agent> [version...]')]
+capture-agent-archive agent *versions: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" \
+        "{{root-dir}}/scripts/capture-agent-archives.sh" {{agent}} {{versions}}
+
 # ── Windows Sandbox Test Targets ──────────────────────────────────────
 # These targets exercise the Windows sandbox stack specifically.
 # They can run on any Windows dev machine — no admin/elevation required.
