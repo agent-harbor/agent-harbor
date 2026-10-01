@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-09-24
 ---
 
-<!-- cspell:words GARM GOSTI JIT pgid starttime -->
+<!-- cspell:words GARM GOSTI JIT pgid starttime ahcap ahsrv JJZCI -->
 
 # Direct (no-agent) Sandbox Launch — REST API
 
