@@ -420,61 +420,81 @@
       status: pending
       file: crates/ah-cli/tests/review_outcome_truthfulness.rs
 
-** M8: An empty session in a branch, driven by `ah session prompt`
+** M8: `ah claude` / `ah session new` start empty in an existing branch
    :PROPERTIES:
    :status: planned
-   :complexity: large
+   :complexity: medium
    :END:
 
 *** Goal
-    Let an agent create a branch, start a session inside it with *no initial
-    prompt*, and drive that session forward in steps — the shape a person already
-    gets by launching =claude= or =codex= bare in a checkout, and the shape an agent
-    cannot get at all today.
+    Let an agent create a branch, start an agent inside it with *no initial prompt*,
+    and drive that session forward in steps — the shape a person already gets by
+    launching =claude= or =codex= bare in a checkout, and the shape an agent cannot
+    get at all today.
 
-    The pieces exist and do not join up. =ah branch create= provisions an isolated
-    workspace (=--working-copy=, =--fs-snapshots=, =--task-id=). =ah session prompt=
-    drives a session. The role prompt registry exists
-    (=ah-lib/roles/{auditor,implementation,planning,research,reviewer,supervisor}=,
-    keyed =[prompts.roles.*]= in =specs/Configuration.md=). What is missing is the
-    middle: *no launching command accepts an existing branch*, and =ah task= refuses
-    to start without work — "Non-interactive mode requires =--prompt= or
-    =--prompt-file=" (=crates/ah-cli/src/task.rs:1369=), with an empty prompt
-    aborting outright (=:1380=).
+    The launching surface already exists and is the one to extend, rather than a new
+    verb. The per-agent launchers =ah claude=, =ah codex=, =ah gemini=, =ah goose=,
+    =ah copilot=, =ah amp= and =ah cursor= are all generated from a single
+    =define_agent_launcher!= macro (=crates/ah-cli/src/agent_launchers.rs:1535=), so
+    the capability lands once for all of them. =ah session new= is the
+    agent-agnostic entry point, resolving which agent to run from the =default-agents=
+    configuration (=specs/Configuration.md:518=), with =--agent TYPE[@VERSION]=
+    overriding it.
 
-    So an agent's only way in is to decide the whole task up front, which is the
-    opposite of how an agent works: it wants a workspace, then a conversation.
+    What is missing is narrower than it looks. The macro's prompt argument is
+    already =Option<String>=, documented "optional in interactive mode, *required
+    with --non-interactive*" — so the *human* path already starts empty and the
+    *agent* path is the gap. Alongside it: no launcher accepts an existing branch
+    from =ah branch create=, there is no =--role=, and =ah session new= does not
+    exist. =ah task= is not the answer: it refuses to start without work
+    (=crates/ah-cli/src/task.rs:1369=, with an empty prompt aborting at =:1380=),
+    which forces an agent to decide the whole task up front — the opposite of how an
+    agent works, since it wants a workspace first and a conversation second.
 
 *** Deliverables
-    - [ ] A launching command accepts an existing branch created by =ah branch
-      create=, rather than only provisioning its own
-    - [ ] A session may start with *no prompt*. The session is live, has an id, and
-      waits. This is a supported state, not an error path
-    - [ ] =--role <name>= selects the system prompt from the existing registry, so an
-      empty session is still a *configured* session. An unknown role fails with the
-      list of known roles rather than silently running unconfigured
-    - [ ] The two callers diverge on *one* decision, resolved by the shared helper
-      from M4: a person gets an interactive TUI attached to the session; an agent
-      gets the session id printed and the process returns
-    - [ ] =ah session prompt <id> "…"= drives an empty session as it drives any other,
-      with no special case for "was started without a prompt"
-    - [ ] Documented in =specs/CLI.md= and the role registry's own documentation, and
-      exercised by the skill in =ah-lib/skills/= so the documented flow is the tested
-      flow
+    - [ ] The launcher macro accepts =--branch <id>=, attaching to a branch created
+      by =ah branch create= instead of only provisioning its own. One change, every
+      per-agent launcher
+    - [ ] A non-interactive launch may omit the prompt. The session is live, has an
+      id, and waits. This is a supported state, not an error path
+    - [ ] =--role <name>= selects the system prompt from the existing registry
+      (=ah-lib/roles/=, =[prompts.roles.*]=). An unknown role fails listing the known
+      roles rather than silently running unconfigured
+    - [ ] =ah session new= exists as the agent-agnostic launcher, resolving the agent
+      from =default-agents= and sharing the launcher macro's flags so the two forms
+      cannot drift apart
+    - [ ] The person-versus-agent split is the *one* decision the shared detach
+      helper from M4 owns: a person gets an interactive TUI, an agent gets the
+      session id printed and the process returns
+    - [ ] =ah session prompt <id> "…"= drives a session started empty exactly as it
+      drives any other, with no special case for how the session began
+    - [ ] Documented in =specs/CLI.md= and matched against
+      =ah-lib/skills/Agentic-Development-With-Agent-Harbor.md=, whose core loop is
+      written against this surface, so the documented flow is the tested flow
 
 *** Verification
-    - test_name: test_a_session_starts_empty_in_an_existing_branch_and_waits
-      description: A session created against a branch from `ah branch create` with no prompt is live, has an id, and has run no turn. Fails if an empty start is rejected, which is today's behaviour and the reason an agent must decide the whole task up front
+    - test_name: test_a_non_interactive_launch_may_start_empty_in_an_existing_branch
+      description: `ah claude --branch <id>` with no prompt and --non-interactive yields a live session with an id that has run no turn. Fails if an empty start is still rejected, which is today's behaviour and the reason an agent must decide the whole task up front
+      status: pending
+      file: crates/ah-cli/tests/empty_session_in_branch.rs
+
+    - test_name: test_every_per_agent_launcher_accepts_branch_and_role
+      description: Each launcher generated by define_agent_launcher! accepts --branch and --role, asserted over the generated set rather than one command. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
+      status: pending
+      file: crates/ah-cli/tests/empty_session_in_branch.rs
+
+    - test_name: test_session_new_resolves_the_agent_from_configuration
+      description: `ah session new` runs the agent named by default-agents, and --agent overrides it. Fails if the agent-agnostic entry point hard-codes a choice the configuration is supposed to own
       status: pending
       file: crates/ah-cli/tests/empty_session_in_branch.rs
 
     - test_name: test_an_agent_caller_gets_an_id_and_a_person_gets_a_tui
-      description: With IN_AGENT_SHELL set the command prints the session id and exits; without it a TUI is attached. Fails if the two callers diverge anywhere but the one decision the shared detach helper owns
+      description: With IN_AGENT_SHELL set the launch prints the session id and exits; without it a TUI is attached. Fails if the two callers diverge anywhere but the single decision the shared detach helper owns
       status: pending
       file: crates/ah-cli/tests/empty_session_in_branch.rs
 
     - test_name: test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly
-      description: `--role reviewer` applies that registry entry; `--role nonsense` fails naming the known roles. Fails if an unknown role silently yields an unconfigured session, which is indistinguishable from a working one until its output is wrong
+      description: --role reviewer applies that registry entry; --role nonsense fails naming the known roles. Fails if an unknown role silently yields an unconfigured session, which is indistinguishable from a working one until its output is wrong
       status: pending
       file: crates/ah-cli/tests/empty_session_in_branch.rs
 
