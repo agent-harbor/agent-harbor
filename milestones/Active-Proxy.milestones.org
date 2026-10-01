@@ -4,8 +4,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite.
-  :last_updated: 2026-09-30
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 is in_progress: slice M2a (crates/ah-active-proxy: logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits) passed independent review on 2026-10-01 except for one review finding, a fail-open identifier defect (M2 Outstanding Tasks) whose fix awaits approval; M2b (CorrectionPlugin, item transactions, lossless fast path) and M2c (HTTP/2, WebSocket, cancellation propagation) follow.
+  :last_updated: 2026-10-01
   :current_milestone: M0
   :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
   :END:
@@ -8907,13 +8907,13 @@
 
 ** M2: Provider-neutral logical-item transaction seam
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :complexity: large
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Define provider-neutral immutable logical item types for tool calls,
+    - [X] Define provider-neutral immutable logical item types for tool calls,
       text, file-write candidates, lifecycle events, identifiers, and usage,
       retaining raw-frame correlation for lossless unchanged pass-through.
     - [ ] Define the internal asynchronous =CorrectionPlugin= interface and one
@@ -8937,16 +8937,299 @@
 *** Verification
     - test_name: test_logical_item_assembler_handles_arbitrary_fragmentation
       description: Equivalent tool calls split across arbitrary JSON, SSE, HTTP/2, and WebSocket boundaries assemble into the same immutable logical item.
-      status: pending
+      file: crates/ah-active-proxy/tests/logical_item_assembly.rs
+      status: passed 2026-10-01 for the JSON and SSE halves (M2a); 12 bodies (all 4 formats, JSON and SSE) under 17,780 partitions with identical events; JSON and SSE items of each format are equivalent; the HTTP/2 DATA-frame and WebSocket-message halves are M2c and are not yet covered
     - test_name: test_parallel_tool_items_are_buffered_independently
       description: Interleaved parallel tool calls do not mix identifiers, arguments, terminal events, or cancellation state.
-      status: pending
+      file: crates/ah-active-proxy/tests/logical_item_assembly.rs
+      status: passed 2026-10-01 (M2a); independent review re-ran the package: 31/31 passed, 0 skipped (just test-rust-package-focused); one review finding, a call reusing an opaque item's routing key escaping buffering, is open under Outstanding Tasks
     - test_name: test_unchanged_item_uses_lossless_fast_path
       description: An unchanged known or unknown item preserves raw bytes or frames when possible and never drops an unknown event.
       status: pending
     - test_name: test_item_limit_never_corrects_truncated_input
       description: Size, nesting, open-item, token, and duration limits produce typed failures without passing a partial item to a rule.
-      status: pending
+      file: crates/ah-active-proxy/tests/logical_item_assembly.rs
+      status: passed 2026-10-01 (M2a); independent review re-ran the package: 31/31 passed, 0 skipped; no rule host exists before M2b, so "never passed to a rule" is asserted at the assembler boundary (a failed or truncated item is never emitted as ItemCompleted)
+
+*** Implementation Details — M2a logical items and JSON/SSE assembler, 2026-10-01
+    - Slicing. M2 is delivered in three slices. *M2a* (this note) delivers the
+      provider-neutral item types, the item-scoped assembler for non-streaming
+      JSON and SSE bodies, independent keying of parallel calls, and the
+      mandatory limits. *M2b* adds the =CorrectionPlugin= interface, the
+      provider-original/revision/precondition-digest model, atomic item
+      transactions, and the lossless unchanged-item fast path
+      (=test_unchanged_item_uses_lossless_fast_path=). *M2c* adds HTTP/2
+      DATA-frame and WebSocket-message frame sources and propagates downstream
+      disconnect and upstream cancellation. Deliverable 1 is complete.
+      Deliverable 4 was ticked by the author; the independent review unticked
+      it because of the open identifier defect under Outstanding Tasks (its
+      limits half is complete). Deliverable 3 is complete for JSON and SSE only
+      and stays unticked until M2c; deliverables 2, 5, 6 and 7 are untouched.
+    - Home: a new leaf crate, =crates/ah-active-proxy=, depending only on
+      =ah-domain-types=, =serde=, =serde_json= (=raw_value=) and =thiserror=.
+      The spec places the decoder and the complete-item buffer on the proxy
+      response path but names no crate. =llm-api-proxy= is a large runtime
+      crate (tokio, axum, reqwest, h2, the Amp backend). M4's protocol types,
+      mock host, conformance kit and Rust SDK must share the item model without
+      depending on it, and the M0 bench crate is by its own charter not the M2
+      model. The proxy will depend on this crate when M5 wires the observe
+      path.
+    - Reuse. =ItemKind= comes from =ah_domain_types::active_proxy=, the type
+      Active Proxy manifests and applicability filters already use.
+      =WireFormat::from_inference_path= mirrors the path families of the MITM's
+      =is_known_llm_inference_endpoint=. The existing response parsers were
+      not reused because they cannot give raw-frame correlation:
+      - =mitm.rs= (=tool_commands_from_response=,
+        =collect_tool_commands_from_sse_stream=, =SseTerminalDetector=)
+        rescans a whole bounded buffer with =str::lines()= and trims each data
+        line. It ignores =event:= fields, multi-line =data=, lone CR
+        terminators and the BOM, and it keeps no byte offsets.
+      - =expected_events::StreamingToolCallAccumulator= deserializes into SDK
+        structs, which drop unknown fields and items.
+      - =eventsource-stream= yields decoded fields only.
+      The new framer follows the WHATWG event-stream rules byte-exactly.
+    - Types (=src/item.rs=, =src/event.rs=). A =LogicalItem= is immutable and
+      shared as =Arc=. It holds =ItemIdentity= (response id, provider item id,
+      =call_id=, provider position), an =ItemBody= (=ToolCall= or =Text=),
+      the =Representation= list, and =buffered_bytes=.
+      - Tool input is either =ToolInput::Json(JsonArguments)= or =Freeform=
+        (Responses =custom_tool_call=). =JsonArguments= keeps the exact
+        argument text, the parsed value (=None= when malformed, which is what
+        corrections repair) and the provider =ArgumentCarrier= (JSON string
+        or JSON value).
+      - Text items have an output or refusal channel.
+      - =FileWriteCandidate= is a projection over a tool call, driven by
+        caller-supplied =FileWriteShape= tables. The built-in table covers the
+        agent write tools produced by =scenario/tool_profiles.rs=.
+      - =LifecycleEvent= / =LifecycleKind= and =UsageReport= keep the
+        provider usage object verbatim beside a =NormalizedUsage= view.
+    - Raw-frame correlation. Every =FrameRecord= has a stable =FrameId=, its
+      exact =ByteSpan= in the decoded body, the exact raw bytes (SSE field
+      lines and terminator included), a =FrameKind=, and the
+      =CarriedRepresentation= list (item, role, RFC 6901 pointer).
+      - Concatenating every emitted frame reproduces the input exactly, after
+        stream failures and aborts too; unknown events, comments and
+        undecodable frames are preserved, never dropped.
+      - Each =Representation= names its frame, role (start, delta,
+        content-done, terminal, snapshot, echo) and pointer. For JSON bodies
+        it also carries the item's exact value span, recovered with
+        =serde_json::value::RawValue=.
+      - Echoes after completion (=response.completed.output=, a message's
+        =output_item.done=) are listed on the frame and checked against the
+        immutable item. A mismatch emits =RepresentationConflict= instead of
+        mutating the item.
+    - Assembler (=src/assembler.rs=, =src/sse.rs=, =src/wire/*=).
+      =ItemAssembler::new(format, transport, limits, selection)= takes body
+      chunks with an injected =Instant= through =push=, =poll=, =finish= and
+      =abort=. It emits ordered =AssemblyEvent=s: =Frame= first, then
+      whatever that frame caused (=ItemCompleted=, =ItemFailed=,
+      =RepresentationConflict=, =Lifecycle=, =Usage=, =StreamFailed=).
+      - Per-format decoders map events onto one item table. Every repeated
+        representation is attributed to its item and cross-checked; a
+        disagreement fails the item.
+      - Completion follows the provider's own proof: the Chat =finish_reason=
+        (=length= means truncated); Responses =output_item.done= status;
+        Anthropic =content_block_stop= confirmed by the next block start or a
+        non-cutoff =message_delta.stop_reason= (=max_tokens= truncates only
+        the last block); Gemini atomic =functionCall= parts, and text runs
+        closed by the next non-text part or =finishReason=.
+      - =ReleaseGate= releases frames in stream order and holds a frame only
+        while an item it carries is unresolved. Buffering is therefore
+        item-scoped: thinking, text, opaque and lifecycle frames before an
+        item, and every frame after its resolution, stream immediately.
+    - Hook-in point (M5). When a session's Active Proxy mode is not =off=,
+      the MITM's =write_http11_upstream_response_stream= /
+      =send_h2_upstream_response_stream= loop selects the format with
+      =WireFormat::from_inference_path= and the transport with
+      =Transport::from_content_type=. It feeds each upstream chunk to the
+      assembler and writes the frames released by =ReleaseGate= (or by the
+      M2b encoder) instead of the raw chunk. With mode =off= nothing is
+      constructed.
+    - Keying. Items route by provider key:
+      - Chat: choice and =tool_calls[].index=.
+      - Responses: =item_id=, plus =content_index= for text parts.
+      - Anthropic: block =index=.
+      - Gemini: candidate and call or text-run ordinal.
+      A reused =call_id= or item id, a restated id or name that differs, a
+      fragment for a never-opened item (an orphan), and an unmodelled event
+      naming an open item each fail only the item concerned. Exception found
+      by the independent review (open, see Outstanding Tasks): a tool call
+      whose routing key equals that of an earlier opaque or non-selected item
+      (a Responses reasoning item's id, an Anthropic thinking block's index)
+      inherits that item's ignored route, so it streams unbuffered with no
+      typed failure.
+    - Limits (=AssemblyLimits=, typed =LimitViolation=). Item bytes (the raw
+      bytes of every frame carrying the item, or its exact JSON span); frame
+      bytes (one SSE event or one JSON body; exceeding it fails the stream into
+      lossless =Bypass= at a fragmentation-independent offset); JSON depth and
+      token count (an incremental =JsonShapeMeter= over each frame and over
+      JSON tool arguments; prose and free-form input are not metered); open
+      items; and buffering duration. Every bound is exclusive. A failed item is
+      never emitted as =ItemCompleted=, and its frames stay held until the
+      configured policy resolves it.
+    - Wire formats covered, each in JSON and SSE: OpenAI Chat Completions;
+      OpenAI Responses, including =custom_tool_call=; Anthropic Messages; and
+      Gemini =generateContent= / =streamGenerateContent=, covering =alt=sse=,
+      the JSON-array form and the Code Assist envelope. Not covered:
+      - Cursor's Connect/protobuf and Amp's RivetKit WebSocket, which are not
+        JSON/SSE response formats;
+      - the Codex Responses WebSocket and HTTP/2 framing, which are M2c;
+      - legacy =/v1/completions=, which carries no tool calls;
+      - Chat's deprecated =function_call= and Gemini's streamed =partialArgs=,
+        which fail typed as unsupported.
+    - Fixtures. No recorded provider capture exists in the repository (the
+      independent review re-searched tracked files and the workspace's
+      untracked logs: the request corpus =agent-requests/= and
+      =recorded-agent-requests/= holds requests only, the =.ahr= files are
+      terminal recordings, and the MITM, scenario and capture tests use
+      synthetic bodies). The
+      eleven fixtures under =crates/ah-active-proxy/tests/fixtures/= reproduce
+      the documented wire shapes and are regenerated byte-for-byte by the
+      committed =generate_fixtures.py=.
+      - They carry the real extra fields: =obfuscation=, =sequence_number=,
+        =service_tier=, thinking =signature_delta=, =thoughtSignature=, and
+        usage-only chunks.
+      - Gemini SSE is loaded with CRLF delimiters.
+      - All 388 OpenAI and Anthropic payloads deserialize through the
+        async-openai 0.29 and anthropic-ai-sdk 0.2 types =llm-api-proxy=
+        already uses. The only SDK gap is that async-openai models
+        =custom_tool_call= only as =CustomToolCallOutput=, through which those
+        items are validated separately. Gemini payloads are checked for the
+        documented =GenerateContentResponse= fields.
+    - Off path. Nothing under =crates/llm-api-proxy= changed (=git diff
+      agent-harbor-product/agents -- crates/llm-api-proxy= is empty). No
+      workspace crate depends on =ah-active-proxy=: =cargo tree --workspace -i
+      ah-active-proxy= lists only the crate itself, and =llm-api-proxy='s
+      graph contains it 0 times. =llm-api-proxy='s own graph already enables
+      =serde_json/raw_value=, so the new feature request changes no proxy
+      build. The only shared-file changes are the workspace member and
+      dependency entries and one =Cargo.lock= package entry.
+    - Evidence (native Windows x86-64, Repro dev environment, rustc 1.94.0):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 21 tests run, 21 passed, 0 skipped (10 unit, 11
+        integration). The fragmentation test replays 12 bodies (11 fixtures plus
+        the Gemini array and Code Assist variants) under 17,780 partitions:
+        every single split for bodies up to 4 KiB, every split within 3 bytes of
+        each frame boundary otherwise, byte-at-a-time, and 160 seeded random
+        partitions per body, all yielding identical events. The limit test also
+        replays 2,764 truncated prefixes. Logs are under
+        =target/test-logs/ah-active-proxy/=.
+      - Strict =cargo clippy --locked -p ah-active-proxy --tests --all-targets
+        --all-features --no-deps -- -D warnings= and =cargo fmt -p
+        ah-active-proxy --check= pass.
+      - The hook-exact =cargo clippy --locked --workspace --exclude
+        agent-client-protocol --tests --all-targets --all-features --no-deps --
+        -D warnings= passes.
+      - =ah lint=, =ah lint --check-tests= and =ah lint --status-gate= on this
+        file report no issues.
+      - Author mutation sweep (cargo-mutants 27.1.0, the whole
+        =crates/ah-active-proxy/src= scope, nextest, copy mode). On the final
+        source: 468 mutants, 401 caught, 4 missed, 0 timed out, 63 unviable
+        (=Default::default()= replacements for types without =Default=). The
+        4 misses (=ItemAssembler::poll=, =poll_into= x2, =bypass=) were closed
+        with test-only assertions, and a targeted rerun catches all 4. An
+        earlier sweep against the first test set (477 mutants, 97 missed) drove
+        the regression tests listed under Key Source Files. Logs:
+        =target/test-logs/active-proxy-mutations/m2a-author-*.log=.
+    - Independent review, 2026-10-01 (native Windows x86-64, rebased on
+      =agents=). Verified, not taken from the author:
+      - Off path: =git diff= of =crates/llm-api-proxy= against the base is
+        empty; =cargo tree --workspace -i ah-active-proxy= lists only the
+        crate; =llm-api-proxy='s =-e all= graph never names it and already
+        enables =serde_json/raw_value=. =Cargo.lock= gains only the package
+        entry.
+      - Architecture: =specs/Active-Proxy.md= places the decoder and the
+        complete-item buffer on the response path without naming a crate and
+        forbids nothing here; the MITM's SSE helpers are line-rescanning and
+        lossy, so no correct byte-attributing parser was duplicated.
+      - The eleven fixtures regenerate byte-for-byte from
+        =generate_fixtures.py=; Responses =sequence_number=s are contiguous
+        and every =event:= matches =data.type=.
+      - Test contract: the 10 unit tests did not write logs, contrary to
+        AGENTS.md and this file's campaign rule. They now run through
+        =src/test_log.rs= and write =target/test-logs/ah-active-proxy/unit/=.
+      - Reviewer suite =tests/adversarial_assembly.rs= (10 tests): every SSE
+        fixture re-emitted with CRLF, lone CR and mixed terminators, a BOM,
+        multi-line =data:=, =event:=/=id:=/=retry:= fields, comments and empty
+        blocks assembles identical items under every boundary split; cuts
+        inside every multi-byte character; unknown events between and naming
+        parallel calls; reused =call_id=s; conflicting =response.completed=
+        and =arguments.done= copies; an Anthropic block missing its stop and
+        =model_context_window_exceeded=; =finish_reason: length= scoped to its
+        Chat choice; depth, token and byte limits exact at the boundary,
+        including a stream cut exactly at the byte limit; partial prefixes;
+        and 1,680 seeded corruptions (flips, insertions, deletions, duplicated,
+        dropped and swapped events) with no panic, no lost byte, release order
+        preserved and no completion after failure. Each run also drives a
+        =ReleaseGate= and checks that no frame is released while an item it
+        carries is unresolved.
+      - Mutation gate: =just test-active-proxy-m2-mutations= (the M0 runner,
+        now scoped by =--scope m2=) over all of =crates/ah-active-proxy/src=
+        with the reviewer suite, =--jobs 4=, cargo-mutants 27.1.0: 468
+        mutants, 405 caught, 0 missed, 0 timed out, 63 unviable. The 63 are
+        compiler-invalid (=Default::default()= for types without =Default=,
+        and three =as u64 <= rewrites that parse as generics). The first
+        reviewer sweep had 1 timeout (=sse.rs:150= "+ with -" never advances
+        the framer); a 60 s per-unit-test deadline in =src/test_log.rs= now
+        catches it. The author's 4 closures (=poll=, =poll_into= x2,
+        =bypass=) assert concrete behaviour (failure kinds and values,
+        stream-failure events, bypass frames after an abort) and are caught
+        again here. Log:
+        =target/test-logs/active-proxy-mutations/m2-20261001T044006Z-*.log=.
+      - Finding: the reused-key defect under Outstanding Tasks. All other
+        author claims held.
+
+*** Key Source Files
+    - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
+      file-write, lifecycle and usage types.
+    - =crates/ah-active-proxy/src/event.rs= — frame records, carried
+      representations, typed failures, assembler events.
+    - =crates/ah-active-proxy/src/assembler.rs= — item table, limits
+      enforcement, =ItemAssembler=.
+    - =crates/ah-active-proxy/src/sse.rs= — byte-exact WHATWG SSE framer.
+    - =crates/ah-active-proxy/src/wire/= — Chat, Responses, Anthropic and
+      Gemini decoders and usage normalization.
+    - =crates/ah-active-proxy/src/limits.rs= — =AssemblyLimits=,
+      =JsonShapeMeter=.
+    - =crates/ah-active-proxy/src/release.rs= — =ReleaseGate=.
+    - =crates/ah-active-proxy/tests/logical_item_assembly.rs= — the M2
+      verification tests and supporting regressions.
+    - =crates/ah-active-proxy/tests/fixtures/= — wire fixtures and their
+      generator =generate_fixtures.py=.
+    - =crates/ah-active-proxy/tests/adversarial_assembly.rs= — the
+      independent review's adversarial framing, conflict, limit, prefix, and
+      corruption suite.
+    - =crates/ah-active-proxy/src/test_log.rs= — per-test unit-test logs.
+    - =scripts/run-active-proxy-m0-mutations.py= (=--scope m2=) and
+      =just test-active-proxy-m2-mutations= — the M2 mutation gate.
+
+*** Outstanding Tasks
+    - M2b: the =CorrectionPlugin= interface and host-owned decision pipeline
+      over =Arc<LogicalItem>=; provider-original / candidate revisions with
+      precondition digests; atomic item transactions; the re-encoder that
+      regenerates every =CarriedRepresentation= of a corrected item; the
+      lossless unchanged-item fast path over =ReleaseGate= and
+      =test_unchanged_item_uses_lossless_fast_path=.
+    - M2c: HTTP/2 DATA-frame correlation and WebSocket-message frame sources
+      (Codex Responses over WebSocket) feeding the same decoders; downstream
+      disconnect and upstream cancellation propagated through
+      =ItemAssembler::abort= into the item transaction; the HTTP/2 and
+      WebSocket halves of =test_logical_item_assembler_handles_arbitrary_fragmentation=.
+    - Review finding (fail-open, M2a): a tool call whose provider routing
+      key equals an earlier opaque or non-selected item's (a Responses
+      =function_call= reusing a reasoning item's =id=, streamed or in a JSON
+      =output[]=; an Anthropic =tool_use= reusing a thinking block's =index=)
+      takes that item's ignored route in =FrameCx::open=. It is never
+      buffered, completed, or failed, so it would bypass correction with no
+      typed decision. A call reusing a *completed* call's id is reported only
+      through later =RepresentationConflict=s. Providers guarantee unique ids,
+      so this needs a provider fault, but the spec requires a typed decision.
+      The reviewer's fix (an eligible item on an ignored route gets its own
+      slot that fails as =IdentifierConflict=; a restart of a completed item
+      reports a conflict; Responses =settle= keys on owned slots) and its
+      regression test =reused_item_identifiers_never_silently_unbuffer_a_call=
+      are held for approval and not landed. Re-tick deliverable 4 when they
+      land.
 
 ** M3: Proxy-Side ah-plugin-host Adoption and Isolation Conformance
    :PROPERTIES:
