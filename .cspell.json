@@ -707,6 +707,7 @@
     "endpointsecurityd",
     "endswith",
     "ENEEDAUTH",
+    "ENETUNREACH",
     "enew",
     "ENFILE",
     "ENODEV",
