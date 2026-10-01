@@ -117,6 +117,11 @@
     - [ ] =specs/Task-Orchestration-SDK.md= states that parentage is set by the
       spawn helper and not by callers, so the next helper does not re-introduce the
       opt-in
+    - [ ] =SpawnSessionRequest.compactionPrompt= is renamed or documented. It reads
+      as a compaction control and is none: the handler concatenates it onto the
+      prompt (=crates/ah-rest-server/src/handlers/sdk.rs:641=,
+      =format!("{compaction}\n\n{}", request.prompt)=). A reader looking for a
+      compaction surface finds it and concludes one exists
 
 *** Verification
     - test_name: test_ah_lib_fan_out_records_parentage_without_call_site_opt_in
@@ -163,6 +168,11 @@
     - [ ] The distinction between the session DAG and the branch DAG is stated in
       =specs/CLI.md= where =branches= is documented, since conflating them is what
       made =branches= look like the answer
+    - [ ] The =branch= collision is disambiguated in help text and docs:
+      =ah session branch= *forks a session*, =ah branch= *manages filesystem
+      branches*, and =ah session branches= lists the branch DAG. Three neighbouring
+      commands, one word, three objects — a reader cannot currently tell them apart
+      without reading source
 
 *** Verification
     - test_name: test_session_children_lists_a_fan_out_with_statuses
