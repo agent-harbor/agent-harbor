@@ -1,4 +1,4 @@
-3019
+3025
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -178,6 +178,7 @@ EMFILE
 EMoam
 ENAMETOOLONG
 ENEEDAUTH
+ENETUNREACH
 ENFILE
 ENODEV
 ENOENT
@@ -766,11 +767,13 @@ agentharborfs
 agentharborfsd
 agentic
 ahbot
+ahcap
 ahfs
 ahgallery
 ahlib
 ahmail
 ahpool
+ahsrv
 aiogram
 aiohttp
 aiohttps
@@ -2564,6 +2567,7 @@ subcmd
 subcrate
 subcrates
 subgid
+submounts
 subnetworks
 suboptimally
 subparameters
@@ -2797,6 +2801,7 @@ unsynchronized
 unticked
 untrusted
 unvalidated
+unviable
 unwired
 unzoom
 unzoomed
@@ -2827,6 +2832,7 @@ usermod
 usermode
 userns
 userprop
+userxattr
 usize
 ustack
 utime
