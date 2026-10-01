@@ -755,11 +755,40 @@ fn vscode_contract_state(
     })
 }
 
+/// Find the session that PRODUCED `needle`.
+///
+/// A task's parent session mirrors every child event back out wrapped in a
+/// `sub_agent` envelope (`crates/ah-local-db/src/models.rs:1422-1456`), so its
+/// decoded text is a superset of every sub-session's and matches any needle a
+/// child produced. Scanning `text_by_session` — a `HashMap` whose order is
+/// randomized per process — therefore returned the parent about as often as
+/// the session that actually spoke, and a feedback request filed against the
+/// parent of an `engine: agent-harbor` task is filed against the loop driver
+/// rather than against the agent waiting on the answer.
+///
+/// Prefer a sub-session, which the task sessions endpoint reports with a role
+/// other than `startup` (`crates/ah-rest-server/src/handlers/tasks.rs:3909`),
+/// and walk `session_ids` in order so the choice is reproducible. Fall back to
+/// the first match in that same order, which keeps scenarios whose sessions
+/// carry no role working exactly as before.
 fn session_for_text(history: &TaskHistoryBySession, needle: &str) -> Result<String> {
-    history
-        .text_by_session
+    let matches = history
+        .session_ids
         .iter()
-        .find_map(|(session_id, text)| text.contains(needle).then(|| session_id.clone()))
+        .filter(|session_id| {
+            history
+                .text_by_session
+                .get(*session_id)
+                .is_some_and(|text| text.contains(needle))
+        })
+        .collect::<Vec<_>>();
+    matches
+        .iter()
+        .find(|session_id| {
+            history.roles_by_session.get(**session_id).is_some_and(|role| role != "startup")
+        })
+        .or_else(|| matches.first())
+        .map(|session_id| (*session_id).clone())
         .with_context(|| format!("finding session containing {needle:?}"))
 }
 

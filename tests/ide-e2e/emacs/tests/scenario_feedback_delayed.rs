@@ -33,7 +33,7 @@ async fn scenario_emacs_feedback_delayed() -> Result<()> {
     harness.health_check().await?;
 
     let posted = post_feedback_task(&harness, "emacs-m11-feedback-delayed").await?;
-    let session_id = wait_for_first_session(&harness, &posted.task_id).await?;
+    let session_id = wait_for_supervisor_session(&harness, &posted.task_id).await?;
 
     let feedback = create_feedback_request(
         &harness,
@@ -239,7 +239,18 @@ async fn create_feedback_request(
     .await
 }
 
-async fn wait_for_first_session(harness: &ScenarioHarness, task_id: &str) -> Result<String> {
+/// Wait for the running supervisor sub-session of TASK_ID and return its id.
+///
+/// This is the session that opens the delayed request and then blocks on it,
+/// so it is the one the answer has to reach. The first session the task lists
+/// is the task's own parent, which for an `engine: agent-harbor` task runs the
+/// loop driver: it registers no structured-prompt consumer and owns no
+/// recorder, so `POST .../feedback/<id>/respond` against it fails both
+/// delivery routes with 409 and the request stays pending for ever. A
+/// `queued` phase session is no better — it has produced nothing and may never
+/// run. The sibling immediate-feedback tests already avoid both by taking the
+/// session the editor has selected.
+async fn wait_for_supervisor_session(harness: &ScenarioHarness, task_id: &str) -> Result<String> {
     let client = http_client()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -256,16 +267,31 @@ async fn wait_for_first_session(harness: &ScenarioHarness, task_id: &str) -> Res
             .json()
             .await
             .context("parsing task sessions")?;
-        if let Some(session_id) = sessions["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find_map(|session| session["id"].as_str())
-        {
-            return Ok(session_id.to_owned());
+        let listed = sessions["sessions"].as_array().cloned().unwrap_or_default();
+        let supervisor = listed.iter().find_map(|session| {
+            if session["role"].as_str() != Some("supervisor")
+                || session["status"].as_str() == Some("queued")
+            {
+                return None;
+            }
+            session["id"].as_str().map(ToOwned::to_owned)
+        });
+        if let Some(session_id) = supervisor {
+            return Ok(session_id);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for first session for task {task_id}");
+            bail!(
+                "timed out waiting for the running supervisor session of task {task_id}; \
+                 listed={:?}",
+                listed
+                    .iter()
+                    .map(|session| (
+                        session["id"].as_str(),
+                        session["role"].as_str(),
+                        session["status"].as_str()
+                    ))
+                    .collect::<Vec<_>>()
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
