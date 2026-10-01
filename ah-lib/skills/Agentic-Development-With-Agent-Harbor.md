@@ -1,81 +1,136 @@
 ---
 name: agentic-development-with-agent-harbor
-description: Drive software development through Agent Harbor's CLI — isolated workspaces, sessions you prompt incrementally, remote executors, push notifications instead of polling. Use when the operator asks you to "use agent harbor", "use the ah CLI", "run this through agent harbor", "spawn an AH session", "work in a branch", or asks for parallel/isolated/multi-OS agent work. Also carries the obligations that come with using it: file sub-par agentic UX as issues, and replicate confirmed issues as minimized integration tests.
+description: Drive software development through Agent Harbor's CLI — fork yourself into a cheap isolated workspace to handle a side problem without spending your own context on it, run agents on other machines for cross-platform work, message them across machines, drive sessions a prompt at a time, and get notified instead of polling. Use when the operator asks to "use agent harbor", "use the ah CLI", "run this through agent harbor", "spawn an AH session", "work in a branch", or asks for isolated, parallel, or cross-platform agent work.
 ---
 
-<!-- cspell:words AHR ahr cow bwrap zfs devcontainer unentitled -->
+<!-- cspell:words AHR ahr unentitled -->
 
 ## Agentic Development with Agent Harbor
 
-Agent Harbor (`ah`) gives you capabilities your own tooling does not have:
-**isolated workspaces** you can throw away, **sessions you drive a prompt at a
-time** instead of one-shot subagents, **executors on other machines and operating
-systems**, **push notifications** instead of polling, and **recordings** of
-everything an agent did.
+This skill is for **driving Agent Harbor from outside** — you are an agent with
+your own tooling, and `ah` is a system you launch work into. If you are yourself
+running *inside* an Agent Harbor session, the in-session capabilities (when to fork
+yourself, how to message peer sessions) come from your role's system prompt, not
+from here.
 
-This skill is how to use those well, and what to do when they disappoint you.
+Two things are not obvious, and they are the reason to use Agent Harbor rather than
+your own subagents. Read these first; the rest is mechanics.
 
-### The one thing to internalize first
+### 1. Isolation is cheap, so stop rationing it
 
-Your own subagent tools give you a *function call*: you write the whole task up
-front, wait, and get prose back. Agent Harbor gives you a *colleague with a
-workspace*: you make it a place to work, start it, and then talk to it.
+An isolated workspace in Agent Harbor is a copy-on-write filesystem branch, not a
+copy of a checkout. The difference is not marginal. Measured against a 288 MiB
+working tree: **120 snapshots consumed 4.6 MiB in total** — a mean of about 38 KiB
+each — and creating plus destroying the branches for a two-session run took
+**649 ms across eight filesystem operations.** A `git worktree` of the same
+repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-That difference is the reason to use `ah` at all. If you find yourself composing
-one enormous prompt and waiting, you are using your own tools with extra steps.
+So concurrency is not something to ration here. Where you would normally run one
+subagent and serialize, run several sessions in their own workspaces:
+
+- **Try competing approaches at once** rather than picking one and hoping — two
+  implementations of the same change, in two branches, compared when both finish.
+- **Give each independent piece of work its own workspace**, so a failure in one
+  cannot corrupt another and you need not reason about interference.
+- **Keep an experiment away from work you care about.** If a change might ruin a
+  workspace, do it in a branch that is cheap to discard.
+
+You can also fork a session you are driving, rather than starting a fresh one, when
+you want to explore onward from a point it has already reached:
+
+```sh
+ah session moment <session-id>                 # mark the point
+ah session branch <session-id> --moment <m> \
+  --message "Try the alternative approach instead: …"
+```
+
+The fork inherits that session's context, so it needs no re-briefing — which makes
+exploring an alternative cheap in context as well as on disk.
+
+### 2. Other machines are available
+
+Agent Harbor can run sessions on other machines the operator has made available —
+other architectures, other operating systems. This is what makes cross-platform
+work real rather than theoretical: you do not need a Windows machine, you need a
+session on one.
+
+```sh
+ah executor list --json                  # what you may use
+ah executor show <id> --json             # OS, architecture, providers, entitlement
+ah branch create --executor <id>         # a workspace over there
+ah session new --branch <branch>         # an agent in it, driven as any other
+```
+
+One branch per executor, one session per branch, the same prompt to each, then
+compare. Match capabilities before provisioning — asking for `cow-overlay` from an
+executor with no suitable provider fails up front and names the unmet requirement,
+which beats discovering it when a session is half-built. And read discovery output
+carefully: "no executors exist" and "you are not entitled to see any" are different
+answers with opposite remedies.
 
 ---
 
 ## The core loop
 
-Four commands. Learn these and you can do most things.
-
 ```sh
-# 1. A workspace of its own — copy-on-write, discardable, not your checkout.
-branch=$(ah branch create --name auth-refactor --working-copy cow-overlay --json | jq -r .id)
+# 1. A workspace of its own — copy-on-write, discardable, not the live checkout.
+#    With --json the id comes back as "branch_id".
+branch=$(ah branch create --name auth-refactor --working-copy cow-overlay --json | jq -r .branch_id)
 
-# 2. A session in it, with no prompt. It is live and waiting.
-session=$(ah session create --branch "$branch" --role implementation --json | jq -r .id)
+# 2. An agent in it, with no prompt. The session is live and waiting, and the
+#    launch prints its session id.
+session=$(ah session new --branch "$branch" --role implementation)
 
 # 3. Talk to it. As many times as you like.
-ah session prompt "$session" "Read crates/ah-auth and summarize the token refresh path."
-ah session prompt "$session" "Now write a failing test for the expiry-boundary case."
+ah session prompt "$session" "Read the auth crate and summarize the token refresh path."
+ah session prompt "$session" "Now write a failing test for the expiry boundary."
 
 # 4. Learn when something happens, without polling.
 ah agent monitor --session "$session"
 ```
 
+Your own subagent tools give you a *function call*: brief it completely, wait, get
+prose back. This is a *colleague with a workspace*. If you find yourself composing
+one enormous prompt and waiting, you are using your own tools with extra steps.
+
+### Choosing the launching command
+
+| Form | Use when |
+| ---- | -------- |
+| `ah session new` | You do not care which agent, or want the project's choice — resolves it from the `default-agents` configuration |
+| `ah claude`, `ah codex`, `ah gemini`, `ah goose`, `ah copilot`, `ah amp`, `ah cursor` | You want a specific agent |
+
+Prefer `ah session new`, which leaves the choice with configuration instead of
+hard-coding your preference into a script. `--agent TYPE[@VERSION]` overrides it.
+
 ### Why each step is the way it is
 
-**`ah branch create` before anything.** A branch is an isolated working copy with
-a filesystem-snapshot provider behind it. The agent inside it cannot corrupt your
-checkout, and when you are done the whole thing is reclaimed. `--working-copy`
-chooses the isolation: `cow-overlay` is near-free on ZFS (a snapshot costs tens of
-kilobytes against a working tree of hundreds of megabytes), `worktree` works
-anywhere.
+**`ah branch create` before anything.** The agent inside a branch cannot damage the
+live checkout, and the whole thing is reclaimed when you are done. `--working-copy`
+picks the isolation: `cow-overlay` for the costs quoted above where the provider
+supports it, `worktree` as the portable fallback.
 
-**An empty session is the point.** `ah session create` without a prompt gives you
-a live session that has run no turn. This is the same thing you get by typing
-`claude` in a terminal with no arguments, and it is deliberately not an error. You
-spawn it, look around, and then decide what to say.
+**Starting with no prompt is the point.** A session started without a prompt is live
+and has run no turn — what a person gets by typing `claude` with no arguments. It is
+a supported state, not an error. Spawn it, look around, then decide what to say.
 
-**`--role` still configures it.** An empty session is not an unconfigured one. The
-role selects a system prompt from the registry in `ah-lib/roles/`
-(`implementation`, `planning`, `research`, `reviewer`, `supervisor`, `auditor`),
-configurable under `[prompts.roles.*]`. Name the role that matches the work; an
-unknown role fails and lists the known ones.
+**`--role` still configures it.** A session with no prompt is not an unconfigured
+one. The role selects a system prompt from Agent Harbor's registry —
+`implementation`, `planning`, `research`, `reviewer`, `supervisor`, `auditor`,
+configurable under `[prompts.roles.*]`. An unknown role fails and lists the known
+ones.
 
-**You get an id; a human gets a TUI.** The same command run by a person attaches an
-interactive terminal. Run by you — Agent Harbor detects this and does not ask —
-it prints the session id and returns immediately, leaving your turn free. Never
-try to attach a TUI; you cannot read it, and holding the foreground is how you
-lose an hour.
+**You get an id; a person gets a TUI.** Run by a person the same command attaches an
+interactive terminal. Run by you it prints the session id and returns, leaving your
+turn free. Never try to attach a TUI — you cannot read it, and holding the
+foreground is how you lose an hour.
 
 ---
 
-## Driving a session well
+## Driving a session
 
-`ah session prompt` is a conversation, so use it as one.
+`ah session prompt` is a conversation: small steps, and look at the result before
+the next one.
 
 | Want | Command |
 | ---- | ------- |
@@ -83,217 +138,111 @@ lose an hour.
 | Current state | `ah session show <id>` |
 | What it did, in prose | `ah session report <id>` |
 | Ordered events | `ah session timeline <id>` |
-| Its output so far | `ah session logs <id> --tail 50` |
+| Raw output | `ah session logs <id> --tail 50` |
 | What it changed | `ah session diff <id>` |
 | What it spawned | `ah session children <id>` |
-| Stop it | `ah session stop <id>` |
+| Fork it | `ah session branch <id> --moment <m> --message "…"` |
+| Mark a fork point | `ah session moment <id>` |
+| Interrupt it | `ah session stop <id>` |
 
-Prefer `ah session report` over reading logs. The report is written for a reader;
-logs are written for a debugger. Reach for `logs`, `timeline` and the recording
-when the report does not answer your question — and when that happens, that is a
-finding worth filing (see below).
+Prefer `ah session report` over reading logs: the report is written for a reader,
+logs for a debugger. Drop to `logs`, `timeline` or the recording when the report
+does not answer your question.
+
+Note that `ah session branch` forks a *session*, while `ah branch` manages
+*filesystem* branches. Same word, two different objects.
 
 ### Do not poll
 
-This is the mistake with the highest cost, and it is the one you will reach for by
-instinct. A session that is working and a session that is wedged look identical
-from outside: the process is alive, the pane has output, the clone is mounted. In
-this project's own history a nine-reviewer run produced nothing after its first
-minute and was left running for **thirteen hours and fifty minutes**, because
-every cheap signal looked healthy.
+This is the mistake with the highest cost, and instinct pushes you toward it. A
+session that is working and one that is wedged look identical from outside: process
+alive, output present, workspace mounted. Cheap liveness signals report the absence
+of teardown, not the presence of progress — so a dead worker looks exactly like a
+busy one, indefinitely.
 
-So: arm `ah agent monitor` and let it tell you. It delivers a deliberately narrow
-set of events — a session finished, a session stopped making progress, a milestone
-landed, an issue was confirmed — and nothing else. The narrowness is the feature.
+Arm the monitor and let it tell you:
 
 ```sh
 ah agent monitor --session "$session"   # streams; exits when the session is terminal
 ```
 
-If you must check on something yourself, check **progress**, not **presence**.
-Growth in consumed CPU time is progress. A living process is not.
+It delivers a deliberately narrow set of events — a session finished, a session
+stopped progressing, a milestone landed, an issue was confirmed — and nothing else.
+The narrowness is the feature: each admitted event changes what you do next. This is
+also what makes the fork pattern work; you fork and forget, and the channel brings
+it back.
+
+If you do check on a session yourself:
+
+- **Check progress, not presence.** Growth in consumed CPU time is progress. A
+  living process is not.
+- **A phase finishing is not the run finishing.** A fan-out whose children have all
+  returned may still be merging. Read the status of the thing you are reporting on.
 
 ### Fan-out
 
-A session can spawn sessions. Ask, rather than assuming depth of one:
+A session can spawn sessions. Ask, rather than assuming a depth of one:
 
 ```sh
-ah session children "$session" --json       # direct children
-ah session tree "$session" --json           # the whole chain
+ah session children "$session" --json
+ah session tree "$session" --json
 ```
 
-A child reports `finished` when its work ends, and `reclaimed` only once its
-workspace is released. Those are different facts and you will want both: the first
-says the answer is ready, the second says the disk is back.
+A child reports `finished` when its work ends and `reclaimed` once its workspace is
+released — the first says the answer is ready, the second says the disk is back.
 
 ---
 
-## Working on another machine
+## Seeing what a session actually did
 
-Executors are machines the operator has made available to you through an Agent
-Harbor server — other architectures, other operating systems, bigger hardware.
-
-```sh
-ah executor list --json                     # what you may use
-ah executor show <id> --json                # OS, arch, snapshot providers, entitlement
-ah branch create --executor <id> --working-copy cow-overlay --json
-```
-
-Match capabilities **before** you provision. Requesting `cow-overlay` from an
-executor with no ZFS provider fails up front and names the unmet requirement; that
-is better than discovering it when a session is already half-built. And read the
-discovery output carefully: "no executors exist" and "you are not entitled to see
-any" are different answers with opposite remedies.
-
-Multi-OS work is the case that justifies the complexity. One branch per executor,
-one session per branch, the same prompt to each, and then compare.
-
----
-
-## Debugging your own sessions
-
-When a session misbehaves, the evidence is already on disk.
-
-**Logs.** Set the level before launching; the environment is inherited by children,
-whereas `--log-level` and `--log-dir` flags are *not* forwarded to child
-processes.
-
-```sh
-AH_LOG_LEVEL=debug AH_LOG_DIR=~/.cache/ah-logs/run-1 ah session create …
-```
-
-Debug level is where the substrate explains itself: which provider was chosen, how
-long each snapshot operation took, which queue a notification went to, why a
-recipient could not be resolved. Durations are logged as `duration_ms`.
-
-**Recordings.** Every session records its terminal stream to an `.ahr` file. When
-a report is unhelpful and the logs are thin, the recording has what actually
-happened, keystroke by keystroke.
+**Recordings.** Every session records its terminal stream to an `.ahr` file. When a
+report is unhelpful and logs are thin, the recording has what happened keystroke by
+keystroke.
 
 ```sh
 ah session recording <id>        # locate it
 ah agent record --replay <path>  # watch it back
 ```
 
-**Instrumented local builds.** In this repository every command needs the dev
-shell, so prefix with `direnv exec .` or `cargo` is simply missing:
+**Logs at debug level.** Set the level in the environment before launching, because
+the environment is inherited by child processes whereas `--log-level` and
+`--log-dir` are not forwarded:
 
 ```sh
-direnv exec . cargo build -p ah-cli
-direnv exec . cargo test -p ah-cli <test_name>
+AH_LOG_LEVEL=debug AH_LOG_DIR=<dir> ah session new --branch "$branch" --json
 ```
 
-Do not run two cargo builds against the shared target directory at once; this
-repository's `.envrc` exports `CARGO_TARGET_DIR`, so your own override is
-silently replaced and concurrent builds corrupt test binaries.
-
-**The snapshots daemon.** ZFS and other providers are served by a daemon. If
-branch creation fails with a provider error, check that it is running and that
-your checkout can reach its socket (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`) before
-suspecting the provider.
+Debug level is where the substrate explains itself: which provider was chosen, how
+long each snapshot operation took, which queue a notification went to, why a
+recipient could not be resolved. Durations appear as `duration_ms`.
 
 ---
 
-## What you owe in return
+## Cleaning up
 
-Using Agent Harbor agentically is still new, and **you will find problems.** That
-is expected, and surfacing them is part of the job rather than a distraction from
-it.
+Cheap is not free. A branch holds real disk, and sessions reach a terminal state on
+their own while branches do not.
 
-### File every sub-par experience as an issue
+```sh
+ah branch list --json            # what you are holding
+ah branch rm <branch>            # release one
+```
 
-The bar is lower than "a crash". **Any situation in which you ended up confused is
-a UX defect**, of the same kind as a wrong answer. If output was literally accurate
-and you still drew a confident wrong conclusion from it, that is a defect. If you
-could not tell a slow session from a stuck one, if a command's name suggested a
-thing it does not do, if you had to read source code to find out what a flag
-means — file it.
-
-Follow the project's issue convention (`ah-lib/guides/Recording-Issues.md`). Two
-rules carry most of the weight:
-
-1. **Ground the expectation in the specs.** Quote the passage that the behaviour
-   contradicts, and quote it *verbatim*. Do not invent a section heading to cite —
-   if the passage you need is body text, quote the body text and say so. If no
-   spec covers the case, say the spec is incomplete and argue why it should cover
-   it; that is a legitimate issue, and it is honest.
-2. **Report what you measured, not what you inferred.** Commands run, output
-   received, ids and shas. An issue whose evidence is a guess wastes the next
-   reader's time establishing that the guess was wrong.
-
-Before filing, check that the mechanism really is broken. Two things that look
-like defects and are not: a monitor exiting when a session reaches a terminal
-status (that is correct, it has nothing left to report), and a slow-detector that
-has not fired yet at a threshold boundary (wait one poll interval).
-
-### Replicate confirmed issues as minimized integration tests
-
-A confirmed issue becomes a test before it becomes a fix. Minimize it: the
-smallest integration test that fails for the stated reason, exercising the real
-path rather than a mock of it.
-
-Then **prove the test works** by reverting the fix and watching it fail. This is
-not ceremony. In one campaign in this repository two separate fixes shipped with
-tests that passed without exercising what they claimed, and both were caught only
-by this step. A test you have not seen fail is a test you do not know the meaning
-of.
-
-Hold the same line on everything downstream:
-
-- Never weaken an assertion to make a suite green. If a test now fails, either the
-  behaviour regressed or the test was wrong — decide which, and say so.
-- A test run you cannot see the summary line of has not passed. An exit code from
-  a pipeline whose filter matched nothing is not a result.
-- Fix the cause. A confirmed issue whose remedy is "the caller should pass the
-  flag" is usually a defect in what the default means.
-
----
-
-## Antipatterns, learned the hard way
-
-Each of these was measured in real sessions in this repository.
-
-**`pgrep -f <pattern>` matches the shell that is running it.** You will report a
-dead process as alive. Capture `$!` and use `ps -p`, bracket a character
-(`HEAD~[3]`), or better, read the product's own log line.
-
-**`/proc/<pid>/io` on a dead pid reads as zero activity**, which looks exactly like
-a wedged process. Confirm the pid exists first.
-
-**A phase finishing is not the run finishing.** A review run whose reviewers have
-all passed may still be resolving a merge conflict. Read the *run's* status, not
-the phase you were watching, before reporting completion.
-
-**`cd <dir> && <destructive command>`** runs the destructive command in the wrong
-directory when `cd` fails. Use `cd <dir> || exit 1`, or pass the directory to the
-tool (`git -C <dir>`).
-
-**`git add <directory>`** sweeps up other agents' concurrent edits. Stage explicit
-paths.
-
-**Absence of evidence is not evidence.** "No output" means the detector did not
-fire, which may be because nothing happened, because you did not configure it, or
-because it is broken. Distinguish those before concluding.
+A long campaign that forks freely and never releases accumulates workspaces nobody
+will reclaim. Fork without hesitation; clean up on the way out.
 
 ---
 
 ## Current gaps
 
-These are known and already tracked in
-`milestones/2026-10-01-agentic-ux-improvements.milestones.org`. If a command below
-does not exist yet, that is this campaign and **not** a new issue — do not file it
-again. Anything *else* that disappoints you is fair game.
+Parts of the flow above are not implemented yet. If a command does not exist, that
+is a tracked gap rather than something you have done wrong: starting a session with
+no prompt as a non-interactive caller, `--branch` and `--role` on the launching
+commands, `ah session new`, `ah session children` and `tree`, the `finished` versus
+`reclaimed` distinction, and `ah executor list` / `show`. In the Agent Harbor
+repository these are
+`milestones/2026-10-01-agentic-ux-improvements.milestones.org`.
 
-| Not yet implemented | Milestone |
-| ------------------- | --------- |
-| Parentage recorded for `ah-lib` fan-outs | M1 |
-| `ah session children` / `tree` | M2 |
-| `finished` vs `reclaimed` statuses | M3 |
-| One shared detach helper across launching commands | M4 |
-| `issue.confirmed` notifications | M6 |
-| Empty session in an existing branch, `--role`, agent-vs-TUI split | M8 |
-| `ah executor list` / `show`, executor targets | M9 |
-
-Until M8 lands, the closest working flow is `ah task --prompt …`, which requires
-the whole task up front, and `ah review` for reviewer fan-out, which is the one
-command that already detaches for an agent caller.
+Until they land, the working path is `ah task --prompt "…"`, which requires the
+whole task up front, and `ah review` for reviewer fan-out, which is the one command
+that already returns immediately to an agent caller.

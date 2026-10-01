@@ -1245,6 +1245,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "flate2",
+ "fleet-connect-e2e",
  "fs2",
  "futures-core",
  "futures-util",
@@ -1665,6 +1666,18 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ah-credential-broker"
+version = "0.6.1"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ci-skip-tracker",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -11655,6 +11668,7 @@ dependencies = [
  "ah-command-trace-server",
  "ah-config-types",
  "ah-core",
+ "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",
  "ah-ipc",

@@ -645,7 +645,21 @@ fn is_untrusted_scope(scope: config_core::Scope) -> bool {
 /// to set it, and the effective constrained value — and, for the `[branch]`
 /// lifecycle hooks, whether consent was granted. See Configuration.md.
 pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -> Result<()> {
-    let resolved = crate::config::load_config(repo.as_deref(), config_file, None)?;
+    // TPWI **M18**, discharging M17 residual 2. With no `--repo`,
+    // `config_core::paths::discover_paths` reads no repository layer at all, so the one
+    // audit surface an operator would point at a freshly cloned repository showed
+    // nothing from it. M17's launch gate already resolved the root itself — because a
+    // gate that can be bypassed by omitting a flag is not a gate — and the walk now
+    // lives in `config-core` next to `discover_paths` so the gate and the report cannot
+    // disagree about which repository they are describing.
+    //
+    // An explicit `--repo` still wins: discovery is a default, not an override.
+    let discovered = match repo {
+        Some(path) => Some(path),
+        None => config_core::paths::discover_repo_root_from_cwd()
+            .map(|root| root.to_string_lossy().into_owned()),
+    };
+    let resolved = crate::config::load_config(discovered.as_deref(), config_file, None)?;
     let json = &resolved.resolved_json;
     let prov = &resolved.provenance;
     let conflicts = &resolved.conflicts;
@@ -684,7 +698,15 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
     let session = SessionPolicy::from_env();
     print!(
         "{}",
-        render_explain_security(json, prov, conflicts, &consent, session)
+        render_explain_security(
+            json,
+            prov,
+            conflicts,
+            &consent,
+            session,
+            &resolved.layer_errors,
+            discovered.as_deref(),
+        )
     );
     Ok(())
 }
@@ -715,6 +737,8 @@ fn render_explain_security(
     conflicts: &[config_core::ConflictRecord],
     consent: &std::collections::HashMap<&'static str, HookConsent>,
     session: SessionPolicy,
+    layer_errors: &[config_core::LayerLoadError],
+    repo_root: Option<&str>,
 ) -> String {
     use std::fmt::Write as _;
     let floor = crate::security_floor::evaluate(prov, session);
@@ -734,6 +758,25 @@ fn render_explain_security(
                 "no third-party grant",
         }
     );
+    // TPWI M18 (M17 residual 2): name the repository the report actually read, so an
+    // operator can tell "this repository sets nothing" from "the tool never looked at
+    // a repository". Those two were indistinguishable before, which is exactly what
+    // made the audit surface dishonest by default.
+    let _ = writeln!(
+        out,
+        "repository: {}",
+        repo_root.unwrap_or("(none discovered from the working directory)")
+    );
+    // TPWI M18 (M17 residual 3): a layer that was present and could not contribute is
+    // reported here rather than dropped. Printed BEFORE the key table, because every
+    // row below is a statement about a merged document this layer is missing from.
+    if layer_errors.is_empty() {
+        let _ = writeln!(out, "layers: all present layers loaded");
+    } else {
+        for error in layer_errors {
+            let _ = writeln!(out, "LAYER NOT LOADED: {error}");
+        }
+    }
     let _ = writeln!(out);
 
     for key in security_critical_keys() {
@@ -892,6 +935,40 @@ fn render_explain_security(
                 HookConsent::Unknown => {
                     let _ = writeln!(out, "  consent: unknown (consent store unavailable)");
                 }
+            }
+        }
+        let _ = writeln!(out);
+    }
+
+    // TPWI M18 deliverables 7 and 8. The credential-storage outcome is reported
+    // separately from the key table because it is not a per-key lattice answer: the
+    // mode, the requesting scope's trust tier and the explicit acknowledgement compose
+    // into one decision, and the *wording* the product is licensed to use follows from
+    // it. Printing the mode and leaving the wording to a UI author is how "the agent
+    // process cannot read the credential" gets said about a session where it is false.
+    {
+        use ah_config_types::credential_storage::{claim_for, resolve_credential_storage};
+        let request = crate::security_floor::credential_storage_request_from_provenance(prov);
+        let _ = writeln!(out, "credential isolation:");
+        match resolve_credential_storage(&request, session) {
+            Ok(mode) => {
+                let _ = writeln!(out, "  effective credential storage: {mode}");
+                let _ = writeln!(
+                    out,
+                    "  agent process can read the credential: {}",
+                    mode.agent_can_read_the_credential()
+                );
+                let _ = writeln!(out, "  user-facing claim: {}", claim_for(mode).text());
+            }
+            Err(refusal) => {
+                // A refused credential-storage configuration has NO effective mode.
+                // Printing the requested one here would be the fail-open shape in
+                // report form, which is the defect M16 recorded as census row LP04.
+                let _ = writeln!(
+                    out,
+                    "  effective credential storage: (none — the launch is refused)"
+                );
+                let _ = writeln!(out, "  REFUSED ({}): {refusal}", refusal.id());
             }
         }
         let _ = writeln!(out);
@@ -1179,6 +1256,8 @@ mod tests {
             // third-party floor, so they fix the session policy explicitly
             // rather than letting an inherited `AH_THIRD_PARTY_GRANT` decide.
             SessionPolicy::UNRESTRICTED,
+            &resolved.layer_errors,
+            None,
         );
 
         assert!(
@@ -1293,6 +1372,8 @@ mod tests {
             // third-party floor, so they fix the session policy explicitly
             // rather than letting an inherited `AH_THIRD_PARTY_GRANT` decide.
             SessionPolicy::UNRESTRICTED,
+            &resolved.layer_errors,
+            None,
         );
         assert!(
             sec.contains("effective value: false")

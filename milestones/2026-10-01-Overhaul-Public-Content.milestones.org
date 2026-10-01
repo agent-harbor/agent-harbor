@@ -1,0 +1,141 @@
+#+TITLE: Public Content Overhaul & Continuous Messaging Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M2: Public Website Overhaul & Comparison Pages
+  :last_updated: 2026-10-01
+  :current_milestone: M2
+  :executive_summary: Open-ended, living campaign tracking the alignment, continuous evolution, and synchronization of public-facing content across the marketing website, user documentation, and product collateral.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Establish an open-ended, unified hub for planning, drafting, and synchronizing all public-facing content across Agent Harbor — ensuring public marketing claims, website comparison pages, and technical user documentation stay accurate, compelling, and in lockstep with the core implementation.
+  :related_specs: [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]], [[file:../docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md][Sandboxing-Competitive-Analysis-and-Talking-Points.md]], [[file:../docs/Product-One-Pager.md][Product-One-Pager.md]]
+  :END:
+
+** Living Campaign Charter & Role as a Gathering Place
+
+   This milestone document serves as an **open-ended gathering place** for all public content
+   initiatives across Agent Harbor. Rather than fragmenting public communications into isolated
+   short-lived tracking files, this document provides the continuous operational roadmap for:
+   - Marketing website updates (`agent-harbor.com` / `agent-harbor-public`).
+   - Technical developer documentation (`agent-harbor-public/docs`).
+   - Sales engineering enablement, competitive talking points, and product one-pagers.
+   - Public release announcements, benchmark publications, and architectural whitepapers.
+
+** Structure & Guidance for Updating This Document
+
+   As the Agent Harbor platform evolves, contributors and agents should use the following principles
+   when expanding this document:
+
+   1. **Adding New Initiatives / Goals**:
+      - When a new capability or architectural milestone reaches technical maturity (e.g. Multi-OS
+        Execution, AgentHarborFS Benchmarks, Time-Travel Branching, or Extensions Marketplace), add a
+        dedicated milestone or expand the deliverables of the relevant phase.
+      - Maintain standard properties (`:status:`, `:depends_on:`, `:complexity:`), deliverables checklists,
+        and verification blocks to comply with the automated milestone schema linter (`ah lint`).
+
+   2. **Three-Tier Synchronization Rule**:
+      Every major feature overhaul must reflect across three synchronized tiers:
+      - *Tier 1: Internal Talking Points & Positioning* (in `docs/`, for marketing and sales).
+      - *Tier 2: Public Website Pages* (in `agent-harbor-public/`, user-facing outcome and value focus).
+      - *Tier 3: Technical User Documentation* (in `agent-harbor-public/docs/`, detailed recipes and references).
+
+   3. **Public Repository Conventions**:
+      - Commit messages and public documentation must remain user-facing and outcome-oriented
+        (per workspace rules in `AGENTS.md`).
+      - Avoid exposing internal development scaffolding or temporary debugging mechanics in public docs.
+
+* Milestones
+
+** M1: Core Positioning & Competitive Talking Points
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Author comprehensive marketing talking points comparing Agent Harbor to generic sandboxes (Bubblewrap, Firejail, Docker, unconstrained host execution) in `docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md`.
+    - [x] Detail the 5 critical architectural impasses of conventional sandboxes (interactive dynamic gating, setup tax, binary network isolation, `NO_NEW_PRIVS` container breakage, and cgroups v2 resource ceilings).
+    - [x] Include a 10-point head-to-head comparison matrix and tailored elevator pitches for VPs of Engineering, Platform Leads, and Security Officers.
+    - [x] Establish the living public content milestone roadmap.
+
+*** Verification
+    - test_name: bash -c "test -f docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md"
+      description: Verifies docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md exists and is non-empty.
+      status: passing
+
+*** Key Source Files
+    - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
+    - docs/Product-One-Pager.md
+    - specs/Sandboxing/Local-Sandboxing-on-Linux.md
+
+** M2: Public Website Overhaul & Comparison Pages
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Design and author the public Sandboxing & Security landing page on `agent-harbor.com` (under `agent-harbor-public`).
+    - [ ] Translate the head-to-head comparison matrix into interactive, web-ready components (highlighting CoW snapshots, interactive permission gating, and cgroups v2 protection).
+    - [ ] Publish the "Secure Autonomy for AI Agents" solution brief and security architecture overview.
+    - [ ] Ensure all public website copy aligns with current branding guidelines and avoids legacy terminology.
+
+*** Verification
+    - test_name: public_website_build_verification
+      description: Verifies website markup builds cleanly with no broken internal links or outdated sandboxing claims.
+      status: pending
+
+*** Key Source Files
+    - agent-harbor-public/
+    - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
+
+** M3: Developer User Documentation & Architecture Guides
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Overhaul sandboxing documentation in `agent-harbor-public/docs` to reflect canonical `ah sandbox` usage, flags, and configuration.
+    - [ ] Author the "Sandboxing Deep Dive & Threat Model" guide explaining how dynamic interactive permissions, network DNS filtering, and cgroups protect the host.
+    - [ ] Provide step-by-step guides for running third-party agents (Claude Code, Codex, Goose) securely inside sandboxed environments.
+    - [ ] Document troubleshooting recipes for containerized builds, KVM acceleration, and egress broker domain authorizations.
+
+*** Verification
+    - test_name: user_docs_build_and_link_check
+      description: Runs Next.js docs site build and validates all MDX pages, code examples, and internal cross-references.
+      status: pending
+
+*** Key Source Files
+    - agent-harbor-public/docs/
+    - specs/CLI/sandbox.md
+    - specs/Sandboxing/Local-Sandboxing-on-Linux.md
+
+** M4: Content Synchronization & Drift Prevention Framework
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Establish automated CI checks verifying that public doc links and command syntax match authoritative specs in `specs/`.
+    - [ ] Implement a quarterly review checklist in `docs/` for auditing marketing claims against newly shipped platform features.
+    - [ ] Create automated link checks ensuring documentation references across `agent-harbor-public/` remain valid during refactors.
+
+*** Verification
+    - test_name: public_content_drift_check
+      description: CI check ensuring code samples and CLI flags in public docs stay synchronized with ah-cli schema.
+      status: pending
+
+*** Key Source Files
+    - .github/workflows/
+    - Justfile
+    - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md

@@ -132,6 +132,47 @@ fn secret_sources_from_json(value: &Json) -> SecurityValue {
     SecurityValue::List(sources)
 }
 
+/// Extract the credential-storage request — the mode plus the scope that
+/// acknowledged plaintext — from the same provenance the floor reads.
+///
+/// TPWI **M18**. Separate from [`key_requests_from_provenance`] because the
+/// acknowledgement is **not** a security-critical key with a lattice: it is a boolean
+/// whose only meaning is "a trusted scope said yes", and modelling it as a lattice key
+/// would give it a clamp, a pin and a grant floor it has no use for. What matters is
+/// which scope set it, which is exactly what this returns.
+///
+/// An acknowledgement set to `false`, or to a non-boolean, is **not** an
+/// acknowledgement. Reading any present value as consent is the shape that turns an
+/// opt-in into a field somebody populated.
+pub fn credential_storage_request_from_provenance(
+    provenance: &Provenance,
+) -> ah_config_types::credential_storage::CredentialStorageRequest {
+    use ah_config_types::credential_storage::{
+        CredentialStorageMode, CredentialStorageRequest, PLAINTEXT_ACKNOWLEDGED_KEY,
+    };
+
+    let mode = provenance
+        .changes
+        .get(SecurityCriticalKey::CredentialsStorage.dotted())
+        .and_then(|changes| changes.last())
+        .and_then(|(scope, value)| {
+            value
+                .as_str()
+                .and_then(CredentialStorageMode::from_id)
+                .map(|mode| (scope.policy_scope_ref(), mode))
+        });
+    let acknowledged_by = provenance
+        .changes
+        .get(PLAINTEXT_ACKNOWLEDGED_KEY)
+        .and_then(|changes| changes.last())
+        .filter(|(_, value)| value.as_bool() == Some(true))
+        .map(|(scope, _)| scope.policy_scope_ref());
+    CredentialStorageRequest {
+        mode,
+        acknowledged_by,
+    }
+}
+
 /// Apply the floor to a resolved configuration under a session policy.
 pub fn evaluate(provenance: &Provenance, session: SessionPolicy) -> PolicyFloorReport {
     apply_policy_floor(&key_requests_from_provenance(provenance), session)

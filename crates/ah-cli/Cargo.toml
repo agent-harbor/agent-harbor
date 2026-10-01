@@ -554,6 +554,10 @@ dockerfile-parser = { workspace = true }
 # test targets inherit — see the comment there.
 # T15.3 Schema validation tests - agentharborfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
+# M13's acceptance gate: the walk validates its own component list through
+# `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
+# is refused at setup rather than passing and proving nothing.
+fleet-connect-e2e = { path = "../../tests/fleet-connect-e2e" }
 futures-core = "0.3"
 http = "1"
 http-body = "1"

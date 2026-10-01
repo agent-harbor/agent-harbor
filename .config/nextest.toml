@@ -1747,3 +1747,24 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 filter = 'package(ah-cli) & binary(desktop_macos_current_user)'
 test-group = 'macos-current-user-desktop'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# TPWI M18's credential-isolation CLI tests (`t_plaintext_credential_storage_rejected`,
+# `t_an_invalid_security_critical_layer_is_not_dropped_silently`,
+# `t_explain_security_reports_the_repo_layer_without_an_explicit_flag`).
+#
+# Each of these is a TABLE of process-boundary cells, and the table is the evidence
+# rather than an implementation detail: the plaintext test runs eight configurations
+# through a real `ah agent start` (grant x opt-in x acknowledgement x requesting scope
+# x winning scope) because the invariant is compound and each cell is one variable away
+# from its neighbour. That is eight serial `ah` startups plus two
+# `ah config --explain-security` runs, and `ah` is a large binary whose cold start is
+# measured in seconds on a loaded host.
+#
+# The 30s default terminated them at ~60s on a host carrying a foreign build load of
+# 266-399, having passed in 32-41s on the same tree when the machine was quieter — a
+# timeout for a run that was making progress, which reports contention as a defect.
+# Shortening the tables to fit the default would be the wrong trade: the cells ARE the
+# one-variable controls the milestone's invariant rests on.
+filter = 'package(ah-cli) & binary(tpwi_m18_credential_isolation)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "15s" }

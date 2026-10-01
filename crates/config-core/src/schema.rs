@@ -56,6 +56,19 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub session: Option<ah_config_types::monitoring::SessionConfig>,
 
+    /// Credential storage and broker isolation (TPWI **M18**). Every key in it is
+    /// security-critical: `credentials.storage`, `credentials.broker-isolation` and
+    /// `credentials.native-projection` are in
+    /// [`ah_config_types::policy_floor::SecurityCriticalKey`], and
+    /// `credentials.plaintext-acknowledged` is the trusted-scope opt-in the
+    /// `{third_party_grant, credential_storage = plaintext}` invariant overrides.
+    ///
+    /// The section exists because this root is `deny_unknown_fields`: a key with no
+    /// schema makes the whole file fail to load, so an invariant over keys nobody can
+    /// write is an invariant over nothing.
+    #[serde(default)]
+    pub credentials: Option<ah_config_types::credential_storage::CredentialsConfig>,
+
     /// Sudo-broker configuration (scoped, audited on-the-fly privileged access).
     /// See `specs/Sandboxing/Sudo-Broker.md` for details.
     pub sudo: Option<ah_config_types::sudo::SudoConfig>,

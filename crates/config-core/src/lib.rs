@@ -39,7 +39,100 @@ pub struct Resolved {
     /// This is the data path consumed by the UI and `ah config <key> --explain`
     /// to surface an out-of-tree override that is masking a committed value.
     pub conflicts: Vec<ConflictRecord>,
+    /// Layers that were present but could not contribute, under
+    /// [`FileLayerPolicy::IgnoreInvalid`].
+    ///
+    /// **TPWI M17 residual 3.** This used to be nothing at all: the lenient branch
+    /// of [`load_file_layer`] was
+    /// `path.exists().then(|| read_layer_from_file(..).ok()).flatten()`, so a layer
+    /// that failed validation contributed **nothing and said nothing**. That is
+    /// fail-safe for a hostile repository and it defeats a security invariant in the
+    /// other direction: a layer carrying a security-critical relaxation *alongside
+    /// one unrelated typo* is dropped wholesale, so the refusal that layer was
+    /// supposed to trigger never fires and the operator sees no diagnostic either.
+    ///
+    /// The errors are **carried**, not printed and not fatal, because the two
+    /// consumers want different things: `ah config --explain-security` reports them
+    /// so the audit surface is honest, and the third-party launch gate **refuses**
+    /// when any of them is present — under a grant the floor cannot certify a
+    /// configuration it never saw.
+    pub layer_errors: Vec<LayerLoadError>,
 }
+
+/// A configuration layer that was present and could not be used.
+///
+/// Carries the scope and the path and **never the contents**: a TOML or schema error
+/// can quote the offending value, and the offending value in a configuration file is
+/// as likely as not a secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerLoadError {
+    /// The precedence position the layer would have occupied.
+    pub scope: Scope,
+    /// Where it is.
+    pub path: std::path::PathBuf,
+    /// Which of the two failures it was.
+    pub kind: LayerLoadErrorKind,
+}
+
+/// Which way a layer failed.
+///
+/// Two arms, because they are two different operator actions: an unreadable layer is
+/// a permission or filesystem problem, and an invalid one is an editing problem.
+/// Collapsing them into one message is what made the `EACCES` case indistinguishable
+/// from an absent file in the first place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerLoadErrorKind {
+    /// The path could not even be inspected — `EACCES`, `ELOOP`, an IO error.
+    ///
+    /// This arm exists because the lenient branch used `Path::exists()`, which
+    /// returns **false** on any IO error including `EACCES`. So a
+    /// security-critical layer that exists but is unreadable was indistinguishable
+    /// from one that is absent — the same silence as the invalid case, through a
+    /// different door, in a two-line neighbourhood where the strict path below had
+    /// already made the distinction with `try_exists`.
+    Unreadable,
+    /// The file was readable and its contents are not a valid configuration layer.
+    Invalid,
+}
+
+impl LayerLoadErrorKind {
+    /// Every kind.
+    pub const ALL: &'static [Self] = &[Self::Unreadable, Self::Invalid];
+
+    /// The stable, greppable identifier.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Unreadable => "configuration_layer_unreadable",
+            Self::Invalid => "configuration_layer_invalid",
+        }
+    }
+}
+
+impl LayerLoadError {
+    /// The stable, greppable identifier.
+    pub const fn id(&self) -> &'static str {
+        self.kind.id()
+    }
+}
+
+impl std::fmt::Display for LayerLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self.kind {
+            LayerLoadErrorKind::Unreadable => "could not be inspected",
+            LayerLoadErrorKind::Invalid => "is not a valid configuration layer",
+        };
+        write!(
+            f,
+            "{}: the {:?}-scope configuration layer at {} {what}, so it contributed nothing \
+             to the resolved configuration",
+            self.id(),
+            self.scope,
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for LayerLoadError {}
 
 /// A recorded configuration conflict surfaced as a **warning** during
 /// resolution (Configuration.md §"Conflict warnings (database repo vs in-tree
@@ -201,13 +294,63 @@ pub enum FileLayerPolicy {
     RejectInvalid,
 }
 
+/// Load one file-backed layer under `policy`, recording a
+/// [`LayerLoadError`] into `errors` rather than discarding one.
+///
+/// # What changed here, and why it is two fixes and not one
+///
+/// TPWI **M17 residual 3** and a second defect found in the same two lines. The
+/// lenient branch used to be one expression:
+///
+/// ```ignore
+/// Ok(path.exists().then(|| loader::read_layer_from_file(path, scope).ok()).flatten())
+/// ```
+///
+/// - `.ok().flatten()` **discards the error**, so an invalid layer contributed
+///   nothing and said nothing. That is the residual.
+/// - `path.exists()` returns **false on any IO error**, including `EACCES`, so an
+///   existing-but-unreadable layer was indistinguishable from an absent one. The
+///   strict branch below already used `try_exists().map_err(..)`, which means the
+///   distinction was understood two lines away and not carried over.
+///
+/// Both are the same failure — a security-critical layer silently resolving as
+/// though the file were not there — so both are closed the same way: the outcome is
+/// **recorded**, and the caller decides. The lenient policy still does not *fail*,
+/// because its whole purpose is that an ordinary `ah` invocation keeps working when
+/// some layer is broken; what it no longer does is stay quiet about it.
 fn load_file_layer(
     path: &std::path::Path,
     scope: Scope,
     policy: FileLayerPolicy,
+    errors: &mut Vec<LayerLoadError>,
 ) -> Result<Option<loader::Layer>> {
     if policy == FileLayerPolicy::IgnoreInvalid {
-        return Ok(path.exists().then(|| loader::read_layer_from_file(path, scope).ok()).flatten());
+        match path.try_exists() {
+            Ok(false) => return Ok(None),
+            Ok(true) => {}
+            Err(_) => {
+                errors.push(LayerLoadError {
+                    scope,
+                    path: path.to_path_buf(),
+                    kind: LayerLoadErrorKind::Unreadable,
+                });
+                return Ok(None);
+            }
+        }
+        // The error is dropped deliberately and the *fact* of it is kept: a TOML or
+        // schema error can quote the offending value, and quoting a configuration
+        // value into a diagnostic is how a secret reaches a log.
+        return match loader::read_layer_from_file(path, scope) {
+            Ok(layer) => Ok(Some(layer)),
+            Err(_) => {
+                errors.push(LayerLoadError {
+                    scope,
+                    path: path.to_path_buf(),
+                    kind: LayerLoadErrorKind::Invalid,
+                });
+                Ok(None)
+            }
+        };
     }
     let present = path.try_exists().map_err(|_| {
         anyhow::anyhow!(
@@ -248,26 +391,29 @@ pub fn load_all_with_policy(
     let mut prov = provenance::Provenance::default();
     let mut json = serde_json::json!({});
 
-    // Load file layers, keeping them alive for the merge process.
-    let system_layer = load_file_layer(&paths.system, System, policy)?;
-    let user_layer = load_file_layer(&paths.user, User, policy)?;
+    // Load file layers, keeping them alive for the merge process. Under
+    // `IgnoreInvalid` a layer that is present and unusable lands in `layer_errors`
+    // instead of vanishing — see `load_file_layer`.
+    let mut layer_errors: Vec<LayerLoadError> = Vec::new();
+    let system_layer = load_file_layer(&paths.system, System, policy, &mut layer_errors)?;
+    let user_layer = load_file_layer(&paths.user, User, policy, &mut layer_errors)?;
     let repo_layer = paths
         .repo
         .as_ref()
-        .map(|p| load_file_layer(p, Repo, policy))
+        .map(|p| load_file_layer(p, Repo, policy, &mut layer_errors))
         .transpose()?
         .flatten();
     let repo_user_layer = paths
         .repo_user
         .as_ref()
-        .map(|p| load_file_layer(p, RepoUser, policy))
+        .map(|p| load_file_layer(p, RepoUser, policy, &mut layer_errors))
         .transpose()?
         .flatten();
     let env_layer = env::env_overlay()?;
     let cli_config_layer = paths
         .cli_config
         .as_ref()
-        .map(|p| load_file_layer(p, CliConfig, policy))
+        .map(|p| load_file_layer(p, CliConfig, policy, &mut layer_errors))
         .transpose()?
         .flatten();
 
@@ -392,6 +538,7 @@ pub fn load_all_with_policy(
         json,
         provenance: prov,
         conflicts,
+        layer_errors,
     })
 }
 
@@ -481,6 +628,235 @@ fn enforcement_from_layer(system_json: &J) -> enforcement::Enforcement {
         }
     }
     enforcement::Enforcement { keys: set }
+}
+
+#[cfg(test)]
+mod m18_layer_error_tests {
+    //! TPWI **M18**, discharging M17 residual 3 and the third defect found in the same
+    //! two lines.
+    //!
+    //! These live in `config-core` and not only in the CLI because the defect is *here*:
+    //! an invalid or unreadable layer resolving as though the file were absent is a
+    //! property of [`super::load_file_layer`], and every test that reached it through
+    //! `ah agent start` would also pass against a version that reported the error and
+    //! then dropped it on the floor one frame up.
+
+    use super::*;
+
+    /// A `Paths` whose four optional layers all live in one temporary directory.
+    fn paths_in(root: &std::path::Path) -> paths::Paths {
+        paths::Paths {
+            system: root.join("system.toml"),
+            user: root.join("user.toml"),
+            repo: Some(root.join("repo").join(".agents").join("config.toml")),
+            repo_user: Some(root.join("repo").join(".agents").join("config.user.toml")),
+            cli_config: None,
+        }
+    }
+
+    /// An **absent** layer is not an error. The positive control for every assertion
+    /// below: without it, "an error was recorded" is satisfied by a loader that records
+    /// one for every path it is handed.
+    #[test]
+    fn an_absent_layer_records_no_error() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let resolved =
+            load_all_with_injected(&paths_in(root.path()), None, &[]).expect("absent layers load");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "absent layers must record nothing: {:?}",
+            resolved.layer_errors
+        );
+    }
+
+    /// A **valid** layer is not an error either, and it contributes.
+    #[test]
+    fn a_valid_layer_records_no_error_and_contributes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(root.path());
+        let repo = paths.repo.clone().expect("repo path");
+        std::fs::create_dir_all(repo.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&repo, "ui = \"tui\"\n").expect("write");
+        let resolved = load_all_with_injected(&paths, None, &[]).expect("valid layer loads");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "{:?}",
+            resolved.layer_errors
+        );
+        assert_eq!(
+            resolved.json.get("ui").and_then(|v| v.as_str()),
+            Some("tui")
+        );
+    }
+
+    /// **M17 residual 3.** An invalid layer used to contribute nothing and say nothing,
+    /// so a security-critical key sitting next to one unrelated typo was dropped
+    /// wholesale.
+    ///
+    /// Asserted on the **whole-file** outcome, as the ledger requires: the key that
+    /// *would* have been valid is absent from the merged document AND the drop is
+    /// reported. A fixture asserting only the first cannot tell "dropped it silently"
+    /// from "dropped it and said so", which is the entire residual.
+    #[test]
+    fn an_invalid_layer_is_recorded_rather_than_dropped_silently() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(root.path());
+        let repo = paths.repo.clone().expect("repo path");
+        std::fs::create_dir_all(repo.parent().expect("parent")).expect("mkdir");
+        // One valid key plus one unrelated schema error. `ui` is a closed two-variant
+        // enum, so `"emacs"` fails validation; `[sandbox] debug` is valid and is the key
+        // whose disappearance is the residual's payload.
+        std::fs::write(&repo, "ui = \"emacs\"\n\n[sandbox]\ndebug = true\n").expect("write");
+        let resolved = load_all_with_injected(&paths, None, &[]).expect("lenient load succeeds");
+        assert_eq!(
+            resolved.layer_errors.len(),
+            1,
+            "exactly one layer failed: {:?}",
+            resolved.layer_errors
+        );
+        let error = &resolved.layer_errors[0];
+        assert_eq!(error.kind, LayerLoadErrorKind::Invalid);
+        assert_eq!(error.id(), "configuration_layer_invalid");
+        assert_eq!(error.scope, Scope::Repo);
+        assert_eq!(error.path, repo);
+        // The whole layer really did not contribute — which is why the *report* is the
+        // fix rather than a partial merge.
+        assert!(
+            resolved.json.get("sandbox").is_none(),
+            "the valid half of an invalid layer must not be merged, or the engine has \
+             two different notions of what a layer is"
+        );
+        // And the diagnostic never quotes the file's contents.
+        let rendered = error.to_string();
+        assert!(!rendered.contains("emacs"), "{rendered}");
+        assert!(rendered.contains("config.toml"), "{rendered}");
+    }
+
+    /// **The third defect**, found while grounding M18 and not in the ledger: the lenient
+    /// branch used `Path::exists()`, which returns `false` on any IO error including
+    /// `EACCES`, while the strict branch two lines below used `try_exists().map_err(..)`.
+    ///
+    /// So an existing-but-**unreadable** security-critical layer was indistinguishable
+    /// from an absent one. The distinction is now made, and it is a *different* kind from
+    /// the invalid case because it is a different operator action.
+    ///
+    /// The fixture makes the *directory* non-searchable: a mode-000 file still stats
+    /// fine, so `try_exists` would answer `Ok(true)` and the failure would land in the
+    /// `Invalid` arm instead of testing this door at all.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_layer_is_a_different_kind_from_an_invalid_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // root ignores directory permissions, so the fixture cannot be built. Reported
+        // rather than passed: a test that cannot construct its input has tested nothing.
+        if std::fs::metadata("/proc/self").is_ok()
+            && std::fs::read_to_string("/proc/self/status")
+                .map(|s| s.lines().any(|l| l.starts_with("Uid:\t0\t")))
+                .unwrap_or(false)
+        {
+            // A skip notice belongs on the console; this is the documented test exception.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("SKIP: running as root, which bypasses the directory mode");
+            }
+            return;
+        }
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(root.path());
+        let repo = paths.repo.clone().expect("repo path");
+        let agents = repo.parent().expect("parent").to_path_buf();
+        std::fs::create_dir_all(&agents).expect("mkdir");
+        std::fs::write(&repo, "ui = \"tui\"\n").expect("write");
+
+        // Arm the restore BEFORE the discard: a mode-000 directory makes the `TempDir`
+        // drop fail, and a guard has to exist before the thing it guards.
+        struct ModeGuard(std::path::PathBuf);
+        impl Drop for ModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _guard = ModeGuard(agents.clone());
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        // The precondition that makes this fixture distinguish the two readers.
+        if repo.try_exists().is_ok() {
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("SKIP: the directory mode did not make the layer unstattable");
+            }
+            return;
+        }
+        assert!(
+            !repo.exists(),
+            "`Path::exists()` must answer false here — that is the defect"
+        );
+
+        let resolved = load_all_with_injected(&paths, None, &[]).expect("lenient load succeeds");
+        let kinds: Vec<LayerLoadErrorKind> = resolved.layer_errors.iter().map(|e| e.kind).collect();
+        assert!(
+            kinds.contains(&LayerLoadErrorKind::Unreadable),
+            "an unstattable layer must record Unreadable, not vanish: {:?}",
+            resolved.layer_errors
+        );
+        assert!(
+            !kinds.contains(&LayerLoadErrorKind::Invalid),
+            "an unstattable layer is not an invalid one: {:?}",
+            resolved.layer_errors
+        );
+
+        // The positive control, one variable changed: restore the mode and the same layer
+        // loads with no error at all.
+        std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o755)).expect("restore");
+        let resolved = load_all_with_injected(&paths, None, &[]).expect("load");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "{:?}",
+            resolved.layer_errors
+        );
+        assert_eq!(
+            resolved.json.get("ui").and_then(|v| v.as_str()),
+            Some("tui")
+        );
+    }
+
+    /// The two kinds are distinct, have unique snake_case ids, and the set is closed.
+    #[test]
+    fn the_layer_error_kinds_are_closed_and_unique() {
+        assert_eq!(LayerLoadErrorKind::ALL.len(), 2);
+        let mut ids: Vec<&str> = LayerLoadErrorKind::ALL.iter().map(|k| k.id()).collect();
+        let before = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), before);
+        for id in ids {
+            assert!(
+                id.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{id}"
+            );
+        }
+    }
+
+    /// Strict loading is unchanged: it still **fails** rather than recording.
+    ///
+    /// Stated because the fix touched the shared function, and a change that quietly
+    /// converted `RejectInvalid` into "record and continue" would turn resource
+    /// preparation's fail-closed behaviour into fail-open.
+    #[test]
+    fn strict_loading_still_fails_on_an_invalid_layer() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = paths_in(root.path());
+        let repo = paths.repo.clone().expect("repo path");
+        std::fs::create_dir_all(repo.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&repo, "ui = \"emacs\"\n").expect("write");
+        assert!(
+            load_all_with_policy(&paths, None, &[], FileLayerPolicy::RejectInvalid).is_err(),
+            "RejectInvalid must still refuse, not record"
+        );
+    }
 }
 
 #[cfg(test)]

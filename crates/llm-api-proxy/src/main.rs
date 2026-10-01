@@ -1125,6 +1125,78 @@ async fn run_raw_tls_mitm_launch(
         ))
     })?;
 
+    // ---- THE CO-LOCATION REFUSAL, SECOND, AND STILL BEFORE ANY SIDE EFFECT ----
+    //
+    // TPWI **M18**. This launcher spawns the MITM proxy and the agent child in **one
+    // process tree under one UID**, which is precisely the configuration the milestone
+    // exists to forbid: a prompt-injected agent can `ptrace` its parent, read
+    // `/proc/$PPID/{environ,mem,maps}`, open any socket the parent bound, and trigger a
+    // core dump. "The agent process cannot read the credential" is a claim about the
+    // operating system, and at one UID the OS does not enforce it.
+    //
+    // So under a third-party grant this launcher refuses. It does not try to become
+    // isolated — it *cannot*, because a convenience launcher that re-execs itself under a
+    // second account is a privileged launcher and that is a different program. What it can
+    // do is decline, which is what deliverable 3's "single-UID launch forbidden" means for
+    // the one caller that violates it today.
+    //
+    // The refusal is produced by `CredentialIsolationProfile::establish`, from the uid this
+    // process actually runs as — not from a flag, not from a mock. The two uids are equal
+    // by construction here, so the refusal is structural rather than configured.
+    //
+    // Unix-only because the *mechanism* is: `ah-credential-broker`'s isolation module is
+    // `getuid`/`prctl`/`ptrace`, and there is no Windows equivalent that this milestone
+    // landed. The non-unix branch below therefore refuses **unconditionally** rather than
+    // compiling the check away — a platform whose isolation mechanism is absent must not
+    // be the platform on which the gate silently disappears. (The ledger is explicit that
+    // Windows job objects are a resource-control mechanism and MUST NOT be presented as
+    // the isolation boundary; the real answer there is a VM or container, which is M19's.)
+    #[cfg(unix)]
+    if let Some(_witness) = session_trust.third_party_no_store() {
+        let uid = ah_credential_broker::isolation::current_uid();
+        let profile = ah_credential_broker::isolation::CredentialIsolationProfile {
+            // The broker (this process, which holds the shielding map and the upstream
+            // connection) and the agent (the child) are the same uid. That is the defect.
+            broker_uid: uid,
+            agent_uid: uid,
+            storage_mode: ah_config_types::credential_storage::CredentialStorageMode::BrokerOnly,
+            core_dumps_disabled: ah_credential_broker::isolation::core_dumps_disabled(),
+            broker_dumpable: ah_credential_broker::isolation::process_is_dumpable(),
+            admin_socket_dir: Some(out_dir.display().to_string()),
+            admin_socket_readers: vec![uid],
+        };
+        match profile.establish() {
+            // Unreachable while the two uids above are the same value, and kept as a
+            // `match` rather than an `expect` so a future privileged launcher that really
+            // does separate them gets the witness instead of a panic.
+            Ok(_) => {}
+            Err(refusal) => {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{refusal}\n\
+                         `raw-tls-mitm-launch` runs the proxy and the agent in one process \
+                         tree under one uid, so it cannot serve a third-party BYOS grant. \
+                         Use a host-level broker daemon under a dedicated service account, \
+                         or a privileged launcher that starts the proxy under the broker uid \
+                         and drops CAP_SYS_PTRACE before exec."
+                    ),
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    if session_trust.third_party_no_store().is_some() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "broker_colocated_with_agent: `raw-tls-mitm-launch` runs the proxy and the \
+             agent in one process under one security context, and this platform has no \
+             credential-isolation mechanism this build can check. Refusing to serve a \
+             third-party BYOS grant. Windows job objects are a resource-control \
+             mechanism, not an isolation boundary; use a VM or container executor.",
+        )));
+    }
+
     if command.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

@@ -957,6 +957,21 @@ active-proxy-m0-baseline output:
     cargo build --locked -p ah-active-proxy-bench --bins
     cargo run --locked -p ah-active-proxy-bench --bin active-proxy-cost-bench -- --output "{{output}}"
 
+# TPWI M18 gate: the credential-isolation profile and the out-of-TCB credential
+# broker.
+#
+# Four of the six named tests assert OS-level facts — two real UIDs, a denied
+# cross-UID /proc read, a refused PTRACE_ATTACH, an unreachable admin socket — and
+# `AH_REQUIRE_UID_ISOLATION_FIXTURE=1` turns a missing multi-UID user namespace into
+# a FAILURE instead of a recorded skip, exactly as `AH_REQUIRE_GOSTI_FIXTURE=1` does
+# above. This is what CI runs: a gate that silently skipped when its capability was
+# missing would be worse than one that is not run at all.
+#
+# The walk needs `unshare`, the setuid `newuidmap`/`newgidmap` helpers, and an
+# `/etc/subuid` range for the invoking user. It does NOT need root.
+test-tpwi-m18-credential-isolation *args: clean-ci-skipped-tests build-rust-test-binaries
+    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)" {{args}}'
+
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
 # BuildKit, the preloaded Git-capable base, a build, cache reuse, or cleanup is
