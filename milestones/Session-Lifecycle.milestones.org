@@ -194,6 +194,11 @@
       status: passing
       file: crates/ah-rest-server/src/executor.rs
 
+    - test_name: terminal_delivery_reaches_a_passthrough_session_socket
+      description: A passthrough recorder registers a write-only typed event runner, so terminal delivery reaches its follower session socket instead, and a session with no terminal at all fails explicitly
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
     - test_name: prompt_subscriber_write_failure_propagates_and_is_pruned
       description: A failed socket-writer acknowledgement propagates and removes the dead exclusive subscriber
       status: passing

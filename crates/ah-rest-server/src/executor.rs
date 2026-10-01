@@ -2658,18 +2658,39 @@ impl TaskExecutor {
     /// consumed them. A session with no recorder connection is an error, never
     /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+        let mut payload = message.as_bytes().to_vec();
+        payload.push(b'\n');
         let sender = {
             let guard = self.recorder_senders.lock().await;
             guard.get(session_id).cloned()
         };
-        let sender = sender.ok_or_else(|| {
+        if let Some(sender) = sender {
+            return sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
+                anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
+            });
+        }
+
+        // A *passthrough* recorder does not take a recorder-control
+        // registration: its task-manager connection is a write-only typed
+        // event runner, and it serves follower input on its own session
+        // socket instead. That socket is the same PTY, reached the way an
+        // attached `ah` terminal reaches it, so terminal delivery works for
+        // both recorder flavours rather than only the raw one.
+        let socket_path = self.session_socket_path(session_id).await.ok_or_else(|| {
             anyhow::anyhow!("no recorder connection available for session {session_id}")
         })?;
-        let mut payload = message.as_bytes().to_vec();
-        payload.push(b'\n');
-        sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
-            anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
-        })?;
+        let mut stream =
+            ah_core::task_manager_ipc::connect(&socket_path).await.with_context(|| {
+                format!(
+                    "no terminal connection for session {session_id}: connecting its session \
+                     socket {} failed",
+                    socket_path.display()
+                )
+            })?;
+        TaskManagerMessage::InjectInput(payload)
+            .write_to(&mut stream)
+            .await
+            .with_context(|| format!("failed to write terminal input to session {session_id}"))?;
         Ok(())
     }
 
@@ -11649,6 +11670,64 @@ mod tests {
         );
         drop(message_rx);
         recorder.abort();
+        Ok(())
+    }
+
+    /// A **passthrough** recorder takes a typed, write-only event-runner
+    /// registration, so it never appears in `recorder_senders`; it serves
+    /// follower input on its own session socket instead. Terminal delivery
+    /// must reach that socket, or every daemon-launched session (which is all
+    /// of them) would report "no recorder connection" and strand the input.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn terminal_delivery_reaches_a_passthrough_session_socket() -> anyhow::Result<()> {
+        let mut log =
+            ExecutorFailureLog::new("terminal-delivery-reaches-passthrough-session-socket");
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+
+        // Stand in for the passthrough recorder's follower socket.
+        let socket_path = rest_session_socket_path(&session_id);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&socket_path);
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)?;
+        executor
+            .session_socket_paths
+            .lock()
+            .await
+            .insert(session_id.clone(), socket_path.clone());
+        let follower = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            TaskManagerMessage::read_from(&mut stream).await.map_err(anyhow::Error::from)
+        });
+
+        executor.inject_message(&session_id, "reach the pty").await?;
+        let frame = timeout(Duration::from_secs(2), follower).await???;
+        let _ = writeln!(log.file, "session={session_id} frame={frame:?}");
+
+        match frame {
+            TaskManagerMessage::InjectInput(bytes) => {
+                assert_eq!(bytes, b"reach the pty\n");
+            }
+            other => panic!("terminal delivery must be InjectInput, got {other:?}"),
+        }
+
+        // With neither a recorder-control sender nor a session socket, the
+        // failure is explicit rather than a silent success.
+        let unknown = executor.inject_message("no-such-session", "nowhere").await;
+        let _ = writeln!(log.file, "unknown={unknown:?}");
+        assert!(
+            unknown.is_err_and(|error| error.to_string().contains("no recorder connection")),
+            "a session with no terminal must fail loudly"
+        );
         Ok(())
     }
 
