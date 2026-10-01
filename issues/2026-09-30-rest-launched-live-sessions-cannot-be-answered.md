@@ -2,7 +2,7 @@
 
 |             |                                                         |
 | ----------- | ------------------------------------------------------- |
-| Status      | open                                                    |
+| Status      | fixed (2026-10-01)                                      |
 | Recorded    | 2026-09-30                                              |
 | Observed in | agent-harbor `e88f743e2` (`agents-to-dev-2026-09-30`)   |
 | Area        | REST session delivery, feedback responses, ACP launcher |
@@ -104,3 +104,25 @@ the only neighbouring record is
 `2026-09-30-rest-dormant-session-resume-rejects-git-provider.md`, which is a
 different defect — that one is `Dormant` session resume failing on the Git
 provider, this one is a `Live` session with no subscriber.
+
+## Resolution
+
+Delivery is now liveness-agnostic, by product-owner ruling. `Session::deliver`
+pushes a live session through its registered structured-prompt consumer when it
+has one, and otherwise writes the message to the PTY that wraps its TUI; a
+session that is not running is resumed as before. A live session is refused
+only when no transport can reach it at all, and the error then names every
+cause.
+
+This applies to a _follow-up prompt_ as well as a feedback answer, so the
+"not decided by any single spec" question recorded above is decided: the
+`accepted=false, stopReason=structured_prompt_unavailable` outcome is no longer
+the response to a live session without a consumer, only to one with no
+reachable transport. `specs/Session-Lifecycle.md`, `specs/REST-Service/API.md`,
+`specs/Agent-Feedback.md` and the Session-Lifecycle milestone were corrected to
+agree with each other and with the implementation, and the milestone records the
+reversal with its date.
+
+The PTY is byte-level and fire-and-forget: over that route `delivered` means the
+bytes reached the terminal, not that the agent consumed them. The specs say so
+rather than implying the stronger structured-consumer guarantee.
