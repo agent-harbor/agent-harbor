@@ -34,6 +34,10 @@ and refinement are different problems and get different loop modes.
   "independently reviewed and found sound" (refinement).
 - Make refinement a **first-class, resumable, checkpointed campaign** — like
   `ah implement` — with an honest convergence ledger, not a one-shot pass.
+- **Refinement revises design, never the authoritative requirements.** A
+  finding that would change an authoritative requirement goes to the developer
+  as a `requirements.change` decision (see
+  [Findings against authoritative requirements](#findings-against-authoritative-requirements)).
 - **Agentic where judgment dominates, rigid where it doesn't**: an agentic
   supervisor for refinement that calls deterministic, verifiable tools
   (bundle / review / triage / apply / lint / commit) for every mechanical step.
@@ -329,6 +333,12 @@ input (not from agent inference) and MUST set provenance on generated items. Dow
 consumers — most importantly the Manager Agent — **read these files**; the authoritative
 requirements are never re-derived ad hoc or injected as free text.
 
+How to write authoritative requirements (as outcomes, with required means labelled as
+non-negotiable constraints) and how design traces to them is defined once, in
+[Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
+The generated suite follows it: architecture components and technology decisions carry a
+`Serves:` field (see the [Architecture Template](#architecture-template)).
+
 ### Tier 2: Technical Documents (Both, expanded in deepspec)
 
 | Document                      | Description                           | When Generated            |
@@ -621,7 +631,8 @@ Each round, per subsystem:
 1. **Bundle by subsystem.** Assemble a focused review pack (one named
    [bundle](CLI.md#ah-bundle) per subsystem: the specs under review, preceded by
    the bundle's Glossary and Architecture-Map primer so a cold reviewer can
-   orient). Keep packs small
+   orient, and by the project's authoritative requirements so the reviewer can
+   tell what is binding from what is design). Keep packs small
    enough for a single review submission; the full suite in one bundle produces
    shallow reviews.
 2. **Review — independent and open-ended.** Send each pack to independent
@@ -668,6 +679,11 @@ Distinguish two review kinds and do not conflate them:
   These lenses do not "converge" — they stay productive indefinitely, which is
   the point. Their continued output is a sign of health, not of an unfinished
   spec.
+
+  A frame challenge aimed at agent-decided design is an ordinary finding. One
+  aimed at an authoritative requirement is welcome too, but it is
+  [routed to the developer](#findings-against-authoritative-requirements) and
+  never applied.
 
 ### Reviewer diversity and isolation
 
@@ -773,6 +789,42 @@ only one in which a single answer can be part legible and part not.
   field stays legible. The four fields the apply step consumes have no such
   latitude: without them there is nothing to apply.
 
+### Findings against authoritative requirements
+
+A finding that would change an authoritative requirement
+(`Authoritative-Requirements.md` or `:origin: developer` content) is triaged
+`REQUIREMENT_CHANGE`, in addition to `ACCEPT` / `ALREADY_PRESENT` / `NO_FINDINGS`.
+The name mirrors the [`requirements.change`](Organizational-Context.md) consent
+category that governs who may approve such a change.
+
+- **Never applied.** The apply step receives only `ACCEPT` findings. A
+  `REQUIREMENT_CHANGE` finding is recorded in the round record and raised to the
+  developer as a `requirements.change` decision through the
+  [Manager Agent](Manager-Agent.md)'s consent boundary. It names the requirement,
+  the challenge and the reviewer's proposed alternative.
+- **The authoritative-requirements floor.** Like
+  [the gutting floor](#the-gutting-floor), this protects the step that edits
+  documents. `Authoritative-Requirements.md` and every `:origin: developer` item
+  that the apply or consolidation step could reach are snapshotted before the
+  step. The step is refused if any of them changed. The check is a byte
+  comparison, not a judgement. It still holds when a finding that should have
+  been `REQUIREMENT_CHANGE` was triaged `ACCEPT`.
+- **Rulings are kept.** When the developer keeps a challenged requirement, the
+  reason is added to it, which is a developer edit, so a later reviewer raising
+  the same challenge triages as `ALREADY_PRESENT`. When the developer changes a
+  requirement, design that served the old wording becomes a finding in the next
+  round.
+- **An open challenge blocks convergence** (clause 6 of
+  [Convergence, defined](#convergence-defined)). The loop does not wait on the
+  developer. It stops at its round cap, and `ah spec status` names the open
+  `requirements.change` decisions.
+
+> **Implementation status:** ☐ `REQUIREMENT_CHANGE`, the
+> authoritative-requirements floor and the routing to `requirements.change` are
+> not implemented yet. Today `crates/ah-cli/src/spec.rs`
+> (`TRIAGE_STATUS_TOKENS`) and the triage prompts under `ah-lib/workflows/` know
+> only `ACCEPT`, `ALREADY_PRESENT` and `NO_FINDINGS`.
+
 ### Design-as-planned voice (and why)
 
 The refined spec MUST read as though the design was always this way. In the spec
@@ -875,6 +927,10 @@ because the most recent review was short:
    Those campaigns are indistinguishable from a converged one on the first four
    signals alone, and they must not share a verdict with it.
 
+6. **no `REQUIREMENT_CHANGE` finding against the subsystem is awaiting the
+   developer.** While the requirements a subsystem serves are under open
+   challenge, its design cannot be judged sound against them.
+
 Track, per round: **new must-fix findings**, **contradictions introduced**, and
 **rounds since the last new must-fix**. These are the real convergence signals;
 "the reviewer had less to say" is not one. Clauses 1–4 read the LATEST round and
@@ -909,6 +965,11 @@ subsystem that is merely early.
   else.
 - **Accepting a gutted document as a round's work** — an apply that re-emitted
   the spec instead of editing it, with nothing downstream that would notice.
+- **Applying a finding that rewrites an authoritative requirement** as if it
+  were a design fix, so the suite quietly starts building a different product.
+  The authoritative-requirements floor refuses it.
+- **Recording a means as if it were the outcome**, which shields an incidental
+  design choice from review as though it were the developer's.
 - **An inert campaign** — every round reviewed, nothing ever found, nothing ever
   applied — reads exactly like a converged one on signals 1–4, and converges on
   them. Only clause 5 tells the two apart.
@@ -1341,6 +1402,8 @@ C4Container
 
 ### Component: <Name> [status:proposed]
 
+**Serves:** <areq IDs, e.g. `AUTH-AREQ3`, or `:origin: developer` features this realizes>
+
 **Responsibility:** <What this component does>
 
 **Technology:** <Stack/framework>
@@ -1373,6 +1436,8 @@ sequenceDiagram
 ## Technology Decisions
 
 ### TD-001: <Decision Title> [status:proposed]
+
+**Serves:** <areq IDs, e.g. `AUTH-AREQ3`, or `:origin: developer` features this realizes>
 
 **Context:** <Why this decision is needed>
 
@@ -2067,6 +2132,13 @@ Do not limit yourself to gaps in the text as written. In priority order:
 5. **Adversarial / failure** — what a malicious actor, a partial failure, or a
    race does here.
 6. **Scale** — what breaks at 10×–100× tenants/load/data.
+
+The bundle opens with the developer's AUTHORITATIVE REQUIREMENTS. They are
+binding. You may challenge one, but mark that finding REQUIREMENT-CHANGE and
+quote the requirement; it will be put to the developer rather than applied.
+Everything else is agent-decided design: propose replacing any of it, and say
+which authoritative requirements your alternative serves. Also report any
+requirement or design element that records a means as if it were the outcome.
 
 For each finding: SEVERITY (CRITICAL/HIGH/MEDIUM/LOW), exact location
 (document + section), the precise problem, a concrete failure scenario, and a

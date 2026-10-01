@@ -118,7 +118,7 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: An agent that runs after an implementation session to detect goal abandonment and select appropriate reviewers for the completed work. Purely analytical: it compares modified files, git status and test logs against the active milestone's deliverables and reports what is provably complete, never altering code or milestone status.
 - **Code**: `auditor` session role; prompt at `ah-lib/roles/auditor/lite-prompt.md`; configured under `[prompts.roles.auditor]`.
 - **Notes**: **Formerly called "Coordinator"** (renamed 2026-09-30). The name was reassigned to the persistent workspace oracle in [Coordinator-Agent.md](Coordinator-Agent.md), which is a different thing: this role is ephemeral and scoped to one implementation pass. "Auditor" was chosen because it is what this project's own prose already called the activity — "the M24 audit found eleven of their deliverables unimplemented" — and because an audit is exactly the comparison of claims against evidence that the role performs.
-- **Not**: `ah review`'s *coordinator branch* / coordinator worktree, or `ManagedLaunchCoordinator`. Those are unrelated uses of the word and were not renamed.
+- **Not**: `ah review`'s _coordinator branch_ / coordinator worktree, or `ManagedLaunchCoordinator`. Those are unrelated uses of the word and were not renamed.
 
 **Supervisor**
 
@@ -226,7 +226,7 @@ refer to the canonical term and include the legacy name in parentheses.
   deliberate**; renaming it was considered and rejected on 2026-09-30.
 
   `--workflow` was rejected because "workflow" is already taken twice: `ah-lib/workflows/`
-  holds *named procedures* (`feature-discovery`, `spec-generation`), so `--workflow`
+  holds _named procedures_ (`feature-discovery`, `spec-generation`), so `--workflow`
   would read as selecting one of those; and Long-Horizon-Task-Execution reserves
   "workflow" for **Level 1** ("planning workflow") as against Level 2's
   "milestone-execution **loop**", a distinction it maintains on purpose. It also
@@ -238,13 +238,13 @@ refer to the canonical term and include the legacy name in parentheses.
   selector (`--driver docker|podman`), and because this project already uses "**loop
   driver**" for the code that runs a loop — so `--driver rigid` would be ambiguous with
   that artifact. "Agentic loop" is, by contrast, established terminology that `--loop
-  agentic` sits inside.
+agentic` sits inside.
 
   `--loop`'s one wart is acknowledged: `agentic` is specified as having "no fixed loop",
   so the pairing is mildly paradoxical in the spec's own phrasing, while remaining
   idiomatic in general usage.
 
-- **Not**: `--merge-policy`, which governs the *landing decision* (whether a
+- **Not**: `--merge-policy`, which governs the _landing decision_ (whether a
   coordinator branch merges into the invoking branch) rather than who resolves a
   conflict. The two are independent; see
   `milestones/2026-09-30-review-loop-modes.milestones.org`.
@@ -435,10 +435,11 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Definition**: A user of the **software the developer is building** with Agent Harbor — _not_ an Agent Harbor user.
 - **Notes**: `specs/Multi-OS-Testing.md` formerly redefined "End-User" to mean the Agent Harbor client user (the opposite); that local redefinition is deprecated — use **Developer** for the Agent Harbor user.
 
-**Authoritative Requirements**
+**Authoritative Requirements** (aka **areqs**)
 
 - **Definition**: The subset of a project's spec content that is **authoritatively the developer's** — things we are _certain_ the developer wants (stated intent, mandated features, non-negotiable constraints) — as opposed to content the agents decided or inferred. Captured in designated spec files / provenance markers (see [Spec-Writing.md](Spec-Writing.md), [Feature-Catalog.md](Feature-Catalog.md)).
 - **Notes**: The Manager Agent must stay aligned with the authoritative requirements; it reads them from the project's spec files rather than having them injected ad hoc. See [Manager-Agent.md](Manager-Agent.md).
+- **Writing and reviewing them**: State them as outcomes, and label any required means a _non-negotiable constraint_. Everything else in a spec is **design**, which names the requirements it serves and which review may replace. A finding that would change an authoritative requirement goes to the developer and is never applied. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
 
 ## Usage Guidance
 

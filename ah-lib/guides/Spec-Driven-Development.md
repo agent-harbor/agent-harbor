@@ -41,6 +41,25 @@ Structure specifications as a **modular, chunk-friendly wiki** (the Karpathy wik
 - **Dense Cross-Linking**: Connect related documents using explicit relative markdown links (e.g. `[Session Protocol](../protocols/session.md)`). Dense links create an explorable knowledge graph that agents can traverse systematically.
 - **Root Indexes as Routing Tables**: Root index files should be lightweight directories of pointers, not consolidated copy-pastes of detail pages.
 
+## Authoritative Requirements vs. Design
+
+Every statement in a specification is one of two kinds, and they differ sharply in who may change them:
+
+| Kind                                                                        | What it is                                                                                                                                              | Who changes it                                                                                                                                 |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Authoritative requirements**, aka **areqs** (see [Glossary][glossary-ar]) | What the developer (whoever drives the product's development) has stated or explicitly confirmed: intent, mandated features, non-negotiable constraints | Only the developer, by an explicit decision with a recorded reason. Binding on every agent and reviewer                                        |
+| **Design**                                                                  | Everything else: components, protocols, data models, decision records, invariants in code                                                               | Anyone who shows that a replacement serves the same authoritative requirements at least as well. Proposing better design is what review is for |
+
+[glossary-ar]: ../../specs/Glossary.md
+
+Rules:
+
+1. **Give each areq a greppable ID and its own place.** Areqs sit in a dedicated section before any design, one heading per areq. The heading carries an ID `<NS>-AREQ<n>`, where `<NS>` is the initiative's namespace, the same prefix its milestones use (e.g. `AUTH-AREQ3` beside `AUTH-M1`). IDs are unique within the repository and never reused or renumbered. References from another repository add the repository name. Non-goals are areqs that state an exclusion and share the same series. Each areq states its outcome, a one-line rationale and how satisfaction is observed. When the developer changes an areq, the reason goes in the commit message or in a decision record the areq links to.
+2. **State authoritative requirements as outcomes.** Apply the **substitution test**: a requirement that two materially different designs could both satisfy is stated as an outcome. One that names a technology, vendor, table, protocol or parameter value is stated as a means. A means written as if it were the outcome forbids every alternative, including ones the developer would accept. "All products MUST use provider X as the sole identity authority" hides the outcome "a customer signs in once across our products", and it rules out audiences that are not the developer's customers.
+3. **Label required means as non-negotiable constraints.** When the developer really does require a means ("Use SQLite, not Postgres"), record it as an authoritative requirement and label it a non-negotiable constraint. A reviewer can then tell a deliberate constraint from an incidental design choice.
+4. **Design serves requirements.** Each significant design element names the areqs it serves (`Serves: AUTH-AREQ3`). Design that serves none is a finding: either a requirement is missing or the design is unnecessary.
+5. **Review never rewrites authoritative requirements.** Findings against design are applied normally. A finding that would change an authoritative requirement is raised to the developer as an open question, never applied by a reviewer or an agent. If the developer keeps the requirement, the reason is added to it, so the next reviewer sees the question already answered. In an Agent Harbor session, this question is a `requirements.change` decision, and `ah spec refine` enforces the rule ([Spec-Writing.md](../../specs/Spec-Writing.md#findings-against-authoritative-requirements)).
+
 ## Spec Evolution: Early Design vs. Mature Specs
 
 Specifications are living contracts that mature as code is built and shipped.
