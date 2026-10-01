@@ -14,8 +14,8 @@ name = "network_test_orchestrator"
 path = "src/test_orchestrator.rs"
 
 [[bin]]
-name = "curl_tester"
-path = "src/curl_tester.rs"
+name = "connect_tester"
+path = "src/connect_tester.rs"
 
 [[bin]]
 name = "port_collision_tester"

@@ -35,7 +35,7 @@ SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # Kept in step with tests/attic_workflow_contract.py's EXPECTED_CALLERS, which
 # owns the reviewed per-workflow breakdown of these calls.
-EXPECTED_SETUP_CALLS = 56
+EXPECTED_SETUP_CALLS = 58
 
 # The runner housekeeping steps call `nix-collect-garbage`, and every such call
 # is deliberately suffixed with `|| true` so that a failed reclamation never

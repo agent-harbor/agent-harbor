@@ -825,6 +825,36 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub branch_id: Option<String>,
 
+    /// Run through the local daemon's sandbox-job API (AH2) instead of in this
+    /// process. The daemon is started on demand; output is streamed back and
+    /// this command exits with the job's exit code. Equivalent to
+    /// `AH_SANDBOX_VIA_DAEMON=1`. See `specs/REST-Service/Direct-Sandbox-Launch.md`.
+    #[arg(long = "via-daemon")]
+    #[serde(skip)]
+    pub via_daemon: bool,
+
+    /// Launch through the daemon (implies `--via-daemon`), print the created
+    /// sandbox job as JSON and return immediately.
+    #[arg(long = "detach")]
+    #[serde(skip)]
+    pub detach: bool,
+
+    /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
+    /// when omitted); the job is destroyed when it elapses.
+    #[arg(long = "ttl", value_name = "SECONDS")]
+    #[serde(skip)]
+    pub ttl: Option<u64>,
+
+    /// Job name for `--via-daemon`/`--detach` (unique among live jobs).
+    #[arg(long = "job-name", value_name = "NAME")]
+    #[serde(skip)]
+    pub job_name: Option<String>,
+
+    /// Job label `KEY=VALUE` for `--via-daemon`/`--detach` (repeatable).
+    #[arg(long = "label", value_name = "KEY=VALUE")]
+    #[serde(skip)]
+    pub labels: Vec<String>,
+
     /// Command and arguments to run in the sandbox
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     #[serde(skip)]
@@ -1222,6 +1252,9 @@ impl SandboxRunArgs {
         let overlay: Vec<PathBuf> =
             effective_config.overlay_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
+        let blacklist: Vec<PathBuf> =
+            effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
+        #[allow(unused_variables)]
         let tmpfs_size = effective_config.effective_tmpfs_size().to_string();
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
@@ -1597,6 +1630,8 @@ impl SandboxRunArgs {
                 working_dir: Some(sandbox_working_dir.as_path()),
                 tmpfs_size: Some(&tmpfs_size),
                 cgroup: cgroup_config,
+                static_mode: effective_config.effective_mode() == SandboxMode::Static,
+                blacklist: &blacklist,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4092,6 +4127,13 @@ pub struct SandboxArgs<'a> {
     /// Writable cgroup-v2 root delegated exclusively to this invocation and
     /// the exact effective resource limits to enforce below it.
     pub cgroup: CgroupConfig,
+    /// Static (default-deny) filesystem mode: seal the whole tree read-only
+    /// and re-open only the workspace, `mount_rw`, the private `/tmp` and
+    /// `/dev/shm`, and ephemeral overlays. See
+    /// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1.
+    pub static_mode: bool,
+    /// Paths hidden inside the sandbox in static mode (`--blacklist`).
+    pub blacklist: &'a [PathBuf],
 }
 
 // New API with single config struct to reduce argument count
@@ -4192,7 +4234,14 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         }
     }
 
-    let mut fs_config = sandbox_core::FilesystemConfig::default();
+    let mut fs_config = sandbox_core::FilesystemConfig {
+        static_mode: args.static_mode,
+        // The library default blacklist (`/home`, `/etc/passwd`, ...) is a
+        // placeholder that would hide the workspace and the identity files;
+        // the CLI hides exactly what the user configured.
+        blacklist_paths: args.blacklist.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+        ..sandbox_core::FilesystemConfig::default()
+    };
 
     if let Some(dir) = args.working_dir {
         let dir_str = dir.to_string_lossy().to_string();
@@ -4209,6 +4258,25 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     for path in args.overlay {
         fs_config.overlay_paths.push(path.to_string_lossy().to_string());
+    }
+
+    // Static mode seals $HOME read-only. Keep toolchains working by giving
+    // their well-known cache directories an ephemeral copy-on-write overlay:
+    // host contents stay readable, writes are discarded at exit and never
+    // reach the host or another sandbox (spec §5.4.1 "Default tool-cache
+    // overlays"). Only directories that exist are overlaid.
+    if args.static_mode {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())
+        {
+            for dir in
+                sandbox_core::policy::default_tool_cache_dirs(&home, |k| std::env::var(k).ok())
+            {
+                let dir_str = dir.to_string_lossy().to_string();
+                if dir.is_dir() && !fs_config.overlay_paths.contains(&dir_str) {
+                    fs_config.overlay_paths.push(dir_str);
+                }
+            }
+        }
     }
 
     sandbox = sandbox.with_filesystem(fs_config);
@@ -4277,6 +4345,10 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         working_dir,
         tmpfs_size: None,
         cgroup,
+        // `ah agent start` runs interactive agents that keep state under
+        // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
+        static_mode: false,
+        blacklist: &[],
     })
 }
 
@@ -7106,6 +7178,11 @@ mod tests {
             agentharborfs_socket: None,
             no_escape: false,
             branch_id: None,
+            via_daemon: false,
+            detach: false,
+            ttl: None,
+            job_name: None,
+            labels: Vec::new(),
             command: vec!["true".to_string()],
         }
     }

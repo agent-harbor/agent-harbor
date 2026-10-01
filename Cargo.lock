@@ -15843,6 +15843,7 @@ name = "sandbox-fs"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "libc",
  "nix 0.27.1",
  "serde",
  "serde_json",
@@ -15860,6 +15861,7 @@ dependencies = [
  "ah-snapshot-service",
  "anyhow",
  "cgroup-enforcement-tests",
+ "nix 0.27.1",
  "sandbox-core",
  "sandbox-fs",
  "tempfile",

@@ -84,6 +84,7 @@ pub mod quic_recording_ingest;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
+pub mod sandbox_jobs;
 pub mod scheduled_task_system_handlers;
 pub mod sdk_auth;
 pub mod security_audit;

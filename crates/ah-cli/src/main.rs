@@ -526,6 +526,9 @@ async fn run() -> Result<()> {
         Some(Commands::ScheduledTask(args)) => args.subcommand.run(&config_result.config).await,
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
+            AgentCommands::Sandbox(ref args) if ah_cli::sandbox_jobs::wants_daemon(args) => {
+                ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+            }
             AgentCommands::Sandbox(ref args) => {
                 args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
             }
@@ -677,6 +680,9 @@ async fn run() -> Result<()> {
             args.run(&repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Sandbox(ref args)) if ah_cli::sandbox_jobs::wants_daemon(args) => {
+            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+        }
         Some(Commands::Sandbox(ref args)) => {
             args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
         }

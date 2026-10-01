@@ -2628,6 +2628,25 @@ merge semantics: only the fields present in the request body are updated.
   - Merge semantics: fields absent from the request body are left unchanged.
   - The preferences directory is created automatically if it does not exist.
 
+#### Direct Sandbox Jobs (no agent)
+
+Launch, track and destroy an arbitrary process in an isolated substrate
+(`local-sandbox` | `vm` | `cloud-vm`) with no agent session — the CI-runner
+execution surface (AH2 of the Sovereign CI Fleet campaign). Fully specified in
+[Direct-Sandbox-Launch.md](Direct-Sandbox-Launch.md):
+
+- `GET /api/v1/sandbox/capabilities` — Ed25519-signed capability manifest; runner
+  labels are derived from it.
+- `POST /api/v1/sandbox-jobs` — launch (`Idempotency-Key` honoured; `name`
+  unique among live jobs).
+- `GET /api/v1/sandbox-jobs[?label=k=v&state=&substrate=&includeTombstones=]` — list.
+- `GET /api/v1/sandbox-jobs/{job}` — get by id or name.
+- `DELETE /api/v1/sandbox-jobs/{job}[?wait=false]` — idempotent destroy.
+- `GET /api/v1/sandbox-jobs/{job}/logs?stream=stdout|stderr&offset=N` — output.
+- `POST /api/v1/sandbox-jobs/cleanup` — idempotent teardown from a `cleanupToken`.
+
+`ah agent sandbox --via-daemon` / `--detach` launch through these endpoints.
+
 #### Executor Fleet
 
 Endpoints for querying registered executor hosts and fleet availability.

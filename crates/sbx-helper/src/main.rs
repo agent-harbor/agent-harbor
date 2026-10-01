@@ -8,7 +8,7 @@ use clap::Parser;
 #[cfg(target_os = "linux")]
 use sandbox_core::{CgroupConfig, NamespaceConfig, ProcessConfig, Sandbox};
 #[cfg(target_os = "linux")]
-use sandbox_fs::{FilesystemConfig, FilesystemManager};
+use sandbox_fs::FilesystemConfig;
 
 #[cfg(target_os = "linux")]
 use ah_logging::{Level, LogFormat, init};
@@ -179,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
     let mut fs_config = FilesystemConfig::default();
     if let Some(rw_dir) = &args.rw_dir {
         fs_config.working_dir = Some(rw_dir.clone());
+        fs_config.bind_mounts.push((rw_dir.clone(), rw_dir.clone()));
     }
     fs_config.static_mode = args.static_mode;
     fs_config.overlay_paths = args.overlay.clone();
@@ -270,45 +271,36 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let fs_manager = FilesystemManager::with_config(fs_config);
+    // The filesystem policy is applied by the sandbox child inside its own
+    // mount namespace (`ProcessManager::mount_proc`). Nothing is mounted in the
+    // helper's own (host) namespace, and there is no host-side
+    // `Sandbox::start()`: it would try to enter namespaces in this
+    // multi-threaded process and set up mounts on the host.
+    sandbox = sandbox.with_filesystem(fs_config);
 
-    // Start sandbox (enter all namespaces in single unshare() call). Once this
-    // succeeds, every later path is funneled through both filesystem and
-    // cgroup cleanup, including setup failures before the workload starts.
-    sandbox.start().await?;
-
-    let execution = async {
-        // Set up filesystem isolation (executed within user namespace context).
-        fs_manager.setup_mounts().await?;
-
-        // Set network target PID if networking is enabled.
-        if args.allow_network {
-            let current_pid = std::process::id();
-            sandbox.set_network_target_pid(current_pid)?;
-            info!("Set network target PID to {}", current_pid);
-        }
-
-        // Execute the process as PID 1 in the child and wait for completion.
-        sandbox.exec_process().await
+    if args.allow_network {
+        let current_pid = std::process::id();
+        sandbox.set_network_target_pid(current_pid)?;
+        info!("Set network target PID to {}", current_pid);
     }
-    .await;
+
+    // Execute the process as PID 1 in the child and wait for completion;
+    // cgroup cleanup runs on every path, including setup failures.
+    let execution = sandbox.exec_process().await;
     let cgroup_cleanup = sandbox.stop();
-    let filesystem_cleanup = fs_manager.cleanup_mounts().await;
-    match (execution, cgroup_cleanup, filesystem_cleanup) {
-        (Ok(()), Ok(()), Ok(())) => {
+    match (execution, cgroup_cleanup) {
+        (Ok(()), Ok(())) => {
             info!("Sandbox execution completed successfully");
             Ok(())
         }
-        (execution, cgroup_cleanup, filesystem_cleanup) => {
+        (execution, cgroup_cleanup) => {
             error!(
                 ?execution,
                 ?cgroup_cleanup,
-                ?filesystem_cleanup,
                 "Sandbox execution or cleanup failed"
             );
             execution?;
             cgroup_cleanup?;
-            filesystem_cleanup?;
             Ok(())
         }
     }
