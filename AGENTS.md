@@ -20,90 +20,20 @@ Top-level `ah` subcommands relevant to agent-driven work:
 
 # Using Agent Harbor agentically
 
-When the operator **explicitly asks** for Agent Harbor's agentic CLI interface to
-be used for a task — "use agent harbor for this", "run it through the `ah` CLI",
-"spawn an AH session" — read the skill
-[`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`](ah-lib/skills/Agentic-Development-With-Agent-Harbor.md)
-and follow it. That skill is the interface guide and is written to be distributed
-to any project; this section is what additionally applies **here**, because here
-you are also the one who fixes what you find.
+When the operator **explicitly asks** for Agent Harbor's own CLI to be used for a
+task — "use agent harbor for this", "run it through `ah`", "spawn an AH session" —
+read [`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`](ah-lib/skills/Agentic-Development-With-Agent-Harbor.md)
+for the interface, and
+[`docs/contributors/how-to-drive-agent-harbor-agentically.md`](docs/contributors/how-to-drive-agent-harbor-agentically.md)
+for what additionally applies in this repository. Do not reach for it unprompted:
+driving a task through `ah` costs more than doing the work directly, and whether
+that buys something is the operator's call.
 
-Do not reach for it unprompted. Driving a task through `ah` costs more than doing
-the work directly, and whether that cost buys something — isolation, parallelism,
-another operating system, a durable recording — is the operator's call.
-
-## Expect to find problems, and file them
-
-This interface is new and under-exercised. **Issues are expected**, and surfacing
-them is part of the task rather than a distraction from it.
-
-The bar is lower than "a crash": *any situation in which you ended up confused is
-a sub-par agentic UX experience, and is to be filed as an issue.* If output was
-literally accurate and you still drew a confident wrong conclusion from it, that is
-a defect. If you could not tell a slow session from a stuck one, if a command's
-name suggested something it does not do, if you had to read source to learn what a
-flag means — file it.
-
-Follow [`ah-lib/guides/Recording-Issues.md`](ah-lib/guides/Recording-Issues.md).
-Two rules carry most of the weight:
-
-1. **Ground the expectation in the specs**, quoting the contradicted passage
-   *verbatim*. Do not invent a section heading to cite — if what you need is body
-   text, quote the body text and say so. If no spec covers the case, say the spec is
-   incomplete and argue why it should cover it; that is a legitimate issue.
-2. **Report what you measured, not what you inferred** — commands run, output
-   received, ids and shas. An issue whose evidence is a guess costs the next reader
-   the time to establish that the guess was wrong.
-
-Before filing, confirm the mechanism is really broken. Two things that look like
-defects and are not: a monitor exiting when a session reaches a terminal status
-(correct — it has nothing left to report), and a slow detector that has not fired
-at a threshold boundary (wait one poll interval).
-
-## Confirmed issues become minimized tests, proven by mutation
-
-A confirmed issue becomes a test before it becomes a fix:
-
-1. **Replicate it as a minimized integration test** — the smallest test that fails
-   for the stated reason, exercising the real path rather than a mock of it.
-2. **Prove the test by mutation.** Revert the fix, watch the test fail, restore the
-   fix. This is not ceremony: two fixes in this repository shipped with tests that
-   passed without exercising what they claimed, and both were caught only here. A
-   test you have not seen fail is a test whose meaning you do not know.
-3. **Never weaken an assertion to make a suite green.** If a test now fails, either
-   the behaviour regressed or the test was wrong — decide which, and say which.
-
-A test run whose summary line you have not seen has not passed. An exit code from a
-pipeline whose filter matched nothing is not a result.
-
-## Debugging your sessions in this repository
-
-The skill covers `ah session report`, `logs`, `timeline`, the `.ahr` recordings and
-`AH_LOG_LEVEL`. What is specific to working on Agent Harbor itself:
-
-- **Every command needs the dev shell.** Prefix with `direnv exec .` or `cargo` is
-  simply missing and Postgres-backed suites silently skip.
-- **Instrumented local builds** are how you see inside a failing session:
-  `direnv exec . cargo build -p ah-cli`, then run that binary against a real
-  branch with `AH_LOG_LEVEL=debug`. Debug level is where provider selection,
-  snapshot timings (`duration_ms`), notification routing and recipient resolution
-  are explained.
-- **Do not run concurrent cargo builds.** `.envrc` exports `CARGO_TARGET_DIR`, so a
-  per-invocation override is silently replaced and parallel builds corrupt test
-  binaries.
-- **Filesystem providers are served by a daemon.** If branch creation fails with a
-  provider error, check that the snapshots daemon is running and that your checkout
-  can reach its socket (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`) before suspecting the
-  provider.
-- **Verifying that an agent is alive is error-prone.** `pgrep -f <pattern>` matches
-  the shell running it, so it reports dead processes as alive; capture `$!` and use
-  `ps -p`, or bracket a character in the pattern. `/proc/<pid>/io` on a dead pid
-  reads as zero activity, which looks exactly like a wedged process. Prefer the
-  product's own log line over inferring from the process table.
-
-Gaps already tracked in
-[`milestones/2026-10-01-agentic-ux-improvements.milestones.org`](milestones/2026-10-01-agentic-ux-improvements.milestones.org)
-are not new issues — the skill lists them. Anything else is.
+Whenever you do use it, three norms apply. Issues are expected, and the bar is
+**confusion, not a crash** — any sub-par agentic UX experience is filed as an
+issue. A confirmed issue becomes a minimized integration test before it becomes a
+fix. That test is then proven by reverting the fix and watching it fail. The
+how-to has the detail and the rationale.
 
 # Testing your changes
 

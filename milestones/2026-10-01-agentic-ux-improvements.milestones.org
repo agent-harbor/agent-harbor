@@ -559,3 +559,71 @@
       description: An empty fleet and an unentitled caller produce different, actionable messages. Fails if both render as an empty list, which sends the reader to the wrong remedy
       status: pending
       file: crates/ah-cli/tests/executor_discovery.rs
+
+** M10: A launched agent knows the capabilities it has as a session
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Tell the agents Agent Harbor launches what being a session makes possible. The
+    substrate's most valuable in-session capability — forking yourself to deal with
+    a side problem instead of spending your own context on it — is useless if the
+    agent inside the session has never been told it exists.
+
+    Measured: =ah-lib/roles/implementation/full-prompt.md= § "3. Toolchain (=ah=)"
+    lists four commands (=ah milestone check=, =ah milestone complete=,
+    =ah review changes=, =ah ask=) and nothing about forking, peer messaging or
+    cross-OS delegation. The =lite-prompt.md= variant mentions none of it either,
+    and the same is true of the other five roles. A launched implementation agent
+    that finds a defect outside its milestone therefore has exactly two options it
+    knows about: fix it inline and burn its own context, or write it down and lose
+    the understanding it has at that moment. Both are worse than forking, which is
+    available and costs tens of kilobytes.
+
+    This is the audience split the skill in =ah-lib/skills/= now states explicitly:
+    knowledge an *external* agent needs to drive Agent Harbor belongs in the skill,
+    while knowledge an agent needs *because it is a session* belongs in these role
+    prompts.
+
+*** Deliverables
+    - [ ] Every role prompt that performs work states the in-session capabilities:
+      forking from a moment with an injected message, forking before a risky change,
+      peer messaging via =ah agent command message= with capability recipients
+      (=os=…=, =role:…=), and =ah agent command switch-os=
+    - [ ] A *shared fragment* carries this text, because there is no include
+      mechanism for role prompts today and six roles times two variants means
+      twelve copies that will drift. =ah-lib/workflows/fragments/= is the existing
+      precedent for shared prompt text
+    - [ ] The lite variants stay lite. They exist to be small, so the fragment has a
+      short form; a capability list that doubles a 21-line prompt defeats its purpose
+    - [ ] Verify the capability is actually reachable from inside a session. The CLI
+      comment at =crates/ah-cli/src/session_cmd.rs:950= says =ah session branch= is
+      "the HUMAN timeline fork: it holds REST authority, not a task-scoped SDK
+      token" — so whether an agent's own shell may invoke it is unestablished. If it
+      may not, the prompt text is a lie and the fix is an agent-reachable path, not
+      better wording
+    - [ ] A confirmed issue is reportable from inside a session, so the M6
+      =issue.confirmed= event has a producer an agent can trigger
+
+*** Verification
+    - test_name: test_every_working_role_prompt_carries_the_session_capability_fragment
+      description: Each role prompt that performs work includes the shared fragment, asserted over the role set rather than one file. Fails if a role is added later without it, which is how twelve hand-maintained copies drift
+      status: pending
+      file: ah-lib/tests/role-prompt-capabilities.test.ts
+
+    - test_name: test_the_lite_variant_stays_short
+      description: The lite form of the fragment is bounded, and a lite prompt including it stays within its size budget. Fails if the capability list turns a deliberately small prompt into a large one
+      status: pending
+      file: ah-lib/tests/role-prompt-capabilities.test.ts
+
+    - test_name: test_a_session_can_fork_itself_from_its_own_shell
+      description: An agent running inside a session marks a moment and forks itself with an injected message, using only the authority its session has. Fails if forking needs REST authority an agent does not hold -- in which case the role prompts are documenting something their readers cannot do
+      status: pending
+      file: crates/ah-cli/tests/in_session_fork.rs
+
+    - test_name: test_a_session_can_report_a_confirmed_issue_to_its_parent
+      description: A session that has written an issue file publishes issue.confirmed to its parent. Fails if the only way a confirmed finding travels is the parent reading the filesystem, which is the present state
+      status: pending
+      file: crates/ah-notification-routing/tests/issue_confirmed.rs

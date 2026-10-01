@@ -7,76 +7,66 @@ description: Drive software development through Agent Harbor's CLI — fork your
 
 ## Agentic Development with Agent Harbor
 
-Two capabilities here are not obvious, and they are the reason to use Agent Harbor
-rather than your own tooling. Read these first; everything else is mechanics.
+This skill is for **driving Agent Harbor from outside** — you are an agent with
+your own tooling, and `ah` is a system you launch work into. If you are yourself
+running *inside* an Agent Harbor session, the in-session capabilities (when to fork
+yourself, how to message peer sessions) come from your role's system prompt, not
+from here.
 
-### 1. Forking and isolation are cheap, so use them freely
+Two things are not obvious, and they are the reason to use Agent Harbor rather than
+your own subagents. Read these first; the rest is mechanics.
+
+### 1. Isolation is cheap, so stop rationing it
 
 An isolated workspace in Agent Harbor is a copy-on-write filesystem branch, not a
-copy of your checkout. The difference is not marginal. Measured on a real
-repository with a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total**
-— a mean of about 38 KiB each — and creating and destroying the branches for a
-two-session run took **649 ms across eight filesystem operations.** A `git
-worktree` of the same repository is a full checkout: hundreds of megabytes and
-seconds of wall time, every time.
+copy of a checkout. The difference is not marginal. Measured against a 288 MiB
+working tree: **120 snapshots consumed 4.6 MiB in total** — a mean of about 38 KiB
+each — and creating plus destroying the branches for a two-session run took
+**649 ms across eight filesystem operations.** A `git worktree` of the same
+repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-So stop rationing isolation. If a thought needs its own workspace, give it one.
+So concurrency is not something to ration here. Where you would normally run one
+subagent and serialize, run several sessions in their own workspaces:
 
-**The pattern this unlocks: fork yourself to handle a side problem.**
+- **Try competing approaches at once** rather than picking one and hoping — two
+  implementations of the same change, in two branches, compared when both finish.
+- **Give each independent piece of work its own workspace**, so a failure in one
+  cannot corrupt another and you need not reason about interference.
+- **Keep an experiment away from work you care about.** If a change might ruin a
+  workspace, do it in a branch that is cheap to discard.
 
-You are working on a task and you discover a bug that is not your task. The
-instinct is to fix it inline, which costs you context you needed for the real work,
-or to write it down and move on, which loses the understanding you have right now.
-Neither is necessary:
+You can also fork a session you are driving, rather than starting a fresh one, when
+you want to explore onward from a point it has already reached:
 
 ```sh
-# Mark where you are, then fork a session off that point to deal with the bug.
-# Your own session id is in $AH_SESSION_ID. Both commands print ids; add --json
-# for a machine-readable form and read the id field from it.
-ah session moment "$AH_SESSION_ID"
-
-ah session branch "$AH_SESSION_ID" --moment <moment-id> \
-  --message "The bug you just found in the token refresh path: fix it, add a
-             regression test that fails without the fix, and commit."
-
-# Then carry on with your actual task. You will be told when the fork is done.
+ah session moment <session-id>                 # mark the point
+ah session branch <session-id> --moment <m> \
+  --message "Try the alternative approach instead: …"
 ```
 
-Why this is better than both alternatives: **the fork inherits your context**, so it
-already understands the bug and needs no briefing — and *you* spend none of your
-remaining context on the fix. The work happens in its own CoW workspace, so it
-cannot disturb what you are doing, and with notifications armed you learn when it
-lands instead of checking.
+The fork inherits that session's context, so it needs no re-briefing — which makes
+exploring an alternative cheap in context as well as on disk.
 
-Forking is also the right move before anything risky. If an experiment might ruin a
-workspace you care about, run the experiment in a fork.
+### 2. Other machines are available
 
-### 2. Other machines are available, and you can talk to them
-
-Agent Harbor can run agents on other machines the operator has made available —
-other architectures, other operating systems — and sessions can message each other
-across them.
-
-This is what makes real cross-platform work possible rather than theoretical. You
-do not need a Windows machine; you need a session on one.
+Agent Harbor can run sessions on other machines the operator has made available —
+other architectures, other operating systems. This is what makes cross-platform
+work real rather than theoretical: you do not need a Windows machine, you need a
+session on one.
 
 ```sh
 ah executor list --json                  # what you may use
+ah executor show <id> --json             # OS, architecture, providers, entitlement
 ah branch create --executor <id>         # a workspace over there
-ah session new --branch <branch>         # an agent in it
-
-# Ask whoever runs Windows to do something, and wait for the answer.
-ah agent command message os=windows \
-  --message "Run the test suite and return the output" --await
+ah session new --branch <branch>         # an agent in it, driven as any other
 ```
 
-The recipient does not have to be a session id. `os=windows` addresses whichever
-machine runs that OS, and `role:<name>` addresses by role — so you can ask for a
-capability rather than tracking who has it. `--await` blocks for a reply;
-`--category` labels the request; `--advisory` marks it as not requiring action.
-
-For a single session that needs to continue on a different OS rather than delegate,
-there is `ah agent command switch-os`.
+One branch per executor, one session per branch, the same prompt to each, then
+compare. Match capabilities before provisioning — asking for `cow-overlay` from an
+executor with no suitable provider fails up front and names the unmet requirement,
+which beats discovering it when a session is half-built. And read discovery output
+carefully: "no executors exist" and "you are not entitled to see any" are different
+answers with opposite remedies.
 
 ---
 
