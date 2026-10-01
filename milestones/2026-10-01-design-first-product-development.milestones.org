@@ -61,6 +61,35 @@
   independent of each other. M5 last because it is the largest, and because it is
   only worth building once there is something worth waiting for.
 
+** Known testing limitations
+
+  Surfaced by the test-design audit against
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]].
+  Each is a missing helper or an absent implementation, not a flaw in the design,
+  but an implementing agent should meet them knowingly.
+
+  - *M2's launcher half has nothing to test against yet.*
+    =specs/Slint-Tier1-Launcher-PRD.md= has no implementing crate, and the tray is
+    TypeScript (=electron-app/src/main/tray.ts=). The Rust =ChannelCapabilities=
+    work will therefore model a surface that does not exist, and
+    =test_a_launcher_request_gets_the_richest_surface= cannot run end-to-end until
+    it does. Model the capability now; gate the end-to-end assertion on the
+    launcher landing.
+  - *M3's headless-capture guarantee is Linux-only in automation.*
+    =crates/ah-cli/tests/desktop_session.rs= is =#![cfg(target_os = "linux")]=, and
+    the macOS arm is reachable only through =tests/computer-use/e2e_macos_*.sh=,
+    which need a SIP-off VM. The macOS half stays a manual or VM-gated step rather
+    than a CI assertion.
+  - *M4's "editor extensions" surface is covered only transitively.*
+    =ide-plugins/vscode= has its own runner, for which no entry was added; the
+    editor is reached through the shared viewmodel and the M1 =postMessage= parity
+    test. A per-plugin entry is a missing helper worth adding when M4 is
+    implemented.
+  - *M5's phase-ordering test assumes an artifact that may not exist.*
+    =tests/unified-e2e/tests/plan_implement_e2e.rs= may need a mockup-producing
+    scenario added under =tests/unified-e2e/scenarios/= before it can assert that
+    a mockup precedes Phase 4.
+
 * Milestones
 
 ** M1: Annotated visual feedback
@@ -95,25 +124,52 @@
       contract
 
 *** Verification
+    Catalog metadata: =@tag agent-question= with
+    =@spec specs/Agent-Feedback.md= on every entry; the contract entries add
+    =@tag ah-rest-api-contract=, the lifecycle entries =@tag ah-rest-server=,
+    and the browser entry =@tag e2e=. Determinism: attachments are fixture
+    images, the respond side is driven by the test, and no entry renders through
+    a real design tool or a model.
+
+    - test_name: test_normalized_annotation_coordinates_convert_losslessly_to_image_pixels
+      description: A mark stored in the attachment's own coordinate space converts to image pixels at two different rendered widths and back without drift. Fails if coordinates are stored in display pixels, which the spec's own viewport behaviour makes variable
+      status: pending
+      file: crates/ah-rest-api-contract/src/types.rs
+
+    - test_name: test_an_anchor_is_representable_on_both_the_request_and_the_response
+      description: The annotation and anchor types round-trip through the feedback request and response schemas, including the variant-comparison case with several candidates. Fails if an anchor can be sent and not returned, which loses the remark's subject on the way back
+      status: pending
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+
     - test_name: test_an_anchored_comment_round_trips_with_its_location
       description: A comment placed at a point on an attachment is returned with that location in a coordinate space the agent can resolve. Fails if the anchor is lost, which leaves the agent with prose it must disambiguate -- the round trip this milestone removes
       status: pending
-      file: crates/ah-rest-server/tests/feedback_annotation.rs
-
-    - test_name: test_annotations_survive_a_re_render_at_a_different_width
-      description: Annotations made at one rendered width resolve to the same image locations at another. Fails if coordinates are stored in display pixels, which the spec's own viewport behaviour makes variable
-      status: pending
-      file: crates/ah-rest-server/tests/feedback_annotation.rs
+      file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
 
     - test_name: test_annotations_are_returned_as_structured_data
       description: The response exposes marks and anchors as data an agent can enumerate, not as a composited image. Fails if an agent has to look at a picture of the feedback to act on it
       status: pending
-      file: crates/ah-rest-server/tests/feedback_annotation.rs
+      file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
+
+    - test_name: test_variant_comparison_annotates_each_candidate_independently
+      description: Several candidate designs in one request carry their own annotations and one expressed preference. Fails if a mark on the second candidate arrives attributed to the first, which makes a comparison request worse than three separate ones
+      status: pending
+      file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
+
+    - test_name: test_annotations_survive_a_re_render_at_a_different_width
+      description: Annotations made at one rendered width resolve to the same image locations at another. Fails if coordinates are stored in display pixels, which the spec's own viewport behaviour makes variable
+      status: pending
+      file: webui/shared/src/viewmodel/feedback-annotation-vm.test.ts
 
     - test_name: test_the_webui_and_editor_renderers_stay_at_parity
       description: Both consumers of the postMessage contract handle annotated responses identically. Fails if annotation forks the single shared renderer the spec requires
       status: pending
-      file: webui/shared/src/viewmodel/feedback-annotation.test.ts
+      file: webui/app/src/components/task-details/__tests__/feedback-postmessage.test.ts
+
+    - test_name: test_a_user_can_mark_a_mockup_in_the_browser_and_the_agent_reads_the_marks
+      description: A browser run draws on an attachment, submits, and the recorded response carries enumerable marks. Fails if annotation works in the viewmodel and not through a real pointer in a real browser, which is the only layer the user actually touches
+      status: pending
+      file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
 
 ** M2: A request returns on the channel the task arrived on
    :PROPERTIES:
@@ -163,6 +219,29 @@
       stale announcement sends the user to a dead one
 
 *** Verification
+    Catalog metadata: =@tag ah-rest-server= with
+    =@spec specs/Communication-Channels.md= on every entry,
+    =@spec specs/Agent-Feedback.md= on the lifecycle entries and
+    =@spec specs/Slint-Tier1-Launcher-PRD.md= on the launcher one. Determinism:
+    third-party channels are stood up with =wiremock= per the mocking rule, the
+    launcher and tray are Agent Harbor's own surfaces and run for real, and the
+    remote case uses a second in-test executor rather than a real machine.
+
+    - test_name: test_channel_capabilities_express_annotation
+      description: ChannelCapabilities carries annotation alongside rich content and attachments, and a channel that lacks it reports so rather than defaulting to true. Fails if deliverability is guessed from supports_rich_content, which is true of channels that cannot let a user draw
+      status: pending
+      file: crates/ah-core/src/communication.rs
+
+    - test_name: test_the_launcher_and_the_tray_are_capability_modelled_channels
+      description: The launcher and the tray appear in the channel set with the capabilities they actually have, asserted over the set rather than for one of them. Fails if the expected dominant entry point is absent from the model that decides how to answer it
+      status: pending
+      file: crates/ah-core/src/communication.rs
+
+    - test_name: test_the_originating_channel_is_recorded_on_the_request_rather_than_inferred
+      description: Creating a feedback request stores the channel the task arrived on, and a request created with no origin is refused rather than defaulted. Fails if the origin is reconstructed at delivery time, where the information has already been lost
+      status: pending
+      file: crates/ah-rest-server/src/handlers/feedback.rs
+
     - test_name: test_a_request_returns_on_the_channel_the_task_arrived_on
       description: Tasks started from the launcher, the WebUI and a chat channel each receive their feedback request on that same channel. Fails if routing picks the richest surface instead of the originating one, which delivers the question where the user is not looking
       status: pending
@@ -187,6 +266,11 @@
       description: Withdrawing a pending request removes its announcement from whichever channel delivered it. Fails if a user can act on an announcement for a request that no longer exists
       status: pending
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_the_tray_announces_an_annotated_request_instead_of_flattening_it
+      description: An annotated request delivered to the tray is announced with a link to a surface that can serve it, and the tray's feed shows both the announcement and its retraction. Fails if the lightweight surface degrades the request silently, which is the failure the symmetry rule exists to prevent
+      status: pending
+      file: electron-app/src/main/__tests__/tray-activity.test.ts
 
 ** M3: Screenshots of an existing product become mockup source material
    :PROPERTIES:
@@ -215,20 +299,47 @@
       clear reason where it does not, rather than producing blank images
 
 *** Verification
+    Catalog metadata: =@tag ah-cli=, =@tag computer-use= and
+    =@spec specs/Computer-Use/Skills/Desktop-Automation.md=, with
+    =@spec specs/Design-First-Product-Development.md= on the provenance
+    entries. Determinism: the application captured is one of the deterministic
+    fixtures in =fixtures/computer-use/=, driven through the existing Linux
+    desktop-session harness, and never a real third-party product.
+
+    - test_name: test_a_capture_records_the_navigation_route_that_reached_it
+      description: Each capture written by a pass carries the route that reached its screen, and a screen reached two ways records both. Fails if screens arrive without provenance, leaving an agent unable to say which screen a mockup or an annotation refers to
+      status: pending
+      file: crates/ah-cli/src/use_cmd/desktop/capture.rs
+
+    - test_name: test_a_capture_lands_in_the_feedback_content_directory_layout
+      description: A capture is written where the feedback content conventions put attachable files, so a mockup built from it needs no bespoke plumbing. Fails if captures land in a private directory an attachment cannot name
+      status: pending
+      file: crates/ah-cli/src/use_cmd/desktop/capture.rs
+
+    - test_name: test_an_unusable_display_is_an_error_rather_than_a_blank_image
+      description: With no usable display the capture path returns an error naming the reason, and a frame that decodes to a single colour is rejected rather than stored. Fails if blank or black images reach the caller, which an agent will mistake for a sparse UI
+      status: pending
+      file: crates/ah-cli/src/use_cmd/desktop/capture.rs
+
     - test_name: test_a_capture_pass_records_screens_with_their_navigation
       description: Capturing an application yields images plus the route to each screen. Fails if screens arrive without provenance, leaving an agent unable to say which screen a mockup or an annotation refers to
       status: pending
-      file: crates/ah-cli/tests/screen_capture_pipeline.rs
-
-    - test_name: test_a_derived_mockup_names_its_source_capture
-      description: A mockup built from a capture carries that association through to the feedback request. Fails if the link is lost, which is what makes an annotation unmappable back to the real product
-      status: pending
-      file: crates/ah-cli/tests/screen_capture_pipeline.rs
+      file: crates/ah-cli/tests/desktop_session.rs
 
     - test_name: test_capture_fails_loudly_rather_than_returning_blank_images
       description: On a platform or display configuration where capture cannot work, the pass errors with the reason. Fails if blank or black images are returned, which an agent will mistake for a sparse UI
       status: pending
-      file: crates/ah-cli/tests/screen_capture_pipeline.rs
+      file: crates/ah-cli/tests/desktop_session.rs
+
+    - test_name: test_a_derived_mockup_names_its_source_capture
+      description: A mockup built from a capture carries that association through to the feedback request. Fails if the link is lost, which is what makes an annotation unmappable back to the real product
+      status: pending
+      file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
+
+    - test_name: test_the_desktop_automation_skill_separates_understanding_from_source_material
+      description: The skill names both uses of a screenshot -- visual verification of a UI being understood, and gathering visual source material -- and says which guidance applies to which. Fails if the skill keeps telling agents that screenshots are for verification only, which steers them away from the capture pass this milestone adds
+      status: pending
+      file: ah-lib/tests/desktop-automation-skill.test.ts
 
 ** M4: A derived mockup cannot be shown without its disclaimer
    :PROPERTIES:
@@ -259,15 +370,43 @@
       depend on their doing so
 
 *** Verification
+    Catalog metadata: =@tag agent-question= and
+    =@spec specs/Design-First-Product-Development.md=, with
+    =@spec specs/Agent-Feedback.md= on the contract and renderer entries. The
+    enforcement is asserted twice deliberately -- once where a request is
+    created and once where it is rendered -- because the deliverable is that
+    neither can be bypassed. Determinism: the derived attachment is a fixture
+    image and no surface is driven by a model.
+
+    - test_name: test_the_derived_marker_and_its_disclaimer_are_one_field_pair_on_the_wire
+      description: A derived attachment cannot be serialized without its disclaimer text, and a payload carrying one without the other fails to deserialize. Fails if the marker is a loose boolean a renderer may ignore
+      status: pending
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+
+    - test_name: test_creating_a_derived_request_without_the_disclaimer_is_refused
+      description: The handler rejects a feedback request whose attachment is marked derived and carries no disclaimer, using the accepted case's scaffolding plus that one field. Fails if the check is advisory at creation, which leaves every renderer to be the last line of defence
+      status: pending
+      file: crates/ah-rest-server/src/handlers/feedback.rs
+
     - test_name: test_a_derived_attachment_cannot_render_without_its_disclaimer
       description: Attempting to present a derived mockup with the disclaimer suppressed fails. Fails if the disclaimer is advisory, since the whole point is that a well-meaning agent forgetting it corrupts the feedback
       status: pending
-      file: crates/ah-rest-server/tests/mockup_disclaimer.rs
+      file: webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts
 
     - test_name: test_every_surface_shows_the_disclaimer
       description: WebUI, tray popup and editor rendering all display it for the same attachment. Fails if the lightweight surface omits it, which is where a user is most likely to glance and misread
       status: pending
-      file: webui/shared/src/viewmodel/mockup-disclaimer.test.ts
+      file: webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts
+
+    - test_name: test_the_browser_surface_shows_the_disclaimer_and_states_both_halves
+      description: A derived mockup rendered in a real browser shows the disclaimer, and its text says both that this is a mockup and that differences are artifacts rather than proposed changes. Fails if the viewmodel carries the text and the page does not show it
+      status: pending
+      file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
+
+    - test_name: test_the_tray_popup_shows_the_disclaimer_on_a_derived_mockup
+      description: The tray's own rendering of a derived attachment carries the disclaimer. Fails if the surface a user glances at fastest is the one that omits it
+      status: pending
+      file: electron-app/src/main/__tests__/tray-activity.test.ts
 
 ** M5: Research that explores every possible answer and prunes on reply
    :PROPERTIES:
@@ -301,6 +440,19 @@
       removing the Storybook mockups later milestones produce
 
 *** Verification
+    Catalog metadata: =@tag fanout= and
+    =@spec specs/Design-First-Product-Development.md=, with
+    =@spec specs/Long-Horizon-Task-Execution.md= on the phase-ordering entry.
+    Determinism: the =ah-lib= entries script the SDK seam as the existing loop
+    tests do, and the boundary entries extend =tests/e2e-tests/loop-modes/=,
+    whose fan-out width matrix already runs real agents against the LLM API
+    Proxy.
+
+    - test_name: test_a_pending_request_carries_the_set_of_answers_being_explored
+      description: A pending feedback request records which candidate answers are under exploration and which session is exploring each. Fails if the speculation is implicit in which sessions happen to be running, which is unreadable the moment one of them exits
+      status: pending
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+
     - test_name: test_an_answer_cancels_the_branches_it_excludes
       description: Four speculative sessions, one answer, and the three excluded sessions are cancelled with their workspaces released. Fails if rejected speculation keeps running or keeps its branch, which turns cheap exploration into an accumulating cost
       status: pending
@@ -311,7 +463,23 @@
       status: pending
       file: ah-lib/tests/speculative-research.test.ts
 
+    - test_name: test_surviving_research_is_re_aimed_by_the_answer
+      description: A reply that rules out one direction narrows the prompt the surviving sessions are driven with rather than leaving them on their original brief. Fails if an answer only deletes work, which spends the user's thinking time without buying anything for the branches that remain
+      status: pending
+      file: ah-lib/tests/speculative-research.test.ts
+
     - test_name: test_speculation_respects_a_concurrency_bound
       description: More candidate answers than the configured bound queues the excess rather than launching all of them. Fails if "isolation is cheap" is read as "isolation is free"
       status: pending
       file: ah-lib/tests/speculative-research.test.ts
+
+    - test_name: test_a_real_fan_out_prunes_to_the_answered_direction_and_releases_the_rest
+      description: A real campaign speculating across three directions, answered mid-run, leaves one direction's session alive and no workspace held for the other two, read off the daemon rather than off the loop's own bookkeeping. Fails if pruning holds in the loop body and not in the substrate that owns the resources
+      status: pending
+      file: tests/e2e-tests/loop-modes/tests/speculative_research.rs
+
+    - test_name: test_the_first_mockup_runs_before_the_phase_it_used_to_follow
+      description: A driven campaign produces its first mockup concurrently with Phase 1 research and ahead of Phase 4, and the later Storybook mockups still appear. Fails if amending the phase ordering either leaves the mockup last or drops the mockups later phases produce
+      status: pending
+      file: tests/unified-e2e/tests/plan_implement_e2e.rs
+

@@ -86,6 +86,32 @@
   because a supervising agent reached a confident wrong conclusion from output that
   was, read literally, accurate.
 
+** Known testing limitations
+
+  Surfaced by the test-design audit against
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]],
+  and recorded here so the implementing agent meets them as known rather than as
+  surprises.
+
+  - *M4's eleven-command parity is asserted at the unit layer only.*
+    =tests/e2e-tests/launcher-commands/= covers the six per-agent launchers, while
+    =ah task=, =implement=, =spec=, =plan= and =research= live in
+    =tests/e2e-tests/loop-modes/=. Closing this needs either an extension of
+    =launcher-commands= to the workflow commands or a second end-to-end arm in
+    =loop-modes=; until one exists, the cross-command claim rests on the shared
+    resolver's unit test.
+  - *M10's fourth deliverable is a discovery question, not a known behaviour.*
+    Whether an agent's own shell may invoke =ah session branch= is unestablished
+    (=crates/ah-cli/src/session_cmd.rs:950= says it holds REST authority rather
+    than a task-scoped SDK token). It is encoded as a unit test, but if the answer
+    is "an agent may not", that test must be rewritten against whichever
+    agent-reachable path replaces it — and the role-prompt text added in this
+    campaign is then wrong and must change with it.
+  - *=webui/shared/src/**= is outside =webui/app/vitest.config.ts='s include glob*,
+    so tests placed there run from the =webui/shared= package's own =test= script
+    rather than =just webui-test-unit=. Confirm CI runs that workspace before
+    relying on them as gates.
+
 * Milestones
 
 ** M1: One parentage path, taken by every spawn
@@ -124,6 +150,15 @@
       compaction surface finds it and concludes one exists
 
 *** Verification
+    Catalog metadata: every entry carries =@tag fanout= and
+    =@spec specs/Task-Orchestration-SDK.md=; the Rust entries add
+    =@tag ah-rest-server= or =@tag ah-cli= and the boundary entries =@tag e2e=.
+    Determinism: the =ah-lib= entries script the SDK seam the way
+    =ah-lib/tests/milestone-review-isolation.test.ts= already does, and the
+    boundary entries drive the real =ah= binary and the real daemon through the
+    existing =tests/e2e-tests/loop-modes/= and =tests/e2e-tests/review-harness/=
+    harnesses, whose only mocked component is the LLM provider.
+
     - test_name: test_ah_lib_fan_out_records_parentage_without_call_site_opt_in
       description: A workflow spawning three sub-sessions through runSessionsConcurrently produces three rows whose parent is the enclosing session, with no call site passing parentSessionIds. Fails if parentage is reintroduced as a caller responsibility, which is the present defect
       status: pending
@@ -139,10 +174,30 @@
       status: pending
       file: ah-lib/tests/fan-out-parentage.test.ts
 
+    - test_name: test_the_sub_session_handler_persists_parentage_and_depth
+      description: The SDK sub-session handler stores parent_session_ids exactly as the spawn helper sent them, including when the spawner is itself a child. Fails if the handler flattens or drops the chain, which would leave the shared spawn path correct and the ledger still wrong
+      status: pending
+      file: crates/ah-rest-server/src/handlers/sdk.rs
+
+    - test_name: test_compaction_prompt_is_named_for_what_the_handler_does_with_it
+      description: The field the handler concatenates onto the prompt is named and documented as a prompt prefix, and no compaction behaviour answers to it. Fails if a reader looking for a compaction surface finds this field and concludes one exists, which is the misreading the rename exists to prevent
+      status: pending
+      file: crates/ah-rest-server/src/handlers/sdk.rs
+
+    - test_name: test_the_review_registrar_delegates_to_the_shared_spawn_path
+      description: ReviewRunSessions registration calls the shared parentage helper rather than writing parent ids itself, asserted on the call and not only on the result. Fails if a second implementation survives, which is how the two drift apart one commit at a time
+      status: pending
+      file: crates/ah-cli/src/review_session.rs
+
     - test_name: test_review_and_ah_lib_register_through_the_same_path
       description: A review run's children and an ah-lib workflow's children are indistinguishable in shape from the ledger's point of view. Fails if the bespoke registrar survives alongside the shared one, which is the drift Auto-Daemonization item 3 exists to prevent
       status: pending
-      file: crates/ah-cli/tests/session_parentage.rs
+      file: tests/e2e-tests/review-harness/tests/review_parentage_shape.rs
+
+    - test_name: test_a_real_fan_out_is_parented_in_the_ledger_the_daemon_serves
+      description: A real fan-out driven through the loop-modes harness leaves one parented row per exploring session in the daemon's own ledger, read from the daemon rather than from the loop's bookkeeping. Fails if parentage holds in the helper's unit tests and not end to end, which is the seam the higher layer exists to hold
+      status: pending
+      file: tests/e2e-tests/loop-modes/tests/fan_out_parentage.rs
 
 ** M2: A caller can ask what its session spawned
    :PROPERTIES:
@@ -175,6 +230,22 @@
       without reading source
 
 *** Verification
+    Catalog metadata: =@tag ah-cli=, =@tag session-lifecycle= and
+    =@spec specs/CLI/session.md=; the resolver entries add =@tag unit= and the
+    crate-integration entries =@tag integration=. Determinism: no entry launches
+    an agent -- the children a test reads are seeded into the ledger directly,
+    as =crates/ah-cli/tests/session_report.rs= already does.
+
+    - test_name: test_the_children_projection_reads_parentage_not_the_branch_dag
+      description: The resolver behind children derives its rows from parent_session_ids, and a session with branches but no children yields an empty list. Fails if the two DAGs are conflated in the implementation the way the help text currently conflates them for the reader
+      status: pending
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: test_session_tree_terminates_on_a_cycle
+      description: A parentage cycle, however it arose, yields an error rather than an unbounded walk. Fails if the recursive query trusts the ledger to be acyclic
+      status: pending
+      file: crates/ah-cli/src/session_cmd.rs
+
     - test_name: test_session_children_lists_a_fan_out_with_statuses
       description: A parent with three children lists three rows and their statuses. Fails if the command reports the branch DAG, the mistake the help text currently invites
       status: pending
@@ -185,10 +256,15 @@
       status: pending
       file: crates/ah-cli/tests/session_children.rs
 
-    - test_name: test_session_tree_terminates_on_a_cycle
-      description: A parentage cycle, however it arose, yields an error rather than an unbounded walk. Fails if the recursive query trusts the ledger to be acyclic
+    - test_name: test_children_and_tree_emit_json_an_agent_can_consume
+      description: --json on children and tree emits one documented shape with ids, statuses and depth, parsed in the test rather than matched as text. Fails if the agent-facing consumer has to scrape the human table, which is the gap this milestone exists to close
       status: pending
       file: crates/ah-cli/tests/session_children.rs
+
+    - test_name: test_the_three_branch_named_commands_are_distinguishable_in_help
+      description: The help text for ah session branch, ah branch and ah session branches names a different object in each case. Fails if a reader still cannot tell three neighbouring commands apart without reading source
+      status: pending
+      file: crates/ah-cli/tests/cli_help_snapshots.rs
 
 ** M3: A terminal status that distinguishes finished work from released resources
    :PROPERTIES:
@@ -231,20 +307,47 @@
       =specs/Agent-Session-Supervision.md= and the Glossary
 
 *** Verification
-    - test_name: test_a_child_reports_work_ended_before_its_resources_are_released
-      description: A sub-session whose agent exits zero reaches the work-ended state while its workspace is still held, and reaches the released state only after teardown. Fails if a finished child must claim to be running, which is what the batch works around today
+    Catalog metadata: =@tag session-lifecycle=, =@tag session-supervision= and
+    =@spec specs/Agent-Session-Supervision.md=; the ordering entries also carry
+    =@spec specs/Task-Resource-Management.md=. Determinism: the boundary entries
+    use the existing =fake-claude-reviewer= shim in
+    =tests/e2e-tests/review-harness/=, so a child's exit is scripted rather than
+    waited on.
+
+    - test_name: test_both_terminal_states_round_trip_and_are_terminal
+      description: Both new SessionStatus variants serialize, deserialize and report as terminal. Fails if a state is added to the enum and forgotten in the predicate, which is the cheapest version of the strand this milestone risks
       status: pending
-      file: crates/ah-cli/tests/session_terminal_taxonomy.rs
+      file: crates/ah-rest-api-contract/src/types.rs
+
+    - test_name: test_the_notification_terminal_set_accepts_both_states
+      description: The notification layer's terminal-status set admits both new states, so a fan-out parent's completion derivation counts a work-ended child as terminal. Fails if the two terminal vocabularies disagree and a run never reaches its own terminal state
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_records.rs
 
     - test_name: test_a_parent_cannot_be_terminal_over_a_live_child
       description: A parent publishing session.finished while a child is non-terminal is refused. Fails if removing the batch also removes the invariant the batch protected -- the specific regression this milestone risks
       status: pending
-      file: crates/ah-cli/tests/session_terminal_taxonomy.rs
+      file: crates/ah-notification-routing/src/fan_out_parent.rs
+
+    - test_name: test_finish_reviewer_transitions_each_child_independently
+      description: finish_reviewer moves one child to the work-ended state without touching its siblings. Fails if the batch survives as a loop, which keeps two siblings claiming to run because the third has not exited
+      status: pending
+      file: crates/ah-cli/src/review_session.rs
 
     - test_name: test_existing_terminal_checks_accept_both_states
       description: Monitors and waiters that exit on a terminal status exit on either new state. Fails if adding a state strands a monitor on a session that will never change again
       status: pending
-      file: crates/ah-cli/tests/session_terminal_taxonomy.rs
+      file: crates/ah-rest-server/tests/session_liveness_state.rs
+
+    - test_name: test_a_child_reports_work_ended_before_its_resources_are_released
+      description: A sub-session whose agent exits zero reaches the work-ended state while its workspace is still held, and reaches the released state only after teardown. Fails if a finished child must claim to be running, which is what the batch works around today
+      status: pending
+      file: tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs
+
+    - test_name: test_a_run_publishes_session_finished_only_after_every_child_is_terminal
+      description: With per-child transitions in place, a three-reviewer run still publishes one session.finished and only once every child is terminal. Fails if the invariant survives as a unit test but not in the run shape that motivated it
+      status: pending
+      file: tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs
 
 ** M4: One detach helper, shared by every launching command
    :PROPERTIES:
@@ -278,25 +381,46 @@
       start-time guard), not re-derived per command
 
 *** Verification
+    Catalog metadata: =@tag ah-cli=, =@tag cli= and
+    =@spec specs/Auto-Daemonization.md=; the per-launcher entries add
+    =@tag e2e=. Determinism: the boundary entries extend
+    =tests/e2e-tests/launcher-commands/=, where every agent runs for real
+    against the LLM API Proxy, so no entry depends on a live model.
+
+    - test_name: test_the_detach_precedence_chain_is_resolved_in_one_place
+      description: One helper resolves --detach / --no-detach, then AH_DETACH_AGENTS, then agents.detach auto|always|never, asserted over the whole chain including the cases where two sources disagree. Fails if a command keeps its own copy, which is the drift item 3 names
+      status: pending
+      file: crates/ah-cli/src/common_agent_flags.rs
+
+    - test_name: test_the_auto_policy_is_a_parameter_each_command_supplies
+      description: The helper takes the auto predicate as an argument, so review's choice (IN_AGENT_SHELL only) and a verdict-free command's choice resolve differently from one identical environment. Fails if auto is hard-coded inside the helper, which would make one command's exit-code semantics everyone's
+      status: pending
+      file: crates/ah-cli/src/common_agent_flags.rs
+
+    - test_name: test_the_orphan_guard_refuses_a_recycled_pid
+      description: The owner marker plus start-time guard identifies a live detached child and refuses a pid whose start time does not match the marker. Fails if generalizing the guard out of review_detach.rs loses the start-time half, leaving a recycled pid adoptable
+      status: pending
+      file: crates/ah-cli/src/review_detach.rs
+
     - test_name: test_every_launching_command_resolves_detach_through_one_helper
       description: Each command in the Auto-Daemonization list resolves the precedence chain identically, asserted against the chain rather than against one command's behaviour. Fails if a command keeps its own copy, which is the drift item 3 names
       status: pending
-      file: crates/ah-cli/tests/detach_shared.rs
+      file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
 
     - test_name: test_a_detached_launch_prints_coordinates_that_work_verbatim
       description: Each printed follow-up command runs successfully against the launched session. Fails if a coordinate is a run id needing translation before ah session accepts it
       status: pending
-      file: crates/ah-cli/tests/detach_shared.rs
+      file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
 
     - test_name: test_review_auto_does_not_detach_on_a_pipe
       description: With stdout a pipe and IN_AGENT_SHELL unset, ah review stays in the foreground and its exit code is still the verdict. Fails if generalizing the helper silently adopts a more eager auto for a command whose exit code is a verdict
       status: pending
-      file: crates/ah-cli/tests/detach_shared.rs
+      file: crates/ah-cli/tests/review_detached_launch.rs
 
     - test_name: test_a_detached_child_survives_its_launcher_and_is_not_orphaned
       description: The launcher exits, the child continues, and the owner marker plus start-time guard identify it. Fails if the orphan protection was review-specific in a way the shared helper lost
       status: pending
-      file: crates/ah-cli/tests/detach_shared.rs
+      file: crates/ah-cli/tests/review_detached_launch.rs
 
 ** M5: A run that is a session can publish to its own session
    :PROPERTIES:
@@ -328,15 +452,30 @@
       both need to be true
 
 *** Verification
+    Catalog metadata: =@tag notifications=, =@tag agent-notification-channel=
+    and =@spec specs/Agent-Notification-Channel.md=. Determinism: the soft
+    threshold is crossed with a paused test clock rather than by waiting, so
+    neither layer is time-bound.
+
+    - test_name: test_the_recipient_resolver_prefers_the_runs_own_registration
+      description: The recipient resolver returns the run's own registered session when it has one and AH_SESSION_ID only when it does not, asserted over all four combinations of the two sources. Fails if the environment remains the only source, which is the one-line defect that disabled the slow detector
+      status: pending
+      file: crates/ah-cli/src/session_progress.rs
+
+    - test_name: test_an_unresolvable_recipient_is_logged_rather_than_silent
+      description: A command with no registration and no AH_SESSION_ID emits one debug line naming why it cannot publish. Fails if the next occurrence is again an absence rather than a log line
+      status: pending
+      file: crates/ah-cli/src/session_progress.rs
+
     - test_name: test_a_registered_run_publishes_to_itself_without_ah_session_id
       description: A run that registers a session and crosses its slow threshold with AH_SESSION_ID unset publishes session.slow to its own queue. Fails if the recipient still comes only from the environment, which silently disabled the slow detector for a two-hour live run
       status: pending
-      file: crates/ah-cli/tests/session_self_publication.rs
+      file: crates/ah-cli/tests/session_report.rs
 
     - test_name: test_an_external_ah_session_id_still_wins_for_a_child
       description: A child launched with AH_SESSION_ID publishes to its parent, not to itself. Fails if the fix inverts the precedence and children start reporting to themselves
       status: pending
-      file: crates/ah-cli/tests/session_self_publication.rs
+      file: crates/ah-cli/tests/session_report.rs
 
 ** M6: A confirmed issue reaches the supervising agent
    :PROPERTIES:
@@ -367,20 +506,46 @@
       withdrawn confirmation is retracted with =supersedes=
 
 *** Verification
+    Catalog metadata: =@tag agent-notification-channel=, =@tag notifications=
+    and =@spec specs/Agent-Notification-Channel.md=; the trust entry adds
+    =@tag security=. Determinism: every entry drives the real router, store and
+    queue -- the channel's own anti-pattern list forbids a fake sink -- and the
+    artifact a confirmation points at is a real file in a tmpdir.
+
+    - test_name: test_issue_confirmed_is_registered_in_the_admitted_classes
+      description: issue.confirmed resolves to exactly one admission class while an unregistered neighbouring kind still fails closed. Fails if a kind is admitted by being spelled rather than by a detector registering it, which is how the allowlist stops being a decision
+      status: pending
+      file: crates/ah-notification-routing/src/agent_admission.rs
+
+    - test_name: test_a_confirmation_payload_is_a_pointer_keyed_by_the_issue
+      description: The published payload carries the issue filename and the confirming session and nothing else, and its correlation_id is derived from the issue rather than from the occasion. Fails if the payload argues the case, or if two confirmations of one issue key differently
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
     - test_name: test_issue_confirmed_requires_a_durable_artifact
       description: A session asserting a confirmed issue with no file in issues/ and no blocking_issues entry publishes nothing. Fails if agent prose alone can produce a substrate-trusted event, which is what the channel's trust model forbids
       status: pending
-      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+      file: crates/ah-notification-routing/tests/notification_trust_boundary.rs
 
     - test_name: test_a_reconfirmation_coalesces_instead_of_arriving_twice
       description: Confirming the same issue twice yields one delivery updated in place. Fails if it re-keys, the defect that produced 17 deliveries for one slow condition earlier in this campaign
       status: pending
-      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: test_a_withdrawn_confirmation_is_retracted_with_supersedes
+      description: Withdrawing a confirmation emits a retraction carrying supersedes, and a reader that applies it no longer holds the confirmation. Fails if a withdrawn finding stays in a supervisor's queue, which is worse than never having published it
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
+
+    - test_name: test_an_executive_summary_change_is_surfaced_on_the_same_channel
+      description: An edited :executive_summary: in a milestones file produces one admitted event with the same pointer discipline as a confirmed issue. Fails if the other place a confirmed finding is written down reaches a supervisor only by polling
+      status: pending
+      file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_a_child_can_report_a_confirmation_mid_run
       description: A sub-session confirming an issue reaches its parent before the sub-session finishes. Fails if a confirmation is only observable in a final report, which is the present state
       status: pending
-      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+      file: crates/ah-cli/tests/agent_monitor.rs
 
 ** M7: A run tells the truth about its own outcome, including its retries
    :PROPERTIES:
@@ -415,20 +580,36 @@
       project's convention, so the campaign's findings are not only in this plan
 
 *** Verification
+    Catalog metadata: =@tag review=, =@tag ah-cli= and
+    =@spec specs/CLI/review.md=; the phase entries also carry
+    =@spec specs/Long-Horizon-Task-Execution.md=. Determinism: the boundary
+    entries script the reviewer with the existing =fake-claude-reviewer= shim in
+    =tests/e2e-tests/review-harness/=, so a four-nudge run costs no model calls.
+
+    - test_name: test_the_run_outcome_is_derived_from_every_phase_not_the_reviewer_phase
+      description: The outcome derivation treats a pending post-reviewer phase as non-terminal and an erroring phase as failure, asserted over the phase set rather than for conflict resolution alone. Fails if a phase added later is terminal by omission, which is how the inversion happened once already
+      status: pending
+      file: crates/ah-cli/src/review.rs
+
+    - test_name: test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record
+      description: The run record names nudges sent, budget remaining and the child each attempt targeted, and both the report and show projections read from it. Fails if the count lives only in a log line, leaving the two surfaces nothing to agree on
+      status: pending
+      file: crates/ah-cli/src/review.rs
+
     - test_name: test_a_runs_session_stays_live_through_post_reviewer_phases
       description: With --loop smart resolving a conflict, the run's session is non-terminal until resolution completes. Fails if a caller can read "finished" while work continues, the inversion measured on run c80c1cd3
       status: pending
-      file: crates/ah-cli/tests/review_outcome_truthfulness.rs
+      file: crates/ah-cli/tests/review_loop_modes.rs
 
     - test_name: test_a_run_that_errors_does_not_report_success
       description: An erroring run's exit code, session.finished payload and report all say it failed. Fails if any one of the three disagrees, which is the filed defect
       status: pending
-      file: crates/ah-cli/tests/review_outcome_truthfulness.rs
+      file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
 
     - test_name: test_nudge_attempts_and_remaining_budget_are_reported
       description: A run that nudged a reviewer four times reports four attempts and the remaining budget. Fails if retries stay invisible, leaving a slow run and a retried run indistinguishable to the caller
       status: pending
-      file: crates/ah-cli/tests/review_outcome_truthfulness.rs
+      file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
 
 ** M8: `ah claude` / `ah session new` start empty in an existing branch
    :PROPERTIES:
@@ -483,35 +664,63 @@
       written against this surface, so the documented flow is the tested flow
 
 *** Verification
-    - test_name: test_a_non_interactive_launch_may_start_empty_in_an_existing_branch
-      description: `ah claude --branch <id>` with no prompt and --non-interactive yields a live session with an id that has run no turn. Fails if an empty start is still rejected, which is today's behaviour and the reason an agent must decide the whole task up front
-      status: pending
-      file: crates/ah-cli/tests/empty_session_in_branch.rs
+    Catalog metadata: =@tag ah-cli=, =@tag cli= and
+    =@spec specs/CLI/direct-launchers.md=; the =ah session new= entries add
+    =@spec specs/CLI/session.md= and the configuration entry
+    =@spec specs/Configuration.md=. Determinism: the boundary entries extend
+    =tests/e2e-tests/launcher-commands/= and the LocalTaskHarness, so the agent
+    is =mock-agent= or a real binary behind the LLM API Proxy and never a live
+    model.
 
-    - test_name: test_every_per_agent_launcher_accepts_branch_and_role
-      description: Each launcher generated by define_agent_launcher! accepts --branch and --role, asserted over the generated set rather than one command. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
+    - test_name: test_the_launcher_macro_threads_branch_and_role_for_every_generated_agent
+      description: define_agent_launcher! produces --branch and --role on each generated command and maps both onto the same AgentStartArgs fields, asserted over the generated set. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
       status: pending
-      file: crates/ah-cli/tests/empty_session_in_branch.rs
+      file: crates/ah-cli/src/agent_launchers.rs
 
-    - test_name: test_session_new_resolves_the_agent_from_configuration
-      description: `ah session new` runs the agent named by default-agents, and --agent overrides it. Fails if the agent-agnostic entry point hard-codes a choice the configuration is supposed to own
+    - test_name: test_a_non_interactive_launch_with_no_prompt_is_accepted_not_rejected
+      description: Flag validation accepts an absent prompt under --non-interactive when a branch or session is attachable, and still rejects the combinations that leave no workspace to wait in. Fails if an empty start remains a rejected error path, which is today's behaviour
       status: pending
-      file: crates/ah-cli/tests/empty_session_in_branch.rs
-
-    - test_name: test_an_agent_caller_gets_an_id_and_a_person_gets_a_tui
-      description: With IN_AGENT_SHELL set the launch prints the session id and exits; without it a TUI is attached. Fails if the two callers diverge anywhere but the single decision the shared detach helper owns
-      status: pending
-      file: crates/ah-cli/tests/empty_session_in_branch.rs
+      file: crates/ah-cli/src/common_agent_flags.rs
 
     - test_name: test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly
       description: --role reviewer applies that registry entry; --role nonsense fails naming the known roles. Fails if an unknown role silently yields an unconfigured session, which is indistinguishable from a working one until its output is wrong
       status: pending
-      file: crates/ah-cli/tests/empty_session_in_branch.rs
+      file: crates/ah-cli/src/agent_launchers.rs
+
+    - test_name: test_session_new_resolves_the_agent_from_configuration
+      description: `ah session new` runs the agent named by default-agents, and --agent overrides it. Fails if the agent-agnostic entry point hard-codes a choice the configuration is supposed to own
+      status: pending
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: test_a_session_started_empty_accepts_a_prompt_on_the_ordinary_path
+      description: The task manager delivers a prompt to a session that has run no turn through the same message as to any other session, with no empty-session branch in the delivery path. Fails if an empty session needs its own path, which is where the skill's documented flow would start branching
+      status: pending
+      file: crates/ah-core/src/local_task_manager.rs
+
+    - test_name: test_a_non_interactive_launch_may_start_empty_in_an_existing_branch
+      description: `ah claude --branch <id>` with no prompt and --non-interactive yields a live session with an id that has run no turn. Fails if an empty start is still rejected, which is today's behaviour and the reason an agent must decide the whole task up front
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
+
+    - test_name: test_every_per_agent_launcher_accepts_branch_and_role
+      description: Each launcher generated by define_agent_launcher! accepts --branch and --role, asserted over the generated set rather than one command. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
+
+    - test_name: test_an_agent_caller_gets_an_id_and_a_person_gets_a_tui
+      description: With IN_AGENT_SHELL set the launch prints the session id and exits; without it a TUI is attached. Fails if the two callers diverge anywhere but the single decision the shared detach helper owns
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
 
     - test_name: test_session_prompt_drives_an_empty_session_with_no_special_case
       description: Two successive prompts to a session started empty behave as they would to a session started with work. Fails if an empty session needs a different driving command, which would make the skill's documented flow branch on how the session began
       status: pending
-      file: crates/ah-cli/tests/empty_session_in_branch.rs
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/local_task_harness_tests.rs
+
+    - test_name: test_the_selected_role_prompt_reaches_the_agent_as_its_system_prompt
+      description: A launch with --role puts that role's prompt in the request the agent sends upstream, read off the proxy's capture rather than off the launcher's argv. Fails if --role is parsed, printed and never delivered, which a flag test alone cannot catch
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/role_prompt_delivery.rs
 
 ** M9: Executors and their capabilities are discoverable, and usable as targets
    :PROPERTIES:
@@ -550,13 +759,30 @@
       and have opposite remedies
 
 *** Verification
+    Catalog metadata: =@tag ah-cli=, =@tag fleet-connect= and
+    =@spec specs/CLI/executor.md=; the capability entries add
+    =@spec specs/Executor-Enrollment.md= and the handler entries
+    =@tag ah-rest-server=. Determinism: the remote-target entry runs on the
+    existing container fleet harness rather than against a real machine, and no
+    entry provisions cloud capacity.
+
+    - test_name: test_the_executor_capability_projection_is_machine_matchable
+      description: The executors handler projects OS, architecture, snapshot providers, sandbox profiles and entitlement as enumerable fields, and an unknown capability is absent rather than rendered as prose. Fails if capabilities come back as text an agent must parse, which makes automated target selection guesswork
+      status: pending
+      file: crates/ah-rest-server/src/handlers/executors.rs
+
+    - test_name: test_an_empty_fleet_and_an_unentitled_caller_are_different_responses
+      description: A caller with no executors and a caller not entitled to see them get distinguishable responses from the handler. Fails if both render as an empty list at the source, in which case no CLI wording can tell them apart
+      status: pending
+      file: crates/ah-rest-server/src/handlers/executors.rs
+
+    - test_name: test_capability_matching_names_the_unmet_requirement
+      description: Matching a cow-overlay requirement against a feature manifest with no ZFS provider returns the unmet requirement by name rather than a boolean. Fails if the matcher can only say no, which forces the late runtime error this milestone exists to replace
+      status: pending
+      file: crates/ah-executor-features/src/manifest.rs
+
     - test_name: test_executor_list_and_show_report_matchable_capabilities
       description: list and show report OS, architecture, snapshot providers and entitlement in --json. Fails if capabilities come back as prose an agent must parse, which makes automated target selection guesswork
-      status: pending
-      file: crates/ah-cli/tests/executor_discovery.rs
-
-    - test_name: test_a_branch_and_session_can_be_created_on_a_remote_executor
-      description: With an executor target, the branch and the session are created there and the printed session id drives it from here. Fails if remote targeting works for branches but not sessions, leaving a workspace an agent cannot use
       status: pending
       file: crates/ah-cli/tests/executor_discovery.rs
 
@@ -569,6 +795,11 @@
       description: An empty fleet and an unentitled caller produce different, actionable messages. Fails if both render as an empty list, which sends the reader to the wrong remedy
       status: pending
       file: crates/ah-cli/tests/executor_discovery.rs
+
+    - test_name: test_a_branch_and_session_can_be_created_on_a_remote_executor
+      description: With an executor target, the branch and the session are created there and the printed session id drives it from here. Fails if remote targeting works for branches but not sessions, leaving a workspace an agent cannot use
+      status: pending
+      file: tests/fleet-e2e/tests/full_e2e_scenarios_tests.rs
 
 ** M10: A launched agent knows the capabilities it has as a session
    :PROPERTIES:
@@ -618,6 +849,13 @@
       =issue.confirmed= event has a producer an agent can trigger
 
 *** Verification
+    Catalog metadata: the prompt entries carry =@tag ah-cli= and
+    =@spec specs/ah-lib/ah-lib-overview.md=, the confirmation entry
+    =@spec specs/Agent-Notification-Channel.md=, and the boundary entries add
+    =@tag e2e=. Determinism: the delivery entry reads the LLM API Proxy's
+    capture, so "the agent was told" is asserted from the request the agent sent
+    rather than from the file on disk.
+
     - test_name: test_every_working_role_prompt_carries_the_session_capability_fragment
       description: Each role prompt that performs work includes the shared fragment, asserted over the role set rather than one file. Fails if a role is added later without it, which is how twelve hand-maintained copies drift
       status: pending
@@ -628,12 +866,23 @@
       status: pending
       file: ah-lib/tests/role-prompt-capabilities.test.ts
 
+    - test_name: test_the_in_session_fork_path_is_reachable_with_session_authority
+      description: The authority check behind the fork command accepts a task-scoped SDK token, and the REST-authority path is required only for the human timeline fork. Fails if the only fork path demands authority an agent does not hold, in which case the prompt text documents something its readers cannot do
+      status: pending
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: test_the_capability_fragment_reaches_a_launched_session_as_its_system_prompt
+      description: A launched role session's upstream request carries the fragment's text, read off the proxy capture. Fails if the fragment is present in the repository and absent from what the agent was actually told, which is the gap a file-level assertion cannot see
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/role_prompt_delivery.rs
+
     - test_name: test_a_session_can_fork_itself_from_its_own_shell
       description: An agent running inside a session marks a moment and forks itself with an injected message, using only the authority its session has. Fails if forking needs REST authority an agent does not hold -- in which case the role prompts are documenting something their readers cannot do
       status: pending
-      file: crates/ah-cli/tests/in_session_fork.rs
+      file: crates/ah-cli/tests/agent_branch_cli.rs
 
     - test_name: test_a_session_can_report_a_confirmed_issue_to_its_parent
       description: A session that has written an issue file publishes issue.confirmed to its parent. Fails if the only way a confirmed finding travels is the parent reading the filesystem, which is the present state
       status: pending
-      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+      file: crates/ah-cli/tests/agent_command_cli.rs
+
