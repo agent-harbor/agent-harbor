@@ -1,39 +1,54 @@
-#+TITLE: `ah review --loop rigid|smart|agentic` — an agent resolves reviewer merge conflicts
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Review Loop Modes Milestones
+
 * Document
-:PROPERTIES:
-:status: planned
-:related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
-:END:
-Three passages of =specs/Long-Horizon-Task-Execution.md= assign reviewer-conflict
-resolution to an agent, not to the caller:
+  :PROPERTIES:
+  :next_steps: M1 is completed and M2 is completed; both are verified against a real three-reviewer ZFS session. M3 (`agentic`) is not started and is the remaining work: a session that drives the whole review, including launching the sub-reviews and handling their failures. It is the largest of the three and the only one that needs no new flag surface, since the axis landed in M1.
+  :last_updated: 2026-09-30
+  :current_milestone: M3
+  :executive_summary: Gives `ah review` the `--loop rigid|smart|agentic` axis that `ah implement` already has, so a reviewer merge conflict is resolved by an agent as three passages of the spec require, instead of stopping a passing review and handing the caller a shell command.
+  :END:
 
-- § "STEP 4": "The supervisor: 1. Merges fixes from review agents *(resolving
-  conflicts)*"
-- § Manager Agent inputs: "*Merge Fixes*: Apply reviewer patches, *resolving
-  conflicts if multiple reviewers modified the same files*"
-- § review isolation: "Fixes must be merged after all reviewers complete, *with
-  potential conflicts*" — the conflict is anticipated as normal, not exceptional.
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Move reviewer-conflict resolution from the caller to an agent, which is where `specs/Long-Horizon-Task-Execution.md` assigns it in three separate passages. Do it by extending the existing Rigid-to-Dynamic axis rather than inventing a fourth vocabulary, keeping `rigid` byte-identical to today's behaviour so the later modes have a baseline to A/B against, and defaulting reviews to `smart` because a reviewer conflict is exactly the decision point that mode exists for.
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]], [[file:../specs/CLI/review.md][review.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :END:
 
-Standalone =ah review= instead stops and hands the caller a shell command.
-Measured on a real three-reviewer ZFS session (run =c80c1cd3=, 2026-09-30): all
-three reviewers passed, all three commits were collected into the caller's
-repository, and the coordinator merge stopped on a conflict in one file with
-"Resolve manually with =git -C … status= and finish the merge". Nothing was lost;
-landing the work needed a human where the spec says an agent.
+  Three passages of =specs/Long-Horizon-Task-Execution.md= assign reviewer-conflict
+  resolution to an agent, not to the caller:
 
-=--merge-policy manual= is *not* the relevant knob: it governs the *landing
-decision* (whether the coordinator branch merges into the invoking branch), not
-who resolves a conflict *between reviewers*. Conflating the two is the defect.
+  - § "STEP 4": "The supervisor: 1. Merges fixes from review agents *(resolving
+    conflicts)*"
+  - § Manager Agent inputs: "*Merge Fixes*: Apply reviewer patches, *resolving
+    conflicts if multiple reviewers modified the same files*"
+  - § review isolation: "Fixes must be merged after all reviewers complete, *with
+    potential conflicts*" — the conflict is anticipated as normal, not exceptional.
 
-The axis to extend already exists. § "Axis A — The Rigid↔Dynamic Spectrum"
-defines =--loop rigid|smart|agentic|program= for =ah implement=, =LoopMode= is
-already a Rust enum with those four variants, and =ah-lib/loops/= already has a
-directory per mode. This plan gives =ah review= the same axis rather than
-inventing a fourth vocabulary.
+  Standalone =ah review= instead stops and hands the caller a shell command.
+  Measured on a real three-reviewer ZFS session (run =c80c1cd3=, 2026-09-30): all
+  three reviewers passed, all three commits were collected into the caller's
+  repository, and the coordinator merge stopped on a conflict in one file with
+  "Resolve manually with =git -C … status= and finish the merge". Nothing was lost;
+  landing the work needed a human where the spec says an agent.
 
-*Default:* =smart=. A reviewer-conflict is exactly the "decision point" § Axis A
-says =smart= exists for, and =rigid= — today's behaviour — leaves a passing review
-un-landed on a conflict that the spec expects to happen routinely.
+  =--merge-policy manual= is *not* the relevant knob: it governs the *landing
+  decision* (whether the coordinator branch merges into the invoking branch), not
+  who resolves a conflict *between reviewers*. Conflating the two is the defect.
+
+  The axis to extend already exists. § "Axis A — The Rigid↔Dynamic Spectrum"
+  defines =--loop rigid|smart|agentic|program= for =ah implement=, =LoopMode= is
+  already a Rust enum with those four variants, and =ah-lib/loops/= already has a
+  directory per mode. This plan gives =ah review= the same axis rather than
+  inventing a fourth vocabulary.
+
+  *Default:* =smart=. A reviewer-conflict is exactly the "decision point" § Axis A
+  says =smart= exists for, and =rigid= — today's behaviour — leaves a passing review
+  un-landed on a conflict that the spec expects to happen routinely.
+
+* Milestones
 
 ** M1: `--loop` on `ah review`, with `rigid` preserving today's behaviour
    :PROPERTIES:

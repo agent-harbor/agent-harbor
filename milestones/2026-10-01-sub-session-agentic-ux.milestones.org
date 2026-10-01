@@ -1,0 +1,421 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Sub-Session Agentic UX Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start at M1, which is a prerequisite rather than a preference: M2 adds a query surface, and a query surface over unrecorded parentage answers confidently and wrongly. M1-M2 together are the slice that makes a fan-out visible at all, and they can be validated by running the next review session under them. M3 must land before the batching workaround in `ReviewRunSessions::finish_reviewer` is touched, because that batch currently protects a real invariant. M4 is the largest and is independent of M1-M3, so it can proceed in parallel. M5 is a small, self-contained fix worth taking early for the measurement value it restores.
+  :last_updated: 2026-10-01
+  :current_milestone: M1
+  :executive_summary: Lifts the sub-session primitives `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication -- into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the relationship between a session and the sessions it spawns a property of the substrate rather than something each command reimplements or omits. Record parentage at the single spawn point every workflow already funnels through, expose it through `ah session`, give the status taxonomy a terminal state that distinguishes finished work from released resources, and implement the one shared detach helper `specs/Auto-Daemonization.md` asks for so an agent caller keeps its turn free whichever command it invoked. Treat a caller's confusion as a defect of the same kind as a crash.
+  :related_specs: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]], [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/CLI/review.md][review.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :END:
+
+  Ten review sessions driven end-to-end by an agent caller produced a cluster of
+  defects that are all the same defect: *a command that launches sub-sessions does
+  not tell its caller what it launched, and each command answers that question for
+  itself or not at all.*
+
+  =ah review= is where they were found, because it is where the sessions were run.
+  It is not where they live. =specs/Auto-Daemonization.md= § "Detached agent
+  launches for agent callers" names twelve commands in this position — "=ah claude=,
+  =ah codex=, =ah goose=, =ah grok=, =ah opencode=, =ah agy=, plus =ah task=,
+  =ah implement=, =ah spec=, =ah plan=, =ah research= and =ah review=" — and says of
+  each that running in the foreground of the invoking process "is right for a person
+  at a terminal and wrong for an agent caller, which wants to start work, receive
+  coordinates, and keep its own turn free".
+
+  That section's § "Implementation gap" already states the conclusion this campaign
+  reached empirically. Item 3 asks for "*one* resolution helper plus its flags,
+  *shared by every launching command so their behaviour cannot drift apart*", and
+  the section then records what actually happened: "=ah review= no longer waits: it
+  implements (3) and (4) *for itself*, by re-exec rather than through the daemon."
+  One command has the behaviour, eleven do not, and the shared helper the spec asked
+  for does not exist. The drift the spec warned about is the present state.
+
+** The measured gap, beyond =ah review=
+
+  The most consequential finding is not in =ah review= at all.
+  =SpawnSessionRequest.parentSessionIds= exists in the Task-Orchestration SDK
+  (=js-libs/sdk/src/index.ts:126=) and the REST handler reads it
+  (=crates/ah-rest-server/src/handlers/sdk.rs:120=). *No =ah-lib= caller sets it.*
+  Every fan-out performed by =runSession= and =runSessionsConcurrently=
+  (=ah-lib/loops/utils.ts=) — which is how =research=, =spec=, =plan=, =implement=,
+  =design= and =milestone-execution= all spawn their sub-agents — therefore creates
+  sessions with no recorded parent.
+
+  So the filed issue "a parent cannot see that its session fanned out" understates
+  the problem by one level. For =ah review= the parentage *is* recorded and merely
+  unexposed, because M8 of the notification campaign gave it a bespoke registrar
+  (=crates/ah-cli/src/review_session.rs=). For every other workflow command nothing
+  is recorded, so there is nothing to expose. Fixing the query surface without
+  fixing the spawn point would produce a command that correctly reports "no
+  children" for a fan-out of six.
+
+  Three further measurements place the rest of the work:
+
+  - =IN_AGENT_SHELL= is honoured in exactly two files, both =ah review='s
+    (=review_detach.rs=, =review.rs=). The other eleven commands block their caller.
+  - =issue.confirmed= has a specification (=specs/Agent-Notification-Channel.md=
+    § "An issue was confirmed") and *zero* implementation. The campaign's most
+    valuable output — a confirmed defect — reaches a supervising agent only if it
+    happens to read a file. Thirteen issues were filed in one day and the supervisor
+    learned of each by polling the filesystem.
+  - =ah session= offers =show=, =report=, =timeline= and =branches=. =branches= is
+    the *branch* DAG. There is no =children= and no =--tree=.
+
+** Why this is one campaign and not seven fixes
+
+  Each milestone removes a workaround that exists only because the primitive
+  underneath it is missing, and the workarounds are load-bearing today. The
+  batching in =ReviewRunSessions::finish_reviewer= is correct and must not be
+  deleted before M3 gives it a status to use. The bespoke registrar must not be
+  deleted before M1 provides the shared path. Sequence matters more than usual
+  here, so the dependency is stated in each milestone rather than left to the
+  reader.
+
+  One principle runs through all of them, and it is the campaign's own finding
+  rather than a borrowed one: *a situation in which the caller ends up confused is
+  a UX defect*, of the same kind as a wrong answer. Several milestones below exist
+  because a supervising agent reached a confident wrong conclusion from output that
+  was, read literally, accurate.
+
+* Milestones
+
+** M1: One parentage path, taken by every spawn
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Make recorded parentage a property of spawning a sub-session rather than a
+    thing individual commands remember to do. This is the prerequisite for M2:
+    a query surface over unrecorded data is worse than no query surface, because
+    it answers confidently and wrongly.
+
+*** Deliverables
+    - [ ] =runSession= and =runSessionsConcurrently= in =ah-lib/loops/utils.ts= set
+      =parentSessionIds= from the enclosing session, so every =ah-lib= fan-out is
+      parented without its call sites opting in
+    - [ ] The enclosing session id is resolved once, in one place, and a spawn from
+      outside a session is parentless *by construction* rather than by an unset
+      environment variable silently meaning "root"
+    - [ ] =ah review='s bespoke =ReviewRunSessions= registration
+      (=crates/ah-cli/src/review_session.rs=) is re-expressed on the shared path,
+      or the shared path is what it calls — one implementation, not two
+    - [ ] The grandchild case is recorded: a sub-session that itself spawns is
+      parented to *its* spawner, so depth is not capped at one. This campaign
+      observed two agents sharing clone =branch-a68cc00b= while the ledger held
+      three sessions, because the grandchild registered nowhere
+    - [ ] =specs/Task-Orchestration-SDK.md= states that parentage is set by the
+      spawn helper and not by callers, so the next helper does not re-introduce the
+      opt-in
+
+*** Verification
+    - test_name: test_ah_lib_fan_out_records_parentage_without_call_site_opt_in
+      description: A workflow spawning three sub-sessions through runSessionsConcurrently produces three rows whose parent is the enclosing session, with no call site passing parentSessionIds. Fails if parentage is reintroduced as a caller responsibility, which is the present defect
+      status: pending
+      file: ah-lib/tests/fan-out-parentage.test.ts
+
+    - test_name: test_a_grandchild_is_parented_to_its_spawner_not_to_the_root
+      description: A sub-session that spawns its own sub-session yields a two-level chain. Fails if depth is capped at one, which is what made a live grandchild invisible while it shared a workspace clone with its parent
+      status: pending
+      file: ah-lib/tests/fan-out-parentage.test.ts
+
+    - test_name: test_a_spawn_outside_any_session_is_parentless_not_misparented
+      description: Spawning with no enclosing session records no parent and does not inherit a stale id from the environment. Fails if an unset variable is read as "root" by accident rather than by decision
+      status: pending
+      file: ah-lib/tests/fan-out-parentage.test.ts
+
+    - test_name: test_review_and_ah_lib_register_through_the_same_path
+      description: A review run's children and an ah-lib workflow's children are indistinguishable in shape from the ledger's point of view. Fails if the bespoke registrar survives alongside the shared one, which is the drift Auto-Daemonization item 3 exists to prevent
+      status: pending
+      file: crates/ah-cli/tests/session_parentage.rs
+
+** M2: A caller can ask what its session spawned
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :END:
+
+*** Goal
+    Expose the parentage M1 records. Closes
+    =issues/2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.md=, whose
+    measurement was that the data is in the ledger and no command reads it:
+    =select id,status from sessions where parent_session_ids like '%…%'= returned
+    three reviewers while =ah session --help= offered only =branches=, "List child
+    branches in the session DAG" — the branch DAG, not the session one.
+
+*** Deliverables
+    - [ ] =ah session children <id>= lists direct children with their statuses
+    - [ ] =ah session show <id>= reports a child count, so a reader who did not know
+      to ask still learns the session fanned out
+    - [ ] =ah session tree <id>= (or =children --recursive=) walks the chain M1
+      makes possible, with cycle protection
+    - [ ] =--json= on each, because the consumer is an agent
+    - [ ] The distinction between the session DAG and the branch DAG is stated in
+      =specs/CLI.md= where =branches= is documented, since conflating them is what
+      made =branches= look like the answer
+
+*** Verification
+    - test_name: test_session_children_lists_a_fan_out_with_statuses
+      description: A parent with three children lists three rows and their statuses. Fails if the command reports the branch DAG, the mistake the help text currently invites
+      status: pending
+      file: crates/ah-cli/tests/session_children.rs
+
+    - test_name: test_session_show_reports_a_child_count
+      description: show names the number of children for a fanned-out session and zero for a leaf. Fails if discovering a fan-out still requires knowing to run a second command
+      status: pending
+      file: crates/ah-cli/tests/session_children.rs
+
+    - test_name: test_session_tree_terminates_on_a_cycle
+      description: A parentage cycle, however it arose, yields an error rather than an unbounded walk. Fails if the recursive query trusts the ledger to be acyclic
+      status: pending
+      file: crates/ah-cli/tests/session_children.rs
+
+** M3: A terminal status that distinguishes finished work from released resources
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Give the session taxonomy two terminal states where it has one, so a child whose
+    agent has exited but whose workspace is still held can say so. Closes
+    =issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md=.
+
+    The measurement: thirty minutes into a live run, a reviewer had written its status
+    file with exit 0 and its agent process was gone, while its session row and both
+    siblings' still read =running=. That is deliberate —
+    =ReviewRunSessions::finish_reviewer= is called for every child in one batch
+    immediately before the parent publishes =session.finished=, protecting a real
+    invariant: "every child session is terminal before the parent's single
+    =session.finished= is published, so a reader that follows the event to the session
+    graph never finds a finished parent over a child still claiming to run."
+
+    *The invariant is right and the batch is a workaround for a missing status.* The
+    batch must not be removed until the status exists.
+
+*** Deliverables
+    - [ ] =SessionStatus= (=crates/ah-rest-api-contract/src/types.rs=) gains a second
+      terminal state separating "the work ended" from "the resources were released" —
+      =finished= and =reclaimed= in the naming this project settled on
+    - [ ] =TERMINAL_STATUSES= includes both, so every existing terminal check keeps
+      working and monitors still exit
+    - [ ] A child reports the work-ended state as soon as its agent exits, without
+      waiting for its siblings or for teardown
+    - [ ] =finish_reviewer='s batch is replaced by per-child transitions, and the
+      invariant it protected is restated as a test rather than as a comment
+    - [ ] Ordering holds across the new states: §6 of Task-Resource-Management's
+      "destroy children before parents" is expressed on the resource axis, and a
+      parent may not reach a terminal state over a child that has not
+      (=all_children_terminal()=)
+    - [ ] The taxonomy and the reason for two states are documented in
+      =specs/Agent-Session-Supervision.md= and the Glossary
+
+*** Verification
+    - test_name: test_a_child_reports_work_ended_before_its_resources_are_released
+      description: A sub-session whose agent exits zero reaches the work-ended state while its workspace is still held, and reaches the released state only after teardown. Fails if a finished child must claim to be running, which is what the batch works around today
+      status: pending
+      file: crates/ah-cli/tests/session_terminal_taxonomy.rs
+
+    - test_name: test_a_parent_cannot_be_terminal_over_a_live_child
+      description: A parent publishing session.finished while a child is non-terminal is refused. Fails if removing the batch also removes the invariant the batch protected -- the specific regression this milestone risks
+      status: pending
+      file: crates/ah-cli/tests/session_terminal_taxonomy.rs
+
+    - test_name: test_existing_terminal_checks_accept_both_states
+      description: Monitors and waiters that exit on a terminal status exit on either new state. Fails if adding a state strands a monitor on a session that will never change again
+      status: pending
+      file: crates/ah-cli/tests/session_terminal_taxonomy.rs
+
+** M4: One detach helper, shared by every launching command
+   :PROPERTIES:
+   :status: planned
+   :complexity: large
+   :END:
+
+*** Goal
+    Implement items 3 and 4 of =specs/Auto-Daemonization.md= § "Implementation gap"
+    as the *shared* helper that item 3 specifies, so the eleven commands that still
+    block an agent caller stop blocking it, and so =ah review='s re-exec
+    implementation stops being the only one.
+
+*** Deliverables
+    - [ ] One resolution helper implementing the spec's precedence chain —
+      =--detach= / =--no-detach=, then =AH_DETACH_AGENTS=, then =agents.detach=
+      =auto|always|never= — used by every command in the spec's list
+    - [ ] Coordinate output, "one line per follow-up command", in the shape § "What
+      changes for the caller" prints: the session id, then =logs=, =prompt= and
+      =stop= as runnable commands
+    - [ ] Per-command =auto= policy is explicit, because it is not uniform: =ah review='s
+      =auto= is =IN_AGENT_SHELL= only and deliberately *not* "stdout is not a
+      terminal", since its exit code is the review verdict and detaching on a pipe
+      would change what that code means for every scripted and CI caller. A command
+      whose exit code carries no verdict may detach more eagerly. The helper takes
+      this as a parameter and each command states its choice
+    - [ ] The run id *is* the session id for every detached launch, so the printed
+      coordinate works in =ah session show=, =report= and =timeline= with no
+      translation — the conceptual collapse already made for =ah review=
+    - [ ] Orphan protection generalized from =review_detach.rs= (owner marker plus a
+      start-time guard), not re-derived per command
+
+*** Verification
+    - test_name: test_every_launching_command_resolves_detach_through_one_helper
+      description: Each command in the Auto-Daemonization list resolves the precedence chain identically, asserted against the chain rather than against one command's behaviour. Fails if a command keeps its own copy, which is the drift item 3 names
+      status: pending
+      file: crates/ah-cli/tests/detach_shared.rs
+
+    - test_name: test_a_detached_launch_prints_coordinates_that_work_verbatim
+      description: Each printed follow-up command runs successfully against the launched session. Fails if a coordinate is a run id needing translation before ah session accepts it
+      status: pending
+      file: crates/ah-cli/tests/detach_shared.rs
+
+    - test_name: test_review_auto_does_not_detach_on_a_pipe
+      description: With stdout a pipe and IN_AGENT_SHELL unset, ah review stays in the foreground and its exit code is still the verdict. Fails if generalizing the helper silently adopts a more eager auto for a command whose exit code is a verdict
+      status: pending
+      file: crates/ah-cli/tests/detach_shared.rs
+
+    - test_name: test_a_detached_child_survives_its_launcher_and_is_not_orphaned
+      description: The launcher exits, the child continues, and the owner marker plus start-time guard identify it. Fails if the orphan protection was review-specific in a way the shared helper lost
+      status: pending
+      file: crates/ah-cli/tests/detach_shared.rs
+
+** M5: A run that is a session can publish to its own session
+   :PROPERTIES:
+   :status: planned
+   :complexity: small
+   :END:
+
+*** Goal
+    Close =issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md=.
+    A detached three-reviewer run passed its one-hour soft threshold and published no
+    =session.slow= while its own session row existed and read =running= the whole
+    time, because =ProgressChannel::attach= resolves its recipient from the
+    environment alone:
+
+    =let recipient_session = non_empty(std::env::var(ENV_SESSION_ID).ok())?;=
+
+    The invocation had not set =AH_SESSION_ID=, and the code did exactly what it says.
+    But the run *is* a session — it registers one — so the environment should be a
+    fallback and not the only source.
+
+*** Deliverables
+    - [ ] =ProgressChannel::attach= resolves its recipient from the run's *own*
+      registration when it has one, falling back to =AH_SESSION_ID=
+    - [ ] A command that registers a session and then cannot publish to it logs the
+      reason at debug level, so the next occurrence is one log line rather than an
+      absence
+    - [ ] The precedence is documented where =AH_SESSION_ID= is, since "the agent
+      sets it for children" and "a run is its own session" are different facts that
+      both need to be true
+
+*** Verification
+    - test_name: test_a_registered_run_publishes_to_itself_without_ah_session_id
+      description: A run that registers a session and crosses its slow threshold with AH_SESSION_ID unset publishes session.slow to its own queue. Fails if the recipient still comes only from the environment, which silently disabled the slow detector for a two-hour live run
+      status: pending
+      file: crates/ah-cli/tests/session_self_publication.rs
+
+    - test_name: test_an_external_ah_session_id_still_wins_for_a_child
+      description: A child launched with AH_SESSION_ID publishes to its parent, not to itself. Fails if the fix inverts the precedence and children start reporting to themselves
+      status: pending
+      file: crates/ah-cli/tests/session_self_publication.rs
+
+** M6: A confirmed issue reaches the supervising agent
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Implement =specs/Agent-Notification-Channel.md= § "An issue was confirmed",
+    which has a specification and no implementation. The campaign's most valuable
+    output is a confirmed defect, and today it reaches a supervising agent only if
+    that agent happens to read =issues/=. Thirteen issues were filed in one day and
+    the supervisor learned of each by polling the filesystem.
+
+*** Deliverables
+    - [ ] =issue.confirmed= is published as one of the admitted classes, substrate-
+      verified against a durable artifact — a file in =issues/= or a
+      =blocking_issues= entry — and never from prose alone
+    - [ ] The payload is a *pointer*, not an argument: the issue filename and the
+      session that confirmed it, per the channel's existing discipline
+    - [ ] A sub-session can cause one, by the command the spec's =follow_up= names,
+      so an agent that has just confirmed something can say so without waiting to
+      finish
+    - [ ] =:executive_summary:= changes in =milestones/*.org= are surfaced the same
+      way, since that is the other place a confirmed finding is already written down
+    - [ ] Coalescing and retraction behave as the channel requires: a re-confirmed
+      issue updates in place via =correlation_id= rather than arriving twice, and a
+      withdrawn confirmation is retracted with =supersedes=
+
+*** Verification
+    - test_name: test_issue_confirmed_requires_a_durable_artifact
+      description: A session asserting a confirmed issue with no file in issues/ and no blocking_issues entry publishes nothing. Fails if agent prose alone can produce a substrate-trusted event, which is what the channel's trust model forbids
+      status: pending
+      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+
+    - test_name: test_a_reconfirmation_coalesces_instead_of_arriving_twice
+      description: Confirming the same issue twice yields one delivery updated in place. Fails if it re-keys, the defect that produced 17 deliveries for one slow condition earlier in this campaign
+      status: pending
+      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+
+    - test_name: test_a_child_can_report_a_confirmation_mid_run
+      description: A sub-session confirming an issue reaches its parent before the sub-session finishes. Fails if a confirmation is only observable in a final report, which is the present state
+      status: pending
+      file: crates/ah-notification-routing/tests/issue_confirmed.rs
+
+** M7: A run tells the truth about its own outcome, including its retries
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Close
+    =issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md=
+    and the two confusions this campaign ended with but did not file, on the
+    principle that *a situation in which the caller ends up confused is a UX defect*:
+
+    1. *Status inversion.* A supervising agent read its run's session as =stopped=
+       while the run was still working — =--loop smart= was resolving a reviewer
+       conflict. The report of "finished" was wrong by the length of the resolution.
+    2. *Invisible retries.* A run that took 2h21m made four nudge attempts against
+       =REVIEWER_NUDGE_BUDGET=. Nothing reports the count, so a caller cannot tell a
+       slow reviewer from a reviewer being retried, and cannot tell how close the
+       run came to exhausting its budget.
+
+*** Deliverables
+    - [ ] A run's session reaches a terminal state only when the *whole* run is
+      finished, including post-reviewer phases such as conflict resolution
+    - [ ] A run that errors does not report success; the exit status, the published
+      =session.finished= and the report agree with each other
+    - [ ] Attempt counts are first-class in =ah session report= and =show=: nudges
+      sent, budget remaining, and which child each attempt targeted
+    - [ ] Phase is legible while the run is live, so "reviewers done, resolving
+      conflicts" is distinguishable from "finished" without reading a log
+    - [ ] The two unfiled confusions above are recorded in =issues/= under the
+      project's convention, so the campaign's findings are not only in this plan
+
+*** Verification
+    - test_name: test_a_runs_session_stays_live_through_post_reviewer_phases
+      description: With --loop smart resolving a conflict, the run's session is non-terminal until resolution completes. Fails if a caller can read "finished" while work continues, the inversion measured on run c80c1cd3
+      status: pending
+      file: crates/ah-cli/tests/review_outcome_truthfulness.rs
+
+    - test_name: test_a_run_that_errors_does_not_report_success
+      description: An erroring run's exit code, session.finished payload and report all say it failed. Fails if any one of the three disagrees, which is the filed defect
+      status: pending
+      file: crates/ah-cli/tests/review_outcome_truthfulness.rs
+
+    - test_name: test_nudge_attempts_and_remaining_budget_are_reported
+      description: A run that nudged a reviewer four times reports four attempts and the remaining budget. Fails if retries stay invisible, leaving a slow run and a retried run indistinguishable to the caller
+      status: pending
+      file: crates/ah-cli/tests/review_outcome_truthfulness.rs

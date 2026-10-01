@@ -1,36 +1,51 @@
-#+TITLE: `ah review` as an ah-lib workflow — finishing the M8–M11 migration
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Review as an ah-lib Workflow Milestones
+
 * Document
-:PROPERTIES:
-:status: planned
-:related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
-:END:
-M8–M11 of =ah-workflow-commands= moved the loop bodies of =ah research=, =ah spec=,
-=ah plan= and =ah implement= out of Rust into overridable ah-lib TypeScript.
-=ah review= was not in that scope and remains a ~8,900-line Rust loop body in
-=crates/ah-cli/src/review.rs=; its use of =ah-lib= is asset resolution for reviewer
-prompts only (=ah_lib_for_repo=, =ah-lib-overlay/review-agents/fragments/=).
+  :PROPERTIES:
+  :next_steps: Start at M1. The conformance harness must exist before either implementation is touched, because the whole risk of this migration is a silent behavioural change in the path that review sessions actually run. M2 then makes the ah-lib loop the single implementation and deletes the Rust fan-out; M3 extends the loop-mode matrix over isolated review.
+  :last_updated: 2026-09-30
+  :current_milestone: M1
+  :executive_summary: Finishes the M8-M11 ah-lib migration by moving `ah review`'s reviewer-driving loop out of Rust, which is the last such loop still implemented twice and which had already drifted -- losing reviewer branch collection -- exactly as the spec warns a second implementation will.
+  :END:
 
-The exclusion has no principled basis. Every argument the specifications give for
-migrating the others applies unchanged, and one of them has now been paid for:
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Reduce the reviewer-driving loop to one implementation. `ah review`'s loop body is the last reviewer-driving path still written in Rust: M8-M11 migrated research, spec, plan and implement, leaving review behind, and the Rust path then drifted by losing branch collection from isolated workspaces. Establish a conformance harness both paths must satisfy before changing either, so the migration is provably behaviour-preserving rather than hopefully so.
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md][Code-Review-Agents-Overview.md]], [[file:../specs/CLI/review.md][review.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :END:
 
-- *Overridability.* A project can change what reviewers are told, not how the
-  fan-out behaves.
-- *No drift from the SDK surface.* =Long-Horizon-Task-Execution.md=: "ah-lib's loops
-  *are* SDK consumers, so they cannot drift from the surface they demonstrate." The
-  Rust path drifted — it lost the branch-collection step its TypeScript counterpart
-  has, and a reviewer's security fix was destroyed as a result
-  (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md=).
-- *They are the loops the matrix tests.* The loop-mode matrix "reviews IN PLACE", so
-  the Rust isolated path is exercised by neither the matrix nor
-  =ah-lib/tests/milestone-review-isolation.test.ts=, which covers the TypeScript loop.
-  That is why the missing fetch shipped unnoticed.
-- *The example set is the design.* review-fan-out is deliberately in
-  =ah-lib/loops/=; a second divergent implementation of an existing example inverts
-  the argument the set rests on.
+  M8–M11 of =ah-workflow-commands= moved the loop bodies of =ah research=, =ah spec=,
+  =ah plan= and =ah implement= out of Rust into overridable ah-lib TypeScript.
+  =ah review= was not in that scope and remains a ~8,900-line Rust loop body in
+  =crates/ah-cli/src/review.rs=; its use of =ah-lib= is asset resolution for reviewer
+  prompts only (=ah_lib_for_repo=, =ah-lib-overlay/review-agents/fragments/=).
 
-The point of this plan is to remove the duplication, not merely to copy the missing
-step across. Porting =collectReviewerBranches= into Rust stops the data loss and is
-tracked separately as an immediate fix; it leaves two implementations of one shape.
+  The exclusion has no principled basis. Every argument the specifications give for
+  migrating the others applies unchanged, and one of them has now been paid for:
+
+  - *Overridability.* A project can change what reviewers are told, not how the
+    fan-out behaves.
+  - *No drift from the SDK surface.* =Long-Horizon-Task-Execution.md=: "ah-lib's loops
+    *are* SDK consumers, so they cannot drift from the surface they demonstrate." The
+    Rust path drifted — it lost the branch-collection step its TypeScript counterpart
+    has, and a reviewer's security fix was destroyed as a result
+    (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md=).
+  - *They are the loops the matrix tests.* The loop-mode matrix "reviews IN PLACE", so
+    the Rust isolated path is exercised by neither the matrix nor
+    =ah-lib/tests/milestone-review-isolation.test.ts=, which covers the TypeScript loop.
+    That is why the missing fetch shipped unnoticed.
+  - *The example set is the design.* review-fan-out is deliberately in
+    =ah-lib/loops/=; a second divergent implementation of an existing example inverts
+    the argument the set rests on.
+
+  The point of this plan is to remove the duplication, not merely to copy the missing
+  step across. Porting =collectReviewerBranches= into Rust stops the data loss and is
+  tracked separately as an immediate fix; it leaves two implementations of one shape.
+
+* Milestones
 
 ** M1: A conformance harness both paths must satisfy
    :PROPERTIES:
