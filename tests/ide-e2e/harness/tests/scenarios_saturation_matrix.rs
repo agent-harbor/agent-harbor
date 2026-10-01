@@ -13,9 +13,9 @@ use anyhow::{Context, Result, ensure};
 use ide_e2e_harness::ScenarioHarness;
 use ide_e2e_harness::page_objects::SidePanel;
 use page_object_support::{
-    TaskHistoryBySession, configure_short_socket_dir, create_feedback_request,
-    post_task_with_roles, post_task_with_roles_and_feedback_gate, respond_feedback,
-    run_emacs_scenario_surface_state, run_emacs_stream_states,
+    TaskHistoryBySession, TaskStatusPoll, classify_task_status, configure_short_socket_dir,
+    create_feedback_request, post_task_with_roles, post_task_with_roles_and_feedback_gate,
+    respond_feedback, run_emacs_scenario_surface_state, run_emacs_stream_states,
     run_emacs_stream_states_after_status, run_neovim_scenario_surface_state,
     run_neovim_stream_states, run_neovim_stream_states_after_status, scenario_path,
     task_history_observing, task_sessions, task_status_until, write_feedback_gate_config,
@@ -278,6 +278,43 @@ const SCENARIOS: &[ScenarioCase] = &[
 #[test]
 fn scenario_all_editors_saturation_matrix() -> Result<()> {
     assert_saturation_coverage(SCENARIOS)?;
+    Ok(())
+}
+
+/// `task_status_until` must give up the moment a task reaches a DIFFERENT
+/// final status, and must keep waiting through every status a task can still
+/// leave.
+///
+/// The second half is the load-bearing one: `stopping` and `stopped` are on
+/// the specified path to `completed`
+/// (`specs/REST-Service/API.md:544`), so treating either as final
+/// would fail runs that were about to pass.
+///
+/// Lives here rather than in `page_object_support` because that module is
+/// compiled into several test binaries, and a unit test placed there would be
+/// built and run once per binary.
+#[test]
+fn classify_task_status_fails_fast_only_on_final_mismatch() -> Result<()> {
+    let cases: &[(&str, &str, TaskStatusPoll)] = &[
+        ("completed", "completed", TaskStatusPoll::Reached),
+        ("failed", "failed", TaskStatusPoll::Reached),
+        ("running", "running", TaskStatusPoll::Reached),
+        ("failed", "completed", TaskStatusPoll::UnexpectedFinal),
+        ("cancelled", "completed", TaskStatusPoll::UnexpectedFinal),
+        ("completed", "failed", TaskStatusPoll::UnexpectedFinal),
+        ("queued", "completed", TaskStatusPoll::Pending),
+        ("running", "completed", TaskStatusPoll::Pending),
+        ("stopping", "completed", TaskStatusPoll::Pending),
+        ("stopped", "completed", TaskStatusPoll::Pending),
+        ("", "completed", TaskStatusPoll::Pending),
+    ];
+    for (observed, expected, want) in cases {
+        let got = classify_task_status(observed, expected);
+        ensure!(
+            got == *want,
+            "classify_task_status({observed:?}, {expected:?}) returned {got:?}, expected {want:?}"
+        );
+    }
     Ok(())
 }
 
