@@ -249,8 +249,14 @@ Once the user has reviewed and prioritized the feature catalog:
    - Complexity estimates (balance workload across milestones)
    - Standard practices (environment setup, CI, and dependency milestones first)
 
-2. For UI-heavy projects, early milestones create UI mockups using Storybook:
-   - Mockups are implemented as Storybook stories with hardcoded ViewModel state
+2. For UI-heavy projects, early milestones stand up a durable design workspace —
+   Storybook, the IsoNim editor, or an equivalent component-isolation environment,
+   following the project's own stack. This is the _second_ stage of
+   [Design-First-Product-Development.md](Design-First-Product-Development.md):
+   early questions are asked with throwaway HTML through the feedback mechanism,
+   concurrently with Phase 1, and the workspace is built once the designs are
+   mostly clear:
+   - Mockups are implemented as stories with hardcoded ViewModel state
    - These stories naturally evolve into production code (View components)
    - User feedback on mockups is collected via the feedback mechanism
 
@@ -554,9 +560,10 @@ Milestones must follow the Agent Harbor .milestones.org format. Key rules:
    build system, CI, linting, test framework. Verification: `just build`
    and `just test` pass.
 
-2. **Early UI Milestones** (for UI-heavy projects): Create Storybook
+2. **Early UI Milestones** (for UI-heavy projects): Create component-isolation
    stories with hardcoded ViewModel state. These become production
-   scaffolding. Verification: `just storybook-build` passes.
+   scaffolding. Verification: the workspace's own build or snapshot command
+   passes (`just storybook-build` in this repository).
 
 3. **Dependency Order**: Features with no dependencies → features that
    unblock the most other features → leaf features.

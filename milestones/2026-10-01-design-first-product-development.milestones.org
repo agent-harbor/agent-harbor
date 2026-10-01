@@ -8,7 +8,7 @@
   :next_steps: Start at M1. Annotation is the capability the whole design depends on, because an unanchored "this isn't quite right" costs a round trip to disambiguate and a human round trip is the most expensive thing in the loop. M2 then makes a request reach a user who is not watching a browser tab, which is what makes the asynchronous model work at all. M3 and M4 serve the existing-product entry path and can proceed in parallel. M5 is the largest and the most speculative; it is last deliberately.
   :last_updated: 2026-10-01
   :current_milestone: M1
-  :executive_summary: Builds the capabilities design-first product development needs and does not have: annotated visual feedback, desktop-notification and tray delivery that works when the agent is on another machine, a screenshot-to-mockup pipeline for existing products with an enforced "this is a mockup" disclaimer, and research that explores every answer the user might give and prunes when they answer.
+  :executive_summary: Builds the capabilities design-first product development needs and does not have: annotated visual feedback over HTML, requests returned on the channel the task arrived on with capabilities modelled honestly, a screenshot-to-mockup pipeline for existing products with an enforced "this is a mockup" disclaimer, and research that explores every answer the user might give and prunes when they answer.
   :END:
 
 * Introduction
@@ -40,10 +40,10 @@
   - *Annotation.* Nothing in =specs/= covers drawing on an attachment or anchoring
     a comment to a location. The feedback types are text, choice and structured
     responses; a user who wants to circle a region cannot.
-  - *Desktop delivery.* =Agent-Feedback.md= routes announcements to "the user's
-    active channel (Slack, Telegram, voice)" and mentions neither a desktop
-    notification nor the tray. =Communication-Channels.md= has no desktop or tray
-    content either.
+  - *Channel symmetry and capability modelling.* Nothing says a request returns on
+    the channel the task arrived on. =ChannelCapabilities= cannot express
+    annotation, and the launcher and tray — the expected dominant entry point, with
+    the tray already implemented — are not modelled as channels at all.
   - *The screenshot-to-mockup pipeline.* =desktop_screenshot= captures an image;
     nothing says where captures live, how a mockup records which screen it derives
     from, or how the two stay associated.
@@ -56,8 +56,8 @@
 ** Why the ordering
 
   M1 first because the quality of the answer bounds everything downstream. M2
-  second because an asynchronous model in which the user must be watching a browser
-  tab is not asynchronous. M3 and M4 are the existing-product path and are
+  second because a request delivered to a surface the user is not watching is not a
+  question, whatever its contents. M3 and M4 are the existing-product path and are
   independent of each other. M5 last because it is the largest, and because it is
   only worth building once there is something worth waiting for.
 
@@ -115,48 +115,78 @@
       status: pending
       file: webui/shared/src/viewmodel/feedback-annotation.test.ts
 
-** M2: Desktop notification and tray delivery, including from another machine
+** M2: A request returns on the channel the task arrived on
    :PROPERTIES:
    :status: planned
    :complexity: medium
    :END:
 
 *** Goal
-    Reach a user who is not watching a browser tab, and do it whether the session
-    runs on this workstation or on an executor elsewhere.
+    Ask the user where they are. A feedback request goes back on the channel the
+    work came in on, and the channel's capabilities are modelled well enough for an
+    agent to know what it may ask for there.
+
+    The foundation exists. =specs/Communication-Channels.md= § "Abstract
+    =CommunicationChannel= Trait" defines =ChannelCapabilities= with
+    =supports_rich_content= ("HTML, markdown rendering"), =supports_attachments=,
+    =supports_realtime= and =supports_threading=, returned by =capabilities()=. The
+    tray icon is implemented. Three things are missing.
+
+    First, nothing states the symmetry rule, so a request may be delivered to a
+    surface the user is not watching. Second, *annotation is not a modelled
+    capability*, and whether a channel can let the user draw on a design is exactly
+    what decides whether an annotated request is deliverable there. Third, the
+    built-in channel list is CLI, WebUI and REST API — with Slack, Email and Voice
+    as future channels — so the keyboard-shortcut prompt box
+    (=specs/Slint-Tier1-Launcher-PRD.md=), which is expected to be how *most* users
+    start work, is absent from the model that decides how to answer it.
 
 *** Deliverables
-    - [ ] A pending feedback request raises a *desktop notification* on the user's
-      workstation
-    - [ ] Activating it opens either the Agent Harbor UI or a *popup anchored to the
-      tray icon* — the same request at two weights, the user's choice
-    - [ ] Delivery is independent of where the session runs: the agent authoring the
-      request does not know and does not need to. Agent-Feedback § "Upload content
-      files (optional, remote agents)" already anticipates the remote case for
-      content; the notification and interaction surface get the same treatment
-    - [ ] Announcements remain routed to the existing channels as well, so this is
-      an added surface and not a replacement
-    - [ ] Withdrawal retracts the notification, since § "Feedback lifecycle" already
-      allows an agent to withdraw a pending request and a stale notification would
-      send the user to a dead request
-    - [ ] Documented in =specs/Communication-Channels.md= alongside the other
-      channels
+    - [ ] A feedback request is routed back to the originating channel by default,
+      recorded on the request rather than inferred later
+    - [ ] =ChannelCapabilities= gains annotation, so an annotated request's
+      deliverability is a modelled fact rather than a guess
+    - [ ] The launcher and the tray are modelled as channels alongside CLI, WebUI
+      and REST API, with the capabilities they actually have
+    - [ ] A request originating at the launcher is answered with the richest surface
+      — tray popup or the Agent Harbor app, interactive HTML, annotation, variant
+      comparison. The expected common case is also the most capable one and the
+      design exploits that rather than averaging it away
+    - [ ] A request whose needs exceed the channel is *not silently degraded*: it is
+      announced there with a link to a surface that can serve it
+    - [ ] Delivery is independent of where the session runs. Agent-Feedback
+      § "Upload content files (optional, remote agents)" already anticipates the
+      remote case for content; the announcement and interaction surface get the same
+      treatment
+    - [ ] Withdrawal retracts the announcement on whichever channel carried it,
+      since § "Feedback lifecycle" lets an agent withdraw a pending request and a
+      stale announcement sends the user to a dead one
 
 *** Verification
-    - test_name: test_a_request_from_a_remote_executor_notifies_the_local_workstation
-      description: A session on another executor raises a request and the workstation's desktop notification appears with its content reachable. Fails if delivery works only for a local session, which is the case the client-server-executor plumbing exists to handle
+    - test_name: test_a_request_returns_on_the_channel_the_task_arrived_on
+      description: Tasks started from the launcher, the WebUI and a chat channel each receive their feedback request on that same channel. Fails if routing picks the richest surface instead of the originating one, which delivers the question where the user is not looking
       status: pending
-      file: crates/ah-rest-server/tests/feedback_desktop_delivery.rs
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
-    - test_name: test_the_tray_popup_and_the_webui_present_the_same_request
-      description: Both surfaces render one request identically, including attachments. Fails if the lightweight surface silently drops content the user needs to answer
+    - test_name: test_annotation_is_a_modelled_channel_capability
+      description: A channel that cannot support annotation reports so, and an annotated request routed there is announced with a link rather than silently flattened. Fails if deliverability is guessed, or if degradation is silent
       status: pending
-      file: crates/ah-rest-server/tests/feedback_desktop_delivery.rs
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
-    - test_name: test_withdrawing_a_request_retracts_its_notification
-      description: An agent withdrawing a pending request removes the desktop notification. Fails if a user can click through to a request that no longer exists
+    - test_name: test_a_launcher_request_gets_the_richest_surface
+      description: A request originating at the keyboard-shortcut prompt box is served with interactive HTML, annotation and variant comparison. Fails if the dominant entry point is treated as a lowest-common-denominator channel
       status: pending
-      file: crates/ah-rest-server/tests/feedback_desktop_delivery.rs
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_request_from_a_remote_executor_reaches_the_local_user
+      description: A session on another executor raises a request and it arrives on the originating channel with its content reachable. Fails if delivery works only for a local session, which is the case the client-server-executor plumbing exists to handle
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_withdrawal_retracts_the_announcement_that_carried_it
+      description: Withdrawing a pending request removes its announcement from whichever channel delivered it. Fails if a user can act on an announcement for a request that no longer exists
+      status: pending
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
 ** M3: Screenshots of an existing product become mockup source material
    :PROPERTIES:
@@ -264,10 +294,6 @@
       releasing their workspaces — not merely annotates a catalog
     - [ ] Surviving research is re-aimed by the answer, so a reply that rules out a
       direction narrows what remains rather than only deleting work
-    - [ ] The feature map presented to the user is assembled *downstream* of the
-      feedback. A catalog built before the answers and then patched is the failure
-      this design exists to prevent, so the ordering is enforced rather than
-      recommended
     - [ ] A bound on speculation, because branches are cheap and not free: a limit
       on concurrent speculative sessions, with the excess queued
     - [ ] Long-Horizon-Task-Execution's phase ordering is amended so the first
@@ -280,8 +306,8 @@
       status: pending
       file: ah-lib/tests/speculative-research.test.ts
 
-    - test_name: test_the_feature_catalog_is_assembled_after_the_feedback
-      description: A catalog produced for user prioritization reflects the mockup answers. Fails if a catalog assembled beforehand is patched afterwards, which is the ordering this design inverts
+    - test_name: test_an_excluded_direction_stops_consuming_resources
+      description: After an answer rules out a direction, no session continues researching it and no branch for it remains held. Fails if exclusion is recorded without being acted on, which is the difference between pruning and annotating
       status: pending
       file: ah-lib/tests/speculative-research.test.ts
 

@@ -38,19 +38,57 @@ most thorough elaboration of it.**
 
 [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) § "Phase 5:
 Feature Catalog → Milestone Planning" already calls for mockups, but places them
-after the pipeline:
+after the pipeline and names one tool:
 
 > For UI-heavy projects, early milestones create UI mockups using Storybook […]
 > User feedback on mockups is collected via the feedback mechanism
 
 Early *milestones* is late. By then Phase 1 research has run, the catalog has been
 refined, and the user has prioritized it in Phase 4 — all of it conditioned on an
-untested premise, and the catalog the user prioritized was itself shaped by
-assumptions a mockup would have corrected. This specification moves the first
-mockup ahead of Phase 4 and runs it concurrently with Phase 1, without removing the
-Storybook mockups that later milestones still produce. The early artifact is a
-throwaway probe; the Storybook stories are production lineage. They are different
-things that happen to look alike.
+untested premise. This specification moves the first mockup ahead of Phase 4 and
+runs it concurrently with Phase 1.
+
+It also separates two things that passage conflates: the medium for asking early
+questions, and the place long-term design work lives.
+
+## Two stages
+
+### Stage 1 — HTML, through the feedback mechanism
+
+Early feedback requests are **HTML**, delivered as Agent Harbor feedback requests.
+
+HTML is the right early medium because it is the most expressive one agents are
+genuinely fluent in: an agent can produce a convincing screen in a single artifact,
+with no project scaffolding, no build step, no component conventions to honour and
+nothing to maintain afterwards. A throwaway HTML screen costs minutes, which is
+what makes asking early affordable.
+
+So the feedback subsystem should treat HTML as a **first-class medium to build
+around**, not as one attachment type among several. Its iframe rendering and
+`postMessage` protocol ([Agent-Feedback.md](Agent-Feedback.md) § "Iframe rendering
+and the `postMessage` protocol") are already the right foundation; the richer the
+HTML surface is — interactive, annotatable, several variants side by side — the more
+each round trip is worth.
+
+### Stage 2 — a durable design workspace, once the designs are mostly clear
+
+When the designs have largely settled, the agent **implements a workspace where the
+long-term design work is captured**: Storybook, the IsoNim editor, or an equivalent
+component-isolation environment. Follow the project's existing stack rather than
+importing a tool it does not use; `ah-lib/guides/Visual-Design-Iteration.md`
+§ "Component Isolation for Visual Testing" already treats this as a choice among
+equivalents.
+
+The order matters in both directions:
+
+- **Not before.** Scaffolding a design workspace while the premise is still open
+  spends build setup on screens that may be discarded, and biases later discussion
+  toward whatever has already been built.
+- **Not later.** Once the design is broadly agreed, continuing with throwaway HTML
+  means the design work has nowhere to accumulate, and each refinement starts over.
+
+The gate is "mostly clear", not "finalized" — the workspace is where remaining
+refinement happens, so it should exist before the details are settled.
 
 ## Speculative research, pruned by answers
 
@@ -64,15 +102,16 @@ answers costs four branches rather than four checkouts. A speculative branch who
 premise the user rejects is discarded at the cost of the work already done, not at
 the cost of the serialized delay that asking-then-researching would have incurred.
 
-Two consequences:
+The consequence that matters is about *research*, not about documents:
 
-- **Answers reshape the remaining research, not only the feature catalog.** A reply
-  that rules out a whole direction should cancel the sessions exploring it, not
-  merely annotate the catalog.
-- **The feature map presented to the user is downstream of the feedback.** The
-  catalog the user eventually prioritizes must reflect what they said about the
-  mockups; a catalog assembled before the feedback and then patched is the failure
-  this design exists to prevent.
+- **An answer reshapes the remaining research.** A reply that rules out a whole
+  direction should cancel the sessions exploring it, not merely be recorded.
+
+The feature map itself is a **living document**, so when it first lands does not
+matter. It may be created downstream of the feedback or created earlier and edited
+as answers arrive; both are fine, because it is expected to keep changing. What
+must not happen is research continuing down a direction the user has already
+excluded.
 
 ## Two entry paths
 
@@ -112,17 +151,49 @@ user gives is about the wrong thing.
 
 ## Delivery, and why it must be sophisticated
 
-### Reaching the user
+### Answer on the channel the task arrived on
 
-A feedback request is announced by a **desktop notification**. Activating it opens
-either the Agent Harbor UI or a popup anchored to the tray icon — the user's choice
-of weight, for the same request.
+A feedback request goes back **on the channel the work came in on**. A user who
+started a task from the tray launcher should be asked there; one who started it in
+Slack should be asked in Slack. Reaching for a different surface because it is
+richer makes the request arrive somewhere the user is not looking.
 
-This must work when the agent is running on another machine. The user is at a
-workstation; the session may be on an executor elsewhere. The client–server–executor
+This requires the channel's capabilities to be **modelled honestly**, because the
+channels differ enormously in what they can render.
+[Communication-Channels.md](Communication-Channels.md) § "Abstract
+`CommunicationChannel` Trait" already has the foundation —
+`ChannelCapabilities` with `supports_rich_content` ("HTML, markdown rendering"),
+`supports_attachments`, `supports_realtime` and `supports_threading`, returned by
+`capabilities()`. Two things are missing from it:
+
+- **Annotation is not a modelled capability.** Whether a channel can let the user
+  draw on a design is exactly what decides if an annotated request is deliverable
+  there, and it is not expressible.
+- **The launcher and tray are not channels.** The built-in list is CLI, WebUI and
+  REST API, with Slack, Email and Voice as future channels. The tray icon exists and
+  is implemented, and the keyboard-shortcut prompt box
+  ([Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md)) is expected to be how
+  **most** users start work — so the dominant entry point is absent from the model
+  that decides how to answer it.
+
+An agent should not degrade a request to the lowest common denominator. It asks for
+what the question needs, and the channel either supports it or the request is
+delivered as an announcement with a link to a surface that does.
+
+### The launcher channel gets the richest surface
+
+The keyboard-shortcut prompt box is a local, interactive, graphical channel, so a
+request originating there is entitled to the full treatment: the tray popup or the
+Agent Harbor app, with interactive HTML, annotation and variant comparison. This is
+the opposite of a lowest-common-denominator design — the expected common case is
+also the most capable one, and the design should exploit that rather than average
+it away.
+
+Delivery must work when the agent runs elsewhere. The user is at a workstation; the
+session may be on an executor on another machine. The client–server–executor
 plumbing is responsible for that, and the agent authoring the request must not have
 to know where it is running. Agent-Feedback's § "Upload content files (optional,
-remote agents)" already anticipates the remote case for content; the notification
+remote agents)" already anticipates the remote case for content; the announcement
 and the interaction surface need the same treatment.
 
 ### Collecting the answer
@@ -150,17 +221,22 @@ Already specified and built out:
   request/wait/respond lifecycle, withdrawal, remote content upload, and SDK
   wrappers ([Agent-Feedback.md](Agent-Feedback.md)).
 - Screen capture, via the desktop-automation capability's `desktop_screenshot`.
-- Mockups in later milestones as Storybook stories
+- Component-isolation workspaces as a choice among equivalents
+  (`ah-lib/guides/Visual-Design-Iteration.md` § "Component Isolation for Visual
+  Testing"), and mockups in later milestones
   ([Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) § Phase 5).
+- The tray icon, and channel capability reporting via `capabilities()`
+  ([Communication-Channels.md](Communication-Channels.md)).
 
 Not specified anywhere, and therefore the work this design requires:
 
 1. **Annotation.** No specification covers drawing on an attachment or anchoring a
    comment to a location; the feedback types are text, choice and structured
    responses.
-2. **Desktop-notification delivery and the tray popup.** Agent-Feedback routes
-   notifications to "the user's active channel (Slack, Telegram, voice)" and says
-   nothing about a desktop notification or a tray-anchored surface.
+2. **Channel symmetry and capability modelling.** Nothing says a request returns on
+   the channel the task arrived on. `ChannelCapabilities` cannot express annotation,
+   and the launcher and tray — the expected dominant entry point, already
+   implemented — are not modelled as channels at all.
 3. **The screenshot-to-mockup pipeline** for an existing product, including where
    captures are stored and how a mockup records which screen it derives from.
 4. **The disclaimer as an enforced property** of a derived mockup rather than a

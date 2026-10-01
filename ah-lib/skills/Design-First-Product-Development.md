@@ -44,10 +44,30 @@ your mockup. You do not choose between them; you order them.
 Step 4 is the part agents skip. Waiting for a human is dead time only if nothing
 else is running — and in Agent Harbor, isolation is copy-on-write, so exploring four
 possible answers costs four branches rather than four checkouts. Launch a session
-per plausible answer, and cancel the ones the reply rules out.
+per plausible answer, and cancel the ones the reply rules out. Cancelling matters
+more than launching: research that continues down an excluded direction is the
+waste this is meant to avoid.
 
-Do not assemble the feature map before the feedback and then patch it. The answers
-shape what the map *contains*, not just its priorities.
+The feature map is a living document, so do not agonize over when it first lands.
+Create it before the feedback and edit it, or create it afterwards — either is fine,
+because it will keep changing.
+
+## Two stages, two artifacts
+
+**Early: HTML, through the feedback mechanism.** HTML is the right medium for asking
+because it is the most expressive one you are genuinely fluent in — a convincing
+screen in a single artifact, no scaffolding, no build step, nothing to maintain. A
+throwaway HTML screen costs minutes, and that is what makes asking early
+affordable.
+
+**Once the designs are mostly clear: build the durable workspace.** Then implement
+somewhere the long-term design work can accumulate — Storybook, the IsoNim editor,
+or an equivalent component-isolation environment, following whatever stack the
+project already uses. Not before, because scaffolding spends setup on screens that
+may be discarded and biases discussion toward whatever exists; not later, because
+throwaway HTML gives refinement nowhere to accumulate and every round starts over.
+The gate is "mostly clear", not "finalized" — the workspace is where the remaining
+refinement happens.
 
 ---
 
@@ -99,6 +119,12 @@ one request. Use that.
   wrong" gets you something actionable, where "let me know what you think" gets you
   a sentence you will have to ask about again.
 
+**Ask on the channel the task arrived on.** If the user started this from the
+launcher, ask them there; if from a chat channel, ask there. A richer surface the
+user is not watching is worse than a plainer one they are. Where the channel cannot
+carry what the question needs, announce it there and link to a surface that can
+rather than quietly flattening the request.
+
 Then let go. The request is asynchronous by design — do not block on it, and do not
 poll it. Keep working, and handle the answer when it arrives.
 
@@ -109,9 +135,9 @@ poll it. Keep working, and handle the answer when it arrives.
 The principle and its reasoning are in
 [`specs/Design-First-Product-Development.md`](../../specs/Design-First-Product-Development.md);
 the feedback subsystem is `specs/Agent-Feedback.md`. Parts of the loop above are not
-built yet — annotation, desktop-notification and tray delivery, the
-screenshot-to-mockup pipeline, the enforced disclaimer, and pruning speculative
-research — and are tracked in
+built yet — annotation, channel-symmetric delivery with annotation as a modelled
+capability, the screenshot-to-mockup pipeline, the enforced disclaimer, and pruning
+speculative research — and are tracked in
 `milestones/2026-10-01-design-first-product-development.milestones.org`. Until they
 land, deliver mockups as `image` or HTML attachments, write the disclaimer into the
 artifact yourself, and treat the ordering as the part that matters most.
