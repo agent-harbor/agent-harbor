@@ -672,6 +672,31 @@
             pkgs.stdenv.cc.cc.lib
             pkgs.glibc
           ];
+          # 1.0.78+ bundles @webviewjs/webview, a native module for the CLI's
+          # OPTIONAL desktop webview (the browser-based sign-in window). It
+          # links the whole GTK/WebKit stack, which auto-patchelf cannot
+          # satisfy from the two libraries above, so every in-window copilot
+          # version failed to build. The headless CLI this repo drives never
+          # loads that module, and pulling WebKitGTK into thirteen per-version
+          # closures to patch a module nothing dlopens is not a trade worth
+          # making. Ignore exactly its dependencies, by soname: a NEW missing
+          # dependency still fails the build loudly, which is what should
+          # happen when upstream links something else.
+          autoPatchelfIgnoreMissingDeps = lib.optionals isLinux [
+            "libcairo.so.2"
+            "libdbus-1.so.3"
+            "libgdk-3.so.0"
+            "libgdk_pixbuf-2.0.so.0"
+            "libgio-2.0.so.0"
+            "libglib-2.0.so.0"
+            "libgobject-2.0.so.0"
+            "libgtk-3.so.0"
+            "libjavascriptcoregtk-4.1.so.0"
+            "libsoup-3.0.so.0"
+            "libwayland-client.so.0"
+            "libwebkit2gtk-4.1.so.0"
+            "libxdo.so.3"
+          ];
           dontConfigure = true;
           dontBuild = true;
           dontStrip = true;
