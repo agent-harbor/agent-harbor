@@ -375,6 +375,12 @@ impl<'a> FrameCx<'a> {
         self.table.routes.contains_key(key)
     }
 
+    /// Whether `key` routes to an eligible item slot (open, failed, or
+    /// completed), as opposed to an ignored item or nothing.
+    pub(crate) fn has_slot(&self, key: &Key) -> bool {
+        matches!(self.route(key), Some(Route::Slot(_)))
+    }
+
     /// Keys of every eligible item that is still open, in opening order.
     pub(crate) fn open_keys(&self) -> Vec<Key> {
         self.table
@@ -500,10 +506,37 @@ impl<'a> FrameCx<'a> {
         role: RepresentationRole,
         pointer: &str,
     ) -> bool {
-        if let Some(route) = self.route(&key) {
+        match self.route(&key) {
             // A second start for the same provider key: the provider reused
-            // an item identifier inside one response.
-            if let Route::Slot(index) = route {
+            // an item identifier inside one response. An open item fails; a
+            // completed one is immutable, so the reuse is reported as a
+            // conflict of that item (its transaction must not commit).
+            Some(Route::Slot(index)) => {
+                self.carry(index, role, pointer);
+                if matches!(self.table.slots[index].state, SlotState::Completed) {
+                    let detail = format!("{} restarted after completion", key.describe());
+                    self.conflict(index, detail);
+                } else {
+                    self.fail_index(
+                        index,
+                        ItemFailureKind::IdentifierConflict {
+                            identifier: key.describe(),
+                        },
+                    );
+                }
+                return true;
+            }
+            Some(Route::Ignored) => {
+                if !self.table.selection.selects(spec.kind()) {
+                    return false;
+                }
+                // An eligible item reuses the key of an earlier opaque or
+                // non-selected item (a reasoning item's id, a thinking
+                // block's index). Treating it as that ignored item would let
+                // it stream unbuffered with no typed decision; instead it gets
+                // its own slot, which fails at once, so every later frame of
+                // it stays attributed and held until the failure is resolved.
+                let index = self.allocate(key.clone(), identity, spec);
                 self.carry(index, role, pointer);
                 self.fail_index(
                     index,
@@ -513,7 +546,7 @@ impl<'a> FrameCx<'a> {
                 );
                 return true;
             }
-            return false;
+            None => {}
         }
         if !self.table.selection.selects(spec.kind()) {
             self.ignore(key);
@@ -573,8 +606,9 @@ impl<'a> FrameCx<'a> {
     ) {
         match self.route(&key) {
             Some(Route::Slot(index)) => self.carry(index, RepresentationRole::Delta, pointer),
-            Some(Route::Ignored) => return,
-            None => {
+            // A new item, or an eligible one reusing an ignored item's key
+            // (which `open` fails as an identifier conflict).
+            Some(Route::Ignored) | None => {
                 if !self.open(
                     key.clone(),
                     identity,
