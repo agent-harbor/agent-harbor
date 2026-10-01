@@ -1,10 +1,27 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Run the complete Active Proxy M0 Rust mutation scope with retained output."""
+"""Run a complete Active Proxy Rust mutation scope with retained output.
+
+Scopes (``--scope``):
+
+* ``m0`` (default, ``just test-active-proxy-m0-mutations``): the M0
+  architecture contract, cost harness, fixture, and report CLI in
+  ``crates/ah-active-proxy-bench``.
+* ``m2`` (``just test-active-proxy-m2-mutations``): the M2 provider-neutral
+  logical items, SSE framer, per-provider decoders, limits, and release gate
+  in ``crates/ah-active-proxy``.
+
+Every ``*.rs`` file below the scope's source root is in scope. A missed or
+timed-out mutant is a hard failure (cargo-mutants exits nonzero). By default
+mutants run serially ``--in-place``, which is required while reviewing an
+uncommitted milestone; ``--jobs N`` (N > 1) instead runs N mutants at a time,
+each in its own cargo-mutants copy of the tree with its own target directory.
+"""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import shutil
@@ -15,8 +32,35 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_ROOT = REPO_ROOT / "crates" / "ah-active-proxy-bench" / "src"
-OUTPUT_PARENT = REPO_ROOT / "target" / "active-proxy-mutations" / "m0"
+
+
+class Scope:
+    """One milestone's mutation scope."""
+
+    def __init__(self, name: str, package: str, timeout: int) -> None:
+        self.name = name
+        self.package = package
+        self.source_root = REPO_ROOT / "crates" / package / "src"
+        self.output_parent = REPO_ROOT / "target" / "active-proxy-mutations" / name
+        self.timeout = timeout
+
+
+SCOPES = {
+    # Whole-package test-phase deadline. The single-threaded package run
+    # takes about 38 s on native Windows under the Repro dev environment
+    # and 70-77 s as the cargo-mutants baseline, so the former 30 s
+    # deadline timed out the UNMUTATED baseline and no mutant was tested.
+    # On a loaded host the same package took 137-233 s (2026-09-30, CPU
+    # 40-100% busy with unrelated work), because its fixture tests are
+    # bound by process creation. 120 s would time out that baseline too,
+    # so the deadline is about 2x the worst observed run.
+    "m0": Scope("m0", "ah-active-proxy-bench", 480),
+    # The single-threaded ah-active-proxy package (unit tests plus the
+    # fragmentation, limit, and adversarial suites) takes about 36 s on
+    # native Windows (2026-10-01); 300 s leaves the same headroom for a
+    # loaded host or several concurrent mutant jobs.
+    "m2": Scope("m2", "ah-active-proxy", 300),
+}
 
 
 def cargo_command() -> str:
@@ -46,48 +90,70 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def source_digests() -> dict[Path, str]:
-    sources = sorted(SOURCE_ROOT.rglob("*.rs"))
+def source_digests(scope: Scope) -> dict[Path, str]:
+    sources = sorted(scope.source_root.rglob("*.rs"))
     if not sources:
-        raise RuntimeError(f"no Rust sources found below {SOURCE_ROOT}")
+        raise RuntimeError(f"no Rust sources found below {scope.source_root}")
     return {path: digest(path) for path in sources}
 
 
-def unique_log() -> Path:
+def unique_log(scope: Scope) -> Path:
     directory = REPO_ROOT / "target" / "test-logs" / "active-proxy-mutations"
     directory.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    return directory / f"m0-{stamp}-{os.getpid()}-{time.time_ns()}.log"
+    return directory / f"{scope.name}-{stamp}-{os.getpid()}-{time.time_ns()}.log"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--scope", choices=sorted(SCOPES), default="m0")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="mutants run concurrently; above 1 each runs in its own copy of the tree",
+    )
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    return args
 
 
 def main() -> int:
-    log_path = unique_log()
-    OUTPUT_PARENT.mkdir(parents=True, exist_ok=True)
-    before = source_digests()
+    args = parse_args()
+    scope = SCOPES[args.scope]
+    log_path = unique_log(scope)
+    scope.output_parent.mkdir(parents=True, exist_ok=True)
+    before = source_digests(scope)
     cargo = cargo_command()
+    if args.jobs == 1:
+        placement = ["--in-place"]
+        env = None
+    else:
+        # Each copy must build into its own target directory; an inherited
+        # CARGO_TARGET_DIR would make concurrent mutants share (and race on)
+        # one build tree.
+        placement = ["--jobs", str(args.jobs)]
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")
+        }
     command = [
         cargo,
         "mutants",
         "--no-config",
-        "--in-place",
+        *placement,
         "--output",
-        str(OUTPUT_PARENT),
+        str(scope.output_parent),
         "--package",
-        "ah-active-proxy-bench",
+        scope.package,
         "--test-tool",
         "nextest",
-        # Whole-package test-phase deadline. The single-threaded package run
-        # takes about 38 s on native Windows under the Repro dev environment
-        # and 70-77 s as the cargo-mutants baseline, so the former 30 s
-        # deadline timed out the UNMUTATED baseline and no mutant was tested.
-        # On a loaded host the same package took 137-233 s (2026-09-30, CPU
-        # 40-100% busy with unrelated work), because its fixture tests are
-        # bound by process creation. 120 s would time out that baseline too,
-        # so the deadline is about 2x the worst observed run.
         # A timed-out mutant is still a hard failure: cargo-mutants exits
         # nonzero and that status is returned below.
         "--timeout",
-        "480",
+        str(scope.timeout),
         "--build-timeout",
         "120",
         "--minimum-test-timeout",
@@ -119,6 +185,7 @@ def main() -> int:
             check=False,
         )
         log.write(f"tool={version.stdout.strip()}\n")
+        log.write(f"scope={scope.name} package={scope.package} jobs={args.jobs}\n")
         log.write("command=" + subprocess.list2cmdline(command) + "\n")
         for path, sha256 in before.items():
             log.write(f"source_before={path.relative_to(REPO_ROOT)} sha256={sha256}\n")
@@ -131,13 +198,14 @@ def main() -> int:
                 completed = subprocess.run(
                     command,
                     cwd=REPO_ROOT,
+                    env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     check=False,
                 )
                 status = completed.returncode
             finally:
-                after = source_digests()
+                after = source_digests(scope)
                 changed = [
                     str(path.relative_to(REPO_ROOT))
                     for path, sha256 in before.items()
@@ -156,10 +224,13 @@ def main() -> int:
 
     size = log_path.stat().st_size
     if status == 0 and not restoration_error:
-        print(f"Active Proxy M0 mutation gate passed: {log_path} ({size} bytes)")
+        print(
+            f"Active Proxy {scope.name.upper()} mutation gate passed: {log_path} ({size} bytes)"
+        )
         return 0
     print(
-        f"Active Proxy M0 mutation gate failed; full output: {log_path} ({size} bytes)",
+        f"Active Proxy {scope.name.upper()} mutation gate failed; "
+        f"full output: {log_path} ({size} bytes)",
         file=sys.stderr,
     )
     return status or 1

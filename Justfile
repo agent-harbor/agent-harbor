@@ -944,6 +944,13 @@ test-gosti-binding *args: clean-ci-skipped-tests
 test-active-proxy-m0-mutations:
     "{{root-dir}}/scripts/run-test-suite.sh" python3 "{{root-dir}}/scripts/run-active-proxy-m0-mutations.py"
 
+# Active Proxy M2 mutation gate: every generated mutant in crates/ah-active-proxy
+# (logical items, SSE framer, provider decoders, limits, release gate), with the
+# same hard-fail rules as the M0 gate. Extra arguments are passed to the runner;
+# `--jobs N` runs N mutants concurrently in separate copies of the tree.
+test-active-proxy-m2-mutations *args:
+    "{{root-dir}}/scripts/run-test-suite.sh" python3 "{{root-dir}}/scripts/run-active-proxy-m0-mutations.py" --scope m2 {{args}}
+
 # Build both reviewed M0 binaries, then write a create-only 20-sample native
 # platform baseline. The CLI refuses to overwrite existing evidence.
 active-proxy-m0-baseline output:
