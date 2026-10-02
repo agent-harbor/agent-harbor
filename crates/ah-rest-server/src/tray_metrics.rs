@@ -11,9 +11,10 @@
 //! `rateHistory` carries up to 16 per-2-second buckets of recent
 //! tokens/sec.
 
+use ah_config_types::server::{ServerAuthMode, ServerEntry};
 use ah_rest_api_contract::SessionEvent;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -772,5 +773,1028 @@ pub fn degraded_to_local(local: TrayActivity) -> TrayActivity {
         scope: TrayScope::Local,
         degraded: Some(true),
         ..local
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote-Mode M4: rolling this workstation's local sessions together with every
+// connected server into one tray frame.
+//
+// M7 (above) rolls up the executors OF A SINGLE server for one principal. M4 is
+// the layer above that: the resident daemon on a developer's workstation
+// subscribes to the `GET /api/v1/metrics/tokens` stream of each server in its
+// `[servers.<name>]` catalog and SUMS every server's frame with its own local
+// snapshot, so the desktop tray shows "all my sessions on all servers I am
+// connected to" (`specs/Remote-Mode.md` §3.4).
+//
+// The merge + offline semantics live in [`MultiServerAggregator`], a plain
+// in-memory store with no socket, so they are testable directly. The network
+// side — one reconnecting SSE subscription per server — lives in
+// [`MultiServerSubscriber`], which merely feeds the store.
+// ---------------------------------------------------------------------------
+
+/// The breakdown label for this workstation's own sessions, always first in the
+/// executor list and always online (`specs/Remote-Mode.md` §3.4).
+pub const LOCAL_DEVICE_NAME: &str = "This Workstation (Local)";
+
+/// One connected server's latest contribution to the aggregate tray frame.
+#[derive(Clone)]
+struct RemoteServerState {
+    /// Human-facing label shown in the tray breakdown, e.g. `work-server
+    /// (Remote)`. Derived from the catalog key so each server is attributable.
+    device_name: String,
+    /// The complete connection identity, including authentication. Each new
+    /// subscription gets its own allocation so a cancelled task cannot publish
+    /// into a replacement's cache, even when a removed entry is added unchanged.
+    entry: Arc<ServerEntry>,
+    /// Most recent active-agent count this server reported. Zero while it has
+    /// never reported or is currently offline.
+    active_agents: u32,
+    /// Most recent token rate this server reported. NOT counted toward the
+    /// total while offline: an unreachable server is reporting nothing, not its
+    /// last-known number.
+    tokens_per_sec: f64,
+    /// Whether this server's subscription is currently connected. A dropped
+    /// subscription flips this to `false` without removing the entry, so the
+    /// breakdown keeps listing the server as offline instead of making it
+    /// vanish.
+    online: bool,
+}
+
+/// What changed when the connected-server catalog was reconciled: the server
+/// names whose subscriptions must be started (`added`) or torn down
+/// (`removed`). A URL or authentication change lands in BOTH lists — the old
+/// subscription is stopped and a fresh one started with the new identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerSetDelta {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// Remote-Mode M4: the local daemon's multi-server tray aggregator STORE.
+///
+/// Holds the latest frame from each connected server and merges them with this
+/// workstation's local snapshot. Cheap to clone (shares one `Arc`).
+#[derive(Clone, Default)]
+pub struct MultiServerAggregator {
+    servers: Arc<Mutex<BTreeMap<String, RemoteServerState>>>,
+}
+
+impl MultiServerAggregator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reconcile the known-server set against the `[servers.<name>]` catalog.
+    ///
+    /// Only ENABLED entries are tracked. Newly-added servers start offline with
+    /// no data (nothing has been streamed yet); servers dropped from the catalog
+    /// are forgotten; a server whose URL or authentication changed is reset and
+    /// reported as both removed and added so its subscription is rebuilt.
+    ///
+    /// Returns the [`ServerSetDelta`] so the subscriber can spawn/stop exactly
+    /// the tasks that changed rather than restarting every subscription on every
+    /// reload.
+    pub fn configure(&self, catalog: &BTreeMap<String, ServerEntry>) -> ServerSetDelta {
+        let mut guard = self.servers.lock().expect("multi-server mutex");
+        let desired: BTreeMap<&String, &ServerEntry> =
+            catalog.iter().filter(|(_, entry)| entry.enabled).collect();
+
+        let mut delta = ServerSetDelta::default();
+
+        // Forget servers no longer desired (removed or disabled).
+        let stale: Vec<String> =
+            guard.keys().filter(|name| !desired.contains_key(*name)).cloned().collect();
+        for name in stale {
+            guard.remove(&name);
+            delta.removed.push(name);
+        }
+
+        // An unchanged URL may still identify a different principal after an
+        // API-key, attribution-header, or auth-mode change.
+        for (name, entry) in desired {
+            match guard.get_mut(name) {
+                Some(state) if state.entry.as_ref() == entry => { /* unchanged */ }
+                Some(state) => {
+                    // Clear the old principal's data before starting its
+                    // replacement, and invalidate any in-flight callback.
+                    state.entry = Arc::new(entry.clone());
+                    state.active_agents = 0;
+                    state.tokens_per_sec = 0.0;
+                    state.online = false;
+                    delta.removed.push(name.clone());
+                    delta.added.push(name.clone());
+                }
+                None => {
+                    guard.insert(
+                        name.clone(),
+                        RemoteServerState {
+                            device_name: format!("{name} (Remote)"),
+                            entry: Arc::new(entry.clone()),
+                            active_agents: 0,
+                            tokens_per_sec: 0.0,
+                            online: false,
+                        },
+                    );
+                    delta.added.push(name.clone());
+                }
+            }
+        }
+
+        delta
+    }
+
+    /// Capture the generation assigned by configure for a newly started task.
+    fn subscription_entry(&self, name: &str) -> Option<Arc<ServerEntry>> {
+        self.servers
+            .lock()
+            .expect("multi-server mutex")
+            .get(name)
+            .map(|state| state.entry.clone())
+    }
+
+    /// Apply a callback only while its subscription still owns this cache slot.
+    /// Aborting a task is asynchronous: it may already be processing a frame on
+    /// another runtime thread when reconciliation replaces or removes it.
+    fn update_subscription(
+        &self,
+        name: &str,
+        entry: &Arc<ServerEntry>,
+        frame: Option<&TrayActivity>,
+    ) {
+        let mut guard = self.servers.lock().expect("multi-server mutex");
+        if let Some(state) = guard.get_mut(name).filter(|state| Arc::ptr_eq(&state.entry, entry)) {
+            if let Some(frame) = frame {
+                state.active_agents = frame.active_agents;
+                state.tokens_per_sec = frame.tokens_per_sec;
+            }
+            state.online = frame.is_some();
+        }
+    }
+
+    /// Record a fresh tray frame streamed from a connected server, marking it
+    /// online. A frame for a server that is not (or no longer) in the catalog is
+    /// dropped rather than resurrecting a removed entry.
+    pub fn record_remote_frame(&self, name: &str, frame: &TrayActivity) {
+        let mut guard = self.servers.lock().expect("multi-server mutex");
+        if let Some(state) = guard.get_mut(name) {
+            state.active_agents = frame.active_agents;
+            state.tokens_per_sec = frame.tokens_per_sec;
+            state.online = true;
+        }
+    }
+
+    /// Flag a server offline because its subscription dropped or is unreachable.
+    ///
+    /// The entry is KEPT so the breakdown still lists the server (as offline);
+    /// its rate and agent count stop being summed into the total. Crucially this
+    /// touches only the one server — the local feed and every other server keep
+    /// flowing untouched.
+    pub fn mark_offline(&self, name: &str) {
+        let mut guard = self.servers.lock().expect("multi-server mutex");
+        if let Some(state) = guard.get_mut(name) {
+            state.online = false;
+        }
+    }
+
+    /// Whether any connected server is configured. When false the daemon serves
+    /// its ordinary local/fleet frame instead of a multi-server roll-up.
+    pub fn has_servers(&self) -> bool {
+        !self.servers.lock().expect("multi-server mutex").is_empty()
+    }
+
+    /// Merge this workstation's local snapshot with every connected server's
+    /// latest contribution into one fleet frame.
+    ///
+    /// The local entry always leads the breakdown and is always online — the
+    /// daemon cannot lose contact with itself. Each configured server follows;
+    /// an offline server contributes zero to the totals but is still listed so
+    /// the tooltip can show it went away. `degraded` is set when at least one
+    /// server is offline, so the tray can flag a partial view without blanking.
+    pub fn merge(&self, local_device_name: &str, local: TrayActivity) -> TrayActivity {
+        let guard = self.servers.lock().expect("multi-server mutex");
+
+        let mut total_agents = local.active_agents;
+        let mut total_rate = local.tokens_per_sec;
+
+        let mut executors = Vec::with_capacity(guard.len() + 1);
+        executors.push(ExecutorActivity {
+            device_name: local_device_name.to_string(),
+            active_agents: local.active_agents,
+            tokens_per_sec: local.tokens_per_sec,
+            online: true,
+        });
+
+        let mut any_offline = false;
+        for state in guard.values() {
+            let (agents, rate) = if state.online {
+                (state.active_agents, state.tokens_per_sec)
+            } else {
+                any_offline = true;
+                (0, 0.0)
+            };
+            total_agents = total_agents.saturating_add(agents);
+            total_rate += rate;
+            executors.push(ExecutorActivity {
+                device_name: state.device_name.clone(),
+                active_agents: agents,
+                tokens_per_sec: rate,
+                online: state.online,
+            });
+        }
+
+        TrayActivity {
+            active_agents: total_agents,
+            tokens_per_sec: total_rate,
+            target_tokens_per_sec: local.target_tokens_per_sec,
+            idle_since_ms: None,
+            rate_history: None,
+            scope: TrayScope::Fleet,
+            degraded: any_offline.then_some(true),
+            executors: Some(executors),
+        }
+    }
+}
+
+/// Remote-Mode M4: owns one reconnecting SSE subscription per connected server
+/// and keeps the [`MultiServerAggregator`] fed.
+///
+/// Reconciled once at daemon startup and again on every `POST
+/// /api/v1/config/reload {"subsystems":["servers"]}`, so adding or removing a
+/// server with `ah servers add|remove` re-subscribes without a restart.
+pub struct MultiServerSubscriber {
+    aggregator: MultiServerAggregator,
+    local_device_name: String,
+    /// One background task per subscribed server, keyed by server name so a
+    /// reconcile can abort exactly the tasks whose servers went away.
+    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+}
+
+impl MultiServerSubscriber {
+    /// Build a subscriber whose local breakdown entry carries `local_device_name`
+    /// (use [`LOCAL_DEVICE_NAME`] for the documented default).
+    pub fn new(local_device_name: impl Into<String>) -> Self {
+        Self {
+            aggregator: MultiServerAggregator::new(),
+            local_device_name: local_device_name.into(),
+            tasks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The underlying store, for tests and for the metrics endpoint's merge.
+    pub fn aggregator(&self) -> &MultiServerAggregator {
+        &self.aggregator
+    }
+
+    /// Merge a local snapshot with the connected servers, or `None` when no
+    /// server is configured (so the caller falls back to its local/fleet frame).
+    pub fn merged(&self, local: TrayActivity) -> Option<TrayActivity> {
+        if self.aggregator.has_servers() {
+            Some(self.aggregator.merge(&self.local_device_name, local))
+        } else {
+            None
+        }
+    }
+
+    /// Reconcile the live subscriptions against `catalog`: spawn a subscription
+    /// task for each newly-added server and abort the task for each removed one.
+    ///
+    /// Must be called from within a Tokio runtime (it spawns tasks). The daemon
+    /// calls it at startup and the `servers` config-reload subsystem calls it
+    /// after re-reading the catalog.
+    pub fn reconcile(self: &Arc<Self>, catalog: &BTreeMap<String, ServerEntry>) {
+        // Serialize the state transition with task replacement; concurrent
+        // reloads must never start an older identity after a newer one.
+        let mut tasks = self.tasks.lock().expect("subscriber tasks mutex");
+        let delta = self.aggregator.configure(catalog);
+        for name in &delta.removed {
+            if let Some(handle) = tasks.remove(name) {
+                handle.abort();
+            }
+        }
+        for name in &delta.added {
+            if let Some(entry) = self.aggregator.subscription_entry(name) {
+                let handle = Self::spawn_subscription(self.aggregator.clone(), name.clone(), entry);
+                if let Some(old) = tasks.insert(name.clone(), handle) {
+                    old.abort();
+                }
+            }
+        }
+    }
+
+    fn spawn_subscription(
+        aggregator: MultiServerAggregator,
+        name: String,
+        entry: Arc<ServerEntry>,
+    ) -> tokio::task::JoinHandle<()> {
+        // Tasks must not retain their owner: that would prevent Drop from ever
+        // cancelling them and leave authenticated connections alive indefinitely.
+        tokio::spawn(async move {
+            subscription_loop(aggregator, name, entry).await;
+        })
+    }
+}
+
+impl Drop for MultiServerSubscriber {
+    fn drop(&mut self) {
+        let tasks = self.tasks.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (_, handle) in tasks.drain() {
+            handle.abort();
+        }
+    }
+}
+
+/// The `Authorization` / `X-User-Id` headers the daemon presents to a connected
+/// server, per its `auth_mode` (`specs/Remote-Mode.md` §3.1). OAuth2 servers
+/// carry their bearer in the credentials vault, not the catalog, so no header is
+/// derivable here — such a server is subscribed anonymously (and will simply
+/// stay offline if the server rejects it).
+fn server_auth_headers(entry: &ServerEntry) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    match entry.auth_mode {
+        ServerAuthMode::ApiKey => {
+            if let Some(key) = entry.api_key.as_deref() {
+                headers.push(("Authorization".to_string(), format!("ApiKey {key}")));
+            }
+        }
+        ServerAuthMode::Header | ServerAuthMode::Oauth2 => {}
+    }
+    if let Some(user_id) = entry.user_id.as_deref() {
+        headers.push(("X-User-Id".to_string(), user_id.to_string()));
+    }
+    headers
+}
+
+/// Apply the auth headers to an SSE client builder, returning `None` if any
+/// header is malformed. Split out because `ClientBuilder::header` consumes and
+/// returns the builder, so an in-loop failure would move it out of reach — the
+/// `?` here early-returns cleanly instead.
+///
+/// Disable redirects: eventsource-client reuses these headers at the redirected
+/// destination, including on an origin change. Require the catalog to name the
+/// final endpoint so credentials and user identity stay on the configured URL.
+fn apply_subscription_headers(
+    mut builder: eventsource_client::ClientBuilder,
+    headers: &[(String, String)],
+) -> Option<eventsource_client::ClientBuilder> {
+    for (header, value) in headers {
+        builder = builder.header(header, value).ok()?;
+    }
+    // eventsource-client replays every configured header after a redirect,
+    // including Authorization and X-User-Id, even across origins. Refuse the
+    // redirect before dialing its target; an endpoint move requires a catalog
+    // update instead of granting another origin the configured credentials.
+    // https://docs.rs/eventsource-client/0.13.0/eventsource_client/struct.ClientBuilder.html#method.redirect_limit
+    Some(builder.redirect_limit(0))
+}
+
+/// One connected server's subscription: stream its `scope=fleet` tray frames
+/// into the aggregator, and on any connection failure mark it offline and back
+/// off before retrying. Runs until the task is aborted by a reconcile.
+async fn subscription_loop(
+    aggregator: MultiServerAggregator,
+    name: String,
+    entry: Arc<ServerEntry>,
+) {
+    use eventsource_client::{Client, ClientBuilder, SSE};
+    use futures::StreamExt;
+
+    let url = format!(
+        "{}/api/v1/metrics/tokens?scope=fleet",
+        entry.url.trim_end_matches('/')
+    );
+    let headers = server_auth_headers(&entry);
+
+    let mut attempts: u32 = 0;
+    loop {
+        let mut builder = match ClientBuilder::for_url(&url) {
+            Ok(builder) => builder,
+            Err(_) => {
+                // A malformed URL never becomes reachable; mark offline and wait
+                // the ceiling rather than hot-looping.
+                aggregator.update_subscription(&name, &entry, None);
+                tokio::time::sleep(crate::fleet_feed::MAX_BACKOFF).await;
+                continue;
+            }
+        };
+        // `header` consumes and returns the builder, so applying the headers is
+        // factored into a helper that early-returns on a malformed header. A
+        // malformed one is a misconfiguration that will not become valid on
+        // retry, so we wait the ceiling rather than hot-looping.
+        builder = match apply_subscription_headers(builder, &headers) {
+            Some(builder) => builder,
+            None => {
+                aggregator.update_subscription(&name, &entry, None);
+                tokio::time::sleep(crate::fleet_feed::MAX_BACKOFF).await;
+                continue;
+            }
+        };
+
+        // Credentials belong to the configured endpoint. eventsource-client
+        // reuses custom headers across redirects, including to other origins,
+        // so refuse redirects to prevent disclosing API keys and user identity.
+        // See https://docs.rs/eventsource-client/0.13.0/eventsource_client/struct.ClientBuilder.html#method.redirect_limit
+        let client = builder.redirect_limit(0).build();
+        let mut stream = client.stream();
+        loop {
+            match stream.next().await {
+                Some(Ok(SSE::Event(event))) => {
+                    if let Ok(frame) = serde_json::from_str::<TrayActivity>(&event.data) {
+                        aggregator.update_subscription(&name, &entry, Some(&frame));
+                        attempts = 0;
+                    }
+                }
+                Some(Ok(_)) => { /* connected / comment / keep-alive */ }
+                Some(Err(_)) => {
+                    // A dead server must not corrupt the local feed: flag this one
+                    // offline and let the outer loop back off and retry.
+                    aggregator.update_subscription(&name, &entry, None);
+                    break;
+                }
+                None => {
+                    aggregator.update_subscription(&name, &entry, None);
+                    break;
+                }
+            }
+        }
+
+        attempts = attempts.saturating_add(1);
+        tokio::time::sleep(crate::fleet_feed::backoff_for(attempts)).await;
+    }
+}
+
+#[cfg(test)]
+mod multi_server_tests {
+    use super::*;
+
+    /// Exercise the production SSE/auth builder against two loopback origins.
+    /// A redirect must not extend the catalog entry's credential authority to
+    /// its Location target, even if that target offers a valid SSE response.
+    #[tokio::test]
+    async fn subscription_redirect_cannot_forward_credentials_to_another_origin() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, header},
+            routing::get,
+        };
+        use eventsource_client::{Client, ClientBuilder, SSE};
+        use futures::StreamExt;
+        use std::io::Write as _;
+
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-subscription-redirect-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create unique test log");
+        struct FailureLog(std::path::PathBuf);
+        impl Drop for FailureLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = std::fs::metadata(&self.0).map(|m| m.len()).unwrap_or(0);
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "test log: {} ({size} bytes)",
+                        self.0.display()
+                    );
+                }
+            }
+        }
+        let _failure_log = FailureLog(log_path);
+
+        let received = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let capture = received.clone();
+        let target = Router::new().route(
+            "/capture",
+            get(move |headers: HeaderMap| {
+                capture.lock().unwrap().push(headers);
+                async {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {}\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/capture", listener.local_addr().unwrap());
+        let target_task = tokio::spawn(async move { axum::serve(listener, target).await.unwrap() });
+
+        let origin_headers = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+        let origin_capture = origin_headers.clone();
+        let origin = Router::new().route(
+            "/metrics",
+            get(move |headers: HeaderMap| {
+                origin_capture.lock().unwrap().push(headers);
+                let location = target_url.clone();
+                async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, location)],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+        let origin_task = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+
+        let entry = ServerEntry {
+            url: url.clone(),
+            auth_mode: ServerAuthMode::ApiKey,
+            api_key: Some("fixture-key".to_string()),
+            user_id: Some("alice".to_string()),
+            enabled: true,
+        };
+        let client = apply_subscription_headers(
+            ClientBuilder::for_url(&url).unwrap(),
+            &server_auth_headers(&entry),
+        )
+        .unwrap()
+        .build();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = client.stream();
+            loop {
+                match stream.next().await {
+                    Some(Ok(SSE::Connected(_))) | Some(Ok(SSE::Comment(_))) => {}
+                    other => break other,
+                }
+            }
+        })
+        .await;
+        origin_task.abort();
+        target_task.abort();
+        let origin_headers = origin_headers.lock().unwrap();
+        let received = received.lock().unwrap();
+        writeln!(
+            log,
+            "origin requests={} redirected requests={} outcome={outcome:?}",
+            origin_headers.len(),
+            received.len()
+        )
+        .unwrap();
+        for headers in received.iter() {
+            writeln!(
+                log,
+                "authorization leaked={} identity leaked={}",
+                headers
+                    .get(header::AUTHORIZATION)
+                    .is_some_and(|value| value == "ApiKey fixture-key"),
+                headers.get("x-user-id").is_some_and(|value| value == "alice"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            origin_headers.len(),
+            1,
+            "the configured origin must be contacted"
+        );
+        assert_eq!(
+            origin_headers[0][header::AUTHORIZATION],
+            "ApiKey fixture-key"
+        );
+        assert_eq!(origin_headers[0]["x-user-id"], "alice");
+        assert!(
+            received.is_empty(),
+            "an unconfigured origin received a credential-bearing request"
+        );
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(Err(
+                    eventsource_client::Error::MaxRedirectLimitReached(0)
+                )))
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    /// Drive callbacks after replacement synchronously, reproducing the window
+    /// between a reconcile's abort request and a running task noticing it.
+    #[test]
+    fn stale_subscription_cannot_update_replaced_or_recreated_identity() {
+        use std::io::Write as _;
+
+        let (mut log, log_path) = tempfile::Builder::new()
+            .prefix("stale-subscription-")
+            .suffix(".log")
+            .tempfile()
+            .unwrap()
+            .keep()
+            .unwrap();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let agg = MultiServerAggregator::new();
+            let mut catalog = catalog(&[("work", "https://work.example", true)]);
+            agg.configure(&catalog);
+            let old = agg.subscription_entry("work").unwrap();
+            agg.update_subscription("work", &old, Some(&remote_frame(7, 7.0)));
+
+            catalog.get_mut("work").unwrap().user_id = Some("replacement-user".to_string());
+            agg.configure(&catalog);
+            agg.update_subscription("work", &old, Some(&remote_frame(99, 99.0)));
+            writeln!(
+                log,
+                "delivered old principal's callback after identity replacement"
+            )
+            .unwrap();
+            let merged = agg.merge("local", local_frame(0, 0.0));
+            assert_eq!(merged.active_agents, 0);
+            assert_eq!(merged.tokens_per_sec, 0.0);
+            assert_eq!(merged.degraded, Some(true));
+
+            let replaced = agg.subscription_entry("work").unwrap();
+            agg.configure(&BTreeMap::new());
+            agg.configure(&catalog);
+            let current = agg.subscription_entry("work").unwrap();
+            assert_eq!(replaced.as_ref(), current.as_ref());
+            assert!(!Arc::ptr_eq(&replaced, &current));
+            agg.update_subscription("work", &current, Some(&remote_frame(3, 3.0)));
+            // Identical config does not authorize the previously removed task
+            // either to overwrite data or to mark its replacement offline.
+            agg.update_subscription("work", &replaced, Some(&remote_frame(99, 99.0)));
+            agg.update_subscription("work", &replaced, None);
+            writeln!(
+                log,
+                "delivered frame and disconnect callbacks from the removed generation"
+            )
+            .unwrap();
+            let merged = agg.merge("local", local_frame(0, 0.0));
+            assert_eq!(merged.active_agents, 3);
+            assert_eq!(merged.tokens_per_sec, 3.0);
+            assert!(merged.degraded.is_none());
+        }));
+        if let Err(error) = outcome {
+            let size = log.metadata().unwrap().len();
+            let _ = writeln!(
+                std::io::stderr(),
+                "test log: {} ({size} bytes)",
+                log_path.display()
+            );
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    /// Use the production header/client setup against two loopback origins.
+    /// A redirect must never forward the configured server's credentials or
+    /// cooperative identity to the second origin.
+    #[tokio::test]
+    async fn subscription_redirect_does_not_disclose_authentication_headers() {
+        use axum::{Router, http::HeaderMap, response::Redirect, routing::get};
+        use eventsource_client::Client;
+        use futures::StreamExt;
+        use std::io::Write;
+
+        struct TestLog(std::fs::File, std::path::PathBuf);
+        impl Drop for TestLog {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let size = self.0.metadata().map(|meta| meta.len()).unwrap_or_default();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "test log: {} ({size} bytes)",
+                        self.1.display()
+                    );
+                }
+            }
+        }
+        struct ServerTask(tokio::task::JoinHandle<()>);
+        impl Drop for ServerTask {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let (file, path) = tempfile::Builder::new()
+            .prefix("tray-subscription-secrets-")
+            .suffix(".log")
+            .tempfile()
+            .unwrap()
+            .keep()
+            .unwrap();
+        let mut log = TestLog(file, path);
+
+        for key in [
+            "sk-proj-reviewfixture-7c94f08cb49c4c5bb07974bf9179366a",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD",
+        ] {
+            let redirected_headers = Arc::new(Mutex::new(Vec::new()));
+            let capture = redirected_headers.clone();
+            let destination = Router::new().route(
+                "/",
+                get(move |headers: HeaderMap| {
+                    let capture = capture.clone();
+                    async move {
+                        capture.lock().unwrap().push(headers);
+                        ([("content-type", "text/event-stream")], "data: {}\n\n")
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let destination_url = format!("http://{}/", listener.local_addr().unwrap());
+            let _destination = ServerTask(tokio::spawn(async move {
+                axum::serve(listener, destination).await.unwrap();
+            }));
+
+            let original_headers = Arc::new(Mutex::new(Vec::new()));
+            let capture = original_headers.clone();
+            let origin = Router::new().route(
+                "/",
+                get(move |headers: HeaderMap| {
+                    let capture = capture.clone();
+                    let destination_url = destination_url.clone();
+                    async move {
+                        capture.lock().unwrap().push(headers);
+                        Redirect::temporary(&destination_url)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_url = format!("http://{}/", listener.local_addr().unwrap());
+            let _origin = ServerTask(tokio::spawn(async move {
+                axum::serve(listener, origin).await.unwrap();
+            }));
+            let entry = ServerEntry {
+                url: origin_url.clone(),
+                auth_mode: ServerAuthMode::ApiKey,
+                api_key: Some(key.to_string()),
+                user_id: Some("private-account-identity".to_string()),
+                enabled: true,
+            };
+            let builder = eventsource_client::ClientBuilder::for_url(&origin_url).unwrap();
+            let client = apply_subscription_headers(builder, &server_auth_headers(&entry))
+                .unwrap()
+                .build();
+            let mut stream = client.stream();
+            let result = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("bounded request");
+            writeln!(
+                log.0,
+                "first origin requests={}, redirected requests={}",
+                original_headers.lock().unwrap().len(),
+                redirected_headers.lock().unwrap().len()
+            )
+            .unwrap();
+            let original = original_headers.lock().unwrap();
+            assert_eq!(
+                original.len(),
+                1,
+                "authenticated request reached configured origin"
+            );
+            assert_eq!(original[0]["authorization"], format!("ApiKey {key}"));
+            assert_eq!(original[0]["x-user-id"], "private-account-identity");
+            assert!(
+                redirected_headers.lock().unwrap().is_empty(),
+                "redirect destination received credential-bearing request"
+            );
+            assert!(
+                matches!(
+                    result,
+                    Some(Err(eventsource_client::Error::MaxRedirectLimitReached(0)))
+                ),
+                "redirect must fail closed"
+            );
+        }
+    }
+
+    fn catalog(entries: &[(&str, &str, bool)]) -> BTreeMap<String, ServerEntry> {
+        entries
+            .iter()
+            .map(|(name, url, enabled)| {
+                (
+                    name.to_string(),
+                    ServerEntry {
+                        url: url.to_string(),
+                        auth_mode: ServerAuthMode::Header,
+                        api_key: None,
+                        user_id: None,
+                        enabled: *enabled,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn remote_frame(active: u32, rate: f64) -> TrayActivity {
+        TrayActivity {
+            active_agents: active,
+            tokens_per_sec: rate,
+            target_tokens_per_sec: 0.0,
+            idle_since_ms: None,
+            rate_history: None,
+            scope: TrayScope::Fleet,
+            degraded: None,
+            executors: None,
+        }
+    }
+
+    fn local_frame(active: u32, rate: f64) -> TrayActivity {
+        TrayActivity {
+            active_agents: active,
+            tokens_per_sec: rate,
+            target_tokens_per_sec: 100.0,
+            idle_since_ms: None,
+            rate_history: None,
+            scope: TrayScope::Local,
+            degraded: None,
+            executors: None,
+        }
+    }
+
+    fn exec<'a>(frame: &'a TrayActivity, device: &str) -> &'a ExecutorActivity {
+        frame
+            .executors
+            .as_ref()
+            .expect("a fleet frame carries its breakdown")
+            .iter()
+            .find(|entry| entry.device_name == device)
+            .unwrap_or_else(|| panic!("no executor entry for {device}"))
+    }
+
+    /// The aggregate rate and agent count are the local snapshot plus every
+    /// connected server's latest frame — the core M4 roll-up.
+    #[test]
+    fn test_tray_metrics_aggregates_local_and_remote_token_rates() {
+        let agg = MultiServerAggregator::new();
+        let delta = agg.configure(&catalog(&[
+            ("work", "https://work.example", true),
+            ("lab", "https://lab.example", true),
+        ]));
+        assert_eq!(
+            delta.added.len(),
+            2,
+            "both enabled servers are newly tracked"
+        );
+        assert!(delta.removed.is_empty());
+
+        agg.record_remote_frame("work", &remote_frame(2, 850.5));
+        agg.record_remote_frame("lab", &remote_frame(1, 250.0));
+
+        let merged = agg.merge(LOCAL_DEVICE_NAME, local_frame(1, 320.0));
+
+        assert_eq!(merged.scope, TrayScope::Fleet);
+        assert_eq!(
+            merged.active_agents,
+            1 + 2 + 1,
+            "activeAgents sums local + work + lab"
+        );
+        assert!(
+            (merged.tokens_per_sec - (320.0 + 850.5 + 250.0)).abs() < 1e-9,
+            "tokensPerSec sums local + work + lab, got {}",
+            merged.tokens_per_sec
+        );
+        assert!(
+            merged.degraded.is_none(),
+            "every server is online, so the view is complete"
+        );
+    }
+
+    /// The breakdown carries one entry per server (local + each remote), each
+    /// attributable by device name, and the entries sum to the totals.
+    #[test]
+    fn test_tray_metrics_reports_per_server_executor_breakdown() {
+        let agg = MultiServerAggregator::new();
+        agg.configure(&catalog(&[
+            ("work", "https://work.example", true),
+            ("lab", "https://lab.example", true),
+        ]));
+        agg.record_remote_frame("work", &remote_frame(2, 850.5));
+        agg.record_remote_frame("lab", &remote_frame(1, 250.0));
+
+        let merged = agg.merge(LOCAL_DEVICE_NAME, local_frame(1, 320.0));
+        let executors = merged.executors.as_ref().expect("breakdown present");
+        assert_eq!(executors.len(), 3, "local workstation + two remote servers");
+
+        let local = exec(&merged, LOCAL_DEVICE_NAME);
+        assert!(local.online);
+        assert_eq!(local.active_agents, 1);
+        assert!((local.tokens_per_sec - 320.0).abs() < 1e-9);
+
+        let work = exec(&merged, "work (Remote)");
+        assert!(work.online);
+        assert_eq!(work.active_agents, 2);
+        assert!((work.tokens_per_sec - 850.5).abs() < 1e-9);
+
+        let lab = exec(&merged, "lab (Remote)");
+        assert!(lab.online);
+        assert_eq!(lab.active_agents, 1);
+        assert!((lab.tokens_per_sec - 250.0).abs() < 1e-9);
+
+        // The breakdown must reconcile with the totals, not merely coexist.
+        let summed_agents: u32 = executors.iter().map(|e| e.active_agents).sum();
+        assert_eq!(summed_agents, merged.active_agents);
+        let summed_rate: f64 = executors.iter().map(|e| e.tokens_per_sec).sum();
+        assert!((summed_rate - merged.tokens_per_sec).abs() < 1e-9);
+    }
+
+    /// A disconnected server is flagged offline and stops contributing, while the
+    /// local feed and the still-connected servers keep publishing — the tray
+    /// shows fewer agents rather than going blank.
+    #[test]
+    fn test_tray_metrics_marks_disconnected_server_offline_without_clearing_local_feed() {
+        let agg = MultiServerAggregator::new();
+        agg.configure(&catalog(&[
+            ("work", "https://work.example", true),
+            ("lab", "https://lab.example", true),
+        ]));
+        agg.record_remote_frame("work", &remote_frame(2, 850.5));
+        agg.record_remote_frame("lab", &remote_frame(1, 250.0));
+
+        let before = agg.merge(LOCAL_DEVICE_NAME, local_frame(1, 320.0));
+        assert_eq!(before.active_agents, 4);
+        assert!(before.degraded.is_none());
+
+        // The work server's subscription drops.
+        agg.mark_offline("work");
+        let after = agg.merge(LOCAL_DEVICE_NAME, local_frame(1, 320.0));
+
+        // The local feed is untouched: same agent count, same rate, still online.
+        let local = exec(&after, LOCAL_DEVICE_NAME);
+        assert!(local.online, "the daemon never loses contact with itself");
+        assert_eq!(local.active_agents, 1);
+        assert!((local.tokens_per_sec - 320.0).abs() < 1e-9);
+
+        // The downed server is listed but flagged offline and contributes nothing.
+        let work = exec(&after, "work (Remote)");
+        assert!(
+            !work.online,
+            "a dropped subscription is offline, not removed"
+        );
+        assert_eq!(work.active_agents, 0);
+        assert_eq!(work.tokens_per_sec, 0.0);
+
+        // The other remote server keeps flowing.
+        let lab = exec(&after, "lab (Remote)");
+        assert!(lab.online);
+        assert_eq!(lab.active_agents, 1);
+        assert!((lab.tokens_per_sec - 250.0).abs() < 1e-9);
+
+        // Totals dropped only the offline server's share, and the frame is marked
+        // degraded so the tooltip can say why — but it is NOT blank.
+        assert_eq!(after.active_agents, 1 + 1);
+        assert!((after.tokens_per_sec - (320.0 + 250.0)).abs() < 1e-9);
+        assert_eq!(after.degraded, Some(true));
+
+        // A reconnect restores the server's contribution and clears degradation.
+        agg.record_remote_frame("work", &remote_frame(3, 900.0));
+        let recovered = agg.merge(LOCAL_DEVICE_NAME, local_frame(1, 320.0));
+        assert!(recovered.degraded.is_none());
+        assert_eq!(recovered.active_agents, 1 + 3 + 1);
+        assert!((recovered.tokens_per_sec - (320.0 + 900.0 + 250.0)).abs() < 1e-9);
+    }
+
+    /// Reconfiguring the catalog tracks additions, drops removed/disabled
+    /// servers, and re-points a changed URL — the delta a reload feeds the
+    /// subscriber.
+    #[test]
+    fn configure_tracks_added_removed_and_disabled_servers() {
+        let agg = MultiServerAggregator::new();
+        agg.configure(&catalog(&[
+            ("work", "https://work.example", true),
+            ("lab", "https://lab.example", true),
+        ]));
+        agg.record_remote_frame("work", &remote_frame(2, 850.5));
+
+        // Drop `lab`, disable nothing new, add `cloud`, and re-point `work`.
+        let delta = agg.configure(&catalog(&[
+            ("work", "https://work-2.example", true),
+            ("cloud", "https://cloud.example", true),
+            ("paused", "https://paused.example", false),
+        ]));
+        assert!(
+            delta.removed.contains(&"lab".to_string()),
+            "lab was dropped"
+        );
+        assert!(
+            delta.removed.contains(&"work".to_string()),
+            "work was re-pointed"
+        );
+        assert!(
+            delta.added.contains(&"work".to_string()),
+            "work re-subscribed"
+        );
+        assert!(delta.added.contains(&"cloud".to_string()), "cloud is new");
+        assert!(
+            !delta.added.contains(&"paused".to_string()),
+            "a disabled server is never subscribed"
+        );
+
+        // The re-pointed server's stale numbers were reset.
+        let merged = agg.merge(LOCAL_DEVICE_NAME, local_frame(0, 0.0));
+        let work = exec(&merged, "work (Remote)");
+        assert!(
+            !work.online,
+            "a re-pointed server starts offline until it streams"
+        );
+        assert_eq!(work.active_agents, 0);
+
+        // The disabled server never appears in the breakdown.
+        assert!(
+            merged
+                .executors
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|e| e.device_name != "paused (Remote)"),
+            "a disabled server is not tracked"
+        );
     }
 }

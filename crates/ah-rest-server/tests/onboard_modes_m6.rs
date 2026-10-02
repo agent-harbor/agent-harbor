@@ -329,3 +329,42 @@ async fn the_onboarding_endpoints_are_live_only_when_a_backend_is_injected() -> 
     harness.shutdown();
     Ok(())
 }
+
+/// `POST /api/onboard/sign-in` starts a device-flow grant and answers with
+/// something the wizard can show: the verification URI and the user code.
+/// The body is optional — the wizard may start sign-in against the default
+/// server with an empty POST.
+#[tokio::test]
+async fn test_onboard_sign_in_starts_device_flow_grant() -> Result<()> {
+    let harness = serve(Arc::new(FakeBackend::default())).await;
+
+    for labelled in [
+        ("empty POST", None),
+        (
+            "explicit server",
+            Some(serde_json::json!({ "server": "https://example.test" })),
+        ),
+    ] {
+        let (label, payload) = labelled;
+        let request =
+            reqwest::Client::new().post(format!("{}/api/onboard/sign-in", harness.rest_url));
+        let request = match payload {
+            Some(json) => request.json(&json),
+            None => request,
+        };
+        let body: serde_json::Value = request.send().await?.error_for_status()?.json().await?;
+        assert_eq!(
+            body["verificationUri"].as_str(),
+            Some("https://example.test/device"),
+            "{label} must answer with somewhere for the human to go; got {body}"
+        );
+        assert_eq!(
+            body["userCode"].as_str(),
+            Some("FAKE-CODE"),
+            "{label} must answer with the code the human types; got {body}"
+        );
+    }
+
+    harness.shutdown();
+    Ok(())
+}

@@ -484,6 +484,18 @@ export type {
   CredentialStatus,
   Credential,
   CreateCredentialRequest,
+  // Credential health types (Credential-Automation M12/M13)
+  RefreshUrgency,
+  CredentialKind,
+  ExecutorHealthEntry,
+  CredentialHealthView,
+  CredentialFactorView,
+  CredentialBrowserSessionView,
+  CredentialVerifyOutcome,
+  CredentialRefreshOutcome,
+  CredentialResetOutcome,
+  AddCredentialFactorRequest,
+  SetCredentialBrowserSessionRequest,
   // Desktop session / computer use types
   DesktopSessionStatus,
   DesktopSession,

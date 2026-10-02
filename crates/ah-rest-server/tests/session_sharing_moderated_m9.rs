@@ -2300,6 +2300,7 @@ impl ah_notification_routing::NotificationRouter for RecordingNotifier {
             kind: snapshot.kind,
             urgency: snapshot.urgency,
             source: snapshot.source,
+            trust: ah_notification_routing::model::Trust::External,
             payload: snapshot.payload,
             expect_response: snapshot.expect_response,
             response_schema: snapshot.response_schema,

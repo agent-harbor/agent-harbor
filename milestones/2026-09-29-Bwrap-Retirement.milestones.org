@@ -1,0 +1,137 @@
+#+TITLE: Bubblewrap Retirement & Native Sandbox Consolidation Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: sandbox-core Capability Parity for Delegated Agent Sessions
+  :last_updated: 2026-09-29
+  :current_milestone: M1
+  :executive_summary: Complete retirement of Bubblewrap (bwrap) wrapper and consolidation of all Linux sandboxing onto native sandbox-core architecture.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Fully retire the interim Bubblewrap (bwrap) wrapper and crates/ah-sandbox-linux, transitioning all delegated agent session execution to native Linux namespaces, cgroups v2, and seccomp filters via sandbox-core.
+  :related_specs: [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Agent-Harbor-Sandboxing-Strategies.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]]
+  :END:
+
+  Implementation tracker for the Bubblewrap (bwrap) retirement campaign. Agent Harbor's
+  architectural vision establishes an in-house sandbox engine based on Linux namespaces,
+  mount isolation, cgroups v2 resource ceilings, and seccomp-bpf system call filters (`sandbox-core`).
+  The interim Bubblewrap wrapper in `crates/ah-sandbox-linux` and `LinuxBwrapSandboxProvisioner`
+  will be replaced entirely by a native `LinuxSandboxProvisioner` backed directly by `sandbox-core`.
+
+* Milestones
+
+** M1: sandbox-core Capability Parity for Delegated Agent Sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Verify `sandbox-core::process::ProcessManager` and `sandbox-fs` support:
+      - Strictly read-only rootfs mount with a single writable workspace bind-mount.
+      - Network namespace isolation (`sandbox-net` / `slirp4netns`) with synthesized `/etc/hosts` and empty `/etc/resolv.conf` for DNS-restricted allowlists.
+      - Unprivileged user namespace mappings without requiring host setuid binaries.
+    - [ ] Expose an ergonomic programmatic execution API in `sandbox-core` for session process lifecycle management.
+
+*** Verification
+    - test_name: cargo test -p sandbox-core
+      description: Verifies sandbox-core unit and process management tests pass natively without bwrap.
+      status: pending
+
+*** Key Source Files
+    - crates/sandbox-core/src/lib.rs
+    - crates/sandbox-core/src/process/mod.rs
+    - crates/sandbox-fs/src/lib.rs
+    - crates/sandbox-net/src/lib.rs
+
+** M2: Native LinuxSandboxProvisioner in ah-delegated-agent-session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] In `crates/ah-delegated-agent-session/src/sandbox.rs`, implement `LinuxSandboxProvisioner` backed by `sandbox-core`.
+    - [ ] Support Wave F profiles (`default-tight` and `mastodon-egress`) via native `sandbox-core` configuration types.
+    - [ ] Deprecate `LinuxBwrapSandboxProvisioner`.
+
+*** Verification
+    - test_name: cargo test -p ah-delegated-agent-session --lib sandbox
+      description: Verifies LinuxSandboxProvisioner constructs, provisions, and tears down session handles cleanly.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-delegated-agent-session/src/sandbox.rs
+    - crates/ah-delegated-agent-session/src/lib.rs
+
+** M3: Delegated Agent Session Test Suite Migration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Migrate `crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs` to use `LinuxSandboxProvisioner`.
+    - [ ] Verify that `sandbox_filesystem_isolation_enforced` (attempted write to `/nix/escape-marker` fails) passes under `sandbox-core`.
+    - [ ] Verify that `sandbox_network_egress_allowlist_enforced` (`mastodon.social` succeeds, `example.com` blocked) passes under `sandbox-core`.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-delegated-agent-session --test sandbox_boundary_integration
+      description: Validates filesystem and network egress boundaries end-to-end using native sandbox-core.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+    - crates/ah-delegated-agent-session/tests/session_e2e.rs
+
+** M4: Deprecation and Removal of crates/ah-sandbox-linux and Nix bwrap Dependency
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Remove `crates/ah-sandbox-linux` from root `Cargo.toml` workspace members and dependencies.
+    - [ ] Remove `crates/ah-sandbox-linux` directory and source files.
+    - [ ] Drop `pkgs.bubblewrap` from `nix/devshell.nix` and `packaging/nfpm/agent-harbor-ai-tools.yaml`.
+    - [ ] Ensure all workspace crates compile cleanly without `ah-sandbox-linux`.
+
+*** Verification
+    - test_name: cargo check --workspace --all-targets
+      description: Verifies all workspace crates and test targets compile cleanly without ah-sandbox-linux or bwrap references.
+      status: pending
+
+*** Key Source Files
+    - Cargo.toml
+    - nix/devshell.nix
+    - packaging/nfpm/agent-harbor-ai-tools.yaml
+
+** M5: Specification and Documentation Reconciliation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Update `specs/Sandboxing/Local-Sandboxing-on-Linux.md` to remove interim Bubblewrap references and confirm native unshare sandbox.
+    - [ ] Update `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`, `specs/Repository-Layout.md`, and `docs/Component-Architecture.md`.
+    - [ ] Run documentation and milestone linters.
+
+*** Verification
+    - test_name: prek_and_milestone_lint
+      description: Verifies all git hooks, markdown links, and milestone schema linters pass with 0 errors.
+      status: pending
+
+*** Key Source Files
+    - specs/Sandboxing/Local-Sandboxing-on-Linux.md
+    - specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+    - specs/Repository-Layout.md
+    - docs/Component-Architecture.md

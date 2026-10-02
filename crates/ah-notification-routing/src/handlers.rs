@@ -480,8 +480,12 @@ pub struct AcknowledgeBody {
 async fn create_notification(
     Extension(tenant): Extension<TenantId>,
     State(state): State<NotificationApiState>,
-    Json(body): Json<NewNotification>,
+    Json(mut body): Json<NewNotification>,
 ) -> Result<(StatusCode, Json<Notification>), HandlerError> {
+    // Authentication authorizes publishing, not claiming that AH authored the
+    // payload. The request's source and trust fields are both caller-controlled.
+    // Only internal Rust publishers can vouch for substrate-authored prose.
+    body.trust = crate::model::Trust::External;
     let router = build_router(&state, &tenant.0);
     let notif = router.publish(body).await?;
     Ok((StatusCode::CREATED, Json(notif)))

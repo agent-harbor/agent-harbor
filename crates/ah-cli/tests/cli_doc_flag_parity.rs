@@ -96,6 +96,13 @@ const COMMANDS: &[DocumentedCommand] = &[
     // the older `ah daemon` group after the rename. `ah daemon autostart` still
     // resolves, exactly as `ah daemon status` does, and
     // `both_spellings_of_the_resident_mode_switches_resolve` pins that.
+    // Agent Notification Channel M3. The channel's `session.finished` names this
+    // command and nothing else, so the flags it accepts are part of the contract
+    // a reader is told about.
+    DocumentedCommand {
+        heading: "ah session report",
+        argv: &["session", "report"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],
@@ -399,6 +406,12 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     "ah session audit",
     // Running a process inside an existing session.
     "ah session run",
+    // Vault credential write path, specified in specs/CLI/credentials.md
+    // but not implemented.
+    "ah credentials set",
+    // Federated cross-executor session search, specified in
+    // specs/CLI/session.md but not implemented.
+    "ah session search",
 ];
 
 /// Every command the CLI specs give a heading to must exist.

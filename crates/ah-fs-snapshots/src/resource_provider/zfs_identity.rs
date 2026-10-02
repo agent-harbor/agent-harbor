@@ -120,6 +120,11 @@ pub const ZFS_BRANCH_PROPERTY: &str = "ah:branch";
 pub const ZFS_LEASE_ID_PROPERTY: &str = "ah:lease-id";
 /// ZFS user property carrying the lease deadline as a Unix epoch second.
 pub const ZFS_LEASE_EXPIRES_PROPERTY: &str = "ah:lease-expires";
+/// Column list for the inventory `zfs list` scans. The AH user properties
+/// ride along so rows without any of them can be skipped without a per-row
+/// `zfs get` round-trip.
+const ZFS_INVENTORY_COLUMNS: &str =
+    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation";
 
 /// Exact-target absence diagnostics emitted by OpenZFS. This deliberately does
 /// not accept generic `not found` / `no such` text because an absent executable
@@ -943,20 +948,44 @@ impl ResourceProvider for ZfsResourceProvider {
     }
 
     async fn inventory(&self, deployment_id: &str) -> Result<Vec<DiscoveredResource>> {
+        // The two `zfs list` scans are independent and each costs ~1-2s on
+        // hosts with large pools, so run them concurrently on the blocking
+        // pool. Row processing below stays sequential (and filesystem-first)
+        // so duplicate detection and error precedence are unchanged.
+        let list = |resource_type: &'static str| {
+            let runner = self.runner.clone();
+            tokio::task::spawn_blocking(move || {
+                runner.run(
+                    "zfs",
+                    &[
+                        "list",
+                        "-H",
+                        "-p",
+                        "-t",
+                        resource_type,
+                        "-o",
+                        ZFS_INVENTORY_COLUMNS,
+                    ],
+                )
+            })
+        };
+        let (filesystems, snapshots) = tokio::join!(list("filesystem"), list("snapshot"));
+        let outputs = [
+            (
+                "filesystem",
+                filesystems.map_err(|error| {
+                    Error::provider(format!("ZFS filesystem inventory worker failed: {error}"))
+                })?,
+            ),
+            (
+                "snapshot",
+                snapshots.map_err(|error| {
+                    Error::provider(format!("ZFS snapshot inventory worker failed: {error}"))
+                })?,
+            ),
+        ];
         let mut discovered = Vec::new();
-        for resource_type in ["filesystem", "snapshot"] {
-            let out = self.runner.run(
-                "zfs",
-                &[
-                    "list",
-                    "-H",
-                    "-p",
-                    "-t",
-                    resource_type,
-                    "-o",
-                    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
-                ],
-            );
+        for (resource_type, out) in outputs {
             if !out.success {
                 return Err(Error::provider(format!(
                     "zfs list -t {resource_type} failed: {}",
@@ -978,6 +1007,26 @@ impl ResourceProvider for ZfsResourceProvider {
                     continue;
                 }
                 if !row.metadata_well_formed {
+                    continue;
+                }
+                // Fast path: the `zfs list` output above already carries the
+                // AH user properties. A row with NONE of them set can never
+                // validate — `observe_local_identity` would re-read the same
+                // absent properties and land in `Absent`/`Rejected`, both of
+                // which `continue` below — so skip the two `zfs get`
+                // subprocesses per such row. Without this, daemon startup
+                // (which awaits the M3/M4 passes before writing the pid
+                // file) shells out once per host dataset, which exceeds the
+                // daemon-startup timeouts on hosts with large non-AH ZFS
+                // inventories (docker/incus datasets). Rows carrying ANY AH
+                // signal still take the strict authority path, so the
+                // fail-closed posture is unchanged.
+                if row.branch_property.is_none()
+                    && row.owner_property.is_none()
+                    && row.lease_id_property.is_none()
+                    && row.lease_expires_epoch.is_none()
+                    && row.lifecycle.is_none()
+                {
                     continue;
                 }
                 let actual = match self.observe_local_identity(&row.name)? {
@@ -2373,19 +2422,84 @@ mod tests {
             .inventory("ah-local")
             .await
             .expect_err("duplicate rows must fail closed");
+        // The two `zfs list` scans run concurrently, so both are recorded in
+        // an unspecified order — but nothing else may run: no per-row `zfs
+        // get` authority probe and no mutating command.
+        let mut calls = runner.recorded();
+        calls.sort();
         assert_eq!(
-            runner.recorded(),
-            vec![vec![
-                "zfs",
-                "list",
-                "-H",
-                "-p",
-                "-t",
-                "filesystem",
-                "-o",
-                "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
-            ]],
+            calls,
+            vec![
+                vec![
+                    "zfs",
+                    "list",
+                    "-H",
+                    "-p",
+                    "-t",
+                    "filesystem",
+                    "-o",
+                    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
+                ],
+                vec![
+                    "zfs",
+                    "list",
+                    "-H",
+                    "-p",
+                    "-t",
+                    "snapshot",
+                    "-o",
+                    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
+                ],
+            ],
             "duplicate inventory must stop before any authority or mutation command; log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn inventory_skips_property_less_rows_without_authority_commands() {
+        let log = test_log("inventory-property-less-no-get");
+        let _failure_log = FailureLog(log.clone());
+        // A host dataset carrying no AH user properties (`-` in every AH
+        // column) can never validate, so it must not trigger per-row
+        // `zfs get` authority probes: probing every such row makes daemon
+        // startup (which awaits the M3/M4 passes before writing the pid
+        // file) exceed its timeouts on hosts with large non-AH ZFS
+        // inventories (docker/incus datasets).
+        let plain = "rpool/var/lib/docker/abc123";
+        let valid_name = "rpool/agent-harbor/work-ah_branch_branch-1";
+        let mut fake = FakeZfs::new();
+        fake.list_stdout_by_type.insert(
+            "filesystem".to_string(),
+            format!(
+                "{plain}\t-\t-\t-\t-\t-\t1700000000\n\
+                 {valid_name}\tbranch-1\tah-local\tzfs:clone:tank/work:branch-1\t1700000200\tephemeral-workspace\t1700000000\n"
+            ),
+        );
+        fake.list_stdout_by_type.insert("snapshot".to_string(), String::new());
+        fake.get_stdout_by_name
+            .insert(valid_name.to_string(), local_identity_fixture("1700000200"));
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::recovery_with_runner(runner.clone());
+
+        let discovered = provider
+            .inventory("ah-local")
+            .await
+            .expect("property-less rows must not abort ZFS inventory");
+        let calls = runner.recorded();
+        std::fs::write(
+            &log,
+            format!("inventory={discovered:#?}\ncalls={calls:#?}\n"),
+        )
+        .expect("write property-less inventory regression log");
+        assert_eq!(discovered.len(), 1, "log={}", log.display());
+        assert_eq!(discovered[0].identity, valid_name, "log={}", log.display());
+        assert!(
+            !calls.iter().any(|call| {
+                call.get(1).map(String::as_str) == Some("get")
+                    && call.last().map(String::as_str) == Some(plain)
+            }),
+            "property-less row must issue no `zfs get`; log={}",
             log.display()
         );
     }

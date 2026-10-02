@@ -370,25 +370,35 @@ pub async fn get_executor_summary(
     {
         let org_id = team_ctx.org_id().as_str();
         let team_id = team_ctx.team().map(|team| team.as_str());
-        let gateways = ExecutorGatewayStore::new(state.db.pool())
-            .list_active_for_team(
-                DEFAULT_CELL_ID,
+        let summary_unavailable = |error: String| {
+            tracing::error!(
                 org_id,
-                team_id,
-                chrono::Utc::now().timestamp(),
+                team_id = team_id.unwrap_or("<org-level>"),
+                error = %error,
+                "hosted BYO executor summary authority is unavailable"
+            );
+            ServerError::Internal(
+                "Hosted BYO executor summary is temporarily unavailable".to_string(),
             )
+        };
+        // In the caller's signed org transaction: the team predicate reads the
+        // forced-RLS `executor_team_authorizations` (see
+        // `ExecutorGatewayStore::list_active_for_team_on`).
+        let mut tx = state
+            .db
+            .begin_tenant_tx(org_id)
             .await
-            .map_err(|error| {
-                tracing::error!(
-                    org_id,
-                    team_id = team_id.unwrap_or("<org-level>"),
-                    error = %error,
-                    "hosted BYO executor summary authority is unavailable"
-                );
-                ServerError::Internal(
-                    "Hosted BYO executor summary is temporarily unavailable".to_string(),
-                )
-            })?;
+            .map_err(|error| summary_unavailable(error.to_string()))?;
+        let gateways = ExecutorGatewayStore::list_active_for_team_on(
+            &mut tx,
+            DEFAULT_CELL_ID,
+            org_id,
+            team_id,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .map_err(|error| summary_unavailable(error.to_string()))?;
+        tx.commit().await.map_err(|error| summary_unavailable(error.to_string()))?;
         let registry_ids: std::collections::HashSet<&str> =
             all_hosts.iter().map(|host| host.name.as_str()).collect();
         for gateway in gateways {

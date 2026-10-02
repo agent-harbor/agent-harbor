@@ -31,6 +31,47 @@ sorted keys, `cache_control` stripped, tools sorted by canonical capability
 name — and the fixture is rewritten only when the canonical tool definitions
 materially change).
 
+## Where a capture must run
+
+**A capture must not be able to see your personal files.** Agents discover
+instruction files by walking their ancestor directories and send what they find
+to the model — correct agent behavior — and a capture turns whatever the agent
+sent into a committed fixture. That is how 26 committed fixtures came to carry
+the capturing developer's home paths and the full text of their personal
+`~/.claude/CLAUDE.md`; see
+[`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`](../../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md).
+
+Three things enforce this, and all three are needed:
+
+1. **The workspace is rooted outside `$HOME`.** On Linux
+   `scripts/run-test-suite.sh` roots `AH_TEST_TMPDIR` at
+   `$HOME/.aht-<hash>/run-<pid>`, so an agent started there walks straight
+   through your home directory. `just capture-agent-archive` sets
+   `AH_AGENT_ARCHIVE_CAPTURE=1`, which makes the agreement harness root the
+   agent's workspace under `/var/tmp/ah-capture/` instead
+   (`AH_AGENT_ARCHIVE_CAPTURE_BASE` overrides the base). Ordinary test runs are
+   unaffected — they write no committed artifact, and
+   `scripts/cleanup-test-processes.sh` finds their strays by matching
+   `/.aht-<hash>/run-` in process arguments.
+2. **The recorder refuses a leaking capture.**
+   `llm_api_proxy::request_recorder` scans every body on its way to a committed
+   artifact — `extract_from_log` writing a corpus `request.json`, and
+   `project_corpus` / `project_change_points` canonicalizing one into
+   `tools.json` — and returns an error naming what it found. It refuses rather
+   than scrubs: a silently truncated fixture still canonicalizes to a plausible
+   `tools.json`, so the capture would be trusted while the recorded wire shape
+   no longer matched what the agent sent.
+3. **A test scans the committed corpus.**
+   `committed_corpus_carries_no_personal_content`
+   (`crates/llm-api-proxy/tests/agent_request_fixtures.rs`) fails on any
+   committed `request.json` carrying an absolute home path or a quoted
+   instruction-file body, which is what stops the next capture reintroducing
+   the leak.
+
+If a capture is refused, **re-run it somewhere the agent cannot reach your
+files** — do not edit the fixture by hand. A hand-edited fixture is no longer a
+recording of what the agent sent, which is the only thing the corpus is for.
+
 ## What `record-agent-archive` actually does
 
 1. Loads the _recorded request body_ for that `(tool, version)` from the
@@ -47,17 +88,76 @@ materially change).
    change.
 
 To (re)generate the recorded request body for a newly-installed version, drive
-the live CLI through the scenario mock backend (see below); its runtime capture
-path shares the exact same `RequestRecorder` / `canonical_tool_definitions`
-library, and `scripts/capture-agent-archives.sh` automates the whole loop.
+the live CLI through the scenario mock backend; its runtime capture path shares
+the exact same `RequestRecorder` / `canonical_tool_definitions` library. Use
+`just capture-agent-archive` (below) — the manual recipe after it is the
+fallback for an agent the harness does not drive.
 
-## Capturing a fresh request body from a newly-installed CLI
+## Capturing a fresh request body: `just capture-agent-archive`
 
-This step is manual today. The M5 milestone explicitly leaves the "spawn
-the CLI programmatically" path as follow-up work; live-capture requires
-standing up the `llm-api-proxy` mock backend with tool validation forced to
-fail so the backend saves the incoming request. High-level recipe:
+```bash
+# One version.
+just capture-agent-archive goose 1.46.0
 
+# Every in-window version the Nix matrix builds for this platform, followed by
+# the change-point projection over the whole window.
+just capture-agent-archive opencode
+```
+
+**No provider credentials are needed.** The capture drives the real
+per-version agent binary through the `session_file_ahr_agreement` harness,
+which stands up the mock `llm-api-proxy` backend; the agent talks to the mock,
+so nothing reaches a vendor API and nothing has to be signed in to. This is
+what used to be documented only for opencode — it generalizes to every agent
+the agreement harness drives: **opencode, goose, gemini, qwen, copilot, amp,
+grok** (the per-agent table lives in `scripts/capture-agent-archives.sh`).
+That closes the M5 follow-on this document previously recorded as outstanding.
+
+What the recipe does, per version:
+
+1. `nix build .#legacyPackages.<system>.<agent>-versions."<version>"` to get
+   the exact build.
+2. Runs the pre-built agreement test binary with `AH_<AGENT>_BINARY` pointed at
+   it, under `scripts/run-test-suite.sh` (the per-worktree tmux socket and the
+   cgroup cap apply, and the capture marks itself so the agent workspace is
+   rooted outside `$HOME` — see "Where a capture must run").
+   The agreement run's full output is kept at
+   `target/agent-archive-capture/<agent>-<version>.log`.
+3. `capture-agent-request-fixtures from-log` extracts the first tool-bearing
+   request body into
+   `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/<agent>/<version>/request.json`.
+4. After the loop, `capture-agent-request-fixtures change-point` walks the
+   authoritative Nix window order and keeps a `tools.json` only where the
+   canonical schema actually changes, pruning the redundant corpus and archive
+   directories.
+
+`claude-code` and `codex` are not in that table: their matrices resolve their
+binaries through `AH_INSTALLED_*_VERSIONS` rather than a single
+`AH_<AGENT>_BINARY` override, so they still use the manual recipe below.
+
+Two failures are worth recognizing:
+
+- **`no built binary (store=)`** — step 1 could not produce the per-version
+  binary. Re-run the `nix build` by hand to see why and fix the packaging in
+  `nix/package-sets/tools.nix`; a version the matrix cannot build is a version
+  the matrix cannot test, so there is nothing to record until it builds.
+  (Copilot 1.0.78+ hit exactly this: a bundled GUI webview module auto-patchelf
+  could not satisfy.)
+- **`refusing to write … content from the capturing machine`** — the recorder's
+  personal-content guard. Something the agent could read from the capturing
+  host reached the request. Fix where the capture ran; never edit the fixture.
+
+## Capturing a fresh request body by hand
+
+The fallback for an agent `just capture-agent-archive` does not drive.
+Live-capture requires standing up the `llm-api-proxy` mock backend with tool
+validation forced to fail so the backend saves the incoming request. High-level
+recipe — note step 0, which is not optional:
+
+0. Pick a working directory **outside `$HOME`** (for example under
+   `/var/tmp`), and point the agent's `HOME` at a scratch directory inside it.
+   Anything the agent can reach by walking up from its working directory ends
+   up in the recording; the recorder will refuse the capture if it does.
 1. Sync the new version with the DIY or Nix path so
    `<InstallRoot>/<tool>/<version>/` exists.
 2. Start `llm-api-proxy` with
@@ -78,49 +178,7 @@ fail so the backend saves the incoming request. High-level recipe:
    captured request into `agent-requests/<tool>/<version>/tools.json`.
 7. Commit both the new `request.json` and `tools.json`.
 
-The follow-up work — turning the manual steps 2–4 into a subcommand of the
-recorder — is tracked as an M5 follow-on in
-`milestones/Multi-Version-Agent-Compatibility.milestones.org`.
-
-### OpenCode: the concrete, reproducible capture (M2)
-
-For opencode the capture is fully driven by the existing agreement-test
-harness, which already stands up the mock `llm-api-proxy` backend and drives
-the real opencode CLI end to end. The proxy is spawned with `--request-log`,
-and (because `LLM_API_PROXY_LOG_BODY` defaults on) that JSONL log records the
-full request body — including the `tools` array — for every request opencode
-sends. To capture a specific version:
-
-```bash
-# 1. Build the version and pin the launcher to it. Because the agreement
-#    test's REST server resolves the agent binary in-process via
-#    resolve_preferred_binary("opencode", "AH_OPENCODE_BINARY"), an env
-#    override in the nextest process selects exactly this build.
-store="$(nix build --no-link --print-out-paths \
-  '.#legacyPackages.aarch64-darwin.opencode-versions."1.17.18"')"
-
-# 2. Run the fallback agreement sub-test (env var UNSET) against that binary.
-rm -f tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/opencode-requests.jsonl
-AH_OPENCODE_BINARY="$store/bin/opencode" AH_TEST_RESOURCE_GUARD=1 \
-  cargo nextest run -p acp-client-runs-scenario \
-    -E 'test(session_file_agreement_opencode::)' --no-fail-fast
-
-# 3. Extract the first tool-bearing request body from the log into the corpus.
-#    The recorder records which record carries tools, so this is a Rust
-#    subcommand (no python scanner): it picks the first record whose tools
-#    array is non-empty and writes the corpus request.json.
-cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- from-log \
-  --log tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/opencode-requests.jsonl \
-  --agent opencode --version 1.17.18 \
-  --corpus crates/llm-api-proxy/tests/fixtures/recorded-agent-requests
-
-# 4. Canonicalize it into the git-tracked archive (single-fixture replay).
-cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
-  --corpus crates/llm-api-proxy/tests/fixtures/recorded-agent-requests \
-  --out agent-requests --agent opencode --version 1.17.18
-```
-
-Different opencode versions ship different built-in tool schemas, so each
+Different versions of an agent ship different built-in tool schemas, so each
 in-window version is captured against its own build — the resulting
 `tools.json` files are NOT interchangeable.
 
@@ -136,9 +194,9 @@ anything — a missing archive fails with the exact "record via
 To confirm your new archive is wired up:
 
 ```bash
-cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_claude_code::)'
-cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_codex::)'
-cargo nextest run -p acp-client-runs-scenario -E 'test(session_file_agreement_opencode::)'
+just test-rust-package-focused acp-client-runs-scenario -E 'test(session_file_agreement_claude_code::)'
+just test-rust-package-focused acp-client-runs-scenario -E 'test(session_file_agreement_codex::)'
+just test-rust-package-focused acp-client-runs-scenario -E 'test(session_file_agreement_opencode::)'
 ```
 
 Every version listed in the plural env var will appear as its own sub-test
@@ -156,17 +214,21 @@ derives the list from the Nix version matrix on demand:
 
 ```bash
 eval "$(just agent-matrix-env)"
-cargo nextest run -p acp-client-runs-scenario \
+just test-rust-package-focused acp-client-runs-scenario \
   -E 'test(session_file_agreement_opencode)' --no-fail-fast
 ```
+
+(Through `just`, not bare `cargo nextest`: a nextest setup script hard-fails
+any run that did not come through `scripts/run-test-suite.sh`, which is what
+sets the per-worktree tmux socket and the cgroup memory cap.)
 
 `just agent-matrix-env` realizes every in-window opencode version from the
 `.#agentVersionMatrix` passthru (`opencodeVersions`) — equivalently the
 individual `.#legacyPackages.<system>.opencode-versions."<ver>"` outputs — and
 prints `AH_INSTALLED_OPENCODE_VERSIONS=<;-joined store paths>`. `build.rs`
 strips the `…-opencode-<ver>` Nix-store prefix to derive each sub-test's
-version key. Once the corpus `request.json` exists (step 3 above, or via
-`scripts/capture-agent-archives.sh opencode 1.17.18`), canonicalize it into the
+version key. Once the corpus `request.json` exists (via
+`just capture-agent-archive opencode 1.17.18`), canonicalize it into the
 archive with a single-fixture replay — no install-dir handling needed, since the
 canonicalization reads the recorded corpus body, not the live binary:
 

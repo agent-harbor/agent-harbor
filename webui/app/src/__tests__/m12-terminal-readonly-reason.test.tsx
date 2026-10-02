@@ -57,16 +57,18 @@ vi.mock('@xterm/addon-fit', () => ({
 
 function fakeSocket(): TerminalSocket & { sent: unknown[] } {
   const sent: unknown[] = [];
+  const listeners = new Map<string, Array<(event: unknown) => void>>();
   return {
     sent,
+    addEventListener(type: string, handler: (event: unknown) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(handler);
+      listeners.set(type, list);
+    },
     send(payload: unknown) {
       sent.push(payload);
     },
     close() {},
-    set onopen(_fn: unknown) {},
-    set onmessage(_fn: unknown) {},
-    set onclose(_fn: unknown) {},
-    set onerror(_fn: unknown) {},
   } as unknown as TerminalSocket & { sent: unknown[] };
 }
 

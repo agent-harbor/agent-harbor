@@ -1,0 +1,597 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah agent monitor` — the agent notification channel's stream reader
+//! (`specs/Agent-Notification-Channel.md` § "The command",
+//! `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` M2).
+//!
+//! These are the **higher layer** for the reader: the `ah` binary is run as a
+//! real process, against a real database migrated by the real schemas
+//! (`ah-local-db` for the `sessions` record, `ah-notification-routing` for the
+//! event queue), and the assertions are made on the bytes a consuming agent
+//! would actually read from its stdout. The per-function contracts are pinned
+//! in `crates/ah-cli/src/agent/monitor.rs`'s own unit tests and in
+//! `crates/ah-notification-routing/src/agent_session_records.rs`; what only a
+//! process can prove is what lives here — that the framing survives a real
+//! pipe, that diagnostics do not land on it, and that the process *exits*.
+//!
+//! Events are seeded through the queue's own API rather than by writing rows,
+//! so the ids, the coalescing and the admission policy are the product's own.
+//!
+//! @tag notifications
+//! @tag agent-notification-channel
+//! @spec specs/Agent-Notification-Channel.md
+
+#![allow(clippy::disallowed_methods)]
+
+use ah_notification_routing::{
+    AdmissionAllowlist, AdmissionClass, AgentEventQueue, EventKind, EventSeverity, NewEvent,
+    NotificationStore,
+};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Two organizations that hold the *same* session id, plus a third that holds
+/// nothing — the shape a shared id space would confuse.
+const ORG_A: &str = "11111111-1111-1111-1111-111111111111";
+const ORG_B: &str = "22222222-2222-2222-2222-222222222222";
+const ORG_C: &str = "33333333-3333-3333-3333-333333333333";
+
+/// The one kind these tests publish. Registered in class 2 (progress from
+/// sessions this agent spawned), which is where `session.finished` lands when
+/// its producer arrives in M3.
+const KIND: &str = "session.finished";
+
+/// How long a test waits for the monitor process to do something.
+///
+/// Generous because a cold `ah` start on a loaded machine is slow; the
+/// assertions are about *whether* the process exits, never about how fast.
+const PROCESS_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Per-test log file, per the repository's test-output convention: nothing on
+/// success, and on failure the path and size so a failing run does not blow a
+/// reviewer's context.
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-cli-agent-monitor-test-logs");
+        std::fs::create_dir_all(&dir).expect("create agent monitor test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or_default();
+        let path = dir.join(format!("{name}-{}-{unique}.log", std::process::id()));
+        let file = std::fs::File::create(&path).expect("create agent monitor test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write agent monitor test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display(),
+            );
+        }
+    }
+}
+
+/// A migrated daemon database, an `AH_HOME` that points at it, and the `ah`
+/// binary under test.
+struct MonitorFixture {
+    directory: tempfile::TempDir,
+    ah_home: PathBuf,
+    database: PathBuf,
+    config: PathBuf,
+    store: NotificationStore,
+    log: TestLog,
+}
+
+impl MonitorFixture {
+    async fn new(name: &str) -> Self {
+        let mut log = TestLog::new(name);
+        let directory = tempfile::tempdir().expect("create agent monitor tempdir");
+        let ah_home = directory.path().join("ah-home");
+        std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
+        let database = ah_home.join("daemon.sqlite");
+        let config = directory.path().join("config.toml");
+        // An empty config file, so the run does not inherit the developer's
+        // own configuration.
+        std::fs::write(&config, "").expect("write empty config");
+
+        // The `sessions` record comes from `ah-local-db`'s real schema: a
+        // hand-rolled fixture table would let a column rename pass unnoticed.
+        let url = format!("sqlite:{}", database.display());
+        let db = ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("migrate the local database");
+        drop(db);
+        // The queue's tables come from the notification schema, in the same
+        // file — which is how the rest-server wires them in production.
+        let store = NotificationStore::open_at_url(&url)
+            .await
+            .expect("migrate the notification schema");
+
+        log.record(format!("database: {}", database.display()));
+        Self {
+            directory,
+            ah_home,
+            database,
+            config,
+            store,
+            log,
+        }
+    }
+
+    /// Record a session in `org`, as the session record the monitor resolves.
+    async fn record_session(&self, org: &str, session_id: &str, status: &str) {
+        sqlx::query("INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, ?, ?, ?)")
+            .bind(session_id)
+            .bind(status)
+            .bind("2026-09-27T00:00:00Z")
+            .bind(org)
+            .execute(self.store.pool())
+            .await
+            .expect("record a session");
+    }
+
+    /// Move a session to a new status, as its lifecycle would.
+    async fn set_status(&self, org: &str, session_id: &str, status: &str) {
+        let affected = sqlx::query("UPDATE sessions SET status = ? WHERE id = ? AND org_id = ?")
+            .bind(status)
+            .bind(session_id)
+            .bind(org)
+            .execute(self.store.pool())
+            .await
+            .expect("update the session status")
+            .rows_affected();
+        assert_eq!(affected, 1, "the session to update must exist");
+    }
+
+    /// Append one event to a session's queue, through the queue's own API.
+    async fn append(&self, org: &str, session_id: &str, summary: &str) -> u64 {
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            EventKind::new(KIND).expect("valid kind"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let queue = AgentEventQueue::new(self.store.pool().clone(), allowlist);
+        queue
+            .append(
+                org,
+                session_id,
+                NewEvent::substrate(
+                    EventKind::new(KIND).expect("valid kind"),
+                    EventSeverity::Info,
+                    "executor:builder-02",
+                    summary,
+                )
+                .with_follow_up(format!("ah session logs {session_id} --tail 50")),
+            )
+            .await
+            .expect("append an event")
+            .id
+    }
+
+    /// An `ah` invocation acting inside `org`, isolated from the developer's
+    /// own state.
+    fn command(&self, org: &str) -> Command {
+        let mut command = Command::new(ah_binary());
+        command
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", &self.database)
+            .env("AH_TENANT_ID", org)
+            // The monitor falls back to this when `--session` is absent; no
+            // test should pass by accident because the harness leaked one in.
+            .env_remove("AH_SESSION_ID")
+            .arg("--config")
+            .arg(&self.config)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Run `ah agent monitor` to completion, returning its output.
+    fn monitor(&self, org: &str, extra: &[&str]) -> std::process::Output {
+        let mut command = self.command(org);
+        command.args(["agent", "monitor"]);
+        command.args(extra);
+        command.output().expect("run ah agent monitor")
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+}
+
+fn ah_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
+}
+
+/// Parse stdout as the channel's wire format: one JSON object per line.
+///
+/// Every line is required to parse *on its own*, which is the property a
+/// stream reader depends on and the one a stray log line would break.
+fn events(stdout: &[u8], log: &mut TestLog) -> Vec<serde_json::Value> {
+    let text = String::from_utf8(stdout.to_vec()).expect("stdout is utf-8");
+    log.record(format!("stdout ({} bytes): {text:?}", text.len()));
+    text.lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|error| {
+                panic!(
+                    "every line of `ah agent monitor` stdout must be one complete event, \
+                     but {line:?} did not parse: {error}"
+                )
+            });
+            assert!(
+                value.get("id").and_then(serde_json::Value::as_u64).is_some(),
+                "a line that parses as JSON but carries no event id is not an event: {line:?}"
+            );
+            value
+        })
+        .collect()
+}
+
+fn ids(events: &[serde_json::Value]) -> Vec<u64> {
+    events.iter().map(|event| event["id"].as_u64().expect("id")).collect()
+}
+
+fn summaries(events: &[serde_json::Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| event["summary"].as_str().expect("summary").to_string())
+        .collect()
+}
+
+fn assert_success(output: &std::process::Output, log: &mut TestLog) {
+    log.record(format!(
+        "status: {:?}; stderr: {:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    assert!(
+        output.status.success(),
+        "`ah agent monitor` failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Each line of stdout parses independently as a complete event: no event
+/// spans two lines and no line carries two events, including when summaries
+/// contain newlines and quotes.
+///
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_monitor_emits_one_json_object_per_line() {
+    let mut fixture = MonitorFixture::new("one-json-object-per-line").await;
+    // A session that has already finished, so the reader drains and exits.
+    fixture.record_session(ORG_A, "ses_frame", "completed").await;
+    // Summaries chosen to break any framing that is not JSON escaping: a
+    // quoted name, embedded newlines, and text that looks like two events.
+    let hostile = [
+        "reviewer \"alpha\" exited 1 after 12s",
+        "line one\nline two\nline three",
+        "{\"id\":999,\"summary\":\"not an event\"}\n{\"id\":1000}",
+        "tab\tand \\backslash\\ and \r carriage return",
+    ];
+    for summary in hostile {
+        fixture.append(ORG_A, "ses_frame", summary).await;
+    }
+
+    let output = fixture.monitor(ORG_A, &["--session", "ses_frame"]);
+    assert_success(&output, &mut fixture.log);
+    let events = events(&output.stdout, &mut fixture.log);
+
+    assert_eq!(
+        events.len(),
+        hostile.len(),
+        "one line per appended event, whatever the summary contains"
+    );
+    assert_eq!(
+        summaries(&events),
+        hostile.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    );
+    assert_eq!(ids(&events), vec![1, 2, 3, 4]);
+    for event in &events {
+        assert_eq!(event["kind"], serde_json::json!(KIND));
+        assert_eq!(event["trust"], serde_json::json!("substrate"));
+    }
+}
+
+/// With logging at debug and a log dir configured, stdout contains only
+/// parseable events while the log file is non-empty. Pins the contract a
+/// stream reader depends on.
+///
+/// @tag agent-notification-channel
+/// @spec specs/Logging-Guidelines.md
+#[tokio::test]
+async fn test_monitor_writes_no_diagnostics_to_stdout() {
+    let mut fixture = MonitorFixture::new("no-diagnostics-on-stdout").await;
+    fixture.record_session(ORG_A, "ses_quiet", "completed").await;
+    for index in 1..=3 {
+        fixture.append(ORG_A, "ses_quiet", &format!("event {index}")).await;
+    }
+    let log_dir = fixture.path("logs");
+    std::fs::create_dir_all(&log_dir).expect("create log dir");
+
+    let mut command = fixture.command(ORG_A);
+    command.args(["--log-level", "debug"]).arg("--log-dir").arg(&log_dir).args([
+        "agent",
+        "monitor",
+        "--session",
+        "ses_quiet",
+    ]);
+    let output = command.output().expect("run ah agent monitor");
+    assert_success(&output, &mut fixture.log);
+
+    // The assertion that matters: `events` requires every single line to be a
+    // complete event, so one diagnostic line reaching stdout fails here.
+    let events = events(&output.stdout, &mut fixture.log);
+    assert_eq!(events.len(), 3, "the three events, and nothing else");
+
+    // And the diagnostics did happen — they went to the log. Without this the
+    // test would also pass for a build that logs nothing at all.
+    let logged: u64 = std::fs::read_dir(&log_dir)
+        .expect("read log dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.metadata().map(|metadata| metadata.len()).unwrap_or(0))
+        .sum();
+    fixture.log.record(format!("log bytes under {}: {logged}", log_dir.display()));
+    assert!(
+        logged > 0,
+        "debug logging with --log-dir must write a non-empty log file under {}",
+        log_dir.display()
+    );
+}
+
+/// A monitor stopped after event K and restarted with `--since K` yields
+/// exactly the events after K, proving a supervising reader can survive its
+/// own restart.
+///
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_monitor_since_resumes_without_gap_or_duplicate() {
+    let mut fixture = MonitorFixture::new("since-resumes-exactly").await;
+    fixture.record_session(ORG_A, "ses_resume", "completed").await;
+    let mut appended = Vec::new();
+    for index in 1..=4 {
+        appended.push(fixture.append(ORG_A, "ses_resume", &format!("event {index}")).await);
+    }
+    assert_eq!(appended, vec![1, 2, 3, 4], "ids are monotonic from 1");
+
+    // The first reader sees everything, then dies after event 2 — that is the
+    // cursor it would have persisted.
+    let first = fixture.monitor(ORG_A, &["--session", "ses_resume"]);
+    assert_success(&first, &mut fixture.log);
+    assert_eq!(
+        ids(&events(&first.stdout, &mut fixture.log)),
+        vec![1, 2, 3, 4]
+    );
+
+    let resumed = fixture.monitor(ORG_A, &["--session", "ses_resume", "--since", "2"]);
+    assert_success(&resumed, &mut fixture.log);
+    let resumed = ids(&events(&resumed.stdout, &mut fixture.log));
+    assert_eq!(
+        resumed,
+        vec![3, 4],
+        "resuming from 2 must replay 3 and 4: no duplicate of 2, and no gap over 3"
+    );
+
+    // The boundaries: resuming from the last id yields nothing (not a
+    // replay of the tail), and resuming from 0 is the whole queue.
+    let at_tail = fixture.monitor(ORG_A, &["--session", "ses_resume", "--since", "4"]);
+    assert_success(&at_tail, &mut fixture.log);
+    assert!(
+        at_tail.stdout.is_empty(),
+        "a reader that is already at the tail is sent nothing, not the tail again: {:?}",
+        String::from_utf8_lossy(&at_tail.stdout)
+    );
+    let from_zero = fixture.monitor(ORG_A, &["--session", "ses_resume", "--since", "0"]);
+    assert_success(&from_zero, &mut fixture.log);
+    assert_eq!(
+        ids(&events(&from_zero.stdout, &mut fixture.log)),
+        vec![1, 2, 3, 4],
+        "0 is the `I have seen nothing` sentinel"
+    );
+}
+
+/// The process exits, rather than blocking, once the session reaches a
+/// terminal state, so a reader distinguishes "finished" from "quiet".
+///
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_monitor_exits_when_the_session_ends() {
+    let mut fixture = MonitorFixture::new("exits-when-session-ends").await;
+    fixture.record_session(ORG_A, "ses_live", "running").await;
+    fixture.append(ORG_A, "ses_live", "the session is working").await;
+
+    let stdout_path = fixture.path("monitor-stdout.ndjson");
+    let stdout = std::fs::File::create(&stdout_path).expect("create stdout capture");
+    let mut command = fixture.command(ORG_A);
+    command
+        .args(["agent", "monitor", "--session", "ses_live"])
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::null());
+    let mut child = command.spawn().expect("spawn ah agent monitor");
+
+    // Wait until the reader has actually attached and streamed, so the exit
+    // below is attributable to the session ending rather than to a start-up
+    // failure.
+    let streamed = wait_for(PROCESS_DEADLINE, || {
+        std::fs::read_to_string(&stdout_path)
+            .map(|text| text.lines().count() >= 1)
+            .unwrap_or(false)
+    });
+    if !streamed {
+        let _ = child.kill();
+        panic!(
+            "the monitor never streamed the queued event; stdout so far: {:?}",
+            std::fs::read_to_string(&stdout_path).unwrap_or_default()
+        );
+    }
+
+    // A live session keeps the stream open. Two poll intervals is enough for
+    // a reader that exits on anything other than termination to have done so.
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(
+        child.try_wait().expect("poll the monitor").is_none(),
+        "the monitor must keep streaming while the session is live"
+    );
+
+    // Now the session finishes, with one last event — which the reader must
+    // still deliver before it closes.
+    fixture.append(ORG_A, "ses_live", "the session is done").await;
+    fixture.set_status(ORG_A, "ses_live", "completed").await;
+
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the monitor") {
+            break status;
+        }
+        if started.elapsed() > PROCESS_DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the monitor did not exit after the session reached a terminal state: it \
+                 blocked instead, so a reader cannot tell `finished` from `quiet`. stdout: {:?}",
+                std::fs::read_to_string(&stdout_path).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    fixture.log.record(format!(
+        "exit status: {status:?} after {:?}",
+        started.elapsed()
+    ));
+    assert!(
+        status.success(),
+        "end-of-stream is a normal termination, not a failure: {status:?}"
+    );
+
+    let captured = std::fs::read(&stdout_path).expect("read captured stdout");
+    let events = events(&captured, &mut fixture.log);
+    assert_eq!(
+        summaries(&events),
+        vec![
+            "the session is working".to_string(),
+            "the session is done".to_string()
+        ],
+        "the event appended just before the terminal transition must still be delivered"
+    );
+}
+
+/// A session id belonging to organization B is not resolvable from
+/// organization A: `--session` is a request, not an authorization, and the
+/// queue is read under the organization on the **session record**.
+///
+/// The M2 acceptance criterion carried over from M1's review, at the layer a
+/// caller actually reaches.
+///
+/// Note on the fixture: `ah-local-db`'s `sessions` table keys rows by `id`
+/// alone, so a session id exists in exactly one organization — which is why
+/// the interesting case is A *naming* B's id rather than the two holding the
+/// same one (that case belongs to the queue, and M1 pins it there). The decoy
+/// below covers the other way an implementation can get this wrong: reading
+/// the queue under the *requested* organization instead of the record's.
+///
+/// @tag agent-notification-channel
+/// @tag security
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_monitor_refuses_a_session_id_from_another_organization() {
+    let mut fixture = MonitorFixture::new("tenancy-refusal").await;
+    fixture.record_session(ORG_A, "ses_a_only", "completed").await;
+    fixture.record_session(ORG_B, "ses_b_only", "completed").await;
+    fixture.append(ORG_A, "ses_a_only", "org A private event").await;
+    fixture.append(ORG_B, "ses_b_only", "org B secret event").await;
+    // A decoy in organization A's namespace under B's session id. Nothing
+    // legitimate ever writes this: it exists so that a reader which resolved
+    // the id globally and then read under the *caller's* organization would
+    // emit something, instead of producing the empty output an over-permissive
+    // implementation could otherwise hide behind.
+    fixture.append(ORG_A, "ses_b_only", "decoy in org A's namespace").await;
+
+    // Each organization reads its own session.
+    let own = fixture.monitor(ORG_A, &["--session", "ses_a_only"]);
+    assert_success(&own, &mut fixture.log);
+    assert_eq!(
+        summaries(&events(&own.stdout, &mut fixture.log)),
+        vec!["org A private event".to_string()],
+        "the negative control: this organization can read its own session"
+    );
+
+    // And A cannot reach B's session by naming its id.
+    let crossed = fixture.monitor(ORG_A, &["--session", "ses_b_only"]);
+    let stdout = String::from_utf8_lossy(&crossed.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&crossed.stderr).to_string();
+    fixture.log.record(format!(
+        "cross-tenant attempt: {:?}; stdout {stdout:?}; stderr {stderr:?}",
+        crossed.status
+    ));
+    assert!(
+        !crossed.status.success(),
+        "naming another organization's session must be refused, not answered with silence: \
+         stdout {stdout:?}"
+    );
+    assert!(
+        stdout.is_empty(),
+        "nothing may reach stdout for a session this organization cannot read: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("org B secret event") && !stderr.contains("org B secret event"),
+        "organization B's event text must not appear anywhere in the refusal: \
+         stdout {stdout:?}, stderr {stderr:?}"
+    );
+    assert!(
+        !stdout.contains("decoy in org A's namespace"),
+        "a refused session must not be answered from the caller's own namespace either: \
+         {stdout:?}"
+    );
+    assert!(
+        stderr.contains("no session `ses_b_only`"),
+        "the refusal should name the id that was refused: {stderr:?}"
+    );
+
+    // The refusal is symmetric, and a third organization resolves neither —
+    // learning nothing about which of the two ids exists.
+    let reverse = fixture.monitor(ORG_B, &["--session", "ses_a_only"]);
+    assert!(
+        !reverse.status.success() && reverse.stdout.is_empty(),
+        "the refusal is symmetric: B cannot read A's session either"
+    );
+    for session in ["ses_a_only", "ses_b_only"] {
+        let output = fixture.monitor(ORG_C, &["--session", session]);
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "an organization with no such session reads nothing: {session}"
+        );
+    }
+}
+
+/// Poll `condition` until it holds or `deadline` elapses.
+fn wait_for(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    condition()
+}

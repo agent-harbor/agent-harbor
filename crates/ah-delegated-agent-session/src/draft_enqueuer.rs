@@ -35,7 +35,7 @@ use ah_domain_types::delegated_agent::{
 use ah_local_db::{DelegatedAgentsStore, DraftAttachment, NewPendingDraft};
 use ah_notification_routing::{
     ContentFormat as NotifContentFormat, NewNotification, NotificationKind, NotificationPayload,
-    NotificationRecipient, NotificationRouter, NotificationSource, Urgency,
+    NotificationRecipient, NotificationRouter, NotificationSource, Trust, Urgency,
 };
 use chrono::Utc;
 use sqlx::AnyPool;
@@ -206,6 +206,11 @@ pub fn build_draft_approval_notification(
             delegated_agent_id: agent.id.clone(),
             session_id: Some(session.id.clone()),
         },
+        // The draft body is composed by the delegated agent out of an
+        // external conversation, so the notification quotes content from
+        // outside the substrate.  See `Trust` and
+        // specs/Agent-Notification-Channel.md § Security.
+        trust: Trust::External,
         payload,
         // Fire-and-forget for F.9.  The agent's runtime loop
         // (F.14) wakes via the `/respond` REST endpoint instead.

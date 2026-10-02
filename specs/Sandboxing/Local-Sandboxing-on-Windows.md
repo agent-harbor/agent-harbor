@@ -1,3 +1,16 @@
+# Local Sandboxing on Windows
+
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Dual-mode architecture (interpose Detours hooks & AppContainer): `✓` ([`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
+- WinFsp Filesystem Provider: `✓` ([`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host))
+- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job.rs`](../../crates/ah-sandbox-windows/src/job.rs))
+- Path Policy & Blacklisting: `✓` ([`crates/ah-sandbox-windows/src/cache_paths.rs`](../../crates/ah-sandbox-windows/src/cache_paths.rs), [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
+- CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+
+---
+
 ## 1) Scope & goals (Windows-specific)
 
 - Provide a **developer-illusion** environment on Windows: familiar drive letters, paths, tools, and configs should appear in their usual locations, while host caches remain immediately readable at the same paths.
@@ -177,6 +190,8 @@ Windows has no PID namespaces, mount namespaces, or general-purpose unprivileged
 
 - The Job object becomes the authoritative list of sandbox processes for teardown and for same-session policy checks.
 
+- **Teardown drains the job before anything is cleaned up.** When the top-level command exits, the launcher terminates the job and waits until every member process has fully exited before it returns and before any session resource (in particular the session backstore, [§ 10.3](#103-session-backstore-lifecycle)) is removed. Closing a kill-on-close job only _starts_ termination, and a process leaves the job's active-process count before its handle table is run down, so neither is a sufficient wait: the launcher pins every member by process handle (checked with `IsProcessInJob`, so a recycled PID is never mistaken for a member) before `TerminateJobObject` and waits on those handles (`JobObjectContainer::terminate_and_wait_empty`, `crates/ah-sandbox-windows/src/job_object.rs`; regression `crates/ah-sandbox-windows/tests/job_drain.rs`).
+
 ### 4.4 Interpose library for process APIs (developer illusion)
 
 The Windows shim provides the Linux-like UX where process tools appear to operate only on the current session.
@@ -261,7 +276,7 @@ The Windows local sandbox tightens the generic AgentHarborFS capabilities into f
   - `CreateFileW`, `CreateFile2`, `NtCreateFile`, `NtOpenFile`
   - attribute and enumeration APIs
   - rename/delete/metadata APIs
-  - path reporting APIs such as `GetFinalPathNameByHandleW`
+  - path reporting APIs such as `GetFinalPathNameByHandleW` (and the wider name surface those rewrites must cover — see § 5.11)
 
 - On first access to a non-allowed path:
   1. the calling thread blocks in the shim
@@ -593,15 +608,23 @@ Requirements:
   the §5.2 read-only-passthrough write-deny — so it can never turn a denied
   write into an allowed one.
 - A respelled spelling that re-enters a hook must be **classified, not
-  skipped**: `\??\Volume{…}\…` and `\Device\HarddiskVolumeN\…` naming a
-  redirected drive must translate back to that drive letter and take the
-  ordinary §5.2 path. (Before this was required, the shim's skip-list passed
-  the whole NT volume namespace through unconditionally, so a sandboxed process
-  could read _and write_ any workspace file by naming it
-  `\??\Volume{<workspace volume>}\<workspace-relative path>`.) This requirement
-  is **unconditional** — it is not gated on the respelling being enabled,
-  because the hole it closes predates the respelling and is open whenever a
-  drive is redirected at all.
+  skipped**: `\??\Volume{…}\…`, `\Device\HarddiskVolumeN\…`, their Win32
+  (`\\?\…`, `\\.\…`) forms, and any of those wrapped in the object-manager
+  root symlinks (`\\?\GLOBALROOT\Device\HarddiskVolumeN\…`,
+  `\??\GLOBALROOT\GLOBAL??\Volume{…}\…`) naming a redirected drive must
+  translate back to that drive letter and take the ordinary §5.2 path. The
+  translation is centralised in `nt_device_path_to_dos_path`, which peels every
+  such wrapper (`peel_nt_volume_wrappers`) to the canonical `Device\…` /
+  `Volume{…}` core before matching the drive's published or in-process-resolved
+  identity — see § 5.11, "Volume-namespace spellings of a workspace path".
+  (Before this was required, the shim's skip-list passed the whole NT volume
+  namespace through unconditionally, so a sandboxed process could read _and
+  write_ any workspace file by naming it
+  `\??\Volume{<workspace volume>}\<workspace-relative path>`; the `GLOBALROOT`
+  wrappers were a still-open remainder of the same class until 2026-09-25.)
+  This requirement is **unconditional** — it is not gated on the respelling
+  being enabled, because the hole it closes predates the respelling and is open
+  whenever a drive is redirected at all.
 - A respelled handle must never be able to anchor a `RootDirectory`-relative
   open, because the anchor fallback deliberately refuses an out-of-workspace
   anchor and would pass the relative open through to the host. Only directory
@@ -627,6 +650,142 @@ pinned by
 `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, which runs a
 real `csources_v3` fetch and MinGW build inside the sandbox against a fixed
 budget in `.config/nextest.toml`.
+
+### 5.11 The backstore path is never exposed to a sandboxed process
+
+In `agentharborfs-interpose` mode a workspace open is served on a real kernel
+handle to the session's **backstore** copy of the file (a read clones or
+copies the lower file up first, so even an unmodified file is a backstore
+object). The backstore — its on-disk layout, its location, and the fact that
+every session's backstore is a sibling under one `interpose-sessions\`
+directory — is an implementation detail (§ 5.1: "the sandbox must never expose
+the real backstore or hidden fallback mounts in user-visible path reporting").
+A sandboxed process must only ever see the virtual workspace.
+
+The kernel names a handle by the object it actually opened, so **every** API
+that reports a handle's or a mapped section's name answers with the backstore
+path unless the shim rewrites it. `GetFinalPathNameByHandleW` was rewritten in
+2026-05-27 (M3.6); the handle-based and object-manager APIs were not, and
+measured (research log, 2026-09-25) returning
+`\AgentHarbor\agentharborfs-backstores\interpose-sessions\…\<rel>` (or its
+`\Device\…` form) from inside the sandbox. The shim
+(`crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`) now
+rewrites every such answer back to the host object the backstore file stands
+for — a workspace object (`<backstore>\rel` → `<workspace>\rel`) or an
+`--overlay` cache object (`<backstore>\cache\rel` → `X:\cache\rel`, the
+daemon's own layout) — across the full name surface:
+
+- `GetFinalPathNameByHandleW` (all volume/name forms) — the original M3.6
+  rewrite;
+- `NtQueryInformationFile` `FileNameInformation`,
+  `FileNormalizedNameInformation` and the `NameInformation` member of
+  `FileAllInformation` — which is also the lower half of
+  `GetFileInformationByHandleEx` `FileNameInfo` / `FileNormalizedNameInfo`;
+- `NtQueryObject` `ObjectNameInformation`;
+- `NtQueryVirtualMemory` `MemoryMappedFilenameInformation` — the API under
+  `GetMappedFileNameW` — so a mapped section's name is covered too.
+
+A kernel answer truncated by a small caller buffer is re-queried in full before
+it is judged, so a short buffer cannot hide a backstore name; a translated name
+that no longer fits its `UNICODE_STRING` fails closed rather than returning the
+backstore name. The drive→device resolution for the `\Device\…` forms uses the
+launcher-published § 5.10 volume identity (the kernel cannot answer it from
+inside the redirected device map).
+
+A process's **current directory** is the same concern: a child whose logical
+working directory exists only in the overlay is started in the backstore copy
+of that directory when — and only when — this process is **not** covered by the
+§ 5.8 device map (net OFF, or an unbound child), because then the logical
+spelling names nothing on the host. For a map-covered process the child is
+started in the logical (workspace) directory, which the inherited map resolves;
+starting it in the backstore was both an isolation leak (`GetCurrentDirectoryW`
+and every relative open then reported a backstore path) and, through the map, a
+per-spawn `ERROR_ACCESS_DENIED` cost. Where the backstore cwd is still used
+(net OFF), `RtlGetCurrentDirectory_U` — under `GetCurrentDirectoryW/A` and every
+CRT `getcwd` — is rewritten to report the logical path.
+
+A sandboxed process can still _name_ the backstore through the
+`AGENTHARBORFS_INTERPOSE_BACKSTORE` environment variable propagated to children.
+This is safe against **writes**: `workspace_absolute` translates any backstore
+spelling (DOS, `\\?\`, `\\?\GLOBALROOT\Device\…`, `\\?\Volume{…}\` or MSYS
+`/d/…`) back to its workspace path via `backstore_to_workspace_path` before the
+open reaches the real syscall, so a write through a backstore spelling is
+**mediated** into the overlay (routed through the daemon, host workspace
+unchanged), never a direct write to the physical backstore that would bypass the
+overlay's accounting. A change that stops routing backstore spellings through
+that translation would reopen this as a real write bypass.
+
+Regression coverage: pure unit tests in `backstore_names.rs` (the translator
+and the three reply-buffer writers) and the child-cwd predicate; end-to-end,
+`e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+`backstore_name_probe`) runs every name API in the sandbox over a lower file, a
+copied-up file, a new file, a directory and a relative name, and asserts no
+answer names the backstore — proven to fail against a pre-fix shim.
+
+**Volume-namespace spellings of a workspace path (closed 2026-09-25).** A write
+to a **workspace** path spelled through its NT **device** or **volume-GUID**
+name — `\\?\GLOBALROOT\Device\HarddiskVolumeN\…`, `\??\Volume{…}\…`,
+`\\.\Volume{…}\…`, and the root-less NT `\Device\HarddiskVolumeN\…` an
+`NtCreateFile` `OBJECT_ATTRIBUTES` can carry — reaches the volume _without_ the
+drive letter the § 5.8 map redirects, so before this change it bypassed the
+overlay and hit the **host** workspace — and the same spellings of a
+**blacklisted** file skipped the blacklist deny, so it could be read and
+overwritten on the host (measured: `GLOBALROOT`-wrapped device names with the
+net ON; those and every volume-GUID form with the net OFF). The volume GUID and
+device names are obtainable from `GetFinalPathNameByHandleW`, so the escape was
+reachable. It is
+closed the same way the § 5.10 "re-entry is classified" requirement is: at the
+classifier's single high-fan-in entry, `nt_device_path_to_dos_path` (the shim's
+`windows/mod.rs`) now **peels** every Win32/NT namespace wrapper —
+`\\?\` / `\??\` / `\\.\`, then any run of the object-manager root symlinks
+`GLOBALROOT\` / `GLOBAL??\` / `??\` — with `peel_nt_volume_wrappers`, reducing
+each spelling to the canonical `Device\…` / `Volume{…}` core that
+`map_nt_device_path_with_mappings` already recognised (commit 47f7a9df3). Every
+downstream test — workspace routing, blacklist deny, the M4 write-deny, the
+skip-list refusal — then classifies the spelling exactly like its drive-letter
+form. Under the shipping (net ON) posture the launcher-published volume identity
+(`AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`) supplies both the GUID and device
+forms; under the net-OFF posture — where the classifier alone is the isolation
+mechanism (§ 5.8, first paragraph) and no identity is published — the shim
+resolves the workspace/backstore drive's volume GUID and device in-process
+(`query_volume_guid_form` / `query_dos_device`, valid because the drive is not
+redirected there). Regression coverage: unit tests in `windows/mod.rs`
+(`peel_nt_volume_wrappers_reduces_every_spelling_to_the_object_core`, the
+GLOBALROOT/`\\.\` cases in `respelled_spellings_classify_back_to_their_drive_letter`)
+and end-to-end
+`e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+`volume_spelling_escape_probe`), which writes a workspace and a blacklisted file
+through every spelling under both § 5.8 postures and asserts nothing reached the
+host — proven to fail against a pre-fix shim.
+
+> **Remaining gaps in this class (tracked, not yet fixed).** The classifier
+> recognises a **volume** by the launcher-published or in-process-resolved
+> identity of a drive it knows about. Two aliasing mechanisms onto the same
+> volume are not yet covered and need their own change:
+>
+> - **A second drive letter that aliases the workspace volume**, created
+>   _inside_ the sandbox with `subst` / `DefineDosDevice` (e.g. `subst
+W: D:\`). `W:` is a fresh symlink in the process's own device map that the
+>   launcher never redirected and no published identity names, so a workspace
+>   path spelled `W:\<ws>\x` is classified as an out-of-workspace drive. The
+>   general fix is to key classification on the resolved **(volume identity,
+>   volume-relative path)** of _every_ drive letter, resolving unknown letters
+>   through the process's live device map at classification time.
+> - **Mount points / directory junctions onto the workspace volume.** A
+>   reparse point whose target is inside the workspace is followed by the
+>   kernel, not the lexical classifier; § 5.6 already lists junctions and
+>   symlinks as an aliasing mechanism the short-name rule does not resolve, and
+>   the same limit applies here.
+>
+> Both are in reach only of resolving the alias to the underlying object, which
+> the shim deliberately avoids on the hot path (it must not issue a hooked
+> `CreateFile`/`GetFinalPathNameByHandle` from inside the classifier). They are
+> lower-severity than the volume-namespace escape above because they require the
+> sandboxed process to first _create_ the alias (`subst`) or the host to have
+> _pre-placed_ a junction into the workspace, whereas the volume GUID/device is
+> simply readable.
 
 ---
 
@@ -778,6 +937,25 @@ Notes:
 
 - The real host paths remain inaccessible unless a broker duplicates an approved handle or the path is an explicit carve-out.
 
+### 10.3 Session backstore lifecycle
+
+Every AgentHarborFS session on Windows writes its upper layer into a HostFs **session backstore** under the backstore base chosen by `backstore_placement_for_workspace` (`<workspace-volume>\AgentHarbor\agentharborfs-backstores` when that volume can clone, else the per-user cache directory; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides):
+
+| Owner                                                                            | Location                                                              |
+| -------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `ah agent sandbox` (the interpose daemon of every Windows AgentHarborFS session) | `<base>\interpose-sessions\agentharborfs-interpose-backstore-<token>` |
+| `agentharborfs-winfsp-host` without `--backstore-root`                           | `<base>\<workspace-leaf>-<hash>.host-<token>`                         |
+
+A backstore is **process-scoped state**: its content blobs are named from an in-memory counter and all of its metadata lives in the owning `FsCore`, so nothing can use it after its processes are gone. Its lifecycle is therefore tied to theirs by a lease, specified in [AgentHarborFS-Backing-Storage-Lifecycle.md § 7](../AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md#7-session-backstore-lifecycle):
+
+- `ah` creates the backstore with a `<name>.lease` file beside it and holds a shared lock on the lease; the `agentharborfs-daemon` it spawns attaches to the same lease (`--backstore-lease`) and refuses to start if it cannot.
+- The daemon runs in a kill-on-close Job object owned by `ah`, so it dies with `ah` however `ah` dies (Windows has no SIGTERM-style cleanup: a harness timeout, `TerminateProcess` or `Ctrl+C` runs no destructor).
+- On session end — success or error — `ah` kills and waits for the daemon (the sandbox job has already been drained, [§ 4.3](#43-job-object-as-the-session-cohort-and-teardown-anchor)) and removes the backstore, but only after taking the lease exclusively, i.e. only when no process is attached any more.
+- Every session start, every WinFsp host start, and every drop of a private `WinFspHost` sweeps the base: a backstore whose lease no live process holds is removed; a held one is never touched. A killed session's backstore is therefore reclaimed by the next start.
+- Whatever teardown cannot remove stays leased-but-unlocked for the next sweep. Directories without a lease (from builds that predate leases) are never swept.
+
+Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` (killed owner reclaimed, live owner and attached daemon never swept, straggler handles outlasted), `crates/ah-cli/tests/sandbox_backstore_lifecycle_windows.rs` (completed, killed and concurrent `ah agent sandbox` sessions), `crates/ah-fs-snapshots/tests/winfsp_host_backstore_lifecycle.rs` (private host leaves nothing behind).
+
 ---
 
 ## 11) Resource governance & quotas
@@ -904,7 +1082,7 @@ Notes:
 
 8. The shim intercepts filesystem/process/network APIs and consults AgentHarborFS and the supervisor as needed.
 
-9. On teardown, the launcher closes the Job object, removes WFP rules, tears down loopback configuration, deletes the AppContainer profile, removes hidden mounts, and clears session state.
+9. On teardown, the launcher drains the Job object ([§ 4.3](#43-job-object-as-the-session-cohort-and-teardown-anchor)), stops the AgentHarborFS daemon and removes the session backstore ([§ 10.3](#103-session-backstore-lifecycle)), removes WFP rules, tears down loopback configuration, deletes the AppContainer profile, removes hidden mounts, and clears session state.
 
 ---
 
@@ -921,7 +1099,7 @@ Notes:
 
 - If forwarding is declined for a particular file, the only acceptable fallback is a **hidden AgentHarborFS/WinFsp mount** ACL'd to the session AppContainer SID. (Interpose transport only — see [§ 1.1](#11-two-orthogonal-axes-sandbox-mode-vs-filesystem-transport).)
 
-- `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path.
+- `GetFinalPathNameByHandleW` and related reporting APIs must map handles back to the **overlay path**, never the hidden mount or backstore path. "Related" is the full name surface, not just this one call: `NtQueryInformationFile` (`FileNameInformation` / `FileNormalizedNameInformation` / `FileAllInformation`), `GetFileInformationByHandleEx` (`FileNameInfo` / `FileNormalizedNameInfo`), `NtQueryObject` (`ObjectNameInformation`), `NtQueryVirtualMemory` (`MemoryMappedFilenameInformation`, under `GetMappedFileNameW`), and the current-directory reporters (`RtlGetCurrentDirectory_U` / `GetCurrentDirectoryW`). See § 5.11.
 
 ---
 
@@ -1026,3 +1204,20 @@ Timeouts default to deny.
 - **Resources/teardown:** memory/CPU/process limits, orphan cleanup, AppContainer profile deletion, filter removal.
 
 - **Advanced modes:** overlay-backed cache discard semantics, brokered package installs, containers/VMs enabled by default but still policy constrained.
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows): Windows AppContainer, Job Object, security tokens, and Detours hooks.
+- [`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host): WinFSP filesystem host implementation for Windows.
+- [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox` on Windows.
+
+## Key Integration Tests
+
+- [`crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs): Exercises core Windows sandbox creation, process launching, and exit status propagation.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/token_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/token_tests.rs): Verifies token restrictions and AppContainer security boundaries.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/resource_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/resource_tests.rs): Verifies Job Object CPU, memory, and process count enforcement.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/network_tests.rs): Verifies network egress blocking and localhost isolation on Windows.
+- [`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs): Comprehensive E2E test exercising `ah sandbox` with WinFsp and Interpose.

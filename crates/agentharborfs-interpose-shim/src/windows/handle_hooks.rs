@@ -667,7 +667,7 @@ fn volume_cache() -> &'static Mutex<HashMap<char, std::sync::Arc<VolumeInfo>>> {
 /// Cached: subsequent calls for the same drive letter return the
 /// cached `Arc<VolumeInfo>` without re-issuing the kernel calls.
 #[cfg(windows)]
-fn lookup_volume_info(drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> {
+pub(crate) fn lookup_volume_info(drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> {
     let key = drive_letter.to_ascii_uppercase();
     {
         let guard = volume_cache().lock().expect("VOLUME_CACHE poisoned");
@@ -689,7 +689,7 @@ fn lookup_volume_info(drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> 
 /// body which is `#[cfg(windows)]`-gated by the Cargo build matrix.
 #[cfg(not(windows))]
 #[allow(dead_code)]
-fn lookup_volume_info(_drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> {
+pub(crate) fn lookup_volume_info(_drive_letter: char) -> Option<std::sync::Arc<VolumeInfo>> {
     None
 }
 

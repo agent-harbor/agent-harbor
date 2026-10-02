@@ -351,9 +351,12 @@ impl AgentType {
     ///
     /// # Notes
     ///
-    /// - **Goose**: Uses `goose-local` wrapper which runs the vendor goose v1.19.0
-    ///   instead of the nix-ai-tools goose v1.13.1. The v1.13.1 has a critical ACP
-    ///   stdio bug where it ignores all stdin input. See `GooseBehavior` for details.
+    /// - **Goose**: Prefers the `goose-local` wrapper. Both it and the bare
+    ///   `goose` now resolve to `goose-versions.${agentVersions.goose-default}`
+    ///   (nix/package-sets/tools.nix), so the preference order no longer picks
+    ///   between two different builds — it only keeps the matrix off a
+    ///   system-installed `goose`. See `GooseBehavior` for the historical ACP
+    ///   stdio bug that made the wrapper necessary in the first place.
     pub fn binary_name(&self) -> &'static str {
         self.binary_names()
             .iter()
@@ -373,7 +376,8 @@ impl AgentType {
             AgentType::OpenCode => &["opencode-local"],
             AgentType::Codex => &["codex-acp"],
             AgentType::ClaudeCode => &["claude-agent-acp", "claude-code-acp"],
-            // Use goose-local wrapper which uses vendor v1.19.0 (fixes ACP stdio bug)
+            // Prefer the goose-local wrapper so a system-installed `goose` cannot
+            // shadow the pinned build; both resolve to goose-default in the flake.
             AgentType::Goose => &["goose-local", "goose"],
             AgentType::Grok => &["grok"],
             AgentType::Gemini => &["gemini"],
@@ -634,9 +638,10 @@ impl AgentType {
     ///
     /// # Currently All Agents Are Testable
     ///
-    /// Note: Goose was previously untestable due to an ACP stdio bug in nix-ai-tools
-    /// v1.13.1, but this is now fixed by using `goose-local` wrapper which runs
-    /// the vendor goose v1.19.0 that properly handles ACP stdio communication.
+    /// Note: Goose was previously untestable due to an ACP stdio bug in the
+    /// nix-ai-tools goose v1.13.1, fixed by routing through the `goose-local`
+    /// wrapper. That wrapper now execs the `goose-default` pin from
+    /// nix/agent-versions.nix, which handles ACP stdio correctly.
     pub fn is_testable(&self) -> bool {
         true
     }
@@ -1036,16 +1041,17 @@ impl AgentBehavior for GrokBehavior {
 /// **Fixed: ACP Stdio Communication Bug**
 ///
 /// The nix-ai-tools goose binary (v1.13.1) had a critical bug where the `goose acp`
-/// command did not respond to ACP requests sent via stdio. This has been resolved
-/// by using the `goose-local` wrapper which runs the vendor goose v1.19.0.
+/// command did not respond to ACP requests sent via stdio. This was resolved by
+/// routing through the `goose-local` wrapper instead.
 ///
-/// The vendor v1.19.0 binary properly handles ACP stdio communication:
+/// The wrapper now execs `goose-versions.${agentVersions.goose-default}` — the
+/// pin from nix/agent-versions.nix, asserted by
+/// `goose_on_path_matches_flake_pin` — which handles ACP stdio correctly:
 /// - Reads JSON-RPC messages from stdin
 /// - Responds with proper ACP protocol responses to stdout
 /// - Successfully completes the ACP handshake
 ///
-/// The `goose-local` wrapper is configured in the project's flake.nix to use
-/// the vendor goose build, which includes all required dependencies (libxcb, dbus).
+/// `goose-local` is defined in nix/package-sets/tools.nix.
 pub struct GooseBehavior;
 
 impl AgentBehavior for GooseBehavior {
@@ -1571,11 +1577,11 @@ mod tests {
         );
     }
 
-    /// Verifies Goose prefers goose-local while accepting the nixpkgs goose binary.
+    /// Verifies Goose prefers goose-local while accepting a bare `goose`.
     #[test]
     fn test_goose_uses_local_wrapper() {
-        // Prefer the local wrapper when it exists, but allow current nixpkgs
-        // environments where the maintained ACP-capable binary is named `goose`.
+        // Prefer the local wrapper when it exists, but allow environments where
+        // the ACP-capable binary is installed under the bare name `goose`.
         let binary_names = AgentType::Goose.binary_names();
         assert_eq!(
             binary_names[0], "goose-local",
@@ -1583,7 +1589,7 @@ mod tests {
         );
         assert!(
             binary_names.contains(&"goose"),
-            "Goose should fall back to the nixpkgs goose binary"
+            "Goose should fall back to a bare `goose` on PATH"
         );
     }
 }

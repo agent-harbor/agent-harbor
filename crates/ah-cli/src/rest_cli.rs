@@ -60,6 +60,43 @@ pub struct RestTargetArgs {
     /// `X-AH-Team` header. Falls back to the `AH_TEAM` environment variable.
     #[arg(long = "team")]
     pub team: Option<String>,
+
+    /// Direct REST API base URL (`--api-base-url` / `AH_API_BASE_URL`).
+    ///
+    /// When present, the CLI talks straight to this server and
+    /// auto-daemonization is bypassed entirely (`specs/Remote-Mode.md` §4).
+    /// This is NOT a per-subcommand clap flag: the canonical `--api-base-url`
+    /// flag is declared globally on `ah` (see `Cli` in `lib.rs`) and re-exported
+    /// as the `AH_API_BASE_URL` environment variable during startup. The
+    /// resolver ([`resolve_target_endpoint`]) reads this field first and falls
+    /// back to that environment variable, so tests can set it directly while the
+    /// runtime populates it from the ambient environment. Marked `#[arg(skip)]`
+    /// so clap treats it as a plain field rather than a duplicate argument.
+    #[arg(skip)]
+    pub api_base_url: Option<String>,
+}
+
+/// Where a REST-backed CLI command should send its requests.
+///
+/// This is the single decision point for the local-vs-remote routing that
+/// `specs/Remote-Mode.md` §2 describes. Every REST client builder resolves one
+/// of these before building an [`RestTarget`], and the daemon-spawning path is
+/// reachable ONLY from [`TargetEndpoint::LocalDaemon`] — so selecting
+/// [`TargetEndpoint::DirectRemote`] structurally guarantees the
+/// auto-daemonization bypass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetEndpoint {
+    /// Direct API Server Mode (`--api-base-url` / `AH_API_BASE_URL`): a thin
+    /// REST client that talks straight to this base URL. Auto-daemonization is
+    /// skipped entirely — no local daemon is discovered, spawned, or consulted.
+    DirectRemote(String),
+    /// An explicitly configured remote server (`--remote-server`,
+    /// `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or a configured `remote-server`).
+    /// Uses the URL directly without spawning a local daemon.
+    Configured(String),
+    /// No explicit target was named: fall back to the local resident daemon,
+    /// spawning or discovering it per the caller's daemon policy.
+    LocalDaemon,
 }
 
 /// Resolved REST target with both the typed low-level client and raw helpers.
@@ -112,7 +149,12 @@ impl RestTargetArgs {
     }
 
     pub fn has_configured_base_url(&self, config: &Config) -> bool {
-        configured_base_url(self, config).is_some()
+        // A direct `--api-base-url` counts as an explicitly targeted server too,
+        // so a direct-remote command never chases a session's advertised owner.
+        !matches!(
+            resolve_target_endpoint(self, config),
+            TargetEndpoint::LocalDaemon
+        )
     }
 }
 
@@ -147,10 +189,16 @@ impl RestTarget {
         validate_auth_args(args)?;
         let auth = resolve_auth(args);
 
-        let base_url = if let Some(base) = configured_base_url(args, config) {
-            validate_http_base_url(base)?
-        } else {
-            ensure_local_daemon_rest_base_url(&auth, mode).await?
+        // `DirectRemote` (--api-base-url / AH_API_BASE_URL) and a configured
+        // remote server both use the URL directly. Only `LocalDaemon` reaches
+        // `ensure_local_daemon_rest_base_url`, which is the sole caller of
+        // `ah_server::ensure_daemon_running` on this path — so the direct-remote
+        // bypass is structural (Remote-Mode.md §4).
+        let base_url = match resolve_target_endpoint(args, config) {
+            TargetEndpoint::DirectRemote(base) | TargetEndpoint::Configured(base) => {
+                validate_http_base_url(base)?
+            }
+            TargetEndpoint::LocalDaemon => ensure_local_daemon_rest_base_url(&auth, mode).await?,
         };
         Self::from_base_url(&base_url, auth)
     }
@@ -339,17 +387,53 @@ fn resolve_base_url(
     config: &Config,
     allow_local_daemon: bool,
 ) -> Result<String> {
-    if let Some(base) = configured_base_url(args, config) {
-        return validate_http_base_url(base);
+    match resolve_target_endpoint(args, config) {
+        // Both the direct-remote bypass and a configured remote server resolve
+        // to using the URL directly, without ever touching the local daemon.
+        TargetEndpoint::DirectRemote(base) | TargetEndpoint::Configured(base) => {
+            validate_http_base_url(base)
+        }
+        TargetEndpoint::LocalDaemon => {
+            if allow_local_daemon {
+                discover_local_daemon_rest_base_url()
+            } else {
+                bail!(
+                    "REST command requires --api-base-url, --remote-server, AH_API_BASE_URL, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
+                )
+            }
+        }
     }
+}
 
-    if allow_local_daemon {
-        return discover_local_daemon_rest_base_url();
+/// Resolve the [`TargetEndpoint`] for a REST-backed command.
+///
+/// `--api-base-url` / `AH_API_BASE_URL` wins over every other target source and
+/// selects [`TargetEndpoint::DirectRemote`], which is the ONLY value that
+/// bypasses auto-daemonization (`specs/Remote-Mode.md` §4). A configured remote
+/// server (flag/env/config) selects [`TargetEndpoint::Configured`]; otherwise
+/// the command falls back to the local daemon.
+pub fn resolve_target_endpoint(args: &RestTargetArgs, config: &Config) -> TargetEndpoint {
+    if let Some(url) = direct_api_base_url_for(args) {
+        return TargetEndpoint::DirectRemote(url);
     }
+    if let Some(url) = configured_base_url(args, config) {
+        return TargetEndpoint::Configured(url);
+    }
+    TargetEndpoint::LocalDaemon
+}
 
-    bail!(
-        "REST command requires --remote-server, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
-    );
+/// The explicit Direct API base URL, if any: the `api_base_url` field (set
+/// directly in tests, or programmatically) takes precedence over the
+/// `AH_API_BASE_URL` environment variable that `ah` re-exports at startup from
+/// the global `--api-base-url` flag.
+///
+/// Exposed so command handlers that route their own transport (e.g. the
+/// terminal WebSocket in `ah session attach`) can honour the same precedence.
+pub fn direct_api_base_url_for(args: &RestTargetArgs) -> Option<String> {
+    args.api_base_url
+        .clone()
+        .filter(|value| !value.is_empty())
+        .or_else(|| env_nonempty("AH_API_BASE_URL"))
 }
 
 fn configured_base_url(args: &RestTargetArgs, config: &Config) -> Option<String> {
@@ -756,6 +840,7 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else if let Some(token) = args
         .bearer_token
@@ -767,18 +852,21 @@ fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
         AuthConfig {
             method: AuthMethod::api_key(key),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
         AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     } else {
         AuthConfig::default()
@@ -1203,5 +1291,188 @@ mod tests {
             target.rest_client().base_url().as_str(),
             "http://127.0.0.1:9/"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // Remote Mode M1: Direct API Base URL (`--api-base-url` daemon bypass).
+    // See specs/Remote-Mode.md §4 and
+    // milestones/Remote-Mode/milestones/001-m1-direct-api-base-url.milestones.org.
+    // ---------------------------------------------------------------------
+
+    /// Serializes the tests that mutate process-global environment variables
+    /// (`AH_API_BASE_URL`, `AH_DAEMON_PID_FILE`), so cargo's default parallel
+    /// test execution cannot cross-contaminate them.
+    ///
+    /// This is an async-aware `tokio::sync::Mutex` (not `std::sync::Mutex`)
+    /// precisely because the bypass test must keep the guard held across `.await`
+    /// points to serialize env access for the whole test body; a std guard held
+    /// across an await trips `clippy::await_holding_lock`.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// An in-process REST stub that records GET `/api/v1/sessions` hits and
+    /// returns an empty session list, used to prove requests land on the direct
+    /// base URL. Returns the stub's `http://127.0.0.1:<port>` base URL.
+    async fn spawn_sessions_probe_server(
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use std::sync::atomic::Ordering;
+        let app = axum::Router::new().route(
+            "/api/v1/sessions",
+            axum::routing::get(move || {
+                let hits = std::sync::Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "items": [], "total": 0 }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sessions probe stub");
+        let addr = listener.local_addr().expect("sessions stub local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// `ah --api-base-url http://127.0.0.1:<port> list` must NOT spawn a local
+    /// daemon and must send its HTTP requests straight to that server.
+    #[tokio::test]
+    async fn test_api_base_url_flag_bypasses_autodaemonization() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = ENV_LOCK.lock().await;
+
+        // Point the daemon PID file at a path that does not exist. Only the
+        // local-daemon path consults (and its spawn writes) this file; asserting
+        // it stays absent after the command proves auto-daemonization never ran.
+        let pid_dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = pid_dir.path().join("daemon.pid");
+        // SAFETY: env access is serialized by `ENV_LOCK`; startup-style single
+        // mutation with no concurrent readers under the lock.
+        unsafe {
+            std::env::set_var("AH_DAEMON_PID_FILE", &pid_file);
+            std::env::remove_var("AH_API_BASE_URL");
+        }
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let base_url = spawn_sessions_probe_server(std::sync::Arc::clone(&hits)).await;
+
+        let args = RestTargetArgs {
+            api_base_url: Some(base_url.clone()),
+            ..RestTargetArgs::default()
+        };
+
+        // The routing decision is DirectRemote — the only endpoint variant that
+        // bypasses the daemon.
+        assert_eq!(
+            resolve_target_endpoint(&args, &empty_config()),
+            TargetEndpoint::DirectRemote(base_url.clone()),
+        );
+
+        // `ah session list` builds its client through observe-local-daemon,
+        // which normally ensures/auto-daemonizes. With --api-base-url it must
+        // build a direct client instead of ever calling ensure_daemon_running.
+        let target = args
+            .client_or_observe_local_daemon(&empty_config())
+            .await
+            .expect("direct --api-base-url must build a REST client without any daemon");
+
+        // The client targets the direct server: same host:port as the stub.
+        let expected = Url::parse(&base_url).expect("valid base url");
+        assert_eq!(target.base_url().host_str(), expected.host_str());
+        assert_eq!(target.base_url().port(), expected.port());
+
+        // A real HTTP request lands on that server.
+        let _: serde_json::Value =
+            target.get_json("/api/v1/sessions").await.expect("GET /api/v1/sessions");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the request must be sent directly to the --api-base-url server"
+        );
+
+        // No daemon PID file was created → no local daemon was spawned.
+        assert!(
+            !pid_file.exists(),
+            "auto-daemonization must be bypassed; no daemon PID file may be written"
+        );
+
+        // SAFETY: still under `ENV_LOCK`.
+        unsafe {
+            std::env::remove_var("AH_DAEMON_PID_FILE");
+        }
+    }
+
+    /// `AH_API_BASE_URL=http://127.0.0.1:<port>` selects direct-remote execution
+    /// when the `--api-base-url` flag is omitted.
+    #[tokio::test]
+    async fn test_api_base_url_env_var_honored() {
+        let _guard = ENV_LOCK.lock().await;
+
+        let url = "http://127.0.0.1:9999".to_string();
+        // SAFETY: env access is serialized by `ENV_LOCK`.
+        unsafe {
+            std::env::set_var("AH_API_BASE_URL", &url);
+        }
+
+        // Flag omitted: `api_base_url` field is None, so only the environment
+        // variable can select the direct-remote endpoint.
+        let args = RestTargetArgs::default();
+        let endpoint = resolve_target_endpoint(&args, &empty_config());
+
+        // SAFETY: still under `ENV_LOCK`.
+        unsafe {
+            std::env::remove_var("AH_API_BASE_URL");
+        }
+
+        assert_eq!(endpoint, TargetEndpoint::DirectRemote(url));
+    }
+
+    /// `ah --api-base-url http://... session attach` connects its terminal
+    /// WebSocket directly to the named remote server (no local daemon), and the
+    /// direct base URL outranks `--server` / `--remote-server`.
+    #[tokio::test]
+    async fn test_api_base_url_session_attach_connects_remotely() {
+        use tokio::net::TcpListener;
+
+        // A stand-in remote terminal WebSocket server: it accepts the upgrade
+        // and briefly holds the socket open. A successful client handshake is
+        // proof the terminal WebSocket reached this server directly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws server");
+        let addr = listener.local_addr().expect("ws server local_addr");
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                if tokio_tungstenite::accept_async(stream).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+        // --api-base-url must outrank a differing --remote-server when the
+        // attach origin is chosen (mirrors handle_session_attach precedence).
+        let rest = RestTargetArgs {
+            api_base_url: Some(base_url.clone()),
+            remote_server: Some("http://192.0.2.1:1".to_string()),
+            ..RestTargetArgs::default()
+        };
+        let server = direct_api_base_url_for(&rest)
+            .or_else(|| rest.remote_server.clone())
+            .expect("api-base-url must win over remote-server");
+        assert_eq!(server, base_url, "--api-base-url must be the attach origin");
+
+        let stream = crate::session_attach::connect(crate::session_attach::AttachRequest {
+            server,
+            session_id: "sess-remote".to_string(),
+            read_only: false,
+            backlog: None,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .expect("terminal WebSocket must connect directly to the --api-base-url server");
+        drop(stream);
     }
 }

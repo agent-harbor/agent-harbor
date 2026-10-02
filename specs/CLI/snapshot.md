@@ -40,9 +40,12 @@ ah branch create [--from-snapshot <SNAPSHOT_ID>] [--name <NAME>]
                  [--working-copy <auto|cow-overlay|worktree|in-place>]
                  [--cwd <PATH>] [--task-id <ID>] [--exec <CMD>...]
                  [--session <SESSION_ID>] [--remote-server <URL>] [--json]
+ah branch exec   <BRANCH> -- <CMD>...
+ah branch enter  <BRANCH> [-- <CMD>...]
+ah branch        # no subcommand: pick a local branch interactively and enter it
 ah branch list   [--workspace-path <PATH>] [--session <SESSION_ID>] [--remote-server <URL>] [--json]
-ah branch show   <BRANCH_ID> [--remote-server <URL>] [--json]
-ah branch delete <BRANCH_ID> [--remote-server <URL>] [--json]
+ah branch show   <BRANCH> [--remote-server <URL>] [--json]
+ah branch delete <BRANCH> [--remote-server <URL>] [--json]
 ah branch diff   <BRANCH_ID> [--remote-server <URL>] [--json]
 ah branch file   <BRANCH_ID> <PATH> [--remote-server <URL>] [--json]
 ```
@@ -64,8 +67,17 @@ something inside it):
 - **Task branch** — `--task-id <ID>` creates/checks-out a git branch named
   `<ID>` inside the prepared workspace (per-task isolation + PR tracking),
   exactly as the former `ah agent workspace prepare --task-id` did.
+- **Name** — `--name <NAME>` gives the branch a handle `ah branch exec`,
+  `ah branch enter`, `ah branch show` and `ah branch delete` accept in place of
+  its id. The name is recorded on this host together with the branch's working
+  copy, must be a single word of at most 128 characters, must not have the shape
+  of a branch id, and must be unique among live branches — a clash is refused
+  naming the branch that holds it, **before** anything is allocated. Deleting a
+  branch frees its name.
 - **Run inside** — `--exec <CMD>...` runs a command inside the freshly created
-  branch (cwd = `exec_path`) instead of just reporting the path.
+  branch instead of just reporting the path, through the same launcher
+  `ah branch exec` uses: the same branch context, the same path-preserving view
+  for a `cow-overlay` branch, and the command's own exit status.
 - **Lifecycle hooks** — the repo's `[branch] pre-create` command runs on the
   host (in the source workspace) **before** allocation, and `[branch]
 post-create` runs **inside** the new branch **after** allocation to bootstrap
@@ -93,8 +105,11 @@ plus `branch_id`:
 }
 ```
 
-- `exec_path` — the directory agent processes (agent, lazygit, editors) `cwd`
-  into.
+- `exec_path` — the directory the provider created the working copy at, and the
+  directory agent processes (agent, lazygit, editors) `cwd` into. For a
+  `cow-overlay` branch this is the CoW clone's own path; `ah branch exec` and
+  `ah branch enter` additionally bind it over the original repository path so a
+  command sees the branch there (see [`ah branch exec`](#ah-branch-exec)).
 - `cleanup_token` — provider-prefixed teardown handle. It is a convenience
   mirror of the durable ledger obligation, **not** the sole record: a crashed
   caller's branch is still reclaimed by the reaper even if the token is lost.
@@ -103,10 +118,11 @@ plus `branch_id`:
 process isolation and agent launchers just as `ah agent branch` does — a branch
 (filesystem isolation) + a sandbox (process isolation) + the agent:
 
-- _Interactively / stacked_: `ah branch create --exec bash` (or entering the
-  branch) exports `AH_BRANCH_ID`; a nested `ah agent sandbox -- …` or
-  `ah <agent>` auto-detects it and runs inside the same branch — no explicit
-  `--branch` needed.
+- _Interactively / stacked_: `ah branch enter <BRANCH>`,
+  `ah branch exec <BRANCH> -- …` and `ah branch create --exec bash` all export
+  `AH_BRANCH_ID` and `AH_BRANCH_PATH`; a nested `ah agent sandbox -- …` or
+  `ah <agent>` auto-detects them, runs inside the same branch, and does **not**
+  prepare a second nested workspace — no explicit `--branch` needed.
 - _Programmatically_: a task manager reads `exec_path` from `--json`, sets it as
   the working directory, and launches `ah <agent>` / `ah agent sandbox` there.
 
@@ -117,6 +133,148 @@ tests.
 `list`/`show`/`diff`/`file`/`delete` inspect and manage existing branches;
 `file` previews bytes from the branch head snapshot and includes a `text` field
 in JSON output when the content is valid UTF-8.
+
+**`list` / `show` / `delete` route local-vs-remote exactly as `create` does.**
+With a REST target (`--remote-server`, `--api-base-url`, `AH_REMOTE_SERVER`,
+`AH_REST_BASE_URL`, or a configured `remote-server`) they address that server's
+`/api/v1/branches` endpoints. With no REST target named at all they address the
+**local resource-intent ledger**, which is where `ah branch create`'s local
+provisioning records its obligations:
+
+- **`list`** prints each branch the ledger owns with its age, idle time and
+  abandonment flag — the listing
+  [Task-Resource-Management.md](../Task-Resource-Management.md) §6 requires of
+  `ah branch list` — plus one line per resource the branch still owns (provider,
+  obligation state, substrate identity). That is the same vocabulary
+  `ah branch resources` prints, from the same rows and through the same code, so
+  the two surfaces cannot disagree about which branches a host owns. `--json`
+  emits `{ "branches": [{ "branch_id", "age_secs", "idle_secs", "abandoned",
+"resources": [...] }], "count" }`. `--workspace-path` and `--session` filter a
+  _server's_ branch index and are refused locally rather than silently ignored.
+  `list` also prints, for each branch this host recorded a working copy for, the
+  `--name` it was created with, that working copy's path, its provider and its
+  working-copy mode — the facts that make the printed branch enterable. Branches
+  whose provider records no ledger obligation at all (git worktrees, Btrfs
+  subvolumes, in-place branches) are listed from that same record; they were
+  previously invisible, which is how a user could create a branch and then not be
+  able to name it. `--json` carries the same facts as `name`, `exec_path`,
+  `provider` and `working_copy`, `null` when nothing was recorded.
+- **`show`** resolves a branch id **or a live `--name`** against the same ledger
+  and record, and reports the same facts for that one branch. A handle neither
+  holds is an error naming `ah branch list`, not an empty success.
+- **`delete`** takes a branch id or a live `--name` and discharges the branch's
+  cleanup obligation through the **same** reclaim `ah branch rm` runs (the
+  durable ZFS closure, then every other local provider, children before
+  parents). A branch with no ledger obligation is reclaimed through its recorded
+  cleanup token instead, so a git worktree or Btrfs subvolume created by
+  `ah branch create` can be removed by `ah branch delete`. Either way the
+  recorded working copy is retired only **after** the reclaim is confirmed, which
+  is what makes the branch's `--name` reusable and makes a stale handle report
+  "was deleted" rather than point at a directory that is gone. It takes no
+  confirmation prompt, because the id is already explicit. An unknown id fails naming `ah branch list`; a
+  reclaim that fails — including a ZFS clone that still holds its own snapshots
+  (`filesystem has children`) — fails with the branch and the blocking resource
+  named, never as a silent non-zero exit.
+
+#### ah branch exec
+
+```text
+ah branch exec <BRANCH> -- <CMD>...
+```
+
+Runs `CMD` in a branch's working copy with the
+[branch context](../Composable-Branch-Agent-Workflow.md#commands) exported, and
+exits with `CMD`'s status. This is the primitive the task executor and the
+milestone-driven planning flow are built on
+(`ah branch exec my-feature -- ah claude "Implement login"`).
+
+- **`<BRANCH>`** is the branch id (`branch-…`) or the `--name` the branch was
+  created with. Ids resolve first, which is why a `--name` may not have the shape
+  of an id.
+- **`--` is mandatory** and everything after it belongs to `CMD`: in
+  `ah branch exec b -- ls --json`, `--json` is `ls`'s. `CMD` is executed
+  directly, with **no shell** — write `-- sh -c '…'` when you want shell syntax.
+- **Local only.** A working copy is a directory on this host, and no REST
+  endpoint runs a process in a branch, so an ambient REST target
+  (`AH_REMOTE_SERVER`, a configured `remote-server`, …) is ignored rather than
+  redirecting the launch. `NOT IMPLEMENTED: --remote-server` — passing it is a
+  usage error (exit 2).
+- **No `--json`.** The command owns stdout.
+
+**Working directory and path preservation.** `CMD` runs with its working
+directory at the branch's working copy. When the working copy is a CoW clone at a
+different path (`--working-copy cow-overlay` on ZFS/Btrfs), `ah` builds a
+path-preserving view on Linux: the clone is bind-mounted over the original
+repository path inside a private mount namespace, so `CMD` sees the branch **at
+the path the repository normally occupies**, with copy-on-write isolation — the
+behaviour
+[FS-Snapshots-Overview.md](../FS-Snapshots/FS-Snapshots-Overview.md) requires
+("mount/bind so the agent sees the workspace at the original repo path with CoW
+isolation"). Absolute paths, build caches and compiler artifacts therefore stay
+valid. The bind lives only in that command's mount namespace: other processes,
+editors and the host keep seeing the unchanged repository.
+
+The view is **filesystem** isolation only — not a sandbox. `CMD` keeps the
+caller's devices, network and credentials, because process isolation is the
+separate, composable `ah agent sandbox` layer (see "Stacking" above). Two
+consequences of the user namespace it runs in: `setuid` binaries such as `sudo`
+do not work inside it, and the branch is not path-preserved for a git worktree (a
+worktree's `.git` file points back into the repository the bind would cover) or
+on macOS/Windows, where path stability is an AgentHarborFS adapter feature. In
+those cases `CMD` runs at the working copy's own path.
+
+**Environment.** The canonical names are
+[the ones the Composable spec defines](../Composable-Branch-Agent-Workflow.md#commands);
+the other three are extensions or legacy aliases that readers should treat as
+fallbacks:
+
+| Variable                    | Value                                                                                                                                                                                                  |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `AH_BRANCH_ID`              | the branch id                                                                                                                                                                                          |
+| `AH_BRANCH_PATH`            | where the working copy is **visible** — the working directory                                                                                                                                          |
+| `AH_SNAPSHOT_PROVIDER`      | `git`, `zfs`, `btrfs` or `agentharborfs`; **unset** for any other value, because `none` would disable snapshotting rather than mean "unknown"                                                          |
+| `AH_BRANCH_EXEC_PATH`       | legacy alias: where the **provider** created the working copy. Equal to `AH_BRANCH_PATH` unless the view is bound over the source path, in which case a snapshot of this branch must resolve this path |
+| `AH_BRANCH_PROVIDER`        | legacy alias: the raw provider name, including `pending` and `none`                                                                                                                                    |
+| `AH_BRANCH_TASK_ID`         | the git task branch `--task-id` checked out, when there is one                                                                                                                                         |
+| `AH_SNAPSHOT_CLEANUP_TOKEN` | **removed** — it belongs to whichever workspace an outer launcher prepared                                                                                                                             |
+
+**Exit status.**
+
+- `CMD`'s own status, unchanged: an exit code is reported verbatim, and a signal
+  death is re-raised so the calling shell reports it as one.
+- `127` when `CMD` was not found, `126` when it was found but could not be
+  executed — the codes `sh` uses.
+- `1` when the branch argument cannot be resolved to a usable working copy.
+- `2` for a usage error.
+
+**When a branch cannot be entered**, the diagnostic says which of these it is,
+because they call for different actions: unknown id or name; a name matching more
+than one branch; a branch that was deleted, that has been reclaimed, or whose
+delete is still in flight; a branch the resource ledger owns but for which no
+working copy was ever recorded; a recorded working copy that is not there (an
+unmounted ZFS clone, a worktree removed outside `ah`); and a working copy isolated
+by **process interposition**, where the branch is visible only to processes the
+provider binds — `ah branch exec` launches a plain process, so it refuses rather
+than write into the source.
+
+#### ah branch enter
+
+```text
+ah branch enter <BRANCH> [-- <CMD>...]
+```
+
+Enters a branch: identical to `ah branch exec` in every respect above, except
+that `CMD` is optional and defaults to the user's `$SHELL` (`%ComSpec%` on
+Windows). Entering is an interactive act and the shell is a personal preference,
+which is why this honors `$SHELL` while `[branch]` lifecycle hooks deliberately
+do not (see [Configuration → `[branch]`](../Configuration.md#branch-section)).
+The exit status is the shell's. With no terminal the shell reads its commands from
+stdin, so `enter` stays scriptable.
+
+`ah branch` with **no subcommand** picks one of this host's branches
+interactively and enters it. It needs a terminal on stdin and stdout; without one
+it says so and points at `ah branch list` + `ah branch enter <BRANCH>`.
+Cancelling the picker is not an error.
 
 ### ah feedback
 
@@ -232,7 +390,7 @@ must include a note and are not treated as implemented mappings.
 | implemented | POST /api/v1/tasks/{id}/memory/search                   | none                                                                        | TaskOrchestrationSDK manager memory search                                                 |
 | implemented | POST /api/v1/manager/notifications                      | none                                                                        | TaskOrchestrationSDK outbound notification                                                 |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
-| planned     | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
+| implemented | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 | planned     | POST /api/v1/scheduled-tasks                            | ah task --schedule <SPEC>                                                   | Creates a ScheduledTask record; see Scheduled-Tasks.md                                     |

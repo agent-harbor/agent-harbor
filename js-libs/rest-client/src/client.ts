@@ -253,6 +253,14 @@ import type {
   UpdateChannelRequest,
   Credential,
   CreateCredentialRequest,
+  CredentialHealthView,
+  CredentialFactorView,
+  CredentialBrowserSessionView,
+  CredentialVerifyOutcome,
+  CredentialRefreshOutcome,
+  CredentialResetOutcome,
+  AddCredentialFactorRequest,
+  SetCredentialBrowserSessionRequest,
   DesktopSession,
   RemoteViewStatusResponse,
   AccessibilityNode,
@@ -4462,6 +4470,142 @@ export class ApiClient {
    */
   async rotateCredential(id: string): Promise<Credential> {
     return this.request(`/credentials/${id}/rotate`, {
+      method: 'POST',
+    });
+  }
+
+  // ===========================================================================
+  // Credential Health Operations (Credential-Automation M12/M13)
+  // ===========================================================================
+  // These consume the vault-holding-daemon endpoints that surface per-executor
+  // credential health/urgency/expiry (NEVER plaintext) and drive Refresh-now /
+  // Verify / 2FA / browser-session / reset.
+
+  /**
+   * Lists per-executor credential health for the calling principal.
+   *
+   * `GET /api/v1/credentials` — returns urgency/expiry/health metadata only;
+   * never any token, cookie, or seed bytes.
+   */
+  async listCredentialHealth(): Promise<CredentialHealthView[]> {
+    return this.request('/credentials');
+  }
+
+  /**
+   * Gets one credential's per-executor health/metadata.
+   *
+   * `GET /api/v1/credentials/{id}`.
+   */
+  async getCredentialHealth(id: string): Promise<CredentialHealthView> {
+    return this.request(`/credentials/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Verifies one credential's live health.
+   *
+   * `POST /api/v1/credentials/{id}/verify`.
+   */
+  async verifyCredential(id: string): Promise<CredentialVerifyOutcome> {
+    return this.request(`/credentials/${encodeURIComponent(id)}/verify`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Re-runs the login flow for one credential (optionally for a named
+   * executor's lineage) and returns the updated telemetry/urgency.
+   *
+   * `POST /api/v1/credentials/{id}/refresh`.
+   */
+  async refreshCredential(id: string, executor?: string): Promise<CredentialRefreshOutcome> {
+    const query = executor ? `?executor=${encodeURIComponent(executor)}` : '';
+    return this.request(`/credentials/${encodeURIComponent(id)}/refresh${query}`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Deletes one credential.
+   *
+   * `DELETE /api/v1/credentials/{id}`.
+   */
+  async deleteCredentialHealth(id: string): Promise<void> {
+    await this.request(`/credentials/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Lists the 2FA factors enrolled for one credential (metadata only — never a
+   * seed or code).
+   *
+   * `GET /api/v1/credentials/{id}/2fa`.
+   */
+  async listCredentialFactors(id: string): Promise<CredentialFactorView[]> {
+    return this.request(`/credentials/${encodeURIComponent(id)}/2fa`);
+  }
+
+  /**
+   * Enrolls a 2FA factor for one credential. A seed/code is never sent or
+   * returned — the server mints/holds the factor material.
+   *
+   * `POST /api/v1/credentials/{id}/2fa`.
+   */
+  async addCredentialFactor(
+    id: string,
+    data: AddCredentialFactorRequest,
+  ): Promise<CredentialFactorView> {
+    return this.request(`/credentials/${encodeURIComponent(id)}/2fa`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Removes a 2FA factor from one credential.
+   *
+   * `DELETE /api/v1/credentials/{id}/2fa/{factorId}`.
+   */
+  async deleteCredentialFactor(id: string, factorId: string): Promise<void> {
+    await this.request(
+      `/credentials/${encodeURIComponent(id)}/2fa/${encodeURIComponent(factorId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  /**
+   * Gets the captured browser session metadata for one credential (origins /
+   * migratability / counts — never cookie values).
+   *
+   * `GET /api/v1/credentials/{id}/browser-session`.
+   */
+  async getCredentialBrowserSession(id: string): Promise<CredentialBrowserSessionView | null> {
+    return this.request(`/credentials/${encodeURIComponent(id)}/browser-session`);
+  }
+
+  /**
+   * Captures/replaces the browser session for one credential.
+   *
+   * `POST /api/v1/credentials/{id}/browser-session`.
+   */
+  async setCredentialBrowserSession(
+    id: string,
+    data: SetCredentialBrowserSessionRequest = {},
+  ): Promise<CredentialBrowserSessionView> {
+    return this.request(`/credentials/${encodeURIComponent(id)}/browser-session`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Clears a provider-side usage meter / exhaustion for one credential.
+   * Provider-gated: refused with `400` when the provider has no reset.
+   *
+   * `POST /api/v1/credentials/{id}/reset`.
+   */
+  async resetCredential(id: string): Promise<CredentialResetOutcome> {
+    return this.request(`/credentials/${encodeURIComponent(id)}/reset`, {
       method: 'POST',
     });
   }

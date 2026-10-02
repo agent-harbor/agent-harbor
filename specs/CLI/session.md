@@ -122,6 +122,38 @@ ARGS
   ARGS      Arguments to pass to the process
 ```
 
+### ah session report
+
+```text
+ah session report <ID> [OPTIONS]
+
+DESCRIPTION
+  The single advertised report for a finished run or session. `session.finished`
+  on the agent notification channel names exactly this command in its
+  `follow_up`, so a reader turns an event into an answer without having to learn
+  a run's artifact layout (see Agent-Notification-Channel.md § "The final
+  report").
+
+  ID is a session id or a run id. A review run is identified by its run
+  directory's name and registers no session, so both resolve.
+
+  The report is assembled on the caller's side, before any worker workspace is
+  torn down, and stored beside the daemon database. It therefore answers after
+  an isolated workspace is gone, and it answers from the moment a run starts.
+
+  Output is concise by default: the verdict and the next action. `--detail` adds
+  the agent-written sections, which quote the reviewed material and are framed
+  as external input rather than as substrate-authored text.
+
+ARGS
+  ID   The session or run id the notification named
+
+OPTIONS
+  --detail      Include each worker's own account of what it did
+  --artifacts   Print the run's artifact paths (debugging; not the advertised
+                interface)
+```
+
 ### ah session logs
 
 ```text

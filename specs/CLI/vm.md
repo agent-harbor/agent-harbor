@@ -49,7 +49,7 @@ GLOBAL FLAGS (apply to every `ah vm` subcommand):
     `OS_PASSWORD` + `OS_REGION_NAME`.
 - `--json`: Emit machine-readable JSON instead of a table.
 
-[SC13]: AH-Server-Consolidation.plan.org
+[SC13]: ../../milestones/AH-Server-Consolidation.plan.org
 
 See also: [Project-VM-Recipes.md](../Project-VM-Recipes.md),
 [AH-Server-Consolidation.plan.org](../../milestones/AH-Server-Consolidation.plan.org),

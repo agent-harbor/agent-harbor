@@ -55,8 +55,24 @@
     - [X] Make =POST /api/v1/sessions/{id}/input= dispatch through =Session::deliver= (today it is a stub that only logs)
     - [X] Persist each delivery operation and its ordered input before transport; project delivered user history only after the selected route acknowledges success
     - [X] Route =respond_to_feedback= delivery through =Session::deliver= (today it only writes the DB and relies on external polling)
-    - [X] Require an explicit live structured-prompt subscriber; never fall back to a recorder or noninteractive PTY, and record durable user history only after the selected route succeeds
-    - [X] Route REST and ACP =session/prompt= through the same Session delivery boundary, returning =accepted=false, stopReason=structured_prompt_unavailable= for a live session without a consumer
+    - [X] Prefer an explicit live structured-prompt subscriber, fall back to the session PTY when none is registered, and record durable user history only after the selected route succeeds
+    - [X] Route REST and ACP =session/prompt= through the same Session delivery boundary, returning =accepted=false, stopReason=structured_prompt_unavailable= only when no transport at all can reach the session
+
+    *Decision reversal (2026-10-01).* The two deliverables above originally read
+    "never fall back to a recorder or noninteractive PTY" and "returning
+    =accepted=false, stopReason=structured_prompt_unavailable= for a live session
+    without a consumer" (=e5af829f6=, 2026-09-11). That rule made every feedback
+    request raised by a REST-launched session unanswerable while its agent was
+    alive, because such a session is always a one-turn =--non-interactive= launch
+    and never registers a structured consumer; the requester blocks on a row that
+    can never leave =pending=. The product owner reversed it: delivery is
+    liveness-agnostic, so a running session is delivered to over the PTY that
+    wraps its TUI when no structured consumer is registered, and a session that is
+    not running is resumed. The original intent -- no *false* acknowledgement --
+    is kept by being explicit about what the weaker transport proves: a PTY write
+    is byte-level and fire-and-forget, so =delivered= over that route means the
+    bytes reached the terminal, not that the agent consumed them. See
+    =specs/Session-Lifecycle.md= § Unified Delivery.
 
     Implementation notes:
     - =Session::deliver(message, deliverer)= lives in
@@ -90,8 +106,9 @@
       connection only once their ACP session is ready, then dispatch received stable
       =SendPromptOperation= frames with the ACP session's =send_prompt= API and return a matching
       acknowledgement. One-turn noninteractive launchers do not register a
-      structured consumer and therefore receive the stable rejection instead of terminal bytes--or
-      an unread in-process queue--being mislabeled as a delivered turn.
+      structured consumer, so their deliveries take the terminal route instead; that route is
+      recorded honestly as a PTY write rather than being mislabeled as an acknowledged turn, and
+      a session with neither transport is refused with both causes named.
     - Moderated suggestion approval and Manager feedback answers reserve stable durable delivery
       operations before transport. Explicit rejection remains retryable; a lost acknowledgement or
       database failure while recording acknowledgement recovers from =in_flight= to =uncertain=
@@ -167,8 +184,18 @@
       status: passing
       file: crates/ah-rest-server/src/executor.rs
 
-    - test_name: direct_noninteractive_delivery_rejects_without_recording
-      description: A live direct noninteractive session with an ordinary recorder but no structured consumer rejects delivery and records no false user event
+    - test_name: direct_noninteractive_delivery_reaches_the_recorder_terminal
+      description: A live direct noninteractive session with an ordinary recorder but no structured consumer is delivered through the PTY as one newline-terminated InjectInput and records the message once
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: direct_noninteractive_feedback_answer_reaches_the_recorder_terminal
+      description: A feedback answer for the same recorder-only live session reaches the agent terminal once and finalizes the request as Answered through one delivered operation
+      status: passing
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: terminal_delivery_reaches_a_passthrough_session_socket
+      description: A passthrough recorder registers a write-only typed event runner, so terminal delivery reaches its follower session socket instead, and a session with no terminal at all fails explicitly
       status: passing
       file: crates/ah-rest-server/src/executor.rs
 
@@ -232,8 +259,13 @@
       status: passing
       file: crates/ah-rest-server/src/session_delivery.rs
 
-    - test_name: rejected_manager_answer_keeps_feedback_pending_without_false_history
-      description: A Manager answer rejected for missing structured capability leaves the feedback request Pending and writes no lifecycle or Manager-history event
+    - test_name: manager_answer_to_live_session_without_prompt_consumer_reaches_the_terminal
+      description: A Manager answer to a live session with no structured consumer is delivered over the session terminal, so the request reaches Answered with its Manager history and durable operation in one transaction
+      status: passing
+      file: crates/ah-rest-server/tests/manager_decision_delivery.rs
+
+    - test_name: manager_continue_to_unreachable_live_session_is_rejected_without_history
+      description: A live session with neither a structured consumer nor a recorder connection has no transport, so the Manager steer is refused with both causes named and writes no lifecycle or Manager-history event
       status: passing
       file: crates/ah-rest-server/tests/manager_decision_delivery.rs
 
@@ -258,7 +290,7 @@
       file: crates/ah-rest-server/src/session_delivery.rs
 
     - test_name: explicit_direct_rejection_is_not_silently_drained_after_registration
-      description: An explicit live transport rejection is not later auto-delivered behind the caller's back when a consumer registers
+      description: A live session with no reachable transport is refused, and that rejection is not later auto-delivered behind the caller's back when a consumer registers
       status: passing
       file: crates/ah-rest-server/src/session_delivery.rs
 

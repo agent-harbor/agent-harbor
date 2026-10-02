@@ -82,6 +82,7 @@ impl AcpGateway {
     pub async fn run(self) -> AcpResult<()> {
         let auth = AuthConfig {
             api_key: self.state.config.api_key.clone(),
+            api_keys: self.state.config.api_keys.clone(),
             jwt_secret: self.state.config.jwt_secret.clone(),
             jwt_issuers: self.state.config.jwt_issuers.clone(),
             jwt_audiences: self.state.config.jwt_audiences.clone(),

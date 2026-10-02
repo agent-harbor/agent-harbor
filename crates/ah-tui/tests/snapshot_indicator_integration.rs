@@ -2717,6 +2717,13 @@ impl TestHarness {
         let port = allocate_free_port()?;
         let mut proxy_command = tokio::process::Command::new(&proxy_bin);
         let agent_requests_dir = temp_canonical.join("agent-requests");
+        // Persist the proxy's request trace next to the agent-requests corpus:
+        // when a headless agent stalls mid-scenario (360s validation timeout
+        // with a live child), the request log shows exactly which scripted
+        // turn it was waiting on. Mirrors the native-TUI harness, which always
+        // passes --request-log for the same reason.
+        let proxy_request_log = temp_canonical.join("llm-api-proxy-requests.jsonl");
+        eprintln!("Proxy request log: {}", proxy_request_log.display());
         proxy_command
             .arg("test-server")
             .arg("--scenario-file")
@@ -2727,6 +2734,9 @@ impl TestHarness {
             .arg(config.mock_agent_type)
             .arg("--scenario-define")
             .arg(format!("workspace_root={}", workspace.display()))
+            .arg("--request-log")
+            .arg(&proxy_request_log)
+            .arg("--log-body")
             .env("LLM_API_PROXY_AGENT_REQUESTS_DIR", &agent_requests_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -3309,10 +3319,18 @@ impl TestHarness {
         settle_after_stop: Duration,
         capture_after_screens: bool,
         capture_after_screen_counts: Option<&'static [usize]>,
-    ) -> (usize, String, bool) {
+    ) -> (usize, String, bool, String) {
         let deadline = Instant::now() + timeout;
         let mut max_snapshot_count: usize = 0;
         let mut last_screen = self.recorder.screen_text();
+        // Screen at the highest observed snapshot count. The poll keeps
+        // running through the settle window after the last new snapshot, so
+        // `last_screen` is typically post-turn (summary rendered, snapshot
+        // rows scrolled out of the viewport, no gutter marks visible) while
+        // the count-peak screen still shows the live gutter indicators the
+        // correspondence test must map. Falls back to the initial screen
+        // when no snapshot is ever observed.
+        let mut best_screen = last_screen.clone();
         let mut pty_closed = false;
         let mut reached_stop_count_at: Option<Instant> = None;
 
@@ -3351,6 +3369,7 @@ impl TestHarness {
             if let Some(count) = Self::parse_snapshot_count(&screen) {
                 if count > max_snapshot_count {
                     max_snapshot_count = count;
+                    best_screen = screen.clone();
                     if capture_after_screens
                         && capture_after_screen_counts.is_none_or(|counts| counts.contains(&count))
                     {
@@ -3389,6 +3408,7 @@ impl TestHarness {
         if let Some(count) = Self::parse_snapshot_count(&last_screen) {
             if count > max_snapshot_count {
                 max_snapshot_count = count;
+                best_screen = last_screen.clone();
                 if capture_after_screens
                     && capture_after_screen_counts.is_none_or(|counts| counts.contains(&count))
                 {
@@ -3405,7 +3425,7 @@ impl TestHarness {
             }
         }
 
-        (max_snapshot_count, last_screen, pty_closed)
+        (max_snapshot_count, last_screen, pty_closed, best_screen)
     }
 
     async fn shutdown(&mut self) {
@@ -8870,7 +8890,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         // the status bar is first observed, but later multi-round responses may
         // still be pending.
         let stop_after_count = stop_after_expected_snapshots.then_some(expected_min_snapshots);
-        let (max_count, last_screen, pty_closed) = h
+        let (max_count, last_screen, pty_closed, _best_screen) = h
             .poll_for_snapshots(
                 poll_timeout,
                 stop_after_count,
@@ -9433,7 +9453,7 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
     // interactive TUI intentionally stays open at the prompt after the mocked
     // scenario completes, so the test must not wait for process exit.
     let expected_min_snapshots = claude_config().expected_min_snapshots;
-    let (max_count, last_screen, _pty_closed) = h
+    let (max_count, last_screen, _pty_closed, best_screen) = h
         .poll_for_snapshots(
             // Under full-workspace parallel load, the mocked llm-api-proxy +
             // claude TUI produces snapshots ~10× slower than in isolation
@@ -9456,12 +9476,18 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         );
     }
 
-    // Use the last screen that had snapshots. The current status-bar spec
-    // intentionally shows session-health indicators ("changes recorded") and a
-    // right-docked scroll position, not the legacy raw "Last snapshot at line N"
-    // counter. Durable gutter-line correspondence is verified from the AHR
-    // replay below, where every persisted snapshot retains its computed line.
-    let screen = last_screen;
+    // Use the screen captured at the snapshot-count peak, not the settled
+    // screen: the poll runs through the settle window after the last new
+    // snapshot, so by the time it stops the turn has usually completed and
+    // the summary has scrolled the snapshot rows (and their gutter marks)
+    // out of the viewport. The count-peak screen still shows the live
+    // gutter indicators this correspondence check must map. The current
+    // status-bar spec intentionally shows session-health indicators
+    // ("changes recorded") and a right-docked scroll position, not the
+    // legacy raw "Last snapshot at line N" counter. Durable gutter-line
+    // correspondence is verified from the AHR replay below, where every
+    // persisted snapshot retains its computed line.
+    let screen = best_screen;
     anyhow::ensure!(
         screen.contains("changes recorded"),
         "status bar did not contain the recorded-changes indicator with snapshot count {max_count}. Screen:\n{}",

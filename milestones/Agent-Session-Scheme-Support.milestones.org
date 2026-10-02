@@ -75,7 +75,7 @@
     - A real goose binary RESUMES from the AH-written ~sessions.db~ and the
       resumed session matches the AHR (per-version subtest passes, not a gap).
     - Read/record-arm goose agreement still passes; no regression.
-*** Definition of Done
+*** Notes: Definition of Done
     - Goose resume arm is real (gap removed), writer produces a resumable
       ~sessions.db~, per-version subtests pass, no regressions.
 
@@ -113,7 +113,7 @@
       of the in-window range (oldest 1.14.51 and newest 1.17.18), which use the
       two different schema/migration generations — proving the version-exact
       template approach. Record-arm agreement unaffected; no regression.
-*** Definition of Done
+*** Notes: Definition of Done
     - OpenCode resume arm real across the in-window range; no regressions.
 
 ** SW3: Gemini session read (watcher) + write (auto-session)
@@ -132,7 +132,7 @@
     - Record arm: gemini native-file agreement passes per-version (or documents
       why ScenarioExpectation remains preferable). Resume arm: real gemini
       resumes from the AH-written named checkpoint. No regression.
-*** Definition of Done
+*** Notes: Definition of Done
     - Gemini read+write native session supported; resume gap removed; no regressions.
 
 ** SW4: Qwen session read + write (DIVERGED from gemini)
@@ -177,7 +177,7 @@
     - Real qwen resumes from the AH-written record log via ~qwen -r <sessionId>~
       for BOTH ends of the in-window range (0.16.0 and 0.19.9); record arm
       unaffected; no regression.
-*** Definition of Done
+*** Notes: Definition of Done
     - Qwen read+write native session supported (its ACTUAL diverged format);
       resume gap removed; no regressions.
 
@@ -186,7 +186,7 @@
    :status: blocked
    :depends_on:
    :END:
-*** Context
+*** Notes: Context
     - copilot, cursor: closed-source, no clone; their on-disk session format
       can only be captured via a real CREDENTIALED run (GitHub/Cursor auth),
       which the hermetic matrix cannot do. Do NOT build a writer blind.
@@ -200,7 +200,7 @@
     - The M8 resume-arm gap tests for copilot/cursor/amp still record explicit
       reasoned ci_skip_tracker gaps (never silent skips or fake passes); no
       writer is registered for them until evidence exists.
-*** Definition of Done
+*** Notes: Definition of Done
     - Gaps remain explicit + reasoned; a documented path to close copilot/cursor
       exists (credentialed run); amp's server-side blocker is recorded.
 

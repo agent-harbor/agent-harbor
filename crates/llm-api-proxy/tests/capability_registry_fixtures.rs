@@ -131,18 +131,39 @@ fn test_capability_registry_matches_captured_fixtures() {
             match registry_tool {
                 // The registry claims a genuine tool for this version → the
                 // fixture MUST declare exactly that tool.
-                Some(tool_name) => {
+                //
+                // ...UNLESS the capture came from a different driver entrypoint
+                // than the one the capability is about. A tool missing from an
+                // SDK/print-mode capture does NOT establish that the
+                // interactive CLI surface lacks it: Claude's 2.1.187-2.1.207
+                // `sdk-cli` captures dropped `AskUserQuestion` together with
+                // `EnterPlanMode`/`ExitPlanMode`, which reads far more like a
+                // mode omission than a removal, and the live `cc_entrypoint=cli`
+                // surface at 2.1.272 declares all three. Treating such an
+                // absence as drift would force the registry to deny a
+                // capability the driven surface genuinely has. Presence still
+                // counts in either direction (a declared tool exists), and the
+                // proxy reconciles the claim against the LIVE request at
+                // playback, failing loudly either way.
+                Some(tool_name) if !fixture_declares_question_tool(&tools, tool_name) => {
+                    let entrypoint = capture_entrypoint(agent, &version);
+                    let foreign = entrypoint
+                        .as_deref()
+                        .is_some_and(|e| NON_INTERACTIVE_ENTRYPOINTS.contains(&e));
                     assert!(
-                        fixture_declares_question_tool(&tools, tool_name),
+                        foreign,
                         "REGISTRY DRIFT: registry claims {} ({}) declares `{tool_name}`, \
-                         but the captured fixture at {} does NOT. Update the registry \
+                         but the captured fixture at {} does NOT (capture entrypoint: {}). \
+                         Update the registry \
                          (crates/ah-scenario-format/src/agent_question/capabilities.rs) to \
                          match the capture, or add a version scope excluding this version.",
                         agent.label(),
                         version,
-                        dir.display()
+                        dir.display(),
+                        entrypoint.as_deref().unwrap_or("unknown"),
                     );
                 }
+                Some(_) => {}
                 // The registry claims NO genuine tool for this version → the
                 // fixture must not declare any of the agent's known question
                 // tools. Otherwise the registry is understating the capability.
@@ -199,23 +220,49 @@ fn test_capability_registry_matches_captured_fixtures() {
 /// The set of question-tool names an agent might declare, used to detect a
 /// registry that understates a capability (fixture declares a tool the registry
 /// claims is absent).
-fn known_tool_names(agent: QuestionAgent) -> &'static [&'static str] {
-    match agent {
-        QuestionAgent::Claude => &["AskUserQuestion"],
-        QuestionAgent::Codex => &["request_user_input"],
-        QuestionAgent::Gemini => &["ask_user"],
-        // Qwen Code is a Gemini-CLI fork, but qwen-code 0.14.5 declares a
-        // Claude-shaped `ask_user_question` tool.
-        QuestionAgent::Qwen => &["ask_user_question"],
-        QuestionAgent::Grok => &["ask_user_question"],
-        QuestionAgent::OpenCode => &["question"],
-        // No genuine agent-initiated question tool (approval gates only).
-        QuestionAgent::Goose
-        | QuestionAgent::Copilot
-        | QuestionAgent::Cursor
-        | QuestionAgent::Amp
-        | QuestionAgent::AntiGravity => &[],
-    }
+///
+/// Derived from the registry itself
+/// (`capabilities::genuine_question_tool_names`) rather than re-listed here, so
+/// this survey, the registry and the proxy's playback guard cannot drift into
+/// three different ideas of what an agent's question surface is called.
+fn known_tool_names(agent: QuestionAgent) -> Vec<&'static str> {
+    capabilities::genuine_question_tool_names(agent).collect()
+}
+
+/// A non-interactive capture entrypoint: the agent was driven in SDK / print
+/// mode, not in the interactive terminal UI Agent Harbor's native-TUI question
+/// path drives.
+///
+/// Claude Code stamps the driver into an `x-anthropic-billing-header` system
+/// block (`cc_entrypoint=cli` interactively, `cc_entrypoint=sdk-cli` under the
+/// SDK/print path the archive recorder uses). The distinction is NOT in the
+/// version string, so no amount of version-axis change-point resolution can
+/// recover it — see [`capture_entrypoint`].
+const NON_INTERACTIVE_ENTRYPOINTS: &[&str] = &["sdk-cli", "sdk-ts", "sdk-py"];
+
+/// The driver entrypoint a captured request was recorded under, when the agent
+/// records one.
+///
+/// Read from the RECORDED CORPUS request body
+/// (`crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/...`), because
+/// the committed archive is canonicalized down to the `tools` array and keeps
+/// no trace of the session that produced it. `None` for agents that stamp no
+/// entrypoint, and for archives whose corpus entry is absent.
+fn capture_entrypoint(agent: QuestionAgent, version: &str) -> Option<String> {
+    let key = agent.fixture_key()?;
+    let request = repo_root()
+        .join("crates/llm-api-proxy/tests/fixtures/recorded-agent-requests")
+        .join(key)
+        .join(version)
+        .join("request.json");
+    let contents = std::fs::read_to_string(request).ok()?;
+    let marker = "cc_entrypoint=";
+    let start = contents.find(marker)? + marker.len();
+    let rest = &contents[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
 }
 
 /// The M13 verification test
@@ -282,8 +329,13 @@ fn test_capability_registry_matches_captured_fixtures_full_supported_set() {
                 continue;
             };
             match registry_tool_for(agent, &version) {
+                // See the M9 survey: an absence in a foreign-entrypoint capture
+                // is no evidence about the surface the capability describes.
                 Some(tool_name) => assert!(
-                    fixture_declares_question_tool(&tools, tool_name),
+                    fixture_declares_question_tool(&tools, tool_name)
+                        || capture_entrypoint(agent, &version)
+                            .as_deref()
+                            .is_some_and(|e| NON_INTERACTIVE_ENTRYPOINTS.contains(&e)),
                     "REGISTRY DRIFT ({}, {version}): registry claims `{tool_name}` but the \
                      fixture at {} does not declare it",
                     agent.label(),
@@ -303,6 +355,51 @@ fn test_capability_registry_matches_captured_fixtures_full_supported_set() {
             }
         }
     }
+}
+
+/// The committed Claude corpus is entirely NON-INTERACTIVE, so it cannot by
+/// itself settle what the interactive CLI surface offers — and this test says
+/// so out loud instead of leaving it to be rediscovered.
+///
+/// Claude Code stamps its driver into the request (`cc_entrypoint=cli`
+/// interactively, `cc_entrypoint=sdk-cli` under the SDK/print path). Every
+/// archive the recorder has produced is `sdk-cli` (the ACP build is `sdk-ts`),
+/// while Agent Harbor's native-TUI question path drives `cli`. That axis is not
+/// in the version string, so change-point resolution down the version axis can
+/// never recover it; the registry's Claude descriptor is therefore grounded on
+/// first-hand evidence from the DRIVEN surface, and the proxy reconciles it
+/// against each live request rather than trusting the corpus alone.
+///
+/// If this starts failing because a `cli` capture has landed, that is good
+/// news and a deliberate review point: re-ground the Claude entry on it and
+/// narrow this assertion to the archives that remain non-interactive.
+///
+/// @tag agent-question
+/// @spec specs/Agent-Question-Automation.md
+#[test]
+fn test_claude_archives_are_all_non_interactive_captures() {
+    let mut surveyed = 0usize;
+    for (version, dir) in captured_versions(QuestionAgent::Claude) {
+        let Some(entrypoint) = capture_entrypoint(QuestionAgent::Claude, &version) else {
+            // No recorded corpus entry for this archive: nothing to classify.
+            continue;
+        };
+        surveyed += 1;
+        assert!(
+            NON_INTERACTIVE_ENTRYPOINTS.contains(&entrypoint.as_str()),
+            "{} ({version}, {}) was captured with cc_entrypoint={entrypoint}, which IS the \
+             interactive surface the native-TUI question path drives. Re-ground the Claude \
+             entry in crates/ah-scenario-format/src/agent_question/capabilities.rs on this \
+             capture and narrow this assertion to the archives that remain non-interactive.",
+            QuestionAgent::Claude.label(),
+            dir.display(),
+        );
+    }
+    assert!(
+        surveyed > 0,
+        "no Claude archive carries a recorded capture entrypoint — the entrypoint axis has \
+         stopped being observable, so the guard above is vacuous"
+    );
 }
 
 /// The CM1 verification test `test_capability_model_consistent_with_captured_fixtures`.

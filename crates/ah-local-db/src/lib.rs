@@ -8,6 +8,7 @@
 
 pub mod active_team;
 pub mod admission;
+pub mod branch_workspaces;
 pub mod command_journal;
 pub mod commands;
 pub mod config_files;
@@ -135,7 +136,7 @@ pub use scheduled_tasks::{
 };
 
 /// Executor capability advertisement persistence (M8.d).
-pub use executor_features::ExecutorFeaturesStore;
+pub use executor_features::{ExecutorFeaturesStore, HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY};
 
 /// Durable instance-lease store (Durable-Execution-State-and-HA M1): the
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
@@ -155,10 +156,15 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// [`TenantResourceIntentStore`] is one organization's signed, owner-stamped
 /// view of the same ledger for hosted request paths.
 pub use resource_intents::{
-    BranchRecord, ResourceIntent, ResourceIntentPlan, ResourceIntentState, ResourceIntentStore,
-    ResourceProvider, TenantResourceIntentStore,
+    BranchRecord, PERSISTENT_RESOURCE_KIND_PREFIX, ResourceIntent, ResourceIntentPlan,
+    ResourceIntentState, ResourceIntentStore, ResourceProvider, TenantResourceIntentStore,
 };
 
+/// Where a persistent branch's working copy lives: the durable locator
+/// `ah branch exec` / `ah branch enter` resolve a branch id or `--name`
+/// against. It is a locator only — cleanup authority stays in
+/// `resource_intents`.
+pub use branch_workspaces::{BranchWorkspace, BranchWorkspaceStore, NewBranchWorkspace};
 /// CFG7 database virtual-files source: named-file store keyed by
 /// `(org_id, scope, scope_key, name)` that holds the content an `ah-db://`
 /// file-reference points at (a reviewer prompt, an org constraints spec, a
@@ -315,6 +321,12 @@ pub use crash_recovery::{
 /// `executor_id` and independent of the teams it serves.
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
+    HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
+    HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
+    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};
 pub use hosted_executor_assignments::{

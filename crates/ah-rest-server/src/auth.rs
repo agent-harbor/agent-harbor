@@ -40,6 +40,7 @@ use axum::{
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Authentication configuration
 ///
@@ -50,6 +51,20 @@ use serde::{Deserialize, Serialize};
 pub struct AuthConfig {
     /// API key for simple authentication (ApiKey header)
     pub api_key: Option<String>,
+    /// Per-user API keys for OSS-edition user attribution (Remote-Mode M2).
+    ///
+    /// Maps an api-key (the secret credential material presented in the
+    /// `Authorization: ApiKey <key>` header) to the `user_id` the request is
+    /// attributed to. A request whose key matches an entry here is BOTH
+    /// authenticated AND attributed to the mapped user, letting a single-server
+    /// OSS deployment record `tasks.created_by_user_id` /
+    /// `user_questions.responder_user_id` without a full multi-tenant identity
+    /// provider. See `specs/Remote-Mode.md` §3.1.
+    ///
+    /// SECURITY: the MAP KEYS are secret credential material — never log them.
+    /// A key that matches no entry (and no scalar [`Self::api_key`]) is rejected,
+    /// never silently attributed.
+    pub api_keys: Option<HashMap<String, String>>,
     /// JWT secret for token validation (Bearer header)
     pub jwt_secret: Option<String>,
     /// Expected JWT issuer(s). If set, tokens must have a matching `iss` claim.
@@ -72,6 +87,13 @@ impl std::fmt::Debug for AuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            // The api_keys MAP KEYS are secret api-keys. Render only the entry
+            // count so a misconfiguration ("no per-user keys loaded") stays
+            // diagnosable without ever emitting the secret key material.
+            .field(
+                "api_keys",
+                &self.api_keys.as_ref().map(|keys| format!("[{} REDACTED keys]", keys.len())),
+            )
             .field(
                 "jwt_secret",
                 &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
@@ -87,6 +109,22 @@ impl AuthConfig {
     pub fn with_api_key(api_key: String) -> Self {
         Self {
             api_key: Some(api_key),
+            api_keys: None,
+            jwt_secret: None,
+            jwt_issuers: None,
+            jwt_audiences: None,
+        }
+    }
+
+    /// Create auth config from a per-user api-key → user_id map (OSS attribution).
+    ///
+    /// Remote-Mode M2: a key present in this map authenticates the request AND
+    /// resolves the attributed `user_id`. Used by tests and by deployments that
+    /// only configure per-user keys (no shared scalar api_key).
+    pub fn with_api_keys(api_keys: HashMap<String, String>) -> Self {
+        Self {
+            api_key: None,
+            api_keys: Some(api_keys),
             jwt_secret: None,
             jwt_issuers: None,
             jwt_audiences: None,
@@ -97,6 +135,7 @@ impl AuthConfig {
     pub fn with_jwt_secret(secret: String) -> Self {
         Self {
             api_key: None,
+            api_keys: None,
             jwt_secret: Some(secret),
             jwt_issuers: None,
             jwt_audiences: None,
@@ -121,9 +160,18 @@ impl AuthConfig {
         self
     }
 
-    /// Check if authentication is required
+    /// Check if authentication is required.
+    ///
+    /// An explicitly configured empty key map still requires authentication:
+    /// revoking the last per-user key must not enable anonymous owner access.
     pub fn requires_auth(&self) -> bool {
-        self.api_key.is_some() || self.jwt_secret.is_some()
+        self.api_key_auth_configured() || self.jwt_secret.is_some()
+    }
+
+    /// Whether API-key authentication is configured, including an empty
+    /// per-user allowlist that currently authorizes no keys.
+    fn api_key_auth_configured(&self) -> bool {
+        self.api_key.is_some() || self.api_keys.is_some()
     }
 
     /// Emit a single startup log line summarising how the server will
@@ -141,7 +189,7 @@ impl AuthConfig {
     pub fn log_startup_summary(&self) {
         if self.requires_auth() {
             let mut modes = Vec::new();
-            if self.api_key.is_some() {
+            if self.api_key_auth_configured() {
                 modes.push("api-key");
             }
             if self.jwt_secret.is_some() {
@@ -164,22 +212,54 @@ impl AuthConfig {
         }
     }
 
-    /// Validate API key authentication using constant-time comparison.
+    /// Validate API key authentication using constant-time comparison, yielding
+    /// the attributed `user_id` when the key maps to one.
     ///
-    /// Uses constant-time comparison to prevent timing attacks that could
-    /// be used to guess the API key character by character.
-    pub fn validate_api_key(&self, provided_key: &str) -> Result<(), ServerError> {
+    /// Remote-Mode M2: returns
+    /// - `Ok(Some(user_id))` when `provided_key` matches an entry in the per-user
+    ///   [`Self::api_keys`] map (the request is attributed to that user);
+    /// - `Ok(None)` when it matches the shared scalar [`Self::api_key`] (valid,
+    ///   but carries no user attribution);
+    /// - `Err(..)` when it matches neither, OR when no api-key credential is
+    ///   configured at all.
+    ///
+    /// # Security
+    ///
+    /// Uses constant-time comparison to prevent timing attacks that could be used
+    /// to guess a key character by character. Every candidate key is compared
+    /// (no early return on the first match) so the presence/position of a match
+    /// does not leak through timing. An invalid or absent key is ALWAYS rejected;
+    /// it is never silently attributed to a user. The secret key material is
+    /// never logged.
+    pub fn validate_api_key(&self, provided_key: &str) -> Result<Option<String>, ServerError> {
+        // `matched` distinguishes "no match" (None) from "matched, attributed to
+        // Some(user) or None". We deliberately compare against every configured
+        // key rather than returning early, so a caller cannot distinguish which
+        // key matched (or how far a near-miss got) from response timing.
+        let mut matched: Option<Option<String>> = None;
+
         if let Some(expected_key) = &self.api_key {
-            // Use constant-time comparison to prevent timing attacks
             if constant_time_compare(expected_key.as_bytes(), provided_key.as_bytes()) {
-                Ok(())
-            } else {
+                matched = Some(None);
+            }
+        }
+
+        if let Some(keys) = &self.api_keys {
+            for (key, user_id) in keys {
+                if constant_time_compare(key.as_bytes(), provided_key.as_bytes()) {
+                    matched = Some(Some(user_id.clone()));
+                }
+            }
+        }
+
+        match matched {
+            Some(user_id) => Ok(user_id),
+            None if self.api_key_auth_configured() => {
                 Err(ServerError::Auth("Invalid API key".to_string()))
             }
-        } else {
-            Err(ServerError::Auth(
+            None => Err(ServerError::Auth(
                 "API key authentication not configured".to_string(),
-            ))
+            )),
         }
     }
 
@@ -336,7 +416,7 @@ pub async fn auth_middleware(
     let auth_result = match auth_header {
         Some(auth) if auth.starts_with("ApiKey ") => {
             let api_key = auth.trim_start_matches("ApiKey ");
-            auth_config.validate_api_key(api_key)
+            auth_config.validate_api_key(api_key).map(|_| ())
         }
         Some(auth) if auth.starts_with("Bearer ") => {
             let token = auth.trim_start_matches("Bearer ");
@@ -748,6 +828,7 @@ mod tests {
 
         let config = AuthConfig {
             api_key: Some(secret_api_key.to_string()),
+            api_keys: None,
             jwt_secret: Some(secret_jwt.to_string()),
             jwt_issuers: Some(vec!["issuer-a".to_string()]),
             jwt_audiences: Some(vec!["audience-a".to_string()]),

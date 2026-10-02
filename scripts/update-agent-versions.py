@@ -38,7 +38,10 @@ For each supported tool (claude-code, codex):
     absent release page is not the same as a stale release).
   * The singular ``DIY_*_VERSION`` pin is NEVER auto-rolled.  If it
     falls outside the window, print a ``WARNING:`` line, leave every
-    file untouched, and exit 3 so CI pages a human.
+    file untouched, and exit 3 so CI pages a human.  The same holds for
+    the nix-only agents (amp, cursor, grok, agy), whose pins are checked
+    against their ``nix/agent-versions.nix`` window by
+    ``channel_stale_pins`` rather than by the TOOLS loop.
 
 Exit codes
 ----------
@@ -85,6 +88,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-found]
+    AGY_NIX_DEFAULT_KEY,
+    AGY_NIX_LIST_KEY,
     AMP_NIX_DEFAULT_KEY,
     AMP_NIX_LIST_KEY,
     AMP_NIX_SHA_KEY,
@@ -131,6 +136,7 @@ from agent_versions_common import (  # noqa: E402  # type: ignore[import-not-fou
     parse_env_scalar,
     parse_iso8601,
     parse_nix_string_list,
+    parse_nix_string_scalar,
     parse_versions_list,
     prune_cursor_versions,
     prune_grok_versions,
@@ -1702,6 +1708,99 @@ def stale_pin_warning(tool: dict, singular_value: str, window_days: int) -> str:
     )
 
 
+# The nix-only agents. They have no entry in TOOLS — their versions come from a
+# vendor CDN, an npm cadence window, or a hand-maintained list rather than from
+# the github/npm release-feed machinery the TOOLS loop drives — so the stale
+# singular-pin guard in _plan_tool never saw them. Their pins can fall out of
+# the window exactly the way a TOOLS pin can, and DIY_AMP_VERSION duly did,
+# with the script exiting 2 ("changes applied") instead of 3 ("page a human").
+#
+# Each entry names the window list and the pins that must sit inside it: the
+# nix default every consumer resolves through, and the Windows DIY singular
+# pin where the agent has one (only amp does today; the others are checked by
+# key so adding one later is a one-line change here).
+CHANNEL_TOOLS: Sequence[dict] = (
+    {
+        "tool_slug": "amp",
+        "nix_list_key": AMP_NIX_LIST_KEY,
+        "nix_default_key": AMP_NIX_DEFAULT_KEY,
+        "singular_env_key": "DIY_AMP_VERSION",
+    },
+    {
+        "tool_slug": "cursor",
+        "nix_list_key": CURSOR_NIX_LIST_KEY,
+        "nix_default_key": CURSOR_NIX_DEFAULT_KEY,
+        "singular_env_key": "DIY_CURSOR_VERSION",
+    },
+    {
+        "tool_slug": "grok",
+        "nix_list_key": GROK_NIX_LIST_KEY,
+        "nix_default_key": GROK_NIX_DEFAULT_KEY,
+        "singular_env_key": "DIY_GROK_VERSION",
+    },
+    {
+        "tool_slug": "agy",
+        "nix_list_key": AGY_NIX_LIST_KEY,
+        "nix_default_key": AGY_NIX_DEFAULT_KEY,
+        "singular_env_key": "DIY_AGY_VERSION",
+    },
+)
+
+
+def channel_stale_pin_warning(
+    tool: dict, pin_key: str, pin_value: str, pin_file: str, window: Sequence[str]
+) -> str:
+    """The operator-facing message for a nix-only agent's pin that has fallen
+    out of its window. Mirrors ``stale_pin_warning`` for the TOOLS path."""
+    newest = window[-1] if window else "<the window is empty>"
+    return (
+        f"WARNING: {pin_key}={pin_value} ({tool['tool_slug']}) is not in the "
+        f"{tool['nix_list_key']} window in nix/agent-versions.nix; refusing to "
+        f"auto-bump the pin. A human must roll it forward: pick a fresh "
+        f"in-window version (newest is {newest}) and update {pin_key} in "
+        f"{pin_file}, then re-run this workflow."
+    )
+
+
+def channel_stale_pins(env_lines: Sequence[str], nix_text: str) -> list[str]:
+    """Warnings for every nix-only agent pin that sits outside its window.
+
+    ``nix_text`` is the text the run is ABOUT to write, so a pin the channel
+    updates just rolled past is caught on the same run rather than the next
+    one. An agent with no window list in this file is skipped: the scratch
+    fixtures the tests build contain only the agents under test.
+    """
+    warnings: list[str] = []
+    for tool in CHANNEL_TOOLS:
+        window = parse_nix_string_list(nix_text, tool["nix_list_key"])
+        if not window:
+            continue
+        in_window = set(window)
+        default = parse_nix_string_scalar(nix_text, tool["nix_default_key"])
+        if default and default not in in_window:
+            warnings.append(
+                channel_stale_pin_warning(
+                    tool,
+                    tool["nix_default_key"],
+                    default,
+                    "nix/agent-versions.nix",
+                    window,
+                )
+            )
+        singular = parse_env_scalar(env_lines, tool["singular_env_key"])
+        if singular and singular not in in_window:
+            warnings.append(
+                channel_stale_pin_warning(
+                    tool,
+                    tool["singular_env_key"],
+                    singular,
+                    "scripts/windows-devenv/toolchain-versions.env",
+                    window,
+                )
+            )
+    return warnings
+
+
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -1864,6 +1963,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if amp_changed:
         changes_made = True
+
+    # The nix-only agents' pins are checked against the window this run is
+    # about to write — after the channel applies have rolled it forward, but
+    # before anything is written, so a stale pin still pages a human with every
+    # file untouched (the M8 contract the TOOLS path already honours).
+    channel_warnings = channel_stale_pins(env_lines_original, nix_text)
+    if channel_warnings:
+        for warning in channel_warnings:
+            print(warning, file=sys.stderr)
+        for plan in plans:
+            print(_fmt_planline(plan), file=sys.stderr)
+        return 3
 
     if not changes_made:
         print(

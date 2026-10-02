@@ -19,6 +19,9 @@ pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
 pub mod context_files;
+// Credential-Automation M12: the local credentials REST API (health/metadata,
+// never plaintext; Refresh-now via M2+M5).
+pub mod credentials;
 pub mod delegated_agent_drafts;
 pub mod delegated_agent_inbound;
 pub mod delegated_agent_quotas;
@@ -63,6 +66,7 @@ pub mod repositories;
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
 pub mod running_agent;
+pub mod sandbox_jobs;
 pub mod scheduled_tasks;
 pub mod sdk;
 pub mod semantic_search;
@@ -73,6 +77,9 @@ pub mod snapshots;
 pub mod starting_points;
 pub mod sudo_approvals;
 pub mod suggestions;
+/// Session-Leadership-Migration — `POST /api/v1/sessions/{id}/switch-os`,
+/// the REST surface of `ah agent command switch-os`.
+pub mod switch_os;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod user;

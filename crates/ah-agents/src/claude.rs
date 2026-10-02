@@ -967,7 +967,16 @@ impl ClaudeAgent {
             },
             "isQualifiedForDataSharing": false,
             "fallbackAvailableWarningThreshold": 0.5,
-            "bypassPermissionsModeAccepted": true
+            "bypassPermissionsModeAccepted": true,
+            // 2.1.272's "Try the new fullscreen renderer?" modal is the UPSELL
+            // dialog: bundle logic shows it while
+            // `(se().fullscreenUpsellSeenCount ?? 0) < 3` (and `tui` unset).
+            // Seed the cap so launched sessions start at the composer; the
+            // downsell cap covers the separate post-trial surface. Keep in
+            // sync with `write_claude_onboarding_skip` in the native-TUI
+            // harness.
+            "fullscreenUpsellSeenCount": 3,
+            "fullscreenDownsellSeenCount": 5
         });
 
         // Write .claude.json configuration file

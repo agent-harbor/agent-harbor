@@ -1,0 +1,62 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Tier-2 live-account registry for the Credential-Automation test harness (M0).
+#
+# This file is the SINGLE SOURCE OF TRUTH for which dedicated per-provider live
+# accounts the gated suite (`AH_LIVE_CRED_TESTS=1`) exercises, and for the
+# `secret_ref` basenames it expects to find decrypted on a trusted runner.
+#
+# The secrets themselves are age-encrypted in the sibling `infra` repo under
+# `machines/ci/secrets/cred-live/<secret_ref>.age` and are decrypted, on a
+# trusted host only, to the fixed per-user tmpfs location that
+# `live_secret::LiveSecretResolver` probes (see that module + infra
+# `modules/cred-live/default.nix`). NO secret material EVER lands here or in AH.
+#
+# Keep the `secret_ref` set below in sync with the `names` default in
+# infra `modules/cred-live/default.nix` and the roster in
+# infra `machines/ci/secrets/cred-live/secrets.nix`.
+
+# --- M5: Claude (Pro/Max subscription setup-token + TOTP seed) ---
+[[accounts]]
+id = "claude"
+provider = "anthropic"
+# The reliably-unattended login shape for this provider class (D2): Anthropic
+# is passwordless, so the long-lived minted setup-token is the credential and
+# the email link is the (semi-attended) factor.
+login_class = "email"
+secret_refs = ["claude-setup-token", "claude-totp-seed"]
+
+# --- M8: Codex / ChatGPT (consumer OAuth lineage JSON + TOTP seed) ---
+[[accounts]]
+id = "codex"
+provider = "openai"
+login_class = "password"
+secret_refs = ["codex-consumer-lineage", "codex-totp-seed"]
+
+# --- M15: remaining providers (full live matrix) ---
+[[accounts]]
+id = "cursor"
+provider = "cursor"
+login_class = "password"
+secret_refs = ["cursor-api-key", "cursor-totp-seed", "cursor-browser-session"]
+
+[[accounts]]
+id = "copilot"
+provider = "github-copilot"
+login_class = "oauth"
+secret_refs = ["copilot-pat"]
+
+[[accounts]]
+id = "grok"
+provider = "xai"
+login_class = "password"
+secret_refs = ["grok-xai-key", "grok-totp-seed"]
+
+[[accounts]]
+id = "gemini"
+provider = "google"
+# Google/Gemini is escalation-first (DBSC + push); the stored artifact is a
+# reused browser session captured on the automation host (D2).
+login_class = "webauthn"
+secret_refs = ["gemini-session"]

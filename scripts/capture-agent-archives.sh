@@ -18,10 +18,20 @@
 # only the AH_<AGENT>_BINARY runtime env var (which build.rs does NOT list as
 # rerun-if-env-changed, so it never triggers a rebuild).
 #
+# WHERE THE CAPTURE RUNS (this is not a detail): a capture turns whatever the
+# agent sent into a COMMITTED fixture, and agents discover instruction files by
+# walking their ancestor directories. Run under $HOME, the walk reaches the
+# developer's own CLAUDE.md / AGENTS.md and the recording carries it — see
+# issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md.
+# AH_AGENT_ARCHIVE_CAPTURE tells the agreement harness this is a capture, so it
+# roots the agent workspace outside $HOME.
+#
 # Usage (run inside `nix develop`, from the repo root):
-#   AH_TEST_RESOURCE_GUARD=1 scripts/capture-agent-archives.sh <agent> [version...]
+#   just capture-agent-archive <agent> [version...]
 # With no versions, captures every in-window version the Nix matrix builds for
-# this platform.
+# this platform. The `just` recipe wraps this script in
+# scripts/run-test-suite.sh, which is what sets the per-worktree tmux socket
+# and the cgroup memory cap that the nextest resource guard exists to enforce.
 set -uo pipefail
 
 AGENT="${1:?usage: capture-agent-archives.sh <agent> [version...]}"
@@ -32,7 +42,17 @@ cd "$ROOT"
 CORPUS="$ROOT/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests"
 ARCHIVES="$ROOT/agent-requests"
 SYS="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
-export AH_TEST_RESOURCE_GUARD=1
+
+if [ "${AH_TEST_RESOURCE_GUARD:-}" != "1" ]; then
+  echo "error: run this through \`just capture-agent-archive <agent> [version...]\`." >&2
+  echo "       It wraps the script in scripts/run-test-suite.sh, which sets the" >&2
+  echo "       per-worktree tmux socket and cgroup cap the nextest guard requires." >&2
+  exit 2
+fi
+
+# Mark every nested test run as a capture: the agreement harness roots its
+# agent workspace outside $HOME when it sees this.
+export AH_AGENT_ARCHIVE_CAPTURE=1
 
 # Per-agent config: binary name, override env var, test filter, log basename.
 case "$AGENT" in
@@ -83,7 +103,12 @@ grok)
   exit 2
   ;;
 esac
-LOG="$ROOT/tests/e2e-tests/acp-client-runs-scenario/target/session-file-agreement-logs/${NAME}-requests.jsonl"
+# Where the agreement harness writes its consolidated request log. The name
+# carries a per-run uuid (agreement_diagnostic_paths in
+# session_file_ahr_agreement.rs), so the loop clears this agent's logs before
+# each run and takes the newest one afterwards rather than naming a fixed file.
+LOGDIR="$ROOT/target/test-logs/acp-client-runs-scenario/session-file-agreement"
+LOGGLOB="$LOGDIR/${NAME}-*.requests.jsonl"
 
 # Resolve the version list. With args, capture exactly those (in the given
 # order). Otherwise read the CHRONOLOGICAL in-window order straight from the
@@ -111,7 +136,16 @@ echo "capturing ${#VERSIONS[@]} ${AGENT} version(s) on ${SYS} (change-point mode
 # ---- BUILD ONCE (the rule) -------------------------------------------------
 echo "=== build capture-agent-request-fixtures once ==="
 cargo build -p llm-api-proxy --bin capture-agent-request-fixtures || exit 1
-FIXTURES="$ROOT/target/debug/capture-agent-request-fixtures"
+# Ask cargo where it put the binary. The dev shell points CARGO_TARGET_DIR at a
+# shared cache outside the worktree, and `.cargo/config.toml` can move it too,
+# so a hardcoded "$ROOT/target/debug" silently misses it.
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+FIXTURES="$TARGET_DIR/debug/capture-agent-request-fixtures"
+if [ ! -x "$FIXTURES" ]; then
+  echo "error: capture-agent-request-fixtures not found at $FIXTURES" >&2
+  exit 1
+fi
 echo "=== build acp-client-runs-scenario test binary once ==="
 cargo build --tests -p acp-client-runs-scenario || exit 1
 
@@ -132,19 +166,26 @@ for V in "${VERSIONS[@]}"; do
     fail=1
     continue
   fi
-  rm -f "$LOG"
+  # shellcheck disable=SC2086  # LOGGLOB must stay unquoted: it is a glob.
+  rm -f $LOGGLOB
   # Re-run the PRE-BUILT test binary; only the env var changes -> no rebuild.
+  # Keep the output: a failed capture is diagnosed from the agreement run, and
+  # discarding it turns every failure into "rc=N" with nowhere to look.
+  RUNLOG="$ROOT/target/agent-archive-capture/${AGENT}-${V}.log"
+  mkdir -p "$(dirname "$RUNLOG")"
   env "$ENVV=$STORE/bin/$BIN" \
     cargo nextest run -p acp-client-runs-scenario \
-    -E "test(${TEST})" --no-fail-fast >/dev/null 2>&1
+    -E "test(${TEST})" --no-fail-fast >"$RUNLOG" 2>&1
   rc=$?
   if [ $rc -ne 0 ]; then
-    echo "!!! [$V] agreement test FAILED rc=$rc"
+    echo "!!! [$V] agreement test FAILED rc=$rc (log: $RUNLOG)"
     fail=1
     continue
   fi
-  if [ ! -f "$LOG" ]; then
-    echo "!!! [$V] no request log produced"
+  # shellcheck disable=SC2086  # LOGGLOB must stay unquoted: it is a glob.
+  LOG="$(ls -t $LOGGLOB 2>/dev/null | head -1)"
+  if [ -z "$LOG" ] || [ ! -f "$LOG" ]; then
+    echo "!!! [$V] no request log produced under $LOGDIR (run log: $RUNLOG)"
     fail=1
     continue
   fi

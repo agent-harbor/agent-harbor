@@ -9,16 +9,18 @@ use std::process::Command;
 use std::time::SystemTime;
 
 use ah_config_types::branch::{BranchConfig, CommandHook};
+use ah_config_types::session_trust::SessionTrustClass;
 use ah_fs_snapshots::cleanup::{
-    BranchActivity, CleanupExecution, branch_listing, reap_branch_closure,
+    BranchActivity, BranchListing, CleanupExecution, branch_listing, reap_branch_closure,
 };
 use ah_fs_snapshots::resource_provider::{
     DestroyOutcome, ResourceProviderKind, local_resource_providers,
 };
 #[cfg(test)]
-use ah_local_db::{Database, ResourceIntent};
+use ah_local_db::Database;
 use ah_local_db::{
-    HookConsentStore, ResourceIntentState, ResourceIntentStore, ResourceProvider as LedgerProvider,
+    BranchWorkspace, BranchWorkspaceStore, HookConsentStore, NewBranchWorkspace, ResourceIntent,
+    ResourceIntentState, ResourceIntentStore, ResourceProvider as LedgerProvider,
 };
 use ah_rest_api_contract::{
     CreateAgentHarborFsBranchRequest, CreateAgentHarborFsShareRequest,
@@ -32,9 +34,14 @@ use serde_json::json;
 use crate::agent::workspace::{
     WorkspaceCleanupArgs, WorkspacePrepareArgs, durable_zfs_cleanup_token,
 };
+use crate::branch_context::{
+    BranchContext, BranchView, SpawnFailure, apply_branch_env, default_interactive_shell,
+    plan_branch_view, run_in_branch,
+};
 use crate::config::{Config, ConfigResult};
 use crate::rest_cli::{
-    RestTargetArgs, encode_path_segment_path, print_json, write_stdout, write_stdout_line,
+    RestTargetArgs, TargetEndpoint, encode_path_segment_path, print_json, resolve_target_endpoint,
+    write_stdout, write_stdout_line,
 };
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::WorkspacePrepareOutput;
@@ -43,8 +50,10 @@ use ah_starting_point::BuildShell;
 
 #[derive(Debug, Clone, Args)]
 pub struct RestBranchArgs {
+    /// With no subcommand, `ah branch` picks a local branch interactively and
+    /// enters it (`specs/Composable-Branch-Agent-Workflow.md`).
     #[command(subcommand)]
-    pub command: RestBranchCommands,
+    pub command: Option<RestBranchCommands>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -69,13 +78,50 @@ pub enum RestBranchCommands {
     /// Reap a branch's transitive resource closure across every local provider
     /// (children before parents) — the local `ah branch rm` (§6).
     Rm(BranchRmArgs),
+    /// Run CMD in a local branch's working copy with the branch context
+    /// exported, and exit with CMD's status. Local branches only.
+    Exec(BranchExecArgs),
+    /// Enter a local branch: run CMD, or your `$SHELL`, in its working copy.
+    Enter(BranchEnterArgs),
 }
+
+/// Arguments for `ah branch exec <BRANCH> -- CMD`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchExecArgs {
+    /// The branch: its id (`branch-…`) or the `--name` it was created with.
+    #[arg(value_name = "BRANCH")]
+    pub branch: String,
+    /// The command and its arguments, after `--`. Executed directly, with no
+    /// shell — write `-- sh -c '…'` when you want shell syntax.
+    // `last = true` makes the `--` mandatory, which is what keeps `ah`'s own
+    // global flags from swallowing the command's: in `exec b -- ls --json`,
+    // `--json` belongs to `ls`.
+    #[arg(last = true, required = true, num_args = 1.., value_name = "CMD")]
+    pub command: Vec<std::ffi::OsString>,
+}
+
+/// Arguments for `ah branch enter <BRANCH> [-- CMD]`.
+#[derive(Debug, Clone, Args)]
+pub struct BranchEnterArgs {
+    /// The branch: its id (`branch-…`) or the `--name` it was created with.
+    #[arg(value_name = "BRANCH")]
+    pub branch: String,
+    /// A command to run instead of the interactive shell, after `--`.
+    #[arg(last = true, num_args = 1.., value_name = "CMD")]
+    pub command: Vec<std::ffi::OsString>,
+}
+
+/// Days of idleness after which a branch is flagged abandoned, when the caller
+/// did not say. Shared by `ah branch resources` (where it is also a flag) and by
+/// the local `ah branch list` / `ah branch show`, so every surface that reads the
+/// local ledger flags the same branches.
+const DEFAULT_ABANDONED_AFTER_DAYS: u32 = 7;
 
 /// Arguments for `ah branch resources` (the resource-ownership branch listing).
 #[derive(Debug, Clone, Args)]
 pub struct BranchResourcesArgs {
     /// Flag branches idle longer than this many days as abandoned.
-    #[arg(long, default_value_t = 7)]
+    #[arg(long, default_value_t = DEFAULT_ABANDONED_AFTER_DAYS)]
     pub abandoned_after_days: u32,
 }
 
@@ -189,15 +235,29 @@ impl RestBranchArgs {
     pub async fn run(self, config_result: &ConfigResult, json: bool) -> Result<()> {
         let config = &config_result.config;
         match self.command {
-            RestBranchCommands::List(args) => args.run(config, json).await,
-            RestBranchCommands::Create(args) => args.run(config_result, json).await,
-            RestBranchCommands::Show(args) => args.run(config, json).await,
-            RestBranchCommands::Delete(args) => args.run(config, json).await,
-            RestBranchCommands::Diff(args) => args.run(config, json).await,
-            RestBranchCommands::File(args) => args.run(config, json).await,
-            RestBranchCommands::Share(args) => args.run(config, json).await,
-            RestBranchCommands::Resources(args) => args.run(json).await,
-            RestBranchCommands::Rm(args) => args.run(json).await,
+            None => enter_selected_branch(config, json).await,
+            Some(RestBranchCommands::List(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::Create(args)) => args.run(config_result, json).await,
+            Some(RestBranchCommands::Show(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::Delete(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::Diff(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::File(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::Share(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::Resources(args)) => args.run(json).await,
+            Some(RestBranchCommands::Rm(args)) => args.run(json).await,
+            Some(RestBranchCommands::Exec(args)) => args.run(config, json).await,
+            Some(RestBranchCommands::Enter(args)) => args.run(config, json).await,
+        }
+    }
+
+    /// Whether this invocation hands the terminal to a command of the user's
+    /// choosing. `ah`'s own tracing must go to a file for those, or it would
+    /// interleave with the command's output on the same stderr.
+    pub fn runs_a_command(&self) -> bool {
+        match &self.command {
+            None | Some(RestBranchCommands::Exec(_)) | Some(RestBranchCommands::Enter(_)) => true,
+            Some(RestBranchCommands::Create(args)) => !args.exec.is_empty(),
+            _ => false,
         }
     }
 }
@@ -208,6 +268,232 @@ fn parse_rfc3339_to_system_time(ts: &str) -> Option<SystemTime> {
         .map(|dt| dt.with_timezone(&chrono::Utc).into())
 }
 
+/// `true` when this invocation named no REST target at all, so the command must
+/// answer from the **local resource-intent ledger** instead of a server.
+///
+/// `ah branch create` has routed local-vs-remote since M17; `list`, `show` and
+/// `delete` did not — they went unconditionally to a REST surface that knows
+/// nothing about locally provisioned branches, so a host holding live ZFS clones
+/// reported no branches at all (and `ah branch delete` refused the very ids
+/// `ah branch resources` had just printed).
+///
+/// The predicate is deliberately *wider* than `create`'s `--remote-server`-only
+/// check: every resolvable REST target (`--remote-server`, `--api-base-url`,
+/// `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, a configured `remote-server`, or the
+/// local resident daemon named by any of them) still takes the REST path
+/// unchanged. Only the case that previously *could not work* — no target named
+/// at all, which failed with "REST command requires --remote-server" — becomes
+/// the local ledger path.
+fn targets_local_ledger(rest: &RestTargetArgs, config: &Config) -> bool {
+    matches!(
+        resolve_target_endpoint(rest, config),
+        TargetEndpoint::LocalDaemon
+    )
+}
+
+/// Every branch (ownership root) the local resource-intent ledger knows about,
+/// classified by age / idle time / abandonment.
+///
+/// This is the single local reader behind `ah branch resources`, the local
+/// `ah branch list` and the local `ah branch show`, so those surfaces cannot
+/// disagree about which branches this host owns — the disagreement that made the
+/// stranded clones invisible in the first place.
+async fn ledger_branch_listings(
+    store: &ResourceIntentStore,
+    abandoned_after_days: u32,
+) -> Result<Vec<BranchListing>> {
+    let branches = store.list_branches().await.context("Failed to list resource branches")?;
+    let now = SystemTime::now();
+    let threshold = std::time::Duration::from_secs(u64::from(abandoned_after_days) * 24 * 3600);
+    Ok(branches
+        .iter()
+        .map(|b| {
+            let created = parse_rfc3339_to_system_time(&b.created_at).unwrap_or(now);
+            let last_seen = parse_rfc3339_to_system_time(&b.last_seen).unwrap_or(now);
+            branch_listing(&b.id, created, last_seen, now, threshold)
+        })
+        .collect())
+}
+
+/// The one human rendering of a ledger branch line — id, age, idle time and the
+/// abandonment flag — shared by `ah branch resources` and the local
+/// `ah branch list` / `ah branch show`. One implementation on purpose: these
+/// surfaces answer the same question from the same rows, and must not grow two
+/// vocabularies for it.
+fn branch_listing_line(listing: &BranchListing) -> String {
+    let flag = if listing.activity == BranchActivity::Abandoned {
+        " [ABANDONED]"
+    } else {
+        ""
+    };
+    format!(
+        "  {} — age {}d, idle {}d{flag}",
+        listing.branch_id,
+        listing.age.as_secs() / 86400,
+        listing.idle.as_secs() / 86400,
+    )
+}
+
+/// The JSON object for a ledger branch, carrying exactly the facts
+/// [`branch_listing_line`] prints.
+fn branch_listing_json(listing: &BranchListing) -> serde_json::Value {
+    json!({
+        "branch_id": listing.branch_id,
+        "age_secs": listing.age.as_secs(),
+        "idle_secs": listing.idle.as_secs(),
+        "abandoned": listing.activity == BranchActivity::Abandoned,
+    })
+}
+
+/// Header above the local ledger's branch lines, and what it says when the
+/// ledger owns nothing. Shared so `resources` and `list` stay one vocabulary.
+const LEDGER_BRANCHES_HEADER: &str = "Resource branches:";
+const NO_LEDGER_BRANCHES: &str = "No resource-owning branches found.";
+
+/// One resource a branch still owns, as the ledger records it: which provider
+/// holds it, what lifecycle state its obligation is in, and the substrate
+/// identity (the recorded one, or the planned name while `creating`). This is
+/// what makes a branch id actionable — it is the line that shows a user the
+/// stranded ZFS clone behind the id they are about to hand `ah branch delete`.
+fn intent_line(intent: &ResourceIntent) -> String {
+    format!(
+        "      [{}] {} {}",
+        intent.provider.as_db_str(),
+        intent.state.as_db_str(),
+        intent.resource_identity.as_deref().unwrap_or(&intent.planned_name),
+    )
+}
+
+/// The JSON object for one owned resource, carrying the facts
+/// [`intent_line`] prints plus the resource kind.
+fn intent_json(intent: &ResourceIntent) -> serde_json::Value {
+    json!({
+        "provider": intent.provider.as_db_str(),
+        "state": intent.state.as_db_str(),
+        "resource_kind": intent.resource_kind,
+        "planned_name": intent.planned_name,
+        "resource_identity": intent.resource_identity,
+    })
+}
+
+/// The diagnostic for a branch id the local ledger has never heard of.
+///
+/// It names the surface that *does* enumerate ids, because the reported failure
+/// mode was the opposite: a `delete` that refused an id no command had offered.
+fn unknown_local_branch(branch_id: &str) -> String {
+    format!(
+        "no branch '{branch_id}' in the local resource-intent ledger — \
+         run `ah branch list` to see the branches this host owns, \
+         or pass --remote-server to address a branch on a server"
+    )
+}
+
+/// Read a branch's owned resources, naming the branch if the read fails.
+async fn ledger_branch_resources(
+    store: &ResourceIntentStore,
+    branch_id: &str,
+) -> Result<Vec<ResourceIntent>> {
+    store
+        .list_for_branch(branch_id)
+        .await
+        .with_context(|| format!("Failed to list the resources owned by branch {branch_id}"))
+}
+
+/// The one human rendering of a branch's recorded working copy: the handle a
+/// user types and the directory a command will run in.
+fn workspace_line(workspace: &BranchWorkspace) -> String {
+    let name = match &workspace.name {
+        Some(name) => format!(" name={name}"),
+        None => String::new(),
+    };
+    format!(
+        "      workspace: {} [{}, {}]{name}",
+        workspace.exec_path, workspace.provider, workspace.working_copy
+    )
+}
+
+/// The recorded-locator fields of a branch's JSON row, `null` when this host
+/// recorded none (a branch created before locators existed, or by an interrupted
+/// create).
+fn workspace_json_fields(
+    workspace: Option<&BranchWorkspace>,
+) -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "name",
+            workspace
+                .and_then(|w| w.name.clone())
+                .map_or(serde_json::Value::Null, Into::into),
+        ),
+        (
+            "exec_path",
+            workspace.map_or(serde_json::Value::Null, |w| w.exec_path.clone().into()),
+        ),
+        (
+            "provider",
+            workspace.map_or(serde_json::Value::Null, |w| w.provider.clone().into()),
+        ),
+        (
+            "working_copy",
+            workspace.map_or(serde_json::Value::Null, |w| w.working_copy.clone().into()),
+        ),
+    ]
+}
+
+/// Render a `{branch_id, age_secs, idle_secs, abandoned, name, exec_path,
+/// provider, working_copy, resources}` row.
+fn branch_with_resources_json(
+    listing: &BranchListing,
+    resources: &[ResourceIntent],
+    workspace: Option<&BranchWorkspace>,
+) -> serde_json::Value {
+    let mut row = branch_listing_json(listing);
+    let object = row.as_object_mut().expect("branch_listing_json builds a JSON object");
+    for (key, value) in workspace_json_fields(workspace) {
+        object.insert(key.to_string(), value);
+    }
+    object.insert(
+        "resources".to_string(),
+        serde_json::Value::Array(resources.iter().map(intent_json).collect()),
+    );
+    row
+}
+
+/// The JSON row for a branch that owns no ledger resources — a git worktree, a
+/// Btrfs subvolume, an in-place branch. It carries the same keys, so a consumer
+/// reads one shape.
+fn catalog_only_branch_json(workspace: &BranchWorkspace) -> serde_json::Value {
+    let mut row = json!({
+        "branch_id": workspace.branch_id,
+        "age_secs": serde_json::Value::Null,
+        "idle_secs": serde_json::Value::Null,
+        "abandoned": false,
+        "resources": serde_json::Value::Array(Vec::new()),
+    });
+    let object = row.as_object_mut().expect("json! builds an object");
+    for (key, value) in workspace_json_fields(Some(workspace)) {
+        object.insert(key.to_string(), value);
+    }
+    row
+}
+
+/// Print a branch line, its recorded working copy, and one line per resource it
+/// owns.
+fn write_branch_with_resources(
+    listing: &BranchListing,
+    resources: &[ResourceIntent],
+    workspace: Option<&BranchWorkspace>,
+) -> Result<()> {
+    write_stdout_line(branch_listing_line(listing))?;
+    if let Some(workspace) = workspace {
+        write_stdout_line(workspace_line(workspace))?;
+    }
+    for resource in resources {
+        write_stdout_line(intent_line(resource))?;
+    }
+    Ok(())
+}
+
 impl BranchResourcesArgs {
     /// List resource-owning branches from the local ledger, computing per-branch
     /// age/idle and flagging abandoned ones. Pure classification lives in
@@ -215,49 +501,17 @@ impl BranchResourcesArgs {
     async fn run(self, json_output: bool) -> Result<()> {
         let db = crate::agent::branch::open_branch_intent_db().await?;
         let store = ResourceIntentStore::new(db.pool());
-        let branches = store.list_branches().await.context("Failed to list resource branches")?;
-        let now = SystemTime::now();
-        let threshold =
-            std::time::Duration::from_secs(u64::from(self.abandoned_after_days) * 24 * 3600);
-
-        let listings: Vec<_> = branches
-            .iter()
-            .map(|b| {
-                let created = parse_rfc3339_to_system_time(&b.created_at).unwrap_or(now);
-                let last_seen = parse_rfc3339_to_system_time(&b.last_seen).unwrap_or(now);
-                branch_listing(&b.id, created, last_seen, now, threshold)
-            })
-            .collect();
+        let listings = ledger_branch_listings(&store, self.abandoned_after_days).await?;
 
         if json_output {
-            let rows: Vec<_> = listings
-                .iter()
-                .map(|l| {
-                    json!({
-                        "branch_id": l.branch_id,
-                        "age_secs": l.age.as_secs(),
-                        "idle_secs": l.idle.as_secs(),
-                        "abandoned": l.activity == BranchActivity::Abandoned,
-                    })
-                })
-                .collect();
+            let rows: Vec<_> = listings.iter().map(branch_listing_json).collect();
             print_json(&json!({ "branches": rows, "count": rows.len() }))?;
         } else if listings.is_empty() {
-            write_stdout_line("No resource-owning branches found.")?;
+            write_stdout_line(NO_LEDGER_BRANCHES)?;
         } else {
-            write_stdout_line("Resource branches:")?;
+            write_stdout_line(LEDGER_BRANCHES_HEADER)?;
             for l in &listings {
-                let flag = if l.activity == BranchActivity::Abandoned {
-                    " [ABANDONED]"
-                } else {
-                    ""
-                };
-                write_stdout_line(format!(
-                    "  {} — age {}d, idle {}d{flag}",
-                    l.branch_id,
-                    l.age.as_secs() / 86400,
-                    l.idle.as_secs() / 86400,
-                ))?;
+                write_stdout_line(branch_listing_line(l))?;
             }
         }
         Ok(())
@@ -336,7 +590,29 @@ impl BranchRmArgs {
                 ))?;
             }
         }
+        // The working copy is gone, so the locator becomes a tombstone: a stale
+        // handle now reports "was deleted" instead of pointing at a directory
+        // that is not there, and the `--name` it held becomes reusable. Done
+        // only after the reclaim succeeded — R2.
+        tombstone_branch_workspace(db.pool(), &self.branch_id).await;
         Ok(())
+    }
+}
+
+/// Retire the locator of a branch whose resources were confirmed reclaimed.
+///
+/// Best-effort and last: the reclaim is the obligation, and a locator that
+/// outlives its working copy is a stale row, not a leak. Failing the delete over
+/// it would leave the user with nothing to retry.
+async fn tombstone_branch_workspace(pool: &sqlx::AnyPool, branch_id: &str) {
+    let catalog = BranchWorkspaceStore::new(pool);
+    if let Err(error) = catalog.mark_deleted(branch_id).await {
+        tracing::warn!(
+            target: "ah::branch",
+            branch = %branch_id,
+            error = %error,
+            "reclaimed the branch but could not retire its recorded working copy"
+        );
     }
 }
 
@@ -355,7 +631,19 @@ async fn cleanup_durable_zfs_branch(
                     | ResourceIntentState::Terminating
             )
     }) {
-        let cleanup_token = durable_zfs_cleanup_token(&intent)?;
+        // Name the resource this failed on. Without it a branch whose durable
+        // plan cannot yield a cleanup token fails with a bare parse complaint
+        // and the operator has no way to tell which of the branch's resources
+        // is unreclaimable.
+        let cleanup_token = durable_zfs_cleanup_token(&intent).with_context(|| {
+            format!(
+                "branch {branch_id}: no cleanup token can be derived for its ZFS resource {} \
+                 (intent {}, state {}) — the branch cannot be reclaimed until that is resolved",
+                intent.resource_identity.as_deref().unwrap_or(&intent.planned_name),
+                intent.id,
+                intent.state.as_db_str(),
+            )
+        })?;
         let targets =
             ah_fs_snapshots::zfs_cleanup_targets(&cleanup_token).map_err(anyhow::Error::from)?;
         WorkspaceCleanupArgs {
@@ -376,6 +664,14 @@ async fn cleanup_durable_zfs_branch(
 
 impl RestBranchListArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
+        if targets_local_ledger(&self.rest, config) {
+            return self.run_local(json).await;
+        }
+        self.run_remote(config, json).await
+    }
+
+    /// REST path: `GET /api/v1/branches`. Unchanged from the pre-fix behaviour.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
         let response = target
             .rest_client()
@@ -389,6 +685,79 @@ impl RestBranchListArgs {
         } else {
             for branch in response.branches {
                 write_stdout_line(format!("{}\t{}", branch.id, branch.workspace_path))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Local path: the branches the local resource-intent ledger owns.
+    ///
+    /// This is the listing `specs/Task-Resource-Management.md` §6 assigns to
+    /// `ah branch list` — "shows age/last-activity and flags abandoned
+    /// branches" — which is exactly what `ah branch resources` prints, from the
+    /// same rows and through the same helpers. `list` adds one line per resource
+    /// the branch still owns, because that is what makes the printed id
+    /// actionable: it is the id `ah branch delete` / `ah branch rm` take, and the
+    /// resource line is where a stranded clone becomes visible.
+    async fn run_local(self, json: bool) -> Result<()> {
+        if self.workspace_path.is_some() {
+            bail!(
+                "--workspace-path filters a server's branch index; the local \
+                 resource-intent ledger records branches by id. Drop the flag to list \
+                 this host's branches, or pass --remote-server to query a server"
+            );
+        }
+        if self.session_id.is_some() {
+            bail!(
+                "--session filters a server's branch index; the local resource-intent \
+                 ledger records branches by id. Drop the flag to list this host's \
+                 branches, or pass --remote-server to query a server"
+            );
+        }
+
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        let catalog = BranchWorkspaceStore::new(db.pool());
+        let listings = ledger_branch_listings(&store, DEFAULT_ABANDONED_AFTER_DAYS).await?;
+        // The locator for each branch, so the listing can print the handle and
+        // the working copy `ah branch exec` / `enter` will use. Without it a user
+        // is shown ids and told to enter branches by name.
+        let recorded = catalog.list_live().await.context("Failed to list this host's branches")?;
+
+        let mut rows = Vec::with_capacity(listings.len());
+        for listing in listings {
+            let resources = ledger_branch_resources(&store, &listing.branch_id).await?;
+            let workspace = recorded.iter().find(|row| row.branch_id == listing.branch_id).cloned();
+            rows.push((listing, resources, workspace));
+        }
+        // Branches whose provider records no ledger obligation (git worktrees,
+        // Btrfs subvolumes, in-place) exist only in the catalog. They were
+        // invisible to `list` before, which is exactly how a user ends up unable
+        // to name the branch they just created.
+        let catalog_only: Vec<&BranchWorkspace> = recorded
+            .iter()
+            .filter(|row| !rows.iter().any(|(listing, _, _)| listing.branch_id == row.branch_id))
+            .collect();
+
+        if json {
+            let mut branches: Vec<_> = rows
+                .iter()
+                .map(|(listing, resources, workspace)| {
+                    branch_with_resources_json(listing, resources, workspace.as_ref())
+                })
+                .collect();
+            branches.extend(catalog_only.iter().map(|row| catalog_only_branch_json(row)));
+            print_json(&json!({ "branches": branches, "count": branches.len() }))
+        } else if rows.is_empty() && catalog_only.is_empty() {
+            write_stdout_line(NO_LEDGER_BRANCHES)
+        } else {
+            write_stdout_line(LEDGER_BRANCHES_HEADER)?;
+            for (listing, resources, workspace) in &rows {
+                write_branch_with_resources(listing, resources, workspace.as_ref())?;
+            }
+            for row in &catalog_only {
+                write_stdout_line(format!("  {} — no owned resources", row.branch_id))?;
+                write_stdout_line(workspace_line(row))?;
             }
             Ok(())
         }
@@ -470,6 +839,17 @@ impl RestBranchCreateArgs {
         // available to both hooks and the JSON contract.
         let branch_id = crate::agent::branch::new_branch_owner_id();
 
+        // Check the name BEFORE the pre-create hook, so a name that cannot work
+        // costs nothing: no hook side effects, no allocation, no obligation.
+        // The availability check is advisory — the partial unique index is what
+        // actually makes the name unique — but it turns the common case
+        // (re-running a create) into a clear message instead of a failure after
+        // the workspace already exists.
+        if let Some(name) = self.name.as_deref() {
+            validate_branch_name(name)?;
+            ensure_branch_name_available(name).await?;
+        }
+
         // Decide the effective provider BEFORE allocating, so an AgentHarborFS branch
         // can record its obligation through the M13/M16 ledger path with genuine
         // record-before-allocate ordering.
@@ -492,12 +872,7 @@ impl RestBranchCreateArgs {
         // The obligation is recorded only after pre-create succeeds, so a failing
         // pre-hook aborts with nothing allocated (R1).
         if let Some(resolved) = &pre_hook {
-            let ctx = BranchHookEnv {
-                branch_id: &branch_id,
-                exec_path: None,
-                provider: "pending",
-                task_id: self.task_id.as_deref(),
-            };
+            let ctx = BranchContext::before_allocation(&branch_id, self.task_id.as_deref());
             run_branch_hook("pre-create", &resolved.hook, &source_dir, &ctx, &hook_shell)
                 .context("branch pre-create hook failed; nothing allocated")?;
         }
@@ -539,12 +914,12 @@ impl RestBranchCreateArgs {
 
         // --- post-create hook (INSIDE the new branch, AFTER allocation) ---
         if let Some(resolved) = &post_hook {
-            let ctx = BranchHookEnv {
-                branch_id: &branch_id,
-                exec_path: Some(&output.exec_path),
-                provider: &output.provider,
-                task_id: output.task_branch.as_deref().or(self.task_id.as_deref()),
-            };
+            let ctx = BranchContext::at_provider_path(
+                &branch_id,
+                &output.exec_path,
+                &output.provider,
+                output.task_branch.as_deref().or(self.task_id.as_deref()),
+            );
             // An untrusted (repo/repo-user) post-create is confined to the
             // branch's write policy when a session sandbox is active, so a
             // hostile hook is boxed into the same isolation the agent gets
@@ -581,22 +956,46 @@ impl RestBranchCreateArgs {
             }
         }
 
+        // --- record where the working copy is (the locator `exec`/`enter` resolve) ---
+        //
+        // Only for a branch the caller will keep: every internal launcher marks
+        // its workspace session-owned and tears it down itself, so recording
+        // those would fill the catalog with rows for directories that are about
+        // to disappear.
+        if !session_owned {
+            if let Err(error) =
+                record_branch_workspace(&branch_id, self.name.as_deref(), &source_dir, &output)
+                    .await
+            {
+                // Same shape as a failed post-create: the branch exists, the
+                // user cannot address it, so discharge the obligation instead of
+                // leaving a workspace nothing records.
+                let cleanup = cleanup_created_branch(&output).await;
+                return Err(branch_creation_failure_with_cleanup(
+                    error,
+                    cleanup,
+                    "could not record the branch's working copy; branch cleaned up",
+                    "could not record the branch's working copy and cleanup remains retryable",
+                ));
+            }
+        }
+
         // --- run inside, or report ---
         if !self.exec.is_empty() {
-            let ctx = BranchHookEnv {
+            let argv: Vec<std::ffi::OsString> =
+                self.exec.iter().map(std::ffi::OsString::from).collect();
+            let view = plan_branch_view(&output.exec_path, &source_dir, &output.provider);
+            let ctx = BranchContext {
                 branch_id: &branch_id,
-                exec_path: Some(&output.exec_path),
+                branch_path: Some(view.visible_path()),
+                provider_exec_path: Some(view.provider_path()),
                 provider: &output.provider,
                 task_id: output.task_branch.as_deref().or(self.task_id.as_deref()),
             };
-            let status = run_exec_in_branch(&self.exec, &output.exec_path, &ctx)?;
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-            return Ok(());
+            return launch_in_branch(ctx, &view, &argv).await;
         }
 
-        emit_branch_create_output(&output, json)
+        emit_branch_create_output(&output, json, self.name.as_deref())
     }
 }
 
@@ -659,14 +1058,6 @@ impl HookKind {
     }
 }
 
-/// Environment exported to `[branch]` hooks and `--exec`.
-struct BranchHookEnv<'a> {
-    branch_id: &'a str,
-    exec_path: Option<&'a Path>,
-    provider: &'a str,
-    task_id: Option<&'a str>,
-}
-
 /// A resolved `[branch]` hook plus the trust context needed to decide whether
 /// its `post-create` must be sandbox-confined.
 struct ResolvedHook {
@@ -699,17 +1090,24 @@ fn scope_db_tag(scope: Scope) -> &'static str {
 /// policy floor cannot be relaxed — Configuration.md §"Security-critical keys and
 /// the monotonic policy floor").
 ///
-/// The normative signal is an executor-propagated **session trust class** (see
-/// Third-Party-Web-Integration.md → "Third-party-grant policy floor"), which is
-/// platform-owned and not yet wired into this repo. Until that lands, AH reads
-/// the `AH_THIRD_PARTY_GRANT` marker the executor sets when launching a grant
-/// session. This only ever makes the floor *stricter* (it can add a refusal,
-/// never relax one), so keying off it is safe; the durable session-trust-class
-/// propagation is tracked as platform work.
+/// The normative signal is an executor-propagated **session trust class**, and
+/// TPWI M16 landed it: [`ah_config_types::session_trust`] owns the marker's name
+/// and its classification, and this function is now a thin adapter onto
+/// [`SessionTrustClass::from_env`] so there is exactly **one** spelling of
+/// "is this session third-party" in the repo — shared with
+/// `agent_launchers::secret_shielding_launch_args` (which emits
+/// `--session-trust-class`) and with `llm-api-proxy`'s launch resolution.
+///
+/// # This fold changed behaviour, in the strict direction
+///
+/// The previous one-off read accepted only `1` and `true` as a grant, so a marker
+/// spelled `yes`, `on` or `enabled` read as **no grant** and the hook refusal did
+/// not fire. The shared classifier treats everything except
+/// `""`/`0`/`false`/`no`/`off` as a grant in force, so an unanticipated spelling
+/// now errs toward the refusal. That is the only safe direction for a policy
+/// floor: a marker AH does not recognize must not relax it.
 fn third_party_grant_active() -> bool {
-    std::env::var("AH_THIRD_PARTY_GRANT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    SessionTrustClass::from_env().third_party_no_store().is_some()
 }
 
 /// Whether a session sandbox is active, so an untrusted `post-create` should be
@@ -920,7 +1318,7 @@ fn run_branch_hook_confined(
     label: &str,
     hook: &CommandHook,
     exec_path: &Path,
-    ctx: &BranchHookEnv<'_>,
+    ctx: &BranchContext<'_>,
     shell: &BuildShell,
 ) -> Result<()> {
     use ah_sandbox_macos::SbplBuilder;
@@ -997,7 +1395,7 @@ fn run_branch_hook_confined(
     label: &str,
     hook: &CommandHook,
     exec_path: &Path,
-    ctx: &BranchHookEnv<'_>,
+    ctx: &BranchContext<'_>,
     shell: &BuildShell,
 ) -> Result<()> {
     tracing::warn!(
@@ -1042,7 +1440,7 @@ fn run_branch_hook(
     label: &str,
     hook: &CommandHook,
     cwd: &Path,
-    ctx: &BranchHookEnv<'_>,
+    ctx: &BranchContext<'_>,
     shell: &BuildShell,
 ) -> Result<()> {
     let mut command = build_hook_command(hook, shell);
@@ -1062,24 +1460,6 @@ fn run_branch_hook(
         bail!("branch {label} hook exited with status {status}");
     }
     Ok(())
-}
-
-/// Run the `--exec` command inside the branch, inheriting stdio.
-fn run_exec_in_branch(
-    exec: &[String],
-    exec_path: &Path,
-    ctx: &BranchHookEnv<'_>,
-) -> Result<std::process::ExitStatus> {
-    let mut command = Command::new(&exec[0]);
-    command.args(&exec[1..]);
-    command.current_dir(exec_path);
-    apply_branch_env(&mut command, ctx);
-    command.status().with_context(|| {
-        format!(
-            "failed to run --exec command in branch at {}",
-            exec_path.display()
-        )
-    })
 }
 
 /// Build the process that runs a `[branch]` lifecycle hook.
@@ -1110,17 +1490,6 @@ fn build_hook_command(hook: &CommandHook, shell: &BuildShell) -> Command {
             c.args(&argv[1..]);
             c
         }
-    }
-}
-
-fn apply_branch_env(command: &mut Command, ctx: &BranchHookEnv<'_>) {
-    command.env("AH_BRANCH_ID", ctx.branch_id);
-    command.env("AH_BRANCH_PROVIDER", ctx.provider);
-    if let Some(path) = ctx.exec_path {
-        command.env("AH_BRANCH_EXEC_PATH", path);
-    }
-    if let Some(task) = ctx.task_id {
-        command.env("AH_BRANCH_TASK_ID", task);
     }
 }
 
@@ -1218,7 +1587,11 @@ fn branch_creation_failure_with_cleanup(
 
 /// Emit the `ah branch create` machine/human contract (byte-compatible with the
 /// removed `ah agent workspace prepare --json`, plus `branch_id`).
-fn emit_branch_create_output(output: &WorkspacePrepareOutput, json: bool) -> Result<()> {
+fn emit_branch_create_output(
+    output: &WorkspacePrepareOutput,
+    json: bool,
+    name: Option<&str>,
+) -> Result<()> {
     if json {
         writeln!(io::stdout(), "{}", serde_json::to_string(output)?)?;
     } else {
@@ -1232,6 +1605,12 @@ fn emit_branch_create_output(output: &WorkspacePrepareOutput, json: bool) -> Res
             "Branch ID: {}",
             output.branch_id.as_deref().unwrap_or("-")
         )?;
+        // The name is the handle `ah branch exec` / `enter` take, so a create
+        // that accepted one has to say so — otherwise the user has to guess
+        // whether it was recorded.
+        if let Some(name) = name {
+            writeln!(io::stdout(), "Branch name: {name}")?;
+        }
         writeln!(io::stdout(), "Working copy mode: {}", output.working_copy)?;
         writeln!(io::stdout(), "Provider: {}", output.provider)?;
         match output.cleanup_token.as_deref() {
@@ -1245,8 +1624,673 @@ fn emit_branch_create_output(output: &WorkspacePrepareOutput, json: bool) -> Res
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// `ah branch exec` / `ah branch enter` / bare `ah branch`
+//
+// These are the two commands `specs/Composable-Branch-Agent-Workflow.md` builds
+// the branch-agent workflow out of: `exec` runs one command in a branch and
+// reports its status, `enter` drops the user into the branch, and bare
+// `ah branch` picks one interactively. All three are **local only** — a working
+// copy is a directory on this host's filesystem, and there is no REST endpoint
+// that runs a process in a branch, so an ambient remote target is ignored rather
+// than silently redirecting the launch somewhere it cannot happen.
+// ---------------------------------------------------------------------------
+
+/// The longest a `--name` may be, and the characters it may not contain.
+///
+/// Long enough for `task-<uuid>`-shaped names the task manager mints, short
+/// enough that the name stays a handle. Whitespace and control characters are
+/// refused because a name is typed on a command line and pasted into
+/// diagnostics: `ah branch exec "my branch"` that silently worked would make
+/// `ah branch list` output unquotable and unscriptable.
+const MAX_BRANCH_NAME_LEN: usize = 128;
+
+/// Check a `--name` before anything is allocated.
+///
+/// The one rule with teeth beyond hygiene is that a name may not have the shape
+/// of a branch **id**: resolution tries ids first, so a name shaped like an id
+/// could only ever be unreachable, and a name that shadowed a real id would make
+/// `ah branch exec <that id>` enter a different branch.
+fn validate_branch_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("a branch name cannot be empty");
+    }
+    if name.chars().count() > MAX_BRANCH_NAME_LEN {
+        bail!(
+            "branch name is {} characters; the limit is {MAX_BRANCH_NAME_LEN}",
+            name.chars().count()
+        );
+    }
+    if let Some(bad) = name.chars().find(|c| c.is_whitespace() || c.is_control()) {
+        bail!(
+            "branch name '{name}' contains {:?}; a name must be a single word so it can be \
+             passed to `ah branch exec` and printed by `ah branch list` without quoting",
+            bad
+        );
+    }
+    if looks_like_branch_id(name) {
+        bail!(
+            "branch name '{name}' has the shape of a branch id; ids are resolved first, so \
+             such a name could never be used — pick a different name"
+        );
+    }
+    Ok(())
+}
+
+/// Whether a string has the shape `ah` mints branch ids in (`branch-<uuid>`).
+fn looks_like_branch_id(value: &str) -> bool {
+    value
+        .strip_prefix("branch-")
+        .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+}
+
+/// Why a branch argument could not be turned into a working copy to run in.
+///
+/// Each variant is a distinct fact a user can act on, which is the point: the
+/// failure this replaces was a single "not found" that covered a branch that was
+/// deleted, a branch whose clone had been unmounted, and a typo alike.
+#[derive(Debug)]
+enum UnenterableBranch {
+    /// Nothing on this host knows this id or name.
+    Unknown { hint_remote: bool },
+    /// Several branches carry this name (defensive: the live-name index makes it
+    /// impossible to create, but a hand-edited database could).
+    Ambiguous { ids: Vec<String> },
+    /// The branch existed and was reclaimed.
+    Deleted { at: String },
+    /// The ledger says every resource this branch owned is gone.
+    Reclaimed,
+    /// A delete is in flight.
+    Terminating { provider: String, identity: String },
+    /// The ledger holds the branch but no locator was ever recorded for it.
+    Unrecorded { resources: Vec<ResourceIntent> },
+    /// The recorded working copy is not there.
+    Missing { path: PathBuf, hint: String },
+    /// The working copy is isolated by interposing on the *processes* the
+    /// provider knows about, so a path is not enough to enter it.
+    Interposed { path: PathBuf },
+}
+
+impl UnenterableBranch {
+    /// The diagnostic, naming the branch as the user named it.
+    fn message(&self, arg: &str, label: Option<&str>) -> String {
+        let named = label.unwrap_or(arg);
+        match self {
+            UnenterableBranch::Unknown { hint_remote } => {
+                let mut message = format!(
+                    "no branch '{arg}' on this host — run `ah branch list` to see this host's \
+                     branches (ids and names)"
+                );
+                if *hint_remote {
+                    message.push_str(
+                        "; a REST target is configured, but `ah branch exec` and \
+                         `ah branch enter` only enter branches created on this host",
+                    );
+                }
+                message
+            }
+            UnenterableBranch::Ambiguous { ids } => format!(
+                "branch name '{arg}' matches {} branches ({}); pass a branch id",
+                ids.len(),
+                ids.join(", ")
+            ),
+            UnenterableBranch::Deleted { at } => {
+                format!("branch '{named}' was deleted at {at}; it has no working copy to enter")
+            }
+            UnenterableBranch::Reclaimed => format!(
+                "branch '{named}' has been reclaimed: all of its resources are terminated \
+                 (see `ah branch show {arg}`)"
+            ),
+            UnenterableBranch::Terminating { provider, identity } => format!(
+                "branch '{named}' is being deleted: its {provider} resource {identity} is \
+                 terminating; finish with `ah branch delete {arg}`"
+            ),
+            UnenterableBranch::Unrecorded { resources } => {
+                let mut message = format!(
+                    "branch '{named}' has no recorded working copy (it was created before \
+                     branches recorded their path, or its create was interrupted)"
+                );
+                if !resources.is_empty() {
+                    message.push_str("; it owns:");
+                    for resource in resources {
+                        message.push('\n');
+                        message.push_str(&intent_line(resource));
+                    }
+                }
+                message.push_str(&format!("\nremove it with `ah branch delete {arg}`"));
+                message
+            }
+            UnenterableBranch::Missing { path, hint } => format!(
+                "branch '{named}' working copy {} does not exist ({hint})",
+                path.display()
+            ),
+            UnenterableBranch::Interposed { path } => format!(
+                "branch '{named}' isolates by process interposition: its working copy is the \
+                 source path {} itself, and only processes the provider binds see the branch. \
+                 `ah branch exec` launches a plain process, so running there would modify the \
+                 source — use `ah agent start` for this branch",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// A branch that can be entered, plus whether the resource ledger also knows it
+/// (which decides whether entering should bump the ledger's activity clock).
+#[derive(Debug)]
+struct EnterableBranch {
+    workspace: BranchWorkspace,
+    has_ledger_row: bool,
+}
+
+impl EnterableBranch {
+    /// How to present this branch's working copy to the command.
+    fn view(&self) -> BranchView {
+        plan_branch_view(
+            Path::new(&self.workspace.exec_path),
+            Path::new(&self.workspace.source_path),
+            &self.workspace.provider,
+        )
+    }
+}
+
+/// Pick the row a `--name` refers to, or say why it cannot be picked.
+///
+/// Pure, so the ambiguity and tombstone rules are testable without a database.
+fn pick_by_name(
+    rows: &[BranchWorkspace],
+) -> std::result::Result<BranchWorkspace, UnenterableBranch> {
+    let live: Vec<&BranchWorkspace> = rows.iter().filter(|row| row.is_live()).collect();
+    match live.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => match rows.iter().find(|row| row.deleted_at.is_some()) {
+            // Newest first, so the most recent life of this name is reported.
+            Some(tombstone) => Err(UnenterableBranch::Deleted {
+                at: tombstone.deleted_at.clone().unwrap_or_default(),
+            }),
+            None => Err(UnenterableBranch::Unknown { hint_remote: false }),
+        },
+        many => Err(UnenterableBranch::Ambiguous {
+            ids: many.iter().map(|row| row.branch_id.clone()).collect(),
+        }),
+    }
+}
+
+/// Resolve a branch argument to a working copy we can run in.
+///
+/// Ids are tried before names so a branch can always be addressed
+/// unambiguously, which is also why [`validate_branch_name`] refuses
+/// id-shaped names.
+async fn resolve_enterable_branch(
+    catalog: &BranchWorkspaceStore<'_>,
+    intents: &ResourceIntentStore,
+    arg: &str,
+    remote_target_configured: bool,
+) -> Result<EnterableBranch> {
+    let resolved = match catalog.get(arg).await.with_context(|| {
+        format!("Failed to look up branch '{arg}' in this host's branch catalog")
+    })? {
+        Some(row) => Ok(row),
+        None => {
+            let by_name = catalog.find_by_name(arg).await.with_context(|| {
+                format!("Failed to look up branch name '{arg}' in this host's branch catalog")
+            })?;
+            pick_by_name(&by_name)
+        }
+    };
+
+    let workspace = match resolved {
+        Ok(workspace) => workspace,
+        Err(UnenterableBranch::Unknown { .. }) => {
+            // The ledger may still own the branch, from before locators were
+            // recorded (or from an interrupted create). Saying so — and naming
+            // what it owns — is what makes the id actionable.
+            let resources = ledger_branch_resources(intents, arg).await.unwrap_or_default();
+            let reason = if resources.is_empty() && !intents.branch_exists(arg).await? {
+                UnenterableBranch::Unknown {
+                    hint_remote: remote_target_configured,
+                }
+            } else {
+                UnenterableBranch::Unrecorded { resources }
+            };
+            bail!("{}", reason.message(arg, None));
+        }
+        Err(reason) => bail!("{}", reason.message(arg, None)),
+    };
+
+    let label = workspace.label();
+    let has_ledger_row = intents.branch_exists(&workspace.branch_id).await.with_context(|| {
+        format!(
+            "Failed to look up branch {} in the local resource-intent ledger",
+            workspace.branch_id
+        )
+    })?;
+    let resources = if has_ledger_row {
+        ledger_branch_resources(intents, &workspace.branch_id).await?
+    } else {
+        Vec::new()
+    };
+
+    if let Some(reason) = unenterable_reason(&workspace, &resources) {
+        bail!("{}", reason.message(arg, Some(&label)));
+    }
+
+    Ok(EnterableBranch {
+        workspace,
+        has_ledger_row,
+    })
+}
+
+/// Every reason a recorded working copy still cannot be entered, in the order a
+/// user would want to hear them: the branch's lifecycle first, then whether the
+/// directory is actually usable.
+fn unenterable_reason(
+    workspace: &BranchWorkspace,
+    resources: &[ResourceIntent],
+) -> Option<UnenterableBranch> {
+    if let Some(at) = &workspace.deleted_at {
+        return Some(UnenterableBranch::Deleted { at: at.clone() });
+    }
+    if let Some(terminating) =
+        resources.iter().find(|intent| intent.state == ResourceIntentState::Terminating)
+    {
+        return Some(UnenterableBranch::Terminating {
+            provider: terminating.provider.as_db_str().to_string(),
+            identity: terminating
+                .resource_identity
+                .clone()
+                .unwrap_or_else(|| terminating.planned_name.clone()),
+        });
+    }
+    if !resources.is_empty()
+        && resources.iter().all(|intent| {
+            matches!(
+                intent.state,
+                ResourceIntentState::Terminated | ResourceIntentState::Failed
+            )
+        })
+    {
+        return Some(UnenterableBranch::Reclaimed);
+    }
+
+    // An interposing provider's "working copy" IS the source path: the branch is
+    // visible only to processes the provider has bound into its view. A launcher
+    // that binds nothing would therefore write straight into the source.
+    //
+    // A branch that never claimed to isolate anything is a different thing and
+    // is allowed: an in-place working copy, or a branch created with snapshots
+    // disabled (`provider = none`), is the source path by definition, and the
+    // user asked for exactly that.
+    let uninsulated_by_design = matches!(workspace.working_copy.as_str(), "in_place" | "in-place")
+        || workspace.provider == "none";
+    if !uninsulated_by_design && workspace.exec_path == workspace.source_path {
+        return Some(UnenterableBranch::Interposed {
+            path: PathBuf::from(&workspace.exec_path),
+        });
+    }
+
+    let exec_path = PathBuf::from(&workspace.exec_path);
+    if !exec_path.is_dir() {
+        return Some(UnenterableBranch::Missing {
+            hint: missing_working_copy_hint(&workspace.provider),
+            path: exec_path,
+        });
+    }
+    None
+}
+
+/// What most likely happened to a recorded working copy that is not there.
+fn missing_working_copy_hint(provider: &str) -> String {
+    match provider {
+        "zfs" => "the ZFS clone is not mounted — `ah branch delete` it and create a new branch"
+            .to_string(),
+        "btrfs" => "the Btrfs subvolume was removed outside `ah`".to_string(),
+        "agentharborfs" => {
+            "the AgentHarborFS mount is not up — start it, or delete the branch".to_string()
+        }
+        "git" => "the git worktree was removed outside `ah`".to_string(),
+        _ => "the directory was removed outside `ah`".to_string(),
+    }
+}
+
+/// Whether a ZFS branch's clone is actually mounted where the recorded path
+/// claims it is.
+#[cfg(feature = "zfs")]
+///
+/// Pure in its lookup so the rule can be tested without a pool. An unmounted
+/// clone whose workspace relative path is empty leaves the recorded `exec_path`
+/// as a real but **empty** directory under `/tmp`, which is exactly the case a
+/// plain `is_dir()` check cannot catch: the command would run unisolated in an
+/// empty directory and report success.
+fn zfs_view_is_mounted(
+    exec_path: &Path,
+    clone_dataset: &str,
+    lookup: impl Fn(&str) -> Result<Option<PathBuf>>,
+) -> Result<bool> {
+    match lookup(clone_dataset)? {
+        Some(mountpoint) => Ok(exec_path.starts_with(&mountpoint)),
+        None => Ok(false),
+    }
+}
+
+/// The active ZFS clone dataset a branch owns, if any.
+#[cfg(feature = "zfs")]
+fn zfs_clone_dataset(resources: &[ResourceIntent]) -> Option<String> {
+    resources
+        .iter()
+        .filter(|intent| intent.provider == LedgerProvider::Zfs)
+        .filter(|intent| {
+            matches!(
+                intent.state,
+                ResourceIntentState::Creating | ResourceIntentState::Running
+            )
+        })
+        .find_map(|intent| intent.resource_identity.clone())
+}
+
+/// Refuse a `--name` that a live branch already holds, naming the holder.
+///
+/// Advisory only: the partial unique index on live names is the real guarantee,
+/// and [`BranchWorkspaceStore::record`] reports the race. This check exists so
+/// the common case fails *before* a workspace is allocated rather than after.
+async fn ensure_branch_name_available(name: &str) -> Result<()> {
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let catalog = BranchWorkspaceStore::new(db.pool());
+    let existing = catalog
+        .find_live_by_name(name)
+        .await
+        .with_context(|| format!("Failed to check whether branch name '{name}' is in use"))?;
+    if let Some(holder) = existing {
+        bail!(
+            "branch name '{name}' is already used by {} (working copy {}); \
+             delete that branch or pick another name",
+            holder.branch_id,
+            holder.exec_path
+        );
+    }
+    Ok(())
+}
+
+/// Record the locator for a freshly created branch.
+async fn record_branch_workspace(
+    branch_id: &str,
+    name: Option<&str>,
+    source_dir: &Path,
+    output: &WorkspacePrepareOutput,
+) -> Result<()> {
+    let source_path = absolute_utf8_path(source_dir, "--cwd")?;
+    let exec_path = absolute_utf8_path(&output.exec_path, "the prepared workspace path")?;
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let catalog = BranchWorkspaceStore::new(db.pool());
+    catalog
+        .record(&NewBranchWorkspace {
+            branch_id,
+            name,
+            exec_path: &exec_path,
+            source_path: &source_path,
+            provider: &output.provider,
+            working_copy: &output.working_copy,
+            cleanup_token: output.cleanup_token.as_deref().filter(|token| !token.is_empty()),
+            task_branch: output.task_branch.as_deref(),
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .with_context(|| format!("Failed to record the working copy of branch {branch_id}"))?;
+    Ok(())
+}
+
+/// Absolutize a path and refuse a non-UTF-8 one.
+///
+/// The locator is stored as text and handed to a shell as `$AH_BRANCH_PATH`, so
+/// a path that cannot round-trip through UTF-8 has to be refused rather than
+/// silently lossily converted into a path that names a different directory.
+fn absolute_utf8_path(path: &Path, what: &str) -> Result<String> {
+    let absolute = std::path::absolute(path).with_context(|| {
+        format!(
+            "cannot resolve {what} {} to an absolute path",
+            path.display()
+        )
+    })?;
+    absolute.to_str().map(str::to_string).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{what} {} is not valid UTF-8; `ah branch` records and exports working-copy \
+             paths as text",
+            absolute.display()
+        )
+    })
+}
+
+/// Refuse `--json` for the commands that hand stdout to someone else's program.
+fn refuse_json(json: bool, verb: &str) -> Result<()> {
+    if json {
+        bail!(
+            "`ah branch {verb}` does not take --json: the command it runs owns stdout. \
+             Pass any flags for that command after `--`."
+        );
+    }
+    Ok(())
+}
+
+/// Note that the branch was just used, then hand the process over to `argv`.
+///
+/// Activity is recorded before the launch and is best-effort: an exec *is*
+/// activity for the abandonment sweep (`Task-Resource-Management.md` §6), but a
+/// database that will not accept the note is no reason to refuse to run the
+/// user's command.
+async fn launch_in_branch(
+    ctx: BranchContext<'_>,
+    view: &BranchView,
+    argv: &[std::ffi::OsString],
+) -> Result<()> {
+    match run_in_branch(&ctx, view, argv).await {
+        Ok(never) => match never {},
+        Err(error) => match error.downcast::<SpawnFailure>() {
+            // The command could not be started. Report it the way a shell does
+            // — naming the program and exiting 127/126 — so a script can tell
+            // "no such command" from "the command ran and failed".
+            Ok(failure) => {
+                let code = failure.code;
+                let _ = writeln!(
+                    io::stderr(),
+                    "ah branch: {failure} in branch {} ({})",
+                    ctx.branch_id,
+                    view.visible_path().display()
+                );
+                std::process::exit(code);
+            }
+            Err(error) => Err(error),
+        },
+    }
+}
+
+/// Mark a branch as just entered in both places that track branch activity.
+async fn note_branch_activity(
+    catalog: &BranchWorkspaceStore<'_>,
+    intents: &ResourceIntentStore,
+    branch: &EnterableBranch,
+) {
+    if let Err(error) = catalog.touch_entered(&branch.workspace.branch_id).await {
+        tracing::warn!(
+            target: "ah::branch",
+            branch = %branch.workspace.branch_id,
+            error = %error,
+            "could not record that the branch was entered"
+        );
+    }
+    if branch.has_ledger_row {
+        if let Err(error) = intents.touch_branch_activity(&branch.workspace.branch_id).await {
+            tracing::warn!(
+                target: "ah::branch",
+                branch = %branch.workspace.branch_id,
+                error = %error,
+                "could not refresh the branch's last-activity timestamp"
+            );
+        }
+    }
+}
+
+/// Resolve `arg`, note the activity, and build the launch inputs.
+///
+/// Shared by `exec`, `enter` and bare `ah branch` so the three cannot disagree
+/// about which branches are enterable or what the branch context contains.
+async fn prepare_branch_launch(
+    config: &Config,
+    arg: &str,
+) -> Result<(BranchWorkspace, BranchView)> {
+    let remote_target_configured = !targets_local_ledger(&RestTargetArgs::default(), config);
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let catalog = BranchWorkspaceStore::new(db.pool());
+    let intents = ResourceIntentStore::new(db.pool());
+    let branch =
+        resolve_enterable_branch(&catalog, &intents, arg, remote_target_configured).await?;
+
+    // A ZFS branch's recorded path can exist as a bare directory while the clone
+    // that gives it content is unmounted; running there would be unisolated.
+    #[cfg(feature = "zfs")]
+    if branch.workspace.provider == "zfs" && branch.has_ledger_row {
+        let resources = ledger_branch_resources(&intents, &branch.workspace.branch_id).await?;
+        if let Some(clone) = zfs_clone_dataset(&resources) {
+            let mounted =
+                zfs_view_is_mounted(Path::new(&branch.workspace.exec_path), &clone, |dataset| {
+                    ah_fs_snapshots::ZfsProvider::mounted_dataset_mountpoint(dataset)
+                        .map_err(anyhow::Error::from)
+                })?;
+            if !mounted {
+                bail!(
+                    "branch '{}' working copy {} is not backed by a mounted clone: ZFS dataset \
+                     {clone} is not mounted, so running there would not be isolated from the \
+                     source. Delete the branch and create a new one",
+                    branch.workspace.label(),
+                    branch.workspace.exec_path
+                );
+            }
+        }
+    }
+
+    note_branch_activity(&catalog, &intents, &branch).await;
+    let view = branch.view();
+    // Nothing must hold the database open across the launch: the process is
+    // about to be replaced by the command (or to wait for it for hours). The
+    // borrow of `db` ends here, which is what lets `close` consume it.
+    let workspace = branch.workspace;
+    db.close().await;
+    Ok((workspace, view))
+}
+
+impl BranchExecArgs {
+    /// Run CMD in the branch's working copy and exit with CMD's status.
+    async fn run(self, config: &Config, json: bool) -> Result<()> {
+        refuse_json(json, "exec")?;
+        let (workspace, view) = prepare_branch_launch(config, &self.branch).await?;
+        let ctx = BranchContext {
+            branch_id: &workspace.branch_id,
+            branch_path: Some(view.visible_path()),
+            provider_exec_path: Some(view.provider_path()),
+            provider: &workspace.provider,
+            task_id: workspace.task_branch.as_deref(),
+        };
+        launch_in_branch(ctx, &view, &self.command).await
+    }
+}
+
+impl BranchEnterArgs {
+    /// Enter the branch: run CMD, or the user's `$SHELL`, in its working copy.
+    async fn run(self, config: &Config, json: bool) -> Result<()> {
+        refuse_json(json, "enter")?;
+        let (workspace, view) = prepare_branch_launch(config, &self.branch).await?;
+        enter_branch(&workspace, &view, self.command).await
+    }
+}
+
+/// Shared tail of `enter` and bare `ah branch`: default the command to the
+/// user's shell, announce the branch when a human is watching, and launch.
+async fn enter_branch(
+    workspace: &BranchWorkspace,
+    view: &BranchView,
+    command: Vec<std::ffi::OsString>,
+) -> Result<()> {
+    let defaulted = command.is_empty();
+    let argv = if defaulted {
+        default_interactive_shell()
+    } else {
+        command
+    };
+    // Only when a human is there to read it, and only on stderr: a piped
+    // `ah branch enter b -- cmd` must produce exactly the command's output.
+    if defaulted && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        let _ = writeln!(
+            io::stderr(),
+            "ah: entering branch {} at {} — exit the shell to leave",
+            workspace.label(),
+            view.visible_path().display()
+        );
+    }
+    let ctx = BranchContext {
+        branch_id: &workspace.branch_id,
+        branch_path: Some(view.visible_path()),
+        provider_exec_path: Some(view.provider_path()),
+        provider: &workspace.provider,
+        task_id: workspace.task_branch.as_deref(),
+    };
+    launch_in_branch(ctx, view, &argv).await
+}
+
+/// Bare `ah branch`: pick one of this host's branches and enter it.
+async fn enter_selected_branch(config: &Config, json: bool) -> Result<()> {
+    if json {
+        bail!(
+            "`ah branch` with no subcommand enters a branch interactively and has no JSON \
+             output; use `ah branch list --json`"
+        );
+    }
+    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        bail!(
+            "`ah branch` with no subcommand picks a branch interactively and needs a terminal; \
+             run `ah branch list`, then `ah branch enter <BRANCH>`"
+        );
+    }
+
+    let live = {
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let catalog = BranchWorkspaceStore::new(db.pool());
+        let live = catalog.list_live().await.context("Failed to list this host's branches")?;
+        db.close().await;
+        live
+    };
+    if live.is_empty() {
+        bail!("no local branches — create one with `ah branch create --name <NAME>`");
+    }
+
+    let items: Vec<crate::agent::fuzzy_select::FuzzySelectItem> = live
+        .iter()
+        .map(|row| crate::agent::fuzzy_select::FuzzySelectItem {
+            id: row.branch_id.clone(),
+            label: row.name.clone().unwrap_or_else(|| row.branch_id.clone()),
+            detail: Some(format!(
+                "{} · {} · {}",
+                row.branch_id, row.provider, row.exec_path
+            )),
+        })
+        .collect();
+    let Some(selected) = crate::agent::fuzzy_select::fuzzy_select("Enter branch", items)? else {
+        // Cancelling a picker is not a failure.
+        return Ok(());
+    };
+
+    let (workspace, view) = prepare_branch_launch(config, &selected.id).await?;
+    enter_branch(&workspace, &view, Vec::new()).await
+}
+
 impl RestBranchShowArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
+        if targets_local_ledger(&self.rest, config) {
+            return self.run_local(json).await;
+        }
+        self.run_remote(config, json).await
+    }
+
+    /// REST path: `GET /api/v1/branches/{id}`. Unchanged.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
         let response = target.rest_client().get_agentharborfs_branch(&self.branch_id).await?;
         if json {
@@ -1255,16 +2299,231 @@ impl RestBranchShowArgs {
             write_stdout_line(format!("{} {}", response.id, response.workspace_path))
         }
     }
+
+    /// Local path: resolve the id against the local resource-intent ledger and
+    /// report the same facts the local `ah branch list` prints for that one
+    /// branch. An id the ledger does not hold is an error, not an empty
+    /// success — a lookup that prints nothing reads as "no problem".
+    async fn run_local(self, json: bool) -> Result<()> {
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        let catalog = BranchWorkspaceStore::new(db.pool());
+        // Accept the same handle `exec`/`enter`/`delete` accept.
+        let (branch_id, workspace) = resolve_branch_ref(&catalog, &self.branch_id).await?;
+        let listing = ledger_branch_listings(&store, DEFAULT_ABANDONED_AFTER_DAYS)
+            .await?
+            .into_iter()
+            .find(|listing| listing.branch_id == branch_id);
+
+        match (listing, workspace) {
+            (Some(listing), workspace) => {
+                let resources = ledger_branch_resources(&store, &branch_id).await?;
+                if json {
+                    print_json(&branch_with_resources_json(
+                        &listing,
+                        &resources,
+                        workspace.as_ref(),
+                    ))
+                } else {
+                    write_branch_with_resources(&listing, &resources, workspace.as_ref())
+                }
+            }
+            // A branch whose provider records no ledger obligation still exists,
+            // and `show` must report it rather than claim the host has never
+            // heard of the id `ah branch list` just printed.
+            (None, Some(workspace)) => {
+                if json {
+                    print_json(&catalog_only_branch_json(&workspace))
+                } else {
+                    write_stdout_line(format!("  {} — no owned resources", workspace.branch_id))?;
+                    write_stdout_line(workspace_line(&workspace))
+                }
+            }
+            (None, None) => bail!("{}", unknown_local_branch(&branch_id)),
+        }
+    }
 }
 
 impl RestBranchDeleteArgs {
     async fn run(self, config: &Config, json: bool) -> Result<()> {
+        if targets_local_ledger(&self.rest, config) {
+            return self.run_local(json).await;
+        }
+        self.run_remote(config, json).await
+    }
+
+    /// REST path: `DELETE /api/v1/branches/{id}`. Unchanged.
+    async fn run_remote(self, config: &Config, json: bool) -> Result<()> {
         let target = self.rest.client(config)?;
         let response = target.rest_client().delete_agentharborfs_branch(&self.branch_id).await?;
         if json {
             print_json(&response)
         } else {
             write_stdout_line(format!("deleted {}", response.id))
+        }
+    }
+
+    /// Local path: discharge the branch's cleanup obligation through the **same**
+    /// reclaim `ah branch rm` runs — [`cleanup_durable_zfs_branch`] for the
+    /// durable ZFS closure plus [`reap_branch_closure`] across every other local
+    /// provider, children before parents. There is deliberately no second
+    /// teardown mechanism here, and no confirmation prompt: `delete <BRANCH_ID>`
+    /// already names its target explicitly, exactly as the REST path does, and
+    /// `specs/CLI/snapshot.md` gives it no `--yes`.
+    ///
+    /// An unknown id fails instead of reporting "no resources found", and a
+    /// reclaim that fails — including the filed defect where ZFS refuses to
+    /// destroy a clone that holds its own snapshots (`filesystem has children`)
+    /// — fails with the branch named. The symptom this replaces was an exit 1
+    /// with nothing on either stream, which reads as a no-op.
+    async fn run_local(self, json: bool) -> Result<()> {
+        let db = crate::agent::branch::open_branch_intent_db().await?;
+        let store = ResourceIntentStore::new(db.pool());
+        // `delete` accepts whatever `exec`/`enter` accept: the id, or the
+        // `--name` the branch was created with. A user who can enter a branch by
+        // name and cannot delete it by name has to go and look the id up.
+        let (branch_id, recorded) = {
+            let catalog = BranchWorkspaceStore::new(db.pool());
+            resolve_branch_ref(&catalog, &self.branch_id).await?
+        };
+
+        let in_ledger = store.branch_exists(&branch_id).await.with_context(|| {
+            format!("Failed to look up branch {branch_id} in the local resource-intent ledger")
+        })?;
+        if in_ledger {
+            db.close().await;
+            return BranchRmArgs {
+                branch_id: branch_id.clone(),
+                yes: true,
+            }
+            .run(json)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to delete branch {branch_id}: its local resources were not \
+                     reclaimed, so the branch is still listed by `ah branch list`"
+                )
+            });
+        }
+
+        // A branch with no ledger row still has a working copy to reclaim: the
+        // git-worktree and Btrfs providers record their obligation in the
+        // cleanup token rather than the ledger, so without this a
+        // `ah branch create --fs-snapshots git` worktree could never be removed
+        // through `ah branch delete`.
+        db.close().await;
+        match recorded {
+            Some(workspace) if workspace.is_live() => {
+                reclaim_catalog_only_branch(&workspace, json).await
+            }
+            Some(workspace) => bail!(
+                "branch '{}' was already deleted at {}",
+                workspace.label(),
+                workspace.deleted_at.unwrap_or_default()
+            ),
+            None => bail!("{}", unknown_local_branch(&branch_id)),
+        }
+    }
+}
+
+/// Turn a branch id **or** a live `--name` into the id, plus whatever this host
+/// recorded about it. Lookup only: liveness and enterability are
+/// [`resolve_enterable_branch`]'s job, because `delete` must accept branches that
+/// `exec` refuses.
+async fn resolve_branch_ref(
+    catalog: &BranchWorkspaceStore<'_>,
+    arg: &str,
+) -> Result<(String, Option<BranchWorkspace>)> {
+    if let Some(row) = catalog
+        .get(arg)
+        .await
+        .with_context(|| format!("Failed to look up branch '{arg}'"))?
+    {
+        return Ok((row.branch_id.clone(), Some(row)));
+    }
+    if let Some(row) = catalog
+        .find_live_by_name(arg)
+        .await
+        .with_context(|| format!("Failed to look up branch name '{arg}'"))?
+    {
+        return Ok((row.branch_id.clone(), Some(row)));
+    }
+    Ok((arg.to_string(), None))
+}
+
+/// Reclaim a branch the ledger does not hold, through the same provider teardown
+/// `ah agent workspace cleanup` runs, then retire its locator.
+///
+/// Reported in `rm`'s shape so a user sees the same thing whichever kind of
+/// branch they deleted.
+async fn reclaim_catalog_only_branch(workspace: &BranchWorkspace, json_output: bool) -> Result<()> {
+    // An in-place branch owns no separate working copy: there is nothing to tear
+    // down, and "no resources" is the honest report.
+    let token = workspace.cleanup_token.clone().filter(|token| !token.is_empty());
+    if let Some(token) = &token {
+        (WorkspaceCleanupArgs {
+            cleanup_token: token.clone(),
+            exec_path: PathBuf::from(&workspace.exec_path),
+        })
+        .run(None)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to reclaim the working copy {} of branch {}",
+                workspace.exec_path,
+                workspace.label()
+            )
+        })?;
+    }
+
+    // The teardown above opened its own connection, so the tombstone gets a fresh
+    // one rather than holding this database open across a provider operation.
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let retired = BranchWorkspaceStore::new(db.pool())
+        .mark_deleted(&workspace.branch_id)
+        .await
+        .with_context(|| {
+            format!(
+                "Reclaimed branch {} but could not retire its recorded working copy",
+                workspace.branch_id
+            )
+        })?;
+    db.close().await;
+    if !retired {
+        bail!(
+            "branch '{}' was reclaimed concurrently; nothing left to delete",
+            workspace.label()
+        );
+    }
+
+    let outcome = if token.is_some() {
+        "Destroyed"
+    } else {
+        "NothingToDo"
+    };
+    if json_output {
+        print_json(&json!({
+            "branch_id": workspace.branch_id,
+            "reaped": token.as_ref().map(|token| vec![json!({
+                "provider": workspace.provider,
+                "identity": token,
+                "outcome": outcome,
+            })]).unwrap_or_default(),
+            "count": usize::from(token.is_some()),
+        }))
+    } else {
+        match &token {
+            Some(token) => {
+                write_stdout_line(format!(
+                    "Reaped 1 resource(s) for branch '{}' (children before parents):",
+                    workspace.branch_id
+                ))?;
+                write_stdout_line(format!("  [{}] {token} — {outcome}", workspace.provider))
+            }
+            None => write_stdout_line(format!(
+                "No resources found for branch '{}'.",
+                workspace.branch_id
+            )),
         }
     }
 }
@@ -1831,12 +3090,7 @@ mod tests {
         let shell = crate::config::command_shell(&Default::default());
         append_test_log(&log, format!("shell={}", shell.describe()));
 
-        let ctx = BranchHookEnv {
-            branch_id: "branch-quoting",
-            exec_path: None,
-            provider: "test",
-            task_id: None,
-        };
+        let ctx = BranchContext::before_allocation("branch-quoting", None);
         run_branch_hook(
             "pre-create",
             &CommandHook::Shell(script),
@@ -1875,12 +3129,12 @@ mod tests {
         let _failure_log = FailureLog(&log);
 
         let exec_path = PathBuf::from("/tmp/branch-exec");
-        let ctx = BranchHookEnv {
-            branch_id: "branch-env",
-            exec_path: Some(&exec_path),
-            provider: "agentharborfs",
-            task_id: Some("task-7"),
-        };
+        let ctx = BranchContext::at_provider_path(
+            "branch-env",
+            &exec_path,
+            "agentharborfs",
+            Some("task-7"),
+        );
         let mut command = Command::new("true");
         apply_branch_env(&mut command, &ctx);
 
@@ -1911,6 +3165,575 @@ mod tests {
             envs.get("AH_BRANCH_EXEC_PATH"),
             Some(&Some(exec_path.to_string_lossy().into_owned())),
             "log={}",
+            log.display()
+        );
+        // The spec names, which every reader should prefer.
+        assert_eq!(
+            envs.get("AH_BRANCH_PATH"),
+            Some(&Some(exec_path.to_string_lossy().into_owned())),
+            "the spec spelling must be exported alongside the alias; log={}",
+            log.display()
+        );
+        assert_eq!(
+            envs.get("AH_SNAPSHOT_PROVIDER"),
+            Some(&Some("agentharborfs".to_string())),
+            "log={}",
+            log.display()
+        );
+        // An outer sandbox's workspace token must not be inherited into the branch.
+        assert_eq!(
+            envs.get("AH_SNAPSHOT_CLEANUP_TOKEN"),
+            Some(&None),
+            "log={}",
+            log.display()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // `ah branch exec` / `enter`: parsing, name rules, and resolution failures
+    // -----------------------------------------------------------------------
+
+    /// A whole `ah` command line, so the parsing cells assert what a user types
+    /// rather than what a constructed struct contains.
+    fn parse_branch(argv: &[&str]) -> std::result::Result<(bool, RestBranchArgs), clap::Error> {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Harness {
+            #[arg(long, global = true)]
+            json: bool,
+            #[command(subcommand)]
+            command: Cmd,
+        }
+        #[derive(clap::Subcommand)]
+        enum Cmd {
+            Branch(RestBranchArgs),
+        }
+
+        let parsed = Harness::try_parse_from(argv)?;
+        let Cmd::Branch(branch) = parsed.command;
+        Ok((parsed.json, branch))
+    }
+
+    fn exec_args(branch: &RestBranchArgs) -> &BranchExecArgs {
+        match branch.command.as_ref().expect("a subcommand") {
+            RestBranchCommands::Exec(args) => args,
+            other => panic!("expected `exec`, got {other:?}"),
+        }
+    }
+
+    /// `--` is mandatory, and everything after it belongs to the command — which
+    /// is the only way `ah`'s own global flags can stay out of `CMD`'s argv.
+    #[test]
+    fn branch_exec_requires_double_dash_and_a_command() {
+        let log = test_log("branch-exec-requires-double-dash");
+        let _failure_log = FailureLog(&log);
+
+        let no_command = parse_branch(&["ah", "branch", "exec", "b"])
+            .expect_err("`exec <BRANCH>` with no command must be a usage error");
+        append_test_log(&log, format!("no_command={no_command}"));
+
+        let no_dashes = parse_branch(&["ah", "branch", "exec", "b", "ls"])
+            .expect_err("`exec <BRANCH> ls` must require the `--`");
+        append_test_log(&log, format!("no_dashes={no_dashes}"));
+
+        let (json, branch) =
+            parse_branch(&["ah", "branch", "exec", "b", "--", "ls", "-la", "--json"])
+                .expect("`exec b -- ls -la --json` must parse");
+        let args = exec_args(&branch);
+        append_test_log(&log, format!("json={json} command={:?}", args.command));
+        assert_eq!(args.branch, "b");
+        assert_eq!(
+            args.command,
+            vec![
+                std::ffi::OsString::from("ls"),
+                std::ffi::OsString::from("-la"),
+                std::ffi::OsString::from("--json"),
+            ],
+            "flags after `--` belong to CMD; log={}",
+            log.display()
+        );
+        assert!(
+            !json,
+            "`--json` after `--` must not be read as ah's own flag; log={}",
+            log.display()
+        );
+    }
+
+    /// `enter`'s command is optional (it defaults to `$SHELL`), and bare
+    /// `ah branch` parses to no subcommand at all.
+    #[test]
+    fn branch_enter_command_is_optional_and_bare_branch_parses() {
+        let log = test_log("branch-enter-command-optional");
+        let _failure_log = FailureLog(&log);
+
+        let (_, bare) = parse_branch(&["ah", "branch"]).expect("bare `ah branch` must parse");
+        append_test_log(&log, format!("bare={:?}", bare.command));
+        assert!(
+            bare.command.is_none(),
+            "bare `ah branch` must have no subcommand; log={}",
+            log.display()
+        );
+        assert!(
+            bare.runs_a_command(),
+            "bare `ah branch` hands the terminal to a shell, so it must log to a file; log={}",
+            log.display()
+        );
+
+        let (_, entered) = parse_branch(&["ah", "branch", "enter", "b"]).expect("`enter b` parses");
+        match entered.command.as_ref().expect("a subcommand") {
+            RestBranchCommands::Enter(args) => {
+                assert_eq!(args.branch, "b");
+                assert!(
+                    args.command.is_empty(),
+                    "no CMD means the default shell; log={}",
+                    log.display()
+                );
+            }
+            other => panic!("expected `enter`, got {other:?}"),
+        }
+
+        // A subcommand that does not hand over the terminal keeps logging to the
+        // terminal.
+        let (_, listed) = parse_branch(&["ah", "branch", "list"]).expect("`list` parses");
+        assert!(!listed.runs_a_command(), "log={}", log.display());
+    }
+
+    /// The name rules exist so a recorded name is always reachable: an
+    /// id-shaped name could never be resolved (ids match first), and a name with
+    /// whitespace could not be typed or printed without quoting.
+    #[test]
+    fn branch_exec_names_are_validated() {
+        let log = test_log("branch-exec-names-are-validated");
+        let _failure_log = FailureLog(&log);
+
+        for good in [
+            "task-42",
+            "my-feature",
+            "a",
+            &"x".repeat(MAX_BRANCH_NAME_LEN),
+        ] {
+            validate_branch_name(good).unwrap_or_else(|error| {
+                panic!("`{good}` must be valid: {error}; log={}", log.display())
+            });
+        }
+
+        let cases = [
+            ("", "empty"),
+            ("has space", "single word"),
+            ("tab\there", "single word"),
+            (
+                "branch-00000000-0000-4000-8000-000000000000",
+                "shape of a branch id",
+            ),
+            (&"x".repeat(MAX_BRANCH_NAME_LEN + 1), "the limit is"),
+        ];
+        for (bad, expected) in cases {
+            let error = validate_branch_name(bad)
+                .expect_err(&format!("`{bad}` must be refused"))
+                .to_string();
+            append_test_log(&log, format!("{bad:?} -> {error}"));
+            assert!(
+                error.contains(expected),
+                "the refusal must explain the rule ({expected}), got {error}; log={}",
+                log.display()
+            );
+        }
+
+        // The id shape is exactly what `ah` mints, not anything starting with
+        // `branch-`: a name like `branch-of-my-own` stays usable.
+        assert!(looks_like_branch_id(
+            "branch-00000000-0000-4000-8000-000000000000"
+        ));
+        assert!(!looks_like_branch_id("branch-of-my-own"));
+        validate_branch_name("branch-of-my-own").expect("a non-uuid `branch-` name is fine");
+    }
+
+    fn workspace(branch_id: &str, name: Option<&str>) -> BranchWorkspace {
+        BranchWorkspace {
+            branch_id: branch_id.to_string(),
+            name: name.map(str::to_string),
+            exec_path: "/tmp/ah-zfs-clones/clone/repo".to_string(),
+            source_path: "/srv/repo".to_string(),
+            provider: "zfs".to_string(),
+            working_copy: "cow-overlay".to_string(),
+            cleanup_token: Some("zfs:ah_1_2".to_string()),
+            task_branch: None,
+            created_at: "2026-09-30T00:00:00Z".to_string(),
+            last_entered_at: None,
+            deleted_at: None,
+        }
+    }
+
+    /// Resolving a name: exactly one live row is the answer, several is an
+    /// ambiguity that names the ids, and a name whose only rows are tombstones
+    /// reports the deletion rather than "unknown" — which is what tells a user
+    /// their branch is gone instead of mistyped.
+    #[test]
+    fn branch_exec_name_resolution_reports_each_case() {
+        let log = test_log("branch-exec-name-resolution");
+        let _failure_log = FailureLog(&log);
+
+        let one = pick_by_name(&[workspace("branch-a", Some("shared"))]).expect("one live row");
+        assert_eq!(one.branch_id, "branch-a", "log={}", log.display());
+
+        let mut first = workspace("branch-a", Some("shared"));
+        let second = workspace("branch-b", Some("shared"));
+        let ambiguous = pick_by_name(&[first.clone(), second])
+            .expect_err("two live rows for one name must be ambiguous");
+        let message = ambiguous.message("shared", None);
+        append_test_log(&log, format!("ambiguous={message}"));
+        assert!(
+            message.contains("branch-a")
+                && message.contains("branch-b")
+                && message.contains("pass a branch id"),
+            "the ambiguity must name the ids and the way out, got {message}; log={}",
+            log.display()
+        );
+
+        first.deleted_at = Some("2026-09-30T12:00:00Z".to_string());
+        let deleted =
+            pick_by_name(&[first]).expect_err("a tombstoned name has no working copy to enter");
+        let message = deleted.message("shared", None);
+        append_test_log(&log, format!("deleted={message}"));
+        assert!(
+            message.contains("was deleted at 2026-09-30T12:00:00Z"),
+            "a deleted branch must say when, got {message}; log={}",
+            log.display()
+        );
+
+        let unknown = pick_by_name(&[]).expect_err("no rows at all is unknown");
+        assert!(
+            unknown.message("nope", None).contains("ah branch list"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// The unknown-branch diagnostic points at the surface that lists handles,
+    /// and adds the remote hint only when a REST target is configured — because
+    /// then `ah branch list` would have shown that server's branches, which is
+    /// the confusion worth heading off.
+    #[test]
+    fn branch_exec_unknown_branch_names_the_listing() {
+        let log = test_log("branch-exec-unknown-names-listing");
+        let _failure_log = FailureLog(&log);
+
+        let local = UnenterableBranch::Unknown { hint_remote: false }.message("b", None);
+        let remote = UnenterableBranch::Unknown { hint_remote: true }.message("b", None);
+        append_test_log(&log, format!("local={local}\nremote={remote}"));
+        assert!(local.contains("no branch 'b'") && local.contains("ah branch list"));
+        assert!(!local.contains("REST"), "log={}", log.display());
+        assert!(
+            remote.contains("REST target") && remote.contains("created on this host"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// Each lifecycle state a branch can be in produces its own diagnostic, in
+    /// the order a user needs: deleted, being deleted, and fully reclaimed are
+    /// three different situations with three different next steps.
+    #[test]
+    fn branch_exec_refuses_branches_by_lifecycle_state() {
+        let log = test_log("branch-exec-refuses-by-lifecycle");
+        let _failure_log = FailureLog(&log);
+
+        let intent = |state: ResourceIntentState| ResourceIntent {
+            id: "intent-1".to_string(),
+            branch_id: "branch-a".to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: "workspace-closure".to_string(),
+            planned_name: "tank/work-ah_branch_branch-a".to_string(),
+            idempotency_token: "zfs-workspace:branch-a".to_string(),
+            state,
+            resource_identity: Some("tank/work-ah_branch_branch-a".to_string()),
+            created_at: "2026-09-30T00:00:00Z".to_string(),
+            last_seen: "2026-09-30T00:00:00Z".to_string(),
+        };
+
+        let mut tombstoned = workspace("branch-a", Some("gone"));
+        tombstoned.deleted_at = Some("2026-09-30T12:00:00Z".to_string());
+        let reason = unenterable_reason(&tombstoned, &[]).expect("a tombstone is unenterable");
+        assert!(reason.message("gone", Some("gone (branch-a)")).contains("was deleted at"));
+
+        let live = workspace("branch-a", Some("live"));
+        let terminating = unenterable_reason(&live, &[intent(ResourceIntentState::Terminating)])
+            .expect("a branch being deleted is unenterable")
+            .message("live", Some("live (branch-a)"));
+        append_test_log(&log, format!("terminating={terminating}"));
+        assert!(
+            terminating.contains("is being deleted")
+                && terminating.contains("tank/work-ah_branch_branch-a")
+                && terminating.contains("ah branch delete"),
+            "log={}",
+            log.display()
+        );
+
+        let reclaimed = unenterable_reason(&live, &[intent(ResourceIntentState::Terminated)])
+            .expect("a fully reclaimed branch is unenterable")
+            .message("live", Some("live (branch-a)"));
+        append_test_log(&log, format!("reclaimed={reclaimed}"));
+        assert!(
+            reclaimed.contains("has been reclaimed") && reclaimed.contains("ah branch show"),
+            "log={}",
+            log.display()
+        );
+
+        // A running resource is not a reason to refuse anything.
+        let mut usable = live.clone();
+        usable.exec_path = std::env::temp_dir().to_string_lossy().to_string();
+        usable.source_path = "/srv/repo".to_string();
+        assert!(
+            unenterable_reason(&usable, &[intent(ResourceIntentState::Running)]).is_none(),
+            "a live branch with a running resource and a real directory must be enterable; log={}",
+            log.display()
+        );
+    }
+
+    /// A working copy that **is** the source path is isolated by interposing on
+    /// processes, so a plain launcher would write into the source: it is refused.
+    /// An in-place branch has the same paths by definition and is allowed.
+    #[test]
+    fn branch_exec_refuses_interposed_view_but_allows_in_place() {
+        let log = test_log("branch-exec-refuses-interposed-view");
+        let _failure_log = FailureLog(&log);
+        let source = std::env::temp_dir().to_string_lossy().to_string();
+
+        let mut interposed = workspace("branch-a", None);
+        interposed.provider = "agentharborfs".to_string();
+        interposed.working_copy = "cow-overlay".to_string();
+        interposed.exec_path = source.clone();
+        interposed.source_path = source.clone();
+        let message = unenterable_reason(&interposed, &[])
+            .expect("an interposing view is unenterable")
+            .message("branch-a", Some("branch-a"));
+        append_test_log(&log, format!("interposed={message}"));
+        assert!(
+            message.contains("process interposition")
+                && message.contains("would modify the source")
+                && message.contains("ah agent start"),
+            "the refusal must explain the hazard and the alternative, got {message}; log={}",
+            log.display()
+        );
+
+        let mut in_place = interposed.clone();
+        in_place.working_copy = "in_place".to_string();
+        assert!(
+            unenterable_reason(&in_place, &[]).is_none(),
+            "an in-place branch legitimately has exec_path == source_path; log={}",
+            log.display()
+        );
+    }
+
+    /// A recorded working copy that is not on disk is refused with a hint about
+    /// what most likely happened, per provider.
+    #[test]
+    fn branch_exec_refuses_missing_working_copy() {
+        let log = test_log("branch-exec-refuses-missing-working-copy");
+        let _failure_log = FailureLog(&log);
+
+        let mut missing = workspace("branch-a", Some("ghost"));
+        missing.exec_path = "/tmp/ah-zfs-clones/definitely-not-here/repo".to_string();
+        let message = unenterable_reason(&missing, &[])
+            .expect("a missing directory is unenterable")
+            .message("ghost", Some("ghost (branch-a)"));
+        append_test_log(&log, format!("missing={message}"));
+        assert!(
+            message.contains("does not exist") && message.contains("clone is not mounted"),
+            "log={}",
+            log.display()
+        );
+
+        // Each provider gets the hint that fits it.
+        assert!(missing_working_copy_hint("git").contains("worktree"));
+        assert!(missing_working_copy_hint("agentharborfs").contains("mount"));
+    }
+
+    /// An unmounted ZFS clone leaves the recorded path as a real but empty
+    /// directory, so `is_dir()` cannot catch it: the mount state has to be
+    /// checked, or the command would run unisolated and report success.
+    #[cfg(feature = "zfs")]
+    #[test]
+    fn branch_exec_zfs_guard_requires_mounted_clone() {
+        let log = test_log("branch-exec-zfs-guard");
+        let _failure_log = FailureLog(&log);
+        let exec_path = Path::new("/tmp/ah-zfs-clones/tank-work-abc/repo");
+
+        let mounted = zfs_view_is_mounted(exec_path, "tank/work-abc", |_| {
+            Ok(Some(PathBuf::from("/tmp/ah-zfs-clones/tank-work-abc")))
+        })
+        .expect("lookup");
+        assert!(mounted, "log={}", log.display());
+
+        let unmounted =
+            zfs_view_is_mounted(exec_path, "tank/work-abc", |_| Ok(None)).expect("lookup");
+        assert!(
+            !unmounted,
+            "an unmounted clone is not a usable view; log={}",
+            log.display()
+        );
+
+        // Mounted, but somewhere else: the recorded path is then a bare
+        // directory that happens to exist.
+        let elsewhere = zfs_view_is_mounted(exec_path, "tank/work-abc", |_| {
+            Ok(Some(PathBuf::from("/mnt/elsewhere")))
+        })
+        .expect("lookup");
+        assert!(!elsewhere, "log={}", log.display());
+    }
+
+    /// A branch the resource ledger owns but for which no working copy was ever
+    /// recorded is a distinct case, and the diagnostic lists what it owns so the
+    /// id becomes actionable instead of just unusable.
+    #[test]
+    fn branch_exec_refuses_unrecorded_ledger_branch() {
+        let log = test_log("branch-exec-refuses-unrecorded");
+        let _failure_log = FailureLog(&log);
+        let resources = vec![ResourceIntent {
+            id: "intent-1".to_string(),
+            branch_id: "branch-legacy".to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: "workspace-closure".to_string(),
+            planned_name: "tank/work-ah_branch_branch-legacy".to_string(),
+            idempotency_token: "zfs-workspace:branch-legacy".to_string(),
+            state: ResourceIntentState::Running,
+            resource_identity: Some("tank/work-ah_branch_branch-legacy".to_string()),
+            created_at: "2026-09-30T00:00:00Z".to_string(),
+            last_seen: "2026-09-30T00:00:00Z".to_string(),
+        }];
+        let message = UnenterableBranch::Unrecorded { resources }.message("branch-legacy", None);
+        append_test_log(&log, format!("unrecorded={message}"));
+        assert!(
+            message.contains("no recorded working copy")
+                && message.contains("tank/work-ah_branch_branch-legacy")
+                && message.contains("ah branch delete branch-legacy"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// Resolution tries ids before names, so a branch can always be addressed
+    /// unambiguously — the property [`validate_branch_name`] protects by refusing
+    /// id-shaped names.
+    #[tokio::test]
+    async fn branch_exec_resolves_id_before_name() {
+        let log = test_log("branch-exec-resolves-id-before-name");
+        let _failure_log = FailureLog(&log);
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let catalog = BranchWorkspaceStore::new(db.pool());
+        let intents = ResourceIntentStore::new(db.pool());
+        let temp = tempfile::TempDir::new().expect("temp working copy");
+        let exec_path = temp.path().to_string_lossy().to_string();
+
+        // Two branches: one whose ID is `collide`, one whose NAME is `collide`.
+        // (Only a hand-written row could look like this — `validate_branch_name`
+        // refuses id-shaped names — which is exactly why the precedence is
+        // pinned here rather than left to whichever lookup runs first.)
+        for (id, name) in [("collide", None), ("branch-other", Some("collide"))] {
+            catalog
+                .record(&NewBranchWorkspace {
+                    branch_id: id,
+                    name,
+                    exec_path: &exec_path,
+                    source_path: "/srv/repo",
+                    provider: "git",
+                    working_copy: "worktree",
+                    cleanup_token: None,
+                    task_branch: None,
+                })
+                .await
+                .expect("record");
+        }
+
+        let resolved = resolve_enterable_branch(&catalog, &intents, "collide", false)
+            .await
+            .expect("`collide` must resolve");
+        append_test_log(&log, format!("resolved={}", resolved.workspace.branch_id));
+        assert_eq!(
+            resolved.workspace.branch_id,
+            "collide",
+            "an id must win over a name; log={}",
+            log.display()
+        );
+        assert!(
+            !resolved.has_ledger_row,
+            "a git branch owns no ledger resources; log={}",
+            log.display()
+        );
+
+        // And the name still resolves to the other branch.
+        let by_name = resolve_enterable_branch(&catalog, &intents, "branch-other", false)
+            .await
+            .expect("the other branch must resolve by id");
+        assert_eq!(by_name.workspace.name.as_deref(), Some("collide"));
+    }
+
+    /// A branch neither the catalog nor the ledger knows fails naming the
+    /// listing; a branch only the ledger knows fails as *unrecorded*. Both go
+    /// through the real resolver against a real database.
+    #[tokio::test]
+    async fn branch_exec_unknown_and_unrecorded_branches_are_distinguished() {
+        let log = test_log("branch-exec-unknown-vs-unrecorded");
+        let _failure_log = FailureLog(&log);
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let catalog = BranchWorkspaceStore::new(db.pool());
+        let intents = ResourceIntentStore::new(db.pool());
+
+        let unknown = resolve_enterable_branch(&catalog, &intents, "nothing-here", false)
+            .await
+            .expect_err("an unknown handle must fail")
+            .to_string();
+        append_test_log(&log, format!("unknown={unknown}"));
+        assert!(
+            unknown.contains("no branch 'nothing-here'") && unknown.contains("ah branch list"),
+            "log={}",
+            log.display()
+        );
+
+        // A ledger branch with no locator.
+        intents.ensure_branch("branch-legacy").await.expect("commit the ownership root");
+        let unrecorded = resolve_enterable_branch(&catalog, &intents, "branch-legacy", false)
+            .await
+            .expect_err("a branch with no locator cannot be entered")
+            .to_string();
+        append_test_log(&log, format!("unrecorded={unrecorded}"));
+        assert!(
+            unrecorded.contains("no recorded working copy"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// Bumping a branch's activity clock never invents a branch: a heartbeat that
+    /// could insert one would create an ownership root with no resources, which
+    /// the abandonment listing would then report forever.
+    #[tokio::test]
+    async fn branch_exec_touching_activity_never_creates_a_branch() {
+        let log = test_log("branch-exec-touch-activity");
+        let _failure_log = FailureLog(&log);
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let intents = ResourceIntentStore::new(db.pool());
+
+        assert!(
+            !intents.touch_branch_activity("branch-absent").await.expect("touch absent"),
+            "log={}",
+            log.display()
+        );
+        assert!(
+            !intents.branch_exists("branch-absent").await.expect("exists"),
+            "touching activity must not create the branch; log={}",
+            log.display()
+        );
+
+        intents.ensure_branch("branch-present").await.expect("commit root");
+        let before = intents.branch_last_seen("branch-present").await.expect("read").expect("row");
+        assert!(intents.touch_branch_activity("branch-present").await.expect("touch present"));
+        let after = intents.branch_last_seen("branch-present").await.expect("read").expect("row");
+        append_test_log(&log, format!("before={before} after={after}"));
+        assert!(
+            after > before,
+            "the activity clock must move forward: {before} -> {after}; log={}",
             log.display()
         );
     }

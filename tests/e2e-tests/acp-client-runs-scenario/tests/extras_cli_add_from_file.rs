@@ -10,7 +10,7 @@
 //! integration-tested add-from-file → live-session path the flagship exercises.
 //!
 //! Where the flagship SEEDS the Extra by writing the store tree
-//! (`$AH_HOME/extras/<name>/`) and the user-scope `[extras] default` config
+//! (`$AH_HOME/extensions/<name>/`) and the user-scope `[extras] default` config
 //! DIRECTLY from the test, this e2e drives the **real `ah extras add <name>
 //! --from <src_dir>`** binary (the EX5a CLI over the shared `ah_extras::manage`
 //! service) to do BOTH: land the store tree AND append `<name>` to `[extras]
@@ -26,7 +26,7 @@
 //!    env `FIGMA_API_KEY`).
 //! 2. The **real `ah extras add <name> --from <src_dir>`** CLI is driven as a
 //!    subprocess (same binary-resolution + env as the launch). Asserted: it
-//!    materialized the store tree at `$AH_HOME/extras/<name>/extra.toml` (+ the
+//!    materialized the store tree at `$AH_HOME/extensions/<name>/extra.toml` (+ the
 //!    skill payload) AND appended `<name>` to the user-scope `[extras] default`
 //!    in `$AH_HOME/config.toml`.
 //! 3. The `figma-pat` secret is sealed into the test vault.
@@ -585,8 +585,9 @@ async fn run_cell(
     // ==================================================================
     drive_ah_extras_add(ah_bin, &ah_home, root.path(), &src_dir).await?;
 
-    // Assert the CLI landed the store tree at $AH_HOME/extras/<name>/.
-    let stored = ah_home.join("extras").join(EXTRA_NAME);
+    // Assert the CLI landed the store tree at the canonical
+    // $AH_HOME/extensions/<name>/ (`extras/` is the legacy read fallback).
+    let stored = ah_home.join("extensions").join(EXTRA_NAME);
     if !stored.join("extra.toml").is_file() {
         bail!(
             "{:?}: `ah extras add --from` did not land the store tree; expected {}",

@@ -1281,16 +1281,19 @@ impl<'r> AutostartEngine<'r> {
         }
     }
 
-    /// The explanation printed when lingering is off, with the command the user
-    /// may choose to run. Agent Harbor never runs it: enabling lingering is a
-    /// system-level policy change.
+    /// The explanation printed when lingering is off, with the command a system
+    /// administrator may choose to run. Agent Harbor never runs it: enabling
+    /// lingering is a system-level policy change. The text deliberately names
+    /// no elevation wrapper: resident-mode output must not even suggest
+    /// elevation (fleet_connect_m4's never-elevate guard).
     pub fn linger_explanation(&self) -> String {
         format!(
             "User lingering is disabled, so Agent Harbor starts when you log in rather \
              than when the computer boots, and stops when you log out. To start it at \
-             boot instead, run this yourself — it is a system-level policy change, so \
-             Agent Harbor will not run it for you:\n    \
-             sudo loginctl enable-linger {}",
+             boot instead, ask your system administrator to enable lingering for your \
+             user — it is a system-level policy change, so Agent Harbor will not make \
+             it for you:\n    \
+             loginctl enable-linger {}",
             self.uid
         )
     }

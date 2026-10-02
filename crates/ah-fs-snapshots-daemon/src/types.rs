@@ -536,6 +536,55 @@ impl AgentHarborFsFuseState {
 // Constructors for SSZ union variants (convert String to Vec<u8>)
 #[allow(dead_code)]
 impl Request {
+    /// Stable, payload-free name of this request's selector.
+    ///
+    /// Cost logging on both sides of the daemon boundary needs to say *which*
+    /// operation a duration belongs to without formatting the payload (which
+    /// carries dataset names, identities, and launch arguments) into every
+    /// line.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ping(..) => "Ping",
+            Self::ListZfsSnapshots(..) => "ListZfsSnapshots",
+            Self::CloneZfs(..) => "CloneZfs",
+            Self::SnapshotZfs(..) => "SnapshotZfs",
+            Self::DeleteZfs(..) => "DeleteZfs",
+            Self::CloneBtrfs(..) => "CloneBtrfs",
+            Self::SnapshotBtrfs(..) => "SnapshotBtrfs",
+            Self::DeleteBtrfs(..) => "DeleteBtrfs",
+            Self::MountAgentHarborFsFuse(..) => "MountAgentHarborFsFuse",
+            Self::UnmountAgentHarborFsFuse(..) => "UnmountAgentHarborFsFuse",
+            Self::StatusAgentHarborFsFuse(..) => "StatusAgentHarborFsFuse",
+            Self::MountAgentHarborFsInterpose(..) => "MountAgentHarborFsInterpose",
+            Self::UnmountAgentHarborFsInterpose(..) => "UnmountAgentHarborFsInterpose",
+            Self::StatusAgentHarborFsInterpose(..) => "StatusAgentHarborFsInterpose",
+            Self::MountAgentHarborFsInterposeWithHints(..) => {
+                "MountAgentHarborFsInterposeWithHints"
+            }
+            Self::LaunchAgentHarborFsSandbox(..) => "LaunchAgentHarborFsSandbox",
+            Self::SetMountpointZfs(..) => "SetMountpointZfs",
+            Self::UnmountZfs(..) => "UnmountZfs",
+            Self::QgroupShowBtrfs(..) => "QgroupShowBtrfs",
+            Self::ZfsListSnapshot(..) => "ZfsListSnapshot",
+            Self::RegisterDecisionToken(..) => "RegisterDecisionToken",
+            Self::RunElevated(..) => "RunElevated",
+            Self::ResetFskit(..) => "ResetFskit",
+            Self::ValidateZfsDataset(..) => "ValidateZfsDataset",
+            Self::RecoverAgentHarborFsWedge(..) => "RecoverAgentHarborFsWedge",
+            Self::SnapshotZfsOwned(..) => "SnapshotZfsOwned",
+            Self::CloneZfsOwned(..) => "CloneZfsOwned",
+            Self::DeleteZfsOwned(..) => "DeleteZfsOwned",
+            Self::UnmountZfsOwned(..) => "UnmountZfsOwned",
+            Self::ValidateZfsOwnedProtocol(..) => "ValidateZfsOwnedProtocol",
+            Self::CreateZfsOwned(..) => "CreateZfsOwned",
+            Self::ValidateZfsOwnedCreateProtocol(..) => "ValidateZfsOwnedCreateProtocol",
+            Self::RenewZfsLease(..) => "RenewZfsLease",
+            Self::DeleteZfsExact(..) => "DeleteZfsExact",
+            Self::UnmountZfsExact(..) => "UnmountZfsExact",
+            Self::ConfirmZfsAbsentExact(..) => "ConfirmZfsAbsentExact",
+        }
+    }
+
     pub fn ping() -> Self {
         Self::Ping(vec![])
     }

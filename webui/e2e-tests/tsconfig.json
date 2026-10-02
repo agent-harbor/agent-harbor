@@ -18,6 +18,7 @@
   },
   "include": [
     "tests/**/*",
+    "cred-harness/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
     "*.spec.ts",

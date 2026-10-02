@@ -24,6 +24,7 @@ callers can plain ``import`` it.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -597,6 +598,13 @@ AMP_CACHE_FILENAME = "amp-releases.json"
 AMP_NIX_LIST_KEY = "amp"
 AMP_NIX_DEFAULT_KEY = "amp-default"
 AMP_NIX_SHA_KEY = "amp-sources"
+
+# AntiGravity CLI (`agy`): a nix-only agent whose window is maintained by hand
+# (no release-feed discovery, so update-agent-versions.py has no apply arm for
+# it). Its pins are still pins, and still have to sit inside its window — see
+# channel_stale_pins in update-agent-versions.py.
+AGY_NIX_LIST_KEY = "agy"
+AGY_NIX_DEFAULT_KEY = "agy-default"
 # The cadence-cap policy name (see the block comment above). Kept as a named
 # constant so the discover/update scripts and docs reference one string.
 AMP_WINDOW_CADENCE = "latest-per-day"
@@ -818,6 +826,22 @@ RETRY_STATUSES = frozenset({403, 429, 500, 502, 503, 504})
 RETRY_ATTEMPTS = 4
 RETRY_BACKOFF_SECONDS = 3
 
+# A response that dies PART WAY THROUGH THE BODY is not something the status
+# check above can see: the headers arrived fine and the connection dropped
+# afterwards, while ``json.load`` was still reading.  urllib surfaces that as
+# ``http.client.IncompleteRead`` (Content-Length not satisfied) or as a reset /
+# timeout on the socket, and NONE of those are ``URLError`` subclasses, so they
+# used to escape the retry loop and fail the run outright.  openai/codex's
+# release feed is ~29 MB and did exactly this twice in four local runs of the
+# daily job; a plain re-run succeeded both times, which is the definition of
+# the transient failure this loop exists to absorb.
+RETRY_READ_ERRORS = (
+    http.client.IncompleteRead,
+    http.client.RemoteDisconnected,
+    ConnectionResetError,
+    TimeoutError,
+)
+
 
 def urlopen_json_with_retry(
     url: str,
@@ -830,7 +854,8 @@ def urlopen_json_with_retry(
     GET ``url`` and decode the JSON body, retrying transient HTTP failures.
 
     ``sleep`` is injectable so tests can exercise the backoff without waiting.
-    Non-retryable statuses (notably 404) propagate to the caller unchanged.
+    Non-retryable statuses (notably 404) propagate to the caller unchanged, as
+    does a body that parses as invalid JSON — that is a real answer, not a blip.
     """
     pause = sleep if sleep is not None else time.sleep
     last: Exception | None = None
@@ -844,6 +869,9 @@ def urlopen_json_with_retry(
                 raise
             last = exc
         except urllib.error.URLError as exc:
+            last = exc
+        except RETRY_READ_ERRORS as exc:
+            # The body was truncated or the socket dropped mid-read; re-request.
             last = exc
         if attempt + 1 < attempts:
             pause(RETRY_BACKOFF_SECONDS * (attempt + 1))

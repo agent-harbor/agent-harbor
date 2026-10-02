@@ -104,7 +104,7 @@ fn verify_macos_model_b_decision_recorded() {
         &overview,
         &[
             "Live retarget of a _user-launched_ editor requires a per-process FS-view mechanism that macOS does not expose",
-            "This [M36 decision record](Editor-Support.milestones.org) drops the chroot-wrapper sandbox launcher",
+            "This [M36 decision record](../../milestones/Editor-Support/Editor-Support.milestones.org) drops the chroot-wrapper sandbox launcher",
             "macOS has no equivalent, hence Model A only",
             "Linux and Windows have per-process retarget primitives for Model B; macOS does not",
         ],
@@ -133,7 +133,7 @@ fn verify_macos_model_b_decision_recorded() {
                 "macOS does not support Model B",
                 "live in-window retarget",
                 "M36 decision record",
-                "](Editor-Support.milestones.org)",
+                "](../../milestones/Editor-Support/Editor-Support.milestones.org)",
                 platform_guard,
             ],
         );

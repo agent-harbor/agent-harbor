@@ -13,13 +13,20 @@
 pub mod claude;
 pub mod config;
 pub mod crypto;
+pub mod email_link;
 pub mod error;
 pub mod health;
+pub mod kind;
+pub mod lineage;
+pub mod login_driver;
+pub mod profile_safe;
 pub mod references;
+pub mod refresh;
 pub mod registry;
 pub mod rotation;
 pub mod selection;
 pub mod storage;
+pub mod two_factor;
 pub mod types;
 pub mod validation;
 
@@ -29,17 +36,44 @@ pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
     encrypt_credential_data, generate_salt, rotate_account_key,
 };
+pub use email_link::{
+    EmailLinkAuditEvent, EmailLinkAuditSink, EmailLinkAuthenticator, EmailLinkError,
+    InboundAddress, InboundEmail, InboundEmailSource, PendingLinkRequest, PendingLinkStore,
+    RecordingEmailLinkAudit, RecordingInboundSource, ResolvedLink,
+};
 pub use error::{Error, Result};
 pub use health::{
     AccountHealthResult, ClaudeProbeConfig, HealthCheckOptions, HealthCheckSummary,
     ProviderProbeConfig, check_account_health, check_health_status, get_verify_interval,
     should_verify_on_start,
 };
+pub use kind::{CredentialKind, CredentialScope, ExecutorId};
+pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_home};
+pub use login_driver::{
+    CapturedCredential, ChallengeHook, ClaudeSetupTokenAdapter, DeferredChallengeHook,
+    HttpLoginTransport, LoginAdapter, LoginChallenge, LoginPageContract, LoginTransport,
+    PageDocument, capture_setup_token, login_and_store, read_shared_setup_token, relogin_recover,
+    setup_token_credential_json, setup_token_projection, shared_setup_token_path,
+    store_shared_setup_token,
+};
+pub use profile_safe::{ProfileIssue, ProfileSafetyReport, inspect_home, repair_home};
 pub use references::{AccountCredentialReference, CredentialReferenceError};
+pub use refresh::{
+    AlternatePool, BackoffPolicy, CredentialSwitchStrategy, CredentialSwitchingCapability,
+    FileNotificationSink, HotSwapServe, LineageObservation, LineageState, Notification,
+    NotificationSink, RecordingNotificationSink, RecoveryAction, RefreshOrchestrator,
+    RefreshUrgency, RefresherRole, RotationPolicy, ServingCredential, WarmAlternate,
+    compute_refresh_urgency, hot_swap_to_alternate, lineage_credential_path, serving_token_path,
+};
 pub use registry::AccountRegistry;
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
     AccountAssignment, AccountCandidate, PolicyWeights, score_account, select_assignments,
+};
+pub use two_factor::{
+    AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
+    LoginRequestSink, RecordingLoginRequestSink, VaultFactorAuthenticator, VaultTwoFactorStore,
+    registry_with_vault_factor,
 };
 pub use types::{
     Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,

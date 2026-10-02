@@ -1,5 +1,14 @@
 # RunningAgent (SC32)
 
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Core RunningAgent Trait & Remote Adapter: `✓` ([`crates/ah-running-agent`](../crates/ah-running-agent))
+- Subprocess Agents (`AcpRunningAgent`, `PtyRunningAgent`): `✓` ([`crates/ah-agents`](../crates/ah-agents))
+- REST Handlers & Adapters: `✓` ([`crates/ah-rest-server`](../crates/ah-rest-server))
+
+---
+
 The `RunningAgent` trait is a single Rust async surface that abstracts
 the three concrete agent execution backends used across Agent Harbor:
 
@@ -267,17 +276,15 @@ The cycle constraint is the reason the trait + Remote impl live in
 `ah-agents` would make every crate that depends on `ah-core` also
 indirectly depend on every agent backend.
 
-## Status
+## Implementation
 
-| Component                           | Lands in | State                                                                   |
-| ----------------------------------- | -------- | ----------------------------------------------------------------------- |
-| Trait + types + Mock                | commit 1 | ✅                                                                      |
-| AcpRunningAgent                     | commit 2 | ✅ (AcpRequest passthrough pending acp_session::send_raw)               |
-| PtyRunningAgent                     | commit 3 | ✅ (set_model / respond_to_permission pending matcher macros)           |
-| RemoteRunningAgent + REST endpoints | commit 4 | ✅ (server-side dispatch into a Box<dyn RunningAgent> registry pending) |
-| AcpBridgeRunningAgent adapter       | commit 5 | ✅ (additive; full AcpBridge swap pending)                              |
-| Docs                                | commit 6 | ✅                                                                      |
+- [`crates/ah-running-agent`](../crates/ah-running-agent): Authoritative `RunningAgent` trait, event replay cursors, idempotency tracking, `MockRunningAgent`, and `RemoteRunningAgent`.
+- [`crates/ah-agents`](../crates/ah-agents): `AcpRunningAgent` and `PtyRunningAgent` backend adapters.
+- [`crates/ah-rest-server`](../crates/ah-rest-server): REST server handlers and `AcpBridgeRunningAgent` adapter.
 
-The remaining migrations (TUI submit, AcpBridge internal swap,
-`ah <agent> --sandbox`) are tracked as follow-ups so this work lands
-without churning the broader server graph.
+## Key Integration Tests
+
+- [`crates/ah-running-agent/tests/session_lifecycle_events.rs`](../crates/ah-running-agent/tests/session_lifecycle_events.rs): Verifies sequence-numbered, replayable event streaming subscriptions.
+- [`crates/ah-running-agent/tests/cross_agent_messaging.rs`](../crates/ah-running-agent/tests/cross_agent_messaging.rs): Validates multi-agent input routing and response deliveries.
+- [`crates/ah-running-agent/tests/login_required_park_release.rs`](../crates/ah-running-agent/tests/login_required_park_release.rs): Tests session parking and resumption during interactive authentication prompts.
+- [`crates/ah-agents/tests/sandbox_integration_tests.rs`](../crates/ah-agents/tests/sandbox_integration_tests.rs): Tests running agent execution under sandboxed conditions.

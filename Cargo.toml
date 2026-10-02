@@ -79,6 +79,7 @@ members = [
   "crates/ah-container-runtime",
   "crates/ah-core",
   # Credentials management
+  "crates/ah-cred-test-server",
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
   # Shared schema-migration runner (normalized-SQL checksums, forward-only
@@ -153,6 +154,10 @@ members = [
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
+  # TPWI M16: the MCP egress model. Every outbound third-party JSON-RPC frame is
+  # an egress sink, the task+workspace taint high-water mark, and the
+  # irreversible relay-boundary shielding scan.
+  "crates/ah-mcp-egress",
   # One-shot hosted database migrator and credential-file preflight. The
   # executable owns privileged credentials; serving binaries cannot link a
   # migration URL into their prepared-serving parameter type.
@@ -435,6 +440,7 @@ ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-m15-substrate = { path = "./crates/ah-m15-substrate" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-manager-agent = { path = "./crates/ah-manager-agent" }
+ah-mcp-egress = { path = "./crates/ah-mcp-egress" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-ah = { path = "./crates/ah-mux-ah" }
@@ -645,6 +651,7 @@ tempfile = "3.0"
 thiserror = "1.0"
 tokio = { version = "1.47", features = ["full"] }
 toml = "0.8"
+toml_edit = "0.20"
 tracing = "0.1"
 tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

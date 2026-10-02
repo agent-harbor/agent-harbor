@@ -27,6 +27,11 @@
 //!
 //! [`Notification-Routing.md`]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Notification-Routing.md
 
+pub mod agent_admission;
+pub mod agent_event;
+pub mod agent_event_queue;
+pub mod agent_session_producers;
+pub mod agent_session_records;
 pub mod builtin;
 pub mod handlers;
 pub mod model;
@@ -40,6 +45,23 @@ pub mod sinks;
 pub mod state_machine;
 pub mod store;
 
+pub use agent_admission::{AdmissionAllowlist, AdmissionClass, AdmissionError};
+pub use agent_event::{
+    EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
+};
+pub use agent_event_queue::{AgentEventQueue, QueueError, RETRACTION_SOURCE, Retraction};
+pub use agent_session_producers::{
+    AgentSessionProgress, DEFAULT_SLOW_THRESHOLD, FinishedRun, ResolvedSlowThreshold, RunStep,
+    RunTally, SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
+    ThresholdSource, WorkerVerdict, finished_summary, human_duration, register_m3_producers,
+    report_command, resolve_slow_threshold, session_finished_kind, session_slow_kind, slow_summary,
+    spawn_announcement,
+};
+pub use agent_session_records::{
+    AgentSessionRecords, ResolvedAgentSession, SessionLifecycle, SessionRecordError,
+    SqliteAgentSessionRecords, lifecycle_of_status,
+};
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
 pub use handlers::{
     CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
@@ -52,7 +74,7 @@ pub use model::{
     NotificationPayload, NotificationRecipient, NotificationRoute, NotificationRoutePatch,
     NotificationSource, NotificationState, OwnerId, OwnerScope, PresenceStateMatcher,
     RecipientMatcher, ResponsePayload, RouteId, SinkCapabilities, SinkKind, SourcePatternMatcher,
-    TimeWindow, Urgency,
+    TimeWindow, Trust, Urgency,
 };
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
@@ -70,18 +92,21 @@ pub use router::{
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::{
-    ActiveSession, CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError,
-    EMAIL_SINK_ID, EmailDispatchError, EmailSendDispatch, EmailSendReceipt, EmailSink,
-    InjectedMessage, MessageRef, OutboundEmailMessage, ProductionChatSessionDispatch,
-    ProductionEmailDispatch, SIGNATURE_HEADER, SMS_SINK_ID, SmsProvider, SmsProviderError,
-    SmsReceipt, SmsSink, TestChatSessionDispatch, TestEmailDispatch, TestSmsProvider,
-    TwilioProvider, WEBHOOK_SINK_ID, WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff,
-    WebhookRetryPolicy, WebhookSink, WebhookSinkConfig, compose_sms_body, compute_signature,
+    AGENT_SESSION_SINK_ID, ActiveSession, AgentSessionDispatch, AgentSessionSink, AttachedMonitor,
+    CHAT_SESSION_SINK_ID, ChatSessionDispatch, ChatSessionSink, DispatchError, EMAIL_SINK_ID,
+    EmailDispatchError, EmailSendDispatch, EmailSendReceipt, EmailSink, InjectedMessage,
+    MessageRef, OutboundEmailMessage, ProductionAgentSessionDispatch,
+    ProductionChatSessionDispatch, ProductionEmailDispatch, SIGNATURE_HEADER, SMS_SINK_ID,
+    SmsProvider, SmsProviderError, SmsReceipt, SmsSink, TestAgentSessionDispatch,
+    TestChatSessionDispatch, TestEmailDispatch, TestSmsProvider, TwilioProvider, WEBHOOK_SINK_ID,
+    WEBUI_INBOX_SINK_ID, WebUiInboxSink, WebhookBackoff, WebhookRetryPolicy, WebhookSink,
+    WebhookSinkConfig, compose_sms_body, compute_signature, event_kind_for,
 };
 pub use state_machine::{
     delivery_transition_allowed, is_terminal_delivery, is_terminal_notification,
     notification_transition_allowed,
 };
 pub use store::{
-    DEFAULT_LIST_LIMIT, ListNotificationsFilters, ListRoutesFilter, NotificationStore, StoreError,
+    DEFAULT_LIST_LIMIT, ListNotificationsFilters, ListRoutesFilter, MIGRATION_0002_SQL,
+    NotificationStore, StoreError,
 };

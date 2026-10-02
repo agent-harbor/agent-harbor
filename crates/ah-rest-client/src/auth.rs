@@ -82,6 +82,12 @@ pub struct AuthConfig {
     /// scoping hint: the server re-verifies it against live team membership
     /// before it scopes anything, so it is never authority on its own.
     pub team_id: Option<String>,
+    /// Cooperative OSS user attribution (Remote-Mode M2). When set, outbound
+    /// requests carry `X-User-Id: <user_id>` so a single-user OSS server can
+    /// attribute created tasks / feedback responses to a named user. This is a
+    /// cooperative identity hint, not a credential; the server only honours it in
+    /// single-user mode. See `specs/Remote-Mode.md` §3.1.
+    pub user_id: Option<String>,
 }
 
 // Manual `Debug` impl: `AuthConfig` composes an [`AuthMethod`] that must
@@ -95,6 +101,7 @@ impl std::fmt::Debug for AuthConfig {
             .field("method", &self.method)
             .field("org_id", &self.org_id)
             .field("team_id", &self.team_id)
+            .field("user_id", &self.user_id)
             .finish()
     }
 }
@@ -106,6 +113,7 @@ impl AuthConfig {
             method: AuthMethod::api_key(token),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     }
 
@@ -115,6 +123,7 @@ impl AuthConfig {
             method: AuthMethod::bearer(token),
             org_id: None,
             team_id: None,
+            user_id: None,
         }
     }
 
@@ -134,6 +143,19 @@ impl AuthConfig {
     /// The active team id, if any — for callers that thread `?team=` onto a URL.
     pub fn team_id(&self) -> Option<&str> {
         self.team_id.as_deref()
+    }
+
+    /// Set the cooperative OSS user-attribution id (Remote-Mode M2). Sent as the
+    /// `X-User-Id` request header so a single-user OSS server attributes created
+    /// tasks / feedback responses to this user.
+    pub fn with_user_id(mut self, user_id: impl Into<String>) -> Self {
+        self.user_id = Some(user_id.into());
+        self
+    }
+
+    /// The cooperative user-attribution id, if any.
+    pub fn user_id(&self) -> Option<&str> {
+        self.user_id.as_deref()
     }
 
     /// Get headers for this authentication configuration
@@ -157,6 +179,16 @@ impl AuthConfig {
             headers.insert(
                 HeaderName::from_static("x-ah-team"),
                 HeaderValue::from_str(team_id)?,
+            );
+        }
+
+        // Add cooperative user-attribution header if specified (Remote-Mode M2).
+        // `X-User-Id` attributes created tasks / feedback responses to this user
+        // on an OSS single-user server.
+        if let Some(user_id) = &self.user_id {
+            headers.insert(
+                HeaderName::from_static("x-user-id"),
+                HeaderValue::from_str(user_id)?,
             );
         }
 

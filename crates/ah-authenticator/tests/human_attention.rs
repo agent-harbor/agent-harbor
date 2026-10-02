@@ -47,6 +47,7 @@ impl FakeBridge {
             kind: body.kind,
             urgency: body.urgency,
             source: body.source.clone(),
+            trust: body.trust,
             payload: body.payload.clone(),
             expect_response: body.expect_response,
             response_schema: body.response_schema.clone(),

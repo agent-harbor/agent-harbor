@@ -40,6 +40,7 @@ use crate::namespaces::NamespaceConfig;
 /// DNS-informed dynamic egress allowlist (EX8b): the in-netns filtering
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
+mod fs_policy;
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
 ///
@@ -111,6 +112,31 @@ fn parse_subordinate_ids(path: &str, username: &str, uid: u32) -> Option<Subordi
         }
     }
     None
+}
+
+/// The POSIX shell exit code for an `execvp` that never ran the program.
+///
+/// `sh` reports **127** when the command was not found and **126** when it was
+/// found but could not be executed (not executable, a bad interpreter, a
+/// directory). Reusing those two numbers means a caller that propagates the
+/// status — `ah branch exec` — is indistinguishable from running the command
+/// under a shell, so scripts that already branch on 126/127 keep working.
+pub fn exit_code_for_exec_failure(error: nix::errno::Errno) -> i32 {
+    match error {
+        nix::errno::Errno::ENOENT | nix::errno::Errno::ENOTDIR => 127,
+        _ => 126,
+    }
+}
+
+/// A one-line human description of how a child ended, for the error that
+/// [`ProcessManager::exec_as_pid1`] returns when the command did not succeed.
+fn describe_child_exit(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("Child process exited with code {code}"),
+        (None, Some(signal)) => format!("Child process terminated by signal {signal}"),
+        (None, None) => format!("Child process ended with status {status:?}"),
+    }
 }
 
 /// Configuration for process execution
@@ -428,15 +454,6 @@ pub struct AgentHarborFsOverlayConfig {
     pub branch_id: Option<String>,
 }
 
-fn path_is_under_tmp(path: &str) -> bool {
-    path == "/tmp" || path.starts_with("/tmp/")
-}
-
-fn agentharborfs_overlay_target_is_under_tmp(config: &ProcessConfig) -> bool {
-    config.agentharborfs_overlay.is_some()
-        && config.working_dir.as_deref().is_some_and(path_is_under_tmp)
-}
-
 impl Default for ProcessConfig {
     fn default() -> Self {
         Self {
@@ -459,6 +476,38 @@ impl Default for ProcessConfig {
     }
 }
 
+/// How much of the private mount tree a mount namespace is asked to build.
+///
+/// The mount namespace serves two genuinely different purposes in this product,
+/// and they need different mount trees:
+///
+/// - [`Sandbox`](Self::Sandbox) is *process isolation*: on top of the
+///   path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
+///   tmpfs, tmpfs masks over the user's credential directories and prohibited
+///   devices, and read-only host identity files. That is what `ah agent sandbox`
+///   means, and every one of those steps exists to keep an untrusted agent away
+///   from something.
+/// - [`PathPreservingViewOnly`](Self::PathPreservingViewOnly) is *path
+///   preservation and nothing else*: make the tree private, put the branch's
+///   working copy at the path the repository normally occupies, run the command.
+///   It is what `ah branch exec` / `ah branch enter` need, because
+///   `specs/Composable-Branch-Agent-Workflow.md` makes the branch (filesystem
+///   isolation) and the sandbox (process isolation) two *composable* layers:
+///   `ah branch exec <BRANCH> -- ah agent sandbox -- …` stacks them. A branch
+///   view that masked `~/.ssh`, hid `/dev/fuse` and replaced `/tmp` would break
+///   the unstacked uses the same spec documents — `git push` from the branch, a
+///   container build, an agent reading its credentials — while protecting
+///   nothing, since the user chose to run their own command in their own branch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MountNamespaceScope {
+    /// The full process-isolation mount tree (the default, unchanged behavior).
+    #[default]
+    Sandbox,
+    /// Only a private mount tree plus the configured binds, so the command sees
+    /// the prepared working copy at the original repository path.
+    PathPreservingViewOnly,
+}
+
 /// Process manager for executing commands in sandboxed environment
 pub struct ProcessManager {
     config: ProcessConfig,
@@ -467,6 +516,8 @@ pub struct ProcessManager {
     namespace_config: Option<NamespaceConfig>,
     /// Filesystem configuration for bind mounts and isolation (applied in child after entering mount namespace)
     filesystem_config: Option<sandbox_fs::FilesystemConfig>,
+    /// How much of the private mount tree to build once a mount namespace exists.
+    mount_namespace_scope: MountNamespaceScope,
 }
 
 impl Default for ProcessManager {
@@ -483,6 +534,7 @@ impl ProcessManager {
             environment_policy: ProcessEnvironmentPolicy::Inherit,
             namespace_config: None,
             filesystem_config: None,
+            mount_namespace_scope: MountNamespaceScope::default(),
         }
     }
 
@@ -493,6 +545,7 @@ impl ProcessManager {
             environment_policy: ProcessEnvironmentPolicy::Inherit,
             namespace_config: None,
             filesystem_config: None,
+            mount_namespace_scope: MountNamespaceScope::default(),
         }
     }
 
@@ -517,6 +570,15 @@ impl ProcessManager {
     /// after entering the mount namespace. This ensures mounts are visible in the new namespace.
     pub fn with_filesystem_config(mut self, config: sandbox_fs::FilesystemConfig) -> Self {
         self.filesystem_config = Some(config);
+        self
+    }
+
+    /// Choose how much of the private mount tree to build. See
+    /// [`MountNamespaceScope`]; the default is the full sandbox tree, so this is
+    /// only needed by a caller that wants path preservation *without* process
+    /// isolation.
+    pub fn with_mount_namespace_scope(mut self, scope: MountNamespaceScope) -> Self {
+        self.mount_namespace_scope = scope;
         self
     }
 
@@ -546,7 +608,28 @@ impl ProcessManager {
     /// 7. Grandchild (PID 1): make root private, mount /proc, exec command
     /// 8. Child: wait for grandchild, exit with grandchild's status
     /// 9. Parent: wait for child
+    ///
+    /// A non-zero exit or a signal death is reported as an error. Use
+    /// [`exec_as_pid1_status`](Self::exec_as_pid1_status) to receive the
+    /// command's own exit status instead.
     pub fn exec_as_pid1(&self) -> Result<()> {
+        let status = self.exec_as_pid1_status()?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(Error::Execution(describe_child_exit(status)))
+    }
+
+    /// [`exec_as_pid1`](Self::exec_as_pid1), but reporting **exactly** how the
+    /// command ended instead of collapsing every non-success into one error.
+    ///
+    /// This is what a transparent launcher needs. `ah branch exec <BRANCH> -- CMD`
+    /// promises to exit with CMD's status
+    /// (`specs/Composable-Branch-Agent-Workflow.md`: "Returns the command's exit
+    /// code"), so the code and the killing signal have to survive the two forks
+    /// this function performs — `sh -c 'exit 7'` is 7, and a SIGTERM death is a
+    /// signal death.
+    pub fn exec_as_pid1_status(&self) -> Result<std::process::ExitStatus> {
         info!(
             "Forking to enter PID namespace and execute as PID 1: {:?}",
             self.config.command
@@ -704,7 +787,7 @@ impl ProcessManager {
                                 let _ = close(child_to_parent_read);
                                 let _ = close(parent_to_child_write);
                                 // Still wait for child to avoid zombie
-                                let _ = self.wait_for_child(child);
+                                let _ = self.wait_for_child_status(child);
                                 return Err(e);
                             }
                         };
@@ -801,7 +884,7 @@ impl ProcessManager {
 
                 // Wait for child to complete
                 info!("Parent process waiting for child PID {}", child);
-                let result = self.wait_for_child(child);
+                let result = self.wait_for_child_status(child);
 
                 // Clean up slirp4netns if it was started
                 if let Some(mut slirp) = slirp_child {
@@ -984,7 +1067,12 @@ impl ProcessManager {
                 // Set environment variables that help tools understand we're in a sandbox.
                 // The "container" variable is a common convention used by systemd, podman,
                 // and other container runtimes to signal a containerized environment.
-                std::env::set_var("container", "agent-harbor-sandbox");
+                // A path-preserving view is NOT a container — the command runs with the
+                // caller's own filesystem, devices and network — so claiming otherwise
+                // would make tools take container code paths they should not.
+                if self.mount_namespace_scope == MountNamespaceScope::Sandbox {
+                    std::env::set_var("container", "agent-harbor-sandbox");
+                }
 
                 // Set standard user identity environment variables.
                 // With devcontainer-like UID mapping, the process will run as the real UID
@@ -1291,7 +1379,10 @@ impl ProcessManager {
                     Ok(_infallible) => unreachable!("execvp returned Ok"),
                     Err(e) => {
                         error!("Failed to execvp {}: {}", program, e);
-                        std::process::exit(1);
+                        // POSIX shell convention, so a caller propagating this
+                        // status distinguishes "no such command" from "found but
+                        // could not be executed" — the same two codes `sh` uses.
+                        std::process::exit(exit_code_for_exec_failure(e));
                     }
                 }
             }
@@ -1641,6 +1732,17 @@ impl ProcessManager {
         })?;
         debug!("Made root mount tree private");
 
+        // A path-preserving view stops here plus the binds: the tree is private,
+        // so the binds cannot escape to the host, and nothing else about the
+        // caller's filesystem is altered. See [`MountNamespaceScope`] for why a
+        // branch view must not be hardened like a sandbox.
+        if self.mount_namespace_scope == MountNamespaceScope::PathPreservingViewOnly {
+            self.setup_filesystem_bind_mounts()?;
+            self.mount_agentharborfs_overlay()?;
+            debug!("Established path-preserving branch view (no sandbox hardening)");
+            return Ok(());
+        }
+
         // Set up filesystem bind mounts BEFORE mounting tmpfs on /tmp.
         // This is critical because many filesystem providers (ZFS, Btrfs, Git) create
         // mounts under /tmp. If we mount tmpfs first, it will shadow those mounts
@@ -1674,55 +1776,26 @@ impl ProcessManager {
         // /tmp tmpfs.
         self.mount_agentharborfs_overlay()?;
 
-        // Mount a fresh tmpfs over /tmp to isolate temporary files from the host.
-        // CRITICAL: Skip this if any sandbox-visible bind mount target is under
-        // /tmp, because the tmpfs would shadow that target. Source paths under
-        // /tmp are safe after the bind mount has been established above.
-        let has_tmp_bind_mounts = self
-            .filesystem_config
-            .as_ref()
-            .map(|fs| fs.bind_mounts.iter().any(|(_, target)| target.starts_with("/tmp/")))
-            .unwrap_or(false);
+        // Decide the write policy up front so invalid inputs abort the launch
+        // before any further mount is made (fail closed).
+        let plan = self.write_plan()?;
 
-        let has_tmp_agentharborfs_target = agentharborfs_overlay_target_is_under_tmp(&self.config);
-
-        let tmp_interpose_preserve = if has_tmp_bind_mounts || has_tmp_agentharborfs_target {
-            None
+        // Mount the private /tmp. The sandbox's own mounts under the host /tmp
+        // (workspace bind, snapshot mounts, AgentHarborFS branch view,
+        // interpose runtime) are carried across it, so a workspace under /tmp
+        // no longer costs the sandbox its private /tmp (agent-harbor#589).
+        if self.private_tmp_enabled() {
+            self.mount_private_tmp_carrying_mounts()?;
         } else {
-            self.preserve_tmp_agentharborfs_interpose_runtime()?
-        };
-
-        if has_tmp_bind_mounts || has_tmp_agentharborfs_target {
-            if has_tmp_agentharborfs_target {
-                debug!(
-                    "Skipping tmpfs mount on /tmp because AgentHarborFS overlay target is under /tmp: {}",
-                    self.config.working_dir.as_deref().unwrap_or("<unset>")
-                );
-            } else {
-                debug!("Skipping tmpfs mount on /tmp because bind mount targets exist under /tmp");
-            }
-        } else {
-            // Normal case: mount tmpfs to isolate /tmp
-            self.mount_isolated_tmp()?;
-            if let Some((rescue, original)) = tmp_interpose_preserve {
-                self.restore_preserved_path_after_tmpfs(&rescue, &original)?;
-            }
-
-            // Override TMPDIR-related environment variables to point to the fresh /tmp.
-            // The inherited TMPDIR (e.g. from nix dev shells) may reference a subdirectory
-            // under /tmp/ that no longer exists after mounting fresh tmpfs. If left stale,
-            // any code using std::env::temp_dir() or TempDir::new() will fail with ENOENT.
-            // See: https://doc.rust-lang.org/std/env/fn.temp_dir.html (uses TMPDIR on Unix)
-            if let Ok(tmpdir) = std::env::var("TMPDIR") {
-                if tmpdir.starts_with("/tmp/") || tmpdir == "/tmp" {
-                    debug!(
-                        "Resetting TMPDIR from '{}' to '/tmp' after mounting isolated tmpfs",
-                        tmpdir
-                    );
-                    std::env::set_var("TMPDIR", "/tmp");
-                }
-            }
+            debug!("Private /tmp disabled (tmpfs_size=0); host /tmp stays visible");
         }
+
+        // Static mode: private /dev/shm, then the ephemeral copy-on-write
+        // overlays. Overlays go BEFORE anything below is hidden: an overlay's
+        // lower layer ignores submounts, so mounting one over an ancestor of a
+        // hidden path afterwards would re-expose that path.
+        self.mount_private_dev_shm(&plan)?;
+        let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
         // empty tmpfs filesystems over them. This prevents processes inside the
@@ -1953,124 +2026,35 @@ impl ProcessManager {
                     warn!("Failed to write init file {}: {}", path, e);
                 }
             }
-        }
-
-        Ok(())
-    }
-
-    /// Preserve an AgentHarborFS interpose runtime under `/tmp` across the isolated
-    /// `/tmp` tmpfs mount.
-    ///
-    /// The interpose daemon exposes a Unix socket from its runtime directory.
-    /// If that directory lives under host `/tmp`, mounting the sandbox's fresh
-    /// `/tmp` would hide the socket from the LD_PRELOAD shim.  Rescue the
-    /// runtime with a recursive bind before `/tmp` is shadowed; the caller
-    /// moves it back to the same path after the tmpfs is mounted.
-    fn preserve_tmp_agentharborfs_interpose_runtime(
-        &self,
-    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
-        let Some(runtime_dir) = self
-            .config
-            .agentharborfs_interpose_runtime_dir
-            .as_deref()
-            .map(std::path::PathBuf::from)
-        else {
-            return Ok(None);
-        };
-
-        if runtime_dir == std::path::Path::new("/tmp") || !runtime_dir.starts_with("/tmp/") {
-            return Ok(None);
-        }
-        if !runtime_dir.exists() {
-            return Err(Error::Execution(format!(
-                "AgentHarborFS interpose runtime directory does not exist: {}",
-                runtime_dir.display()
-            )));
-        }
-
-        let basename = runtime_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("agentharborfs-interpose");
-        let rescue = self
-            .tmp_preserve_rescue_root()?
-            .join(format!(".ah-preserve-{basename}-{}", std::process::id()));
-        if rescue.exists() {
-            std::fs::remove_dir_all(&rescue).map_err(|err| {
-                Error::Execution(format!(
-                    "Failed to clear stale AgentHarborFS interpose preserve dir {}: {}",
-                    rescue.display(),
-                    err
-                ))
-            })?;
-        }
-        std::fs::create_dir_all(&rescue).map_err(|err| {
-            Error::Execution(format!(
-                "Failed to create AgentHarborFS interpose preserve dir {}: {}",
-                rescue.display(),
-                err
-            ))
-        })?;
-
-        mount(
-            Some(runtime_dir.as_path()),
-            rescue.as_path(),
-            None::<&str>,
-            MsFlags::MS_BIND | MsFlags::MS_REC,
-            None::<&str>,
-        )
-        .map_err(|err| {
-            let _ = std::fs::remove_dir_all(&rescue);
-            Error::Execution(format!(
-                "Failed to preserve AgentHarborFS interpose runtime {} before mounting isolated /tmp: {}",
-                runtime_dir.display(),
-                err
-            ))
-        })?;
-
-        Ok(Some((rescue, runtime_dir)))
-    }
-
-    fn tmp_preserve_rescue_root(&self) -> Result<std::path::PathBuf> {
-        for candidate in ["/var/tmp", "/dev/shm", "/run"] {
-            let path = std::path::PathBuf::from(candidate);
-            if path.is_dir() {
-                return Ok(path);
+            // Detach the rescue copies under the private /tmp: they are
+            // recursive binds of the host's `/run` entries, so leaving them
+            // would give the workload a second path to everything under
+            // `/run` — including the session IPC directories hidden below.
+            // The restored binds at the original paths are independent mounts
+            // (the tree is private), so detaching the rescue source is safe.
+            for (rescue, _) in &preserve_binds {
+                if let Err(e) =
+                    nix::mount::umount2(rescue.as_path(), nix::mount::MntFlags::MNT_DETACH)
+                {
+                    warn!(
+                        "Failed to detach preserve rescue {}: {}",
+                        rescue.display(),
+                        e
+                    );
+                } else {
+                    let _ = std::fs::remove_dir(rescue);
+                }
             }
         }
-        Err(Error::Execution(
-            "No usable non-/tmp directory is available to preserve AgentHarborFS interpose runtime"
-                .to_string(),
-        ))
-    }
 
-    fn restore_preserved_path_after_tmpfs(
-        &self,
-        rescue: &std::path::Path,
-        original: &std::path::Path,
-    ) -> Result<()> {
-        std::fs::create_dir_all(original).map_err(|err| {
-            Error::Execution(format!(
-                "Failed to recreate AgentHarborFS interpose runtime mountpoint {} after isolated /tmp: {}",
-                original.display(),
-                err
-            ))
-        })?;
-        mount(
-            Some(rescue),
-            original,
-            None::<&str>,
-            MsFlags::MS_MOVE,
-            None::<&str>,
-        )
-        .map_err(|err| {
-            Error::Execution(format!(
-                "Failed to restore AgentHarborFS interpose runtime {} after isolated /tmp: {}",
-                original.display(),
-                err
-            ))
-        })?;
-        let _ = std::fs::remove_dir(rescue);
+        // Static mode: hide blacklisted paths and the host session IPC
+        // directories (user bus, ssh-agent, ...), then seal the whole tree
+        // read-only and re-open exactly the planned writable areas. Dynamic
+        // mode seals only its configured read-only paths. This must be the
+        // last mount step: anything mounted after sealing would be writable.
+        self.hide_planned_paths(&plan, &mounted_overlays)?;
+        self.apply_sealing(&plan, &mounted_overlays)?;
+
         Ok(())
     }
 
@@ -2086,25 +2070,10 @@ impl ProcessManager {
     /// this call so the source path can be hidden by the tmpfs without making
     /// the sandbox workspace inaccessible.
     fn mount_isolated_tmp(&self) -> Result<()> {
-        use std::path::Path;
-
-        // Get the configured tmpfs size, defaulting to "256m"
+        // The caller (`mount_private_tmp_carrying_mounts`) only gets here when
+        // `private_tmp_enabled()` holds: a non-empty, non-"0" size and an
+        // existing /tmp.
         let tmpfs_size = self.config.tmpfs_size.as_deref().unwrap_or("256m");
-
-        // Check if /tmp isolation is disabled (size = "0" or empty)
-        if tmpfs_size == "0" || tmpfs_size.is_empty() {
-            debug!(
-                "tmpfs_size is '{}', skipping /tmp isolation as requested",
-                tmpfs_size
-            );
-            return Ok(());
-        }
-
-        let tmp_path = Path::new("/tmp");
-        if !tmp_path.exists() {
-            debug!("/tmp does not exist, skipping tmpfs mount");
-            return Ok(());
-        }
 
         // Build mount options with the configured size
         // Format: "size=<SIZE>,mode=1777" where SIZE is like "256m", "1G", etc.
@@ -3113,28 +3082,27 @@ impl ProcessManager {
         Ok(child)
     }
 
-    /// Wait for child process to complete and handle cleanup
-    fn wait_for_child(&self, child_pid: Pid) -> Result<()> {
+    /// Wait for the child and report **exactly** how it ended.
+    ///
+    /// The `ExitStatus` carries the command's own exit code, or the signal that
+    /// killed it, which is what a caller acting as a transparent launcher needs:
+    /// `ah branch exec <BRANCH> -- CMD` promises CMD's status, so
+    /// `sh -c 'exit 7'` must be 7 and a SIGTERM death must be reported as a
+    /// signal death, not flattened to a generic failure.
+    fn wait_for_child_status(&self, child_pid: Pid) -> Result<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt;
+
         info!("Waiting for child process {} to complete", child_pid);
 
         match wait::waitpid(child_pid, None) {
             Ok(wait::WaitStatus::Exited(pid, code)) => {
                 info!("Child process {} exited with code {}", pid, code);
-                if code == 0 {
-                    Ok(())
-                } else {
-                    Err(Error::Execution(format!(
-                        "Child process exited with code {}",
-                        code
-                    )))
-                }
+                Ok(std::process::ExitStatus::from_raw(code << 8))
             }
-            Ok(wait::WaitStatus::Signaled(pid, signal, _)) => {
+            Ok(wait::WaitStatus::Signaled(pid, signal, core_dumped)) => {
                 warn!("Child process {} terminated by signal {:?}", pid, signal);
-                Err(Error::Execution(format!(
-                    "Child process terminated by signal {:?}",
-                    signal
-                )))
+                let raw = signal as i32 | if core_dumped { 0x80 } else { 0 };
+                Ok(std::process::ExitStatus::from_raw(raw))
             }
             Ok(other) => {
                 warn!(
@@ -3215,6 +3183,34 @@ impl ProcessManager {
 
 #[cfg(test)]
 mod tests {
+
+    /// `/etc/subuid` parsing: matches by name or numeric uid, skips comments,
+    /// blank and malformed lines, and picks the first match. The selected
+    /// range decides the sandbox's uid map, so a wrong parse would map the
+    /// workload onto someone else's subordinate range.
+    #[test]
+    fn parse_subordinate_ids_selects_the_callers_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("subuid");
+        std::fs::write(
+            &path,
+            "# comment\n#commented:500000:1\n\nother:100000:65536\nbroken:line\nalice:200000:65536\n1001:300000:1000\nalice:400000:1\n",
+        )
+        .unwrap();
+        let p = path.to_str().unwrap();
+        let by_name = parse_subordinate_ids(p, "alice", 4242).expect("alice by name");
+        assert_eq!((by_name.start, by_name.count), (200000, 65536));
+        let by_uid = parse_subordinate_ids(p, "nobody-here", 1001).expect("uid 1001");
+        assert_eq!((by_uid.start, by_uid.count), (300000, 1000));
+        assert!(parse_subordinate_ids(p, "bob", 7).is_none());
+        // A comment or malformed line never matches, even by its first field.
+        assert!(parse_subordinate_ids(p, "#commented", 7).is_none());
+        assert!(parse_subordinate_ids(p, "broken", 7).is_none());
+        assert!(
+            parse_subordinate_ids(dir.path().join("absent").to_str().unwrap(), "alice", 1)
+                .is_none()
+        );
+    }
     use super::*;
 
     /// Verifies that ProcessManager can be created with default configuration
@@ -3311,14 +3307,20 @@ mod tests {
             resolver_control_fd: None,
         };
 
+        let manager = ProcessManager::with_config(config);
         assert!(
-            !agentharborfs_overlay_target_is_under_tmp(&config),
-            "host-side AgentHarborFS source paths under /tmp are safe after the bind mount is established"
+            manager.private_tmp_enabled(),
+            "a source under /tmp keeps the private /tmp"
+        );
+        assert_eq!(
+            manager.sandbox_mount_targets(),
+            vec![std::path::PathBuf::from("/home/user/repo")],
+            "only the bind target is a sandbox mount; the host-side source under /tmp is not carried"
         );
     }
 
     #[test]
-    fn agentharborfs_target_under_tmp_disables_tmp_isolation() {
+    fn agentharborfs_target_under_tmp_is_carried_across_private_tmp() {
         let config = ProcessConfig {
             command: vec!["echo".to_string(), "test".to_string()],
             working_dir: Some("/tmp/repo".to_string()),
@@ -3341,9 +3343,13 @@ mod tests {
             resolver_control_fd: None,
         };
 
-        assert!(
-            agentharborfs_overlay_target_is_under_tmp(&config),
-            "mounting tmpfs on /tmp would hide a sandbox working directory under /tmp"
+        // agent-harbor#589: a working directory under /tmp no longer disables
+        // the private /tmp; the branch view mounted there is carried across it.
+        let manager = ProcessManager::with_config(config);
+        assert!(manager.private_tmp_enabled());
+        assert_eq!(
+            manager.sandbox_mount_targets(),
+            vec![std::path::PathBuf::from("/tmp/repo")]
         );
     }
 

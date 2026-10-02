@@ -1,4 +1,4 @@
-#+TITLE: Computer Use Automation Milestones (Revised)
+#+TITLE: Computer Use Automation Milestones
 
 * Document
   :PROPERTIES:
@@ -757,7 +757,7 @@
     - [X] Define the macOS managed executor image with the session-creation method selected by M0.c, a dedicated `agent-harbor` account, and pre-granted permissions for the signed Agent Harbor bundle identity. *Defined in =nix/vm-recipes/macos-executor/=, then built and measured on a disposable macOS 26.5/25F71 arm64 tart guest — never on a workstation.* The definition pins the base image by digest, creates the dedicated =agent-harbor= account, records M0.c's off-console create/release method (without executing it — creating a session is Stage B), signs =/opt/agent-harbor/AgentHarbor.app= (=dev.agentharbor.ah=) with an image-local code-signing identity, and writes TCC rows keyed to that identity's *code requirement*. =ah desktop doctor --json= run inside the built image reports =accessibility-permission= = =supported= / =granted= for that identity, with all four AX-gated features supported. *What is pre-granted is Accessibility, and — since M0.c Stage B — Screen Recording is exercised too;* the PostEvent and ListenEvent rows are installed and verifiable in the database but still unexercised. *The earlier reading of =screencapture(1)= here was wrong and is retracted:* that CLI prints =could not create image from display= for *any* failure to obtain a frame, a plain TCC refusal included, so it never meant a display was missing — and it was not. A =--no-graphics= guest has one 1024x768 display (=CGGetActiveDisplayList=, and ScreenCaptureKit enumerates it as an =SCDisplay=); booting with =tart --vnc-experimental= or with a real window changes nothing. Capture needs *attribution to an identity holding the grant AND an Aqua session*: a binary signed with this image's identity, run as a LaunchAgent inside one, writes a real PNG, while the same binary as a system LaunchDaemon gets no callback at all. See M0.c Stage B's Implementation Details.
     - [X] Implement `ah desktop doctor --json` on macOS with the provisional capability schema.
 
-*** Status
+*** Notes: Status
 
     The `current_user` half of macOS support is implemented and verified on an
     unmanaged workstation (macOS 25.5, Apple Silicon): `doctor` reports the
@@ -1149,7 +1149,7 @@
     - [X] Implement the session supervisor that manages the lifecycle of DesktopSession objects on Linux.
     - [X] Verify session creation, state transitions, and identity preservation under Appium restart.
 
-*** Outstanding Extension: Multi-Session Management
+*** Outstanding Tasks: Multi-Session Management
     The session supervisor needs to be extended to support concurrent session management:
     - =ah desktop session new [--name <name>]= — create a new session, return session ID. On Linux, each session spawns a new nested compositor (unlimited). On macOS/Windows, sessions are limited to the number of pre-provisioned =agent-harbor-N= accounts.
     - =ah desktop session list [--json]= — list all active sessions with state and resource usage.

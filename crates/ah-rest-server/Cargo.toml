@@ -67,6 +67,10 @@ ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
+# Credential-Automation M12: the local credentials REST API reuses the M1
+# taxonomy (CredentialKind), the M5 refresh orchestrator/urgency, and the M2
+# login driver (relogin) to serve per-executor health and drive Refresh-now.
+ah-credentials = { workspace = true }
 # Delegated Agent Layer (Phase F.4) session lifecycle.  Used by the
 # F.4 sessions / audit-log REST handlers to drive the terminate path
 # through the SessionManager.
@@ -184,6 +188,12 @@ fs2 = { workspace = true }
 
 # SSE streaming
 futures = { workspace = true }
+
+# Remote-Mode M4: the resident daemon's multi-server tray aggregator subscribes
+# to each connected server's `GET /api/v1/metrics/tokens` SSE stream through this
+# reconnecting client (same client the `ah-rest-client` session-event stream
+# uses).
+eventsource-client = "0.13"
 
 # RFC 2616 / IMF-fixdate parsing for the context-files API's
 # `Last-Modified` and `If-Unmodified-Since` headers.
@@ -316,6 +326,10 @@ ah-cli = { workspace = true }
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
 # so the platform tree-kill is genuinely exercised rather than mocked.
 ah-core = { workspace = true, features = ["test-support"] }
+# Credential-Automation M12: the credentials-API test drives Refresh-now against
+# the M0 hermetic mock credential-provider (login pages + token mint), no browser
+# and no live secrets.
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }

@@ -46,6 +46,12 @@ pub enum WorkspaceCommands {
     /// cleanup token. Used by the daemon's `CleanupWorkspace` RPC and by
     /// any caller that retains a token from `ah branch create --json`.
     Cleanup(WorkspaceCleanupArgs),
+    /// Make a workspace outlive the process that allocated it, without
+    /// releasing it. Used by callers that decide, after the fact, that a
+    /// workspace holds the only copy of some work (`ah review`'s
+    /// `--keep-workspaces` and its teardown refusal).
+    #[command(hide = true)]
+    Preserve(WorkspacePreserveArgs),
     /// Internal owner-liveness worker spawned by production launch paths.
     #[command(hide = true)]
     Heartbeat(WorkspaceHeartbeatArgs),
@@ -95,6 +101,23 @@ pub struct WorkspaceCleanupArgs {
     /// Path the workspace was created at (used as a fallback when the
     /// cleanup-token prefix is unrecognized and the provider has to be
     /// auto-detected from the filesystem).
+    #[arg(long)]
+    pub exec_path: PathBuf,
+}
+
+/// Arguments for `ah agent workspace preserve`.
+///
+/// Deliberately the same two arguments as [`WorkspaceCleanupArgs`]: preserving
+/// and releasing are the two answers to one question about one workspace, and a
+/// caller that holds the token which could destroy it holds everything needed to
+/// keep it instead.
+#[derive(Args, Clone)]
+pub struct WorkspacePreserveArgs {
+    /// Cleanup token returned by `ah branch create --json`.
+    #[arg(long)]
+    pub cleanup_token: String,
+
+    /// Path the workspace was created at.
     #[arg(long)]
     pub exec_path: PathBuf,
 }
@@ -156,6 +179,7 @@ impl WorkspaceArgs {
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
         match self.command {
             WorkspaceCommands::Cleanup(args) => args.run(fs_snapshots).await,
+            WorkspaceCommands::Preserve(args) => args.run().await,
             WorkspaceCommands::Heartbeat(args) => args.run().await,
             WorkspaceCommands::RunOwned(args) => args.run().await,
         }
@@ -239,12 +263,29 @@ impl WorkspaceHeartbeatArgs {
                 if let (Some(cleanup_token), Some(exec_path)) =
                     (self.cleanup_token.clone(), self.exec_path.clone())
                 {
-                    WorkspaceCleanupArgs {
-                        cleanup_token,
-                        exec_path,
+                    // Owner death accelerates a teardown the ledger has already
+                    // authorized. It does not *decide* one: a workspace whose
+                    // intent was promoted to persistent is kept because
+                    // something decided it holds the only copy of some work, and
+                    // this worker is the last thing standing between that
+                    // decision and a `zfs destroy`.
+                    match owner_death_teardown_decision(&self.branch_id).await {
+                        OwnerDeathTeardown::Release => {
+                            WorkspaceCleanupArgs {
+                                cleanup_token,
+                                exec_path,
+                            }
+                            .run(None)
+                            .await?;
+                        }
+                        OwnerDeathTeardown::Preserve { reason } => {
+                            tracing::info!(
+                                branch_id = %self.branch_id,
+                                %reason,
+                                "workspace owner exited; leaving the workspace in place"
+                            );
+                        }
                     }
-                    .run(None)
-                    .await?;
                 }
                 return Ok(());
             }
@@ -301,6 +342,147 @@ impl WorkspaceHeartbeatArgs {
             tokio::time::sleep(interval).await;
         }
     }
+}
+
+/// What the death of a workspace's owner process authorizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnerDeathTeardown {
+    /// The branch's durable intent is session-owned, so the obligation the
+    /// worker was handed is now due: discharge it.
+    Release,
+    /// The workspace must be left in place.
+    Preserve {
+        /// Why, for the worker's log.
+        reason: String,
+    },
+}
+
+/// Decide from durable state alone whether owner death authorizes teardown.
+///
+/// Pure, and keyed on the ledger rather than on anything the dying process
+/// could have told us: the promotion that protects a workspace happens *after*
+/// this worker was spawned and bound to its owner, often seconds before the
+/// owner exits, and the worker cannot be re-argued with. Reading the ledger at
+/// the moment of death is what makes the decision reach it.
+///
+/// A branch with no active intent at all releases, which is the pre-existing
+/// behaviour and is safe: the cleanup it then attempts refuses itself for want
+/// of a matching durable intent.
+pub(crate) fn owner_death_teardown_decision_for(
+    branch_id: &str,
+    intents: &[ResourceIntent],
+) -> OwnerDeathTeardown {
+    use ah_local_db::ResourceIntentState;
+
+    let preserved: Vec<&ResourceIntent> = intents
+        .iter()
+        .filter(|intent| {
+            intent.branch_id == branch_id
+                && intent.provider == LedgerProvider::Zfs
+                // `terminating` is deliberately excluded: deletion has already
+                // been requested there, and a worker that refused to finish it
+                // would strand the closure half-destroyed.
+                && matches!(
+                    intent.state,
+                    ResourceIntentState::Creating | ResourceIntentState::Running
+                )
+                && ah_fs_snapshots::reconciler::zfs_intent_is_persistent(&intent.resource_kind)
+        })
+        .collect();
+    match preserved.as_slice() {
+        [] => OwnerDeathTeardown::Release,
+        [intent, ..] => OwnerDeathTeardown::Preserve {
+            reason: format!(
+                "resource intent {} is {}, which only an explicit removal (`ah branch rm {branch_id}`) may reclaim",
+                intent.id, intent.resource_kind
+            ),
+        },
+    }
+}
+
+/// Read the ledger and apply [`owner_death_teardown_decision_for`].
+///
+/// An unreadable ledger preserves. That is not timidity: destroying a workspace
+/// is irreversible and may take the only copy of someone's work with it, while
+/// keeping one costs disk that the reconciler reclaims on its own schedule once
+/// the ledger is readable again. The cleanup this skips could not have run
+/// anyway — a `zfs:` teardown opens the same ledger to find the intent that
+/// authorizes it, and refuses without one.
+async fn owner_death_teardown_decision(branch_id: &str) -> OwnerDeathTeardown {
+    let db = match crate::agent::branch::open_branch_intent_db().await {
+        Ok(db) => db,
+        Err(error) => {
+            return OwnerDeathTeardown::Preserve {
+                reason: format!("the resource-intent ledger is unreadable ({error:#})"),
+            };
+        }
+    };
+    let store = ResourceIntentStore::new(db.pool());
+    match store.list_for_branch(branch_id).await {
+        Ok(intents) => owner_death_teardown_decision_for(branch_id, &intents),
+        Err(error) => OwnerDeathTeardown::Preserve {
+            reason: format!("this branch's resource intents could not be read ({error})"),
+        },
+    }
+}
+
+impl WorkspacePreserveArgs {
+    async fn run(self) -> anyhow::Result<()> {
+        match preserve_workspace_past_owner(&self.cleanup_token, &self.exec_path).await? {
+            Some(intent) => {
+                tracing::info!(
+                    branch_id = %intent.branch_id,
+                    resource_kind = %intent.resource_kind,
+                    "workspace preserved past its owning process"
+                );
+            }
+            None => tracing::info!(
+                cleanup_token = %self.cleanup_token,
+                "workspace needs no preservation: its lifetime is not bound to a process"
+            ),
+        }
+        Ok(())
+    }
+}
+
+/// Make a workspace survive the exit of the process that allocated it.
+///
+/// This exists because preservation is decided *late*. `ah branch create` has to
+/// choose between a session-owned and a persistent resource intent before it
+/// allocates anything, and a reviewer workspace is session-owned for good
+/// reason — the overwhelmingly common case is that the run collects the work and
+/// the workspace should die with the run. Whether it holds the only copy of
+/// something is only knowable at teardown, by which time a detached
+/// owner-liveness worker is already bound to it and will destroy it the moment
+/// its owner exits. So the decision has to be written somewhere durable that
+/// worker consults, which is the intent's own resource kind.
+///
+/// Returns `Ok(None)` when the workspace's lifetime was never bound to a process
+/// in the first place — an empty token, or a git worktree, neither of which gets
+/// an owner-liveness worker. Callers therefore need not know which provider
+/// allocated the workspace they are keeping.
+pub async fn preserve_workspace_past_owner(
+    cleanup_token: &str,
+    exec_path: &Path,
+) -> anyhow::Result<Option<ResourceIntent>> {
+    // `exec_path` is taken for symmetry with [`WorkspaceCleanupArgs`] — a caller
+    // that can release a workspace can keep it with the same two values — and is
+    // unused here on purpose: preservation is a ledger write, and deriving the
+    // resource from the token alone is what keeps it from depending on a
+    // filesystem probe of a path that may already be unreachable.
+    let _ = exec_path;
+    if !cleanup_token.starts_with("zfs:") {
+        return Ok(None);
+    }
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let store = ResourceIntentStore::new(db.pool());
+    let intent = ah_fs_snapshots::ZfsProvider::new()
+        .promote_workspace_intent_to_persistent(&store, cleanup_token)
+        .await
+        .with_context(|| {
+            format!("failed to preserve the workspace named by cleanup token {cleanup_token}")
+        })?;
+    Ok(Some(intent))
 }
 
 /// Spawn the production heartbeat worker for an exact owner process. Supplying
@@ -2207,6 +2389,81 @@ mod tests {
             self.starts.push(script.to_path_buf());
             Ok(self.output.clone())
         }
+    }
+
+    fn zfs_intent(
+        branch: &str,
+        kind: &str,
+        state: ah_local_db::ResourceIntentState,
+    ) -> ResourceIntent {
+        ResourceIntent {
+            id: format!("intent-{kind}"),
+            branch_id: branch.to_string(),
+            provider: LedgerProvider::Zfs,
+            resource_kind: kind.to_string(),
+            planned_name: format!("rpool/work-ah_branch_{branch}"),
+            idempotency_token: format!("zfs-workspace:{branch}"),
+            state,
+            resource_identity: Some(format!("rpool/work-ah_branch_{branch}")),
+            created_at: "2026-09-29T00:00:00.000Z".to_string(),
+            last_seen: "2026-09-29T00:00:00.000Z".to_string(),
+        }
+    }
+
+    /// The whole defect in one assertion: the owner-liveness worker must read
+    /// the ledger, not assume that owner death is deletion authority.
+    #[test]
+    fn owner_death_preserves_a_promoted_workspace_and_releases_a_session_owned_one() {
+        use ah_local_db::ResourceIntentState::Running;
+
+        assert_eq!(
+            owner_death_teardown_decision_for(
+                "b1",
+                &[zfs_intent("b1", "workspace-closure", Running)]
+            ),
+            OwnerDeathTeardown::Release,
+            "a session-owned workspace must still be torn down when its owner dies"
+        );
+        assert!(matches!(
+            owner_death_teardown_decision_for(
+                "b1",
+                &[zfs_intent("b1", "persistent-workspace-closure", Running)]
+            ),
+            OwnerDeathTeardown::Preserve { .. }
+        ));
+    }
+
+    /// Two boundaries that would silently turn preservation into a leak or into
+    /// a half-destroyed closure.
+    #[test]
+    fn owner_death_teardown_reads_only_this_branch_and_only_live_intents() {
+        use ah_local_db::ResourceIntentState::{Running, Terminating};
+
+        assert_eq!(
+            owner_death_teardown_decision_for(
+                "b1",
+                &[zfs_intent("b2", "persistent-workspace-closure", Running)]
+            ),
+            OwnerDeathTeardown::Release,
+            "another branch's persistent intent must not protect this one"
+        );
+        assert_eq!(
+            owner_death_teardown_decision_for(
+                "b1",
+                &[zfs_intent(
+                    "b1",
+                    "persistent-workspace-closure",
+                    Terminating
+                )]
+            ),
+            OwnerDeathTeardown::Release,
+            "a teardown already requested must be finished, not abandoned half-done"
+        );
+        assert_eq!(
+            owner_death_teardown_decision_for("b1", &[]),
+            OwnerDeathTeardown::Release,
+            "no durable intent at all is the pre-existing behaviour"
+        );
     }
 
     /// Thin clap wrapper used by the default-parsing tests so we exercise the

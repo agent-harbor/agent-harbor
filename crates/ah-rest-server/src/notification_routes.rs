@@ -106,6 +106,7 @@ pub fn build_nested_router(
         deployment_mode: config.deployment_mode,
         auth_config: crate::auth::AuthConfig {
             api_key: config.api_key.clone(),
+            api_keys: config.api_keys.clone(),
             jwt_secret: config.jwt_secret.clone(),
             jwt_issuers: config.jwt_issuers.clone(),
             jwt_audiences: config.jwt_audiences.clone(),

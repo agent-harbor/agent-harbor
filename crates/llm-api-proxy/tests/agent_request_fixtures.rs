@@ -11,6 +11,8 @@
 //! - `e2e_capture_command_updates_canonical_fixtures` — the capture command
 //!   records/refreshes fixtures in the canonical root and is a no-op when the
 //!   tool definitions are unchanged.
+//! - `committed_corpus_carries_no_personal_content` — the committed
+//!   recorded-request corpus carries nothing from the machine that captured it.
 //!
 //! The `just capture-agent-request-fixtures` target is a thin wrapper around the
 //! `capture-agent-request-fixtures` binary; to stay deterministic and avoid
@@ -21,6 +23,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
+use llm_api_proxy::request_recorder::personal_content_findings;
 use llm_api_proxy::scenario::{
     AGENT_REQUEST_FIXTURE_FILE, agent_requests_base_dir, canonical_tool_definitions,
     capture_agent_request,
@@ -277,4 +280,79 @@ fn run_capture(bin: &Path, corpus: &Path, out: &Path) {
         .status()
         .expect("failed to run capture binary");
     assert!(status.success(), "capture command exited with failure");
+}
+
+/// The committed recorded-request corpus must carry nothing from the machine
+/// that captured it.
+///
+/// This is the gate, and it is a TEST rather than only a CI step on purpose:
+/// the recorder refuses a leaking capture at the moment it is taken
+/// (`extract_from_log` / `project_corpus`), but a fixture can also arrive by
+/// hand — copied in per the manual recipe, or carried along by a rebase — and
+/// the only thing that catches THAT is a scan of what is actually committed.
+/// Without it the next capture silently reintroduces
+/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`.
+#[test]
+fn committed_corpus_carries_no_personal_content() {
+    let corpus = repo_root()
+        .join("crates")
+        .join("llm-api-proxy")
+        .join("tests")
+        .join("fixtures")
+        .join("recorded-agent-requests");
+    assert!(
+        corpus.is_dir(),
+        "recorded-request corpus missing at {}",
+        corpus.display()
+    );
+
+    let mut requests = Vec::new();
+    collect_requests(&corpus, &mut requests);
+    assert!(
+        !requests.is_empty(),
+        "no request.json found under {} — the scan would pass vacuously",
+        corpus.display()
+    );
+
+    let mut leaks = Vec::new();
+    for request in &requests {
+        let raw = std::fs::read_to_string(request)
+            .unwrap_or_else(|e| panic!("read {}: {e}", request.display()));
+        let body: JsonValue = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("parse {}: {e}", request.display()));
+        let findings = personal_content_findings(&body);
+        if !findings.is_empty() {
+            let rel = request.strip_prefix(&corpus).unwrap_or(request);
+            let detail = findings.iter().map(|f| format!("\n      - {f}")).collect::<String>();
+            leaks.push(format!("\n  {}{detail}", rel.display()));
+        }
+    }
+
+    assert!(
+        leaks.is_empty(),
+        "{} of {} committed capture fixtures carry content from the capturing \
+         machine rather than from the project:{}\n\n\
+         A capture must run with its workspace OUTSIDE $HOME so the agent's \
+         instruction-file walk cannot reach personal configuration — see \
+         docs/contributors/recording-agent-archives.md. Re-capture the affected \
+         versions there; do not hand-edit the fixture.",
+        leaks.len(),
+        requests.len(),
+        leaks.join(""),
+    );
+}
+
+fn collect_requests(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<_> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_requests(&path, out);
+        } else if path.file_name().and_then(|n| n.to_str()) == Some("request.json") {
+            out.push(path);
+        }
+    }
 }

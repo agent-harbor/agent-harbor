@@ -17,7 +17,7 @@ use ide_e2e_harness::page_objects::{
     ActiveTasksSection, ActivityCard, ActivityCardKind, ActivityTimeline, FocusedTaskHeader,
     HeaderRow, Notifications, ReplyOverlay, SIDE_PANEL_STATE_EXPR, SidePanel, TaskEntryView,
 };
-use ide_e2e_harness::{ScenarioHarness, Screen};
+use ide_e2e_harness::{ScenarioHarness, Screen, resolve_or_build_workspace_binary};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tui_testing::vt100;
@@ -367,10 +367,9 @@ pub async fn post_single_task(
     assertion_id: &str,
     title: &str,
 ) -> Result<PostedTask> {
-    let repo = repo_root()?;
+    let _repo = repo_root()?;
     let workspace = prepare_workspace(evidence_name)?;
-    let mock_agent =
-        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let mock_agent = resolve_or_build_workspace_binary("mock-agent")?;
     let evidence_dir = harness.evidence_dir().join(evidence_name);
     std::fs::create_dir_all(&evidence_dir)
         .with_context(|| format!("creating {}", evidence_dir.display()))?;
@@ -490,13 +489,12 @@ async fn post_task_with_roles_inner(
         !roles.is_empty(),
         "scenario task should include at least one role"
     );
-    let repo = repo_root()?;
+    let _repo = repo_root()?;
     let workspace = prepare_workspace(evidence_name)?;
     if install_feedback_gate {
         install_feedback_gate_script(&workspace)?;
     }
-    let mock_agent =
-        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let mock_agent = resolve_or_build_workspace_binary("mock-agent")?;
     let evidence_dir = harness.evidence_dir().join(evidence_name);
     std::fs::create_dir_all(&evidence_dir)
         .with_context(|| format!("creating {}", evidence_dir.display()))?;
@@ -611,7 +609,7 @@ pub async fn respond_feedback(
     feedback_id: &str,
     response_text: &str,
 ) -> Result<Value> {
-    http_client()?
+    let response = http_client()?
         .post(format!(
             "{}/api/v1/tasks/{task_id}/feedback/{feedback_id}/respond",
             harness.daemon_base_url()
@@ -622,12 +620,17 @@ pub async fn respond_feedback(
         }))
         .send()
         .await
-        .context("responding to feedback request")?
-        .error_for_status()
-        .context("feedback respond status")?
-        .json()
-        .await
-        .context("parsing feedback response")
+        .context("responding to feedback request")?;
+    let status = response.status();
+    let body = response.text().await.context("reading feedback respond body")?;
+    if !status.is_success() {
+        // The problem body names the conflicting state ("Cannot respond to
+        // feedback request in 'X' status with different input"); surfacing it
+        // is what distinguishes an already-answered retry from a genuinely
+        // unexpected state.
+        anyhow::bail!("feedback respond status {status}: {body}");
+    }
+    serde_json::from_str(&body).context("parsing feedback response")
 }
 
 pub async fn get_feedback(
@@ -2540,32 +2543,6 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn resolve_workspace_binary(
-    repo: &Path,
-    binary_name: &str,
-    package_name: &str,
-    env_name: &str,
-) -> Result<String> {
-    if let Ok(configured) = std::env::var(env_name) {
-        return Ok(configured);
-    }
-    let candidate = repo
-        .join("target")
-        .join("debug")
-        .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
-    if !candidate.exists() {
-        let status = StdCommand::new("cargo")
-            .args(["build", "-p", package_name, "--bin", binary_name])
-            .current_dir(repo)
-            .status()
-            .with_context(|| format!("building {binary_name}"))?;
-        if !status.success() {
-            bail!("cargo build -p {package_name} --bin {binary_name} failed with {status}");
-        }
-    }
-    Ok(candidate.to_string_lossy().into_owned())
 }
 
 fn branch_ids_from_sessions(sessions: &Value) -> HashSet<&str> {

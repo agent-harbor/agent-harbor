@@ -54,6 +54,11 @@ use crate::agent::account_resolution::{
 };
 use crate::agent::start::{AgentStartArgs, CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
+use crate::session_progress::{ProgressChannel, slow_threshold_for, with_slow_detector};
+use crate::session_report::{finish_report, harvest_narrative, reports_dir, start_report};
+use ah_notification_routing::{
+    FinishedRun, RunStep, TerminalOutcome, WorkerVerdict, spawn_announcement,
+};
 
 const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
@@ -545,6 +550,29 @@ pub struct ReviewCommonArgs {
     /// Generate prompts and command lines without launching agents.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Also print the run's artifact paths.
+    ///
+    /// The advertised interface is `ah session report <run-id>`; these paths are
+    /// for debugging (`specs/Agent-Notification-Channel.md` § "What the start
+    /// command says"). They used to be printed unconditionally, as five
+    /// coordinates a reader was expected to learn — and two of the five were
+    /// wrong.
+    #[arg(long, short = 'v')]
+    pub verbose: bool,
+
+    /// Raise the soft threshold after which this run reports itself as
+    /// `session.slow` on the agent notification channel, e.g. `2h`.
+    ///
+    /// Declared as `Option<String>` with no clap `default_value` because it
+    /// participates in the configuration precedence chain: a clap-supplied
+    /// default is indistinguishable from an explicit override and would stomp on
+    /// `notifications.slow-threshold` in a repo or user config
+    /// (`specs/Configuration.md`). It may be raised for a slow-by-design run; it
+    /// may not be zero, because silence on that channel only means healthy while
+    /// the detector runs.
+    #[arg(long = "slow-threshold", value_name = "DURATION")]
+    pub slow_threshold: Option<String>,
 }
 
 impl ReviewArgs {
@@ -596,6 +624,12 @@ impl ReviewInvocation {
         let run_dir = review_run_dir(&self.common, &repo_root);
         fs::create_dir_all(&run_dir)
             .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
+        // The run's identity, and the id `ah session report` resolves. A run
+        // directory's name is all a review run has: it registers no session, so
+        // `parent_session_ids` is empty and this is not a session id. Unifying
+        // the two is its own milestone.
+        let run_id = review_run_id(&run_dir).to_string();
+        let run_id = run_id.as_str();
         let mut recording_daemon_guard = if self.common.dry_run {
             None
         } else {
@@ -625,59 +659,38 @@ impl ReviewInvocation {
                 launcher_for_agent(self.common.agent)?.subcommand,
                 reviewers.join(", ")
             );
-            println!("Review artifacts: {}", run_dir.display());
             println!(
                 "Completion policy: merge={}, push={}",
                 self.common.merge_policy.as_str(),
                 self.common.push_policy.as_str()
             );
 
-            // Coordinates for following the run from another process.
+            // What a supervising reader is told, per
+            // `specs/Agent-Notification-Channel.md` § "What the start command
+            // says": the id, the one command that turns the run into an answer,
+            // and — conditionally — the notification.
             //
-            // A supervising agent otherwise has to reverse-engineer these, and
-            // until it does it has no way to tell progress from a stall: a
-            // reviewer that dies still leaves its window and processes alive, so
-            // liveness reads as health. Each line below is the shortest command
-            // that answers one question, so the whole run stays observable
-            // without trawling this process's own output.
-            let run_id = run_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("review");
-            println!("\nFollow the run with:");
-            println!("  plan/workspaces  cat {}/parallel-reviewers.json", run_dir.display());
+            // This block used to print five artifact coordinates instead, on the
+            // reasoning that a reviewer that dies leaves its window and processes
+            // alive so liveness reads as health. That problem is real; a list of
+            // paths was the wrong answer to it. Two of the five were wrong (the
+            // reports glob named a directory one level above where reports are
+            // archived, and the log advertised as "reviewer output" stays empty
+            // until the worker exits because agents in non-interactive mode
+            // buffer), and a reader cannot tell a wrong coordinate from an empty
+            // one. `ah session report <run-id>` resolves an id instead, and
+            // `session.finished` names exactly it.
+            println!();
             println!(
-                "  exit codes       cat {}/ah-review-*.status   (absent until a reviewer exits)",
-                run_dir.display()
+                "{}",
+                spawn_announcement(
+                    "review",
+                    run_id,
+                    &format!("{} reviewer(s)", reviewers.len()),
+                    &review_artifact_coordinates(&run_dir, execution),
+                    self.common.verbose,
+                )
             );
-            println!("  reports          cat {}/ah-review-*.json", run_dir.display());
-            println!(
-                "  agent activity   ah session-file inspect-ahr {}/recording-daemon/*/recordings/*/events.ahr",
-                run_dir.display()
-            );
-            if execution.concurrent_sessions > 1 {
-                if review_uses_multiplexer(std::io::stdout().is_terminal()) {
-                    println!(
-                        "  live panes       tmux{} capture-pane -p -t ah-review-{}",
-                        std::env::var("AH_TMUX_SOCKET")
-                            .map(|socket| format!(" -L {socket}"))
-                            .unwrap_or_default(),
-                        run_id
-                    );
-                } else {
-                    println!(
-                        "  reviewer output  tail -f {}/ah-review-*.log   (no multiplexer: {})",
-                        run_dir.display(),
-                        if std::env::var_os(AH_REVIEW_NO_MUX_ENV).is_some() {
-                            AH_REVIEW_NO_MUX_ENV
-                        } else if std::env::var_os(IN_AGENT_SHELL_ENV).is_some() {
-                            IN_AGENT_SHELL_ENV
-                        } else {
-                            "stdout is not a terminal"
-                        }
-                    );
-                }
-            }
 
             if execution.uses_prepared_workspaces() && !self.common.dry_run {
                 return self
@@ -946,6 +959,10 @@ impl ReviewInvocation {
             )
             .await;
         if let Err(error) = build_result {
+            // No reviewer has been launched yet, so no sub-session can be using
+            // these workspaces: the lifetime rule is satisfied and releasing the
+            // ones already prepared is what keeps a failed preparation from
+            // leaking clones.
             if let Err(cleanup_error) = cleanup_review_workspaces(
                 &review_cleanup_targets_from_plans(&plans),
                 repo_root,
@@ -962,8 +979,44 @@ impl ReviewInvocation {
             return Err(error);
         }
 
+        // Attached once, before anything is launched, so the whole run — its
+        // slow detector included — publishes into one queue: the *enclosing*
+        // session's, which is the parent agent's and the one a monitor is
+        // reading. `None` when this process is not inside a session, in which
+        // case there is nobody to notify.
+        let progress_channel = ProgressChannel::attach().await;
+        let run_id = review_run_id(run_dir).to_string();
+        let review_started = Instant::now();
+
         let setup_result = (|| -> anyhow::Result<()> {
             write_parallel_manifest(run_dir, &plans)?;
+            // Claim the run directory before the first reviewer is launched, so
+            // that anything else pointed at it — `ah review cleanup`, the
+            // `cleanup-orphans` sweep — can tell a running review from its
+            // leftovers and leave its reviewers' workspaces alone.
+            write_review_run_owner_marker(run_dir)?;
+            // The report exists from the run's first moment, so the command the
+            // banner just advertised answers immediately rather than for the
+            // first time an hour later. Stored beside the daemon database, not
+            // in a reviewer workspace: workspaces are torn down by design, and a
+            // report that lives only inside one is a report that is sometimes
+            // gone.
+            if let Err(error) = reports_dir().and_then(|dir| {
+                start_report(
+                    &dir,
+                    &run_id,
+                    "review",
+                    "reviewers",
+                    &plans.iter().map(|plan| plan.reviewer.clone()).collect::<Vec<_>>(),
+                    &review_workspaces(&plans),
+                    &review_artifact_coordinate_paths(run_dir),
+                )
+                .map(|_| ())
+            }) {
+                // Never fatal: a run that cannot write its report must still
+                // run, and the failure is diagnosable from the log.
+                tracing::warn!("could not start the run's session report: {error:#}");
+            }
             if self.common.print_prompts {
                 for plan in &plans {
                     let prompt = fs::read_to_string(&plan.prompt_file).with_context(|| {
@@ -985,7 +1038,7 @@ impl ReviewInvocation {
         // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
         // with branches and worktrees nobody can find again.
         let review_start_head = read_workspace_head(repo_root);
-        let run_result: anyhow::Result<()> = async {
+        let run_result = async {
             if let Err(error) = setup_result {
                 return Err(error);
             }
@@ -1019,12 +1072,54 @@ impl ReviewInvocation {
                 }
             })
             .await
-        }
+        };
+        // `session.slow` is published while the phase above is still running: a
+        // soft timeout, not a diagnosis. It is what makes the silence of a
+        // healthy run trustworthy, because a run that stopped making progress
+        // keeps its panes, its process tree and its workspaces, so every cheap
+        // external signal stays green.
+        let run_result = with_slow_detector(
+            progress_channel.as_ref(),
+            "review",
+            &run_id,
+            slow_threshold_for(
+                "review",
+                Some(repo_root),
+                self.common.slow_threshold.as_deref(),
+            ),
+            run_result,
+        )
         .await;
         let review_interrupted = run_result
             .as_ref()
             .err()
             .is_some_and(|error| error.is::<ParallelReviewInterrupted>());
+
+        // Collect every reviewer's commits into the caller's repository. This
+        // is the FIRST thing that happens once the reviewers have stopped:
+        // before the coordinator merge (which needs the branches to exist) and
+        // before any teardown path (which would otherwise destroy the only copy
+        // of them). `archive_review_reports` already has to precede teardown for
+        // the same reason; the commits need the stronger guarantee, because a
+        // report can be regenerated from a re-run and a fix cannot.
+        //
+        // It runs even when the run failed or was interrupted: reviewer commits
+        // made before the failure are exactly the work a user wants after
+        // diagnosing it, and an interrupted run tears its workspaces down
+        // without forcing `--keep-workspaces`.
+        let collection =
+            collect_reviewer_branches(repo_root, &collection_targets_from_plans(&plans));
+        for failure in &collection.failures {
+            // Printed as well as folded into the run's outcome: the path is the
+            // only thing that makes the commits recoverable by hand, and it
+            // stops being valid the moment the workspace is released.
+            eprintln!(
+                "could not collect {}'s branch from {}: {}",
+                failure.reviewer,
+                failure.exec_path.display(),
+                failure.detail
+            );
+        }
 
         // Coordinator merge step (spec
         // `specs/Long-Horizon-Task-Execution.md:1072`): for every
@@ -1061,29 +1156,112 @@ impl ReviewInvocation {
             Ok(())
         };
 
-        // When the merge hit a conflict (or any merge failure), do NOT
-        // delete reviewer branches: the user needs them to resolve the
-        // conflict by hand. We force `keep_workspaces` for the cleanup
-        // call in that case so the per-reviewer worktrees + branches
-        // survive the failure. The unmerged reviewer commits would
-        // otherwise be unrecoverable.
+        // When the merge hit a conflict (or any merge failure), do NOT delete
+        // reviewer branches: the user needs them to resolve the conflict by
+        // hand. We force `keep_workspaces` for the cleanup call in that case so
+        // the per-reviewer worktrees + branches survive the failure.
+        //
+        // This no longer carries the load it used to. The comment here used to
+        // read "the unmerged reviewer commits would otherwise be unrecoverable",
+        // and on a ZFS cow-overlay run that was false twice over: the commits
+        // were unrecoverable because nothing had collected them, and
+        // `--keep-workspaces` could not in fact keep a provider-allocated
+        // workspace, because `prepare_review_workspace` creates it with
+        // `AH_BRANCH_EPHEMERAL_OWNER=1` — a session-owned ZFS intent whose
+        // detached owner-liveness worker destroyed it seconds after this process
+        // exited, whatever this flag said. The flag now *acts*: teardown
+        // promotes every workspace it keeps to a persistent resource intent
+        // (`preserve_review_workspace_past_this_process`), which is what makes
+        // "keep" survive this process. Collection above is still what makes the
+        // commits safe; this keeps the *branches* and worktrees around for a
+        // hand-resolved merge.
+        //
+        // A collection failure is the one case where a workspace still holds the
+        // only copy, so it forces the flag too — and `cleanup_review_workspaces`
+        // refuses to release such a workspace even when it is not set.
         let merge_failed = merge_result.is_err()
             || matches!(&merge_result, Ok(ReviewMergeOutcome::Conflict { .. }));
         let post_completion_failed = post_completion_result.is_err();
-        let cleanup_keep_workspaces =
-            self.common.keep_workspaces || merge_failed || post_completion_failed;
+        let cleanup_keep_workspaces = self.common.keep_workspaces
+            || collection.failed()
+            || merge_failed
+            || post_completion_failed;
+
+        // Assemble the run's report and publish its ONE `session.finished`,
+        // both **before** `cleanup_review_run_resources` tears the reviewer
+        // workspaces down. Ordering these after the teardown is the defect that
+        // made a real session's reports appear missing: an isolated workspace is
+        // ephemeral by construction, so anything still living inside one at that
+        // point is gone.
+        //
+        // One event for the run, never one per reviewer: a fan-out of six is one
+        // unit of work the caller asked for, and six lines would be precisely
+        // the spam the channel's high-bar rule forbids.
+        //
+        // The run's outcome is the conjunction of its reviewers' verdicts and of
+        // the steps the run itself owns. Rolling it up from verdicts alone is
+        // what let a run that lost a reviewer's fix publish `succeeded`.
+        let finished_run = FinishedRun::fan_out(
+            &run_id,
+            "review",
+            "reviewers",
+            review_worker_verdicts(&plans),
+            review_started.elapsed(),
+        )
+        .with_run_steps(review_run_owned_steps(
+            collection.failed(),
+            merge_failed,
+            post_completion_failed,
+        ));
+        match reports_dir().and_then(|dir| {
+            finish_report(
+                &dir,
+                &finished_run,
+                &review_workspaces(&plans),
+                &review_artifact_coordinate_paths(run_dir),
+            )
+        }) {
+            Ok(report) => println!("\n{}\n{}", report.verdict(), report.next_action()),
+            Err(error) => tracing::warn!("could not assemble the run's session report: {error:#}"),
+        }
+        if let Some(channel) = progress_channel.as_ref() {
+            channel.publish_finished(&finished_run).await;
+        }
 
         let archive_result = archive_review_reports(&plans);
+        // The run's own teardown, and the only place entitled to assert
+        // `Finished` rather than ask: the reviewer phase above has returned, so
+        // this run is over — and `cleanup_review_run_resources` stops any
+        // reviewer still sitting in a pane before it releases anything.
         let cleanup_result = cleanup_review_run_resources(
             &review_cleanup_targets_from_plans(&plans),
             repo_root,
             run_dir,
+            &ReviewRunLifetime::Finished,
             cleanup_keep_workspaces,
             false,
         )
         .await;
+        // Written before the first reviewer launched; dropped here, once the run
+        // has finished with its resources, so a later `ah review cleanup` sees a
+        // finished run rather than waiting on a process that has gone.
+        remove_review_run_owner_marker(run_dir);
 
         let mut final_error = run_result.err();
+        // Ahead of the merge in the chain because a failed collection is the
+        // *cause* of the `fatal: bad revision` the merge then reports, and the
+        // one the operator has to act on while the workspace still exists.
+        if let Some(detail) = collection.failure_detail() {
+            let msg = format!(
+                "reviewer work was not collected into {}: {detail}",
+                repo_root.display()
+            );
+            if final_error.is_none() {
+                final_error = Some(anyhow::anyhow!("{msg}"));
+            } else {
+                tracing::warn!("{msg}");
+            }
+        }
         match &merge_result {
             Ok(ReviewMergeOutcome::Success { .. } | ReviewMergeOutcome::NothingToMerge) => {}
             Ok(ReviewMergeOutcome::Conflict {
@@ -3869,6 +4047,103 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
     Ok(launcher)
 }
 
+/// A review run's id: its run directory's name.
+///
+/// Every site that needs the id derives it here, so the banner, the report
+/// store, the coordinator branch and the notification cannot disagree about what
+/// a run is called.
+fn review_run_id(run_dir: &Path) -> &str {
+    run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review")
+}
+
+/// The run's artifact coordinates as paths.
+///
+/// One list, used by both the `--verbose` banner and the stored report, so the
+/// two cannot drift.
+fn review_artifact_coordinate_paths(run_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("run directory", run_dir.to_path_buf()),
+        ("plan", run_dir.join("parallel-reviewers.json")),
+        ("archived reports", run_dir.join("reports")),
+        ("agent activity", run_dir.join("recording-daemon")),
+    ]
+}
+
+/// Each reviewer's workspace, by reviewer name.
+fn review_workspaces(plans: &[ParallelReviewerRun]) -> std::collections::BTreeMap<String, PathBuf> {
+    plans
+        .iter()
+        .map(|plan| (plan.reviewer.clone(), plan.workspace.exec_path.clone()))
+        .collect()
+}
+
+/// Agent Harbor's **own** verdict for each reviewer, plus that reviewer's own
+/// words for the report.
+///
+/// The outcome is derived from two structured facts — the wrapper's exit code
+/// and the machine-readable report's `verdict` / `blocking_issues` — and never
+/// from the reviewer's prose. That is what makes the counts in
+/// `session.finished` honestly `Trust::Substrate`.
+///
+/// A reviewer with no status file did not run to completion (the phase was
+/// interrupted, or a pane never launched), which is `Cancelled` rather than
+/// `Failed`: reporting a failure for work that never happened is the stale
+/// information this channel exists to remove.
+fn review_worker_verdicts(plans: &[ParallelReviewerRun]) -> Vec<WorkerVerdict> {
+    plans
+        .iter()
+        .map(|plan| {
+            let exit_code = fs::read_to_string(&plan.status_file)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<i32>().ok());
+            let report = read_review_report(&plan.output_file).ok();
+            let outcome = match (exit_code, report.as_ref()) {
+                (None, _) => TerminalOutcome::Cancelled,
+                (Some(0), Some(report)) if report.is_passing() => TerminalOutcome::Succeeded,
+                _ => TerminalOutcome::Failed,
+            };
+            let mut verdict = WorkerVerdict::new(plan.reviewer.clone(), outcome);
+            // Harvested from inside the workspace, while it still exists. After
+            // teardown this file is gone and only the copy in the report store
+            // remains — which is the whole reason it is copied here rather than
+            // referenced by path.
+            verdict.narrative = harvest_narrative(&plan.output_file);
+            verdict
+        })
+        .collect()
+}
+
+/// The artifact paths `--verbose` prints, and that `ah session report
+/// --artifacts` records.
+///
+/// These are debugging coordinates, not the advertised interface. Each one is
+/// the directory or file that *is* the thing, never a glob: a glob is where the
+/// previous banner went wrong, because `ah-review-*.json` was correct only for
+/// the in-place working-copy mode and silently empty in every other.
+fn review_artifact_coordinates(
+    run_dir: &Path,
+    execution: ReviewExecution,
+) -> Vec<(&'static str, String)> {
+    let mut coordinates: Vec<(&'static str, String)> = review_artifact_coordinate_paths(run_dir)
+        .into_iter()
+        .map(|(label, path)| (label, path.display().to_string()))
+        .collect();
+    if execution.concurrent_sessions > 1 && review_uses_multiplexer(std::io::stdout().is_terminal())
+    {
+        coordinates.push((
+            "live panes",
+            format!(
+                "tmux{} capture-pane -p -t ah-review-{}",
+                std::env::var("AH_TMUX_SOCKET")
+                    .map(|socket| format!(" -L {socket}"))
+                    .unwrap_or_default(),
+                review_run_id(run_dir),
+            ),
+        ));
+    }
+    coordinates
+}
+
 fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
     match &common.output_dir {
         Some(path) if path.is_absolute() => path.clone(),
@@ -5079,16 +5354,626 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReviewWorkspaceCleanupTarget {
-    reviewer: String,
+pub struct ReviewWorkspaceCleanupTarget {
+    /// The reviewer the workspace was allocated for.
+    pub reviewer: String,
+    /// Where the workspace was prepared.
     #[serde(alias = "workspace")]
-    exec_path: PathBuf,
-    cleanup_token: Option<String>,
-    task_branch: Option<String>,
+    pub exec_path: PathBuf,
+    /// The provider token that releases it, when a provider allocated it.
+    pub cleanup_token: Option<String>,
+    /// The git branch the reviewer works on inside it.
+    pub task_branch: Option<String>,
     /// Snapshot HEAD recorded at workspace-prepare time. Optional for
     /// backward compatibility with manifests written before Issue C.
     #[serde(default)]
-    base_commit: Option<String>,
+    pub base_commit: Option<String>,
+    /// Where this reviewer's launcher records its exit status. Its existence is
+    /// the run's own statement that this sub-session has stopped, which is what
+    /// [`review_run_lifetime`] reads. Optional because manifests written before
+    /// the lifetime rule do not carry it; the path is then derived from the run
+    /// directory, which is where every run has always put it.
+    #[serde(default)]
+    pub status_file: Option<PathBuf>,
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer branch collection
+// (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md`)
+//
+// An isolated reviewer workspace may be a materialised COPY of the repository
+// with its OWN `.git` — a ZFS/btrfs clone or an AgentHarborFS branch — and
+// `prepare_task_branch_in_workspace` creates the reviewer's task branch *there*.
+// The caller's repository has never seen those commits, so the coordinator
+// merge below fails with `fatal: bad revision` and teardown then destroys the
+// clone with the fixes inside it. That is not hypothetical: a real security fix
+// was lost this way and survived only because it was extracted by hand with
+// `git format-patch` before the clone was destroyed.
+//
+// In `worktree` mode the omission is invisible, because a `git worktree` shares
+// the parent's object store and the branch is simply already present. Cow
+// overlays present the same interface over a separate object store, so the same
+// code silently stops working.
+//
+// `ah-lib/loops/review-isolation.ts` -> `collectReviewerBranches` is the
+// reference implementation; this is the same step for the Rust loop body, with
+// the same two deliberate properties (see `collect_reviewer_branches`).
+// ---------------------------------------------------------------------------
+
+/// One reviewer's collectable work: the workspace it ran in, and the branch its
+/// commits have to arrive on in the caller's repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerBranchToCollect {
+    /// The reviewer's role name, for the failure an operator reads.
+    pub reviewer: String,
+    /// Where the reviewer actually worked. May be a separate git object store.
+    pub exec_path: PathBuf,
+    /// The branch the reviewer committed on, or `None` for an execution mode
+    /// that never had one of its own (in-place, remote sandbox).
+    pub task_branch: Option<String>,
+}
+
+impl ReviewerBranchToCollect {
+    /// The branch to collect onto, or `None` when this reviewer has nothing
+    /// branch-shaped to collect.
+    fn collectable_branch(&self) -> Option<&str> {
+        self.task_branch.as_deref().map(str::trim).filter(|branch| !branch.is_empty())
+    }
+}
+
+/// Why one reviewer's work could not be brought into the caller's repository.
+///
+/// Carries `exec_path` because it is the only thing that makes the failure
+/// recoverable by hand: the commits are still in that workspace until something
+/// destroys it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewCollectionFailure {
+    /// Which reviewer's work is still only in its workspace.
+    pub reviewer: String,
+    /// The workspace holding the only copy.
+    pub exec_path: PathBuf,
+    /// What git said.
+    pub detail: String,
+}
+
+/// What collection achieved, per reviewer.
+///
+/// A failure for one reviewer must not abort the others — five reviewers'
+/// fixes are not worth discarding over the sixth's unreachable workspace — but
+/// it must be *recorded*, because a warning in a log nobody reads is how the
+/// original loss stayed quiet. [`ReviewCollectionReport::failure_detail`] is
+/// what the run's error and its `session.finished` event are built from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewCollectionReport {
+    /// Reviewers whose branch is now in the caller's repository.
+    pub collected: Vec<String>,
+    /// Reviewers whose work is still only in their workspace.
+    pub failures: Vec<ReviewCollectionFailure>,
+}
+
+impl ReviewCollectionReport {
+    /// Whether any reviewer's work was left behind.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
+    /// One operator-facing message naming every reviewer that was left behind
+    /// and the workspace its commits are still in.
+    #[must_use]
+    pub fn failure_detail(&self) -> Option<String> {
+        if self.failures.is_empty() {
+            return None;
+        }
+        Some(
+            self.failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "{}'s branch was not collected from {}: {}",
+                        failure.reviewer,
+                        failure.exec_path.display(),
+                        failure.detail
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+/// Bring every reviewer's commits into the caller's repository as its task
+/// branch, before anything can destroy the workspace holding them.
+///
+/// The narrowest git call that can do it: it creates `refs/heads/<task_branch>`
+/// at the reviewer's HEAD and merges nothing. The coordinator merge still owns
+/// merging.
+///
+/// Two deliberate properties, both inherited from `collectReviewerBranches`:
+///
+/// * A reviewer that committed **nothing** is still collected — it fetches its
+///   own base commit, so its branch exists and merges as a no-op. Omitting it
+///   would make "this reviewer found nothing to fix" and "this reviewer's fetch
+///   failed" the same observation.
+/// * A failure for one reviewer does not abort the others. It is recorded in
+///   the returned report, which the run folds into its terminal state, so a
+///   lost fix fails the run instead of being warned about in a log.
+///
+/// A reviewer whose workspace shares the caller's object store (`worktree`
+/// mode) is already collected the moment it commits, so the fetch is skipped
+/// when the caller's branch already points at the workspace's HEAD. That skip
+/// is an identity check, never a "did it commit anything?" check — the latter is
+/// the property above.
+pub fn collect_reviewer_branches(
+    repo_root: &Path,
+    reviewers: &[ReviewerBranchToCollect],
+) -> ReviewCollectionReport {
+    let mut report = ReviewCollectionReport::default();
+    for reviewer in reviewers {
+        let Some(branch) = reviewer.collectable_branch() else {
+            continue;
+        };
+        match collect_one_reviewer_branch(repo_root, &reviewer.exec_path, branch) {
+            Ok(()) => report.collected.push(reviewer.reviewer.clone()),
+            Err(detail) => report.failures.push(ReviewCollectionFailure {
+                reviewer: reviewer.reviewer.clone(),
+                exec_path: reviewer.exec_path.clone(),
+                detail,
+            }),
+        }
+    }
+    report
+}
+
+/// Collect one reviewer's branch. `Err` carries what to tell the operator.
+fn collect_one_reviewer_branch(
+    repo_root: &Path,
+    exec_path: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    if same_git_checkout(repo_root, exec_path) {
+        // In-place review: the reviewer committed into the caller's own
+        // checkout, so there is nothing to move and a fetch from oneself into a
+        // checked-out branch would be refused.
+        return Ok(());
+    }
+    let workspace_head = read_workspace_head(exec_path).ok_or_else(|| {
+        format!(
+            "could not read HEAD in {}; the workspace is gone or is not a git checkout, so \
+             anything it committed cannot be recovered from here",
+            exec_path.display()
+        )
+    })?;
+    if collected_branch_tip(repo_root, branch).as_deref() == Some(workspace_head.as_str()) {
+        // Shared object store (a `git worktree`): the branch in the caller's
+        // repository *is* the reviewer's HEAD already.
+        return Ok(());
+    }
+
+    let fetch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["fetch", "--no-tags", "--force"])
+        .arg(exec_path)
+        .arg(format!("HEAD:refs/heads/{branch}"))
+        .output()
+        .map_err(|error| {
+            format!(
+                "failed to run git fetch {} HEAD:refs/heads/{branch}: {error}",
+                exec_path.display()
+            )
+        })?;
+    if !fetch.status.success() {
+        return Err(format!(
+            "git fetch {} HEAD:refs/heads/{branch} failed: {}",
+            exec_path.display(),
+            String::from_utf8_lossy(&fetch.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The commit `refs/heads/<branch>` names in `repo_root`, or `None` when the
+/// caller's repository has no such branch.
+fn collected_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}^{{commit}}"))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if tip.is_empty() { None } else { Some(tip) }
+}
+
+/// Whether two paths are the same checkout. Compared through `canonicalize` so
+/// a symlinked or `..`-bearing path is not mistaken for a separate workspace,
+/// falling back to path equality when either path cannot be resolved.
+fn same_git_checkout(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+impl From<&ReviewWorkspaceCleanupTarget> for ReviewerBranchToCollect {
+    fn from(target: &ReviewWorkspaceCleanupTarget) -> Self {
+        Self {
+            reviewer: target.reviewer.clone(),
+            exec_path: target.exec_path.clone(),
+            task_branch: target.task_branch.clone(),
+        }
+    }
+}
+
+/// The reviewers whose branches a run has to collect, from its plans.
+fn collection_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewerBranchToCollect> {
+    plans
+        .iter()
+        .map(|plan| ReviewerBranchToCollect {
+            reviewer: plan.reviewer.clone(),
+            exec_path: plan.workspace.exec_path.clone(),
+            task_branch: plan.workspace.task_branch.clone(),
+        })
+        .collect()
+}
+
+/// The step that brings each reviewer's commits into the caller's repository.
+pub const REVIEW_STEP_COLLECTION: &str = "collection";
+/// The coordinator merge onto `ah-review/<run-id>`.
+pub const REVIEW_STEP_MERGE: &str = "merge";
+/// `--merge-policy`/`--push-policy` work that happens after the merge.
+pub const REVIEW_STEP_POST_COMPLETION: &str = "post-completion";
+
+/// The outcomes a review run owns itself, for
+/// [`FinishedRun::with_run_steps`](ah_notification_routing::FinishedRun::with_run_steps).
+///
+/// Reviewer verdicts cannot see any of these. A reviewer that found a defect,
+/// fixed it, ran its tests and committed reports `pass` honestly even when its
+/// commit never left its workspace, which is how a run that lost its output
+/// published `"succeeded: 2 reviewers, 2 passed, 0 failed"`
+/// (`issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.md`).
+/// Succeeding steps are recorded as well as failing ones, so the stored report
+/// lists the whole set; only the ones that did not succeed reach the summary.
+#[must_use]
+pub fn review_run_owned_steps(
+    collection_failed: bool,
+    merge_failed: bool,
+    post_completion_failed: bool,
+) -> Vec<RunStep> {
+    vec![
+        review_run_step(REVIEW_STEP_COLLECTION, collection_failed),
+        review_run_step(REVIEW_STEP_MERGE, merge_failed),
+        review_run_step(REVIEW_STEP_POST_COMPLETION, post_completion_failed),
+    ]
+}
+
+fn review_run_step(name: &str, failed: bool) -> RunStep {
+    if failed {
+        RunStep::failed(name)
+    } else {
+        RunStep::succeeded(name)
+    }
+}
+
+/// What teardown may do with one reviewer workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewTeardownDecision {
+    /// The caller's repository already has everything this workspace holds, so
+    /// releasing it loses nothing.
+    Release,
+    /// Releasing it now would destroy commits that exist nowhere else.
+    Preserve {
+        /// What would be lost, and how to collect it by hand.
+        reason: String,
+    },
+}
+
+/// Decide whether one reviewer's workspace may be destroyed.
+///
+/// Stated as an **invariant on the workspace** rather than as a flag set when
+/// some other step failed. `run_prepared_reviewers` already forced
+/// `--keep-workspaces` when the coordinator merge failed, commented "the
+/// unmerged reviewer commits would otherwise be unrecoverable"; the ZFS clones
+/// were destroyed anyway, and keying teardown on "did a later step fail?" is
+/// why. The only question that decides whether releasing a workspace loses work
+/// is whether the caller's repository already holds what that workspace holds.
+///
+/// Phrased this way it also pins the ordering [`collect_reviewer_branches`]
+/// depends on: if collection were ever moved after teardown, every reviewer
+/// that committed would take the `Preserve` branch and the run would say so,
+/// instead of quietly destroying the commits.
+#[must_use]
+pub fn review_teardown_decision(
+    repo_root: &Path,
+    reviewer: &ReviewerBranchToCollect,
+) -> ReviewTeardownDecision {
+    let Some(branch) = reviewer.collectable_branch() else {
+        // No branch of its own: in-place or a remote sandbox. Nothing here is
+        // this workspace's only copy.
+        return ReviewTeardownDecision::Release;
+    };
+    if same_git_checkout(repo_root, &reviewer.exec_path) {
+        return ReviewTeardownDecision::Release;
+    }
+    let Some(workspace_head) = read_workspace_head(&reviewer.exec_path) else {
+        // Unreadable: either already released or never a checkout. There is
+        // nothing left to preserve, and refusing forever would leak the
+        // substrate resources this path exists to reclaim.
+        return ReviewTeardownDecision::Release;
+    };
+    // The question is whether this repository would lose a commit, so it is
+    // asked of the commit and not of the ref. A workspace that was prepared and
+    // never committed in — a run that failed during preparation, or was
+    // interrupted before any reviewer wrote anything — sits at the base commit
+    // the caller already has, and refusing to reclaim it would leak a ZFS clone
+    // and its origin snapshot for no work at all.
+    if repository_has_commit(repo_root, &workspace_head) {
+        return ReviewTeardownDecision::Release;
+    }
+    ReviewTeardownDecision::Preserve {
+        reason: format!(
+            "{workspace_head} in {} is not in this repository, so releasing the workspace would \
+             destroy it; collect it with \
+             `git fetch --no-tags --force {} HEAD:refs/heads/{branch}` before cleaning up",
+            reviewer.exec_path.display(),
+            reviewer.exec_path.display(),
+        ),
+    }
+}
+
+/// Whether `repo_root`'s object store holds `commit`.
+///
+/// `git rev-parse --verify` is not enough: handed a full 40-hex id it echoes it
+/// back without checking that the repository has the object, so the peeled
+/// `^{commit}` form is what actually answers the question.
+fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "-e"])
+        .arg(format!("{commit}^{{commit}}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
+// The lifetime rule: a sub-session's resources belong to the run
+//
+// `review_teardown_decision` above is an invariant keyed on CONTENT — "do not
+// destroy a commit this repository does not have". It is a backstop, and it can
+// only see work a reviewer has already committed. The rule below is keyed on
+// TIME instead: a reviewer workspace is allocated by the run, for the run, and
+// nothing may release it while the run is still going. A reviewer that has been
+// working for forty minutes and has not committed yet is protected by this rule
+// and by nothing else, because its workspace HEAD is still the base commit the
+// caller already has — which the invariant reads, correctly, as "releasing this
+// loses nothing".
+//
+// The two are therefore complementary and both hold. See the module tests and
+// `crates/ah-cli/tests/review_workspace_lifetime.rs`.
+// ---------------------------------------------------------------------------
+
+/// The marker a live review run leaves in its run directory so that anything
+/// else looking at that directory can tell the run apart from its leftovers.
+///
+/// Deliberately a file in the run directory rather than a session row: a review
+/// run registers no session (see `ReviewInvocation::run`, "a run directory's
+/// name is all a review run has"), so there is nothing else to ask.
+///
+/// The file holds `<pid>` optionally followed by the owner's process start time,
+/// whitespace-separated. See [`write_review_run_owner_marker_for`].
+#[must_use]
+pub fn review_run_owner_marker_path(run_dir: &Path) -> PathBuf {
+    run_dir.join("ah-review-run.owner")
+}
+
+/// Record this process as the owner of `run_dir` for as long as it lives.
+///
+/// Written once, beside the manifest, before any reviewer is launched. The
+/// process start time is recorded with the pid so a recycled pid cannot make a
+/// finished run look live forever — which would turn a safety rule into a leak.
+fn write_review_run_owner_marker(run_dir: &Path) -> anyhow::Result<()> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let pid = std::process::id();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let start_time = system.process(Pid::from_u32(pid)).map(|process| process.start_time());
+    write_review_run_owner_marker_for(run_dir, pid, start_time)
+}
+
+/// Write the owner marker for an arbitrary process. Exposed so a test can build
+/// the run directory of a live run, or of one whose pid has been recycled,
+/// through the same writer production uses instead of a hand-rolled format.
+///
+/// A `None` start time still names the pid, and
+/// [`review_run_lifetime`] then falls back to a liveness check alone.
+pub fn write_review_run_owner_marker_for(
+    run_dir: &Path,
+    pid: u32,
+    start_time: Option<u64>,
+) -> anyhow::Result<()> {
+    let contents = match start_time {
+        Some(start_time) => format!("{pid} {start_time}\n"),
+        None => format!("{pid}\n"),
+    };
+    let path = review_run_owner_marker_path(run_dir);
+    fs::write(&path, contents)
+        .with_context(|| format!("failed to write review run owner marker {}", path.display()))
+}
+
+/// Drop the owner marker once the run has finished with its resources. Purely
+/// hygiene: a marker naming a dead process already reads as "not live", so a
+/// run that is killed before it gets here does not strand anything.
+fn remove_review_run_owner_marker(run_dir: &Path) {
+    let path = review_run_owner_marker_path(run_dir);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::debug!(
+                marker = %path.display(),
+                error = %error,
+                "could not remove the review run owner marker"
+            );
+        }
+    }
+}
+
+/// Whether the process that owns `run_dir` is still running.
+///
+/// False for a run directory with no marker (every run written before the
+/// lifetime rule, and every run that has finished), and false for a marker whose
+/// pid is gone or has been recycled into a different process. Both defaults are
+/// "not live" on purpose: the failure mode of guessing "live" is a workspace
+/// nothing ever reclaims.
+fn review_run_owner_is_alive(run_dir: &Path) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let path = review_run_owner_marker_path(run_dir);
+    let Ok(contents) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut fields = contents.split_whitespace();
+    let Some(pid) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        // This process is the owner, so whoever is asking is the run itself and
+        // already knows. Answering "live" here would make a run unable to
+        // release its own workspaces.
+        return false;
+    }
+    let recorded_start_time = fields.next().and_then(|field| field.parse::<u64>().ok());
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let Some(process) = system.process(pid) else {
+        return false;
+    };
+    match recorded_start_time {
+        Some(recorded) => process.start_time() == recorded,
+        None => true,
+    }
+}
+
+/// One reviewer's sub-session, as far as the lifetime rule is concerned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerSubSession {
+    /// The reviewer's role name, for the message an operator reads.
+    pub reviewer: String,
+    /// The file the reviewer's launcher writes its exit status into. Its
+    /// presence means the sub-session has stopped.
+    pub status_file: PathBuf,
+}
+
+/// Whether a review run's resources are still the reviewers' or already the
+/// run's to release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewRunLifetime {
+    /// The run is over. Nothing in it can still be writing to a workspace, so
+    /// the workspaces may be released — subject to
+    /// [`review_teardown_decision`], which is a separate question.
+    Finished,
+    /// The run is still going, so every workspace in it is in use. Releasing
+    /// *any* of them is refused, including one whose own reviewer stopped an
+    /// hour ago: the run still owns them, and a reviewer that has not committed
+    /// yet has no other copy of its work.
+    Running {
+        /// The reviewers that have not recorded an exit status yet. May be empty
+        /// when every reviewer has stopped but the run has not finished its own
+        /// steps (collection, the coordinator merge) — the workspaces are the
+        /// run's until it does.
+        reviewers_still_going: Vec<String>,
+    },
+}
+
+impl ReviewRunLifetime {
+    /// What to tell an operator whose cleanup was refused.
+    fn refusal(&self, run_dir: &Path) -> String {
+        let Self::Running {
+            reviewers_still_going,
+        } = self
+        else {
+            return String::new();
+        };
+        let waiting = if reviewers_still_going.is_empty() {
+            "its reviewers have all stopped but the run has not finished".to_string()
+        } else {
+            format!("still running: {}", reviewers_still_going.join(", "))
+        };
+        format!(
+            "review run {} is still going ({waiting}); its reviewers' workspaces belong to that \
+             run until it finishes. Let it finish, or interrupt it, and it will release them \
+             itself; `ah review cleanup {}` reclaims whatever is left afterwards",
+            run_dir.display(),
+            run_dir.display(),
+        )
+    }
+}
+
+/// Decide whether `run_dir`'s reviewer workspaces may be released yet.
+///
+/// Asked of the run, never of one reviewer, because the resource being protected
+/// is not only the workspace of the reviewer that is still going: releasing a
+/// finished reviewer's clone tears down substrate its live peers may share (a
+/// ZFS clone's origin snapshot) and deletes the branch the coordinator merge has
+/// not run yet. So one live reviewer holds the whole run's resources.
+///
+/// The owner marker is the authority and the status files only refine the
+/// message, which is what keeps this rule from becoming a leak: a run whose
+/// process is gone is finished, whatever its reviewers managed to record.
+#[must_use]
+pub fn review_run_lifetime(run_dir: &Path, reviewers: &[ReviewerSubSession]) -> ReviewRunLifetime {
+    if !review_run_owner_is_alive(run_dir) {
+        return ReviewRunLifetime::Finished;
+    }
+    ReviewRunLifetime::Running {
+        reviewers_still_going: reviewers
+            .iter()
+            .filter(|reviewer| !reviewer.status_file.exists())
+            .map(|reviewer| reviewer.reviewer.clone())
+            .collect(),
+    }
+}
+
+/// Where a run records one reviewer's exit status. Mirrors
+/// `build_prepared_review_plans`, so a manifest that predates `statusFile` still
+/// resolves to the file its run has been writing all along.
+fn review_reviewer_status_file(run_dir: &Path, reviewer: &str) -> PathBuf {
+    run_dir.join(format!("ah-review-{reviewer}.status"))
+}
+
+fn review_sub_sessions(
+    run_dir: &Path,
+    targets: &[ReviewWorkspaceCleanupTarget],
+) -> Vec<ReviewerSubSession> {
+    targets
+        .iter()
+        .map(|target| ReviewerSubSession {
+            reviewer: target.reviewer.clone(),
+            status_file: target
+                .status_file
+                .clone()
+                .unwrap_or_else(|| review_reviewer_status_file(run_dir, &target.reviewer)),
+        })
+        .collect()
 }
 
 fn review_cleanup_targets_from_plans(
@@ -5102,6 +5987,7 @@ fn review_cleanup_targets_from_plans(
             cleanup_token: plan.workspace.cleanup_token.clone(),
             task_branch: plan.workspace.task_branch.clone(),
             base_commit: plan.workspace.base_commit.clone(),
+            status_file: Some(plan.status_file.clone()),
         })
         .collect()
 }
@@ -5200,7 +6086,17 @@ async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
             )
         })?;
 
-    cleanup_review_run_resources(&targets, &repo_root, &args.run_dir, false, args.dry_run).await
+    let lifetime =
+        review_run_lifetime(&args.run_dir, &review_sub_sessions(&args.run_dir, &targets));
+    cleanup_review_run_resources(
+        &targets,
+        &repo_root,
+        &args.run_dir,
+        &lifetime,
+        false,
+        args.dry_run,
+    )
+    .await
 }
 
 /// Sweep abandoned reviewer worktrees and branches from previous review runs.
@@ -5265,6 +6161,10 @@ async fn cleanup_review_orphans_with_root(
     // do not bail on them when the post-sweep state ends up clean.
     let mut manifest_errors: Vec<String> = Vec::new();
     let mut cleanup_errors: Vec<String> = Vec::new();
+    // Run directories whose run is still going, collected so phase 2 can be
+    // skipped: it force-deletes every `ah-review-*` worktree and branch it can
+    // see, and it cannot tell which run they belong to.
+    let mut live_runs: Vec<PathBuf> = Vec::new();
 
     let entries = fs::read_dir(root)
         .with_context(|| format!("failed to list review root {}", root.display()))?;
@@ -5301,13 +6201,29 @@ async fn cleanup_review_orphans_with_root(
             }
         };
 
+        // A run that is still going is not an orphan. Skipping it is not an
+        // error, and it is not optional either: this sweep used to tear down the
+        // ZFS clones of a review that was still running, because a live run's
+        // manifest looks exactly like a dead one's.
+        let lifetime = review_run_lifetime(run_dir, &review_sub_sessions(run_dir, &targets));
+        if matches!(lifetime, ReviewRunLifetime::Running { .. }) {
+            println!(
+                "Skipping {}: {}",
+                manifest_path.display(),
+                lifetime.refusal(run_dir)
+            );
+            live_runs.push(run_dir.clone());
+            continue;
+        }
+
         println!(
             "Cleaning manifest {} ({} target(s))",
             manifest_path.display(),
             targets.len()
         );
         if let Err(err) =
-            cleanup_review_run_resources(&targets, repo_root, run_dir, false, dry_run).await
+            cleanup_review_run_resources(&targets, repo_root, run_dir, &lifetime, false, dry_run)
+                .await
         {
             cleanup_errors.push(format!("{}: {err:#}", manifest_path.display()));
         }
@@ -5324,7 +6240,23 @@ async fn cleanup_review_orphans_with_root(
     // purposes; the sweep removes them with `git worktree remove --force`
     // followed by `git branch -D`. See the comment above
     // `cleanup_review_orphans` for the rationale.
-    let worktrees = list_review_orphan_worktrees(repo_root).await?;
+    //
+    // It is skipped entirely while any run under `root` is still going. Phase 2
+    // matches on the `ah-review-` prefix alone, so it cannot tell a dead run's
+    // leftovers from the worktree a live reviewer is working in, nor from the
+    // branch a live run has just collected — and it removes both with
+    // `--force`. A sweep that cannot distinguish them must not run.
+    let worktrees = if live_runs.is_empty() {
+        list_review_orphan_worktrees(repo_root).await?
+    } else {
+        println!(
+            "Skipping the phase-2 `ah-review-*` sweep: {} run(s) under {} are still going, and \
+             the sweep cannot tell their worktrees and branches from an orphan's.",
+            live_runs.len(),
+            root.display()
+        );
+        Vec::new()
+    };
 
     let mut phase2_errors: Vec<String> = Vec::new();
     for entry in &worktrees {
@@ -5350,7 +6282,11 @@ async fn cleanup_review_orphans_with_root(
     // is already gone (or never existed). These accumulate when a prior run's
     // worktree-remove succeeded but the branch-delete failed, or when a phase
     // 1 cleanup left behind a stranded branch.
-    let bare_branches = list_review_orphan_bare_branches(repo_root).await?;
+    let bare_branches = if live_runs.is_empty() {
+        list_review_orphan_bare_branches(repo_root).await?
+    } else {
+        Vec::new()
+    };
     for branch in &bare_branches {
         if dry_run {
             println!("Would delete bare orphan review branch {branch}");
@@ -5387,8 +6323,16 @@ async fn cleanup_review_orphans_with_root(
     // branch that is still checked out in a worktree that phase 2 removes).
     // We always surface manifest-level errors (unreadable/unparsable JSON)
     // because no later phase can recover them.
-    let residual_worktrees = list_review_orphan_worktrees(repo_root).await?;
-    let residual_branches = list_review_branches(repo_root).await?;
+    let (residual_worktrees, residual_branches) = if live_runs.is_empty() {
+        (
+            list_review_orphan_worktrees(repo_root).await?,
+            list_review_branches(repo_root).await?,
+        )
+    } else {
+        // Nothing was swept, so nothing is residue: the worktrees and branches
+        // still on disk belong to a run that is using them.
+        (Vec::new(), Vec::new())
+    };
 
     let has_residue = !residual_worktrees.is_empty() || !residual_branches.is_empty();
     if !manifest_errors.is_empty() || has_residue {
@@ -5635,10 +6579,20 @@ async fn remove_review_worktree_and_branch(
     Ok(())
 }
 
-async fn cleanup_review_run_resources(
+/// Release one review run's resources: the reviewers' panes and then their
+/// workspaces, in that order.
+///
+/// `lifetime` is how the caller knows it is allowed to do this at all. The run
+/// itself passes [`ReviewRunLifetime::Finished`] because its reviewer phase has
+/// returned; `ah review cleanup` and `ah review cleanup-orphans` have to *ask*
+/// with [`review_run_lifetime`], because the run they are pointed at may still
+/// be going — and until this gate existed, `cleanup-orphans` would happily
+/// destroy a live run's ZFS clones out from under its reviewers.
+pub async fn cleanup_review_run_resources(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
     run_dir: &Path,
+    lifetime: &ReviewRunLifetime,
     keep_workspaces: bool,
     dry_run: bool,
 ) -> anyhow::Result<()> {
@@ -5646,15 +6600,43 @@ async fn cleanup_review_run_resources(
         println!(
             "Keeping reviewer workspaces and multiplexer windows because --keep-workspaces is set."
         );
+        // Not returning early is the whole point: "keep" has to be *done*, not
+        // merely not-undone. A provider-allocated workspace is kept alive by a
+        // detached owner-liveness worker that this process is the owner of, and
+        // that worker destroys the workspace seconds after this process exits —
+        // it never sees this flag. Declining to tear the workspaces down here
+        // and then exiting is exactly the sequence that destroyed a reviewer's
+        // security fix on a real ZFS run.
+        preserve_review_workspaces_past_this_process(targets, dry_run).await;
         return Ok(());
     }
 
-    // Closing the multiplexer windows is cosmetic; releasing the workspaces
-    // frees real substrate resources (ZFS clones and their origin snapshots).
+    // The lifetime rule, checked before anything is touched: a sub-session's
+    // resources belong to the run, so a run that is still going keeps all of
+    // them. Refused rather than skipped, because the caller asked for a
+    // teardown and did not get one.
+    if matches!(lifetime, ReviewRunLifetime::Running { .. }) {
+        let refusal = lifetime.refusal(run_dir);
+        if dry_run {
+            println!(
+                "Would KEEP every workspace of {}: {refusal}",
+                run_dir.display()
+            );
+            return Ok(());
+        }
+        anyhow::bail!("{refusal}");
+    }
+
+    // Stopping the reviewers comes FIRST, and is not cosmetics: on an
+    // interrupted run the reviewer agents are still alive in their panes, and
+    // releasing a workspace under a live agent destroys whatever it had not
+    // committed. Releasing the workspaces then frees the real substrate
+    // resources (ZFS clones and their origin snapshots).
+    //
     // A `?` here used to skip workspace cleanup entirely whenever the tmux step
     // failed, trading a leaked window for leaked disk. Run both, and report the
     // window failure only if the workspaces released cleanly.
-    let windows = cleanup_review_multiplexer_windows(run_dir, dry_run).await;
+    let windows = stop_review_reviewers(run_dir, dry_run).await;
     let workspaces = cleanup_review_workspaces(targets, repo_root, run_dir, false, dry_run).await;
     match (windows, workspaces) {
         (Ok(()), workspaces) => workspaces,
@@ -5673,7 +6655,10 @@ fn review_window_title(run_dir: &Path) -> String {
     )
 }
 
-async fn cleanup_review_multiplexer_windows(run_dir: &Path, dry_run: bool) -> anyhow::Result<()> {
+/// Stop every reviewer sub-session of this run by closing the multiplexer
+/// windows its panes live in, so that nothing is still writing to a workspace
+/// when the next step releases it.
+async fn stop_review_reviewers(run_dir: &Path, dry_run: bool) -> anyhow::Result<()> {
     let title = review_window_title(run_dir);
     let tmux = match ah_mux::tmux::TmuxMultiplexer::new() {
         Ok(tmux) => tmux,
@@ -5717,6 +6702,73 @@ async fn cleanup_review_multiplexer_windows(run_dir: &Path, dry_run: bool) -> an
     }
 }
 
+/// Make every workspace of this run outlive this process.
+async fn preserve_review_workspaces_past_this_process(
+    targets: &[ReviewWorkspaceCleanupTarget],
+    dry_run: bool,
+) {
+    for target in targets {
+        preserve_review_workspace_past_this_process(target, dry_run).await;
+    }
+}
+
+/// Make one kept workspace outlive this process.
+///
+/// A reviewer workspace is allocated by `ah branch create` with
+/// `AH_BRANCH_EPHEMERAL_OWNER=1`, which is right for the common case: the run
+/// collects the reviewer's work and the clone should die with the run rather
+/// than accumulate. The mechanism that implements it is a detached
+/// owner-liveness worker bound to *this* process, and on owner death it runs
+/// `ah agent workspace cleanup` unconditionally — it consults neither
+/// `--keep-workspaces` nor [`review_teardown_decision`]. So a workspace this
+/// function is not called for is destroyed seconds after `ah review` returns,
+/// however loudly the run said it was keeping it.
+///
+/// `preserve_workspace_past_owner` promotes the workspace's durable resource
+/// intent from session-owned to persistent, which is the same class
+/// `ah branch create` gives a user-created branch: the worker stops treating
+/// owner death as authority to destroy it, the reconciler stops reclaiming it on
+/// a salvage window, and it is removed only by an explicit `ah branch rm`. It
+/// stays listed by `ah branch resources` and flagged there once idle, so this
+/// converts a lost fix into a branch someone has to clean up — not into an
+/// invisible leak.
+///
+/// Best-effort by construction, and warns rather than fails: the caller is
+/// already in the business of *keeping* this workspace, and turning a failure to
+/// upgrade its lifetime into a hard error would replace a workspace that may
+/// still be destroyed with one that certainly is not reported at all. The
+/// failure is loud enough to act on while the workspace still exists.
+async fn preserve_review_workspace_past_this_process(
+    target: &ReviewWorkspaceCleanupTarget,
+    dry_run: bool,
+) {
+    let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) else {
+        return;
+    };
+    if dry_run {
+        println!(
+            "Would preserve {}'s workspace past this process: ah agent workspace preserve --cleanup-token {} --exec-path {}",
+            target.reviewer,
+            display_arg(token),
+            target.exec_path.display()
+        );
+        return;
+    }
+    match crate::agent::workspace::preserve_workspace_past_owner(token, &target.exec_path).await {
+        Ok(Some(intent)) => println!(
+            "{}'s workspace will survive this process: branch {} is now {}; remove it with `ah branch rm {}`.",
+            target.reviewer, intent.branch_id, intent.resource_kind, intent.branch_id
+        ),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(
+            "could not make {}'s workspace {} outlive this process; it may be released when this \
+             process exits, so collect anything it holds now: {error:#}",
+            target.reviewer,
+            target.exec_path.display()
+        ),
+    }
+}
+
 async fn cleanup_review_workspaces(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
@@ -5726,6 +6778,9 @@ async fn cleanup_review_workspaces(
 ) -> anyhow::Result<()> {
     if keep_workspaces {
         println!("Keeping reviewer workspaces because --keep-workspaces is set.");
+        // Kept means kept after this process is gone, too — see
+        // `preserve_review_workspace_past_this_process`.
+        preserve_review_workspaces_past_this_process(targets, dry_run).await;
         return Ok(());
     }
 
@@ -5743,6 +6798,35 @@ async fn cleanup_review_workspaces(
     // reports it — but one unlucky target can no longer strand the others.
     let mut failures = Vec::new();
     for target in targets {
+        // Nothing is released until its commits are in the caller's repository.
+        // `review_teardown_decision` states that as a property of the workspace
+        // instead of trusting an earlier step to have set a flag, which is what
+        // failed on the ZFS run this guard was written for.
+        if let ReviewTeardownDecision::Preserve { reason } =
+            review_teardown_decision(repo_root, &ReviewerBranchToCollect::from(target))
+        {
+            if dry_run {
+                println!(
+                    "Would KEEP {}'s workspace {}: {reason}",
+                    target.reviewer,
+                    target.exec_path.display()
+                );
+            } else {
+                println!(
+                    "Keeping {}'s workspace {} — it holds commits this repository does not have.",
+                    target.reviewer,
+                    target.exec_path.display()
+                );
+                // Refusing to release it is only half of keeping it: see
+                // `preserve_review_workspace_past_this_process`.
+                preserve_review_workspace_past_this_process(target, dry_run).await;
+                failures.push(format!(
+                    "refused to release {}'s workspace: {reason}",
+                    target.reviewer
+                ));
+            }
+            continue;
+        }
         if let Some(token) = target.cleanup_token.as_deref().filter(|token| !token.is_empty()) {
             if dry_run {
                 println!(
@@ -9055,6 +10139,8 @@ mod tests {
             keep_workspaces: false,
             print_prompts: false,
             dry_run: false,
+            verbose: false,
+            slow_threshold: None,
         }
     }
 
@@ -13937,6 +15023,7 @@ mod tests {
             cleanup_token: None,
             task_branch: Some("ah-review-security-auth-missing".to_string()),
             base_commit: None,
+            status_file: None,
         };
 
         cleanup_review_workspaces(&[target], Path::new("."), dir.path(), false, false)
@@ -13958,6 +15045,7 @@ mod tests {
             cleanup_token: None,
             task_branch: Some(branch.to_string()),
             base_commit: None,
+            status_file: None,
         };
 
         cleanup_review_workspaces(&[target], &repo, dir.path(), false, false)
@@ -14000,6 +15088,7 @@ mod tests {
             cleanup_token: Some("zfs:cow-v2:10:snapshot::clone".to_string()),
             task_branch: None,
             base_commit: None,
+            status_file: None,
         };
 
         // These two must still be cleaned even though `doomed` failed first.
@@ -14015,6 +15104,7 @@ mod tests {
                 cleanup_token: None,
                 task_branch: Some((*branch).to_string()),
                 base_commit: None,
+                status_file: None,
             });
         }
 
@@ -14057,6 +15147,7 @@ mod tests {
                 cleanup_token: Some("zfs:cow-v2:10:snapshot::clone".to_string()),
                 task_branch: None,
                 base_commit: None,
+                status_file: None,
             })
             .collect();
 

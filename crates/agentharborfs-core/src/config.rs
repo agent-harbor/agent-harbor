@@ -545,6 +545,15 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 /// cloning so the specified reflink rung of copy-up is actually
 /// reachable.  Call that function directly when you need to know
 /// *whether* cloning is possible, not just where the tree lives.
+///
+/// **This fixed path is only a nominal default.** A HostFs backstore is
+/// process-scoped (see [`crate::session_backstore`]): two processes must
+/// never share one, and it must go away with its last user. The WinFsp
+/// host therefore does not use this directory; it allocates a leased
+/// `<base>/<leaf>-<hash>.host-<token>` session backstore instead, which is
+/// removed or swept once the host is gone. The Linux/macOS FUSE hosts still
+/// use this path directly (see
+/// `specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 7).
 pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
     backstore_placement_for_workspace(workspace_root)
         .base

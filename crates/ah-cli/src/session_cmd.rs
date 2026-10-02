@@ -40,6 +40,14 @@ pub enum SessionCommands {
     Show(SessionShowArgs),
     /// Alias for `show`.
     Get(SessionShowArgs),
+    /// The single advertised report for a finished run or session.
+    ///
+    /// `session.finished` names exactly this command in its `follow_up`, so a
+    /// reader turns an event into an answer without having to learn the run's
+    /// artifact layout (`specs/Agent-Notification-Channel.md` § "The final
+    /// report"). Accepts a run id as well as a session id: a review run is
+    /// identified by its run directory's name and registers no session.
+    Report(crate::session_report::SessionReportArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),
     /// Alias for `logs`.
@@ -697,6 +705,9 @@ pub async fn handle_session_command(
                 write_stdout(format_session_detail(&response.session))
             }
         }
+        // Reads the report the run assembled on the caller's side, so it
+        // answers after every worker workspace is gone.
+        SessionCommands::Report(args) => crate::session_report::run(args, json),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
             if args.follow {
                 follow_session_logs(config, json, args).await
@@ -1183,9 +1194,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
     use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
 
-    let server = args
-        .server
-        .clone()
+    // Remote Mode §4: a direct `--api-base-url` / `AH_API_BASE_URL` is the
+    // explicit remote origin for this attach and takes precedence over
+    // `--server`, `--remote-server`, and the configured default. It routes the
+    // terminal WebSocket straight at the named server with no local daemon.
+    let server = crate::rest_cli::direct_api_base_url_for(&args.rest)
+        .or_else(|| args.server.clone())
         .or_else(|| args.rest.remote_server.clone())
         .or_else(|| config.startup().remote_server.clone());
 

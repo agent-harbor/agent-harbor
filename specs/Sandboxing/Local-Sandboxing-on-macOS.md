@@ -1,3 +1,15 @@
+# Local Sandboxing on macOS
+
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Seatbelt SBPL Profile Generator: `✓` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs))
+- Path Policy Compiler: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
+- CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+- AgentHarborFS FSKit / Interpose Mounts: `✓` ([`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host))
+
+---
+
 ## 1) Scope & goals (macOS‑specific)
 
 - Provide a developer‑illusion environment on macOS: familiar paths, tools, and configs; host build caches usable in place.
@@ -94,7 +106,7 @@ The Seatbelt (SBPL) profile restricts `process‑info*` and task access operatio
 
 - Default‑deny access to sensitive locations (e.g., `$HOME/.ssh`, `$HOME/.gnupg`, cloud credential dirs, keychains). Access only via explicit approval.
 
-TODO: there was an option value that controls the file system access. What we need to state here is that even when this option is more relaxed (allow reads by default), sensitive directories remain blacklisted by default. Is this stated better in the Linux document? The policy is the same on all systems. We can move this into a normative section in the sandbox strategy document and just reference it with a statement that we must comply here (and do the same for the linux sandbox document). The option name must be clearly specified in the normative section. Look for it in Configuration.md perhaps.
+- **Sensitive Path Blacklist Floor**: Even when relaxed read access is configured (e.g. `sandbox.mode = "static"`, where non-blacklisted files are readable without interactive gating), sensitive credential directories remain blocked by default via `sandbox.blacklist-paths`. This includes `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/Library/Keychains`, and cloud credential caches, matching the cross-platform path classification standard ([`Agent-Harbor-Sandboxing-Strategies.md`](Agent-Harbor-Sandboxing-Strategies.md) §5.2) and [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs).
 
 ### 5.3 Dynamic read allow‑list (default mode)
 
@@ -102,9 +114,7 @@ TODO: there was an option value that controls the file system access. What we ne
 
 - Approval takes effect without restarting the target process; denial returns `EACCES/EPERM`.
 
-- Approvals can persist at user / project / organization scopes with TTL and deterministic precedence.
-
-TODO: This also looks like part of the shared normative spec.
+- Approvals can persist at user / project / organization scopes with TTL and deterministic precedence per the unified configuration model in [Configuration.md](../Configuration.md).
 
 ### 5.4 Static RO/overlay mode (opt‑in)
 
@@ -435,3 +445,17 @@ Timeouts yield default‑deny with a clear UI message; all decisions are audited
 - Structured logs (JSON) for launcher, ES extension, and supervisor including session id, pid, op, path/addr, decision, latency.
 
 - Metrics: ES decision rates, cache hit rates, prompt counts, resource usage; exposed to the CLI and UI.
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos): macOS Seatbelt sandbox profile generation (`SbplBuilder`) and sandbox initialization FFI.
+- [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox` on macOS.
+- [`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host): Apple FSKit filesystem host provider on macOS 15.4+.
+
+## Key Integration Tests
+
+- [`crates/ah-cli/tests/sandbox_path_classes.rs`](../../crates/ah-cli/tests/sandbox_path_classes.rs): Asserts §5.2 path classification invariants (workspace CoW, overlay caches, read-only passthrough, blacklisted paths, drive-wide default-deny).
+- [`crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs): Tests macOS sandbox workspace isolation with AgentHarborFS and disable fallback.

@@ -19,6 +19,11 @@ contains ONLY the two new agents' (empty) scaffolding. claude-code/codex have
 no cache fixture here, so they resolve to "no releases" and are skipped — this
 also proves the env file is left untouched for agents that live on the Nix
 side only (their DIY_*_VERSIONS keys are absent).
+
+A third case covers the stale-pin guard for the NIX-ONLY agents (amp, cursor,
+grok, agy). They have no TOOLS entry, so the singular-pin check in _plan_tool
+never saw them: DIY_AMP_VERSION sat outside amp's window and the script exited
+2 ("changes applied") instead of 3 ("page a human").
 """
 
 from __future__ import annotations
@@ -271,9 +276,86 @@ def test_npm_platform_copilot() -> None:
             raise TestFailure(f"prerelease leaked:\n{out}")
 
 
+# ─────────────────────────────────────────────────────────────────────────
+# Case 3: a nix-only agent's pin outside its window pages a human
+# ─────────────────────────────────────────────────────────────────────────
+
+def _mk_nix_amp(path: Path, *, default: str, versions: tuple[str, ...]) -> None:
+    """A scratch nix file holding only amp's window, default and sources."""
+    lines = ["{", f'  amp-default = "{default}";', "  amp = ["]
+    lines += [f'    "{v}"' for v in versions]
+    lines += ["  ];", "  amp-sources = {"]
+    for version in versions:
+        lines.append(f'    "{version}" = {{')
+        lines.append('      "linux-x64" = {')
+        lines.append('        package = "@ampcode/cli-linux-x64";')
+        lines.append('        integrity = "sha512-SEED";')
+        lines.append("      };")
+        lines.append("    };")
+    lines += ["  };", "}"]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_nix_only_pin_outside_window_pages_a_human() -> None:
+    in_window = ("0.0.1785701947-g840756", "0.0.1785788347-g112233")
+    stale = "0.0.1782120930-g64087b"
+
+    with tempfile.TemporaryDirectory(prefix="ah-update-channels-pin-") as tmp:
+        tmp = Path(tmp)
+        nix_file = tmp / "agent-versions.nix"
+        cache = tmp / "cache"
+        cache.mkdir()
+        # No amp packument in the cache: load_amp_packument returns None, the
+        # amp apply arm is a no-op, and the committed window is what the pins
+        # are checked against. That keeps this case about the GUARD and not
+        # about amp's cadence discovery, which case 1 and 2 already cover.
+        (cache / "checksums.json").write_text("{}", encoding="utf-8")
+
+        # (a) A stale Windows DIY singular pin pages a human and writes nothing.
+        _mk_nix_amp(nix_file, default=in_window[-1], versions=in_window)
+        env_file = tmp / "toolchain-versions.env"
+        env_file.write_text(f"DIY_AMP_VERSION={stale}\n", encoding="utf-8")
+        nix_before = nix_file.read_text(encoding="utf-8")
+
+        result = _run(env_file, nix_file, cache)
+        if result.returncode != 3:
+            raise TestFailure(
+                f"expected exit 3 for a stale DIY_AMP_VERSION, got "
+                f"{result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}"
+            )
+        for needle in (f"DIY_AMP_VERSION={stale}", "refusing to auto-bump", in_window[-1]):
+            if needle not in result.stderr:
+                raise TestFailure(f"missing {needle!r} in warning:\n{result.stderr}")
+        if nix_file.read_text(encoding="utf-8") != nix_before:
+            raise TestFailure("the nix file was modified despite the stale pin")
+
+        # (b) The nix default is a pin too, and is checked the same way.
+        _mk_nix_amp(nix_file, default=stale, versions=in_window)
+        env_file.write_text(f"DIY_AMP_VERSION={in_window[0]}\n", encoding="utf-8")
+        result = _run(env_file, nix_file, cache)
+        if result.returncode != 3:
+            raise TestFailure(
+                f"expected exit 3 for a stale amp-default, got {result.returncode}\n"
+                f"stdout={result.stdout}\nstderr={result.stderr}"
+            )
+        if f"amp-default={stale}" not in result.stderr:
+            raise TestFailure(f"amp-default not named in warning:\n{result.stderr}")
+
+        # (c) Both pins in-window: the guard stays quiet and the run reports
+        # the ordinary no-change exit rather than paging anyone.
+        _mk_nix_amp(nix_file, default=in_window[-1], versions=in_window)
+        env_file.write_text(f"DIY_AMP_VERSION={in_window[0]}\n", encoding="utf-8")
+        result = _run(env_file, nix_file, cache)
+        if result.returncode == 3:
+            raise TestFailure(
+                f"in-window pins must not page a human:\n{result.stderr}"
+            )
+
+
 def main() -> int:
     test_new_channels_write_nix_only()
     test_npm_platform_copilot()
+    test_nix_only_pin_outside_window_pages_a_human()
     print("ok")
     return 0
 

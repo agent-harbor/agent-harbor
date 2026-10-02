@@ -1,0 +1,575 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The **per-session event queue** — the substrate primitive every reader
+//! of the agent notification channel shares
+//! (`specs/Agent-Notification-Channel.md` § "The primitive: a
+//! session-scoped queue").
+//!
+//! ## Why a queue and not a stream
+//!
+//! The source survey established that the agents with native support
+//! consume external content through hooks that drain on each tool call or
+//! model step, not by tailing a pipe.  `ah agent monitor` (M2) is
+//! therefore *one reader* of this queue, not the primitive; the hook
+//! drainers, the typed steer call and the proxy note are other readers of
+//! the same rows.
+//!
+//! ## Persistence
+//!
+//! Rows live in `agent_session_events` in the same SQLite file as the rest
+//! of the notification subsystem, so a reader that attaches after an event
+//! was produced still sees it — which is the whole point of `--since`
+//! replay, and the difference between "quiet" and "I missed it".
+//!
+//! ## Monotonic ids, and what coalescing does to them
+//!
+//! Ids are assigned per session, strictly increasing, starting at 1.
+//! [`NO_EVENT_SEEN`] (`0`) is the sentinel for "I have seen nothing".
+//!
+//! Coalescing reuses the router's existing `correlation_id` and its
+//! level-triggered semantics rather than introducing a second mechanism:
+//! appending a kind already present for the same correlation **updates the
+//! existing entry in place** instead of adding a second one, so a
+//! condition that persists costs one line, not one per pass.
+//!
+//! The update **keeps the entry's id**.  An earlier revision re-keyed it to
+//! the tail of the id sequence, reasoning that a reader which had already
+//! consumed that id would otherwise never observe the refresh.  That
+//! reasoning does not survive contact with a live reader, and a real
+//! session proved it: a 32-minute review delivered **seventeen**
+//! `session.slow` lines, one per detector pass, for a single unchanged
+//! condition — while the table held exactly one row.  Re-keying pushes the
+//! row past an attached reader's cursor, so `read_from` hands it back every
+//! time.  That is the spam § "Keeping the bar high" exists to forbid.
+//!
+//! The premise was also too strong.  The only reader that misses an
+//! in-place refresh is one whose cursor is already *past* the entry — that
+//! is, one that has already been told.  What it misses is a cosmetic
+//! counter (`has been running 16m` rather than `15m`); the condition it was
+//! told about has not changed.  A reader that has *not* reached the entry
+//! reads the row as it currently stands and therefore sees the latest text
+//! at the entry's original id.
+//!
+//! So the queue distinguishes two kinds of change:
+//!
+//!   * a **cosmetic refresh** of a still-true condition updates the row in
+//!     place and keeps its id, costing an attached reader nothing;
+//!   * a **material change** — the condition ceasing to hold — is a
+//!     retraction, which *is* a new event with a new id, and so does reach
+//!     a reader that already acted (next section).
+//!
+//! ## Retraction reaches a reader that already acted
+//!
+//! Flipping `retracted` on the original row only helps a reader that has
+//! not reached that id yet.  A reader that already drained the event and
+//! advanced its cursor asks for "everything after K" and is told nothing —
+//! so it keeps acting on an instruction that no longer holds.  The spec's
+//! § "The sink" settles this: *"`supports_retraction: true` — a retraction
+//! is itself an event, carrying the superseded event's id"*.
+//!
+//! [`AgentEventQueue::retract`] therefore does both halves, in **one
+//! transaction** (a half-applied retraction is worse than none):
+//!
+//!   1. it marks the original row `retracted = 1`, so a reader that has not
+//!      reached it is handed the entry marked rather than actionable; and
+//!   2. it appends a **new** event at the tail of the id sequence whose
+//!      `supersedes` names the original id, so a reader past that cursor
+//!      learns of the retraction on its next read.
+//!
+//! The appended event is composed entirely by Agent Harbor — the superseded
+//! row's id and (validated, allowlisted) kind, never its prose — so it is
+//! honestly [`Trust::Substrate`].  Copying the superseded `summary` or
+//! `source` into it would inherit that row's trust, and a retraction that
+//! quoted attacker text would be a `Trust::External` payload wearing a
+//! substrate label.
+//!
+//! ## Tenancy
+//!
+//! Every method takes the caller's `org_id` and filters on it.  The queue
+//! never learns its target from the content it is asked to store — the
+//! same failure this campaign found in nine chat-install endpoints, where
+//! the target organization was read from the request instead of the
+//! authenticated context.
+//!
+//! Isolation is structural rather than a guard: rows are keyed by
+//! `(org_id, session_id, id)` (migration 0003) and ids are assigned per
+//! `(org_id, session_id)`, so **a session id is only ever interpreted
+//! within its own organization**.  0002 keyed the table by
+//! `(session_id, id)` alone and made the append path refuse a session id
+//! another organization had already used; that made the id space
+//! first-writer-wins, i.e. it let one organization squat a session id
+//! belonging to another and deny that session's queue outright.  Two
+//! organizations may now hold the same session id, and neither can read,
+//! retract or perturb the other's rows — including the ids a reader
+//! resumes from.
+
+use crate::agent_admission::AdmissionAllowlist;
+use crate::agent_event::{
+    EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
+};
+use crate::model::Trust;
+use chrono::{DateTime, Utc};
+use sqlx::{Row, SqlitePool};
+
+/// Errors returned by [`AgentEventQueue`].
+#[derive(Debug, thiserror::Error)]
+pub enum QueueError {
+    /// The kind is not in the default-deny allowlist.
+    #[error(transparent)]
+    Admission(#[from] crate::agent_admission::AdmissionError),
+    /// No such event in that session's queue (for this organization).
+    #[error("agent session queue {session_id} has no event {id}")]
+    UnknownEvent { session_id: String, id: EventId },
+    /// A column held a value no current enum variant matches.
+    #[error("agent session event column {column} holds an unknown value: {value}")]
+    UnknownEnum { column: &'static str, value: String },
+    /// A stored `kind` no longer validates — a row written by an
+    /// incompatible binary, or hand-edited.
+    #[error("agent session event has an invalid kind: {0}")]
+    Kind(#[from] EventKindError),
+    /// Bubbled up from sqlx.
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// `source` of every retraction event.  Substrate-composed, and distinct
+/// from any observation point, so a reader can tell at a glance that the
+/// line was written by Agent Harbor itself rather than observed somewhere.
+pub const RETRACTION_SOURCE: &str = "agent_harbor:notification_channel";
+
+/// What [`AgentEventQueue::retract`] did: the entry it marked, and the
+/// retraction event it appended so a reader past that entry is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retraction {
+    /// The original entry, now carrying `retracted: true` and its original
+    /// id.
+    pub superseded: NotificationEvent,
+    /// The appended event, at the tail of the id sequence, whose
+    /// `supersedes` names [`Self::superseded`]'s id.  Always
+    /// [`Trust::Substrate`].
+    pub retraction: NotificationEvent,
+}
+
+/// Append-and-read surface over one SQLite file's `agent_session_events`.
+///
+/// Cheap to clone (holds a [`SqlitePool`] and the allowlist).
+#[derive(Clone)]
+pub struct AgentEventQueue {
+    pool: SqlitePool,
+    allowlist: AdmissionAllowlist,
+}
+
+impl AgentEventQueue {
+    /// Wrap a pool whose schema has already been migrated (see
+    /// [`NotificationStore::run_migrations`](crate::store::NotificationStore::run_migrations)).
+    ///
+    /// The allowlist is supplied rather than constructed here because
+    /// admission is a policy the *deployment* declares once at boot: a
+    /// queue built with [`AdmissionAllowlist::new`] admits nothing, which
+    /// is the correct behaviour for a process that has registered no
+    /// producers.
+    pub fn new(pool: SqlitePool, allowlist: AdmissionAllowlist) -> Self {
+        Self { pool, allowlist }
+    }
+
+    /// The allowlist this queue admits against.
+    pub fn allowlist(&self) -> &AdmissionAllowlist {
+        &self.allowlist
+    }
+
+    /// Append `event` to `session_id`'s queue, or update the existing
+    /// entry when `event.correlation_id` already has one for this kind.
+    ///
+    /// Returns the stored event, including the id the queue assigned.
+    pub async fn append(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        event: NewEvent,
+    ) -> Result<NotificationEvent, QueueError> {
+        // Default-deny first: an unadmitted kind must not reach storage at
+        // all, so that "what is in the queue" is never a weaker statement
+        // than "what the policy allows".
+        self.allowlist.admit(&event.kind)?;
+
+        let ts = Utc::now();
+        let mut tx = self.pool.begin().await?;
+
+        // No cross-tenant guard is needed, and one would be harmful: ids
+        // live in the `(org_id, session_id)` namespace, so another
+        // organization's use of the same session id is invisible here.  The
+        // guard 0002 had — refuse a session id another organization touched
+        // first — is what made a session id squattable; see the module docs.
+        let mut assigned: Option<i64> = None;
+        if let Some(correlation_id) = event.correlation_id.as_deref() {
+            // One statement does the existence check and the update, so a
+            // concurrent producer cannot slip a second entry for the same
+            // correlation in between.  `id` is re-assigned to the tail so
+            // a reader past the old id still observes the update; see the
+            // module docs.
+            assigned = sqlx::query_scalar(
+                "UPDATE agent_session_events \
+                 SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
+                     trust = ?, retracted = 0, supersedes = NULL \
+                 WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+                 RETURNING id",
+            )
+            .bind(ts.to_rfc3339())
+            .bind(event.severity.as_str())
+            .bind(&event.source)
+            .bind(&event.summary)
+            .bind(event.follow_up.as_deref())
+            .bind(event.trust.as_str())
+            .bind(org_id)
+            .bind(session_id)
+            .bind(event.kind.as_str())
+            .bind(correlation_id)
+            // `fetch_all`, not `fetch_optional`: a `RETURNING` statement
+            // only applies its writes as it is stepped, so abandoning it
+            // after the first row can leave the update half-done.  There is
+            // at most one row by construction (the unique index on
+            // `(org_id, session_id, kind, correlation_id)`).
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .next();
+        }
+
+        let id = match assigned {
+            Some(id) => id,
+            None => {
+                // `COALESCE(MAX(id), 0) + 1` inside the INSERT keeps id
+                // assignment a single statement, so two appends racing on
+                // the same session cannot compute the same next id.
+                sqlx::query_scalar(
+                    "INSERT INTO agent_session_events \
+                     (org_id, session_id, id, ts, kind, severity, source, summary, \
+                      follow_up, trust, correlation_id, retracted, supersedes) \
+                     SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL \
+                     FROM agent_session_events WHERE org_id = ? AND session_id = ? \
+                     RETURNING id",
+                )
+                .bind(org_id)
+                .bind(session_id)
+                .bind(ts.to_rfc3339())
+                .bind(event.kind.as_str())
+                .bind(event.severity.as_str())
+                .bind(&event.source)
+                .bind(&event.summary)
+                .bind(event.follow_up.as_deref())
+                .bind(event.trust.as_str())
+                .bind(event.correlation_id.as_deref())
+                .bind(org_id)
+                .bind(session_id)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+
+        tx.commit().await?;
+
+        Ok(NotificationEvent {
+            id: id as EventId,
+            ts,
+            kind: event.kind,
+            severity: event.severity,
+            source: event.source,
+            summary: event.summary,
+            follow_up: event.follow_up,
+            trust: event.trust,
+            correlation_id: event.correlation_id,
+            retracted: false,
+            supersedes: None,
+        })
+    }
+
+    /// Every event in `session_id`'s queue with an id **strictly greater
+    /// than** `after`, in id order.
+    ///
+    /// Pass [`NO_EVENT_SEEN`] to read from the beginning.
+    ///
+    /// **Retracted entries are included**, carrying `retracted: true`: a
+    /// reader that had not seen the entry is told the condition existed and
+    /// resolved, rather than left to discover it by acting.  Filtering them
+    /// out here was considered and rejected — it would leave the retraction
+    /// event (which names an id by number) dangling for a fresh reader that
+    /// had never been shown the id it supersedes.
+    ///
+    /// A retraction event appended by [`Self::retract`] is an ordinary row
+    /// and is returned like any other, with `supersedes: Some(k)` and
+    /// `retracted: false` (it is news, not a retracted instruction).
+    pub async fn read_from(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        after: EventId,
+    ) -> Result<Vec<NotificationEvent>, QueueError> {
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                    correlation_id, retracted, supersedes \
+             FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id > ? \
+             ORDER BY id ASC",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(after)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_event).collect()
+    }
+
+    /// The one **live** entry for `(kind, correlation_id)` in `session_id`'s
+    /// queue, or `None`.
+    ///
+    /// "Live" means: not retracted, and not itself a retraction event. This is
+    /// the lookup a level-triggered producer needs to answer "is the condition
+    /// I published still standing?" — the question
+    /// [`AgentSessionProgress::publish_finished`] asks before it retracts a
+    /// `session.slow` on finish.
+    ///
+    /// There is at most one by construction: the unique index on
+    /// `(org_id, session_id, kind, correlation_id)` is what makes
+    /// [`Self::append`]'s coalescing an update rather than a second row, and a
+    /// retraction event deliberately carries a NULL `correlation_id` so it
+    /// cannot collide with the row it supersedes.
+    ///
+    /// `org_id` filters, as everywhere here: a producer cannot discover — let
+    /// alone retract — another organization's entry by guessing a session id.
+    ///
+    /// [`AgentSessionProgress::publish_finished`]: crate::agent_session_producers::AgentSessionProgress::publish_finished
+    pub async fn find_live_correlated(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        kind: &EventKind,
+        correlation_id: &str,
+    ) -> Result<Option<NotificationEvent>, QueueError> {
+        let row = sqlx::query(
+            "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                    correlation_id, retracted, supersedes \
+             FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
+               AND retracted = 0 AND supersedes IS NULL \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(kind.as_str())
+        .bind(correlation_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(row_to_event).transpose()
+    }
+
+    /// The highest id currently in `session_id`'s queue, or
+    /// [`NO_EVENT_SEEN`] when it is empty.
+    pub async fn latest_id(&self, org_id: &str, session_id: &str) -> Result<EventId, QueueError> {
+        let max: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(id) FROM agent_session_events WHERE org_id = ? AND session_id = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(max.map(|id| id as EventId).unwrap_or(NO_EVENT_SEEN))
+    }
+
+    /// Retract one entry: mark it, **and** append the retraction as its own
+    /// event so a reader that already drained it is told.
+    ///
+    /// Both halves happen in one transaction, because a retraction that
+    /// half-applies — the flag set but no event appended, or an event
+    /// appended for a row that is still live — is worse than one that does
+    /// not apply at all.
+    ///
+    /// The original row keeps its id: the entry a reader has not reached yet
+    /// must stay where that reader will find it, marked rather than
+    /// re-ordered.  The retraction event is assigned the next id in the
+    /// `(org_id, session_id)` sequence, which is what carries the news past a
+    /// cursor that is already beyond the original.
+    ///
+    /// **Idempotent.** Retracting an entry that is already retracted does
+    /// not append a second retraction event; it returns the one that is
+    /// already there.  Otherwise a caller that retracts twice would spend a
+    /// line of the reader's context per call, which is the amplification this
+    /// channel's whole policy exists to prevent.  (An entry retracted by a
+    /// binary that predates the retraction event gets one appended on the
+    /// next call, so those queues heal rather than staying silent.)
+    ///
+    /// Returns both rows, so a caller can log or forward either.
+    pub async fn retract(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        id: EventId,
+    ) -> Result<Retraction, QueueError> {
+        let db_id = i64::try_from(id).unwrap_or(i64::MAX);
+        // An explicit transaction, and `fetch_all` rather than
+        // `fetch_optional`: in autocommit mode a `RETURNING` statement that
+        // is abandoned after its first row can leave the write uncommitted,
+        // which would make a retraction silently not happen — the one
+        // failure this method exists to prevent.
+        let mut tx = self.pool.begin().await?;
+
+        // The pre-state, because `RETURNING` reports the row *after* the
+        // update and so cannot say whether this retraction is the first one.
+        let already_retracted: Option<bool> = sqlx::query_scalar::<_, i64>(
+            "SELECT retracted FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(db_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(|flag| flag != 0);
+
+        let row = sqlx::query(
+            "UPDATE agent_session_events SET retracted = 1 \
+             WHERE org_id = ? AND session_id = ? AND id = ? \
+             RETURNING id, ts, kind, severity, source, summary, follow_up, trust, \
+                       correlation_id, retracted, supersedes",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(db_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .next();
+        let superseded = match row {
+            Some(row) => row_to_event(&row)?,
+            None => {
+                return Err(QueueError::UnknownEvent {
+                    session_id: session_id.to_string(),
+                    id,
+                });
+            }
+        };
+
+        // The retraction event.  Every byte of it is Agent Harbor's: the
+        // superseded id and its kind (validated `[a-z0-9_.]`, and admitted
+        // by the allowlist before the original was stored).  The superseded
+        // `summary`, `source` and `follow_up` are deliberately *not* carried
+        // over — they may be `Trust::External` prose, and inheriting them
+        // would put attacker-controlled text behind a `substrate` label.
+        //
+        // `correlation_id` stays NULL as well: reusing the superseded row's
+        // would collide with it on the unique
+        // `(org_id, session_id, kind, correlation_id)` index, and a
+        // retraction is not a second instance of the condition.
+        //
+        // `severity` is `Info`: "you can stop acting on that" never asks the
+        // agent to look harder than the original did.
+        //
+        // A repeat retraction reuses the event that is already there rather
+        // than appending another line.
+        if already_retracted == Some(true) {
+            let existing = sqlx::query(
+                "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
+                        correlation_id, retracted, supersedes \
+                 FROM agent_session_events \
+                 WHERE org_id = ? AND session_id = ? AND supersedes = ? \
+                 ORDER BY id ASC LIMIT 1",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(db_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(existing) = existing {
+                let retraction = row_to_event(&existing)?;
+                tx.commit().await?;
+                return Ok(Retraction {
+                    superseded,
+                    retraction,
+                });
+            }
+        }
+
+        let ts = Utc::now();
+        let summary = format!(
+            "retraction: event {id} ({}) no longer applies",
+            superseded.kind
+        );
+        let retraction_id: i64 = sqlx::query_scalar(
+            "INSERT INTO agent_session_events \
+             (org_id, session_id, id, ts, kind, severity, source, summary, \
+              follow_up, trust, correlation_id, retracted, supersedes) \
+             SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, ? \
+             FROM agent_session_events WHERE org_id = ? AND session_id = ? \
+             RETURNING id",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(ts.to_rfc3339())
+        .bind(superseded.kind.as_str())
+        .bind(EventSeverity::Info.as_str())
+        .bind(RETRACTION_SOURCE)
+        .bind(&summary)
+        .bind(Trust::Substrate.as_str())
+        .bind(db_id)
+        .bind(org_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(Retraction {
+            retraction: NotificationEvent {
+                id: retraction_id as EventId,
+                ts,
+                kind: superseded.kind.clone(),
+                severity: EventSeverity::Info,
+                source: RETRACTION_SOURCE.to_string(),
+                summary,
+                follow_up: None,
+                trust: Trust::Substrate,
+                correlation_id: None,
+                retracted: false,
+                supersedes: Some(superseded.id),
+            },
+            superseded,
+        })
+    }
+}
+
+fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, QueueError> {
+    let id: i64 = row.get("id");
+    let ts: String = row.get("ts");
+    let kind: String = row.get("kind");
+    let severity: String = row.get("severity");
+    let trust: String = row.get("trust");
+    let retracted: i64 = row.get("retracted");
+    Ok(NotificationEvent {
+        id: id as EventId,
+        ts: parse_ts(&ts)?,
+        kind: EventKind::new(kind)?,
+        severity: EventSeverity::from_str_db(&severity).ok_or(QueueError::UnknownEnum {
+            column: "severity",
+            value: severity,
+        })?,
+        source: row.get("source"),
+        summary: row.get("summary"),
+        follow_up: row.get("follow_up"),
+        trust: Trust::from_str_db(&trust).ok_or(QueueError::UnknownEnum {
+            column: "trust",
+            value: trust,
+        })?,
+        correlation_id: row.get("correlation_id"),
+        retracted: retracted != 0,
+        supersedes: row.get::<Option<i64>, _>("supersedes").map(|id| id as EventId),
+    })
+}
+
+fn parse_ts(raw: &str) -> Result<DateTime<Utc>, QueueError> {
+    DateTime::parse_from_rfc3339(raw).map(|ts| ts.with_timezone(&Utc)).map_err(|_| {
+        QueueError::UnknownEnum {
+            column: "ts",
+            value: raw.to_string(),
+        }
+    })
+}

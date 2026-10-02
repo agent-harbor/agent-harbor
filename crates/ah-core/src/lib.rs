@@ -129,7 +129,7 @@ pub use remote_workspace_files_enumerator::RemoteWorkspaceFilesEnumerator;
 pub use ah_domain_types::{LogLevel, TaskState, ToolStatus, WorkingCopyMode};
 
 /// Agent execution engine for spawning and managing agent processes.
-pub use agent_executor::{AgentExecutionConfig, AgentExecutor};
+pub use agent_executor::{AgentExecutionConfig, AgentExecutor, SESSION_RECORDING_AHR_FILE_NAME};
 
 /// Agent catalog and enumeration functionality.
 pub use agent_catalog::{

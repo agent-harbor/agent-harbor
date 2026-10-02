@@ -234,7 +234,7 @@ fn drive_plan_single(agent: &str) {
         "--include",
         agent,
         "--directory",
-        "specs/Public",
+        "specs",
         "Add offline-first sync to the task manager",
     ]);
 

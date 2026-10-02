@@ -56,6 +56,21 @@ pub enum Error {
 
     #[error("Encryption error: {0}")]
     Encryption(String),
+
+    #[error("Credential scope violation: {0}")]
+    ScopeViolation(String),
+
+    #[error("Agent profile is not onboarding-safe: {0}")]
+    ProfileUnsafe(String),
+
+    #[error("Login-flow automation error: {0}")]
+    LoginFlow(String),
+
+    /// A mid-session credential hot-swap could not proceed on a proven-safe path
+    /// for this agent, so AH fails closed and surfaces a typed halt rather than
+    /// risk a wrong impersonation (M5, per-agent Capability Model).
+    #[error("Credential hot-swap failed closed: {0}")]
+    HotSwapFailClosed(String),
 }
 
 impl Error {
@@ -107,6 +122,10 @@ impl Error {
             Self::DirectoryNotAccessible(_) => "directory not accessible",
             Self::FileCorruption(_) => "file corruption detected",
             Self::Encryption(_) => "encryption error",
+            Self::ScopeViolation(_) => "credential scope violation",
+            Self::ProfileUnsafe(_) => "agent profile not onboarding-safe",
+            Self::LoginFlow(_) => "login-flow automation error",
+            Self::HotSwapFailClosed(_) => "credential hot-swap failed closed",
         }
     }
 }

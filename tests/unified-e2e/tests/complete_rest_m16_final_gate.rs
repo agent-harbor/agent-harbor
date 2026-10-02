@@ -263,6 +263,8 @@ async fn e2e_complete_rest_task_details_full_surface() -> Result<()> {
     )
     .await?;
 
+    assert_delivery_journal(&server, &child_session_id, &feedback.id).await?;
+
     run_cli_spot_checks(
         &root,
         &evidence_dir,
@@ -809,6 +811,69 @@ async fn run_browser_journey(
             evidence_dir.display(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// The browser journey exercises both live-delivery routes against the same
+/// consumer-less live session, so the durable journal is the ground truth for
+/// what each one actually did.
+///
+/// Both must reach `delivered`: delivery is liveness-agnostic, so a live
+/// session with no structured-prompt consumer takes the terminal route for a
+/// follow-up prompt and for a feedback answer alike, and
+/// `specs/REST-Service/API.md` reports `answered` exactly when that operation
+/// finalized. Asserting the pair here stops a future change from silently
+/// dropping either one behind a green HTTP status.
+async fn assert_delivery_journal(
+    server: &RunningServer,
+    session_id: &str,
+    feedback_id: &str,
+) -> Result<()> {
+    let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let operations = server
+        .state
+        .session_store
+        .session_delivery_store(&org_id)
+        .context("the M16 server must own a durable delivery journal")?
+        .list_for_session(session_id)
+        .await
+        .context("read the durable delivery journal")?;
+    let journal = operations
+        .iter()
+        .map(|operation| {
+            (
+                operation.source_kind.clone(),
+                operation.state.as_str().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    if journal
+        != vec![
+            ("direct".to_string(), "delivered".to_string()),
+            ("feedback".to_string(), "delivered".to_string()),
+        ]
+    {
+        bail!("unexpected durable delivery journal for {session_id}: {journal:?}");
+    }
+
+    let feedback = ah_local_db::FeedbackRequestStore::new(
+        server.state.db.pool(),
+        &ah_local_db::TenantContext::default(),
+    )
+    .get(ah_local_db::FeedbackRequestId(
+        feedback_id
+            .parse::<i64>()
+            .context("the M16 feedback request id is the durable row id")?,
+    ))
+    .await
+    .context("read the answered feedback row")?
+    .context("the M16 feedback request still exists")?;
+    if feedback.status != ah_local_db::FeedbackStatus::Answered {
+        bail!(
+            "feedback {feedback_id} must be answered after the browser journey, got {:?}",
+            feedback.status
         );
     }
     Ok(())

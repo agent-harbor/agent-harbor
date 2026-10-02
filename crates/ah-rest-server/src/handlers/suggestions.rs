@@ -57,6 +57,7 @@ use ah_local_db::{
     ResolvedShareGrant, SessionDeliveryAuditEvent, SessionDeliveryCompletion, SessionDeliveryState,
     SessionSuggestionRecord, SessionSuggestionStore, ShareGrantStore, TenantContext, TenantId,
 };
+use ah_notification_routing::model::Trust;
 use ah_notification_routing::{AwaitOutcome, ResolvedNotification};
 use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::sharing::{ApprovalPolicy, ShareMode, effective_capability};
@@ -533,6 +534,7 @@ async fn publish_pending_notification(
         source: NotificationSource::ManagerAgent {
             session_id: session_id.to_string(),
         },
+        trust: Trust::External,
         payload: NotificationPayload {
             title: format!(
                 "Suggestion from {} awaiting approval",
@@ -679,6 +681,7 @@ fn resume_awaiting_requester(
             source: NotificationSource::ManagerAgent {
                 session_id: rec.session_id.clone(),
             },
+            trust: Trust::External,
             payload: NotificationPayload {
                 title: format!("Decision on proposal from {}", rec.suggester_display),
                 body: rec.edited_body.clone().or_else(|| Some(rec.body.clone())),

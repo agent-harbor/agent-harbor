@@ -699,7 +699,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         .expect("register gateway node on Postgres");
     let gateways = ExecutorGatewayStore::new(pool);
     let claim = gateways
-        .claim_authorized(&cell_id, &vm_id, &node_id, 60, &tenant, &serial)
+        .claim_authorized(&cell_id, &vm_id, &node_id, 60, &serial)
         .await
         .expect("claim tenant-authorized gateway on Postgres");
     assert!(claim.claimed);

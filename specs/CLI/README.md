@@ -68,6 +68,7 @@ Shell completions are provided via the `ah shell-completion` command group. They
 - Actual top-level global flags:
   - `--repo <PATH|URL>`: Target repository (filesystem path in local runs; git URL may be used by some servers). If omitted, AH auto-detects a VCS root by walking parent directories and checking all supported VCS.
   - `--config <PATH>`: Additional configuration file to load (sits just below CLI flags in precedence order).
+  - `--api-base-url <URL>`: Base URL of the Agent Harbor REST server every REST-backed subcommand talks to, e.g. `ah --api-base-url https://harbor.corp session attach`. Declared `global = true` on the top-level parser, so it is accepted before or after any subcommand. ENV: `AH_API_BASE_URL`.
   - `--json`: Emit machine-readable JSON.
   - `--non-interactive`: Fail instead of prompting when user input is required.
   - `--quiet`: Reduce output
@@ -119,6 +120,7 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah milestone`                                                                  | [milestone.md](./milestone.md)               | Milestone tracking, status queries, and verification gates                                             |
 | `ah voice`                                                                      | [voice.md](./voice.md)                       | Voice interface and transcription channels                                                             |
 | `ah workspace`                                                                  | [workspace.md](./workspace.md)               | Workspace allocation, isolation modes, and path management                                             |
+| `ah agent sandbox`                                                              | [agent-sandbox.md](./agent-sandbox.md)       | Run a command in a local sandbox, in-process or as a daemon sandbox job                                |
 | `ah <agent>` (direct launchers)                                                 | [direct-launchers.md](./direct-launchers.md) | Direct launchers for Claude, Codex, Gemini, Copilot, Cursor, Goose                                     |
 | `ah code`                                                                       | [code.md](./code.md)                         | Direct coding agent launcher                                                                           |
 | `ah review`                                                                     | [review.md](./review.md)                     | Automated code review workflows                                                                        |
@@ -132,6 +134,7 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah open`                                                                       | [open.md](./open.md)                         | URL scheme dispatch and editor focus integration                                                       |
 | `ah ssh` / `ah winrm`                                                           | [ssh.md](./ssh.md)                           | Remote session launchers over SSH and WinRM                                                            |
 | `ah team` / `ah grants`                                                         | [team.md](./team.md)                         | Organization teams, membership, and BYOS authorization grants                                          |
+| `ah sandbox`                                                                    | [sandbox.md](./sandbox.md)                   | Command execution inside isolated Linux/macOS/Windows sandboxes                                        |
 
 ## Local State
 
@@ -277,5 +280,4 @@ For detailed exit codes specific to the `ah task` command, see the [Exit Codes](
 ## Security Notes
 
 - Honors admin-enforced config. Secrets never printed. `nosandbox` runtime gated and requires explicit opt-in.
-
-Implementation roadmap: TBD - phased delivery of the CLI/TUI, daemon runtime, sandbox commands, and packaging milestones.
+- For sandbox command invocation details, see [sandbox.md](./sandbox.md).

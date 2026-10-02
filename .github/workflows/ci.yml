@@ -107,6 +107,9 @@ jobs:
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
+      - name: Verify release publisher least privilege
+        run: just test-publish-release-workflow-contract
+
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
         env:
@@ -476,6 +479,29 @@ jobs:
       - name: Check workspace dependency alignment
         run: just check-workspace-dep-alignment
 
+      # TPWI M13 residual 2. Two artifacts exist in both repositories — the
+      # red-team catalog and the manifest conformance vectors — and each side
+      # pins only its OWN copy, so a one-sided REGENERATION leaves both sides
+      # green with the copies parted. No single-repository test can see that:
+      # there is no repository in which both trees are guaranteed present, so a
+      # test would have to skip somewhere, and a test that skips is a false
+      # green.
+      #
+      # This step is therefore wired into THIS job and into no other, because
+      # this is the job that already checks the submodule out. Where a tree is
+      # missing the check is ABSENT rather than skipped, and the recipe itself
+      # exits non-zero if either tree is not there.
+      # The check normalizes the re-rendered `.ts` copies with the repository's
+      # prettier (`yarn prettier`), which needs the JS dependencies installed.
+      # On a fresh checkout yarn otherwise refuses with "Couldn't find the
+      # node_modules state file", and because the recipe silences prettier's
+      # stdout the job failed with no message at all.
+      - name: Install JS deps
+        run: yarn install
+
+      - name: Check cross-tree generated artifacts agree
+        run: just check-cross-tree-generated-artifacts
+
       # AH_REQUIRE_PLATFORM=1 turns "submodule absent" into a hard failure. This
       # job exists solely to run those tests, so a checkout that silently failed
       # to fetch the private submodule must not report success having run none.
@@ -502,14 +528,105 @@ jobs:
       - name: Validate hosted credential-split NixOS units
         run: just test-hosted-credential-split-nix
 
+  # --------------------------------------------------------------------------
+  # Linux sandbox isolation (AH4 gate `t_ah_sandbox_isolation_confirmed`).
+  #
+  # The generic `test` job above runs `--lib` tests only and filters out
+  # sandbox-core and sandbox-integration, so until this job no sandbox
+  # isolation test ran in blocking CI on any OS. This job runs the isolation
+  # invariants — process enumeration, signal/kill, same-port TCP+UDP,
+  # filesystem default-deny (agent-harbor#589, #595) and no residue — through
+  # sandbox-core directly and through `ah agent sandbox`, and it is folded into
+  # the required `Rust tests` gate below.
+  #
+  # Runner: `[self-hosted, linux, x64, ephemeral]`. The suites need
+  # unprivileged user namespaces, overlayfs in a user namespace and cgroup-v2
+  # delegation from a systemd *user* manager. The ephemeral Incus runners
+  # provide the first two (security.nesting) and a passwordless-sudo runner
+  # user for which the prerequisite step enables lingering, which provides the
+  # third. `ephemeral` is required, not decorative: the persistent NixOS
+  # runners run the Actions runner as a system service user with no systemd
+  # user manager, and providing one there would mean enabling lingering on a
+  # long-lived host, which outlives the job and changes that host for every
+  # later job. A fresh guest takes the change and is then destroyed. See
+  # docs/Sandbox-Isolation-Testing.md.
+  #
+  # The suites FAIL rather than skip when a capability is missing
+  # (AH_RUN_CI_SKIPPED_TESTS turns off `skip_in_ci!`), so a runner that lost a
+  # capability shows up red, never as a vacuous green.
+  # --------------------------------------------------------------------------
+  sandbox-isolation:
+    name: Sandbox isolation | x86_64-linux
+    runs-on: [self-hosted, linux, x64, ephemeral] # fresh guest: lingering for cgroup delegation (see above)
+    # Cold build of `ah` plus the sandbox test closure, like the `test` job.
+    timeout-minutes: 180
+    env:
+      AH_DEV_MODE: '1'
+      AH_RUN_CI_SKIPPED_TESTS: '1'
+
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      # Enables lingering for the runner user (ephemeral guest, sudo) so
+      # `systemd-run --user` can delegate a cgroup, exports the session bus to
+      # later steps, then fails with one line per missing capability.
+      - name: Provide and check sandbox prerequisites
+        run: scripts/check-sandbox-isolation-prereqs.sh --provision
+
+      - name: Run Linux sandbox isolation suites
+        run: just test-sandbox-isolation
+
+      - name: Restore host loader environment for Actions runtime
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: echo 'LD_LIBRARY_PATH=' >> "$GITHUB_ENV"
+
+      - name: Upload isolation test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-isolation-logs
+          path: |
+            target/test-logs/
+            target/nextest/default/junit.xml
+          if-no-files-found: ignore
+
   # Gate job: single stable check name for branch protection.
   # Adding or removing test shards only requires changing LINUX_SHARDS above;
   # no branch-protection update is needed because this job name never changes.
   # The commercial-platform leg is folded into this same gate because
   # `just test-rust` now runs both workspaces — the two are one Rust baseline.
+  # The Linux sandbox isolation job is folded in too, which is what makes the
+  # isolation invariants a blocking check without a branch-protection change.
   rust-tests:
     name: Rust tests
-    needs: [test, commercial-platform-pg]
+    needs: [test, commercial-platform-pg, sandbox-isolation]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
     if: always()
@@ -522,6 +639,10 @@ jobs:
           fi
           if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then
             echo "::error::commercial-platform-pg failed (result: ${{ needs.commercial-platform-pg.result }})"
+            exit 1
+          fi
+          if [ "${{ needs.sandbox-isolation.result }}" != "success" ]; then
+            echo "::error::sandbox-isolation failed (result: ${{ needs.sandbox-isolation.result }})"
             exit 1
           fi
 
