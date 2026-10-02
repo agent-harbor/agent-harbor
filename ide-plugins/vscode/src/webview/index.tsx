@@ -49,6 +49,10 @@ type SessionStatus =
   | 'completed'
   | 'failed'
   | 'cancelled'
+  // The resource-axis terminal states: the work ended with its resources still
+  // held (`finished`) or released (`reclaimed`).
+  | 'finished'
+  | 'reclaimed'
   | string;
 
 interface SidebarSession {

@@ -1121,8 +1121,26 @@ impl LegacySessionEventSummary {
 }
 
 /// Resolve equal-timestamp status races independently of source/iteration
-/// order. The rank follows the contract enum's lifecycle order, making a
-/// terminal outcome win over a transitional state emitted at the same instant.
+/// order. The rank follows the **lifecycle** order, making the later state win
+/// over an earlier one emitted at the same instant.
+///
+/// ## Lifecycle order, not enum order
+///
+/// These used to coincide. They no longer do: `Finished` and `Reclaimed` were
+/// appended to `SessionStatus` last, so that the SSZ tag numbering of the
+/// existing variants did not move, but on the lifecycle `Finished` is reached
+/// *before* an outcome, not after. `fan_out_parent::Child::session_status` is
+/// the derivation that says so — a child goes `Running` → `Finished` (the work
+/// ended, its resources are still held) → `Released(outcome)` once teardown
+/// lets the workspace go. So `Finished` ranks BELOW the outcomes: a
+/// same-instant pair of `finished` and `completed` must settle on `completed`,
+/// which is the later of the two, exactly as a `stopping`/`stopped` pair
+/// settles on `stopped`.
+///
+/// `Reclaimed` ranks above the outcomes. It is the other way a released
+/// session can end and is mutually exclusive with them, so it never really
+/// ties with one; ranking it last keeps the resource axis from being rewound
+/// if it ever does.
 fn legacy_status_tie_rank(status: &SessionStatus) -> u8 {
     match status {
         SessionStatus::Queued => 0,
@@ -1133,9 +1151,11 @@ fn legacy_status_tie_rank(status: &SessionStatus) -> u8 {
         SessionStatus::Resuming => 5,
         SessionStatus::Stopping => 6,
         SessionStatus::Stopped => 7,
-        SessionStatus::Completed => 8,
-        SessionStatus::Failed => 9,
-        SessionStatus::Cancelled => 10,
+        SessionStatus::Finished => 8,
+        SessionStatus::Completed => 9,
+        SessionStatus::Failed => 10,
+        SessionStatus::Cancelled => 11,
+        SessionStatus::Reclaimed => 12,
     }
 }
 
@@ -1526,13 +1546,7 @@ fn agent_config_authority_from_state(state: PersistedAgentConfigState) -> AgentC
 }
 
 fn session_status_is_terminal(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    status.is_terminal()
 }
 
 fn reconcile_session_with_live_recorder_process(session: &mut Session) {
@@ -1993,13 +2007,7 @@ fn legacy_internal_session_from_summary(
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
     let status = summary.status.unwrap_or(SessionStatus::Completed);
-    let ended_at = if matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    ) {
+    let ended_at = if status.is_terminal() {
         summary.latest_event_at.or(started_at)
     } else {
         None
@@ -6891,13 +6899,7 @@ pub async fn delete_session(
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    let was_terminal = matches!(
-        internal_session.session.status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    );
+    let was_terminal = internal_session.session.status.is_terminal();
 
     // The executor is the only authoritative source for remote workspace
     // inspection. Capture it before task-controller cancellation, status
@@ -6964,13 +6966,7 @@ pub async fn stop_session(
             // outage. Otherwise surface the original error unchanged.
             maybe_safety_fallback_stop(&state, &session_id, &e, "stop session").await?;
         }
-    } else if !matches!(
-        internal_session.session.status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    ) {
+    } else if !internal_session.session.status.is_terminal() {
         internal_session.session.status = SessionStatus::Stopped;
         internal_session.session.ended_at = Some(chrono::Utc::now());
         if let Err(e) = state.session_store.update_session(&session_id, &internal_session).await {
@@ -9807,14 +9803,7 @@ async fn gate_attach_permission(
 /// `Pausing`/`Paused` are deliberately NOT terminal: a paused agent still has
 /// a PTY, and attaching to watch a paused session is a normal thing to do.
 fn session_has_ended(status: &ah_rest_api_contract::SessionStatus) -> bool {
-    use ah_rest_api_contract::SessionStatus;
-    matches!(
-        status,
-        SessionStatus::Stopped
-            | SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-    )
+    status.is_terminal()
 }
 
 /// Thin wrapper so the decision function has one call site in this file.
@@ -10369,13 +10358,7 @@ fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
 
 fn session_event_is_terminal(event: &SessionEvent) -> bool {
     if let SessionEvent::Status(ref status_event) = event {
-        matches!(
-            status_event.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-        )
+        status_event.status.is_terminal()
     } else {
         false
     }
@@ -11596,6 +11579,53 @@ mod tests {
                 "equal timestamps must use the documented lifecycle rank regardless of iteration order; test log: {}",
                 log_path.display()
             );
+        }
+
+        // The resource axis, which the enum's own variant order does NOT
+        // follow: `Finished` and `Reclaimed` are appended last so the SSZ tag
+        // numbering of the existing variants stays put, while on the lifecycle
+        // `Finished` is reached BEFORE an outcome and `Reclaimed` after one.
+        // Ranking by enum position would make a same-instant `finished` beat
+        // `completed` and rewind the pair to the earlier of the two.
+        let at = newer_running.timestamp();
+        for (a, b, expected, why) in [
+            (
+                SessionStatus::Finished,
+                SessionStatus::Completed,
+                SessionStatus::Completed,
+                "a verdict is reached AFTER `finished` (a child goes running → finished →                  its outcome once teardown releases its workspace), so a same-instant pair                  must settle on the verdict",
+            ),
+            (
+                SessionStatus::Completed,
+                SessionStatus::Reclaimed,
+                SessionStatus::Reclaimed,
+                "`reclaimed` is on the far side of the resource axis, so a same-instant                  outcome frame must not rewind it",
+            ),
+            (
+                SessionStatus::Running,
+                SessionStatus::Finished,
+                SessionStatus::Finished,
+                "`finished` is still later than `running`",
+            ),
+        ] {
+            for events in [
+                vec![
+                    SessionEvent::status(a.clone(), at),
+                    SessionEvent::status(b.clone(), at),
+                ],
+                vec![
+                    SessionEvent::status(b.clone(), at),
+                    SessionEvent::status(a.clone(), at),
+                ],
+            ] {
+                let summary = legacy_session_summary_from_events(&events);
+                assert_eq!(
+                    summary.status,
+                    Some(expected.clone()),
+                    "{a} vs {b} at the same instant must settle on {expected}: {why};                      test log: {}",
+                    log_path.display()
+                );
+            }
         }
     }
 

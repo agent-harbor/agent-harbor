@@ -68,7 +68,20 @@ const BLOCKED_STATUSES = new Set([
 const RUNNING_STATUSES = new Set(['provisioning', 'running', 'pausing', 'resuming', 'stopping']);
 
 const QUEUED_STATUSES = new Set(['pending', 'queued']);
-const COMPLETED_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+// `finished` (work ended, resources still held) and `reclaimed` (resources
+// released) are the resource-axis terminal states added in M3 of
+// `milestones/2026-10-01-agentic-ux-improvements.milestones.org`. Both are
+// terminal; a status missing from a terminal list is a session the UI treats as
+// still going for ever. Mirrors `SessionStatus::is_terminal`
+// (`crates/ah-rest-api-contract/src/types.rs`).
+const COMPLETED_STATUSES = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'stopped',
+  'finished',
+  'reclaimed',
+]);
 
 function eventTimestamp(event: SessionEvent): number {
   const record = event as unknown as Record<string, unknown>;

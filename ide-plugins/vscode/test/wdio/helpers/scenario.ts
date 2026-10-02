@@ -973,7 +973,11 @@ function waitForPort(child: LlmMockChild): Promise<number> {
 }
 
 function isTerminal(status: string): boolean {
-  return ['completed', 'failed', 'cancelled', 'stopped'].includes(status.toLowerCase());
+  // Both resource-axis states are terminal; a waiter that does not know them
+  // times out instead of leaving. Mirrors `SessionStatus::is_terminal`.
+  return ['completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed'].includes(
+    status.toLowerCase(),
+  );
 }
 
 function isTerminalStatusEvent(event: unknown): boolean {

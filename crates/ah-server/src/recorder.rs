@@ -925,13 +925,7 @@ fn is_regular_recording_candidate(recordings_dir: &std::path::Path, session_id: 
 }
 
 fn is_terminal_status(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    status.is_terminal()
 }
 
 fn latest_status_from_events_file(path: &std::path::Path) -> Result<Option<SessionStatus>> {

@@ -543,6 +543,11 @@ parallel with CB/BI/LS once QC lands.
 
 `queued → provisioning → running → pausing → paused → resuming → running → stopping → stopped → completed | failed | cancelled`
 
+A session that ends while its resources are still held reaches `finished` instead of an
+outcome, and `reclaimed` when those resources are released without a verdict ever having
+been produced: `running → finished → reclaimed | completed | failed | cancelled`. Both are
+terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision.md).
+
 ### Security and Tenancy
 
 - **AuthN**: API Keys, OIDC (Auth0/Keycloak), or JWT bearer tokens.
@@ -1182,7 +1187,7 @@ Field semantics:
 
 - `role`: one of `manager`, `implementation`, `coordinator`, `reviewer`, `supervisor`, `research`, `planning`, or `null` for sessions whose role is not assigned by the loop driver. (Older drafts also listed `startup` as a distinct role; it has been collapsed into `manager` per [Manager-Agent.md §Relationship to the Start-Up Agent](../Manager-Agent.md#relationship-to-the-start-up-agent).)
 - `iteration`: loop iteration number this session belongs to (1-based). `null` for sessions created outside the iteration loop.
-- `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`.
+- `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`, `finished`, `reclaimed`. The last two are the resource axis: `finished` means the work ended while this session's resources are still held, and `reclaimed` means they were released with no outcome recorded. Both are terminal — a client that waits for a terminal status must leave on either — and only `finished` still holds its substrate. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision.md) for the taxonomy.
 - `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
 - `continuesFrom`: id of the session this one continues from after a context-window compaction. Distinct from `parentSessionIds` — continuations are the _same logical session_ in a fresh context window, not a fork.
 - `prompt`: original launch prompt for this session if available. `null` for sessions whose prompt was derived from another session's output.
@@ -4698,6 +4703,25 @@ not a marketplace-specific RPC.
 
 - Semantic API versioning via URL prefix (`/api/v1`).
 - OpenAPI spec served at `/api/v1/openapi.json`; `/openapi.json` is kept as a root-level compatibility alias.
+- **Enum variants may be added within a version.** `SessionStatus` gained
+  `finished` and `reclaimed` this way. Two consequences a client must plan for:
+  - A client that enumerates the statuses it knows **must** treat an
+    unrecognized one as non-terminal rather than as a fallback value. The
+    guidance is asymmetric on purpose: a reader that keeps watching a session
+    that has ended is merely patient, while a reader that maps an unknown
+    status onto, say, `queued` reports a lifecycle position that is not
+    happening. `ah_notification_routing::lifecycle_of_status` is the reference
+    behaviour.
+  - A client built against an older schema will **fail to deserialize** the new
+    value rather than silently mis-render it, because `SessionStatus` is a
+    closed serde enum. That is the intended failure mode — loud, at the
+    boundary — and it is what the URL version exists to let a deployment
+    schedule.
+- **No row migration accompanies an added status.** Every session recorded
+  before `finished` and `reclaimed` existed used the outcome statuses, and those
+  keep exactly their previous meaning; the new values describe states those rows
+  were never in. Nothing in the ledger needs rewriting, and the `sessions.status`
+  column carries no `CHECK` constraint to widen.
 
 ### Deployment Topologies
 

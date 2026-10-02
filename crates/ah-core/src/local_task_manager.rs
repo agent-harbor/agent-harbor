@@ -3763,19 +3763,9 @@ fn convert_api_session_event(
 
     match api_event {
         ApiSessionEvent::Status(event) => {
-            let status = match event.status {
-                ah_rest_api_contract::SessionStatus::Queued => TaskState::Queued,
-                ah_rest_api_contract::SessionStatus::Provisioning => TaskState::Provisioning,
-                ah_rest_api_contract::SessionStatus::Running => TaskState::Running,
-                ah_rest_api_contract::SessionStatus::Pausing => TaskState::Pausing,
-                ah_rest_api_contract::SessionStatus::Paused => TaskState::Paused,
-                ah_rest_api_contract::SessionStatus::Resuming => TaskState::Resuming,
-                ah_rest_api_contract::SessionStatus::Stopping => TaskState::Stopping,
-                ah_rest_api_contract::SessionStatus::Stopped => TaskState::Stopped,
-                ah_rest_api_contract::SessionStatus::Completed => TaskState::Completed,
-                ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
-                ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
-            };
+            // One projection, in the contract, so a status added to the enum
+            // cannot be mapped two ways in two files.
+            let status = TaskState::from(event.status);
             Some(SessionEvent::Status {
                 status,
                 ts: datetime_ts,

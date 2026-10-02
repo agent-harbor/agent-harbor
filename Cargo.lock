@@ -2566,6 +2566,7 @@ dependencies = [
 name = "ah-notification-routing"
 version = "0.6.1"
 dependencies = [
+ "ah-rest-api-contract",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
@@ -15211,6 +15212,7 @@ dependencies = [
  "ci-skip-tracker",
  "loop-modes-e2e",
  "serde_json",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",

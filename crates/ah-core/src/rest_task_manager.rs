@@ -217,19 +217,9 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
 
     match event {
         ah_rest_api_contract::SessionEvent::Status(event) => {
-            let status = match event.status {
-                ah_rest_api_contract::SessionStatus::Queued => TaskState::Queued,
-                ah_rest_api_contract::SessionStatus::Provisioning => TaskState::Provisioning,
-                ah_rest_api_contract::SessionStatus::Running => TaskState::Running,
-                ah_rest_api_contract::SessionStatus::Pausing => TaskState::Pausing,
-                ah_rest_api_contract::SessionStatus::Paused => TaskState::Paused,
-                ah_rest_api_contract::SessionStatus::Resuming => TaskState::Resuming,
-                ah_rest_api_contract::SessionStatus::Stopping => TaskState::Stopping,
-                ah_rest_api_contract::SessionStatus::Stopped => TaskState::Stopped,
-                ah_rest_api_contract::SessionStatus::Completed => TaskState::Completed,
-                ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
-                ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
-            };
+            // One projection, in the contract, so a status added to the enum
+            // cannot be mapped two ways in two files.
+            let status = TaskState::from(event.status);
             SessionEvent::Status {
                 status,
                 ts: datetime_ts,
@@ -908,21 +898,7 @@ where
                         repository: session.vcs.repo_url.unwrap_or_else(|| "unknown".to_string()),
                         branch: session.vcs.branch.unwrap_or_else(|| "main".to_string()),
                         agents: vec![session.agent.clone()],
-                        state: match session.status {
-                            ah_rest_api_contract::SessionStatus::Queued => TaskState::Queued,
-                            ah_rest_api_contract::SessionStatus::Provisioning => {
-                                TaskState::Provisioning
-                            }
-                            ah_rest_api_contract::SessionStatus::Running => TaskState::Running,
-                            ah_rest_api_contract::SessionStatus::Pausing => TaskState::Pausing,
-                            ah_rest_api_contract::SessionStatus::Paused => TaskState::Paused,
-                            ah_rest_api_contract::SessionStatus::Resuming => TaskState::Resuming,
-                            ah_rest_api_contract::SessionStatus::Stopping => TaskState::Stopping,
-                            ah_rest_api_contract::SessionStatus::Stopped => TaskState::Stopped,
-                            ah_rest_api_contract::SessionStatus::Completed => TaskState::Completed,
-                            ah_rest_api_contract::SessionStatus::Failed => TaskState::Failed,
-                            ah_rest_api_contract::SessionStatus::Cancelled => TaskState::Cancelled,
-                        },
+                        state: TaskState::from(session.status),
                         timestamp: session.started_at.map(|dt| dt.to_rfc3339()).unwrap_or_default(),
                         activity: vec![session.task.prompt.clone()],
                         delivery_status: vec![], // TODO: populate from session data if available

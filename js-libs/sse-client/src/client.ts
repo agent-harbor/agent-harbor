@@ -12,6 +12,7 @@
  */
 
 import { EventSource, type EventSourceInit } from 'eventsource';
+import { TERMINAL_SESSION_STATES } from './types.js';
 import type {
   ConnectionEventHandler,
   SessionEvent,
@@ -603,7 +604,11 @@ export async function collectSessionEventsFromClient(
       }, timeoutMs);
     }
 
-    const terminalStates = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+    // The same set as `TERMINAL_SESSION_STATES` in `./types`, which this used to
+    // spell out a second time. Imported rather than copied: two spellings of
+    // "the session is over" is how `waitForSessionCompletion` came to be able to
+    // hang on a status `isTerminalStatus` would have accepted.
+    const terminalStates = TERMINAL_SESSION_STATES;
 
     try {
       const removeEvent = client.onEvent(event => {

@@ -1736,17 +1736,7 @@ where
 }
 
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
-    matches!(
-        event,
-        SessionEvent::Status(status)
-            if matches!(
-                status.status,
-                ah_rest_api_contract::SessionStatus::Completed
-                    | ah_rest_api_contract::SessionStatus::Failed
-                    | ah_rest_api_contract::SessionStatus::Cancelled
-                    | ah_rest_api_contract::SessionStatus::Stopped
-            )
-    )
+    matches!(event, SessionEvent::Status(status) if status.status.is_terminal())
 }
 
 fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {

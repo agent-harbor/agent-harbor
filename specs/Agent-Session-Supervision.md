@@ -177,6 +177,96 @@ process; it is not a terminal result. For example, both `awaiting_input +
 absent` and `progressing + absent` are dormant at the process layer, but only
 the second requires automatic recovery.
 
+### 2.1 The persisted status taxonomy, and why the terminal end has two axes
+
+`sessions.status` — the column every `ah session` command and every monitor
+reads, projected over REST as `SessionStatus`
+(`crates/ah-rest-api-contract/src/types.rs`) — answers two questions at once,
+and until it had words for both it could only answer one of them truthfully at
+a time.
+
+|                        | the work is still going | the work has ended                                   |
+| ---------------------- | ----------------------- | ---------------------------------------------------- |
+| **resources held**     | `running`               | `finished`                                           |
+| **resources released** | —                       | `reclaimed`, or `completed` / `failed` / `cancelled` |
+
+The outcome statuses (`completed`, `failed`, `cancelled`, plus `stopped`) say
+**how** the work ended, and carry the claim that nothing of that session's is
+still allocated. They were, for a long time, the whole terminal end of the
+taxonomy, which left the top-right cell empty:
+
+- `finished` — **the work ended and this session's resources have not been
+  released.** A sub-session whose agent has exited while its workspace clone
+  is deliberately preserved. Terminal on the work axis; still holding on the
+  resource axis.
+- `reclaimed` — **this session's resources have been released, and no outcome
+  is claimed for it.** Reached from `finished` when teardown lets the substrate
+  go without a verdict ever having been produced. A session that _does_ have a
+  verdict records it as `completed` / `failed` / `cancelled`, which already
+  imply nothing of theirs is held.
+
+This is the axis [Task & Branch Resource Management](Task-Resource-Management.md)
+and `ResourceIntentState` (`crates/ah-local-db/src/resource_intents.rs`,
+`Creating → Running → Terminating → terminal`) already model one layer down.
+Sessions conflated the two, and the cost was measured: a reviewer that had
+exited with status 0 had to keep claiming `running`, together with both its
+siblings, for the thirty minutes until its run ended, because `running` was
+false about the agent and `completed` was false about the clone. The only way
+to avoid saying something false was to say nothing until the end.
+
+Three consequences are normative.
+
+1. **Both new statuses are terminal.** No further events arrive for a session
+   whose work has ended; the teardown that releases a `finished` session's
+   resources is its _parent's_ work and publishes in the parent's stream. Every
+   terminal check must admit both, because a monitor or waiter that does not
+   recognize one does not report an error — it waits for ever on a session that
+   will never change again. The predicate is
+   `SessionStatus::is_terminal`, and the raw-column classifier the
+   notification channel exits on is
+   `ah_notification_routing::lifecycle_of_status`; the two must agree.
+2. **`finished` is terminal and NOT released.** It is the one terminal status
+   whose session still holds its substrate, so every in-use guard must count
+   it — in particular the guards that stop a starting point or an image
+   artifact being tombstoned while a clone taken from it is still on disk
+   (`ah_local_db`'s `starting_point_in_use` and the tombstone claims beside
+   it). `reclaimed` must not be counted by those guards, because it means the
+   substrate went back.
+3. **Neither carries an outcome.** `TerminalOutcome::from_status` answers
+   `None` for both, deliberately: the outcome set is a strict subset of the
+   terminal set. A caller that needs the verdict reads the run's report. A
+   caller that needs to know whether to keep watching asks the terminal
+   predicate, never the outcome mapping.
+
+The status `finished` is not the event `session.finished`. The event
+([Agent Notification Channel](Agent-Notification-Channel.md)) is one
+notification about a whole unit of work reaching its outcome; the status is one
+session's statement that its own work has stopped. A fan-out publishes one
+event and settles N child statuses.
+
+### 2.2 Children before parents, on both axes
+
+§6 of [Task & Branch Resource Management](Task-Resource-Management.md) requires
+children to be destroyed before parents. With two axes that obligation splits,
+and both halves are enforced in
+`crates/ah-notification-routing/src/fan_out_parent.rs`:
+
+- a parent may not reach a terminal status, and may not publish its one
+  `session.finished`, while any child's **work** is still going
+  (`FanOutParent::all_children_terminal`; `finished_run` answers `None` until
+  then, so the value a publisher needs does not exist before the ordering is
+  satisfied);
+- a parent's own **resources** may not be released while any child's are still
+  held or failed to release (`FanOutParent::parent_may_be_released`). A parent
+  marked done over an unreleased child resource is how that resource becomes an
+  orphan: the parent row was the only thing that named it.
+
+Keeping the two apart is what lets a fan-out publish its report and its event
+_before_ tearing its children's workspaces down — which it must, because a
+worker workspace is ephemeral by construction and a report assembled after
+teardown is a report that is sometimes gone — while still refusing to call the
+parent released over a clone that is still there.
+
 The supervisor is level-triggered. It repeatedly drives observed state toward
 desired state; it does not rely on receiving the one event that originally
 announced a failure.

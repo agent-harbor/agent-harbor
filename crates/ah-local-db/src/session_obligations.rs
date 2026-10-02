@@ -2955,6 +2955,13 @@ impl SessionObligationStore {
     /// Re-run the conservative legacy classifier. The migration invokes the
     /// same INSERT shape; exposing it makes rolling upgrades and focused tests
     /// able to classify rows created by an old binary during the cutover.
+    ///
+    /// The terminal set in the `CASE` arms below includes both resource-axis
+    /// statuses (`finished`, `reclaimed`). `specs/Agent-Session-Supervision.md`
+    /// SS-2 keeps an obligation open until a session is *proven* terminal, so a
+    /// status left out of that list is classified `legacy_unmanaged` /
+    /// `suspended` with no terminal evidence — and the supervision layer then
+    /// never closes it.
     pub async fn classify_legacy_sessions(&self) -> Result<u64> {
         let (org_id, mut tx) = self.begin_operation().await?;
         let selected_org = if conn_is_postgres(tx.as_mut()) {
@@ -2972,13 +2979,13 @@ impl SessionObligationStore {
              execution_epoch, start_phase, admitted_at, updated_at) \
              SELECT 'legacy:' || id, {selected_org}, id, task_id, agentharborfs_branch_id, \
              'legacy_session_projection', \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
                   THEN 'legacy_terminal' ELSE 'legacy_unmanaged' END, \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
                   THEN 'terminal' ELSE 'suspended' END, 'absent', \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
                   THEN 'legacy_status' ELSE NULL END, \
-             CASE WHEN status IN ('completed','failed','cancelled','stopped') \
+             CASE WHEN status IN ('completed','failed','cancelled','stopped','finished','reclaimed') \
                   THEN '{{\"kind\":\"legacy_status\"}}' ELSE NULL END, \
              status, 0, 0, 'planned', started_at, COALESCE(ended_at, started_at) \
              FROM sessions WHERE org_id = {org_bind} \

@@ -5,7 +5,16 @@
 
 import { $, $$, browser } from '@wdio/globals';
 
-const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+// Both resource-axis states are terminal, so a waiter leaves on them rather
+// than timing out. Mirrors `SessionStatus::is_terminal`.
+const TERMINAL_STATUSES = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'stopped',
+  'finished',
+  'reclaimed',
+]);
 
 function isSessionReloadError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);

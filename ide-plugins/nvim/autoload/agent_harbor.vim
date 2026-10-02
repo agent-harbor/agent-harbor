@@ -733,7 +733,11 @@ function! s:TaskStatus(task) abort
       return 'running'
     endif
   endfor
-  if !empty(l:statuses) && empty(filter(copy(l:statuses), 'v:val !=# "completed"'))
+  " `finished` and `reclaimed` are the resource-axis terminal states: the work
+  " ended with its resources still held, or released. A task all of whose
+  " sessions are in one of them is over, so it rolls up as 'completed' rather
+  " than falling through to the task's own (often stale) status field.
+  if !empty(l:statuses) && empty(filter(copy(l:statuses), 'index(["completed", "finished", "reclaimed"], v:val) < 0'))
     return 'completed'
   endif
   return s:Get(a:task, 'status', 'unknown')

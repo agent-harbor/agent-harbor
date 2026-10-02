@@ -6,6 +6,65 @@ refer to the canonical term and include the legacy name in parentheses.
 
 ## Execution & Events
 
+**Session Status**
+
+- **Definition**: The persisted lifecycle value on a session row, answering two
+  questions at once — has the work ended, and have this session's resources been
+  released.
+- **Code**: `SessionStatus` (`crates/ah-rest-api-contract/src/types.rs`);
+  `sessions.status` in the ledger; `SessionStatus::is_terminal` and
+  `ah_notification_routing::lifecycle_of_status` are the two predicates that
+  decide "has this ended", and they must agree.
+- **Notes**: See
+  [Agent Session Supervision](Agent-Session-Supervision.md) § 2.1 for the full
+  taxonomy. `stopping` and `pausing` are **not** terminal — both are transitions
+  that still produce events.
+
+**Terminal Status**
+
+- **Definition**: A session status meaning no further events will arrive for
+  that session. `completed`, `failed`, `cancelled`, `stopped`, `finished` and
+  `reclaimed`.
+- **Code**: `SessionStatus::is_terminal`;
+  `ah_notification_routing::agent_session_records::TERMINAL_STATUSES` for the
+  raw column.
+- **Notes**: Distinct from **Terminal Outcome**. A status omitted from the
+  terminal set does not produce an error; it strands every monitor and waiter
+  that exits on one.
+
+**Terminal Outcome**
+
+- **Definition**: _How_ a unit of work ended — succeeded, failed, or cancelled.
+- **Code**: `TerminalOutcome` (`crates/ah-notification-routing/src/agent_session_producers.rs`),
+  read from a status by `TerminalOutcome::from_status`.
+- **Notes**: A strict **subset** of the terminal statuses. `finished` and
+  `reclaimed` are terminal and carry no outcome, so `from_status` answers `None`
+  for both; a caller that needs the verdict reads the run's report, and a caller
+  that needs to know whether to keep watching asks the terminal predicate.
+
+**Finished (session status)**
+
+- **Definition**: The work ended and this session's resources have **not** been
+  released — a sub-session whose agent has exited while its workspace is still
+  held.
+- **Code**: `SessionStatus::Finished`; written by
+  `ReviewRunSessions::reviewer_work_ended`.
+- **Notes**: Terminal, so monitors leave on it; **not** released, so in-use
+  guards (`ah_local_db`'s `starting_point_in_use` and the tombstone claims
+  beside it) must still count it. Not the same thing as the `session.finished`
+  **event**, which is one notification about a whole unit of work reaching its
+  outcome.
+
+**Reclaimed (session status)**
+
+- **Definition**: This session's resources have been released and no outcome is
+  claimed for it.
+- **Code**: `SessionStatus::Reclaimed`.
+- **Notes**: Reached from `finished` when teardown lets the substrate go without
+  a verdict ever having been produced. A session that has a verdict records it
+  as `completed` / `failed` / `cancelled` instead, which already imply nothing
+  of theirs is held.
+
 **Tool Invocation**
 
 - **Definition**: An LLM-initiated tool call (e.g., `fs/read`, `fs/write`, `web.run`).

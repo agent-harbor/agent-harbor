@@ -556,14 +556,14 @@ pub fn session_tokens(events: &[SessionEvent]) -> u64 {
 }
 
 /// Has this session finished, as far as spend is concerned?
+///
+/// The contract's predicate, not a second copy of it. This function was the
+/// set `ah-notification-routing`'s `TERMINAL_STATUSES` named itself after
+/// ("the same four `ah-rest-server`'s spend accounting treats as finished"),
+/// so the two drifting apart meant spend kept accruing against a session the
+/// notification channel had already closed the stream on.
 pub fn is_terminal(status: SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    status.is_terminal()
 }
 
 #[cfg(test)]

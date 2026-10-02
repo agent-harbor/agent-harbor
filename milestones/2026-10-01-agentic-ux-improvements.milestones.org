@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M8 and M9 are the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M1 then precedes M2 as a prerequisite rather than a preference: M2 adds a query surface, and a query surface over unrecorded parentage answers confidently and wrongly. M1-M2 together are the slice that makes a fan-out visible at all, and they can be validated by running the next review session under them. M3 must land before the batching workaround in `ReviewRunSessions::finish_reviewer` is touched, because that batch currently protects a real invariant. M4 is the largest and is independent of M1-M3, so it can proceed in parallel. M5 is a small, self-contained fix worth taking early for the measurement value it restores.
+  :next_steps: M1, M2 and M3 have landed, so the slice that makes a fan-out visible and truthful is complete: parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace. The batching workaround in `ReviewRunSessions::finish_reviewer` is gone, replaced by per-child transitions plus one sweep that is now the only place the parent's status is written. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M4 is the largest and is independent of M1-M3, so it can proceed in parallel, and it is the nominal current milestone. M5 is a small, self-contained fix worth taking early for the measurement value it restores. Note for whoever takes M4: M3 added `ReviewerExitObserver` in `crates/ah-cli/src/review.rs` and moved `ReviewRecordingDaemonGuard::new` inside the review's `async` block, so `ReviewInvocation::run` now has exactly one `return` between registering a run's children and settling them: the detach handoff. A detach helper shared by every launching command must not reintroduce a second one, and must also close what that one does not -- a handoff that itself fails (`current_exe`, the spawn, the early-death check) leaves the children this process registered reading `running` with nobody to settle them. M3 records that residual site rather than closing it.
   :last_updated: 2026-10-02
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
   :END:
 
@@ -377,7 +377,7 @@
 
 ** M3: A terminal status that distinguishes finished work from released resources
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :END:
 
@@ -399,64 +399,269 @@
     batch must not be removed until the status exists.
 
 *** Deliverables
-    - [ ] =SessionStatus= (=crates/ah-rest-api-contract/src/types.rs=) gains a second
+    - [X] =SessionStatus= (=crates/ah-rest-api-contract/src/types.rs=) gains a second
       terminal state separating "the work ended" from "the resources were released" —
       =finished= and =reclaimed= in the naming this project settled on
-    - [ ] =TERMINAL_STATUSES= includes both, so every existing terminal check keeps
-      working and monitors still exit
-    - [ ] A child reports the work-ended state as soon as its agent exits, without
-      waiting for its siblings or for teardown
-    - [ ] =finish_reviewer='s batch is replaced by per-child transitions, and the
+    - [X] =TERMINAL_STATUSES= includes both, so every existing terminal check keeps
+      working and monitors still exit. *Three* vocabularies had to move together,
+      not one: the 4-element array in
+      =crates/ah-notification-routing/src/agent_session_records.rs=,
+      =ah-rest-server='s =budget::is_terminal= (which that array's own doc names
+      as the set it mirrors), and about fifteen independent copies of
+      =matches!(status, Completed | Failed | Cancelled | Stopped)= scattered
+      across =ah-rest-server=, =ah-server=, =ah-cli= and =ah-tui=. Every one of
+      those now delegates to a single =SessionStatus::is_terminal=, because a
+      =matches!= with no arm for a new variant compiles, answers =false=, and
+      strands the waiter that consulted it. Two *silent* projection bugs were in
+      the same blast radius and are fixed:
+      =models.rs::string_to_session_status= ended =_ => SessionStatus::Queued=,
+      so a =finished= row would have been served over REST as *queued*, and
+      =task_graph.rs='s node reconciler had a four-variant arm under a catch-all
+      that would have left an SDK graph node =Running= for ever. A *third*
+      projection in the same radius is =handlers/sessions.rs='s
+      =legacy_status_tie_rank=, which resolves two status frames carrying the
+      same timestamp: it ranks by *lifecycle* position, and the two new
+      variants are appended LAST in the enum (so SSZ tag numbering does not
+      move) while =finished= is reached *before* an outcome. Ranking by enum
+      position would have made a same-instant =finished= beat =completed= and
+      rewind the pair to the earlier of the two, so =finished= ranks below the
+      outcomes and =reclaimed= above them. The inverse
+      "still in use" lists in =ah-local-db= gained =finished= and *not*
+      =reclaimed=, which is what stops a starting point being tombstoned under a
+      clone a finished session is still holding -- in the advisory predicates
+      (=starting_point_in_use=, =starting_point_artifact_in_use=) and, more
+      importantly, in the destructive =claim_for_gc_if_not_in_use=, which is a
+      second copy of the same list in SQL in another =impl=. Both halves of
+      that asymmetry are pinned by tests, because it is silent in both
+      directions and destructive in one
+    - [X] A child reports the work-ended state as soon as its agent exits, without
+      waiting for its siblings or for teardown. Carried to all three of
+      =ah review='s reviewer runners (sequential, concurrent, multiplexer panes)
+      by =ReviewerExitObserver=, so a fourth runner cannot silently skip it
+    - [X] =finish_reviewer='s batch is replaced by per-child transitions, and the
       invariant it protected is restated as a test rather than as a comment
-    - [ ] Ordering holds across the new states: §6 of Task-Resource-Management's
+    - [X] Ordering holds across the new states: §6 of Task-Resource-Management's
       "destroy children before parents" is expressed on the resource axis, and a
       parent may not reach a terminal state over a child that has not
-      (=all_children_terminal()=)
-    - [ ] The taxonomy and the reason for two states are documented in
-      =specs/Agent-Session-Supervision.md= and the Glossary
+      (=all_children_terminal()=). =Child::session_status= in =fan_out_parent.rs=
+      is the one derivation of a child's row from its two axes, so the registrar
+      does not decide it a second time
+    - [X] The taxonomy and the reason for two states are documented in
+      =specs/Agent-Session-Supervision.md= (new §2.1 and §2.2) and the Glossary
+      (=Session Status=, =Terminal Status=, =Terminal Outcome=, =Finished=,
+      =Reclaimed=), with the published surface — =specs/REST-Service/API.md='s
+      status list and lifecycle diagram, its "Versioning and Compatibility"
+      section, =public-repo/api/openapi.json=, and the two =rest-client=
+      =SessionStatus= unions — moved with it. The issue's one *unestablished*
+      item is closed by the same work: it asked whether a REST or WebUI
+      consumer would mis-render a new terminal variant and noted that
+      "the compatibility rules in =specs/Remote-Mode.md= apply; I did not
+      check them". =specs/Remote-Mode.md= has no versioning or compatibility
+      section -- those rules live in =specs/REST-Service/API.md=
+      § "Versioning and Compatibility", which is where they are now stated.
+      On the consumers: every terminal-set copy keyed on =SessionStatus= was
+      moved (=sse-client='s =TERMINAL_SESSION_STATES=, which =ActivityTimeline=
+      reaches through =isTerminalStatus=, the loop driver, the
+      workspace-manager harness, two WebUI view-models, =SessionStatusDisplay=,
+      the task-details route, the VS Code webview and its wdio helpers, the
+      nvim Lua and Vim paths, and =ah-lib/loops/utils.ts=). The ones left alone
+      are allowlists of *active* statuses, which answer =false= for an
+      unrecognized value and so fail safe (=session-card-vm='s
+      =shouldShowActivity=), and vocabularies that are not =SessionStatus= at
+      all (=TaskStatus=, =SessionTabStatus=, =SubAgentStatus=, loop phases)
+    - [X] *Folded in:* the last early return between registering a run's children
+      and settling them is closed. =ReviewRecordingDaemonGuard::new(..)?= ran
+      before the =async= block, so a recording daemon that would not start
+      returned from =run= ahead of both =finish_unreported_run= and
+      =finish_run=, leaving the parent *and* every child it had just registered
+      reading =running= for ever. The construction moved inside the block, so
+      that failure takes the same tail as every other setup failure. What
+      remains is exactly one =return= between registration and settlement --
+      the detach handoff -- and that handoff can itself fail
+      (=current_exe=, =launch_detached_review_run=, the early-death check),
+      on which paths neither this process nor a child settles the children it
+      has already registered. That residual failure site belongs to M4's
+      shared detach helper and is *not* closed here; it is recorded rather
+      than left implicit, and the helper must close it rather than add to it.
+      The guard's own failure is reachable rather than theoretical --
+      =ReviewCleanupRoot::open= opens with =O_NOFOLLOW=, so a run directory
+      that =create_dir_all= accepts (a symlink to a directory, which the
+      detached-child run-dir environment variable can name) is one
+      =ReviewRecordingDaemonGuard::new= refuses. *This deliverable carries no
+      verification entry*, and the tick is for the code change rather than for
+      coverage: proving the settlement needs a run whose recording daemon
+      refuses to start, and =review_harness::review_run= has no seam that
+      names the run directory, while a unit test of =new()= returning =Err=
+      would pin the premise and not the thing that matters -- that the
+      children registered before it are still settled. M4, which is about to
+      own this path, should add the seam and the entry
+    - [X] *Folded in:* the two ordering mechanisms M2 left are now one. The sweep
+      in =finish_run= decided terminality through =TerminalOutcome::from_status=,
+      which answers =None= for both new states — so it would have rewritten a
+      legitimately =finished= child as =cancelled=, claiming a verdict nobody
+      reached over a row that was already true. It now keys on
+      =lifecycle_of_status=, the same vocabulary =ah agent monitor= exits on, and
+      answers all four cells of (live/finished × released/held) rather than one
 
 *** Verification
-    Catalog metadata: =@tag session-lifecycle=, =@tag session-supervision= and
-    =@spec specs/Agent-Session-Supervision.md=; the ordering entries also carry
-    =@spec specs/Task-Resource-Management.md=. Determinism: the boundary entries
-    use the existing =fake-claude-reviewer= shim in
-    =tests/e2e-tests/review-harness/=, so a child's exit is scripted rather than
-    waited on.
+    Catalog metadata: every entry below carries =@tag session-lifecycle=,
+    =@tag session-supervision= and =@spec specs/Agent-Session-Supervision.md=;
+    the three ordering entries -- the fan-out derivation, the registrar and the
+    end-to-end run shape -- also carry
+    =@spec specs/Task-Resource-Management.md=, as do the two =ah-local-db=
+    in-use entries, whose subject is which terminal status still holds a
+    resource. The three entries that touch
+    =ah review='s fan-out add =@tag fanout= (the =review_session.rs= one also
+    =@tag ah-cli= and =@tag unit=, matching how M1's and M2's entries in the
+    same file are tagged). The boundary entries add =@tag e2e=; the
+    =session_liveness_state.rs= entry adds =@tag rest-api= and
+    =@tag integration=, which is how that file is already tagged.
+
+    Determinism, corrected from the plan: the boundary entries do *not* use the
+    =fake-claude-reviewer= shim, and the plan's claim that they would was wrong
+    about what that shim is. It is driven directly by
+    =review_gate_cells.rs= and is not wired into =ah review='s launch path at
+    all, so a child's exit cannot be scripted through it. They use the
+    =review_harness::review_run= harness M1 and M2 already use: the real
+    =claude= binary, the real launcher, recorder, registrar and workspace
+    provider, with only the upstream LLM provider mocked by
+    =llm-api-proxy test-server=.
+
+    One consequence has to be stated rather than hidden, because it is the one
+    place a reader could over-read these entries. The work-ended state is a
+    state a run passes *through* — by the time the process exits, the
+    reviewer's workspace has been torn down and its row truthfully carries a
+    verdict — so =test_a_child_reports_work_ended_before_its_resources_are_released=
+    samples the ledger *while the run is going* rather than asserting on what it
+    left behind. That is made a wide window rather than a race by the run's
+    shape: two reviewers with =--jobs 1=, so the first reviewer's =finished= row
+    stands for the whole of the second reviewer's execution — measured at ~19
+    seconds, sampled every 25ms, with every sample retained so a miss prints the
+    observed sequence instead of "false". It was run four times green and fails
+    deterministically under the mutation (both children held at =running= for
+    19.7s, then flipping together, which is the issue's own measurement
+    reproduced). Re-measured independently: green again, and under the same
+    mutation -- =ReviewerExitObserver::work_ended= made a no-op -- it failed
+    with 1176 samples and five distinct states, both children at =running=
+    until +20331ms and then both at =finished= in the same sample, which is the
+    batch's shape exactly.
+
+    What that same mutation showed about the *second* boundary entry is worth
+    recording, because it is the one place the two entries are not
+    independent. With only the per-exit transition removed, the ordering entry
+    still passes: =finish_run='s sweep settles every live child before the
+    parent's status is written, so the ordering is protected twice over. The
+    ordering entry fails only when both the per-child writes and that sweep are
+    gone, which is the real shape of "the batch was removed and nothing
+    replaced it" -- and under that two-site mutation it reports the parent
+    reading =failed= at +19988ms with both children still =running=. So the
+    entry is proven, but it is proven against the removal of the mechanism as a
+    whole rather than against either half.
+
+    =public-repo/api/openapi.json= was edited surgically -- the two enum values
+    added to =SessionStatus= -- rather than regenerated, and that was the right
+    call because the golden is already out of sync at =0e85a193d7=. Measured by
+    diffing =ah_rest_api_contract::openapi_schema()= against the committed file:
+    *exactly six* schemas differ, and none of them is =SessionStatus=.
+    =SwitchOsFence=, =SwitchOsFencedFile=, =SwitchOsMaterialization=,
+    =SwitchOsRequest= and =SwitchOsResponse= exist only in the published golden,
+    and =SandboxConfig= differs. Regenerating would have swept all six into this
+    change. The consequence is that
+    =ah-rest-api-contract::public_contract_tests::test_generated_openapi_output_validates_current_contract_types=
+    and =verify_extras_request_carries_structured_with= fail, and they failed
+    before this milestone for the same six reasons -- the diff above is what
+    establishes that rather than a bisect.
+
+    One pre-existing flake was found and filed rather than chased:
+    =issues/2026-10-02-review-detached-launch-reads-the-childs-log-before-the-child-writes-it.md=.
+    =ah-cli='s =the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id=
+    fails about once in ten isolated runs, at the assertion that the detached
+    child's diagnosis reached its log -- because the fixture's only gate is the
+    run's *report*, which =finish_unreported_run= writes before the child's
+    stderr is flushed. Measured at an equal rate with and without M3's
+    =review.rs= move (3 of 21 with, 1 of 25 without), which is what establishes
+    that it is not M3's. It is the detach path M4 is about to share, so the
+    issue is where it will be read.
+
+    One existing case was *extended* rather than added to the list below,
+    because its name did not change: =ah-rest-server='s
+    =legacy_status_summary_uses_newest_valid_timestamp_independent_of_order=
+    now also drives the three same-instant pairs the resource axis introduces
+    (=finished= vs =completed=, =completed= vs =reclaimed=, =running= vs
+    =finished=), in both iteration orders. That is where the lifecycle-vs-enum
+    ordering of =legacy_status_tie_rank= is pinned.
+
+    One deliberate limitation, recorded rather than implied by the ticks
+    above. =reclaimed= is in the enum, in every terminal vocabulary, in the
+    published contract and in each client's union, and it round-trips through
+    the persisted column and back out over REST (=session_liveness_state.rs=
+    drives exactly that). *No =ah review= control flow writes it.* The sweep in
+    =finish_run= is its only producer and reaches it only for a child whose row
+    already reads =finished= when the run settles with its children's resources
+    released -- and every child that entered the fan-out carries a verdict by
+    then, because =review_worker_verdicts= maps every plan onto an outcome (a
+    missing status file is =Cancelled=). A run that died before launching its
+    reviewers does not land there either: those rows still read =running=, and
+    a live row settles as =cancelled=, which is the true verdict for work that
+    never happened. The state is therefore *specified, carried and testable but
+    not yet produced*; the cell exists so that a teardown which releases a child
+    the fan-out never adjudicated has something true to write, and
+    =test_finish_reviewer_transitions_each_child_independently= drives it
+    directly at the registrar.
+
+    Two further corrections to the plan's wording. The second boundary entry
+    drives a *two*-reviewer run, not three: every claim in it is about one child
+    relative to another, which is as true at two as at three, and two keeps one
+    real agent run out of the suite. And it does observe the event itself rather
+    than inferring it — the run is given an enclosing session so
+    =ProgressChannel::attach= succeeds and the one =session.finished= lands in
+    =agent_session_events=, where the entry counts the rows for the run's
+    subject.
 
     - test_name: test_both_terminal_states_round_trip_and_are_terminal
-      description: Both new SessionStatus variants serialize, deserialize and report as terminal. Fails if a state is added to the enum and forgotten in the predicate, which is the cheapest version of the strand this milestone risks
-      status: pending
+      description: Both new SessionStatus variants serialize, deserialize, parse back from the persisted column and report as terminal, asserted as a partition of SessionStatus::all() rather than as spot checks. Fails if a state is added to the enum and forgotten in the predicate, which is the cheapest version of the strand this milestone risks
+      status: passing
       file: crates/ah-rest-api-contract/src/types.rs
 
     - test_name: test_the_notification_terminal_set_accepts_both_states
-      description: The notification layer's terminal-status set admits both new states, so a fan-out parent's completion derivation counts a work-ended child as terminal. Fails if the two terminal vocabularies disagree and a run never reaches its own terminal state
-      status: pending
+      description: The notification layer's terminal-status set admits both new states, and agrees with the REST contract's predicate for every status there is. Fails if the two terminal vocabularies disagree -- which strands ah agent monitor one way round and a fan-out parent's completion derivation the other
+      status: passing
       file: crates/ah-notification-routing/src/agent_session_records.rs
 
     - test_name: test_a_parent_cannot_be_terminal_over_a_live_child
-      description: A parent publishing session.finished while a child is non-terminal is refused. Fails if removing the batch also removes the invariant the batch protected -- the specific regression this milestone risks
-      status: pending
+      description: A parent has nothing to publish while a child is non-terminal, and may not be released while a child's resources are held or failed to release. Fails if removing the batch also removes the invariant the batch protected -- the specific regression this milestone risks
+      status: passing
       file: crates/ah-notification-routing/src/fan_out_parent.rs
 
     - test_name: test_finish_reviewer_transitions_each_child_independently
-      description: finish_reviewer moves one child to the work-ended state without touching its siblings. Fails if the batch survives as a loop, which keeps two siblings claiming to run because the third has not exited
-      status: pending
+      description: One reviewer's exit moves one row to the work-ended state and leaves its sibling reading running; the row is terminal and carries no verdict; release then adds the verdict; and replaying the transition over a verdict is a no-op. Fails if the batch survives as a loop, which keeps two siblings claiming to run because the third has not exited
+      status: passing
       file: crates/ah-cli/src/review_session.rs
 
     - test_name: test_existing_terminal_checks_accept_both_states
-      description: Monitors and waiters that exit on a terminal status exit on either new state. Fails if adding a state strands a monitor on a session that will never change again
-      status: pending
+      description: The contract predicate, spend accounting and the notification channel's raw-column classifier agree on every status, and a row persisted in either new state is served back over the real REST surface as that status rather than collapsed to a fallback. Fails if adding a state strands a monitor on a session that will never change again
+      status: passing
       file: crates/ah-rest-server/tests/session_liveness_state.rs
 
     - test_name: test_a_child_reports_work_ended_before_its_resources_are_released
-      description: A sub-session whose agent exits zero reaches the work-ended state while its workspace is still held, and reaches the released state only after teardown. Fails if a finished child must claim to be running, which is what the batch works around today
-      status: pending
+      description: In a real two-reviewer run, one reviewer's row reads the work-ended state while the workspace it names is still on disk and its sibling still reads running; by the end every row carries a verdict and every workspace is gone. Fails if a finished child must claim to be running, which is what the batch works around today
+      status: passing
       file: tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs
 
     - test_name: test_a_run_publishes_session_finished_only_after_every_child_is_terminal
-      description: With per-child transitions in place, a three-reviewer run still publishes one session.finished and only once every child is terminal. Fails if the invariant survives as a unit test but not in the run shape that motivated it
-      status: pending
+      description: With per-child transitions in place, a real two-reviewer run publishes exactly one session.finished and no sampled moment shows the parent terminal over a child that is not. Fails if the invariant survives as a unit test but not in the run shape that motivated it
+      status: passing
       file: tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs
+
+    - test_name: a_finished_session_still_pins_its_starting_point_and_a_reclaimed_one_does_not
+      description: A session whose work ended while its resources are still held keeps pinning the starting point and the image artifact it was taken from; a session whose resources went back does not. Fails in both directions -- finished missing tombstones the origin of a clone still on disk, reclaimed present makes nothing ever collectable -- and neither shows up anywhere else
+      status: passing
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: a_finished_session_refuses_the_gc_tombstone_claim_and_a_reclaimed_one_allows_it
+      description: The garbage collector's atomic UPDATE ... SET status = 'tombstone' refuses a starting point a finished session still holds and takes it once that session is reclaimed. Fails if the destructive copy of the in-use list drifts from the advisory one, which is the shape in which ah gc correctly skips while the claim goes ahead
+      status: passing
+      file: crates/ah-local-db/src/models.rs
 
 ** M4: One detach helper, shared by every launching command
    :PROPERTIES:

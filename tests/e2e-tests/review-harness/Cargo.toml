@@ -31,6 +31,11 @@ path = "tests/review_recording_cleanup.rs"
 harness = true
 
 [[test]]
+name = "review_terminal_taxonomy"
+path = "tests/review_terminal_taxonomy.rs"
+harness = true
+
+[[test]]
 name = "review_parentage_shape"
 path = "tests/review_parentage_shape.rs"
 harness = true
@@ -59,4 +64,12 @@ ah-local-db = { workspace = true }
 # taxonomy (M3 adds two) moves this test with it instead of past it.
 ah-notification-routing = { workspace = true }
 ci-skip-tracker = { workspace = true }
+# `review_terminal_taxonomy.rs` counts the run's `session.finished` rows in the
+# ledger's `agent_session_events` table. Raw SQL rather than the queue's reader,
+# because what is under test is that the run published exactly ONE row for its
+# subject — a count, which the reader's filtering would obscure.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+] }
 tracing = { workspace = true }

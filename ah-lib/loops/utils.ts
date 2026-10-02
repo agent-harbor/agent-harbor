@@ -27,7 +27,30 @@ export type { ParsedArgs, RefinementDomain };
 export { flagBool, flagList, flagNumber, flagOptional, flagString };
 
 /** Terminal session statuses reported over the event stream. */
-const COMPLETED_STATUSES = new Set(['completed', 'succeeded', 'done']);
+const COMPLETED_STATUSES = new Set([
+  'completed',
+  'succeeded',
+  'done',
+  // The resource-axis terminal states (M3 of
+  // `milestones/2026-10-01-agentic-ux-improvements.milestones.org`): the work
+  // ended, with its resources still held (`finished`) or released
+  // (`reclaimed`). Neither is a verdict, and neither belongs in
+  // `FAILED_STATUSES` — grouping them with the failures would turn "this
+  // session has ended" into "this session failed".
+  //
+  // Be aware of what this set does in the two places that are NOT
+  // `durableTerminalStatus`: at the reconciliation points below it is the
+  // SUCCESS predicate, so a session whose row reads `finished` or
+  // `reclaimed` is reconciled as having completed rather than raising
+  // `SessionFailedError`. That is the right side to be wrong on — the
+  // alternative is to poll for the full `DURABLE_STATUS_TIMEOUT_MS` and then
+  // fail a session that in fact ended — and it is currently unreachable for
+  // `ah-lib`'s own sessions, which no writer puts into either state. If a
+  // loop session ever can reach them, the verdict reconciliation wants its
+  // own set rather than this one.
+  'finished',
+  'reclaimed',
+]);
 const FAILED_STATUSES = new Set([
   'failed',
   'error',

@@ -188,8 +188,14 @@ local function is_failure_status(status)
   return status == "failed" or status == "cancelled" or status == "stopped"
 end
 
+-- `finished` and `reclaimed` are the resource-axis terminal states: the work
+-- ended with its resources still held, or released. Terminal but NOT failures,
+-- so they belong here and not in `is_failure_status`.
 local function is_terminal_status(status)
-  return status == "completed" or is_failure_status(status)
+  return status == "completed"
+    or status == "finished"
+    or status == "reclaimed"
+    or is_failure_status(status)
 end
 
 local function task_sessions_for(id)

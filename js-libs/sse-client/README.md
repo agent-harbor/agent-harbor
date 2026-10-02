@@ -107,7 +107,8 @@ const finalStatus = await waitForSessionCompletion(
 // await waitForSessionCompletion(eventsUrl, 300000);
 
 console.log('Session finished with status:', finalStatus);
-// finalStatus will be one of: 'completed', 'failed', 'cancelled', 'stopped'
+// finalStatus will be one of: 'completed', 'failed', 'cancelled', 'stopped',
+// 'finished' (work ended, resources still held) or 'reclaimed' (resources released)
 ```
 
 ### Collect All Events

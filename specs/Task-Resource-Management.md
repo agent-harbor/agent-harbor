@@ -264,6 +264,26 @@ Providers today: **Cloud VM adapters** (per
   creation-time age guard — e.g. `ah gc zfs-snapshots` (ZFS) and the FSKit
   cleanup/reset flow (`just reset-fskitd`, `scripts/reset-fskitd.sh`). These share
   the same provider `destroy`/`recover` paths the inbox action invokes.
+- **"Children before parents" is visible in the session taxonomy, not only in the
+  destroy order.** A session whose work has ended while its resources are still
+  held reports the status `finished`, and only reports `reclaimed` (or an
+  outcome) once they are released — see
+  [Agent-Session-Supervision.md § 2.1](Agent-Session-Supervision.md). Two
+  obligations follow from that, and both are enforced in
+  `crates/ah-notification-routing/src/fan_out_parent.rs` rather than asked of
+  each caller:
+  - a parent may not reach a terminal status, or publish its one
+    `session.finished`, while any child's work is still going
+    (`FanOutParent::all_children_terminal`);
+  - a parent's own resources may not be released while any child's are still
+    held or failed to release (`FanOutParent::parent_may_be_released`), so a
+    child whose destroy refused leaves the parent **non-terminal** and the
+    reconciler keeps finding the parent and its closure.
+
+  The second is what keeps a child resource from becoming an orphan: the parent
+  row is the only thing that names it. A `finished` session is therefore still
+  counted by the in-use guards that stop a starting point or an image artifact
+  being tombstoned under a clone taken from it; `reclaimed` is not.
 
 ## 7. Local vs. cloud realization
 

@@ -54,8 +54,14 @@ export const getStatusDisplay = (status: SessionStatus | string): StatusDisplayI
       return { icon: '●', color: 'text-brand-primary', bg: 'bg-brand-light' };
     case 'stopping':
       return { icon: '⏹', color: 'text-status-error', bg: 'bg-status-error/10' };
+    // `finished` (work ended, resources still held) and `reclaimed` (resources
+    // released) render like `completed`: the work ended and nothing is claimed
+    // to have gone wrong. Without arms of their own they would fall through to
+    // the `?` default, which is what an unrecognized status gets.
     case 'stopped':
     case 'completed':
+    case 'finished':
+    case 'reclaimed':
       return { icon: '✓', color: 'text-muted', bg: 'bg-surface-hover' };
     case 'failed':
     case 'cancelled':

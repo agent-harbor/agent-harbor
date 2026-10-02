@@ -2779,20 +2779,7 @@ fn task_status_from_record(status: &str) -> ah_rest_api_contract::TaskStatus {
 }
 
 fn session_status_from_record(status: &str) -> Option<SessionStatus> {
-    Some(match status {
-        "queued" => SessionStatus::Queued,
-        "provisioning" => SessionStatus::Provisioning,
-        "running" => SessionStatus::Running,
-        "pausing" => SessionStatus::Pausing,
-        "paused" => SessionStatus::Paused,
-        "resuming" => SessionStatus::Resuming,
-        "stopping" => SessionStatus::Stopping,
-        "stopped" => SessionStatus::Stopped,
-        "completed" => SessionStatus::Completed,
-        "failed" => SessionStatus::Failed,
-        "cancelled" => SessionStatus::Cancelled,
-        _ => return None,
-    })
+    SessionStatus::from_wire_str(status)
 }
 
 fn task_response_loop_state_session_ids(loop_state: &serde_json::Value) -> Vec<String> {
@@ -2876,22 +2863,26 @@ fn task_status_is_terminal(status: ah_rest_api_contract::TaskStatus) -> bool {
 /// [`close_task`], so the two can never drift into a state where the CLI
 /// believes it closed a task but the credential is still honoured.
 pub(crate) fn task_record_status_is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "failed" | "cancelled" | "stopped" | "merged"
-    )
+    // `merged` is a TASK status with no session counterpart, so it stays
+    // spelled out here; everything else comes from the one session vocabulary.
+    status == "merged"
+        || ah_notification_routing::lifecycle_of_status(status)
+            == ah_notification_routing::SessionLifecycle::Ended
 }
 
 fn session_status_keeps_task_active(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Queued
-            | SessionStatus::Provisioning
-            | SessionStatus::Running
-            | SessionStatus::Pausing
-            | SessionStatus::Resuming
-            | SessionStatus::Stopping
-    )
+    // The inverse of the terminal set, minus `Paused` — a paused session is
+    // dormant but not over, and it deliberately does not keep its task
+    // "active" for the purposes of this projection.
+    //
+    // Both new states are terminal, so neither keeps a task active. For
+    // `Finished` that is a decision: its workspace is still held, but the
+    // thing that must come back for it is the resource reaper, not the task
+    // row. What DOES still have to count it is the in-use guard that stops a
+    // starting point being tombstoned under a live clone — see
+    // `ah_local_db`'s `starting_point_in_use`, which includes `finished` for
+    // exactly that reason.
+    !status.is_terminal() && !matches!(status, SessionStatus::Paused)
 }
 
 fn active_task_session_id(
@@ -4411,10 +4402,15 @@ pub async fn get_research_threads(
             _ => String::new(),
         };
 
-        // Map session status to thread status
-        let status = match session.status.as_str() {
-            "completed" | "failed" | "cancelled" | "stopped" => "completed",
-            _ => "active",
+        // Map session status to thread status. One vocabulary decides
+        // "ended", so a `finished` research thread does not report itself as
+        // still active.
+        let status = if ah_notification_routing::lifecycle_of_status(&session.status)
+            == ah_notification_routing::SessionLifecycle::Ended
+        {
+            "completed"
+        } else {
+            "active"
         };
 
         threads.push(ah_rest_api_contract::ResearchThread {

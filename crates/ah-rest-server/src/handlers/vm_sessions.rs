@@ -2247,13 +2247,7 @@ fn tenant_id_for_session_metadata(org_id: &str) -> Option<String> {
 }
 
 fn is_terminal_session_status(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    status.is_terminal()
 }
 
 fn agent_choice_for_request(req: &VmSessionLaunchRequest) -> AgentChoice {

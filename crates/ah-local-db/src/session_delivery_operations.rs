@@ -850,6 +850,14 @@ impl<'a> SessionDeliveryStore<'a> {
             // launching a second materializer. Provisioning already has a
             // materializer and Running remains on the live route.
             if reserve_resume
+                // `finished` and `reclaimed` join the list for the same
+                // reason `completed` is on it: a follow-up prompt to a session
+                // whose work ended must reserve a resume rather than be
+                // delivered to an agent that is gone. Spelled out rather than
+                // derived from a terminal predicate because the list also
+                // holds `queued`, `pausing` and `paused`, which are not
+                // terminal — what it really enumerates is "Dormant", and
+                // `Provisioning`/`Running`/`Resuming` are its complement.
                 && enqueued_status.as_deref().is_some_and(|status| {
                     matches!(
                         status,
@@ -861,6 +869,8 @@ impl<'a> SessionDeliveryStore<'a> {
                             | "completed"
                             | "failed"
                             | "cancelled"
+                            | "finished"
+                            | "reclaimed"
                     )
                 })
             {

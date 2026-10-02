@@ -535,6 +535,10 @@ fn format_status(status: &SessionStatus) -> String {
         SessionStatus::Completed => "Completed".to_string(),
         SessionStatus::Failed => "Failed".to_string(),
         SessionStatus::Cancelled => "Cancelled".to_string(),
+        // Said in full, because the two words are the whole point of the
+        // state: "Finished" alone reads as an outcome, and this one is not.
+        SessionStatus::Finished => "Finished (resources held)".to_string(),
+        SessionStatus::Reclaimed => "Reclaimed (resources released)".to_string(),
     }
 }
 
@@ -549,14 +553,12 @@ fn format_health(health: &str) -> String {
 }
 
 /// Check if a session status is terminal (no more events expected)
+///
+/// Delegates to the contract's own predicate rather than restating the set.
+/// `ah agent status` polls until this says yes, so a status the local copy had
+/// never heard of was a poll that never stopped.
 fn is_terminal_status(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    status.is_terminal()
 }
 
 /// Format a Unix timestamp (milliseconds) to human-readable time

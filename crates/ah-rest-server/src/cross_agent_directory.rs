@@ -107,11 +107,21 @@ pub async fn resolve_recipient(
 
 /// True when a session in this state is reachable — resumable / startable — and
 /// so a candidate recipient. A terminally finished session (completed, failed,
-/// cancelled) is omitted from resolution.
+/// cancelled, finished, reclaimed) is omitted from resolution.
+///
+/// `Stopped` stays reachable, which is why this is not simply
+/// `!status.is_terminal()`: a stopped session is parked and can be resumed, so
+/// addressing it is meaningful. The two resource-axis states are not parked —
+/// `Finished`'s agent exited and `Reclaimed` has given its substrate back —
+/// so both are omitted, like the outcomes.
 fn session_reachable(status: &SessionStatus) -> bool {
     !matches!(
         status,
-        SessionStatus::Completed | SessionStatus::Failed | SessionStatus::Cancelled
+        SessionStatus::Completed
+            | SessionStatus::Failed
+            | SessionStatus::Cancelled
+            | SessionStatus::Finished
+            | SessionStatus::Reclaimed
     )
 }
 
@@ -260,14 +270,19 @@ struct OrgExecutorInventory {
     assigned_sessions: Vec<String>,
 }
 
-/// A session in a terminal status (`completed`, `failed`, `cancelled`) is not
-/// reachable for delivery. Mirrors [`session_reachable`]'s terminal set for the
-/// DB record's raw status string (a `stopped`/paused session is still
-/// reachable — resumable — and so remains a candidate).
+/// A session in a terminal status (`completed`, `failed`, `cancelled`,
+/// `finished`, `reclaimed`) is not reachable for delivery. Mirrors
+/// [`session_reachable`]'s terminal set for the DB record's raw status string
+/// (a `stopped`/paused session is still reachable — resumable — and so remains
+/// a candidate).
+///
+/// `finished` and `reclaimed` are NOT resumable the way `stopped` is: the
+/// work ended rather than being parked, and `reclaimed` has given its
+/// substrate back. Delivering to either would address an agent that is gone.
 fn status_is_terminal(status: &str) -> bool {
     matches!(
         status.to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "cancelled" | "canceled"
+        "completed" | "failed" | "cancelled" | "canceled" | "finished" | "reclaimed"
     )
 }
 

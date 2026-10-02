@@ -207,7 +207,17 @@ export const SessionCard = (props: SessionCardProps) => {
   };
 
   // Terminal statuses for which we fetch diff data
-  const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+  // Both resource-axis states are terminal, so a `finished` session's diff is
+  // fetched like any other ended session's. Mirrors `SessionStatus::is_terminal`
+  // (`crates/ah-rest-api-contract/src/types.rs`).
+  const TERMINAL_STATUSES = new Set([
+    'completed',
+    'failed',
+    'cancelled',
+    'stopped',
+    'finished',
+    'reclaimed',
+  ]);
 
   const isTerminal = createMemo(() => TERMINAL_STATUSES.has(sessionStatus()));
   const hasDiffAnchor = createMemo(() => {

@@ -193,14 +193,7 @@ fn now_millis() -> u64 {
 
 /// Whether a session is still live (not in a terminal status).
 fn session_is_live(session: &InternalSession) -> bool {
-    use ah_rest_api_contract::SessionStatus;
-    !matches!(
-        session.session.status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    !session.session.status.is_terminal()
 }
 
 fn tenant_ctx_for(org_id: &str) -> TenantContext {

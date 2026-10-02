@@ -224,6 +224,39 @@ pub enum SessionStatus {
     Completed,
     Failed,
     Cancelled,
+    /// **The work ended and this session's resources have not been released.**
+    ///
+    /// The cell the taxonomy was missing. Every other terminal value above
+    /// says *how* the work ended and implies nothing is still allocated;
+    /// `Running` says the work is going. A sub-session whose agent has exited
+    /// while its workspace clone is deliberately preserved fitted neither, so
+    /// it had to claim `running` -- and
+    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// measured a reviewer doing exactly that for twenty minutes after it
+    /// exited.
+    ///
+    /// Terminal: no further events arrive for a session whose work has ended,
+    /// so every monitor and waiter must leave on it (see
+    /// [`SessionStatus::is_terminal`]). It is NOT "released": the in-use
+    /// guards that keep a starting point from being tombstoned under a live
+    /// clone count a `Finished` session as holding its resources
+    /// (`ah_local_db`'s `starting_point_in_use`).
+    ///
+    /// Not to be confused with the `session.finished` *event*, which is a
+    /// notification about a whole run reaching its outcome. This is a status
+    /// about one session's work having stopped.
+    Finished,
+    /// **This session's resources have been released, and no outcome is
+    /// claimed for it.**
+    ///
+    /// The release half of the axis `ResourceIntentState`
+    /// (`crates/ah-local-db/src/resource_intents.rs`) already models one layer
+    /// down. Reached from [`SessionStatus::Finished`] when teardown lets the
+    /// substrate go without ever producing a verdict -- a reviewer whose run
+    /// died before it reported, whose clone was then reclaimed. A session that
+    /// *does* have a verdict records it as `Completed` / `Failed` /
+    /// `Cancelled`, which already imply nothing of theirs is still held.
+    Reclaimed,
 }
 
 impl std::fmt::Display for SessionStatus {
@@ -240,6 +273,8 @@ impl std::fmt::Display for SessionStatus {
             SessionStatus::Completed => "completed",
             SessionStatus::Failed => "failed",
             SessionStatus::Cancelled => "cancelled",
+            SessionStatus::Finished => "finished",
+            SessionStatus::Reclaimed => "reclaimed",
         };
         write!(f, "{}", status_str)
     }
@@ -269,8 +304,108 @@ impl SessionStatus {
             | SessionStatus::Stopped
             | SessionStatus::Completed
             | SessionStatus::Failed
-            | SessionStatus::Cancelled => SessionLiveness::Dormant,
+            | SessionStatus::Cancelled
+            | SessionStatus::Finished
+            | SessionStatus::Reclaimed => SessionLiveness::Dormant,
         }
+    }
+
+    /// Whether this status means **the work is over and no further events will
+    /// arrive**, which is what every monitor, waiter and reconciler keys on.
+    ///
+    /// The ONE definition of the terminal set in Rust. It existed in at least
+    /// a dozen copies of
+    /// `matches!(status, Completed | Failed | Cancelled | Stopped)`, and a copy
+    /// is what makes adding a status a hazard: a `matches!` with no arm for a
+    /// new variant still compiles and answers `false`, so the waiter that
+    /// consulted it keeps waiting on a session that will never change again.
+    /// Every one of those sites now calls this, so a future variant is a
+    /// decision made once.
+    ///
+    /// Both resource-axis states are terminal. [`SessionStatus::Finished`]
+    /// means the work ended with its resources still held, and holding a
+    /// resource is not something that produces session events; a reader that
+    /// stayed open on it would be waiting for the teardown of a *different*
+    /// session (its parent's), which publishes in its own stream.
+    ///
+    /// `Stopping` and `Pausing` are deliberately NOT terminal: both are
+    /// transitions that still produce events, and both can be followed by
+    /// `Resuming`.
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            SessionStatus::Stopped
+                | SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Finished
+                | SessionStatus::Reclaimed
+        )
+    }
+
+    /// Whether this status means **nothing of this session's is still
+    /// allocated**.
+    ///
+    /// The second axis, kept separate from [`Self::is_terminal`] on purpose:
+    /// conflating them is the defect the two new states exist to remove. Only
+    /// [`SessionStatus::Finished`] is terminal *and* still holding, so it is
+    /// the one terminal status for which this is false — and therefore the one
+    /// an in-use guard must still count.
+    #[must_use]
+    pub fn resources_released(&self) -> bool {
+        self.is_terminal() && !matches!(self, SessionStatus::Finished)
+    }
+
+    /// Parse a persisted `sessions.status` value, or `None` when this binary
+    /// does not recognize it.
+    ///
+    /// `None` rather than a fallback variant. The previous spelling of this
+    /// (`crates/ah-rest-server/src/models.rs`) ended `_ => SessionStatus::Queued`,
+    /// so a row written by a newer binary read back as *queued* — a terminal
+    /// session silently re-entering the active set, with nothing anywhere to
+    /// warn about it. A caller that cannot handle the unknown must say what it
+    /// does instead.
+    #[must_use]
+    pub fn from_wire_str(status: &str) -> Option<Self> {
+        Some(match status.trim().to_ascii_lowercase().as_str() {
+            "queued" => SessionStatus::Queued,
+            "provisioning" => SessionStatus::Provisioning,
+            "running" => SessionStatus::Running,
+            "pausing" => SessionStatus::Pausing,
+            "paused" => SessionStatus::Paused,
+            "resuming" => SessionStatus::Resuming,
+            "stopping" => SessionStatus::Stopping,
+            "stopped" => SessionStatus::Stopped,
+            "completed" => SessionStatus::Completed,
+            "failed" => SessionStatus::Failed,
+            "cancelled" => SessionStatus::Cancelled,
+            "finished" => SessionStatus::Finished,
+            "reclaimed" => SessionStatus::Reclaimed,
+            _ => return None,
+        })
+    }
+
+    /// Every variant, in lifecycle order, so a test can be exhaustive without
+    /// restating the list — and so a variant added without a decision about
+    /// its terminality fails a test rather than a reader's expectations.
+    #[must_use]
+    pub const fn all() -> &'static [SessionStatus] {
+        &[
+            SessionStatus::Queued,
+            SessionStatus::Provisioning,
+            SessionStatus::Running,
+            SessionStatus::Pausing,
+            SessionStatus::Paused,
+            SessionStatus::Resuming,
+            SessionStatus::Stopping,
+            SessionStatus::Stopped,
+            SessionStatus::Completed,
+            SessionStatus::Failed,
+            SessionStatus::Cancelled,
+            SessionStatus::Finished,
+            SessionStatus::Reclaimed,
+        ]
     }
 }
 
@@ -293,6 +428,47 @@ impl From<ah_domain_types::TaskState> for SessionStatus {
                 // These shouldn't be converted to SessionStatus, but for completeness
                 SessionStatus::Queued // Default fallback
             }
+        }
+    }
+}
+
+impl From<SessionStatus> for ah_domain_types::TaskState {
+    /// Project a session status back onto the task vocabulary.
+    ///
+    /// The inverse of [`From<ah_domain_types::TaskState> for SessionStatus`],
+    /// and the ONE place it lives. It was written out three times — twice in
+    /// `ah-core/src/rest_task_manager.rs` and once in
+    /// `ah-core/src/local_task_manager.rs` — as eleven-arm matches that each
+    /// had to be extended by hand.
+    ///
+    /// ## It is lossy, and here is where
+    ///
+    /// [`SessionStatus::Finished`] and [`SessionStatus::Reclaimed`] are facts
+    /// about a session's *resources*, and `TaskState` has no resource axis at
+    /// all: it enumerates how a task's work is going. Both therefore project
+    /// onto [`ah_domain_types::TaskState::Stopped`] — "task execution is
+    /// stopped", which is true of both and claims nothing further.
+    ///
+    /// `Completed` would be wrong for either: neither state says the work
+    /// succeeded, and a session reaches them precisely when no verdict is
+    /// available. `Failed` would be wrong in the other direction. If
+    /// `TaskState` ever grows the axis, this function is the only thing to
+    /// change.
+    fn from(status: SessionStatus) -> Self {
+        use ah_domain_types::TaskState;
+        match status {
+            SessionStatus::Queued => TaskState::Queued,
+            SessionStatus::Provisioning => TaskState::Provisioning,
+            SessionStatus::Running => TaskState::Running,
+            SessionStatus::Pausing => TaskState::Pausing,
+            SessionStatus::Paused => TaskState::Paused,
+            SessionStatus::Resuming => TaskState::Resuming,
+            SessionStatus::Stopping => TaskState::Stopping,
+            SessionStatus::Stopped => TaskState::Stopped,
+            SessionStatus::Completed => TaskState::Completed,
+            SessionStatus::Failed => TaskState::Failed,
+            SessionStatus::Cancelled => TaskState::Cancelled,
+            SessionStatus::Finished | SessionStatus::Reclaimed => TaskState::Stopped,
         }
     }
 }
@@ -10948,6 +11124,101 @@ mod participant_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Both resource-axis terminal states survive the wire and report as
+    /// terminal.
+    ///
+    /// ## Why the predicate is asserted here and not only where it is used
+    ///
+    /// Adding a variant to `SessionStatus` is free; teaching the predicate
+    /// about it is the part that gets forgotten, and forgetting it does not
+    /// fail to compile. `is_terminal` is a `matches!`, so a variant with no
+    /// arm answers `false` and every waiter that consults it waits forever on
+    /// a session that will never change again. This walks
+    /// [`SessionStatus::all`] rather than a list written out here, so a
+    /// fourteenth variant added without a terminality decision lands in
+    /// neither expected set and fails.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[test]
+    fn test_both_terminal_states_round_trip_and_are_terminal() {
+        // Serialization: the lowercase wire spelling, in both directions, and
+        // through `Display`, which is what writes the `sessions.status`
+        // column.
+        for (status, wire) in [
+            (SessionStatus::Finished, "finished"),
+            (SessionStatus::Reclaimed, "reclaimed"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&status).expect("serialize"),
+                json!(wire),
+                "{status} must serialize as {wire}"
+            );
+            assert_eq!(
+                serde_json::from_value::<SessionStatus>(json!(wire)).expect("deserialize"),
+                status,
+                "{wire} must deserialize back to {status}"
+            );
+            assert_eq!(status.to_string(), wire, "Display must write the column");
+            assert_eq!(
+                SessionStatus::from_wire_str(wire),
+                Some(status.clone()),
+                "the persisted column must parse back; a fallback variant here \
+                 is how a terminal row re-enters the active set"
+            );
+            assert!(
+                status.is_terminal(),
+                "{status} must be terminal, or every waiter that exits on a \
+                 terminal status strands on it"
+            );
+            assert_eq!(
+                status.liveness(),
+                SessionLiveness::Dormant,
+                "{status} has no live process behind it"
+            );
+        }
+
+        // The whole taxonomy, partitioned. Written as "which variants are
+        // terminal" rather than "is Finished terminal" so that a new variant
+        // cannot be added without landing on one side of the line.
+        let terminal: Vec<String> = SessionStatus::all()
+            .iter()
+            .filter(|status| status.is_terminal())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            terminal,
+            vec![
+                "stopped".to_string(),
+                "completed".to_string(),
+                "failed".to_string(),
+                "cancelled".to_string(),
+                "finished".to_string(),
+                "reclaimed".to_string(),
+            ],
+            "the terminal set is this and nothing else; a variant missing from \
+             it is a variant some waiter will never leave"
+        );
+
+        // The SECOND axis, which is the whole point of having two states: one
+        // terminal status still holds its resources, and the in-use guards
+        // that stop a starting point being tombstoned under a live clone key
+        // on exactly that.
+        let holding: Vec<String> = SessionStatus::all()
+            .iter()
+            .filter(|status| status.is_terminal() && !status.resources_released())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            holding,
+            vec!["finished".to_string()],
+            "`finished` is the one terminal status whose resources are still \
+             held; if `reclaimed` or an outcome joined it, teardown would \
+             never release anything"
+        );
+    }
 
     fn repo_free_draft() -> DraftCreate {
         DraftCreate {

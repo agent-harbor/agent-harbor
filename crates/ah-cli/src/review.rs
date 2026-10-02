@@ -760,17 +760,42 @@ impl ReviewInvocation {
                 .await;
         }
 
-        let mut recording_daemon_guard = if self.common.dry_run {
-            None
-        } else {
-            Some(ReviewRecordingDaemonGuard::new(
-                &run_dir,
-                self.common.agent,
-            )?)
-        };
+        // Declared empty and filled INSIDE the block below, which is the last
+        // early return between registering this run's children and finishing
+        // them.
+        //
+        // It used to be `Some(ReviewRecordingDaemonGuard::new(..)?)` right
+        // here. A recording daemon that would not start therefore returned
+        // from `run` before `finish_unreported_run` and before the
+        // `finish_run` at the bottom, so the parent AND every child it had
+        // just registered were left reading `running` for ever — with no
+        // terminal parent to hint that the run was over, and nothing for a
+        // reader to wait on. Not an ordering violation, because the parent
+        // never went terminal; just a run that silently never ended, which
+        // for a detached caller is indistinguishable from one still working.
+        //
+        // Moving the construction inside the block routes that failure through
+        // the same tail as every other setup failure. The structural point is
+        // that there is now exactly ONE `return` between registration and
+        // settlement, and it is the detach handoff above — every other
+        // failure in this function falls through to `finish_unreported_run`
+        // and `finish_run`.
+        //
+        // What that does NOT close, and a detach helper must: the handoff
+        // itself can fail (`current_exe`, `launch_detached_review_run`, the
+        // early-death check), and on those paths neither this process nor a
+        // child settles the children this process has already registered.
+        // That failure site is M4's, not this one's, and it is recorded in
+        // `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M3
+        // rather than silently left here.
+        let mut recording_daemon_guard: Option<ReviewRecordingDaemonGuard> = None;
 
         let review_result = async {
             if !self.common.dry_run {
+                recording_daemon_guard = Some(ReviewRecordingDaemonGuard::new(
+                    &run_dir,
+                    self.common.agent,
+                )?);
                 prepare_review_starting_point_provenance(&self.common, &repo_root, &run_dir)
                     .await?;
                 validate_live_review_launch(&self.common, execution, &run_dir).await?;
@@ -1469,16 +1494,23 @@ impl ReviewInvocation {
         // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
         // with branches and worktrees nobody can find again.
         let review_start_head = read_workspace_head(repo_root);
+        // Carried into every reviewer runner so each child's row moves the
+        // moment its own agent exits. See `ReviewerExitObserver`.
+        let exits = ReviewerExitObserver::new(run_sessions);
         let run_result = async {
             if let Err(error) = setup_result {
                 return Err(error);
             }
             if execution.concurrent_sessions <= 1 {
-                return run_prepared_reviewers_directly(&plans).await;
+                return run_prepared_reviewers_directly(&plans, exits).await;
             }
             if !review_uses_multiplexer(std::io::stdout().is_terminal()) {
                 return run_parallel_review_phase_until_done_or_interrupted(
-                    run_prepared_reviewers_concurrently(&plans, execution.concurrent_sessions),
+                    run_prepared_reviewers_concurrently(
+                        &plans,
+                        execution.concurrent_sessions,
+                        exits,
+                    ),
                 )
                 .await;
             }
@@ -1492,7 +1524,7 @@ impl ReviewInvocation {
                         failures.push(format!("{error:#}"));
                         continue;
                     }
-                    if let Err(error) = wait_for_parallel_reviewers(chunk).await {
+                    if let Err(error) = wait_for_parallel_reviewers(chunk, exits).await {
                         failures.push(format!("{error:#}"));
                     }
                 }
@@ -1704,16 +1736,34 @@ impl ReviewInvocation {
         // terminal before the parent's single `session.finished` is published,
         // so a reader that follows the event to the session graph never finds a
         // finished parent over a child still claiming to run.
+        //
+        // ## What changed here, and what did not
+        //
+        // This used to be the batch: one `finish_reviewer` per child, each
+        // writing that child's OUTCOME, all in this loop, because there was no
+        // status that could say "exited, clone still held" and this was the
+        // last moment before the parent published. The invariant it held is
+        // unchanged and is still held here; what changed is that it is no
+        // longer the first time any child goes terminal. Each one already said
+        // `finished` as its own agent exited
+        // (`ReviewerExitObserver::work_ended`), so by now this loop is a
+        // BACKSTOP: it catches a child the run never launched — a reviewer
+        // whose workspace preparation failed, a chunk abandoned by an
+        // interrupt — and says the one true thing about it, that its work has
+        // ended.
+        //
+        // Deliberately NOT the outcome. The reviewer workspaces are released
+        // below, by `cleanup_review_run_resources`, and writing `completed`
+        // here would claim a clone had been let go while it is still on disk
+        // — which is precisely the lie the batch existed to avoid telling.
+        // The outcome is written after the teardown, per child, keyed on that
+        // child's own release.
+        //
+        // `reviewer_work_ended` only moves a non-terminal row, so calling it
+        // for every child cannot demote one that already has a verdict.
         if let Some(sessions) = run_sessions {
-            for (child, state) in fan_out
-                .children()
-                .iter()
-                .map(|(id, child)| (id.clone(), child.state.outcome()))
-                .collect::<Vec<_>>()
-            {
-                sessions
-                    .finish_reviewer(&child, state.unwrap_or(TerminalOutcome::Cancelled))
-                    .await;
+            for child in fan_out.children().keys().cloned().collect::<Vec<_>>() {
+                sessions.reviewer_work_ended(&child).await;
             }
         }
         // What the loop settled, for the report. One clause per decision point,
@@ -1778,6 +1828,28 @@ impl ReviewInvocation {
             }
         });
         if let Some(sessions) = run_sessions {
+            // NOW each child may carry its outcome, because now it is true of
+            // its resources as well as of its agent. One write per child, from
+            // that child's own pair of axes — `Child::session_status` in
+            // `fan_out_parent.rs` is the single derivation, so the row's
+            // meaning is not decided again here:
+            //
+            //   * released + a verdict  → the verdict (`completed`/`failed`/
+            //                             `cancelled`), which now also asserts
+            //                             that nothing of this child's is held;
+            //   * still held            → `finished` stands. Its workspace was
+            //                             kept (`--keep-workspaces`) or refused
+            //                             to release, and saying `completed`
+            //                             over it would orphan a clone the row
+            //                             no longer names as live.
+            for (child, state) in fan_out
+                .children()
+                .iter()
+                .map(|(id, child)| (id.clone(), child.session_status()))
+                .collect::<Vec<_>>()
+            {
+                sessions.set_reviewer_state(&child, state).await;
+            }
             // A child that failed to release leaves the parent NON-terminal
             // rather than orphaning it: the parent row is the only thing that
             // names the closure a reconciler would have to reach.
@@ -4953,7 +5025,53 @@ fn launch_parallel_review_panes(
     Ok(())
 }
 
-async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+/// Told, per reviewer, the instant that reviewer's agent process exits.
+///
+/// ## Why this exists rather than a batch at the end
+///
+/// A reviewer's child session row used to go terminal only when the whole run
+/// did — one batched write for every child, immediately before the parent
+/// published. That was not laziness: the vocabulary had no value for "this
+/// agent has exited and its workspace clone is still on disk", so a per-exit
+/// write would have had to say either `running` (false about the agent) or
+/// `completed` (false about the clone). Milestone M3 added
+/// `SessionStatus::Finished` for exactly that cell, and this is what carries
+/// it from the three places a reviewer can finish to the one place that writes
+/// the row.
+///
+/// `ah review` runs its reviewers three different ways — sequentially into
+/// this process's stdio, concurrently into per-reviewer log files, and in
+/// multiplexer panes polled through their status files — and "as soon as its
+/// agent exits" has to hold on all three. A `Copy` handle passed down is what
+/// makes adding a fourth runner a thing that cannot silently skip the
+/// transition: the parameter has to be threaded, and an unused one is a
+/// warning.
+///
+/// A `None` registrar (a dry run, or a database that would not open) makes
+/// every call a no-op, so the runners do not branch on it.
+#[derive(Clone, Copy, Default)]
+struct ReviewerExitObserver<'a> {
+    sessions: Option<&'a crate::review_session::ReviewRunSessions>,
+}
+
+impl<'a> ReviewerExitObserver<'a> {
+    fn new(sessions: Option<&'a crate::review_session::ReviewRunSessions>) -> Self {
+        Self { sessions }
+    }
+
+    /// One reviewer's agent has exited. Its work has ended; its resources have
+    /// not been released, and will not be until the run tears down.
+    async fn work_ended(&self, reviewer: &str) {
+        if let Some(sessions) = self.sessions {
+            sessions.reviewer_work_ended(reviewer).await;
+        }
+    }
+}
+
+async fn wait_for_parallel_reviewers(
+    plans: &[ParallelReviewerRun],
+    exits: ReviewerExitObserver<'_>,
+) -> anyhow::Result<()> {
     let mut completed = BTreeSet::new();
     let mut failures = Vec::new();
     while completed.len() < plans.len() {
@@ -4970,11 +5088,19 @@ async fn wait_for_parallel_reviewers(plans: &[ParallelReviewerRun]) -> anyhow::R
                         plan.status_file.display()
                     ));
                     completed.insert(plan.reviewer.clone());
+                    // The file exists (checked above) and could not be read.
+                    // The reviewer has still stopped, so its row must say so
+                    // rather than claim to be running for the rest of time.
+                    exits.work_ended(&plan.reviewer).await;
                     continue;
                 }
             };
             let status_code = status_text.trim().parse::<i32>().unwrap_or(1);
             completed.insert(plan.reviewer.clone());
+            // The status file exists and has been read, so this reviewer's
+            // agent is gone. Its row says so now, without waiting for the
+            // siblings this loop is still polling.
+            exits.work_ended(&plan.reviewer).await;
 
             if status_code != 0 {
                 failures.push(format!(
@@ -5328,6 +5454,7 @@ fn reviewer_console_log_path(plan: &ParallelReviewerRun) -> PathBuf {
 async fn run_prepared_reviewers_concurrently(
     plans: &[ParallelReviewerRun],
     concurrency: usize,
+    exits: ReviewerExitObserver<'_>,
 ) -> anyhow::Result<()> {
     let concurrency = concurrency.max(1);
     let mut failures = Vec::new();
@@ -5353,6 +5480,9 @@ async fn run_prepared_reviewers_concurrently(
         // abandoning the rest would leave their children running with nothing
         // collecting their status files.
         for (reviewer, result) in futures_util::future::join_all(running).await {
+            // Per reviewer, as each one's process is reaped, and before the
+            // chunk's other results are even inspected.
+            exits.work_ended(&reviewer).await;
             if let Err(error) = result {
                 failures.push(format!("{reviewer}: {error:#}"));
             }
@@ -5367,9 +5497,18 @@ async fn run_prepared_reviewers_concurrently(
 }
 
 /// Reviewers, sequentially, streaming to this process's stdio.
-async fn run_prepared_reviewers_directly(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
+async fn run_prepared_reviewers_directly(
+    plans: &[ParallelReviewerRun],
+    exits: ReviewerExitObserver<'_>,
+) -> anyhow::Result<()> {
     for plan in plans {
-        run_one_reviewer_directly(plan, ReviewerConsole::Inherit).await?;
+        let result = run_one_reviewer_directly(plan, ReviewerConsole::Inherit).await;
+        // Before the `?`, so a reviewer that FAILED still reports that its
+        // work ended. The error is what stops the loop; it is not a reason to
+        // leave the row claiming to run, and this is the arm a sequential run
+        // takes when the first of three reviewers dies.
+        exits.work_ended(&plan.reviewer).await;
+        result?;
     }
     Ok(())
 }
@@ -15932,7 +16071,9 @@ mod tests {
             ),
         ];
 
-        let error = wait_for_parallel_reviewers(&plans)
+        // No registrar: this case is about the waiter's aggregation, and a
+        // default observer makes every per-exit transition a no-op.
+        let error = wait_for_parallel_reviewers(&plans, ReviewerExitObserver::default())
             .await
             .expect_err("reviewer failures should be aggregated");
         let message = error.to_string();
@@ -15981,7 +16122,7 @@ mod tests {
         });
 
         let started = Instant::now();
-        let error = wait_for_parallel_reviewers(&[plan])
+        let error = wait_for_parallel_reviewers(&[plan], ReviewerExitObserver::default())
             .await
             .expect_err("nonzero delayed status should fail");
         let message = error.to_string();

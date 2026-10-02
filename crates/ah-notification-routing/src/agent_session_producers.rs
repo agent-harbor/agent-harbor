@@ -145,11 +145,32 @@ impl TerminalOutcome {
     /// **not** reached a terminal state.
     ///
     /// `None` is the load-bearing answer: a running session publishes nothing,
-    /// which is the default-deny policy's ground state. The terminal set is
-    /// the same one
-    /// [`lifecycle_of_status`](crate::agent_session_records::lifecycle_of_status)
-    /// uses, so a reader cannot be told the stream ended without also being
-    /// told what happened, or vice versa.
+    /// which is the default-deny policy's ground state.
+    ///
+    /// ## This is NOT the terminal set, and the difference is deliberate
+    ///
+    /// It used to be. The outcome set is now a strict **subset** of
+    /// [`lifecycle_of_status`](crate::agent_session_records::lifecycle_of_status)'s
+    /// terminal set, because
+    /// [`STATUS_FINISHED`](crate::agent_session_records::STATUS_FINISHED) and
+    /// [`STATUS_RECLAIMED`](crate::agent_session_records::STATUS_RECLAIMED) are
+    /// facts about a session's *resources*, and neither carries an outcome:
+    /// "the work ended" does not say how, and "the resources were released"
+    /// says less still.
+    ///
+    /// So this answers `None` for both, and a caller must not use it as a
+    /// terminality test. Two consequences, both intended:
+    ///
+    ///   * [`AgentSessionProducers::publish_finished_if_terminal`] publishes
+    ///     nothing for them. A session that ended with no verdict has no
+    ///     verdict to announce, and a `session.finished` carrying a guessed
+    ///     outcome is worse than silence — the caller reads the run's report
+    ///     for the verdict.
+    ///   * anything asking "has this session ended?" must call
+    ///     `lifecycle_of_status` instead. `ReviewRunSessions::finish_run`'s
+    ///     sweep did ask this question through here, and would have rewritten
+    ///     a legitimately `finished` child as `cancelled` — claiming a verdict
+    ///     nobody reached, over a row that was already telling the truth.
     #[must_use]
     pub fn from_status(status: &str) -> Option<Self> {
         match status.trim().to_ascii_lowercase().as_str() {

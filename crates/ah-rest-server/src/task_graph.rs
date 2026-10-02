@@ -866,7 +866,7 @@ fn settle_running_nodes(document: &mut GraphDocument, observed: &HashMap<String,
         let Some(session) = observed.get(&session_id) else {
             continue;
         };
-        match session.status {
+        match &session.status {
             SessionStatus::Completed => {
                 if let Some(node) = document.node_mut(&id) {
                     node.status = NodeStatus::Succeeded;
@@ -874,7 +874,16 @@ fn settle_running_nodes(document: &mut GraphDocument, observed: &HashMap<String,
                     node.reason = None;
                 }
             }
-            SessionStatus::Failed | SessionStatus::Cancelled | SessionStatus::Stopped => {
+            // Every OTHER terminal status fails the node, including the two
+            // resource-axis ones. That is a change of behaviour with a
+            // reason: this arm used to be a four-variant list under a
+            // catch-all `_ => {}`, so a session that ended in a status this
+            // match did not name left its node `Running` forever and the
+            // scheduler never admitted anything downstream of it. A node
+            // whose session reached `finished` or `reclaimed` without ever
+            // reporting a result has not succeeded, and failing it is what
+            // lets the graph's own `onFailure` policy decide.
+            status if status.is_terminal() => {
                 let reason = format!("session {session_id} ended {}", session.status);
                 fail_node(document, &id, reason);
             }

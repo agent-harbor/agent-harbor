@@ -21,7 +21,20 @@ export interface BuildStandaloneSessionDagInput {
   sessions: Session[];
 }
 
-const TERMINAL_STATUSES = new Set(['stopped', 'completed', 'failed', 'cancelled']);
+// `finished` (work ended, resources still held) and `reclaimed` (resources
+// released) are the resource-axis terminal states added in M3 of
+// `milestones/2026-10-01-agentic-ux-improvements.milestones.org`. Both are
+// terminal; a status missing from a terminal list is a session the UI treats as
+// still going for ever. Mirrors `SessionStatus::is_terminal`
+// (`crates/ah-rest-api-contract/src/types.rs`).
+const TERMINAL_STATUSES = new Set([
+  'stopped',
+  'completed',
+  'failed',
+  'cancelled',
+  'finished',
+  'reclaimed',
+]);
 
 function sessionTimestamp(session: TaskSessionInfo): number {
   const raw = session.ended_at ?? session.started_at;

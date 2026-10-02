@@ -575,7 +575,22 @@ export type SessionStatus =
   | 'stopped'
   | 'completed'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  /**
+   * The work ended and this session's resources have not been released.
+   *
+   * Terminal — no further events arrive — but NOT released: a session in this
+   * state is still holding a workspace, so an in-use guard must still count
+   * it. Distinct from the `session.finished` *event*, which is about a whole
+   * run reaching its outcome.
+   */
+  | 'finished'
+  /**
+   * This session's resources have been released, with no outcome recorded for
+   * it. A session that has a verdict records it as `completed` / `failed` /
+   * `cancelled` instead.
+   */
+  | 'reclaimed';
 
 /**
  * Starting-point selection mode exposed by REST sessions.

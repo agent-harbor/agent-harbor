@@ -130,16 +130,53 @@ pub trait AgentSessionRecords: Send + Sync {
     ) -> Result<Option<ResolvedAgentSession>, SessionRecordError>;
 }
 
+/// `sessions.status` for "the work ended and this session's resources have not
+/// been released".
+///
+/// The string spelling of [`ah_rest_api_contract::SessionStatus::Finished`],
+/// kept here because this crate reads the raw column and must not depend on
+/// the REST contract to classify it.
+pub const STATUS_FINISHED: &str = "finished";
+
+/// `sessions.status` for "this session's resources have been released".
+///
+/// The string spelling of [`ah_rest_api_contract::SessionStatus::Reclaimed`].
+pub const STATUS_RECLAIMED: &str = "reclaimed";
+
 /// The statuses that mean a session will produce no further events.
 ///
-/// The same four `ah-rest-server`'s spend accounting treats as finished
-/// (`crates/ah-rest-server/src/budget.rs::is_terminal`): a session is over
-/// when it completed, failed, was cancelled, or was stopped.  Everything
-/// else — including a status this binary does not recognize — is treated as
-/// [`SessionLifecycle::Live`], because a reader that exits on an unknown
-/// status reports a termination that did not happen, and "the stream ended"
-/// is the one thing this channel must never say falsely.
-const TERMINAL_STATUSES: [&str; 4] = ["completed", "failed", "cancelled", "stopped"];
+/// The same set `ah-rest-server`'s spend accounting treats as finished
+/// (`crates/ah-rest-server/src/budget.rs::is_terminal`, which now delegates to
+/// [`ah_rest_api_contract::SessionStatus::is_terminal`]): a session is over
+/// when it completed, failed, was cancelled, was stopped — or when its work
+/// ended on the resource axis, as [`STATUS_FINISHED`] or [`STATUS_RECLAIMED`].
+/// Everything else — including a status this binary does not recognize — is
+/// treated as [`SessionLifecycle::Live`], because a reader that exits on an
+/// unknown status reports a termination that did not happen, and "the stream
+/// ended" is the one thing this channel must never say falsely.
+///
+/// ## Why "work ended, resources held" ends the stream
+///
+/// [`STATUS_FINISHED`] is terminal here even though the session is still
+/// holding a workspace, and that is a decision rather than an oversight.
+/// Holding a resource produces no session events: the teardown that releases
+/// it is the *parent's* work and publishes in the parent's stream. Treating
+/// `finished` as [`SessionLifecycle::Live`] would strand `ah agent monitor` on
+/// a child that has already exited — which is the defect
+/// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+/// recorded in its other direction, where the child lied about `running`
+/// instead.
+///
+/// Keep this in step with [`ah_rest_api_contract::SessionStatus::is_terminal`].
+/// `the_two_terminal_vocabularies_agree` is what fails when they drift.
+const TERMINAL_STATUSES: [&str; 6] = [
+    "completed",
+    "failed",
+    "cancelled",
+    "stopped",
+    STATUS_FINISHED,
+    STATUS_RECLAIMED,
+];
 
 /// Classify a raw `sessions.status` value.
 #[must_use]
@@ -292,11 +329,89 @@ mod tests {
         );
     }
 
+    /// The notification layer's terminal set admits both resource-axis
+    /// states, and agrees with the REST contract's predicate on every status
+    /// there is.
+    ///
+    /// ## The failure this exists to catch
+    ///
+    /// There are two terminal vocabularies in the workspace and they are
+    /// reached by different code: [`TERMINAL_STATUSES`] here classifies the
+    /// raw `sessions.status` column for the notification channel, and
+    /// [`ah_rest_api_contract::SessionStatus::is_terminal`] classifies the
+    /// parsed enum for every REST-side waiter. Adding a status to one and not
+    /// the other does not fail to compile and does not fail any test that
+    /// looks at one side.
+    ///
+    /// What it does is strand a reader. If `finished` were terminal for the
+    /// contract and `Live` here, `ah agent monitor` would poll a child that
+    /// exited twenty minutes ago until the process was killed; if it were
+    /// terminal here and non-terminal for the contract, a fan-out parent's
+    /// completion derivation would never count the child, and the run would
+    /// never reach its own terminal state — the parent half of the same
+    /// defect.
+    ///
+    /// Asserted as a partition of `SessionStatus::all()` rather than as two
+    /// spot checks, so a fourteenth variant cannot be added on one side only.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    #[test]
+    fn test_the_notification_terminal_set_accepts_both_states() {
+        use ah_rest_api_contract::SessionStatus;
+
+        // The two states this milestone adds, named explicitly so the failure
+        // message says which one is missing rather than printing a diff of
+        // thirteen.
+        for status in [STATUS_FINISHED, STATUS_RECLAIMED] {
+            assert_eq!(
+                lifecycle_of_status(status),
+                SessionLifecycle::Ended,
+                "{status} must end the stream; a reader that stays open on it \
+                 waits forever on a session that will never change again",
+            );
+        }
+
+        // And the whole taxonomy, both ways. `Display` is the spelling that
+        // reaches the column, so it is the right side of the join.
+        for status in SessionStatus::all() {
+            let column = status.to_string();
+            let ended = lifecycle_of_status(&column) == SessionLifecycle::Ended;
+            assert_eq!(
+                ended,
+                status.is_terminal(),
+                "the notification channel says ended={ended} for {column:?} and \
+                 the REST contract says is_terminal={}; the two terminal \
+                 vocabularies have drifted, which strands either a monitor or a \
+                 fan-out parent depending on which way",
+                status.is_terminal(),
+            );
+        }
+
+        // The unknown stays Live. Stated here as well as below because it is
+        // what makes a missing entry a HANG rather than a loud error, and
+        // therefore why this test has to exist at all.
+        assert_eq!(
+            lifecycle_of_status("a-status-from-a-newer-binary"),
+            SessionLifecycle::Live,
+        );
+    }
+
     /// Terminal statuses end the stream; everything else, including a
     /// status this binary does not know, keeps it open.
     #[tokio::test]
     async fn lifecycle_reports_terminal_statuses_and_nothing_else() {
-        for status in ["completed", "failed", "cancelled", "stopped", "CANCELLED"] {
+        for status in [
+            "completed",
+            "failed",
+            "cancelled",
+            "stopped",
+            "CANCELLED",
+            STATUS_FINISHED,
+            STATUS_RECLAIMED,
+            " Finished ",
+        ] {
             assert_eq!(
                 lifecycle_of_status(status),
                 SessionLifecycle::Ended,

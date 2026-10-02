@@ -25,13 +25,7 @@ use tracing::{debug, warn};
 /// Used to flush buffered AHR events without sealing the recording.
 fn is_terminal_status_event(event: &SessionEvent) -> bool {
     if let SessionEvent::Status(ref status_event) = event {
-        matches!(
-            status_event.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-        )
+        status_event.status.is_terminal()
     } else {
         false
     }
@@ -1700,25 +1694,38 @@ impl DatabaseSessionStore {
             SessionStatus::Completed => "completed".to_string(),
             SessionStatus::Failed => "failed".to_string(),
             SessionStatus::Cancelled => "cancelled".to_string(),
+            SessionStatus::Finished => "finished".to_string(),
+            SessionStatus::Reclaimed => "reclaimed".to_string(),
         }
     }
 
     /// Convert database string to API contract SessionStatus
+    ///
+    /// ## Why the fallback is `Running` and not `Queued`
+    ///
+    /// This used to end `_ => SessionStatus::Queued, // Default fallback`, and
+    /// that was the worst silent failure in the status taxonomy: a row this
+    /// binary did not recognize was projected over REST as **queued**, so a
+    /// session that had reached a terminal state re-entered the active set and
+    /// every terminal check agreed it was still to come. Nothing warned.
+    ///
+    /// An unknown status is now `Running`, which is the same fail-safe
+    /// direction `ah-notification-routing`'s `lifecycle_of_status` takes
+    /// (unknown ⇒ `Live`): a reader that keeps watching a session that has
+    /// ended is merely patient, while a reader told a live session is queued
+    /// acts on a lifecycle that is not happening. The parsing itself is the
+    /// contract's, so the recognized set cannot drift from the enum.
     pub(crate) fn string_to_session_status(s: &str) -> SessionStatus {
-        match s {
-            "queued" => SessionStatus::Queued,
-            "provisioning" => SessionStatus::Provisioning,
-            "running" => SessionStatus::Running,
-            "pausing" => SessionStatus::Pausing,
-            "paused" => SessionStatus::Paused,
-            "resuming" => SessionStatus::Resuming,
-            "stopping" => SessionStatus::Stopping,
-            "stopped" => SessionStatus::Stopped,
-            "completed" => SessionStatus::Completed,
-            "failed" => SessionStatus::Failed,
-            "cancelled" => SessionStatus::Cancelled,
-            _ => SessionStatus::Queued, // Default fallback
-        }
+        SessionStatus::from_wire_str(s).unwrap_or_else(|| {
+            tracing::warn!(
+                component = "ah-rest-server",
+                operation = "string_to_session_status",
+                status = s,
+                "unrecognized sessions.status; projecting it as running rather \
+                 than guessing a lifecycle position"
+            );
+            SessionStatus::Running
+        })
     }
 
     /// Convert InternalSession to SessionRecord for database storage

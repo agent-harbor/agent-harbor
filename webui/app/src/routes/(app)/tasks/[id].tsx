@@ -216,6 +216,12 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
     case 'pausing':
     case 'resuming':
       return 'paused';
+    // The work ended. `completed` is the nearest history status that is not a
+    // claim about HOW it ended; `queued` would put an ended run back at the
+    // start of the list.
+    case 'finished':
+    case 'reclaimed':
+      return 'completed';
     default:
       return 'queued';
   }
@@ -227,7 +233,12 @@ function toTaskHistoryStatus(status: string | undefined): TaskHistoryStatus {
  */
 function isSessionCompleted(status: string | undefined): boolean {
   return (
-    status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'stopped'
+    status === 'completed' ||
+    status === 'failed' ||
+    status === 'cancelled' ||
+    status === 'stopped' ||
+    status === 'finished' ||
+    status === 'reclaimed'
   );
 }
 
@@ -244,6 +255,8 @@ function toSessionStatus(status: string | undefined): SessionStatus | undefined 
     case 'completed':
     case 'failed':
     case 'cancelled':
+    case 'finished':
+    case 'reclaimed':
       return status;
     default:
       return undefined;
@@ -692,7 +705,18 @@ function TaskDetailsPageInner() {
     const status = String(
       (task() as { status?: unknown } | null | undefined)?.status ?? '',
     ).toLowerCase();
-    return ['completed', 'failed', 'cancelled', 'canceled', 'stopped'].includes(status);
+    return [
+      'completed',
+      'failed',
+      'cancelled',
+      'canceled',
+      'stopped',
+      // A session whose work ended has no live agent, so its terminal must be
+      // read-only: opening an interactive socket to it addresses a process
+      // that is gone.
+      'finished',
+      'reclaimed',
+    ].includes(status);
   });
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a

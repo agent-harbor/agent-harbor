@@ -592,8 +592,17 @@ fn task_status_is_terminal(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled")
 }
 
+/// Whether a raw `sessions.status` column means the session has ended.
+///
+/// Reads the COLUMN rather than a projection of it, which is deliberate: the
+/// task status this derives must not depend on a parse that could default. It
+/// delegates to the notification channel's classifier, which is the same
+/// vocabulary `ah agent monitor` exits on, so a session that is terminal for a
+/// reader is terminal for the task that owns it. A status this binary has
+/// never heard of is NOT terminal, and a task over it stays open.
 fn session_record_status_is_terminal(status: &str) -> bool {
-    matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+    ah_notification_routing::lifecycle_of_status(status)
+        == ah_notification_routing::SessionLifecycle::Ended
 }
 
 /// The status a task takes from its own sessions, or `None` when its sessions
@@ -2539,14 +2548,13 @@ impl TaskExecutor {
             return Ok(());
         };
 
-        if matches!(
-            session.session.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-                | SessionStatus::Running
-        ) {
+        // A terminal session is not resumable, and neither is one already
+        // running. `Finished` counts as terminal here on purpose: its agent
+        // has exited, and resuming it would relaunch an agent over a workspace
+        // the run is still holding for teardown.
+        if session.session.status.is_terminal()
+            || matches!(session.session.status, SessionStatus::Running)
+        {
             return Ok(());
         }
 
@@ -4855,13 +4863,7 @@ impl TaskExecutor {
             self.cleanup_command_trace_bridge(&session_id).await;
 
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
-                let already_terminal = matches!(
-                    internal_session.session.status,
-                    SessionStatus::Completed
-                        | SessionStatus::Failed
-                        | SessionStatus::Cancelled
-                        | SessionStatus::Stopped
-                );
+                let already_terminal = internal_session.session.status.is_terminal();
                 let final_status = if already_terminal {
                     internal_session.session.status.clone()
                 } else if outcome.success {
@@ -5069,13 +5071,7 @@ impl TaskExecutor {
             return Ok(());
         };
 
-        let terminal = matches!(
-            session.session.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-        );
+        let terminal = session.session.status.is_terminal();
 
         if !terminal {
             self.transition_session_status(session_id, SessionStatus::Stopping, None)
@@ -5118,13 +5114,7 @@ impl TaskExecutor {
             return Ok(());
         };
 
-        let terminal = matches!(
-            session.session.status,
-            SessionStatus::Completed
-                | SessionStatus::Failed
-                | SessionStatus::Cancelled
-                | SessionStatus::Stopped
-        );
+        let terminal = session.session.status.is_terminal();
 
         if !terminal {
             self.transition_session_status(session_id, SessionStatus::Stopping, None)
@@ -5769,13 +5759,7 @@ impl TaskExecutor {
 }
 
 fn is_terminal_remote_rest_session_status(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-    )
+    status.is_terminal()
 }
 
 fn remote_rest_handoff_cleanup_completed(events: &[SessionEvent]) -> bool {
@@ -5874,14 +5858,9 @@ async fn pause_session_core(
     let Some(session) = session_store.get_session(session_id).await? else {
         return Ok(());
     };
-    if matches!(
-        session.session.status,
-        SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-            | SessionStatus::Stopped
-            | SessionStatus::Paused
-    ) {
+    if session.session.status.is_terminal()
+        || matches!(session.session.status, SessionStatus::Paused)
+    {
         return Ok(());
     }
 
@@ -6021,13 +6000,7 @@ async fn publish_terminal_recorder_status(
     let Some(session) = session_store.get_session(session_id).await? else {
         anyhow::bail!("terminal status references unknown session {session_id}");
     };
-    if matches!(
-        session.session.status,
-        SessionStatus::Stopped
-            | SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-    ) {
+    if session.session.status.is_terminal() {
         if session.session.status != status {
             warn!(
                 %session_id,
@@ -6820,15 +6793,7 @@ async fn handle_recorder_connection(
         .then_some(last_reported_status)
         .flatten()
         .filter(|_| !event_persistence_failed)
-        .filter(|status| {
-            matches!(
-                status,
-                SessionStatus::Stopped
-                    | SessionStatus::Completed
-                    | SessionStatus::Failed
-                    | SessionStatus::Cancelled
-            )
-        });
+        .filter(|status| status.is_terminal());
     if let Some(status) = terminal_status {
         match publish_terminal_recorder_status(&session_store, &session_id, status).await {
             Ok(()) if advertise_terminal_publication => {

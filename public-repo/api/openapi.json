@@ -12484,7 +12484,9 @@
           "stopped",
           "completed",
           "failed",
-          "cancelled"
+          "cancelled",
+          "finished",
+          "reclaimed"
         ]
       },
       "SessionStatusEvent": {

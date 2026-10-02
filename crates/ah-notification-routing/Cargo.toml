@@ -86,6 +86,17 @@ hex = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
+# The REST contract's `SessionStatus`, for ONE test only
+# (`agent_session_records::tests::test_the_notification_terminal_set_accepts_both_states`):
+# this crate classifies the raw `sessions.status` column with its own
+# `TERMINAL_STATUSES`, and the contract enum is the other terminal vocabulary.
+# A dev-dependency rather than a dependency on purpose — the production code
+# here must keep working on a status string it has never heard of, which is why
+# `lifecycle_of_status` treats the unknown as `Live` instead of parsing. What
+# the test buys is that the two vocabularies cannot drift apart silently, which
+# is the failure mode that strands a monitor.
+ah-rest-api-contract = { path = "../ah-rest-api-contract" }
+
 # Property test over arbitrary append / read / coalesce / retract
 # sequences on the agent session queue (`tests/agent_session_queue_properties.rs`).
 # 1.5 matches the version already in use by

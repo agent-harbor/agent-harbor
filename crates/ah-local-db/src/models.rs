@@ -2024,7 +2024,17 @@ impl SessionStore {
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?
               AND base_snapshot_id = ?
-              AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
+              AND status IN (
+                  'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
+                  'stopping',
+                  -- `finished` means the WORK ended and this session's resources have
+                  -- NOT been released, so it is still in use. It is the one terminal
+                  -- status on this list, and leaving it off is how a starting point
+                  -- gets tombstoned out from under a clone a finished session is
+                  -- still holding. `reclaimed` is deliberately absent: it means the
+                  -- resources went back.
+                  'finished'
+              )
             "#,
         );
         let count: i64 = sqlx::query_scalar(&sql)
@@ -2051,7 +2061,17 @@ impl SessionStore {
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?
               AND starting_point_artifact_identity = ?
-              AND status IN ('queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming', 'stopping')
+              AND status IN (
+                  'queued', 'provisioning', 'running', 'pausing', 'paused', 'resuming',
+                  'stopping',
+                  -- `finished` means the WORK ended and this session's resources have
+                  -- NOT been released, so it is still in use. It is the one terminal
+                  -- status on this list, and leaving it off is how a starting point
+                  -- gets tombstoned out from under a clone a finished session is
+                  -- still holding. `reclaimed` is deliberately absent: it means the
+                  -- resources went back.
+                  'finished'
+              )
             "#,
         );
         let count: i64 = sqlx::query_scalar(&sql)
@@ -5949,6 +5969,108 @@ mod tests {
                 .await
                 .expect("check cross-tenant artifact"),
             "tenant scoping must prevent cross-tenant artifact pins"
+        );
+    }
+
+    /// A session whose **work** has ended while its **resources** are still
+    /// held keeps pinning the starting point and the image artifact it was
+    /// taken from; a session whose resources went back does not.
+    ///
+    /// ## Why this asymmetry is the subtlest decision in the taxonomy
+    ///
+    /// `finished` and `reclaimed` are both terminal — every monitor and waiter
+    /// leaves on either (`SessionStatus::is_terminal`). The in-use lists below
+    /// are the one place where that is the wrong question. What they ask is
+    /// "is anything of this session's still allocated", and `finished` is the
+    /// single terminal status for which the answer is yes: it means the agent
+    /// exited and the workspace clone is still on disk, deliberately, waiting
+    /// for a teardown that has not run.
+    ///
+    /// So `finished` had to be ADDED to these lists even though it is
+    /// terminal, and `reclaimed` had to be LEFT OFF even though it reads like
+    /// its sibling. Getting it the other way round is silent in both
+    /// directions and destructive in one:
+    ///
+    ///   * `finished` missing ⇒ the starting point, or the image artifact, is
+    ///     tombstoned out from under a clone that is still mounted. The clone
+    ///     survives the row that named its origin, and the next thing to
+    ///     consult the origin finds a tombstone.
+    ///   * `reclaimed` present ⇒ nothing is ever collectable, because a
+    ///     session that gave its substrate back still counts as holding it.
+    ///
+    /// Neither shows up as a failure anywhere else, which is why it is pinned
+    /// here rather than left to the predicate's doc comment.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    /// @spec specs/Task-Resource-Management.md
+    #[tokio::test]
+    async fn a_finished_session_still_pins_its_starting_point_and_a_reclaimed_one_does_not() {
+        let mut log = TestLog::new("session-store-resource-axis-in-use");
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+
+        // One session per resource-axis status, each holding a starting point
+        // and an image artifact of its own so the two cases cannot mask each
+        // other.
+        for (session_id, status, snapshot, artifact) in [
+            (
+                "resource-axis-finished",
+                "finished",
+                "sp-image-finished",
+                "sp-artifact-finished",
+            ),
+            (
+                "resource-axis-reclaimed",
+                "reclaimed",
+                "sp-image-reclaimed",
+                "sp-artifact-reclaimed",
+            ),
+        ] {
+            test_insert_minimal_session_row(db.pool(), session_id, tenant.org_id().as_str())
+                .await
+                .expect("insert a resource-axis session row");
+            let mut record = sessions
+                .get(session_id)
+                .await
+                .expect("read the session back")
+                .expect("the session row exists");
+            record.status = status.to_string();
+            record.base_snapshot_id = Some(snapshot.to_string());
+            record.starting_point_artifact_identity = Some(artifact.to_string());
+            sessions.update(&record).await.expect("persist the resource-axis status");
+        }
+        log.record("inserted one `finished` and one `reclaimed` session, each holding a starting point");
+
+        assert!(
+            sessions
+                .starting_point_in_use("sp-image-finished")
+                .await
+                .expect("check the starting point a finished session holds"),
+            "a `finished` session's resources are still held, so its starting point must              stay in use — leaving `finished` off this list is how a starting point is              tombstoned under a clone that is still on disk"
+        );
+        assert!(
+            sessions
+                .starting_point_artifact_in_use("sp-artifact-finished")
+                .await
+                .expect("check the artifact a finished session holds"),
+            "a `finished` session's image artifact must stay pinned for the same reason"
+        );
+        assert!(
+            !sessions
+                .starting_point_in_use("sp-image-reclaimed")
+                .await
+                .expect("check the starting point a reclaimed session named"),
+            "`reclaimed` means the substrate went back, so it must NOT pin a starting              point — counting it would make nothing ever collectable"
+        );
+        assert!(
+            !sessions
+                .starting_point_artifact_in_use("sp-artifact-reclaimed")
+                .await
+                .expect("check the artifact a reclaimed session named"),
+            "`reclaimed` must not pin an image artifact either"
         );
     }
 
@@ -10533,9 +10655,13 @@ impl StartingPointStore {
                   SELECT 1
                   FROM sessions
                   WHERE CAST(sessions.org_id AS TEXT) = ?
+                    -- `finished` is on this list because it means the
+                    -- session's resources are still held; see
+                    -- `starting_point_in_use`. `reclaimed` is not, because it
+                    -- means they were given back.
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping'
+                        'paused', 'resuming', 'stopping', 'finished'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -11154,9 +11280,13 @@ impl StartingPointStore {
                   SELECT 1
                   FROM sessions
                   WHERE CAST(sessions.org_id AS TEXT) = ?
+                    -- `finished` is on this list because it means the
+                    -- session's resources are still held; see
+                    -- `starting_point_in_use`. `reclaimed` is not, because it
+                    -- means they were given back.
                     AND sessions.status IN (
                         'queued', 'provisioning', 'running', 'pausing',
-                        'paused', 'resuming', 'stopping'
+                        'paused', 'resuming', 'stopping', 'finished'
                     )
                     AND (
                         sessions.base_snapshot_id = starting_points.id
@@ -12900,6 +13030,157 @@ mod starting_point_store_tests {
             "running",
             "rejected claims must leave the closure protected; log={}",
             log.display()
+        );
+    }
+
+    /// The garbage collector's atomic tombstone claim refuses a starting point
+    /// a `finished` session is still holding, and takes it once that session
+    /// is `reclaimed`.
+    ///
+    /// ## Why this is tested separately from the in-use predicates
+    ///
+    /// `SessionStore::starting_point_in_use` is advisory: `ah gc` consults it
+    /// and skips. `claim_for_gc_if_not_in_use` is the one that *acts* — a
+    /// single `UPDATE … SET status = 'tombstone' … AND NOT EXISTS (…)` whose
+    /// own status list decides, inside the transaction, whether the row is
+    /// taken. It is a second copy of the same list, in SQL, in a different
+    /// `impl`, and a copy left behind is exactly the drift this milestone's
+    /// whole blast radius is about: the advisory check would correctly refuse
+    /// while the destructive one went ahead.
+    ///
+    /// So both halves of the asymmetry are asserted here against the claim
+    /// itself: `finished` must refuse it (the clone is still on disk and the
+    /// row is the only thing naming its origin), and `reclaimed` must allow
+    /// it (the substrate went back, and a starting point nothing can ever
+    /// collect is a leak).
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    /// @spec specs/Task-Resource-Management.md
+    #[tokio::test]
+    async fn a_finished_session_refuses_the_gc_tombstone_claim_and_a_reclaimed_one_allows_it() {
+        let mut log = zfs_publication_log("gc-claim-resource-axis");
+        log.record("starting the resource-axis GC claim test");
+        let log_path = log.path.clone();
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let id = "sp-gc-resource-axis";
+        let identity = "sp-artifact-sha256-gc-resource-axis";
+        store
+            .insert(&CreateStartingPointParams {
+                id: Some(id.to_string()),
+                kind: "clean-build".to_string(),
+                repo_url: "https://example.invalid/gc-resource-axis.git".to_string(),
+                base_commit: "gc-resource-axis-commit".to_string(),
+                working_copy_patch: None,
+                storage_json: serde_json::json!({
+                    "type": "image-artifact",
+                    "layer": 4,
+                    "provider": "oci",
+                    "reference": "registry.test/gc-resource-axis:validated",
+                })
+                .to_string(),
+                disk_usage_bytes: 4096,
+                creation_duration_ms: 1,
+                artifact: Some(CreateStartingPointArtifactParams {
+                    artifact_json: serde_json::json!({
+                        "id": identity,
+                        "kind": "oci-image",
+                    })
+                    .to_string(),
+                    artifact_kind: "oci-image".to_string(),
+                    artifact_identity: identity.to_string(),
+                    parent_artifact_identity: None,
+                    recipe_cache_key: Some("gc-resource-axis-key".to_string()),
+                    resolved_source_commit: "gc-resource-axis-commit".to_string(),
+                    source_ref: Some("refs/heads/dev".to_string()),
+                    execution_environment_json: serde_json::json!({
+                        "kind": "devcontainer",
+                        "name": "docker",
+                    })
+                    .to_string(),
+                    architecture_json: serde_json::json!({
+                        "os": "linux",
+                        "arch": std::env::consts::ARCH,
+                    })
+                    .to_string(),
+                    provider_artifact_ref_json: serde_json::json!({
+                        "provider": "oci",
+                        "reference": "registry.test/gc-resource-axis:validated",
+                        "metadata": {},
+                    })
+                    .to_string(),
+                    artifact_size_bytes: 4096,
+                    artifact_build_duration_ms: 1,
+                    artifact_created_at: "2026-08-09T00:00:00Z".to_string(),
+                    artifact_last_used_at: None,
+                    artifact_use_count: 0,
+                    retention_class: "cache".to_string(),
+                }),
+            })
+            .await
+            .unwrap();
+
+        let session_id = "session-gc-resource-axis";
+        test_insert_minimal_session_row(db.pool(), session_id, tenant_ctx.org_id().as_str())
+            .await
+            .unwrap();
+        let sessions = SessionStore::new(db.pool(), &tenant_ctx);
+        let mut session = sessions.get(session_id).await.unwrap().unwrap();
+        session.base_snapshot_id = Some(id.to_string());
+        session.starting_point_artifact_identity = Some(identity.to_string());
+
+        // The work ended; the clone did not go anywhere. The collector must
+        // lose the race, and the record must still be active afterwards --
+        // a claim that failed but tombstoned anyway would be the same leak.
+        session.status = "finished".to_string();
+        sessions.update(&session).await.unwrap();
+        log.record("the holding session now reads `finished`");
+        assert!(
+            store.claim_for_gc_if_not_in_use(id, Some(identity)).await.unwrap().is_none(),
+            "a `finished` session is still holding its workspace, so the GC claim must be              refused; taking it tombstones the origin of a clone that is still on disk.              log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            store.get(id).await.unwrap().unwrap().status,
+            "active",
+            "a refused claim must leave the record active; log={}",
+            log_path.display()
+        );
+
+        // And now the resources have gone back. There is nothing left to
+        // protect, and a starting point nothing can ever collect is a leak of
+        // the opposite kind.
+        session.status = "reclaimed".to_string();
+        sessions.update(&session).await.unwrap();
+        log.record("the holding session now reads `reclaimed`");
+        let claim = store
+            .claim_for_gc_if_not_in_use(id, Some(identity))
+            .await
+            .unwrap()
+            .expect("`reclaimed` released the substrate, so the claim must succeed");
+        assert!(
+            !claim.is_empty(),
+            "the claim token must name the persisted tombstone; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            store
+                .get_including_tombstoned(id)
+                .await
+                .unwrap()
+                .expect("the row is still there, tombstoned")
+                .status,
+            "tombstone",
+            "the taken claim must have tombstoned the record; log={}",
+            log_path.display()
+        );
+        assert!(
+            store.get(id).await.unwrap().is_none(),
+            "a tombstoned starting point must no longer resolve as live; log={}",
+            log_path.display()
         );
     }
 

@@ -71,7 +71,10 @@ use ah_local_db::{
     CreateTaskParams, SessionRecord, SpawnParentage, TaskId, TaskLaunchParamsRecord, TaskStore,
     TenantContext,
 };
-use ah_notification_routing::TerminalOutcome;
+use ah_notification_routing::{
+    ChildSessionStatus, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle, TerminalOutcome,
+    lifecycle_of_status,
+};
 use tracing::warn;
 
 /// The status a run's session row carries while it is going.
@@ -419,14 +422,110 @@ impl ReviewRunSessions {
         SpawnParentage::of_spawner(self.run_id.clone())
     }
 
-    /// Mark one reviewer's child session terminal.
+    /// Write one reviewer's child row from the state the fan-out derived for
+    /// it ([`ChildSessionStatus`]).
+    ///
+    /// ## One child, one write, and the batch this replaces
+    ///
+    /// This used to be reachable only as [`Self::finish_reviewer`], called for
+    /// every child in a single batch immediately before the parent published
+    /// its one `session.finished`. The batch was not a shortcut: it was the
+    /// only way to avoid saying something false, because the vocabulary had no
+    /// value for "this reviewer's agent has exited and its clone is still on
+    /// disk". `running` lied about the agent; `completed` lied about the
+    /// clone. The batch postponed the choice to the one instant when
+    /// `completed` happened to be true.
+    ///
+    /// The measured cost of that, from
+    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`:
+    /// thirty minutes into a live three-reviewer run, one reviewer had exited
+    /// with status 0 and its row — and both its siblings' — still read
+    /// `running`. A supervising agent polling the fan-out saw no progress at
+    /// all until the whole run ended.
+    ///
+    /// Now each child moves on its own, as its own facts change, and the
+    /// ordering is enforced where the parent's status is written
+    /// ([`Self::finish_run`]) rather than by writing the children late.
+    ///
+    /// ## Which of these writes are guarded, and which are authoritative
+    ///
+    /// Only [`ChildSessionStatus::Finished`] reads the row before writing it,
+    /// and it is the one that needs to: it is the weakest statement of the
+    /// three, so replaying it over a verdict would lose a fact
+    /// ([`Self::mark_work_ended`] drops it instead). `Running` is a no-op,
+    /// because registration already wrote it.
+    ///
+    /// `Released` and `Reclaimed` write unconditionally, and that is deliberate
+    /// rather than an oversight: both are reached only from a teardown that has
+    /// just released this child's resources, and the teardown is the only thing
+    /// that knows it did. A guard there would mean the row could not be
+    /// corrected by the one caller entitled to correct it.
+    pub async fn set_reviewer_state(&self, reviewer: &str, state: ChildSessionStatus) {
+        let child_id = reviewer_child_session_id(&self.run_id, reviewer);
+        match state {
+            // The row already says `running` from registration. Writing it
+            // again would move `ended_at` around for no change in meaning.
+            ChildSessionStatus::Running => {}
+            ChildSessionStatus::Finished => self.mark_work_ended(&child_id).await,
+            ChildSessionStatus::Released(outcome) => {
+                self.set_status(&child_id, session_status_for(outcome), true).await;
+            }
+            ChildSessionStatus::Reclaimed => {
+                self.set_status(&child_id, STATUS_RECLAIMED, true).await;
+            }
+        }
+    }
+
+    /// Mark one reviewer's child session terminal **with its outcome**, which
+    /// also asserts that nothing of that child's is still held.
     ///
     /// Always called for every child **before** [`Self::finish_run`], which is
     /// the ordering `specs/Task-Resource-Management.md` §6 requires of a
     /// teardown ("destroy children before parents").
+    ///
+    /// On the fan-out path this is now reached *after* the reviewer workspaces
+    /// have been released, which is what makes `completed` true about the
+    /// clone as well as about the agent. Before that point the child has
+    /// already said what it honestly can, through
+    /// [`Self::reviewer_work_ended`].
     pub async fn finish_reviewer(&self, reviewer: &str, outcome: TerminalOutcome) {
-        let child_id = reviewer_child_session_id(&self.run_id, reviewer);
-        self.set_status(&child_id, session_status_for(outcome), true).await;
+        self.set_reviewer_state(reviewer, ChildSessionStatus::Released(outcome)).await;
+    }
+
+    /// Record that one reviewer's **work** has ended while its resources are
+    /// still held.
+    ///
+    /// Called the moment the reviewer's agent process exits, from whichever of
+    /// the three reviewer runners drove it, without waiting for its siblings
+    /// and without waiting for teardown. That immediacy is the deliverable:
+    /// the child row is what a supervising agent polls, and the thirty-minute
+    /// `running` the issue measured was a row waiting for a batch.
+    ///
+    /// ## Why this reads before it writes
+    ///
+    /// Only a child that is still non-terminal is moved. Two callers need
+    /// that:
+    ///
+    ///   * the per-exit hook can fire for a reviewer the run has already
+    ///     settled (a re-entered chunk, a restart);
+    ///   * the backstop loop before the parent publishes calls this for
+    ///     *every* child, including ones that already carry a verdict.
+    ///
+    /// Without the read, either would overwrite a real outcome with the
+    /// weaker "the work ended" — losing a fact for no gain, and making the
+    /// parent's roll-up derive from rows that no longer agree with the report.
+    async fn mark_work_ended(&self, child_id: &str) {
+        if let Some(status) = self.current_status(child_id).await {
+            if lifecycle_of_status(&status) == SessionLifecycle::Ended {
+                return;
+            }
+        }
+        self.set_status(child_id, STATUS_FINISHED, true).await;
+    }
+
+    /// [`Self::mark_work_ended`] for a reviewer named by its role.
+    pub async fn reviewer_work_ended(&self, reviewer: &str) {
+        self.set_reviewer_state(reviewer, ChildSessionStatus::Finished).await;
     }
 
     /// Mark the run's parent session terminal.
@@ -462,54 +561,124 @@ impl ReviewRunSessions {
             // already reached a real verdict keeps it — only a non-terminal
             // one is settled, as `cancelled`, which is true of a reviewer
             // whose run died before it could start.
-            self.cancel_unfinished_reviewers().await;
+            //
+            // `children_released` is passed down because it decides what a
+            // child whose WORK ended without a verdict should say: `reclaimed`
+            // when its resources went with the run, `finished` when they did
+            // not. Settling such a child as `cancelled` — which is what this
+            // did while `cancelled` was the only terminal word available —
+            // would claim a verdict nobody reached.
+            self.settle_unfinished_reviewers(true).await;
             self.set_status(&self.run_id.clone(), session_status_for(outcome), true).await;
         } else {
-            // Deliberately no sweep: the parent stays NON-terminal, so a child
-            // still reading `running` violates nothing, and it is the signal
-            // the reconciler needs to come back for the closure this parent
-            // still names.
+            // The parent stays NON-terminal, so a child still reading
+            // `running` violates nothing, and it is the signal the reconciler
+            // needs to come back for the closure this parent still names.
+            //
+            // The sweep still runs, and it now has something true to say
+            // that it did not have before. A child still reading `running`
+            // here has in fact stopped — the run is over — while its
+            // workspace demonstrably has not been released, which is
+            // `finished` exactly. Before this status existed there was
+            // nothing honest to write, so the child was left `running`
+            // forever: the defect this milestone closes, in the one shape
+            // where the parent is not even terminal to hint at it.
+            //
+            // Nothing is promoted to `reclaimed` on this branch, because
+            // nothing was reclaimed.
+            self.settle_unfinished_reviewers(false).await;
             self.set_status(&self.run_id.clone(), "stopping", false).await;
         }
     }
 
-    /// Settle every registered reviewer that has not reached a terminal status.
+    /// Settle every registered reviewer whose row does not yet tell the truth.
     ///
     /// Reads each child's current status rather than tracking it in memory,
     /// because the run may have been registered by one process (the detached
     /// launcher) and finished by another (the detached child): the ledger is
-    /// the only place that knows what has actually happened. `cancelled` is
-    /// the honest verdict for a reviewer whose run ended before it produced
-    /// one, and it is what the fan-out path already writes for a child with no
-    /// outcome.
+    /// the only place that knows what has actually happened.
+    ///
+    /// ## What it writes, and why not one answer for everything
+    ///
+    /// `children_released` is [`Self::finish_run`]'s own argument, so this
+    /// reasons about both axes rather than only about "is the row terminal":
+    ///
+    /// | row says          | resources released | becomes     |
+    /// | ----------------- | ------------------ | ----------- |
+    /// | live (`running`)  | yes                | `cancelled` |
+    /// | live (`running`)  | no                 | `finished`  |
+    /// | `finished`        | yes                | `reclaimed` |
+    /// | `finished`        | no                 | unchanged   |
+    /// | an outcome        | either             | unchanged   |
+    ///
+    /// Every row is a different fact and the old code had one word for all of
+    /// them, because `cancelled` was the only terminal word that did not
+    /// claim a result. Now:
+    ///
+    ///   * **live + released** is a reviewer the run never reached — the
+    ///     starting point would not resolve, the daemon would not start. It
+    ///     *was* cancelled, and that is a true verdict.
+    ///   * **live + not released** is a reviewer whose run is over while its
+    ///     workspace is still held. Nothing was cancelled and nothing was
+    ///     reclaimed; the work ended. That is `finished`.
+    ///   * **`finished` + released** is a reviewer that ran, exited, and never
+    ///     produced a verdict, whose clone then went with the run. Settling it
+    ///     as `cancelled` — which is what this function did when `cancelled`
+    ///     was the only word available — would claim a verdict nobody reached,
+    ///     over a row that was already telling the truth. `reclaimed` adds the
+    ///     one new fact and claims nothing else.
+    ///   * **an outcome** is a reviewer that reported. Overwriting it is the
+    ///     worse defect `settling_the_children_does_not_overwrite_a_verdict_a_reviewer_reported`
+    ///     exists to catch: the parent's roll-up would then derive from
+    ///     outcomes that are all false.
+    ///
+    /// Terminality is decided by
+    /// [`lifecycle_of_status`](ah_notification_routing::agent_session_records::lifecycle_of_status),
+    /// NOT by `TerminalOutcome::from_status`. The latter is an *outcome*
+    /// mapping and answers `None` for both resource-axis states, so using it
+    /// here would have read a legitimately `finished` child as live and
+    /// rewritten it. One vocabulary decides "has this ended", and it is the
+    /// same one `ah agent monitor` exits on.
     ///
     /// Silent when a child row cannot be read: this is a best-effort registrar
     /// (see the module header), and a status that could not be fetched is not a
     /// reason to turn a finished review into a failure.
-    async fn cancel_unfinished_reviewers(&self) {
+    async fn settle_unfinished_reviewers(&self, children_released: bool) {
         let reviewers = match self.reviewers.lock() {
             Ok(known) => known.clone(),
             Err(_) => return,
         };
-        if reviewers.is_empty() {
-            return;
-        }
-        let tenant = TenantContext::default();
-        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
         for reviewer in reviewers {
             let child_id = reviewer_child_session_id(&self.run_id, &reviewer);
-            let Ok(Some(record)) = sessions.get(&child_id).await else {
+            let Some(status) = self.current_status(&child_id).await else {
                 continue;
             };
-            if TerminalOutcome::from_status(&record.status).is_some() {
-                continue;
+            let ended = lifecycle_of_status(&status) == SessionLifecycle::Ended;
+            let settled = match (ended, status.trim().to_ascii_lowercase().as_str()) {
+                (false, _) if children_released => {
+                    Some(session_status_for(TerminalOutcome::Cancelled))
+                }
+                (false, _) => Some(STATUS_FINISHED),
+                (true, STATUS_FINISHED) if children_released => Some(STATUS_RECLAIMED),
+                (true, _) => None,
+            };
+            if let Some(settled) = settled {
+                self.set_status(&child_id, settled, true).await;
             }
-            self.set_status(
-                &child_id,
-                session_status_for(TerminalOutcome::Cancelled),
-                true,
-            )
-            .await;
+        }
+    }
+
+    /// One session's current `status` column, or `None` when it cannot be read.
+    ///
+    /// `None` covers both "no such row" and "the read failed", and the callers
+    /// treat them the same: a registrar that cannot read the ledger must not
+    /// guess, and must not fail the review for it.
+    async fn current_status(&self, session_id: &str) -> Option<String> {
+        let tenant = TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        match sessions.get(session_id).await {
+            Ok(Some(record)) => Some(record.status),
+            _ => None,
         }
     }
 
@@ -972,6 +1141,198 @@ mod tests {
             ),
             Some(TerminalOutcome::Cancelled),
             "the reviewer that never reported is the one the sweep settles"
+        );
+    }
+
+    /// Each child moves on its own facts, and the row says the truth about
+    /// both axes at every step.
+    ///
+    /// ## The batch this replaces
+    ///
+    /// `finish_reviewer` used to be reachable only as a batch: every child
+    /// written in one loop immediately before the parent published. The
+    /// measurement in
+    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// is what that cost — thirty minutes into a live three-reviewer run, the
+    /// `security-injection` reviewer had exited with status 0 and its row, and
+    /// both its siblings', still read `running`:
+    ///
+    /// ```text
+    /// 88759081-….security-auth|running
+    /// 88759081-….security-injection|running      # process gone, .status written, exit 0
+    /// 88759081-….security-secrets|running
+    /// ```
+    ///
+    /// The batch was not a mistake. With one terminal vocabulary there was
+    /// nothing honest to write at a reviewer's exit: `running` was false about
+    /// the agent and `completed` false about the clone. So this case walks the
+    /// sequence that is only expressible now, and the assertion that would
+    /// have failed before is the FIRST one — that a sibling is still `running`
+    /// while the reviewer that exited is not.
+    ///
+    /// ## What each step pins
+    ///
+    /// 1. One child's exit moves one row. A surviving batch fails here,
+    ///    because it would move both.
+    /// 2. The moved row is terminal by the vocabulary `ah agent monitor`
+    ///    exits on, and carries no outcome. Both halves matter: terminal so a
+    ///    reader leaves, outcome-free so nothing reads a verdict out of it.
+    /// 3. Release adds the verdict, and does not touch the sibling.
+    /// 4. The work-ended transition is monotonic — replaying it over a
+    ///    verdict is a no-op, which is what lets the backstop loop in
+    ///    `run_prepared_reviewers` call it for every child unconditionally.
+    ///
+    /// @tag fanout
+    /// @tag ah-cli
+    /// @tag unit
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    /// @spec specs/Task-Resource-Management.md
+    #[tokio::test]
+    async fn test_finish_reviewer_transitions_each_child_independently() {
+        let run_id = "6f1e5b0e-0000-4000-8000-000000000005";
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let ledger = directory.path().join("daemon.sqlite");
+        let runs = ReviewRunSessions::with_database_path(&ledger, run_id)
+            .await
+            .expect("open a review run's session database");
+        let reviewers = vec!["security".to_string(), "idioms".to_string()];
+        let workspace = directory.path().join("checkout");
+        runs.register_run(
+            "Codebase review over all tracked files",
+            &workspace,
+            AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+        runs.register_reviewers(&reviewers, &workspace, AgentSoftware::Claude).await;
+
+        // Read through a SECOND connection to the same file, so what is
+        // asserted is what the ledger holds rather than what this handle
+        // remembers.
+        let tenant = TenantContext::default();
+        let database =
+            ah_local_db::Database::open_sqlite_path(&ledger, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the ledger");
+        let store = ah_local_db::SessionStore::new(database.pool(), &tenant);
+        let status_of = |reviewer: &'static str| {
+            let store = &store;
+            let id = reviewer_child_session_id(run_id, reviewer);
+            async move {
+                store
+                    .get(&id)
+                    .await
+                    .expect("read a session row")
+                    .unwrap_or_else(|| panic!("{id} must have been registered"))
+                    .status
+            }
+        };
+
+        // Premise: both children start non-terminal, or nothing below means
+        // anything.
+        for reviewer in ["security", "idioms"] {
+            assert_eq!(
+                status_of(reviewer).await,
+                STATUS_RUNNING,
+                "{reviewer} must start out running"
+            );
+        }
+
+        // (1) ONE reviewer's agent exits.
+        runs.reviewer_work_ended("security").await;
+        let security = status_of("security").await;
+        let idioms = status_of("idioms").await;
+        assert_eq!(
+            security, STATUS_FINISHED,
+            "the reviewer that exited must say so immediately, not at the end of \
+             the run"
+        );
+        assert_eq!(
+            idioms, STATUS_RUNNING,
+            "`idioms` is {idioms} after `security` exited. A sibling's exit must \
+             not move this row, and the row must not be held at `running` \
+             waiting for a batch either — this is the exact state the issue \
+             measured, in which a finished reviewer and two untouched siblings \
+             all read `running`"
+        );
+
+        // (2) The moved row ends the stream, and claims no verdict.
+        assert_eq!(
+            lifecycle_of_status(&security),
+            SessionLifecycle::Ended,
+            "{security} must end the stream, or a monitor strands on a reviewer \
+             that has already exited"
+        );
+        assert_eq!(
+            TerminalOutcome::from_status(&security),
+            None,
+            "{security} must carry NO outcome: the work ended, and how it ended \
+             is not yet known. A reader that got a verdict out of this row would \
+             be reading one the substrate has not computed"
+        );
+
+        // (3) Teardown releases this child's workspace, so its row may finally
+        // carry its verdict — and still only its own row.
+        runs.finish_reviewer("security", TerminalOutcome::Succeeded).await;
+        assert_eq!(
+            TerminalOutcome::from_status(&status_of("security").await),
+            Some(TerminalOutcome::Succeeded),
+            "a released child's row carries its outcome"
+        );
+        assert_eq!(
+            status_of("idioms").await,
+            STATUS_RUNNING,
+            "settling `security` must still not touch `idioms`"
+        );
+
+        // (4) Monotonic. The backstop loop before the parent publishes calls
+        // this for every child, including ones that already reported, so a
+        // write that demoted a verdict to `finished` would lose the verdict
+        // for every reviewer on the fan-out path.
+        runs.reviewer_work_ended("security").await;
+        assert_eq!(
+            TerminalOutcome::from_status(&status_of("security").await),
+            Some(TerminalOutcome::Succeeded),
+            "replaying the work-ended transition over a verdict must be a no-op"
+        );
+
+        // And the sweep's two resource-aware answers, which are the reason
+        // `settle_unfinished_reviewers` takes `children_released` at all.
+        //
+        // Nothing of this run's was released: `idioms` is still `running`, its
+        // work ended with the run, and its workspace is demonstrably still
+        // held. `finished` is the only true thing to write. Settling it as
+        // `cancelled` here — which is what this did while `cancelled` was the
+        // only terminal word available — would claim a verdict nobody reached.
+        runs.finish_run(TerminalOutcome::Failed, false).await;
+        assert_eq!(
+            status_of("idioms").await,
+            STATUS_FINISHED,
+            "a reviewer whose run ended while its resources are still held is \
+             `finished`, not `cancelled` and not left `running`"
+        );
+        assert_eq!(
+            status_of("security").await,
+            session_status_for(TerminalOutcome::Succeeded),
+            "and the sweep still does not touch a reviewer that reported"
+        );
+
+        // Then the resources do go. A child that ran, exited and never
+        // produced a verdict has had its substrate reclaimed, and that is the
+        // one new fact — `reclaimed` adds it and claims nothing else.
+        runs.finish_run(TerminalOutcome::Failed, true).await;
+        assert_eq!(
+            status_of("idioms").await,
+            STATUS_RECLAIMED,
+            "a verdict-free child whose resources went with the run is \
+             `reclaimed`"
+        );
+        assert_eq!(
+            status_of("security").await,
+            session_status_for(TerminalOutcome::Succeeded),
+            "a reported verdict survives every sweep"
         );
     }
 

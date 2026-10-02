@@ -60,11 +60,13 @@ pub use agent_session_producers::{
     spawn_announcement,
 };
 pub use agent_session_records::{
-    AgentSessionRecords, ResolvedAgentSession, SessionLifecycle, SessionRecordError,
-    SqliteAgentSessionRecords, lifecycle_of_status,
+    AgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle,
+    SessionRecordError, SqliteAgentSessionRecords, lifecycle_of_status,
 };
 pub use builtin::{BUILTIN_OWNER_ID, BUILTIN_TENANT_ID, builtin_routes};
-pub use fan_out_parent::{Child, ChildReaping, ChildRelease, ChildState, FanOutParent};
+pub use fan_out_parent::{
+    Child, ChildReaping, ChildRelease, ChildSessionStatus, ChildState, FanOutParent,
+};
 pub use handlers::{
     CallingUser, NotificationApiState, NotificationRoutesState, TenantId, notifications_router,
     router as routes_router, validate_response_payload,

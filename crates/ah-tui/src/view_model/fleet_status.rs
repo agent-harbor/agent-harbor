@@ -214,6 +214,10 @@ pub enum SessionStatusVM {
     Failed,
     /// Session was cancelled
     Cancelled,
+    /// The session's work ended and its resources have not been released.
+    Finished,
+    /// The session's resources were released, with no outcome recorded.
+    Reclaimed,
     /// Status is unknown
     #[default]
     Unknown,
@@ -234,6 +238,8 @@ impl SessionStatusVM {
             Self::Completed => "Completed",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
+            Self::Finished => "Finished",
+            Self::Reclaimed => "Reclaimed",
             Self::Unknown => "Unknown",
         }
     }
@@ -258,16 +264,33 @@ impl SessionStatusVM {
             Self::Stopped => "[-]",
             Self::Completed => "[+]",
             Self::Failed => "[!]",
+            // `[+]`, not `[!]`: the work ended and nothing went wrong that
+            // this status knows about. The verdict, if there is one, arrives
+            // as a separate status.
+            Self::Finished => "[+]",
+            // `[-]`, matching `Stopped`: the substrate is gone, which is a
+            // dormant end rather than a successful one.
+            Self::Reclaimed => "[-]",
             Self::Cancelled => "[x]",
             Self::Unknown => "[?]",
         }
     }
 
     /// Check if this is a terminal state (no more updates expected).
+    ///
+    /// Mirrors `ah_rest_api_contract::SessionStatus::is_terminal`. It is a
+    /// separate `matches!` because this is a *display* enum with its own
+    /// `Unknown` variant, which the contract has no counterpart for; keep the
+    /// two in step.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Stopped | Self::Completed | Self::Failed | Self::Cancelled
+            Self::Stopped
+                | Self::Completed
+                | Self::Failed
+                | Self::Cancelled
+                | Self::Finished
+                | Self::Reclaimed
         )
     }
 
@@ -294,6 +317,8 @@ impl From<SessionStatus> for SessionStatusVM {
             SessionStatus::Completed => Self::Completed,
             SessionStatus::Failed => Self::Failed,
             SessionStatus::Cancelled => Self::Cancelled,
+            SessionStatus::Finished => Self::Finished,
+            SessionStatus::Reclaimed => Self::Reclaimed,
         }
     }
 }

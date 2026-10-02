@@ -269,7 +269,16 @@ export class ManagerHarnessImpl implements ManagerHarness {
             reject(new Error(`waitForCompletion timed out after ${timeoutMs}ms`));
           }, timeoutMs);
 
-          const terminalStatuses = new Set(['completed', 'failed', 'cancelled']);
+          // `stopped` is deliberately absent and always was; `finished` and
+          // `reclaimed` are present because a session in either will send this
+          // harness nothing further, and `waitForCompletion` would time out.
+          const terminalStatuses = new Set([
+            'completed',
+            'failed',
+            'cancelled',
+            'finished',
+            'reclaimed',
+          ]);
           const unsub = stream.on((event: SessionEvent) => {
             const eventStatus = event['status'];
             if (

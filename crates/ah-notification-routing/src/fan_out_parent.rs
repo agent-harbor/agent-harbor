@@ -96,6 +96,87 @@ pub struct Child {
     pub release: ChildRelease,
 }
 
+/// What a child's `sessions.status` row should say, derived from **both** axes.
+///
+/// The two axes above are the whole design of this module, and the session
+/// status taxonomy gained `SessionStatus::Finished` and `SessionStatus::Reclaimed`
+/// (`crates/ah-rest-api-contract/src/types.rs`) so that a row could carry both
+/// of them. This is the one place the pair is projected onto the column, so
+/// "what does a child's row say" is a question with one answer rather than one
+/// per writer.
+///
+/// Before the two states existed, a writer had a choice between lying about
+/// the agent (`running`, which
+/// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+/// measured for twenty minutes) and lying about the workspace (`completed`,
+/// over a clone still on disk). The batch in `ReviewRunSessions::finish_reviewer`
+/// existed to postpone that choice to a moment when it happened to be true.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildSessionStatus {
+    /// Still going: the row stays `running`, truthfully.
+    Running,
+    /// The work ended and this child's resources are still held.
+    ///
+    /// Terminal, so a reader of the child's own stream leaves — and still
+    /// holding, so an in-use guard must count it.
+    Finished,
+    /// The work ended with this outcome **and** this child's resources were
+    /// released.
+    Released(TerminalOutcome),
+    /// This child's resources were released and it never produced an outcome.
+    ///
+    /// A reviewer whose run died before it reported, whose clone was then
+    /// reclaimed. Writing `cancelled` here would claim a verdict nobody
+    /// reached; writing `completed` would claim a success.
+    ///
+    /// Never produced by [`Child::session_status`], because a [`Child`] that
+    /// reached [`ChildState::Finished`] carries an outcome by construction. It
+    /// is reached only from the LEDGER side, by the sweep in
+    /// `ReviewRunSessions::finish_run`, and only for a child whose row
+    /// *already* reads `finished` at the moment the run settles with its
+    /// children's resources released.
+    ///
+    /// ## No `ah review` control flow reaches it today
+    ///
+    /// Stated here rather than left for a reader to discover. A run that died
+    /// between registering its reviewers and launching them does NOT land
+    /// here: those rows still read `running`, and the sweep settles a live
+    /// row as `cancelled`, which is the true verdict for work that never
+    /// happened. And every child that *did* enter the fan-out carries an
+    /// outcome, because `review::review_worker_verdicts` maps every plan onto
+    /// one (a missing status file is `Cancelled`) — so the post-teardown write
+    /// gives each of them a verdict before the sweep sees it.
+    ///
+    /// The variant, the column value and every vocabulary that classifies it
+    /// are therefore in place and round-trip, but the cell is currently
+    /// reachable only from the ledger shape above and not from any sequence
+    /// `ah review` performs. A second producer — a teardown that releases a
+    /// child the fan-out never adjudicated — would use it without any further
+    /// change.
+    Reclaimed,
+}
+
+impl Child {
+    /// The row this child should have, from its progress and its resources.
+    ///
+    /// Note what is NOT representable: there is no state for "resources
+    /// released while the work is still going", because releasing a running
+    /// child's workspace is the ordering violation
+    /// `specs/Task-Resource-Management.md` §6 forbids. A released-but-running
+    /// child reports [`ChildSessionStatus::Running`], which keeps the parent
+    /// non-terminal and keeps the reconciler coming back for it, rather than
+    /// inventing a status for a state that must not exist.
+    #[must_use]
+    pub fn session_status(&self) -> ChildSessionStatus {
+        let released = self.release == ChildRelease::Released;
+        match (&self.state, released) {
+            (ChildState::Running, _) => ChildSessionStatus::Running,
+            (ChildState::Finished { .. }, false) => ChildSessionStatus::Finished,
+            (ChildState::Finished { outcome, .. }, true) => ChildSessionStatus::Released(*outcome),
+        }
+    }
+}
+
 /// The order teardown released children in, and what refused.
 ///
 /// Returned by [`FanOutParent::release_children`] so a caller can assert the
@@ -402,6 +483,128 @@ mod tests {
             !parent.parent_may_be_released(),
             "the parent must stay non-terminal rather than orphan b's clone"
         );
+    }
+
+    /// A parent may not reach a terminal state over a child that has not,
+    /// and may not publish `session.finished` either — across the new states
+    /// as well as the old ones.
+    ///
+    /// ## Why this is the regression the milestone risks
+    ///
+    /// The batch in `ReviewRunSessions::finish_reviewer` — every child marked
+    /// terminal in one write, immediately before the parent published — was a
+    /// workaround for a missing status, and M3 removes it. It was also, by
+    /// accident, what made the ordering hold: the children went terminal in
+    /// the statement before the parent did, so there was no window. Replacing
+    /// it with per-child transitions reopens that window, and the thing that
+    /// has to close it is this derivation: `finished_run` answers `None` while
+    /// any child is still going, so the value the publisher needs does not
+    /// exist before the ordering is satisfied.
+    ///
+    /// Both axes are covered, because §6 is about resources and the roll-up is
+    /// about verdicts, and a parent needs both to be released:
+    ///
+    ///   * a child with no verdict keeps the parent from publishing at all;
+    ///   * a child with a verdict whose resources are still HELD lets the
+    ///     parent publish (the report must be assembled before teardown
+    ///     destroys the workspaces it names) but NOT be released;
+    ///   * a child whose release FAILED keeps the parent non-terminal
+    ///     indefinitely, which is what keeps a reconciler coming back for the
+    ///     closure the parent row is the only name for.
+    ///
+    /// The third bullet is the one with no cheaper expression: it is the state
+    /// in which the parent is deliberately left non-terminal, so a test that
+    /// only checked "the parent eventually finishes" would pass with it broken.
+    ///
+    /// @tag session-lifecycle
+    /// @tag session-supervision
+    /// @spec specs/Agent-Session-Supervision.md
+    /// @spec specs/Task-Resource-Management.md
+    #[test]
+    fn test_a_parent_cannot_be_terminal_over_a_live_child() {
+        use TerminalOutcome::Succeeded;
+
+        // One child still going. Nothing to publish, nothing to release, and
+        // the live child is NAMED so a caller can say which one it is waiting
+        // on rather than only that it is waiting.
+        let mut parent = parent_with(&[("done", Some(Succeeded)), ("live", None)]);
+        assert!(
+            !parent.all_children_terminal(),
+            "a child with no verdict must keep the parent non-terminal"
+        );
+        assert_eq!(parent.children_still_going(), vec!["live".to_string()]);
+        assert!(
+            parent.finished_run(Duration::ZERO).is_none(),
+            "the parent must have NOTHING to publish while a child is live: \
+             `None` here is what makes the ordering structural rather than a \
+             rule each publisher remembers"
+        );
+        assert!(parent.worker_verdicts().is_none());
+        assert!(!parent.parent_may_be_released());
+
+        // Releasing resources under a live child must not make the parent
+        // releasable either. This is §6 in its sharpest form: the ordering is
+        // violated by acting on the parent, not by the child being slow.
+        parent.release_children(|_| Ok(()));
+        assert!(
+            !parent.parent_may_be_released(),
+            "releasing every child's resources while one child's WORK is still \
+             going must not make the parent releasable"
+        );
+
+        // The child reports its verdict. Now the parent may publish — and its
+        // children's rows say `finished`, not an outcome, because nothing has
+        // been torn down yet. A `completed` row here would be the lie about
+        // the clone that the batch existed to avoid.
+        let mut parent = parent_with(&[("done", Some(Succeeded)), ("live", Some(Succeeded))]);
+        assert!(parent.all_children_terminal());
+        assert!(
+            parent.finished_run(Duration::ZERO).is_some(),
+            "every child terminal, so the parent has its one event"
+        );
+        for (id, child) in parent.children() {
+            assert_eq!(
+                child.session_status(),
+                ChildSessionStatus::Finished,
+                "{id}'s row must say the work ended and its resources are still \
+                 held, because teardown has not run"
+            );
+        }
+        assert!(
+            !parent.parent_may_be_released(),
+            "publishing is not releasing: the parent's own resources stay held \
+             while its children's do"
+        );
+
+        // Teardown releases one child and fails on the other. The released
+        // child's row can now carry its outcome; the failed one's cannot, and
+        // the parent stays non-terminal rather than orphaning it.
+        let reaping = parent.release_children(|id| {
+            if id == "live" {
+                Err("clone is still mounted".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!reaping.all_released());
+        assert_eq!(
+            parent.children()["done"].session_status(),
+            ChildSessionStatus::Released(Succeeded),
+            "a released child's row may finally claim its outcome"
+        );
+        assert_eq!(
+            parent.children()["live"].session_status(),
+            ChildSessionStatus::Finished,
+            "a child whose release FAILED still holds its resources, so its row \
+             must keep saying so rather than claiming a clean outcome"
+        );
+        assert!(
+            !parent.parent_may_be_released(),
+            "a child that could not release must leave the parent non-terminal: \
+             the parent row is the only thing that names the closure a \
+             reconciler would have to reach"
+        );
+        assert_eq!(parent.children_not_released(), vec!["live".to_string()]);
     }
 
     #[test]

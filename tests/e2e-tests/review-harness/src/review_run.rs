@@ -30,7 +30,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_credentials::{Account, AccountStatus, AgentSoftware, CredentialsConfig};
@@ -318,8 +318,36 @@ pub struct ReviewRunOptions<'a> {
     pub test_name: &'a str,
     /// The run directory's name, which `ah review` uses as the RUN ID.
     pub run_dir_name: &'a str,
-    /// The single reviewer the run fans out to.
-    pub reviewer: &'a str,
+    /// The reviewers the run fans out to, in order.
+    ///
+    /// A slice rather than one `&str` because the ordering invariant M3 pins
+    /// — "a reviewer that exited says so while its siblings are still
+    /// running" — is not expressible with one reviewer. A single-element slice
+    /// is the shape every earlier case uses.
+    pub reviewers: &'a [&'a str],
+    /// `--jobs`: how many reviewers run at once.
+    ///
+    /// Load-bearing for the execution shape. `ReviewExecution::uses_prepared_workspaces`
+    /// is `concurrent_sessions > 1 || working_copy != InPlace`, and with
+    /// `jobs: 1` plus `working_copy: "worktree"` a run takes the
+    /// prepared-workspaces path *sequentially* — which is the only shape in
+    /// which one reviewer's exit is separated from its sibling's by a wide,
+    /// deterministic window.
+    pub jobs: usize,
+    /// The enclosing session id to run under, or `None` for "not inside a
+    /// session".
+    ///
+    /// `ah review` publishes its one `session.finished` into the *enclosing*
+    /// session's queue, and `ProgressChannel::attach` returns `None` when
+    /// `AH_SESSION_ID` is unset — so a run with `None` here publishes nothing
+    /// and a test cannot see the event at all. Set it to make the
+    /// notification observable in the ledger's `agent_session_events` table.
+    ///
+    /// Always applied, in both directions: unset, the variable is REMOVED from
+    /// the child rather than inherited, so whether a case sees events is a
+    /// property of the case and not of whatever exported `AH_SESSION_ID` into
+    /// the test runner.
+    pub enclosing_session: Option<&'a str>,
     /// `--working-copy`.
     ///
     /// Selects the run's execution shape:
@@ -340,8 +368,12 @@ pub struct ReviewRunOptions<'a> {
     pub working_copy: &'a str,
 }
 
-/// Run `ah review` once, for real, against the mocked provider.
-pub fn run_review_command(options: &ReviewRunOptions<'_>) -> Result<ReviewCommandResult> {
+/// Start `ah review` once, for real, against the mocked provider.
+///
+/// Returns while the run is still going. [`run_review_command`] is this plus
+/// [`RunningReview::finish`], and is what a case that only looks at the
+/// aftermath should use.
+pub fn spawn_review_command(options: &ReviewRunOptions<'_>) -> Result<RunningReview> {
     let repo = seed_repo()?;
     let caller_home = TempDir::new().context("create caller AH_HOME")?;
     let agent_home = TempDir::new().context("create isolated agent home")?;
@@ -358,9 +390,15 @@ pub fn run_review_command(options: &ReviewRunOptions<'_>) -> Result<ReviewComman
     let proxy = LlmProxy::start(&scenario_path, AGENT, &evidence, repo.path())
         .context("start the mocked LLM provider")?;
 
+    anyhow::ensure!(
+        !options.reviewers.is_empty(),
+        "a review run needs at least one reviewer"
+    );
     let run_dir = output_root.path().join(options.run_dir_name);
-    let report_file = run_dir.join(format!("ah-review-{}.json", options.reviewer));
+    let report_file = run_dir.join(format!("ah-review-{}.json", options.reviewers[0]));
     let ledger = caller_home.path().join("daemon.sqlite");
+    let reviewers = options.reviewers.join(",");
+    let jobs = options.jobs.max(1).to_string();
     let mut command = Command::new(ah_binary_path());
     command
         .current_dir(repo.path())
@@ -370,9 +408,9 @@ pub fn run_review_command(options: &ReviewRunOptions<'_>) -> Result<ReviewComman
             "--agent",
             "claude",
             "--reviewers",
-            options.reviewer,
+            &reviewers,
             "--jobs",
-            "1",
+            &jobs,
             "--working-copy",
             options.working_copy,
             "--home-isolation",
@@ -392,30 +430,134 @@ pub fn run_review_command(options: &ReviewRunOptions<'_>) -> Result<ReviewComman
         // in the suite-wide ledger beside every other test's, which is both
         // unhermetic and unassertable.
         .env("AH_DAEMON_DB_PATH", &ledger);
+    match options.enclosing_session {
+        Some(session) => {
+            command.env("AH_SESSION_ID", session);
+        }
+        None => {
+            command.env_remove("AH_SESSION_ID");
+        }
+    }
     apply_mock_provider_env(&mut command, proxy.root_url(), agent_home.path());
 
-    let output = command.output().with_context(|| {
+    // stdout/stderr go to FILES rather than pipes.
+    //
+    // `Command::output` would do this with pipes, which is fine when nobody
+    // watches the run; `RunningReview` has to poll the ledger *while* the run
+    // is going, and a piped child whose 64 KiB buffer nobody is draining
+    // blocks on its next `println!`. A review run prints well past that. Files
+    // cannot deadlock, and the bytes are identical.
+    let stdout_path = output_root.path().join("ah-review.stdout");
+    let stderr_path = output_root.path().join("ah-review.stderr");
+    command
+        .stdout(Stdio::from(
+            fs::File::create(&stdout_path).context("create the run's stdout file")?,
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(&stderr_path).context("create the run's stderr file")?,
+        ));
+
+    let child = command.spawn().with_context(|| {
         format!(
-            "run ah review ({test}, scenario {scenario})",
+            "spawn ah review ({test}, scenario {scenario})",
             test = options.test_name,
             scenario = options.scenario
         )
     })?;
-    let log = write_test_log(options.test_name, options.scenario, &output)?;
 
-    Ok(ReviewCommandResult {
+    Ok(RunningReview {
+        child,
+        stdout_path,
+        stderr_path,
+        test_name: options.test_name.to_string(),
+        scenario: options.scenario.to_string(),
         repo,
         caller_home,
-        _agent_home: agent_home,
-        _output_root: output_root,
+        agent_home,
+        output_root,
         proxy,
         run_dir,
         report_file,
-        output,
-        log,
         run_id: options.run_dir_name.to_string(),
         ledger,
     })
+}
+
+/// An `ah review` that is still going, so a test can watch the ledger change.
+///
+/// ## Why a running handle exists at all
+///
+/// Most cases here assert on the state a run leaves behind, and
+/// [`run_review_command`] is the right shape for those. One class of claim is
+/// not expressible that way: M3's "a child reports that its work ended while
+/// its resources are still held" is about a state the run passes *through*. By
+/// the time the process exits, the reviewer's workspace has been torn down and
+/// its row carries its verdict — truthfully — so the intermediate state is
+/// gone. The only way to see it is to look while the run is in it.
+///
+/// That is a real window and not a race if the run is shaped for it: with two
+/// reviewers and `--jobs 1`, the first reviewer's `finished` row lasts for the
+/// whole of the second reviewer's execution, which is seconds of real agent
+/// work. A test that polls every few milliseconds across that window and still
+/// misses it has found something, and the sampling is recorded so it can say
+/// what.
+pub struct RunningReview {
+    child: Child,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    test_name: String,
+    scenario: String,
+    repo: TempDir,
+    caller_home: TempDir,
+    agent_home: TempDir,
+    output_root: TempDir,
+    proxy: LlmProxy,
+    run_dir: PathBuf,
+    report_file: PathBuf,
+    run_id: String,
+    ledger: PathBuf,
+}
+
+impl RunningReview {
+    /// The ledger this run registers its sessions in, readable while it runs.
+    pub fn ledger(&self) -> &Path {
+        &self.ledger
+    }
+
+    /// Has the run's process exited? Does not block.
+    pub fn exited(&mut self) -> Result<bool> {
+        Ok(self.child.try_wait().context("poll the review process")?.is_some())
+    }
+
+    /// Wait for the run and assemble the same result [`run_review_command`]
+    /// returns.
+    pub fn finish(mut self) -> Result<ReviewCommandResult> {
+        let status: ExitStatus = self.child.wait().context("wait for the review process")?;
+        let output = Output {
+            status,
+            stdout: fs::read(&self.stdout_path).unwrap_or_default(),
+            stderr: fs::read(&self.stderr_path).unwrap_or_default(),
+        };
+        let log = write_test_log(&self.test_name, &self.scenario, &output)?;
+        Ok(ReviewCommandResult {
+            repo: self.repo,
+            caller_home: self.caller_home,
+            _agent_home: self.agent_home,
+            _output_root: self.output_root,
+            proxy: self.proxy,
+            run_dir: self.run_dir,
+            report_file: self.report_file,
+            output,
+            log,
+            run_id: self.run_id,
+            ledger: self.ledger,
+        })
+    }
+}
+
+/// Run `ah review` once, for real, and wait for it.
+pub fn run_review_command(options: &ReviewRunOptions<'_>) -> Result<ReviewCommandResult> {
+    spawn_review_command(options)?.finish()
 }
 
 /// Fail-closed: the run's LLM traffic must have gone to the mock, and it must

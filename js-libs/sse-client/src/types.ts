@@ -197,7 +197,21 @@ export interface SSEClientOptions {
  * When a status event with one of these values is received, the session
  * will not emit any more events.
  */
-export const TERMINAL_SESSION_STATES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+// `finished` (the work ended, resources still held) and `reclaimed` (resources
+// released) are terminal too. They are the resource-axis half of the session
+// taxonomy added in M3 of
+// `milestones/2026-10-01-agentic-ux-improvements.milestones.org`, and they must be
+// on every terminal list: a waiter that does not know them keeps waiting on a
+// session that will never change again. Mirrors
+// `SessionStatus::is_terminal` in `crates/ah-rest-api-contract/src/types.rs`.
+export const TERMINAL_SESSION_STATES = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'stopped',
+  'finished',
+  'reclaimed',
+]);
 
 /**
  * Checks if a session status is terminal (session has finished).

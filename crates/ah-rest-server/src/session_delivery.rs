@@ -126,23 +126,10 @@ async fn remove_idle_delivery_projection_lock(
 }
 
 fn persisted_session_status(value: &str) -> RunningAgentResult<SessionStatus> {
-    Ok(match value {
-        "queued" => SessionStatus::Queued,
-        "provisioning" => SessionStatus::Provisioning,
-        "running" => SessionStatus::Running,
-        "pausing" => SessionStatus::Pausing,
-        "paused" => SessionStatus::Paused,
-        "resuming" => SessionStatus::Resuming,
-        "stopping" => SessionStatus::Stopping,
-        "stopped" => SessionStatus::Stopped,
-        "completed" => SessionStatus::Completed,
-        "failed" => SessionStatus::Failed,
-        "cancelled" => SessionStatus::Cancelled,
-        other => {
-            return Err(RunningAgentError::Transport(format!(
-                "durable delivery operation recorded unknown session status {other:?}"
-            )));
-        }
+    SessionStatus::from_wire_str(value).ok_or_else(|| {
+        RunningAgentError::Transport(format!(
+            "durable delivery operation recorded unknown session status {value:?}"
+        ))
     })
 }
 

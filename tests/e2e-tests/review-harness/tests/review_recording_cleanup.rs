@@ -238,7 +238,9 @@ fn review_shutdown_removes_projected_credentials_but_keeps_recording_artifacts()
         scenario: "review-recording-cleanup-success.yaml",
         test_name: "review-recording-credential-cleanup-success",
         run_dir_name: "security-vm-exec",
-        reviewer: REVIEWER,
+        reviewers: &[REVIEWER],
+        jobs: 1,
+        enclosing_session: None,
         working_copy: "in-place",
     })?;
     assert_llm_traffic_was_mocked(&result)?;
@@ -296,7 +298,9 @@ fn review_failure_still_removes_projected_credentials_and_keeps_postmortem_state
         scenario: "review-recording-cleanup-reviewer-failure.yaml",
         test_name: "review-recording-credential-cleanup-reviewer-failure",
         run_dir_name: "security-vm-exec",
-        reviewer: REVIEWER,
+        reviewers: &[REVIEWER],
+        jobs: 1,
+        enclosing_session: None,
         working_copy: "in-place",
     })?;
     assert_llm_traffic_was_mocked(&result)?;

@@ -1137,13 +1137,7 @@ async fn wait_for_target_session(
 }
 
 fn is_terminal_session_status(status: &SessionStatus) -> bool {
-    matches!(
-        status,
-        SessionStatus::Stopped
-            | SessionStatus::Completed
-            | SessionStatus::Failed
-            | SessionStatus::Cancelled
-    )
+    status.is_terminal()
 }
 
 async fn wait_for_cleanup_completed_event(
