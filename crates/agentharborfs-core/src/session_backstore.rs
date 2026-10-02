@@ -21,7 +21,7 @@
 //! Before this module, nothing tied a backstore directory to that
 //! lifetime:
 //!
-//! - The interpose sandbox backstore (`ah agent sandbox` on Windows) was a
+//! - The interpose sandbox backstore (`ah sandbox` on Windows) was a
 //!   `tempfile::TempDir`. Its `Drop` never runs when `ah` is killed
 //!   (`TerminateProcess`, a nextest timeout, `Ctrl+C` without a handler),
 //!   and when it does run it swallows `remove_dir_all` errors — which is
@@ -90,7 +90,7 @@ use std::time::{Duration, Instant};
 pub const LEASE_SUFFIX: &str = ".lease";
 
 /// Subdirectory of a backstore base that holds the per-session backstores
-/// of Windows interpose sandbox sessions (`ah agent sandbox`).
+/// of Windows interpose sandbox sessions (`ah sandbox`).
 pub const INTERPOSE_SESSIONS_DIR: &str = "interpose-sessions";
 
 /// Name prefix of an interpose sandbox session backstore.

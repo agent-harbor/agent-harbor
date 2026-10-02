@@ -8,7 +8,7 @@
 #![allow(clippy::disallowed_methods)]
 
 //! `backstore_name_probe` — pins the shim's backstore-name rewrites end to
-//! end. Launched from inside `ah agent sandbox --fs-snapshots
+//! end. Launched from inside `ah sandbox --fs-snapshots
 //! agentharborfs-interpose` by
 //! `e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process`.
 //!

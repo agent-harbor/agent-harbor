@@ -4,7 +4,7 @@
 #![cfg(target_os = "windows")]
 
 //! End-to-end lifecycle of the AgentHarborFS **interpose session
-//! backstore** that `ah agent sandbox` creates on Windows.
+//! backstore** that `ah sandbox` creates on Windows.
 //!
 //! # The defect
 //!
@@ -148,12 +148,11 @@ impl Fixture {
         self.cache.join(name).display().to_string()
     }
 
-    /// `ah agent sandbox --fs-snapshots agentharborfs-interpose
+    /// `ah sandbox --fs-snapshots agentharborfs-interpose
     /// --overlay <cache> -- cmd /c <script>`.
     fn sandbox_command(&self, script: &str) -> Command {
         let mut cmd = Command::new(ah_binary_path());
         cmd.args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "agentharborfs-interpose",
@@ -189,7 +188,7 @@ impl Fixture {
         let stderr = std::fs::File::create(self.logs.join(format!("{name}.stderr"))).unwrap();
         let mut cmd = self.sandbox_command(script);
         cmd.stdout(stdout).stderr(stderr);
-        cmd.spawn().expect("spawn ah agent sandbox")
+        cmd.spawn().expect("spawn ah sandbox")
     }
 
     fn read_output(&self, name: &str) -> String {

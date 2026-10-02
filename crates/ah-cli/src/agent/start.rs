@@ -9224,7 +9224,7 @@ impl AgentStartArgs {
         // Build sandbox configuration from CLI arguments if sandbox mode is enabled.
         // This configuration is passed to the TerminalCommandExecutor which wraps
         // terminal commands (like `terminal/executeCommand` requests from the ACP agent)
-        // with `ah agent sandbox` to enforce isolation.
+        // with `ah sandbox` to enforce isolation.
         let sandbox_config = if self.sandbox {
             let allow_vms = self.allow_vms.or_else(|| self.allow_kvm.filter(|kvm| *kvm));
             Some(SandboxConfig {

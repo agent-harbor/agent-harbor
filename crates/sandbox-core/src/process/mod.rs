@@ -484,7 +484,7 @@ impl Default for ProcessConfig {
 /// - [`Sandbox`](Self::Sandbox) is *process isolation*: on top of the
 ///   path-preserving bind it also installs a private `/proc`, an isolated `/tmp`
 ///   tmpfs, tmpfs masks over the user's credential directories and prohibited
-///   devices, and read-only host identity files. That is what `ah agent sandbox`
+///   devices, and read-only host identity files. That is what `ah sandbox`
 ///   means, and every one of those steps exists to keep an untrusted agent away
 ///   from something.
 /// - [`PathPreservingViewOnly`](Self::PathPreservingViewOnly) is *path
@@ -493,7 +493,7 @@ impl Default for ProcessConfig {
 ///   It is what `ah branch exec` / `ah branch enter` need, because
 ///   `specs/Composable-Branch-Agent-Workflow.md` makes the branch (filesystem
 ///   isolation) and the sandbox (process isolation) two *composable* layers:
-///   `ah branch exec <BRANCH> -- ah agent sandbox -- …` stacks them. A branch
+///   `ah branch exec <BRANCH> -- ah sandbox -- …` stacks them. A branch
 ///   view that masked `~/.ssh`, hid `/dev/fuse` and replaced `/tmp` would break
 ///   the unstacked uses the same spec documents — `git push` from the branch, a
 ///   container build, an agent reading its credentials — while protecting
