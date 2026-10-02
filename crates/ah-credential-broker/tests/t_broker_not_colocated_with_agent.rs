@@ -34,6 +34,12 @@
 //!   `ptrace_may_access` refuses a reader without `CAP_SYS_PTRACE` — every denial against
 //!   it is explained twice over. Only the dumpable same-uid control isolates the uid.
 
+// Unix only, by mechanism: it imports `ah_credential_broker::isolation`, the module
+// built on `getuid`, `/proc/<pid>` and `ptrace` (through `libc`), which exists only on
+// unix because the library is `#![cfg(unix)]`; and its two-UID walk runs the unix-only
+// isolation probe inside an `unshare -U` Linux user namespace (tests/support/mod.rs).
+#![cfg(unix)]
+
 mod support;
 
 use ah_config_types::credential_storage::CredentialStorageMode;

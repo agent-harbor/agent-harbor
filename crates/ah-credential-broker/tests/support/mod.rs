@@ -31,6 +31,11 @@
 //! it, which is what CI runs. Without it the skip is recorded through
 //! `ci_skip_tracker` so it shows up in the skip report rather than vanishing.
 
+// Unix only, like the two test targets that `mod` this in: it imports
+// `ah_credential_broker::REQUIRE_UID_ISOLATION_ENV`, which exists only on unix because
+// the library is `#![cfg(unix)]`, and it drives the unix-only isolation probe binary
+// through `unshare -U` (a Linux user namespace).
+#![cfg(unix)]
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;

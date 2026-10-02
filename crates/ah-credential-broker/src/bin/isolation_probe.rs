@@ -47,25 +47,59 @@
 //! `KEY=VALUE` lines on stdout, one observation per line. Deliberately not JSON: a
 //! serializer is a dependency this binary would then have to trust, and the parsing
 //! side is twenty lines either way.
+//!
+//! # Unix only, and a refusal elsewhere
+//!
+//! Every role is unix by mechanism: `Command::uid` (`std::os::unix::process::
+//! CommandExt`), `libc::chown`, POSIX mode bits, a `UnixListener` admin socket, and
+//! the library's `isolation` module (`getuid`, `/proc`, `ptrace`), which exists only
+//! because `ah_credential_broker` is `#![cfg(unix)]`. The two-UID walk itself needs a
+//! Linux user namespace. Cargo cannot cfg-gate a `[[bin]]`, so every item below is
+//! `#[cfg(unix)]` and other platforms get a stub `main` that says nothing was measured
+//! and exits non-zero. A Windows isolation artifact is a VM or container, which TPWI
+//! M19 owns; it would not be a port of this probe.
 
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    use std::io::Write;
+    // stderr only: stdout is the KEY=VALUE stream a parent parses, and this stub has no
+    // observation to put on it.
+    let _ = writeln!(
+        std::io::stderr(),
+        "ah-credential-broker-isolation-probe is not supported on this platform: the \
+         two-UID isolation probe needs unix uids, /proc and ptrace. Nothing was measured."
+    );
+    std::process::ExitCode::from(1)
+}
+
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use ah_credential_broker::PROBE_SENTINEL_ENV;
+#[cfg(unix)]
 use ah_credential_broker::isolation::{
     Pid, Uid, core_dumps_disabled, current_uid, harden_current_process, owner_uid, proc_real_uid,
     process_is_dumpable, read_proc_file, try_ptrace_attach,
 };
 
 /// How long to wait for a spawned role to report ready.
+#[cfg(unix)]
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The marker the agent puts in its own environment, so its positive control reads a
 /// value it placed rather than whatever the harness happened to export.
+#[cfg(unix)]
 const AGENT_OWN_MARKER_ENV: &str = "AH_M18_AGENT_OWN_MARKER";
+#[cfg(unix)]
 const AGENT_OWN_MARKER: &str = "AH-M18-AGENT-OWN-MARKER";
 
 /// The orchestrator's own wall-clock bound.
@@ -74,8 +108,10 @@ const AGENT_OWN_MARKER: &str = "AH-M18-AGENT-OWN-MARKER";
 /// named tests **timed out at nextest's 1200 s ceiling** instead of failing with a
 /// diagnostic. A probe that hangs is reported as a red test with no information in it, so
 /// the bound lives here where it can say what it was doing when it expired.
+#[cfg(unix)]
 const ORCHESTRATOR_DEADLINE: Duration = Duration::from_secs(180);
 
+#[cfg(unix)]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let role = args.get(1).map(String::as_str).unwrap_or("");
@@ -120,6 +156,7 @@ fn main() {
 /// `--flag value` lookup. A hand-rolled reader rather than a CLI crate: this binary
 /// is spawned only by its own test and by `orchestrate`, and a parser generator here
 /// would be a dependency in the isolation path.
+#[cfg(unix)]
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter()
         .position(|arg| arg == name)
@@ -127,10 +164,12 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+#[cfg(unix)]
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|arg| arg == name)
 }
 
+#[cfg(unix)]
 fn emit(key: &str, value: impl std::fmt::Display) {
     // The whole point of this binary is its stdout; a logging framework here would
     // route the observations somewhere the parent cannot read them.
@@ -142,6 +181,7 @@ fn emit(key: &str, value: impl std::fmt::Display) {
 }
 
 /// Render an IO result as an observation: `denied:<kind>` or `readable:<bytes>`.
+#[cfg(unix)]
 fn read_outcome(result: std::io::Result<Vec<u8>>, sentinel: &str) -> String {
     match result {
         Ok(bytes) => {
@@ -156,6 +196,7 @@ fn read_outcome(result: std::io::Result<Vec<u8>>, sentinel: &str) -> String {
 // orchestrate
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn orchestrate(args: &[String]) -> i32 {
     let scratch = PathBuf::from(flag(args, "--scratch").unwrap_or("/tmp/ah-m18-probe"));
     let sentinel = flag(args, "--sentinel").unwrap_or(ah_credential_broker::DEFAULT_SENTINEL);
@@ -432,6 +473,7 @@ fn orchestrate(args: &[String]) -> i32 {
 /// Returns whether every entry was restored; a partial restore is reported rather than
 /// ignored, because "the tempdir would not delete" is otherwise diagnosed as a test
 /// harness bug three milestones later.
+#[cfg(unix)]
 fn restore_ownership(root: &Path) -> bool {
     let mut ok = chown_to_root(root).is_ok();
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -448,6 +490,7 @@ fn restore_ownership(root: &Path) -> bool {
     ok
 }
 
+#[cfg(unix)]
 fn chown_to_root(path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let mut bytes = path.as_os_str().as_bytes().to_vec();
@@ -465,6 +508,7 @@ fn chown_to_root(path: &Path) -> std::io::Result<()> {
 /// broker and the agent cannot. Checking the modes rather than attempting the traversal
 /// is deliberate: a failed attempt would only tell us *something* went wrong, and the
 /// mode says which component.
+#[cfg(unix)]
 fn every_ancestor_is_traversable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     let mut current = path.parent();
@@ -489,10 +533,12 @@ fn every_ancestor_is_traversable(path: &Path) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn chown_dir_0700(dir: &Path, uid: u32) -> std::io::Result<()> {
     chown_dir_mode(dir, uid, 0o700)
 }
 
+#[cfg(unix)]
 fn chown_dir_mode(dir: &Path, uid: u32, mode: u32) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -507,6 +553,7 @@ fn chown_dir_mode(dir: &Path, uid: u32, mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn spawn_broker(
     exe: &Path,
     dir: &Path,
@@ -530,6 +577,7 @@ fn spawn_broker(
     cmd.spawn()
 }
 
+#[cfg(unix)]
 fn await_ready(dir: &Path) -> Option<Pid> {
     let ready = dir.join("ready");
     let deadline = Instant::now() + READY_TIMEOUT;
@@ -545,6 +593,7 @@ fn await_ready(dir: &Path) -> Option<Pid> {
 }
 
 /// The soft `RLIMIT_CORE` from `/proc/<pid>/limits`, as the string the file shows.
+#[cfg(unix)]
 fn proc_core_limit(pid: Pid) -> String {
     match std::fs::read_to_string(format!("/proc/{pid}/limits")) {
         Ok(text) => text
@@ -557,6 +606,7 @@ fn proc_core_limit(pid: Pid) -> String {
     }
 }
 
+#[cfg(unix)]
 fn scan_tree_for_sentinel(root: &Path, sentinel: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -576,6 +626,7 @@ fn scan_tree_for_sentinel(root: &Path, sentinel: &str) -> bool {
     false
 }
 
+#[cfg(unix)]
 fn count_core_files(root: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
@@ -600,6 +651,7 @@ fn count_core_files(root: &Path) -> usize {
 // broker
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn broker(args: &[String]) -> i32 {
     let dir = PathBuf::from(flag(args, "--dir").unwrap_or("."));
     let harden = !has_flag(args, "--no-harden");
@@ -663,6 +715,7 @@ fn broker(args: &[String]) -> i32 {
 // agent
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn agent(args: &[String]) -> i32 {
     let broker_pid = Pid(flag(args, "--broker-pid").and_then(|v| v.parse().ok()).unwrap_or(0));
     let control_pid = Pid(flag(args, "--control-pid").and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -858,12 +911,14 @@ fn agent(args: &[String]) -> i32 {
 /// filesystem, and a clock alone lets a fast filesystem be walked without limit. The
 /// probe reports whether it hit the bound, so a run that swept less than it meant to
 /// says so rather than reporting a clean result.
+#[cfg(unix)]
 struct SweepBudget {
     files: usize,
     deadline: Instant,
     exhausted: bool,
 }
 
+#[cfg(unix)]
 impl SweepBudget {
     const MAX_FILES: usize = 20_000;
     const MAX_WALL: Duration = Duration::from_secs(20);
@@ -891,6 +946,7 @@ impl SweepBudget {
 /// `sleep`-equivalent: the probe re-execs itself in the `sleep` role, so no external
 /// binary has to be on `PATH` inside the namespace. The child is killed either way, so
 /// a run in which the attach unexpectedly succeeds leaves nothing stopped behind.
+#[cfg(unix)]
 fn ptrace_own_child_outcome() -> String {
     let Ok(exe) = std::env::current_exe() else {
         return "error:current_exe".to_string();
@@ -919,6 +975,7 @@ fn ptrace_own_child_outcome() -> String {
 /// Bounded recursive search, so a probe cannot hang on a deep or cyclic tree. The
 /// bound is part of the probe rather than a hope about the filesystem: census axis 4
 /// is about what hostile input does to the *process*, and a probe is a process too.
+#[cfg(unix)]
 fn sentinel_in_tree(root: &Path, sentinel: &str, depth: usize, budget: &mut SweepBudget) -> bool {
     const MAX_DEPTH: usize = 8;
     if depth > MAX_DEPTH {
