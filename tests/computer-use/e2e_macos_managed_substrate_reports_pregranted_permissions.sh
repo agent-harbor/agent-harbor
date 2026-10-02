@@ -1488,10 +1488,9 @@ elif "if" in gate[0]:
     problems.append("the gate step must not be conditional: it is what states the verdict")
 
 outputs = definition.get("outputs") or {}
-for key in ("live_enabled", "live_name"):
-    value = str(outputs.get(key, ""))
-    if "steps.gate.outputs." + key not in value:
-        problems.append("definition must publish %s from the gate step, got %r" % (key, value))
+value = str(outputs.get("live_enabled", ""))
+if "steps.gate.outputs.live_enabled" not in value:
+    problems.append("definition must publish live_enabled from the gate step, got %r" % value)
 
 condition = str(live.get("if", ""))
 if "needs.definition.outputs.live_enabled" not in condition:
@@ -1499,9 +1498,15 @@ if "needs.definition.outputs.live_enabled" not in condition:
 if "== " not in condition or "true" not in condition:
     problems.append("the live gate must compare against the exact string true, got if=%r" % condition)
 
+# The checks list must explain its own grey Skipped, and it has to do that with
+# a LITERAL: a skipped job never evaluates a name expression (run 36984213411
+# printed `needs.definition.outputs.live_name || ...` verbatim as the job name),
+# so an expression here fails exactly in the case it would exist for.
 name = str(live.get("name", ""))
-if "needs.definition.outputs.live_name" not in name:
-    problems.append("the live job name must carry the gate verdict, or a skip is an unexplained grey check, got name=%r" % name)
+if "${{" in name:
+    problems.append("the live job name must not be an expression: a SKIPPED job does not evaluate one and the checks list then shows the raw source, got name=%r" % name)
+if "AH_MACOS_EXECUTOR_RUNNER_READY" not in name:
+    problems.append("the live job name must name the gate, or a skip is an unexplained grey check, got name=%r" % name)
 
 if "continue-on-error" in live:
     problems.append("the live job must not use continue-on-error")
@@ -1593,13 +1598,13 @@ for label, env, expected in cases:
             problems.append("%s: the gate wrote no run summary, so the verdict is invisible" % label)
         if "::notice" not in done.stdout:
             problems.append("%s: the gate emitted no ::notice:: with its verdict" % label)
-        name = values.get("live_name", "")
-        if expected:
-            if "NOT RUN" in name:
-                problems.append("%s: the job name still says NOT RUN" % label)
-        else:
-            if "NOT RUN" not in name:
-                problems.append("%s: the job name must say NOT RUN, got %r" % (label, name))
+        verdict = "RUNS" if expected else "DID NOT RUN"
+        if verdict not in done.stdout:
+            problems.append("%s: the ::notice:: does not state the verdict %r [%s]"
+                            % (label, verdict, done.stdout.strip()))
+        if verdict not in text:
+            problems.append("%s: the run summary does not state the verdict %r" % (label, verdict))
+        if not expected:
             if "AH_MACOS_EXECUTOR_RUNNER_READY" not in text:
                 problems.append("%s: the summary does not name the variable that turns the live half on" % label)
             if "force_live" not in text:

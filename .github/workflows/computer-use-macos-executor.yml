@@ -109,12 +109,13 @@
 #   3. THE SKIP IS LOUD. The gate always runs, on the Linux fleet, before
 #      anything that can fail, and states its decision and its reason in a
 #      `::notice::` and in the run summary — including the exact commands to
-#      turn the live half on. The `live` job's NAME carries the same verdict
-#      (it is an expression over the gate's output), so the PR checks list reads
-#      "Live guest suites — NOT RUN (no confirmed runner)" rather than an
-#      unexplained grey Skipped. A suite that skips invisibly forever is how an
-#      unrunnable suite becomes an unnoticed one, which is the exact failure
-#      shape this milestone has spent its whole length removing.
+#      turn the live half on — and the `live` job's name names the gate, so the
+#      checks list explains its own grey "Skipped". A suite that skips invisibly
+#      forever is how an unrunnable suite becomes an unnoticed one, which is the
+#      exact failure shape this milestone has spent its whole length removing.
+#      The name is deliberately a LITERAL: a skipped job does not evaluate a
+#      name expression, measured on run 36984213411, which printed the raw
+#      `needs.definition.outputs.live_name || ...` source in the checks list.
 #   4. THE GATE IS AT JOB LEVEL, NOT STEP LEVEL. Skipping the suites with a
 #      step-level `if:` would leave the job GREEN while it measured nothing —
 #      the M0.d false-pass shape. A skipped job is reported as skipped.
@@ -259,7 +260,6 @@ jobs:
     timeout-minutes: 20
     outputs:
       live_enabled: ${{ steps.gate.outputs.live_enabled }}
-      live_name: ${{ steps.gate.outputs.live_name }}
 
     steps:
       # FIRST, before the checkout and before anything that can fail: whatever
@@ -292,10 +292,8 @@ jobs:
           fi
           if [[ "$enabled" == "true" ]]; then
             verdict="RUNS"
-            name="Live guest suites"
           else
             verdict="DID NOT RUN"
-            name="Live guest suites — NOT RUN (no confirmed runner)"
           fi
           echo "::notice title=Computer-Use live guest suites::$verdict — $why"
           {
@@ -318,7 +316,6 @@ jobs:
             fi
           } >>"$GITHUB_STEP_SUMMARY"
           echo "live_enabled=$enabled" >>"$GITHUB_OUTPUT"
-          echo "live_name=$name" >>"$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@v5
@@ -343,11 +340,18 @@ jobs:
   # The live half. Needs a self-hosted Apple-Silicon Mac with tart.
   # --------------------------------------------------------------------------
   live:
-    # An expression, so the PR checks list carries the verdict instead of an
-    # unexplained grey "Skipped". It falls back to the plain name if the gate
-    # never produced one (a failed `definition` job), in which case this job is
-    # skipped by `needs` anyway.
-    name: ${{ needs.definition.outputs.live_name || 'Live guest suites' }}
+    # The name states the gate, so the PR checks list explains its own grey
+    # "Skipped" instead of leaving a reader to guess.
+    #
+    # It is a STATIC string, and that is a measurement rather than a preference.
+    # This was first written as `${{ needs.definition.outputs.live_name || ... }}`
+    # so the name could carry the verdict itself; run 36984213411 on this
+    # workflow's own PR reported the skipped job's name as the literal text
+    # `needs.definition.outputs.live_name || 'Live guest suites'`. A job that is
+    # SKIPPED never evaluates its name expression, so exactly in the case the
+    # expression existed for, the checks list would have shown raw expression
+    # source — worse than the plain name it replaced. Keep this literal.
+    name: Live guest suites (gated on AH_MACOS_EXECUTOR_RUNNER_READY)
     needs: definition
     # The gate. Job level, deliberately: a step-level `if:` would leave this job
     # GREEN while it measured nothing, which is the false-pass shape M0.d exists
