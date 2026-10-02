@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-10-02
-  :revision: 1
-  :current_milestone: M0 completed 2026-10-02 — the transparency principle is in the spec (Local-Sandboxing-on-Windows.md § 1.2).
-  :next_steps: M1 — confirm each gap on the latest =agents= and record it under =issues/= before any code changes.
+  :last_updated: 2026-10-03
+  :revision: 2
+  :current_milestone: M1 completed 2026-10-03 — all three observations confirmed on =agents= @ =7c7bae3b4= and recorded under =issues/=; the junction case is an isolation breach (writes reach the host).
+  :next_steps: M2 — links as branch nodes in FsCore; the junction write-through (=issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md=) is the priority.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -60,7 +60,8 @@
 
 ** M1: Confirm and record the gaps
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-10-03
    :END:
 
 *** Deliverables
@@ -74,6 +75,40 @@
 *** Verification
     - Each issue's Evidence section names the command or test that produced
       the observation.
+
+*** Notes — outcome (2026-10-03, =agents= @ =7c7bae3b4=, re-measured at =d92ee7e60=)
+    Measured with a new probe, =crates/ah-cli/src/bin/workspace_link_probe.rs=,
+    which creates relative and absolute file/directory symlinks and junctions
+    in the workspace, a symlink and a junction in a writable carve-out, then
+    inspects each link (attributes, =FSCTL_GET_REPARSE_POINT=) and reads and
+    writes through it. =crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs=
+    runs it on the host (the baseline) and in =ah agent sandbox= under
+    =--fs-snapshots agentharborfs-interpose= with the § 5.8 device map on and
+    off, and under =--fs-snapshots agentharborfs-winfsp=:
+    - =e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1=
+      pins today's per-cell outcomes and passes; a fix changes it, and the fix
+      updates its table and deletes the issue.
+    - =e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host= and
+      =e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host= are
+      the § 1.2 targets, =#[ignore]=d as known gaps naming the issues below
+      (M6 un-ignores them).
+
+    | Observation (Introduction) | Result | Issue |
+    |----------------------------+--------+-------|
+    | Links barely work on the interpose transport | Confirmed. Absolute targets refused (=ERROR_ACCESS_DENIED=); relative links are created but opening them or any path through them fails =ERROR_IO_DEVICE=, and they are reported as plain files/directories. Same on both transports. | =2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md= |
+    | The WinFsp adapter does not implement reparse points | Confirmed: links in a =--mount-rw= carve-out on a redirected drive fail =ERROR_INVALID_FUNCTION= (they succeed with the device map off). Refined: workspace paths never reach the adapter, on either transport — under =agentharborfs-winfsp= the shim still routes them to =agentharborfs-daemon= — so in-workspace links behave as in the row above. | =2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md= |
+    | A junction in the workspace may be a real reparse point in the backstore | Confirmed, and worse than inferred: =fsutil= shows a mount-point reparse point in the backstore, and writes through the junction land on the *host* target — a workspace directory or a read-only-passthrough directory — on all three configurations. | =2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md= |
+
+    Every observation reproduced. One unrelated defect found on the way:
+    =ah-cli= does not compile on Windows with its default features
+    (=2026-10-03-ah-cli-does-not-compile-on-windows-with-default-features.md=);
+    the measurements used =--no-default-features --features btrfs,embeddings=.
+    § 5.11's statement that a reparse point created inside the workspace "is
+    mediated by the daemon" was corrected to match the measurement (it holds
+    for =CreateSymbolicLinkW=, not for =FSCTL_SET_REPARSE_POINT=).
+    The interim refusals of § 5.11 (=subst= / =DefineDosDevice=, and
+    boundary-crossing links planted outside the workspace) were not filed as
+    issues: they are the planned work of M3 and M5.
 
 ** M2: Links in the branch — FsCore
    :PROPERTIES:

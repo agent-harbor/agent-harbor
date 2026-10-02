@@ -875,9 +875,15 @@ same refuse-plus-resolve shape, and — per § 5.6's precedent (commit
   `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`, the code
   `kernel32!DeviceIoControl` and `mklink /J` lower to) refuse to plant a reparse
   point at an **out-of-workspace** location whose target resolves **into** the
-  workspace or a blacklisted directory (`reparse_creation_escapes`). A reparse
-  point created inside the workspace is mediated by the daemon (an overlay node)
-  and is not this vector.
+  workspace or a blacklisted directory (`reparse_creation_escapes`). A symbolic
+  link created inside the workspace with `CreateSymbolicLinkW` is mediated by
+  the daemon (an overlay node) and is not this vector. A reparse point set
+  inside the workspace with `FSCTL_SET_REPARSE_POINT` — a **junction** — is
+  not: measured 2026-10-03, it is passed through to NTFS on the backstore copy
+  of the directory, and writes through it reach the host target — recorded in
+  `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`,
+  to be fixed by M2/M3 of
+  [Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org).
 - **Daemon + adapter, resolve (defence in depth).** `FsCore::classify_path`
   already canonicalised a symlink target for the blacklist in interpose mode;
   it now also reclassifies a resolved target that lands in the **workspace**

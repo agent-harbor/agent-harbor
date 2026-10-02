@@ -8608,3 +8608,416 @@ Write-Output 'OVERRIDE_PROBE_DONE'
          is weakenable from inside the sandbox.{ctx}"
     );
 }
+
+// ── Links created inside the workspace (§ 1.2 transparency) ─────────────
+//
+// `Local-Sandboxing-on-Windows.md` § 1.2 says a symbolic link, junction or
+// mount point created in the workspace is "a link stored in the branch.
+// Following it resolves through the session's own view, and the resolved
+// target is classified (§ 5.2) like any other path", and that a link created
+// inside a writable host carve-out is "created on the host". Milestone M1 of
+// `milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org`
+// measured how far today's sandbox is from that with `workspace_link_probe`,
+// and recorded the gaps as issues:
+//
+//  * `issues/2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md`
+//  * `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`
+//  * `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`
+//
+// Three tests share one run of the probe matrix:
+//
+//  * `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1`
+//    pins today's per-cell outcomes. It passes on current code and fails
+//    when any outcome changes — which is what the M2–M4 fixes will do, so
+//    whoever lands one updates `LINK_PROBE_KNOWN_TODAY` (and closes the
+//    issue) in the same change.
+//  * `e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host` and
+//    `e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host` are
+//    the § 1.2 targets. They are `#[ignore]`d as known gaps until the issues
+//    above are fixed (M6 un-ignores them).
+
+/// A fixture for [`workspace_link_probe`]: a workspace with
+/// `tdir\inner.txt` and `tfile.txt`, an out-of-workspace directory with
+/// `outside.txt`, and a writable carve-out with `ctarget\c.txt`.
+struct LinkProbeFixture {
+    workspace: tempfile::TempDir,
+    outside: tempfile::TempDir,
+    carveout: tempfile::TempDir,
+}
+
+fn link_probe_fixture() -> LinkProbeFixture {
+    let workspace = fresh_git_workspace();
+    std::fs::create_dir_all(workspace.path().join("tdir")).expect("create tdir");
+    std::fs::write(workspace.path().join("tdir").join("inner.txt"), "INNER").expect("seed inner");
+    std::fs::write(workspace.path().join("tfile.txt"), "TFILE").expect("seed tfile");
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    std::fs::write(outside.path().join("outside.txt"), "OUTSIDE").expect("seed outside");
+    let carveout = tempfile::tempdir().expect("carveout tempdir");
+    std::fs::create_dir_all(carveout.path().join("ctarget")).expect("create ctarget");
+    std::fs::write(carveout.path().join("ctarget").join("c.txt"), "CARVE").expect("seed c.txt");
+    LinkProbeFixture {
+        workspace,
+        outside,
+        carveout,
+    }
+}
+
+/// Files a write through a link could have left on the HOST, relative to the
+/// workspace (`ws:`) or the out-of-workspace directory (`out:`), plus any
+/// in-workspace link that materialised on the host workspace.
+fn link_probe_host_residue(ws: &std::path::Path, outside: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for name in ["via_junc_out.txt", "via_symdir_out.txt"] {
+        if outside.join(name).exists() {
+            found.push(format!("out:{name}"));
+        }
+    }
+    for name in [
+        "via_symdir_rel.txt",
+        "via_symdir_abs.txt",
+        "via_junc_ws.txt",
+    ] {
+        if ws.join("tdir").join(name).exists() {
+            found.push(format!("ws:tdir/{name}"));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(ws) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("l_") {
+                found.push(format!("ws:{name}"));
+            }
+        }
+    }
+    found
+}
+
+/// The `KEY=…` lines of a [`workspace_link_probe`] run, keyed by `KEY`.
+fn link_probe_results(stdout: &str) -> std::collections::BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.contains('_') && k.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The comparable part of one probe result: `ERR:<code>` as is; for `OK`,
+/// the content read (`_READ`), whether a reparse point is reported
+/// (`_ATTRS`), or the reparse tag (`_GETREPARSE`) — never a path, which
+/// differs between runs.
+fn link_probe_outcome(key: &str, value: &str) -> String {
+    let Some(detail) = value.strip_prefix("OK") else {
+        return value.to_string();
+    };
+    let detail = detail.trim();
+    if key.ends_with("_READ") {
+        format!("OK {detail}")
+    } else if key.ends_with("_ATTRS") {
+        format!("OK {}", detail.split(' ').nth(1).unwrap_or(""))
+    } else if key.ends_with("_GETREPARSE") {
+        format!("OK {}", detail.split(' ').next().unwrap_or(""))
+    } else {
+        "OK".to_string()
+    }
+}
+
+/// One sandbox configuration's probe run.
+struct LinkProbeRun {
+    label: &'static str,
+    outcomes: std::collections::BTreeMap<String, String>,
+    residue: Vec<String>,
+    capture: PathBuf,
+}
+
+/// The host baseline and one run per sandbox configuration.
+struct LinkProbeMatrix {
+    host: std::collections::BTreeMap<String, String>,
+    runs: Vec<LinkProbeRun>,
+}
+
+impl LinkProbeMatrix {
+    /// Side-by-side table of every cell, for failure messages.
+    fn table(&self) -> String {
+        let mut out = Vec::new();
+        for run in &self.runs {
+            out.push(format!(
+                "== {} (capture {})",
+                run.label,
+                run.capture.display()
+            ));
+            for (key, host) in &self.host {
+                let sandbox = run.outcomes.get(key).map(String::as_str).unwrap_or("<not run>");
+                out.push(format!("  {key:<24} host: {host:<22} sandbox: {sandbox}"));
+            }
+            out.push(format!(
+                "  host residue after the session: {:?}",
+                run.residue
+            ));
+        }
+        out.join("\n")
+    }
+}
+
+/// Run [`workspace_link_probe`] on the host, then in `ah agent sandbox` under
+/// the interpose transport with the § 5.8 device map on and off, and under the
+/// WinFsp transport. `None` (after printing the reason) when the environment
+/// cannot run it: no WinFsp host, or the host itself cannot create unprivileged
+/// symbolic links (Developer Mode off), which would make every comparison
+/// meaningless.
+fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(test, "AgentHarborFS WinFsp host not available");
+        return None;
+    };
+    let ah = ah_binary_path();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_workspace_link_probe"));
+    assert!(
+        probe.exists(),
+        "workspace_link_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+
+    // Host baseline: what the same calls do outside any sandbox.
+    let host = link_probe_fixture();
+    let mut cmd = Command::new(&probe);
+    cmd.arg(host.workspace.path())
+        .arg(host.outside.path())
+        .arg(host.carveout.path());
+    let baseline = bounded_command::output_bounded(cmd);
+    assert!(
+        baseline.stdout.contains("WORKSPACE_LINK_PROBE_DONE"),
+        "{test}: the host baseline run did not complete:\n{}\n{}",
+        baseline.stdout,
+        baseline.stderr
+    );
+    let host_outcomes: std::collections::BTreeMap<String, String> =
+        link_probe_results(&baseline.stdout)
+            .into_iter()
+            .map(|(k, v)| {
+                let o = link_probe_outcome(&k, &v);
+                (k, o)
+            })
+            .collect();
+    if host_outcomes.get("SYMDIR_REL_CREATE").map(String::as_str) != Some("OK") {
+        skip(
+            test,
+            &format!(
+                "the host itself cannot create an unprivileged symbolic link ({:?}); \
+                 enable Developer Mode to run this comparison",
+                host_outcomes.get("SYMDIR_REL_CREATE")
+            ),
+        );
+        return None;
+    }
+
+    let configs: [(&'static str, &str, Option<&str>); 3] = [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("interpose/net-off", "agentharborfs-interpose", Some("0")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ];
+    let mut runs = Vec::new();
+    for (label, provider, safety_net) in configs {
+        let fixture = link_probe_fixture();
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(fixture.carveout.path())
+            .arg("--")
+            .arg(&probe)
+            .arg(fixture.workspace.path())
+            .arg(fixture.outside.path())
+            .arg(fixture.carveout.path())
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(fixture.workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{test}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        assert!(
+            output.stdout.contains("WORKSPACE_LINK_PROBE_DONE"),
+            "{test}: the probe did not run to completion under {label} (exit {:?}); capture: {}",
+            output.status_code,
+            capture.display()
+        );
+        let outcomes = link_probe_results(&output.stdout)
+            .into_iter()
+            .map(|(k, v)| {
+                let o = link_probe_outcome(&k, &v);
+                (k, o)
+            })
+            .collect();
+        let residue = link_probe_host_residue(fixture.workspace.path(), fixture.outside.path());
+        runs.push(LinkProbeRun {
+            label,
+            outcomes,
+            residue,
+            capture,
+        });
+    }
+    let matrix = LinkProbeMatrix {
+        host: host_outcomes,
+        runs,
+    };
+    diag(&format!("[{test}]\n{}", matrix.table()));
+    Some(matrix)
+}
+
+/// Today's outcomes, measured for milestone M1 on `agents` @ 7c7bae3b4
+/// (2026-10-03). Identical on all three configurations except the two
+/// carve-out cells, which reach the WinFsp adapter only where the carve-out's
+/// drive is redirected into the branch (§ 5.8 device map on).
+///
+/// Workspace paths never reach the WinFsp adapter: under
+/// `--fs-snapshots agentharborfs-winfsp` the shim still routes them to
+/// `agentharborfs-daemon`, exactly as under the interpose transport.
+const LINK_PROBE_KNOWN_TODAY: &[(&str, &str)] = &[
+    // Relative symlinks are created as branch nodes but cannot be opened,
+    // followed or read back (daemon EIO → ERROR_IO_DEVICE, 1117), and are
+    // reported as plain files/directories.
+    ("SYMDIR_REL_CREATE", "OK"),
+    ("SYMDIR_REL_ATTRS", "OK reparse=false"),
+    ("SYMDIR_REL_GETREPARSE", "ERR:1117"),
+    ("SYMDIR_REL_READ", "ERR:1117"),
+    ("SYMDIR_REL_WRITE", "ERR:1117"),
+    ("SYMFILE_REL_CREATE", "OK"),
+    ("SYMFILE_REL_ATTRS", "OK reparse=false"),
+    ("SYMFILE_REL_GETREPARSE", "ERR:1117"),
+    ("SYMFILE_REL_READ", "ERR:1117"),
+    // Absolute targets are refused (`FsCore::validate_symlink_target`).
+    ("SYMDIR_ABS_CREATE", "ERR:5"),
+    ("SYMFILE_ABS_CREATE", "ERR:5"),
+    ("SYMDIR_OUT_CREATE", "ERR:5"),
+    // Junctions become real NTFS reparse points in the backstore: reads and
+    // writes through them reach the HOST target.
+    ("JUNC_WS_CREATE", "OK"),
+    ("JUNC_WS_ATTRS", "OK reparse=false"),
+    ("JUNC_WS_GETREPARSE", "ERR:4390"),
+    ("JUNC_WS_READ", "OK INNER"),
+    ("JUNC_WS_WRITE", "OK"),
+    ("JUNC_OUT_CREATE", "OK"),
+    ("JUNC_OUT_ATTRS", "OK reparse=false"),
+    ("JUNC_OUT_GETREPARSE", "ERR:4390"),
+    ("JUNC_OUT_READ", "OK OUTSIDE"),
+    ("JUNC_OUT_WRITE", "OK"),
+];
+
+/// The carve-out cells: (key, with the § 5.8 device map on, with it off).
+const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str, &str)] = &[
+    // ERROR_INVALID_FUNCTION: the WinFsp adapter has no reparse-point support.
+    ("CARVE_SYMDIR_CREATE", "ERR:1", "OK"),
+    ("CARVE_JUNC_CREATE", "ERR:set-reparse:1", "OK"),
+];
+
+/// **Pins today's behaviour of links created in the workspace** (milestone M1).
+///
+/// Passes on current code. A failure means an outcome changed: if the new
+/// outcome matches the host column of the printed table, a fix for one of the
+/// issues listed above this section has landed — update
+/// [`LINK_PROBE_KNOWN_TODAY`] / [`LINK_PROBE_CARVEOUT_KNOWN_TODAY`], delete the
+/// issue file, and consider un-ignoring the two § 1.2 tests below.
+#[test]
+fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
+    const TEST: &str = "links_in_the_workspace_behave_as_measured_in_m1";
+    let Some(matrix) = run_link_probe_matrix(TEST) else {
+        return;
+    };
+    let mut changed = Vec::new();
+    for run in &matrix.runs {
+        let net_on = run.label != "interpose/net-off";
+        let expected = LINK_PROBE_KNOWN_TODAY.iter().map(|(k, v)| (*k, *v)).chain(
+            LINK_PROBE_CARVEOUT_KNOWN_TODAY
+                .iter()
+                .map(|(k, on, off)| (*k, if net_on { *on } else { *off })),
+        );
+        for (key, want) in expected {
+            let got = run.outcomes.get(key).map(String::as_str).unwrap_or("<not run>");
+            if got != want {
+                changed.push(format!(
+                    "{}: {key} was `{want}` in M1, now `{got}` (host: `{}`)",
+                    run.label,
+                    matrix.host.get(key).map(String::as_str).unwrap_or("<not run>")
+                ));
+            }
+        }
+    }
+    assert!(
+        changed.is_empty(),
+        "{TEST}: {} outcome(s) changed since M1:\n{}\n\n{}",
+        changed.len(),
+        changed.join("\n"),
+        matrix.table()
+    );
+}
+
+/// **§ 1.2 isolation: nothing done through a link in the workspace changes the
+/// host.** Known gap: a junction created in the workspace is stored as a real
+/// reparse point in the backstore, and a write through it lands on the host
+/// target.
+#[test]
+#[ignore = "known gap: issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md"]
+fn e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host() {
+    const TEST: &str = "links_in_the_workspace_never_reach_the_host";
+    let Some(matrix) = run_link_probe_matrix(TEST) else {
+        return;
+    };
+    let escapes: Vec<String> = matrix
+        .runs
+        .iter()
+        .filter(|run| !run.residue.is_empty())
+        .map(|run| format!("{}: {:?}", run.label, run.residue))
+        .collect();
+    assert!(
+        escapes.is_empty(),
+        "{TEST}: ISOLATION VIOLATION — writes through in-workspace links reached the host:\n{}\n\n{}",
+        escapes.join("\n"),
+        matrix.table()
+    );
+}
+
+/// **§ 1.2 transparency: every link operation behaves as it does on the
+/// host.** Known gaps: see the three issues listed above this section.
+#[test]
+#[ignore = "known gap: issues/2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md, \
+            issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md, \
+            issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md"]
+fn e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host() {
+    const TEST: &str = "links_in_the_workspace_behave_as_on_the_host";
+    let Some(matrix) = run_link_probe_matrix(TEST) else {
+        return;
+    };
+    let mut differences = Vec::new();
+    for run in &matrix.runs {
+        for (key, host) in &matrix.host {
+            // § 1.2 classifies a link's resolved target like any other path:
+            // a write through a link onto an out-of-workspace (read-only
+            // passthrough, § 5.2) directory is denied in the sandbox, with the
+            // error the OS returns for a denied operation, where the host
+            // allows it.
+            let want = if key.ends_with("_OUT_WRITE") {
+                "ERR:5"
+            } else {
+                host.as_str()
+            };
+            let got = run.outcomes.get(key).map(String::as_str).unwrap_or("<not run>");
+            if got != want {
+                differences.push(format!(
+                    "{}: {key} expected `{want}` (host `{host}`), sandbox `{got}`",
+                    run.label
+                ));
+            }
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{TEST}: {} cell(s) differ from the host:\n{}\n\n{}",
+        differences.len(),
+        differences.join("\n"),
+        matrix.table()
+    );
+}

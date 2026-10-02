@@ -191,6 +191,18 @@ path = "src/bin/volume_spelling_escape_probe.rs"
 name = "drive_alias_escape_probe"
 path = "src/bin/drive_alias_escape_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_links_created_in_the_workspace`.
+# Creates symbolic links and junctions INSIDE the workspace (the `mklink`,
+# `mklink /D` and `mklink /J` primitives), inspects each link object
+# (attributes, FSCTL_GET_REPARSE_POINT) and reads / writes through it. The
+# test runs it on the host and in the sandbox on each AgentHarborFS transport
+# and compares the results with Local-Sandboxing-on-Windows.md § 1.2.
+[[bin]]
+name = "workspace_link_probe"
+path = "src/bin/workspace_link_probe.rs"
+
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from
 # `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —
