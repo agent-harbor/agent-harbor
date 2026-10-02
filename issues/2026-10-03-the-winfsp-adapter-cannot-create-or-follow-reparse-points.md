@@ -75,9 +75,9 @@ lists `CARVE_SYMDIR_CREATE` / `CARVE_JUNC_CREATE` among the cells that differ
 from the host for `interpose/net-on` and `winfsp`.
 `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1` pins
 them (`LINK_PROBE_CARVEOUT_KNOWN_TODAY`) and passes. (On 7c7bae3b4 `ah-cli`
-needs `--no-default-features --features btrfs,embeddings` to compile on
-Windows — see
-`2026-10-03-ah-cli-does-not-compile-on-windows-with-default-features.md`.)
+needed `--no-default-features --features btrfs,embeddings` to compile on
+Windows; fixed by
+`fix(zfs,windows): stub mounted_dataset_mountpoint`.)
 
 ## Suggested direction
 

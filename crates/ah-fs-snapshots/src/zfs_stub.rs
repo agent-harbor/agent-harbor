@@ -10,6 +10,11 @@
 //! cfg-gated — a `zfs:` cleanup token or a `--fs-snapshots=zfs` request is a
 //! runtime input on every platform — so this stub must expose the same surface
 //! and fail closed at runtime instead of failing to build.
+//!
+//! On unix this file is not compiled, so nothing there notices a new provider
+//! function without a stub. `tests/zfs_stub_surface_parity.rs` reads both
+//! sources and fails on every platform until the new function is stubbed here
+//! or listed as unix-only.
 
 use crate::*;
 use ah_local_db::{ResourceIntent, ResourceIntentStore};
@@ -122,6 +127,17 @@ impl ZfsProvider {
     ) -> Result<bool> {
         Err(unavailable())
     }
+
+    /// Where a dataset is currently mounted.
+    ///
+    /// `ah branch exec` / `ah branch enter` call this to refuse a ZFS branch
+    /// whose clone is not mounted. It fails rather than returning `Ok(None)`:
+    /// no ZFS mount can be queried here, and an error names that cause, where
+    /// `None` would claim to know the dataset is unmounted. Either way the
+    /// caller refuses to launch, so the check stays fail-closed.
+    pub fn mounted_dataset_mountpoint(_dataset: &str) -> Result<Option<PathBuf>> {
+        Err(unavailable())
+    }
 }
 
 impl FsSnapshotProvider for ZfsProvider {
@@ -191,3 +207,21 @@ impl FsSnapshotProvider for ZfsProvider {
 // substrate-specific work lives in the caller's `allocate` closure, which is
 // free to fail on a host with no ZFS; that leaves a reconcilable `creating`
 // row rather than no trace at all.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ah branch exec`'s mount check must refuse, not pass, on a host with no
+    /// ZFS. Also the compile-time regression for the stub missing this function
+    /// (which broke the default `ah-cli` build on Windows).
+    #[test]
+    fn mounted_dataset_mountpoint_fails_closed() {
+        let error = ZfsProvider::mounted_dataset_mountpoint("pool/ah/branch-clone")
+            .expect_err("the stub must not report a mount state it cannot know");
+        assert!(
+            error.to_string().contains("ZFS support is not available on this platform"),
+            "unexpected error: {error}"
+        );
+    }
+}

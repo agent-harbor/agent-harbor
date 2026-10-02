@@ -106,9 +106,9 @@ measurement shows it is not mediated.
 
   fails with "ISOLATION VIOLATION — writes through in-workspace links reached
   the host" for `interpose/net-on`, `interpose/net-off` and `winfsp`. (On
-  7c7bae3b4 `ah-cli` needs `--no-default-features --features btrfs,embeddings`
-  to compile on Windows — see
-  `2026-10-03-ah-cli-does-not-compile-on-windows-with-default-features.md`.)
+  7c7bae3b4 `ah-cli` needed `--no-default-features --features btrfs,embeddings`
+  to compile on Windows; fixed by
+  `fix(zfs,windows): stub mounted_dataset_mountpoint`.)
   The test is `#[ignore]`d as a known gap pointing here;
   `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1` pins
   the cells above and passes.

@@ -77,9 +77,9 @@ just test-rust-package-focused ah-cli --test sandbox_workspace_agentharborfs_win
 prints the side-by-side table above and fails (`cell(s) differ from the
 host`). It is `#[ignore]`d as a known gap pointing here;
 `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1` pins
-today's cells and passes. (On 7c7bae3b4 `ah-cli` needs `--no-default-features
---features btrfs,embeddings` to compile on Windows — see
-`2026-10-03-ah-cli-does-not-compile-on-windows-with-default-features.md`.)
+today's cells and passes. (On 7c7bae3b4 `ah-cli` needed `--no-default-features
+--features btrfs,embeddings` to compile on Windows; fixed by
+`fix(zfs,windows): stub mounted_dataset_mountpoint`.)
 
 ## Suggested direction
 

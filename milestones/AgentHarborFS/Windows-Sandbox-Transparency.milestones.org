@@ -101,7 +101,7 @@
 
     Every observation reproduced. One unrelated defect found on the way:
     =ah-cli= does not compile on Windows with its default features
-    (=2026-10-03-ah-cli-does-not-compile-on-windows-with-default-features.md=);
+    (fixed since by =fix(zfs,windows): stub mounted_dataset_mountpoint=);
     the measurements used =--no-default-features --features btrfs,embeddings=.
     § 5.11's statement that a reparse point created inside the workspace "is
     mediated by the daemon" was corrected to match the measurement (it holds
