@@ -63,7 +63,39 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      # `just test-durable-ha-pg` runs `cargo nextest` over the root workspace,
+      # whose member `crates/ah-admin-api` depends on `ah-platform-api` inside
+      # the private `platform/` submodule. Without it `cargo metadata` fails
+      # before a single test runs:
+      #
+      #   failed to read platform/crates/ah-platform-api/Cargo.toml
+      #   No such file or directory (os error 2)
+      #
+      # A bare checkout appeared to work only because these runners are
+      # self-hosted and keep their work directory between jobs, so `platform/`
+      # was often left behind by an earlier job that did fetch it. That makes
+      # the failure depend on which runner picks the job up, which is why this
+      # gate has been intermittently red rather than reliably red. Same token
+      # app and scopes as ci.yml.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
