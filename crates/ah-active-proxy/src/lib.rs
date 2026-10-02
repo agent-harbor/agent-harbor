@@ -18,27 +18,43 @@
 //!   mandatory typed [`AssemblyLimits`].
 //! * [`ReleaseGate`] — in-order release that holds only the frames of
 //!   unresolved items.
+//! * [`CorrectionPlugin`] and [`DecisionPipeline`] — the one asynchronous
+//!   correction interface and the host-owned pipeline every built-in rule
+//!   and plugin adapter goes through ("Programmable correction interface").
+//! * [`ItemTransaction`] — the immutable provider-original item, private
+//!   candidate revisions, proposals that must name their input revision and
+//!   keyed precondition [`ItemDigest`], and a single commit point.
+//! * [`ResponseRewriter`] — settles each transaction (the single commit or
+//!   rollback), releases unchanged frames as the identical raw bytes, and
+//!   re-encodes every representation of a committed correction ("Provider
+//!   protocol encoder").
 //!
 //! The crate is a leaf library with no I/O and no clock; the proxy constructs
 //! an assembler only for a session that opted into a non-`off` Active Proxy
-//! mode, so the `off` path neither links nor runs any of it. The correction
-//! plugin interface, item transactions, and the lossless re-encoder build on
-//! these types (M2b); HTTP/2 DATA-frame correlation, WebSocket messages, and
-//! cancellation propagation plug into [`ItemAssembler`] as additional frame
-//! sources (M2c).
+//! mode, so the `off` path neither links nor runs any of it. HTTP/2
+//! DATA-frame correlation, WebSocket messages, and cancellation propagation
+//! plug into [`ItemAssembler`] and the transaction as additional frame sources
+//! and abort paths (M2c).
 
 mod assembler;
+mod digest;
+mod encoder;
 mod event;
 pub mod item;
 mod json_span;
 mod limits;
+mod pipeline;
 mod release;
+mod rewriter;
 mod sse;
 #[cfg(test)]
 mod test_log;
+mod transaction;
 mod wire;
 
 pub use assembler::{ItemAssembler, ItemSelection};
+pub use digest::{DigestKey, ItemDigest};
+pub use encoder::EncodeError;
 pub use event::{
     AbortCause, AssemblyEvent, CarriedRepresentation, FrameKind, FrameRecord, ItemFailure,
     ItemFailureKind, StreamFailure, StreamFailureKind,
@@ -50,4 +66,14 @@ pub use item::{
     ToolInput, Transport, UsageReport, WireFormat,
 };
 pub use limits::{AssemblyLimits, JsonShapeMeter, LimitKind, LimitViolation};
+pub use pipeline::{
+    CorrectionPlugin, DecisionKind, DecisionPipeline, Disposition, EvaluationRequest, HostFailure,
+    ItemDecision, PipelineMode, PipelineOutcome, PipelineStage, PluginFuture, StageDecision,
+    StageRecord, StageResult,
+};
 pub use release::ReleaseGate;
+pub use rewriter::{ReleasedFrame, ResponseRewriter};
+pub use transaction::{
+    AppliedRule, CandidateRevision, CandidateSnapshot, CommittedCorrection, ItemTransaction,
+    Proposal, ProposalRejection, Replacement, RuleRevision, StageOrdinal,
+};

@@ -207,6 +207,138 @@ impl SseFramer {
     }
 }
 
+/// One line of a framed SSE block, by byte index into the block.
+#[derive(Debug)]
+struct BlockLine {
+    /// First byte of the line (a stream-leading BOM included).
+    start: usize,
+    /// One past the last content byte (the terminator excluded).
+    end: usize,
+    /// One past the terminator.
+    term_end: usize,
+    /// The `data` field of the line, if it is one.
+    data: Option<DataField>,
+}
+
+#[derive(Debug)]
+struct DataField {
+    /// Index of the `:` separator, if any.
+    colon: Option<usize>,
+    /// Whether one space after the colon was stripped from the value.
+    space: bool,
+    /// First byte of the value.
+    value_start: usize,
+}
+
+/// Split a complete event block into lines with the framer's rules.
+/// `stream_start` says whether the block begins the response body (where a
+/// leading BOM is not part of the first field name).
+fn block_lines(raw: &[u8], stream_start: bool) -> Vec<BlockLine> {
+    let mut lines = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let (end, term_end) = match raw[pos..].iter().position(|&b| b == b'\n' || b == b'\r') {
+            Some(relative) => {
+                let terminator = pos + relative;
+                let crlf = raw[terminator..].starts_with(b"\r\n");
+                (terminator, terminator + if crlf { 2 } else { 1 })
+            }
+            None => (raw.len(), raw.len()),
+        };
+        let mut begin = pos;
+        if stream_start && pos == 0 && raw[..end].starts_with(UTF8_BOM) {
+            begin += UTF8_BOM.len();
+        }
+        let line = &raw[begin..end];
+        let colon = line.iter().position(|&b| b == b':');
+        let name = &line[..colon.unwrap_or(line.len())];
+        let data = (name == b"data").then(|| match colon {
+            Some(colon) => {
+                let after = begin + colon + 1;
+                let space = raw[after..end].first() == Some(&b' ');
+                DataField {
+                    colon: Some(begin + colon),
+                    space,
+                    value_start: after + usize::from(space),
+                }
+            }
+            None => DataField {
+                colon: None,
+                space: false,
+                value_start: end,
+            },
+        });
+        lines.push(BlockLine {
+            start: pos,
+            end,
+            term_end,
+            data,
+        });
+        pos = term_end;
+    }
+    lines
+}
+
+/// The `data` payload of a complete event block: every `data` field value
+/// joined by LF, exactly as the framer computed it.
+pub(crate) fn data_payload(raw: &[u8], stream_start: bool) -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut first = true;
+    for line in block_lines(raw, stream_start) {
+        if let Some(field) = line.data {
+            if !first {
+                payload.push(b'\n');
+            }
+            first = false;
+            payload.extend_from_slice(&raw[field.value_start..line.end]);
+        }
+    }
+    payload
+}
+
+/// Rewrite a complete event block so its `data` payload becomes `payload`.
+///
+/// `payload` must have at most as many LF-separated lines as the block has
+/// `data` lines (a replacement only ever removes whitespace line breaks).
+/// Every non-`data` line and every `data` line whose value is unchanged keeps
+/// its exact bytes and position; surplus trailing `data` lines are dropped.
+pub(crate) fn replace_data(raw: &[u8], stream_start: bool, payload: &[u8]) -> Vec<u8> {
+    let mut values = payload.split(|&b| b == b'\n');
+    let mut out = Vec::with_capacity(raw.len() + payload.len());
+    for line in block_lines(raw, stream_start) {
+        let Some(field) = line.data else {
+            out.extend_from_slice(&raw[line.start..line.term_end]);
+            continue;
+        };
+        let Some(value) = values.next() else {
+            continue;
+        };
+        if value == &raw[field.value_start..line.end] {
+            out.extend_from_slice(&raw[line.start..line.term_end]);
+            continue;
+        }
+        let leading_space = value.first() == Some(&b' ');
+        match field.colon {
+            Some(colon) => {
+                out.extend_from_slice(&raw[line.start..=colon]);
+                if field.space || leading_space {
+                    out.push(b' ');
+                }
+            }
+            None => {
+                out.extend_from_slice(&raw[line.start..line.end]);
+                out.push(b':');
+                if leading_space {
+                    out.push(b' ');
+                }
+            }
+        }
+        out.extend_from_slice(value);
+        out.extend_from_slice(&raw[line.end..line.term_end]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +468,58 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn data_payload_and_replace_data_follow_the_framer() {
+        crate::test_log::run_logged("data_payload_and_replace_data_follow_the_framer", |_log| {
+            // A BOM, `data:` with and without the optional space, a bare
+            // `data` field, `id:` and comment lines between data lines, and
+            // CRLF, lone CR, and LF terminators.
+            let raw: &[u8] =
+                b"\xEF\xBB\xBFdata:{\"a\":\r\nid: 7\r: c\ndata:  1,\ndata\ndata: \"b\":2}\r\n\r\n";
+            let payload = b"{\"a\":\n 1,\n\n\"b\":2}";
+            assert_eq!(data_payload(raw, true), payload);
+            let (events, residual) = frame_all(raw, &[]);
+            assert_eq!((events.len(), residual), (1, None));
+            assert_eq!(events[0].data.as_deref(), Some(&payload[..]));
+            // Away from the stream start a BOM is part of the field name.
+            assert_eq!(data_payload(raw, false), b" 1,\n\n\"b\":2}");
+
+            // An unchanged payload keeps every byte.
+            assert_eq!(replace_data(raw, true, payload), raw);
+            // Fewer lines: surplus data lines are dropped, every other line
+            // is kept in place.
+            let joined = replace_data(raw, true, b"{\"a\":1,\"b\":2}");
+            assert_eq!(
+                joined,
+                b"\xEF\xBB\xBFdata:{\"a\":1,\"b\":2}\r\nid: 7\r: c\n\r\n"
+            );
+            assert_eq!(data_payload(&joined, true), b"{\"a\":1,\"b\":2}");
+            // Changed values keep or add the one space the framer strips, and
+            // a bare `data` field gains its colon.
+            let changed: &[u8] = b"{\"a\":\n  2,\n x\n\"b\":3}";
+            let rewritten = replace_data(raw, true, changed);
+            assert_eq!(
+                rewritten,
+                b"\xEF\xBB\xBFdata:{\"a\":\r\nid: 7\r: c\ndata:   2,\ndata:  x\ndata: \"b\":3}\r\n\r\n"
+            );
+            assert_eq!(data_payload(&rewritten, true), changed);
+            assert_eq!(replace_data(b"data:x\n\n", false, b" y"), b"data:  y\n\n");
+            assert_eq!(replace_data(b"data:x\n\n", false, b"y"), b"data:y\n\n");
+            assert_eq!(replace_data(b"data\n\n", false, b"z"), b"data:z\n\n");
+            assert_eq!(replace_data(b"data\n\n", false, b" z"), b"data:  z\n\n");
+            assert_eq!(replace_data(b"data: a\r\r", false, b"b"), b"data: b\r\r");
+            assert_eq!(data_payload(b"event: e\n: only\n\n", false), b"");
+            for (input, replacement) in [
+                (&b"data:x\n\n"[..], &b" y"[..]),
+                (b"data\n\n", b" z"),
+                (b"data: a\r\r", b"b"),
+            ] {
+                let output = replace_data(input, false, replacement);
+                let (events, _) = frame_all(&output, &[]);
+                assert_eq!(events[0].data.as_deref(), Some(replacement));
+            }
+        });
     }
 }

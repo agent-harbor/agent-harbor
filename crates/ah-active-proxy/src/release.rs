@@ -57,6 +57,11 @@ impl ReleaseGate {
         self.held_bytes
     }
 
+    /// Every frame currently held, in stream order.
+    pub(crate) fn held(&self) -> impl Iterator<Item = &FrameRecord> {
+        self.held.iter()
+    }
+
     /// Items blocking the head of the queue.
     pub fn blocking_items(&self) -> Vec<ItemRef> {
         self.held

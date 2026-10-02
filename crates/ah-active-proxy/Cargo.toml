@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-active-proxy"
-description = "Active Proxy provider-neutral logical items and item-scoped JSON/SSE response assembler"
+description = "Active Proxy provider-neutral logical items, item-scoped JSON/SSE assembler, correction transactions and re-encoder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,11 @@ repository.workspace = true
 
 [dependencies]
 ah-domain-types = { workspace = true }
+# Keyed candidate digests: the precondition every correction proposal names
+# and the deployment-keyed original/delivered digests of the audit record
+# (`specs/Active-Proxy.md` §"Audit and observability"). Blake3 is the digest
+# the Active Proxy manifest types already use for executables and resources.
+blake3 = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 # `raw_value` recovers the exact byte span of each item inside a JSON body so
 # the raw-frame correlation of non-streaming responses is byte-precise.
