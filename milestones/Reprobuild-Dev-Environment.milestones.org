@@ -1612,6 +1612,25 @@
           when it lands, this recipe publishes with no change here, and
           "properly cached" for the from-source tier is gated on it, not on
           anything gemini-specific.
+
+          **Update 2026-10-02: #171 is closed (reprobuild #486), and
+          gemini-cli is substituted across checkouts.** The legacy key above
+          still refuses reuse, by design. Substitution goes through the
+          portable memo plane instead (=REPRO_PORTABLE_CACHE=1=;
+          reprobuild-specs Cache-Scope P3.4), where a package is identified by
+          the portable strong fingerprint of the action that produces it, so
+          imported recipe code, options, the toolchain and the prefix all move
+          the key. A fresh second checkout of =reprobuild-packages=, at a
+          different path with an empty cache, resolved all six gemini-cli
+          actions from the first checkout's records and executed none of them
+          (176 s). Its 425 output files are byte-identical, and the
+          substituted =gemini= reports =0.59.0=. Getting there took the npm
+          tier's hermetic configuration, an allowlisted action environment,
+          scratch directories (the build no longer runs inside the fetched
+          tree), and a dozen identity fixes found by diffing per-input
+          identities between the two checkouts (reprobuild #463-#486). Still
+          open for the M0 criterion: the same round trip between two
+          MACHINES.
     - [-] Pinned vendor-binary realizations for the binary-only agents.
           =claude-code= is pinned across six platform slices with a distinct
           digest per slice, and =copilot= likewise; both are
