@@ -1603,7 +1603,11 @@
         version = "0.1.0";
         src = rustWorkspaceSource;
         cargoLock = workspaceCargoLock;
-        nativeBuildInputs = [ pkgs.pkg-config ];
+        nativeBuildInputs = [
+          # ah-cli pulls in rookie, whose build.rs shells out to git.
+          pkgs.gitMinimal
+          pkgs.pkg-config
+        ];
         # The harness depends on the full `ah-cli` (real operations worker +
         # reconciler), which transitively pulls onnxruntime + alsa — so mirror
         # the `ah` binary's system deps.
