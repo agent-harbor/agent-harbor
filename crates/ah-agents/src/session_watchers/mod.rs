@@ -84,8 +84,9 @@ pub mod opencode;
 pub mod qwen;
 pub mod recorder_ingest;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -94,6 +95,7 @@ use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use tokio::io::{AsyncSeekExt, SeekFrom};
 use tokio::sync::mpsc;
+use tracing::warn;
 
 // Re-exports for convenience
 pub use agy::AntiGravitySessionWatcher;
@@ -433,6 +435,230 @@ pub trait SessionFileWatcher: Send + Sync {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
         }
+    }
+}
+
+/// How long a record may wait for a parent that never arrives before the gate
+/// gives up and releases it in file order.
+///
+/// Five seconds matches the recorder's fusion correlation timeout
+/// (`ah-tui` `record.rs`, `EventFusionConfig::correlation_timeout`) and stays
+/// under [`recorder_ingest`]'s 10 s watcher drain budget, so a held record is
+/// always released while both the fusion buffer and the drain loop can still
+/// act on it.
+pub const CAUSAL_HOLD_LIMIT: Duration = Duration::from_secs(5);
+
+/// Restores the CAUSAL order of a `parentUuid`-threaded session file.
+///
+/// # Why this exists
+///
+/// Claude Code's JSONL transcript is a linked list: every record carries a
+/// `uuid`, and `parentUuid` names the record it follows. The CLI normally
+/// appends in that order, and `AHR-Event-Fusion` requires the watcher to
+/// preserve "the session's original event order".
+///
+/// Under load it does not. Claude Code 2.1.272 writes a turn as two batches —
+/// the pre-response batch (the `user` record and its attachments) and the
+/// post-response batch (the `assistant` record, its prompt snapshot and the
+/// turn-duration record) — and the second batch can reach the file FIRST, in
+/// full. A watcher that forwards in file order then publishes the agent's
+/// answer before the question that caused it, and every downstream consumer
+/// (fusion buffer, AHR, REST projection) inherits that inversion, because each
+/// stamps its own detection time rather than reading the thread.
+///
+/// The `parentUuid` chain is intact in that case, so the original order is
+/// recoverable: hold a record whose parent has not been seen, and release it
+/// the moment the parent arrives.
+///
+/// # Contract
+///
+/// - A record with no `uuid`, a null/absent parent, or an **already-seen**
+///   parent passes through immediately. Releasing it then releases every
+///   descendant waiting on it, recursively, in file-offset order.
+/// - Anything else is held, keyed by file offset.
+/// - `seen` records EVERY `uuid`, including attachment and system records that
+///   are never projected downstream: the chain runs THROUGH them (the
+///   assistant's parent is a `prompt_snapshot` attachment), so skipping them
+///   would strand its children forever.
+/// - [`Self::release_expired`] bounds the wait. A record whose parent never
+///   arrives — a resume or fork whose parent lives in another file, or a
+///   compaction root — is released in file order after [`CAUSAL_HOLD_LIMIT`].
+/// - Timestamps are re-stamped on release so a downstream consumer that reads
+///   `detected_at` never sees time run backwards.
+///
+/// The gate is pure and clock-injected: callers pass `now`, so tests do not
+/// sleep. It lives here rather than in the Claude watcher because Qwen's
+/// transcript uses the same threading and can adopt it unchanged.
+#[derive(Debug, Default)]
+pub struct ParentChainGate {
+    /// Every `uuid` released so far.
+    seen: HashSet<String>,
+    /// Records waiting for a parent, keyed by file offset (= file order).
+    held: BTreeMap<u64, HeldRecord>,
+    /// Which held offsets are waiting on each missing parent `uuid`.
+    waiting_on: HashMap<String, Vec<u64>>,
+    /// The `detected_at` of the most recently released event, so re-stamping
+    /// can keep the stream monotonic.
+    last_emitted: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug)]
+struct HeldRecord {
+    event: SessionFileEvent,
+    uuid: Option<String>,
+    parent: String,
+    held_since: Instant,
+}
+
+impl ParentChainGate {
+    /// A gate that has seen nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a `uuid` as seen WITHOUT emitting anything.
+    ///
+    /// Used to seed the prefix a `start_from_end` watcher skipped: those
+    /// records were never forwarded, but their uuids are the parents the first
+    /// forwarded records point at, and without them the gate would hold the
+    /// whole tail until the limit expired.
+    pub fn mark_seen(&mut self, uuid: impl Into<String>) {
+        self.seen.insert(uuid.into());
+    }
+
+    /// Offer one parsed record to the gate.
+    ///
+    /// Returns the records that are now releasable, in causal order: `event`
+    /// itself when its parent is known, followed by any descendants that were
+    /// waiting on it; or nothing when `event` must wait.
+    pub fn admit(
+        &mut self,
+        event: SessionFileEvent,
+        uuid: Option<String>,
+        parent: Option<String>,
+        now: Instant,
+    ) -> Vec<SessionFileEvent> {
+        let blocked = match (&uuid, &parent) {
+            // A record with no identity of its own cannot be a link in the
+            // chain, so nothing can be waiting on it and nothing is gained by
+            // holding it.
+            (None, _) => None,
+            (Some(_), None) => None,
+            (Some(_), Some(parent)) if self.seen.contains(parent) => None,
+            (Some(_), Some(parent)) => Some(parent.clone()),
+        };
+
+        if let Some(parent) = blocked {
+            let offset = event.file_offset;
+            self.waiting_on.entry(parent.clone()).or_default().push(offset);
+            self.held.insert(
+                offset,
+                HeldRecord {
+                    event,
+                    uuid,
+                    parent,
+                    held_since: now,
+                },
+            );
+            return Vec::new();
+        }
+
+        let mut released = Vec::new();
+        self.release(event, uuid, &mut released);
+        released
+    }
+
+    /// Release everything held longer than [`CAUSAL_HOLD_LIMIT`], oldest file
+    /// offset first, together with anything that then becomes releasable.
+    ///
+    /// Call this on every poll tick, including ticks that read no bytes:
+    /// without it a record whose parent is in ANOTHER file (a resumed or forked
+    /// session) would be held forever.
+    pub fn release_expired(&mut self, now: Instant) -> Vec<SessionFileEvent> {
+        let expired = self
+            .held
+            .iter()
+            .filter(|(_, record)| now.duration_since(record.held_since) >= CAUSAL_HOLD_LIMIT)
+            .map(|(offset, _)| *offset)
+            .collect::<Vec<_>>();
+        self.force_release(&expired)
+    }
+
+    /// Release everything still held, in file order. Called when the watcher is
+    /// shutting down, so a held record is never silently dropped.
+    pub fn drain(&mut self) -> Vec<SessionFileEvent> {
+        let all = self.held.keys().copied().collect::<Vec<_>>();
+        self.force_release(&all)
+    }
+
+    /// How many records are currently waiting for a parent.
+    pub fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
+    fn force_release(&mut self, offsets: &[u64]) -> Vec<SessionFileEvent> {
+        let mut released = Vec::new();
+        for offset in offsets {
+            let Some(record) = self.take_held(*offset) else {
+                continue;
+            };
+            warn!(
+                uuid = record.uuid.as_deref().unwrap_or("<none>"),
+                missing_parent = %record.parent,
+                file_offset = offset,
+                "session transcript record released without its parent; causal order for this \
+                 record is the file's own order"
+            );
+            self.release(record.event, record.uuid, &mut released);
+        }
+        released
+    }
+
+    /// Emit `event`, then everything that was waiting on its `uuid`,
+    /// recursively, in file-offset order.
+    fn release(
+        &mut self,
+        mut event: SessionFileEvent,
+        uuid: Option<String>,
+        out: &mut Vec<SessionFileEvent>,
+    ) {
+        // Re-stamp so a reordered release never moves a downstream timestamp
+        // backwards; the AHR payload and the REST projection both read this.
+        if let Some(last) = self.last_emitted {
+            if event.detected_at < last {
+                event.detected_at = last;
+            }
+        }
+        self.last_emitted = Some(event.detected_at);
+        out.push(event);
+
+        let Some(uuid) = uuid else {
+            return;
+        };
+        self.seen.insert(uuid.clone());
+
+        let Some(mut children) = self.waiting_on.remove(&uuid) else {
+            return;
+        };
+        children.sort_unstable();
+        for offset in children {
+            let Some(record) = self.held.remove(&offset) else {
+                continue;
+            };
+            self.release(record.event, record.uuid, out);
+        }
+    }
+
+    /// Remove one held record, keeping `waiting_on` consistent.
+    fn take_held(&mut self, offset: u64) -> Option<HeldRecord> {
+        let record = self.held.remove(&offset)?;
+        if let Some(siblings) = self.waiting_on.get_mut(&record.parent) {
+            siblings.retain(|held| *held != offset);
+            if siblings.is_empty() {
+                self.waiting_on.remove(&record.parent);
+            }
+        }
+        Some(record)
     }
 }
 
