@@ -8916,7 +8916,7 @@
     - [X] Define provider-neutral immutable logical item types for tool calls,
       text, file-write candidates, lifecycle events, identifiers, and usage,
       retaining raw-frame correlation for lossless unchanged pass-through.
-    - [ ] Define the internal asynchronous =CorrectionPlugin= interface and one
+    - [X] Define the internal asynchronous =CorrectionPlugin= interface and one
       host-owned decision pipeline used by built-in, subprocess, and any future
       Python, JavaScript, Lua, or Wasm adapter.
     - [ ] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
@@ -8928,7 +8928,7 @@
     - [ ] Preserve an immutable provider-original item and require every proposal
       to name its input revision and precondition digest. Make unchanged items use
       the raw fast path whenever transport semantics permit.
-    - [ ] Model every item as an atomic transaction with private candidate
+    - [X] Model every item as an atomic transaction with private candidate
       revisions and a single commit/rollback point. Never expose an intermediate
       candidate or retain an earlier mutation when a later stage fails.
     - [ ] Propagate downstream disconnect and upstream cancellation through the
@@ -8945,7 +8945,8 @@
       status: passed 2026-10-01 (M2a); independent review re-ran the package: 31/31 passed, 0 skipped (just test-rust-package-focused); its one finding, a call reusing an opaque item's routing key escaping buffering, is fixed (b3eff787f) and independently verified: 33/33 passed, 0 skipped
     - test_name: test_unchanged_item_uses_lossless_fast_path
       description: An unchanged known or unknown item preserves raw bytes or frames when possible and never drops an unknown event.
-      status: pending
+      file: crates/ah-active-proxy/tests/correction_pipeline.rs
+      status: passed 2026-10-02 (M2b) for JSON bodies and SSE, the only transports the M2 assembler has; every M2a fixture of all 4 formats plus the Gemini array, Code Assist and max_tokens bodies, each also with unknown events, comments and retry blocks (SSE) or unknown members and items (JSON), under three unchanged pipelines and every split near each frame boundary, byte-at-a-time and seeded random partitions; every frame is the identical Arc the assembler produced; M2c must extend it to HTTP/2 DATA frames and WebSocket messages
     - test_name: test_item_limit_never_corrects_truncated_input
       description: Size, nesting, open-item, token, and duration limits produce typed failures without passing a partial item to a rule.
       file: crates/ah-active-proxy/tests/logical_item_assembly.rs
@@ -9226,6 +9227,311 @@
       - The probe tests behind the reproduction and the false-conflict and
         split analysis are review evidence only and are not landed.
 
+*** Implementation Details — M2b correction pipeline, transactions and re-encoder, 2026-10-02
+    - Scope. M2b delivers deliverables 2 (=CorrectionPlugin= and the one
+      decision pipeline) and 6 (atomic transactions), both ticked, and
+      =test_unchanged_item_uses_lossless_fast_path=. Deliverable 5 is
+      complete for JSON and SSE (immutable original, proposals naming input
+      revision and precondition digest, raw fast path) but stays unticked:
+      its fast path "whenever transport semantics permit" also covers HTTP/2
+      DATA frames and WebSocket messages, whose frame sources are M2c.
+      Deliverables 3 and 7 are M2c. Everything is in =crates/ah-active-proxy=,
+      still a leaf crate with no I/O and no clock; the only new dependency is
+      =blake3= (already in the lockfile). Nothing outside the crate, its
+      =Cargo.lock= entry and this file changed.
+    - Plugin interface (=src/pipeline.rs=). =CorrectionPlugin: Send + Sync=
+      has one method, =evaluate(&self, EvaluationRequest) -> PluginFuture<'_>=
+      (a boxed =Send= future of =StageDecision=), so built-in rules, the M4
+      subprocess adapter and any later Python/JS/Lua/Wasm adapter are the same
+      trait object (spec "Programmable correction interface"). The request is
+      owned (=Arc= fields) so an adapter can move it into a task: pipeline
+      revision, stage ordinal, the immutable original =Arc<LogicalItem>= and
+      its digest, the current private candidate (revision, digest, body), and
+      the already-applied rules (spec "V1 subprocess model": "the original
+      digest, current candidate revision and digest, pipeline revision, stage
+      ordinal, and already-applied rule revisions").
+    - Decision vocabulary. =StageDecision= is the =item/evaluate= result set:
+      =Unchanged=, =Proposal=, =Block=, =Ambiguous=, =InvalidUnrepairable=,
+      =PluginError=. The settled =ItemDecision= carries the engine kind of
+      spec "Correction engine" (=Unchanged=, =WouldCorrect=, =Corrected=,
+      =Ambiguous=, =InvalidUnrepairable=, =EngineError=, plus =Blocked= for
+      an explicit stage block), a =Disposition= (=Original=, =Corrected=,
+      =Blocked=), keyed original and delivered digests, every =StageRecord=
+      (input revision and digest, result) even after rollback (spec "Rule
+      composition"), any host failure, and the =CommittedCorrection=.
+    - Pipeline. =DecisionPipeline::new(revision, mode, failure_policy, key,
+      limits, stages)=; each =PipelineStage= is a plugin, its declared
+      =RuleRevision=s and its =FallbackPolicy= (=ah_domain_types=). The stages
+      run once each, strictly in order, feed-forward; no rerun, no fixed point
+      (spec "Rule composition"). Mapping (=DecisionPipeline::verdict=):
+      - all stages ran: commit if any revision exists (=observe= only records
+        =WouldCorrect=), else =Unchanged=;
+      - =Ambiguous= / =InvalidUnrepairable= stop the chain and roll every
+        candidate back ("MUST NOT be silently changed"; "zero repairs means
+        pass or block according to policy"); =enforce= blocks, otherwise the
+        original is delivered (spec "Modes and failure behavior");
+      - =PluginError= or a rejected proposal is =EngineError= and follows the
+        failing stage's policy: =passthrough= delivers the original, =block=
+        withholds the item (spec "Capability and failure boundary");
+      - an explicit =Block= withholds the item, except in =observe=, which
+        always forwards the original.
+      The pipeline's own =failure_policy= (the spec's
+      =default-failure-policy=) governs failures found at the host's final
+      check. Observers, final validators, applicability filters, write-set
+      ownership, risk classes, stage deadlines and circuits are M4 additions
+      to this one pipeline; =off= builds none of it.
+    - Transactions (=src/transaction.rs=). =ItemTransaction::begin= holds the
+      immutable original (revision 0) and the current private
+      =CandidateSnapshot=. =apply= checks, in order: the rule is declared by
+      the stage (=UndeclaredRule=); =input_revision= is current
+      (=StaleRevision=); the =precondition_digest= equals the current digest
+      (=PreconditionDigestMismatch=); the =Replacement= fits the item
+      (=KindMismatch=); JSON arguments are one object (=InvalidArguments=);
+      the replacement is within =max_item_bytes= and the JSON depth and token
+      limits (=LimitExceeded=). Only then does it create the next revision; a
+      rejection changes nothing. A =Replacement= is typed content only —
+      =ToolArguments=, =ToolFreeform= or =Text= — so identifiers, the tool
+      name, the item type and provider frames cannot be expressed (spec: "A
+      proposal contains typed replacement fields for the item kind, not
+      arbitrary provider-native events or a general JSON Patch"). Choices
+      recorded where the spec is silent: arguments carried as a structured
+      value (Anthropic =input=, Gemini =args=) are stored without
+      insignificant whitespace, so they fit a one-line SSE =data:= field; a
+      proposal differing from the candidate only in that whitespace, or not
+      at all, is a no-op that creates no revision (spec "Determinism and
+      idempotence"); =JsonString= arguments keep the exact proposed text.
+      =commit= is crate-private and is called only by
+      =ResponseRewriter::settle=; dropping the transaction (a failed stage, a
+      dropped future) discards every candidate.
+    - Digest (=src/digest.rs=). =ItemDigest= is
+      =blake3::keyed_hash(key, "ah-active-proxy/item-digest/v1" || 0x00 ||
+      canonical(item))= under a 32-byte =DigestKey= the host supplies, so the
+      digests in the audit record are deployment-keyed (spec "Audit and
+      observability"). The canonical encoding is: wire-format tag; response
+      id, item id and call id (each =0x00= when absent, else =0x01=, a =u64=
+      LE length and the UTF-8 bytes); choice and index (=u32= LE) and the
+      optional content index; the kind tag; for a tool call the name, input
+      tag, carrier tag and exact input text; for text the channel tag and
+      exact text. It excludes transport and frame representations and hashes
+      argument text exactly, because a correction may change only
+      serialization. The JSON and SSE forms of an item therefore share a
+      digest exactly when the provider sent byte-identical content: every
+      OpenAI item and every text item of the fixtures, but not the
+      structured Anthropic =input= or Gemini =args=, whose raw provider
+      whitespace differs between the two forms (review correction; pinned
+      by =json_and_sse_forms_share_a_digest_only_for_identical_content=).
+      Unit tests pin the exact bytes and show that every field and the key
+      change the digest.
+    - Re-encoding (=src/encoder.rs=, =src/rewriter.rs=). The M2a frame
+      correlation already names every representation (role, RFC 6901
+      pointer), so re-encoding is a splice: within a frame carrying a
+      committed correction, the exact source span of each content value is
+      replaced and every other byte kept; no frame is added, dropped or
+      reordered, so =event:= names, =id:= lines, =sequence_number=s, usage and
+      terminal events are untouched. Classification: =Delta= is a fragment —
+      the first fragment present in its frame carries the whole content and
+      later fragments become =""=; =Snapshot=, =Terminal= or =ContentDone= at
+      a content field (=arguments=, =input=, =args=, =text=, =refusal=,
+      =content=) is a complete copy, as a JSON string or, for structured
+      carriers, the JSON value; =Echo= rewrites the echoed object's content
+      field; =Start= objects, =finish_reason=, =content_block_stop= and part
+      objects carry no content. Per format:
+      - OpenAI Chat: SSE =function.arguments= and =content= deltas; JSON
+        =message.tool_calls[].function.arguments= and =message.content=.
+      - OpenAI Responses: SSE =.delta= events,
+        =function_call_arguments.done=, =custom_tool_call_input.done=,
+        =output_text.done=, the =output_item.done= and =content_part.done=
+        fields, and the =response.completed= and message =output_item.done=
+        echoes; JSON =output[]= fields.
+      - Anthropic: SSE =input_json_delta.partial_json= and =text_delta=; JSON
+        =content[].input= (value) and =text=.
+      - Gemini: =functionCall.args= (value) and text parts, in SSE, the JSON
+        array form and the Code Assist envelope.
+      A multi-line SSE =data= payload is rewritten line by line
+      (=sse::replace_data=); unchanged lines and every non-=data= line keep
+      their bytes, and a removed line break drops a surplus trailing =data=
+      line.
+    - Single commit point and fast path. =ResponseRewriter= wraps the
+      =ReleaseGate=: =admit= each frame, =settle= each =PipelineOutcome=,
+      =release_unmodified= a failed or cancelled item, =note_conflict= a
+      =RepresentationConflict=. =settle= is the only commit: before calling
+      =ItemTransaction::commit= it rejects an item with a reported conflict
+      and checks, against the withheld frames, that every complete copy
+      exists and some fragment or copy can carry the content
+      (=EncodeError::MissingCarrier= for a Gemini call without =args=,
+      =NoContentCarrier= for an Anthropic =tool_use= that streamed no delta);
+      either rolls back under the pipeline policy. A blocked item is never
+      resolved, so no byte of it is released, and =settle= returns its typed
+      =Disposition::Blocked= decision at once. Because release is in order,
+      every later frame of the response (other items, =[DONE]=,
+      =message_stop=) then stays withheld too: the caller must end the
+      response itself. Spec "Modes and failure behavior" requires an
+      adapter-qualified terminal error and forbids leaving the client
+      waiting; no later milestone deliverable names that work yet (the
+      author attributed it to M7, whose deliverables do not cover it), so it
+      is an Outstanding Task below. Fast path: a frame with no
+      content splice of a committed correction is released as the same
+      =Arc<[u8]>= the assembler produced. This holds for unchanged known
+      items, opaque items (reasoning, thinking, hosted tools), unknown events,
+      comments, failed items and lifecycle frames, and for unrelated frames
+      in a response that corrects another item.
+    - Off-path byte identity.
+      =off_path_output_is_byte_identical_for_every_fixture_and_split= runs
+      all 12 bodies with no stage and with a no-op stage under every split
+      within 3 bytes of each frame boundary (every split for bodies up to
+      2 KiB), byte-at-a-time and 24 seeded random partitions; the output
+      equals the input and every released frame is =Arc::ptr_eq= to its
+      assembler frame. The M1 =off= mode constructs none of this, and the
+      proxy is still untouched (=git diff= of =crates/llm-api-proxy= is
+      empty).
+    - Tests (=tests/correction_pipeline.rs=, 11 tests, per-test logs under
+      =target/test-logs/ah-active-proxy/= with a 240 s per-test deadline;
+      the new unit tests in =digest.rs=, =transaction.rs= and =sse.rs= use
+      =src/test_log.rs=):
+      - =test_unchanged_item_uses_lossless_fast_path= (see Verification);
+      - =off_path_output_is_byte_identical_for_every_fixture_and_split=;
+      - =corrected_items_rewrite_every_representation_in_each_format=: every
+        tool call and text item of every body, and of multi-line-=data=,
+        BOM and CRLF variants, is corrected. An independent oracle checks that
+        fragments concatenate to the content and that every copy and echo
+        equals it. Re-parsing the output yields the same frames and
+        correlation, exactly the committed items, unchanged lifecycle and
+        usage, and no failure or conflict. JSON output equals the input with
+        only the content spans replaced;
+      - =corrected_output_is_invariant_under_arbitrary_fragmentation=;
+      - =later_stage_failure_rolls_back_every_candidate=: two applied stages,
+        then each of seven failures under both policies on every fixture —
+        provider bytes or nothing of the item, a typed third-stage record,
+        retained stage digests, and no intermediate candidate ever released;
+      - =pending_transactions_expose_no_intermediate_candidate=: a stage held
+        pending mid-chain releases nothing of the item, and dropping the
+        future (cancellation) commits nothing;
+      - =stale_or_mismatched_proposals_are_rejected_with_typed_errors=;
+      - =pipeline_feeds_each_candidate_forward_and_runs_each_stage_once=;
+      - =modes_and_policies_decide_delivery= (14 mode and policy cases);
+      - =final_host_check_rolls_back_conflicting_or_unencodable_items=;
+      - =parallel_corrections_share_frames_without_mixing=.
+    - Evidence (native Windows x86-64):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 48 run, 48 passed, 0 skipped (14 unit, 34 integration; M2b adds 4 unit and 11 integration tests).
+      - Strict =cargo clippy --locked -p ah-active-proxy --tests --all-targets
+        --all-features --no-deps -- -D warnings= and =cargo fmt -p
+        ah-active-proxy --check= pass.
+      - The hook-exact =cargo clippy --locked --workspace --exclude
+        agent-client-protocol --tests --all-targets --all-features --no-deps --
+        -D warnings= passes on this tree (=agents= tip =b16cf989c= plus M2b).
+      - Author mutation sweep (cargo-mutants, nextest =single= profile,
+        =--fail-fast=, 300 s test deadline, 3 jobs in tree copies) over every
+        mutant of the new and changed code: =digest.rs=, =encoder.rs=,
+        =pipeline.rs=, =rewriter.rs=, =transaction.rs=, the new =sse.rs=
+        helpers (=block_lines=, =data_payload=, =replace_data=) and
+        =ReleaseGate::held=: 159 mutants, 130 caught, 1 missed, 1 timed out,
+        27 unviable (all =Default::default()= for types without =Default=).
+        - The miss, =sse.rs= =block_lines= "&& with ||" in the CRLF test, was
+          equivalent: inside a complete block, LF LF only ends it, and folding
+          the blank line into the previous terminator changes neither the
+          payload nor the rewritten bytes. The test was rewritten as
+          =raw[terminator..].starts_with(b"\r\n")=, which has no such
+          mutant; a re-run of every =block_lines= mutant catches all 28
+          viable ones (1 unviable).
+        - The timeout, =ItemDigest::as_bytes= returning =[0; 32]=, was a
+          build overrun on a loaded host (its log ends mid-compile); the
+          =block_lines= re-run caught it. In that re-run its =[1; 32]= sibling
+          (caught in the full sweep) timed out the same way, and a re-run of
+          it alone caught it. That last run ended with an environmental
+          =os error 1453= (insufficient quota) while cargo-mutants created a
+          spare tree copy, after both of its outcomes were recorded.
+        - Final: 0 missed, 0 timed out. Sources were SHA-256-identical to the
+          pre-run digests after every run. Logs:
+          =target/test-logs/active-proxy-mutations/m2b-author-*.log=.
+      - =ah lint=, =ah lint --check-tests= and =ah lint --status-gate= on
+        this file report no issues.
+
+*** Implementation Details — M2b independent review, 2026-10-02
+    - Verdict: deliverables 2 and 6 and the JSON/SSE scope of
+      =test_unchanged_item_uses_lossless_fast_path= hold and stay ticked /
+      passed; deliverable 5 correctly stays unticked. The review re-ran
+      every gate on the =agents= tip it landed on (author evidence above
+      predates the rebase, and its hook-exact workspace clippy predates the
+      last =sse.rs= change).
+    - Spec conformance. The =item/evaluate= result set, the engine decision
+      kinds, the mode table (=observe= always forwards the original;
+      =Ambiguous= and =InvalidUnrepairable= roll back and block only in
+      =enforce=; failures follow the failing stage's =passthrough= or
+      =block= policy), the feed-forward at-most-once stage order, the
+      single commit in =ResponseRewriter::settle= (=commit= is
+      =pub(crate)= and has no other caller), rollback by dropping the
+      transaction, and stage records kept after rollback all match
+      "Correction engine", "Rule composition", "One unambiguous repair",
+      "Modes and failure behavior" and "Capability and failure boundary".
+      The canonical digest encoding is prefix-free (fixed-width tags and
+      integers, presence-tagged and =u64=-length-prefixed strings) and
+      therefore injective; the key is caller-supplied (=DigestKey= has no
+      =Default=, and the only literal keys are in tests). Two corrections
+      to the note above: the JSON/SSE digest claim (now qualified in the
+      Digest bullet) and the M7 attribution of the blocked-item terminal
+      error (now an Outstanding Task).
+    - Real-client re-encoding check
+      (=tests/correction_client_accumulation.rs=, added by the review).
+      Every corrected stream and body of the corpus, with a multi-line
+      =data:= variant of every SSE body, whole and under random partitions,
+      with tool calls only and with every item corrected, is deserialized
+      through =async-openai= 0.29 (=CreateChatCompletionStreamResponse=,
+      =CreateChatCompletionResponse=, =ResponseEvent=, =Response=,
+      =CustomToolCallOutput=) and =anthropic-ai-sdk= 0.2 (=StreamEvent=,
+      =CreateMessageResponse=); Gemini chunks are read as JSON with an
+      independent text-run and =functionCall= accumulator (no Gemini SDK is
+      a dev-dependency). Concatenating every delta, the =""= ones included,
+      and reading every =*.done=, =output_item.done=, =content_part.done=,
+      =response.completed= and non-streaming copy yields exactly the
+      committed content for Chat, Responses (function and custom tool
+      calls, text), Anthropic (=partial_json= parses to the corrected
+      =input=, =text_delta=) and Gemini (=args= are JSON objects equal to the
+      correction). A control test runs the same oracle over the provider
+      bytes. =json_and_sse_forms_share_a_digest_only_for_identical_content=
+      pins the digest behaviour, and
+      =corrected_chat_call_whose_opening_delta_omits_arguments= covers Chat
+      servers that open a call without an =arguments= member.
+    - Finding (HIGH, open): Gemini CLI 0.50.0 (=GeminiChat=,
+      =isValidContent=) drops from its history every chunk that has an
+      empty non-thought =text= part, together with that chunk's other parts.
+      A corrected Gemini text run whose later fragment shares a chunk with a
+      =functionCall= is re-encoded as =[{"text": ""}, {"functionCall": …}]=,
+      so the call is executed but missing from the next request's history
+      (worldview convergence breaks). The other clients accumulate the =""=
+      fragments correctly. A fix (each later Gemini text part carries one
+      character, the first part the rest, and a run shorter than its parts
+      rolls back as =EncodeError::TooFewCharacters=) and its regression test
+      are on branch =ap-m2b-gemini-text-fix-20261002= for separate
+      verification; it is not landed here.
+    - Lower findings (open, not blocking): =settle= accepts an outcome for
+      an item already released by =release_unmodified= (or settled twice),
+      and a later commit would then re-encode only its later echo frames;
+      a no-op proposal is recorded as =StageResult::Unchanged=, so the audit
+      cannot tell it from an unchanged stage; =sse::replace_data= silently
+      drops payload lines beyond the block's =data= lines, which is safe
+      only because splices never add a line break (structured values are
+      minified, strings are JSON-escaped).
+    - Choices where the spec is silent. Minifying structured (=input=,
+      =args=) arguments changes no JSON value, member order, number
+      spelling or string byte, so no provider or client can observe it;
+      =JsonString= arguments keep their exact text. Creating no revision for
+      an identical or whitespace-only proposal follows "Determinism and
+      idempotence" and still records the stage.
+    - Mutation sample (cargo-mutants 27.1.0, =--in-place=, the Cargo beside
+      the active rustc, nextest =single= with =--fail-fast=, 300 s test
+      deadline as a hard failure, SHA-256-verified restoration): 40 of the
+      tool's own mutants across =digest.rs=, =encoder.rs=, =pipeline.rs=,
+      =rewriter.rs=, =transaction.rs=, the =sse.rs= helpers including
+      =block_lines=, and =ReleaseGate::held=: 40 caught, 0 missed, 0
+      timeout, 0 unviable. cargo-mutants generates no mutant inside
+      =CorrectionPlan::new=, so the review added 8 hand-written mutants
+      there and in =settle=, the stage loop, minification and splice
+      deduplication: 7 caught at once; the miss (choosing a first fragment
+      whose value is absent from its frame) is now caught by
+      =corrected_chat_call_whose_opening_delta_omits_arguments=. Logs:
+      =target/test-logs/active-proxy-mutations/m2b-review-*.log=.
+
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
       file-write, lifecycle and usage types.
@@ -9239,6 +9545,19 @@
     - =crates/ah-active-proxy/src/limits.rs= — =AssemblyLimits=,
       =JsonShapeMeter=.
     - =crates/ah-active-proxy/src/release.rs= — =ReleaseGate=.
+    - =crates/ah-active-proxy/src/pipeline.rs= — =CorrectionPlugin=,
+      =DecisionPipeline=, decision vocabulary and =ItemDecision=.
+    - =crates/ah-active-proxy/src/transaction.rs= — =ItemTransaction=,
+      candidate revisions, =Proposal= / =Replacement= and typed rejections.
+    - =crates/ah-active-proxy/src/digest.rs= — keyed =ItemDigest= and its
+      canonical encoding.
+    - =crates/ah-active-proxy/src/encoder.rs= — representation
+      classification and splice re-encoding.
+    - =crates/ah-active-proxy/src/rewriter.rs= — =ResponseRewriter=: the
+      single commit point, in-order release and the raw fast path.
+    - =crates/ah-active-proxy/tests/correction_pipeline.rs= — the M2b tests.
+    - =crates/ah-active-proxy/tests/correction_client_accumulation.rs= — the
+      M2b review's provider-SDK client-accumulation and digest checks.
     - =crates/ah-active-proxy/tests/logical_item_assembly.rs= — the M2
       verification tests and supporting regressions.
     - =crates/ah-active-proxy/tests/fixtures/= — wire fixtures and their
@@ -9251,17 +9570,28 @@
       =just test-active-proxy-m2-mutations= — the M2 mutation gate.
 
 *** Outstanding Tasks
-    - M2b: the =CorrectionPlugin= interface and host-owned decision pipeline
-      over =Arc<LogicalItem>=; provider-original / candidate revisions with
-      precondition digests; atomic item transactions; the re-encoder that
-      regenerates every =CarriedRepresentation= of a corrected item; the
-      lossless unchanged-item fast path over =ReleaseGate= and
-      =test_unchanged_item_uses_lossless_fast_path=.
     - M2c: HTTP/2 DATA-frame correlation and WebSocket-message frame sources
       (Codex Responses over WebSocket) feeding the same decoders; downstream
       disconnect and upstream cancellation propagated through
       =ItemAssembler::abort= into the item transaction; the HTTP/2 and
-      WebSocket halves of =test_logical_item_assembler_handles_arbitrary_fragmentation=.
+      WebSocket halves of =test_logical_item_assembler_handles_arbitrary_fragmentation=
+      and of =test_unchanged_item_uses_lossless_fast_path=. For
+      cancellation, drop (or race) the =DecisionPipeline::evaluate= future,
+      then =ResponseRewriter::release_unmodified= the item, or keep it
+      withheld on downstream disconnect, and add an =item/cancel= signal
+      to the stage request. Extend the raw fast path and the splice
+      re-encoder to WebSocket messages and HTTP/2 DATA re-chunking;
+      deliverable 5 can be ticked once both hold. M5 must recompute
+      =Content-Length= for a rewritten JSON body.
+    - M2b review finding: verify and land the Gemini text-fragment fix on
+      =ap-m2b-gemini-text-fix-20261002= (see "Implementation Details — M2b
+      independent review").
+    - A blocked item: =ResponseRewriter= withholds it and, by in-order
+      release, everything after it. Before any block-capable mode reaches
+      the proxy, the integrating milestone must turn
+      =Disposition::Blocked= into an adapter-qualified terminal or tool
+      error, or terminate the response with a recorded failure (spec "Modes
+      and failure behavior"); no milestone deliverable names this yet.
 
 ** M3: Proxy-Side ah-plugin-host Adoption and Isolation Conformance
    :PROPERTIES:
