@@ -15,6 +15,11 @@
 
 - Provide a **developer-illusion** environment on Windows: familiar drive letters, paths, tools, and configs should appear in their usual locations, while host caches remain immediately readable at the same paths.
 
+- **Isolate the branch from the host, and stay transparent to the software inside it** (§ 1.2).
+  The session never changes host state outside the carve-outs it declared, and the software
+  running in it should not be able to tell: an operation that would reach past that boundary is
+  carried out inside the branch or the session's private namespaces instead of being refused.
+
 - Maintain a **hardened posture** with **no publicly known escape path in the intended threat model** by layering a real Windows security boundary with brokered filesystem access, network filtering, and strict resource governance.
 
 - Default to a **dynamic read allow-list** for filesystem access (block-until-approved); provide a **static RO/overlay** mode for trusted or non-interactive sessions.
@@ -47,6 +52,42 @@ On the filesystem axis, for the avoidance of doubt:
 - **WinFsp is the Windows transport intended for end users.** It is scored highest for `--fs-snapshots auto` on Windows (`CLI-FS-Snapshot-Provider-Selection.md` § "Provider scoring"), it is the transport the installer requires (`Windows.Release.status.md`), and it is what `--fs-snapshots agentharborfs` resolves to on Windows. **It is therefore the transport whose per-operation cost matters commercially.**
 - **The interpose transport is not a second product path.** Its value is that the kernel serves file I/O on a forwarded handle, so it isolates `FsCore`'s cost from a transport's cost — which is the only way to know whether the WinFsp transport's overhead is an adapter problem or a core problem. It is also the parity/development vehicle tracked by `AgentHarborFS/Windows-Interpose-Parity.milestones.org`. It is _not_ recommended for production: the CLI's own help text says it "has materially higher per-syscall cost than WinFSP — prefer `agentharborfs-winfsp` on Windows" (`crates/ah-cli/src/tui.rs`).
 - **Neither is a fallback for the other.** Where these specs say the shim "falls back to the mounted volume (KBP)", that is a **per-file** decision _inside_ the interpose transport, for the single bounded case `AgentHarborFS-Core-Testing.md` T8 describes. It is not a transport-selection statement.
+
+### 1.2 Isolation without refusal (the transparency principle)
+
+Two requirements hold together, and neither may be traded for the other:
+
+1. **Isolation.** Nothing a sandboxed process does changes host state outside the carve-outs the
+   session declared (§ 5.2), and nothing it can name reaches a host object the policy denies.
+2. **Transparency.** Within that boundary the software sees an ordinary, working Windows system:
+   operations succeed with the semantics they have outside the sandbox, and the APIs that report
+   on them answer as they would there. This is the developer illusion of § 1 applied to every
+   operation, not only to paths and drive letters.
+
+The rule that follows: **when an operation would reach past the boundary, the sandbox virtualizes
+it — performs it against the branch or the session's private namespaces — rather than refusing
+it.**
+
+| Operation inside the session                                         | Virtualized as                                                                                                                                                                                   |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Create, write, rename or delete a file or directory in the workspace | A change in the branch (overlay), never in the host workspace.                                                                                                                                   |
+| Create a symbolic link, junction or mount point in the workspace     | A link stored in the branch. Following it resolves through the session's own view, and the resolved target is classified (§ 5.2) like any other path.                                            |
+| Define a drive-letter alias (`subst`, `DefineDosDevice`)             | An entry in the session's private device map (§ 5.8), owned by the session for its lifetime and visible only to the sandboxed process tree. Paths through it are resolved before classification. |
+| Create a link inside a writable host carve-out                       | Created on the host — the carve-out is host state by declaration — with every access through it classified by its resolved target.                                                               |
+
+**Refusal is the exception.** It is allowed only where virtualization is not possible, and then:
+
+- it fails closed, with the error the operating system itself returns for a denied operation;
+- it is recorded in § 2.1 as a known limitation, naming the mechanism that would lift it;
+- the work to lift it is tracked.
+
+Today's refusals that meet this bar: children the shim cannot load into (the architecture gate of
+§ 5.8, lifted by a shim for that architecture) and processes started on the session's behalf by an
+out-of-process broker (§ 2.1, where AppContainer mode is the boundary).
+
+Some boundary operations are still refused where this section calls for virtualization: see the
+interim note in § 5.11 and the plan in
+[Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org).
 
 ### Dual-mode architecture
 
@@ -776,6 +817,14 @@ host — proven to fail against a pre-fix shim.
 > recognises a **volume** by the launcher-published or in-process-resolved
 > identity of a drive it knows about. Two further aliasing mechanisms onto the
 > same volume were open until 2026-09-30, and are **closed** below.
+>
+> **Interim — conflicts with § 1.2.** The two closures below refuse _creating_ a drive-letter alias
+> and a boundary-crossing link. That keeps the host isolated but breaks transparency: a build step
+> that runs `subst` or `mklink` fails inside the sandbox and works outside it. The refusals stay as
+> the fail-closed behaviour until in-branch links and session-owned aliases replace them
+> ([Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)).
+> The _resolve_ halves are permanent: under § 1.2 they are what keeps a virtualized alias or link
+> classified by its real target.
 
 **A second drive letter aliasing the workspace volume (closed 2026-09-30).** A
 sandboxed process can create a _second_ drive letter that aliases the workspace

@@ -1,0 +1,176 @@
+#+TITLE: Windows Sandbox Transparency Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-10-02
+  :revision: 1
+  :current_milestone: M0 completed 2026-10-02 — the transparency principle is in the spec (Local-Sandboxing-on-Windows.md § 1.2).
+  :next_steps: M1 — confirm each gap on the latest =agents= and record it under =issues/= before any code changes.
+  :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement Local-Sandboxing-on-Windows.md § 1.2 ("Isolation without refusal") for symbolic links, junctions/mount points and drive-letter aliases, on both AgentHarborFS transports (interpose and WinFsp), and retire the interim refusals recorded in § 5.11.
+  :related_specs: [[file:../../specs/Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]] (§ 1.2, § 2.1, § 5.2, § 5.6, § 5.8, § 5.11), [[file:../../specs/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.md]], [[file:../../specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md][AgentHarborFS-WinFsp-Adapter.md]], [[file:../../specs/AgentHarborFS/Windows-FS-Hooks.md][Windows-FS-Hooks.md]]
+  :END:
+
+  *Where this starts.* Commit =b637d718f= (2026-09-30) closed two aliasing
+  gaps by refusing to create drive-letter aliases and boundary-crossing
+  links, and by resolving aliases and reparse points before classification.
+  The resolution half stays. The refusal half conflicts with § 1.2: a build
+  step that runs =subst= or =mklink= fails inside the sandbox and works
+  outside it.
+
+  *What was observed on =agents= @ =0e038e2c6= (2026-10-02), to be confirmed
+  and recorded in M1:*
+  - Links created inside the workspace barely work on the interpose
+    transport today: =FsCore::validate_symlink_target= rejects absolute
+    Windows targets, and =resolve_path_impl= does not follow a symlink in the
+    middle of a path.
+  - The WinFsp adapter (the transport that ships to end users) does not
+    implement reparse points, so links cannot be created there at all.
+  - A junction created inside the workspace may be stored as a real NTFS
+    reparse point in the backstore rather than as a branch node. If confirmed,
+    the daemon could follow it when it opens files under it. Inferred from
+    reading the code, not yet reproduced.
+
+  *Process.* Every milestone follows the issue process in
+  =metacraft-dev-guidelines/policies/recording-issues.md=: confirm on the
+  latest =agents=, ground the expectation in the spec, record it under
+  =issues/= and push, fix, then close the issue by deleting its file in the
+  fixing commit. Work lands on =agents= per the branching policy.
+
+* Milestones
+
+** M0: State the transparency principle in the spec
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - § 1 goal and § 1.2 "Isolation without refusal (the transparency
+      principle)" in =Local-Sandboxing-on-Windows.md=.
+    - Interim note in § 5.11 marking the refuse-on-create decisions as
+      conflicting with § 1.2, pointing here.
+
+*** Verification
+    - The spec's pre-commit checks (markdownlint, cspell, prettier) pass on
+      the changed file, and § 1.2 is linked from § 1 and § 5.11.
+
+** M1: Confirm and record the gaps
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - On the latest =agents=, reproduce each observation listed in the
+      Introduction, on both transports where it applies.
+    - One issue file per confirmed defect under =issues/=, each citing § 1.2
+      (and § 5.2 / § 5.11 where relevant) in its Expected section, pushed
+      before any fix starts. An observation that does not reproduce is noted
+      here instead.
+
+*** Verification
+    - Each issue's Evidence section names the command or test that produced
+      the observation.
+
+** M2: Links in the branch — FsCore
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - Symbolic links, junctions and mount points created in the workspace are
+      stored as link nodes in the branch, with absolute Windows targets
+      allowed. Nothing is ever materialized as a reparse point in the
+      backstore.
+    - Path resolution follows a link anywhere in a path through the session's
+      own view, and classifies the resolved target (§ 5.2) — workspace targets
+      reach the branch, blacklisted targets stay denied, other targets follow
+      their own class.
+    - The APIs that report on a link (reading its target, final-path queries)
+      answer as they would outside the sandbox.
+
+*** Verification
+    - FsCore unit tests for creation, mid-path resolution, relative and
+      absolute targets, junction vs. symlink semantics, and target
+      classification, each proven to fail on the pre-M2 code.
+
+** M3: Links in the branch — interpose shim
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - The shim's link-creation hooks route in-workspace links to the daemon
+      (M2) instead of refusing them.
+    - Links inside a writable host carve-out are created on the host, with
+      every access through them classified by the resolved target (the
+      existing resolve-at-classification code from =b637d718f=).
+    - The interim refusal for links is removed from the shim.
+
+*** Verification
+    - e2e tests in =crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs=:
+      =mklink /D=, =mklink /J= and =CreateSymbolicLinkW= work inside the
+      sandbox with the same results as outside; the host workspace and other
+      host paths are unchanged afterwards; blacklisted targets stay denied.
+      Proven to fail on the pre-M3 shim.
+
+** M4: Links in the branch — WinFsp transport
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - The WinFsp adapter implements reparse-point support (set, get, delete,
+      and resolution during path lookup) backed by the same FsCore link
+      nodes as M2. See the WinFsp =FSP_FILE_SYSTEM_INTERFACE= reparse-point
+      callbacks: https://winfsp.dev/doc/
+    - The same e2e scenarios as M3 pass on the WinFsp transport.
+
+*** Verification
+    - The M3 e2e scenarios run on both transports; proven to fail on the
+      pre-M4 adapter.
+
+** M5: Session-owned drive aliases
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - A drive-letter alias requested inside the sandbox becomes an entry in
+      the session's private device map (§ 5.8), owned by the session rather
+      than by the requesting process, kept for the session's lifetime, removed
+      at teardown, and never placed in the host's device map.
+    - Paths through the alias are resolved before classification (existing
+      code from =b637d718f=).
+    - Decision to record in the spec: the measurement-only safety-net-off
+      posture has no private device map, so aliases stay refused there and
+      are listed in § 2.1 as a limitation of that posture.
+    - The interim refusal for aliases is removed from the shim.
+
+*** Verification
+    - e2e: =subst= and =DefineDosDevice= work inside the sandbox, paths
+      through the alias behave like the real path, the host device map is
+      unchanged during and after the session, and the alias is gone after
+      teardown. Proven to fail on the pre-M5 shim.
+
+** M6: Retire the interim note and gate regressions
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - § 5.11's interim note and refuse-on-create text replaced by the final
+      behaviour; § 1.2's "still refused" paragraph removed.
+    - The research log records the change.
+
+*** Verification
+    - The full Windows AgentHarborFS e2e file passes on both transports.
+
+* Related work (tracked elsewhere)
+  - Foreign-architecture children are refused (§ 5.8 architecture gate)
+    until a shim for that architecture exists.
+  - Processes started by out-of-process brokers are refused (§ 2.1); the
+    boundary there is AppContainer mode.
