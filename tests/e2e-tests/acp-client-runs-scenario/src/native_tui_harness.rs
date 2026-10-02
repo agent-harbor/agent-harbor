@@ -2487,6 +2487,11 @@ impl NativeTuiHarness {
                     // anything, which is exactly how its "no session events"
                     // failure stayed undiagnosed.
                     | AgentType::OpenCode
+                    // Goose for the same reason, learned the same way: the live
+                    // Goose tests report whatever goose persisted ("The model
+                    // returned an empty response"), which says nothing about
+                    // what goose ASKED for or what the proxy answered.
+                    | AgentType::Goose
             )
         {
             std_cmd
@@ -2853,17 +2858,23 @@ impl NativeTuiHarness {
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
         }
-        // RA-Goose: silence the recorder's LD_PRELOAD command-trace shim logging so
+        // Goose: silence the recorder's LD_PRELOAD command-trace shim logging so
         // it does not flood goose's PTY paint with `Socket path configured` /
-        // `Shim Ready` / `self-reported` INFO lines. (`--no-monitoring` is NOT used
-        // for goose: verified first-hand that suppressing the shim injection entirely
-        // also suppresses goose's PTY capture — the recorder then writes a 64-byte
-        // header-only .ahr with no goose output. Keeping monitoring on but silencing
-        // the shim logging preserves capture while cleaning the paint.)
-        if matches!(self.agent_type, AgentType::Goose)
-            && self.use_recorder
-            && self.native_tui_auto_answer
-        {
+        // `Shim Ready` / `self-reported` INFO lines and `stackable-hooks`'
+        // `resolved <sym> -> 0x…` / `dispatch <sym> -> 0x…` pairs. (`--no-monitoring`
+        // is NOT used for goose: verified first-hand that suppressing the shim
+        // injection entirely also suppresses goose's PTY capture — the recorder then
+        // writes a 64-byte header-only .ahr with no goose output. Keeping monitoring
+        // on but silencing the shim logging preserves capture while cleaning the
+        // paint.)
+        //
+        // This used to be gated on `native_tui_auto_answer`, which made it an
+        // RA-Goose-only cleanup. The flood is a property of the RECORDER LAUNCH,
+        // not of auto-answer: with the composer gate reading goose's screen, the
+        // plain recorder path showed `stackable-hooks` lines interleaved into the
+        // banner and written straight over the `> Enter to send` placeholder, so
+        // readiness could never be observed and the gate timed out at 45 s.
+        if matches!(self.agent_type, AgentType::Goose) && self.use_recorder {
             env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));

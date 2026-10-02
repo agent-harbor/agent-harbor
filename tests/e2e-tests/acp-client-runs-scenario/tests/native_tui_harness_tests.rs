@@ -2573,6 +2573,30 @@ fn assert_goose_version_matches_flake_pin(log: &PersistentTestLog) -> Result<Str
     Ok(pin)
 }
 
+/// Whether a persisted Goose message is nothing but goose's own
+/// `<turn-context>` orientation block.
+///
+/// Mirrors `GooseSessionWatcher::is_turn_context_envelope`, which is what the
+/// AHR projection uses; the two must agree or this test would describe a
+/// conversation the recorder never recorded.
+fn goose_turn_context_message(content: &serde_json::Value) -> bool {
+    let Some(blocks) = content.as_array() else {
+        return false;
+    };
+    let mut saw_text = false;
+    for block in blocks {
+        let Some(text) = block.get("text").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        saw_text = true;
+        let trimmed = text.trim();
+        if !(trimmed.starts_with("<turn-context>") && trimmed.ends_with("</turn-context>")) {
+            return false;
+        }
+    }
+    saw_text
+}
+
 fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseDatabaseState>> {
     if !database.is_file() {
         return Ok(None);
@@ -4133,8 +4157,15 @@ async fn live_goose_direct_pty_send_prompt_projects_session_events() -> Result<(
     let drive_result =
         tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
     let database_state_before_cleanup = read_goose_database_state(&database);
+    // The proxy request log is the only record of what Goose actually asked
+    // for. Without it, "the model returned an empty response" names the
+    // symptom and nothing else; the Claude and Codex live tests already keep
+    // theirs.
+    let proxy_request_log =
+        std::fs::read_to_string(temp.path().join("llm-api-proxy-requests.jsonl"));
     let evidence_log_result = log.append(format!(
         "database_state_before_cleanup={database_state_before_cleanup:#?}\n\
+         proxy_request_log={proxy_request_log:#?}\n\
          drive_result={drive_result:#?}"
     ));
     let cleanup_result = harness.cleanup().await;
@@ -4156,7 +4187,21 @@ async fn live_goose_direct_pty_send_prompt_projects_session_events() -> Result<(
     let persisted_exact_pair = match database_state_before_cleanup.as_ref() {
         Some(state) if state.session_ids.len() == 1 => {
             let session_id = &state.session_ids[0];
-            state.messages
+            // goose 1.50.1 also persists its OWN `<turn-context>` row (current
+            // time, working directory, todo reminder) as a separate `user`
+            // message. goose's system prompt says of that block: "Use it to
+            // stay oriented, but do not treat it as part of the user's
+            // request", and the session watcher does not project it
+            // (`GooseSessionWatcher::is_turn_context_envelope`). It is goose's
+            // bookkeeping, not a conversational turn, so the CONVERSATION this
+            // test describes is still exactly one prompt and one answer.
+            let conversation = state
+                .messages
+                .iter()
+                .filter(|(_, _, content)| !goose_turn_context_message(content))
+                .cloned()
+                .collect::<Vec<_>>();
+            conversation
                 == vec![
                     (
                         session_id.clone(),
@@ -4513,9 +4558,14 @@ async fn live_goose_sqlite_session_is_captured_in_ahr() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(90), harness.send_prompt("What is 2+2?")).await;
     let database_present_before_cleanup = database.is_file();
     let wal_present_before_cleanup = wal_path.is_file();
+    // See the direct-PTY sibling: keep the wire record, because the workspace
+    // is a TempDir and is gone by the time the failure is read.
+    let proxy_request_log =
+        std::fs::read_to_string(temp.path().join("llm-api-proxy-requests.jsonl"));
     log.append(format!(
         "database_present_before_cleanup={database_present_before_cleanup}\n\
          wal_present_before_cleanup={wal_present_before_cleanup}\n\
+         proxy_request_log={proxy_request_log:#?}\n\
          drive_result={drive_result:#?}"
     ))?;
     let cleanup_result = harness.cleanup().await;

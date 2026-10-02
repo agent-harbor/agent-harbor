@@ -5035,6 +5035,17 @@ impl ScenarioSession {
             || normalized.contains("generate a short title")
                 && normalized.contains("describes the topic of the user")
                 && normalized.contains("reply with only the title")
+            // goose 1.50.1 titles the session from a request issued ahead of
+            // the real turn, on the same chat endpoint and with no tools. Its
+            // user message embeds the prompt verbatim between
+            // `---BEGIN USER MESSAGES---` markers, so `user_input_text_matches`
+            // (which matches with `contains`) hands it the scripted answer; the
+            // real turn then gets an empty response, and goose persists "The
+            // model returned an empty response. Please resend your message to
+            // continue." and retries. Verbatim from the 1.50.1 wire capture.
+            || normalized.contains("generate a short title")
+                && normalized.contains("for this conversation")
+                && normalized.contains("reply with only the title")
             || normalized.contains("generate a concise")
                 && normalized.contains("title")
                 && normalized.contains("return json")
@@ -11319,6 +11330,166 @@ timeline:
         assert!(
             !ScenarioSession::is_codex_task_title_request(&wrong_wrapper),
             "the instruction without either known wrapper is not evidence of self-titling"
+        );
+    }
+
+    /// goose 1.50.1's session-title instruction, verbatim from the wire capture
+    /// (`live-goose-direct-pty-send-prompt-projects-events-1577725-*.log`,
+    /// request `req-9ca76bb4`). Trimmed to the rule paragraph the classifier
+    /// reads; the examples that follow carry no signal.
+    const GOOSE_1_50_1_TITLE_SYSTEM: &str = concat!(
+        "Generate a short title (four words or less) for this conversation.\n\n",
+        "Title what the work is ABOUT, not the mechanical activity. Many conversations share ",
+        "the same workflow steps (creating a PR, setting up a worktree, drafting an email, ",
+        "summarizing a document); a good title carries the distinguishing subject instead — ",
+        "a ticket or issue ID, feature name, customer or company, person, document, event, or ",
+        "project.\n\nReply with only the title, nothing else. Do not show your reasoning.",
+    );
+
+    /// goose wraps the conversation it is titling in its own markers, the way
+    /// Claude wraps it in `<session>`.
+    const GOOSE_1_50_1_TITLE_USER: &str = concat!(
+        "---BEGIN HINTS (optional signals like the working folder; use them only when they ",
+        "match the subject of the messages)---\nworking folder: .tmp9R7CHe\n---END HINTS---\n\n",
+        "---BEGIN USER MESSAGES---\nWhat is 2+2?\n---END USER MESSAGES---\n\n",
+        "Generate a short title for the above messages.",
+    );
+
+    /// goose 1.50.1 opens every session with a title request on the SAME chat
+    /// endpoint as the real turn, with no tools and the user prompt embedded
+    /// verbatim between its `---BEGIN USER MESSAGES---` markers. Answering it
+    /// from the timeline consumed the only scripted turn; the real turn then
+    /// received an empty response, goose persisted "The model returned an empty
+    /// response. Please resend your message to continue." and retried four
+    /// times, and the session watcher projected that placeholder instead of the
+    /// scripted answer.
+    #[tokio::test]
+    async fn goose_1_50_1_session_title_preserves_first_scripted_response() {
+        let mut log = TestLog::new("goose_1_50_1_session_title_preserves_first_scripted_response");
+        let scenario = parse_scenario(
+            r#"
+name: goose_session_title
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2+2?'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The answer is 4.'
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Goose,
+            "1.50.1".to_string(),
+            None,
+        );
+
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "system", "content": GOOSE_1_50_1_TITLE_SYSTEM},
+                    {"role": "user", "content": GOOSE_1_50_1_TITLE_USER}
+                ],
+                "max_tokens": 16384,
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-goose-title".to_string(),
+            streaming: false,
+        };
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("the session-title call should receive a synthetic response");
+        let title_payload = serde_json::to_string(&title_response.payload).expect("serialize");
+        log.record("title_payload", &title_payload);
+        assert!(
+            title_payload.contains("Test session"),
+            "the title call must receive the synthetic title, got: {title_payload}"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "the title call must not consume scenario events"
+        );
+        assert!(!session.scenario_started);
+        assert_eq!(session.requests_served, 0);
+
+        // The real turn carries goose's `<turn-context>` envelope appended to
+        // the prompt inside the SAME user message; `contains` matching already
+        // handles that, and the scripted answer must still be there.
+        let turn_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a general-purpose AI agent called goose, created \
+                                    by AAIF (Agentic AI Foundation)."
+                    },
+                    {
+                        "role": "user",
+                        "content": "What is 2+2?\n<turn-context>\n\
+                                    <current-time>2026-10-02 07:05:00 +03:00</current-time>\n\
+                                    <working-directory>/workspace</working-directory>\n\
+                                    </turn-context>"
+                    }
+                ],
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-goose-turn".to_string(),
+            streaming: false,
+        };
+        let turn_response = session
+            .process_request(&turn_request, &scenario)
+            .await
+            .expect("the real turn should receive the scripted answer");
+        let turn_payload = serde_json::to_string(&turn_response.payload).expect("serialize");
+        log.record("turn_payload", &turn_payload);
+        assert!(
+            turn_payload.contains("The answer is 4."),
+            "the real turn must still receive the scripted answer, got: {turn_payload}"
+        );
+        assert!(session.scenario_started);
+    }
+
+    /// Each of the three literals is load-bearing, so a scenario that merely
+    /// talks about titles is not swallowed.
+    #[test]
+    fn goose_title_instruction_requires_all_three_literals() {
+        let classify = ScenarioSession::classify_utility_instruction_text;
+        assert_eq!(
+            classify(GOOSE_1_50_1_TITLE_SYSTEM),
+            Some(UtilityRequestKind::Title),
+            "the captured goose 1.50.1 title instruction must classify as a title"
+        );
+        assert_eq!(
+            classify(
+                &GOOSE_1_50_1_TITLE_SYSTEM.replace("Generate a short title", "Write a chapter")
+            ),
+            None,
+            "without the title verb this is not a titling instruction"
+        );
+        assert_eq!(
+            classify(&GOOSE_1_50_1_TITLE_SYSTEM.replace("for this conversation", "for this file")),
+            None,
+            "without `for this conversation` the agent is not titling ITSELF"
+        );
+        assert_eq!(
+            classify(
+                &GOOSE_1_50_1_TITLE_SYSTEM
+                    .replace("Reply with only the title", "Explain your choice")
+            ),
+            None,
+            "without the reply constraint this is a conversational request"
         );
     }
 
