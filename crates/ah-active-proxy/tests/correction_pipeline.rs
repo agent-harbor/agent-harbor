@@ -929,9 +929,9 @@ fn assert_reparses_to_decisions(body: &Body, run: &Run) -> TestResult {
 
 /// For a JSON body: the output is the input with exactly the corrected
 /// items' content value spans replaced — every complete copy by the
-/// content, the first streamed fragment (a Gemini text run inside a
-/// `streamGenerateContent` array) by the content and every later fragment by
-/// `""` — so every other byte is preserved.
+/// content, and the streamed fragments of a Gemini text run inside a
+/// `streamGenerateContent` array by one character each after a first
+/// fragment carrying the rest — so every other byte is preserved.
 fn assert_json_changes_confined(body: &Body, run: &Run) -> TestResult {
     let mut splices: Vec<(usize, usize, String)> = Vec::new();
     for decision in &run.decisions {
@@ -940,16 +940,33 @@ fn assert_json_changes_confined(body: &Body, run: &Run) -> TestResult {
         };
         let item = correction.corrected();
         let (content, value) = content_of(item);
-        let mut first_fragment = true;
+        // A Gemini text run spreads its content so no part is empty: each
+        // later part carries one character and the first part the rest.
+        let deltas = item
+            .representations
+            .iter()
+            .filter(|r| r.role == RepresentationRole::Delta)
+            .count();
+        let spread = item.format == WireFormat::GeminiGenerateContent && item.text().is_some();
+        let mut pieces: Vec<String> = if spread && deltas > 1 {
+            let chars: Vec<char> = content.chars().collect();
+            let head = chars.len() - (deltas - 1);
+            std::iter::once(chars[..head].iter().collect())
+                .chain(chars[head..].iter().map(|c| c.to_string()))
+                .collect()
+        } else {
+            std::iter::once(content.clone())
+                .chain(std::iter::repeat_n(String::new(), deltas))
+                .collect()
+        };
+        pieces.reverse();
         for repr in &item.representations {
             let last = repr.pointer.rsplit('/').next().unwrap_or_default();
             let text = match repr.role {
                 RepresentationRole::Start => continue,
-                RepresentationRole::Delta if first_fragment => {
-                    first_fragment = false;
-                    serde_json::to_string(&content)?
+                RepresentationRole::Delta => {
+                    serde_json::to_string(&pieces.pop().ok_or("more deltas than pieces")?)?
                 }
-                RepresentationRole::Delta => "\"\"".to_owned(),
                 _ if !CONTENT_FIELDS.contains(&last) => continue,
                 _ if value => content.clone(),
                 _ => serde_json::to_string(&content)?,

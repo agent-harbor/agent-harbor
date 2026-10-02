@@ -25,7 +25,12 @@
 //!   deltas, Responses `delta`, Anthropic `partial_json` and `text_delta`,
 //!   Gemini text parts) — the first fragment that is present in its frame
 //!   carries the whole corrected content and every later fragment becomes
-//!   `""`, so the fragments still concatenate to the content;
+//!   `""`, so the fragments still concatenate to the content. A Gemini text
+//!   run is the exception: Gemini CLI drops every chunk that has an empty
+//!   non-thought `text` part, together with that chunk's other parts (a
+//!   function call streamed beside the run's tail would vanish from its
+//!   history), so there each later part carries one character and the first
+//!   part the rest;
 //! * a **whole** copy (roles `Snapshot`, `Terminal`, `ContentDone` whose
 //!   pointer ends in a content field: Chat JSON `arguments` and `content`,
 //!   Responses `.done` events and `output_item.done` / `content_part.done`
@@ -45,7 +50,7 @@ use std::collections::HashMap;
 use crate::event::{FrameKind, FrameRecord};
 use crate::item::{
     ArgumentCarrier, FrameId, ItemBody, ItemRef, LogicalItem, RepresentationRole, TextChannel,
-    ToolInput,
+    ToolInput, WireFormat,
 };
 use crate::json_span;
 use crate::sse;
@@ -71,6 +76,16 @@ pub enum EncodeError {
     /// Anthropic `tool_use` that streamed no `input_json_delta`).
     #[error("no representation of the item can carry the corrected content")]
     NoContentCarrier,
+    /// A corrected Gemini text run has fewer characters than streamed
+    /// parts, so some part would be an empty `text` part, which Gemini CLI
+    /// rejects together with the rest of its chunk.
+    #[error("{fragments} streamed text parts cannot each carry part of {chars} characters")]
+    TooFewCharacters {
+        /// Streamed parts of the run.
+        fragments: usize,
+        /// Characters of the corrected text.
+        chars: usize,
+    },
 }
 
 /// How a representation carries the item's content.
@@ -104,8 +119,9 @@ pub(crate) struct CorrectionPlan {
     value: bool,
     /// Content field of an echoed item object.
     echo_field: &'static str,
-    /// The fragment that carries the whole content.
-    first_fragment: Option<(FrameId, String)>,
+    /// What each present fragment carries, by frame and pointer; a
+    /// fragment that is not listed carries `""`.
+    fragments: HashMap<(FrameId, String), String>,
 }
 
 impl CorrectionPlan {
@@ -134,7 +150,7 @@ impl CorrectionPlan {
                 },
             ),
         };
-        let mut first_fragment = None;
+        let mut present_fragments: Vec<(FrameId, String)> = Vec::new();
         let mut fragments = false;
         let mut wholes = false;
         for repr in &corrected.representations {
@@ -147,8 +163,9 @@ impl CorrectionPlan {
             match classify(repr.role, &repr.pointer) {
                 Some(Slot::Fragment) => {
                     fragments = true;
-                    if first_fragment.is_none() && present() {
-                        first_fragment = Some((repr.frame, repr.pointer.clone()));
+                    let key = (repr.frame, repr.pointer.clone());
+                    if !present_fragments.contains(&key) && present() {
+                        present_fragments.push(key);
                     }
                 }
                 Some(Slot::Whole) => {
@@ -163,16 +180,55 @@ impl CorrectionPlan {
                 Some(Slot::EchoField) | None => {}
             }
         }
-        if first_fragment.is_none() && (fragments || !wholes) {
+        if present_fragments.is_empty() && (fragments || !wholes) {
             return Err(EncodeError::NoContentCarrier);
         }
+        let spread = corrected.format == WireFormat::GeminiGenerateContent
+            && matches!(corrected.body, ItemBody::Text(_));
+        let fragments = split_fragments(&content, present_fragments, spread)?;
         Ok(Self {
             content,
             value,
             echo_field,
-            first_fragment,
+            fragments,
         })
     }
+}
+
+/// Assign the content to the present fragments, in stream order: all of it
+/// to the first, or, when `spread`, one character to each later fragment and
+/// the rest to the first, so that no fragment is empty.
+fn split_fragments(
+    content: &str,
+    present: Vec<(FrameId, String)>,
+    spread: bool,
+) -> Result<HashMap<(FrameId, String), String>, EncodeError> {
+    let mut pieces = HashMap::new();
+    let mut present = present.into_iter();
+    let Some(first) = present.next() else {
+        return Ok(pieces);
+    };
+    let rest: Vec<(FrameId, String)> = present.collect();
+    if !spread || rest.is_empty() {
+        pieces.insert(first, content.to_owned());
+        return Ok(pieces);
+    }
+    let chars = content.chars().count();
+    if chars <= rest.len() {
+        return Err(EncodeError::TooFewCharacters {
+            fragments: rest.len() + 1,
+            chars,
+        });
+    }
+    let split = content
+        .char_indices()
+        .nth(chars - rest.len())
+        .map_or(content.len(), |(index, _)| index);
+    pieces.insert(first, content[..split].to_owned());
+    for (key, piece) in rest.into_iter().zip(content[split..].chars()) {
+        pieces.insert(key, piece.to_string());
+    }
+    Ok(pieces)
 }
 
 /// The decoded JSON payload of a frame that can carry representations.
@@ -212,11 +268,8 @@ pub(crate) fn encode_frame(
     for (plan, slot, pointer) in slots {
         let (pointer, text) = match slot {
             Slot::Fragment => {
-                let first = plan
-                    .first_fragment
-                    .as_ref()
-                    .is_some_and(|(id, at)| *id == frame.id && at == pointer);
-                let fragment = if first { plan.content.as_str() } else { "" };
+                let fragment =
+                    plan.fragments.get(&(frame.id, pointer.to_owned())).map_or("", String::as_str);
                 (pointer.to_owned(), json_string(fragment))
             }
             Slot::Whole if plan.value => (pointer.to_owned(), plan.content.clone()),

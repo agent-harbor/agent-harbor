@@ -1237,3 +1237,141 @@ fn corrected_chat_call_whose_opening_delta_omits_arguments() {
         },
     );
 }
+
+/// Corrects only text items.
+struct TextCorrector;
+
+impl CorrectionPlugin for TextCorrector {
+    fn evaluate(&self, request: EvaluationRequest) -> PluginFuture<'_> {
+        let decision = match &*request.candidate.body {
+            ItemBody::Text(item) => StageDecision::Proposal(Proposal {
+                rule: rule(),
+                input_revision: request.candidate.revision,
+                precondition_digest: request.candidate.digest,
+                replacement: Replacement::Text {
+                    text: format!("{} (corrected)", item.text),
+                },
+            }),
+            ItemBody::ToolCall(_) => StageDecision::Unchanged,
+        };
+        Box::pin(async move { decision })
+    }
+}
+
+/// The model turn Gemini CLI (0.50.0, `GeminiChat.processStreamResponse`)
+/// records in its history: a chunk is kept only when its first candidate
+/// has parts, none of them empty, and no non-thought part whose `text` is
+/// `""` (`isValidContent`); the kept non-thought parts are concatenated and
+/// adjacent text parts merged. The function calls it executes are taken
+/// from every chunk, valid or not.
+fn gemini_cli_turn(chunks: &[Value]) -> (Vec<Value>, Vec<Value>) {
+    let mut history: Vec<Value> = Vec::new();
+    let mut executed = Vec::new();
+    for chunk in chunks {
+        let parts = chunk
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        executed.extend(parts.iter().filter_map(|p| p.get("functionCall").cloned()));
+        let valid = !parts.is_empty()
+            && parts.iter().all(|part| {
+                part.as_object().is_some_and(|o| !o.is_empty())
+                    && !(part.get("thought").and_then(Value::as_bool) != Some(true)
+                        && part.get("text").and_then(Value::as_str) == Some(""))
+            });
+        if !valid {
+            continue;
+        }
+        for part in parts {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let text = part.get("text").and_then(Value::as_str).map(str::to_owned);
+            match (history.last_mut(), text) {
+                (Some(last), Some(text)) if last.get("text").and_then(Value::as_str).is_some() => {
+                    let merged = format!("{}{text}", last["text"].as_str().unwrap_or_default());
+                    last["text"] = Value::String(merged);
+                }
+                _ => history.push(part),
+            }
+        }
+    }
+    (history, executed)
+}
+
+/// A corrected Gemini text run whose later fragment shares a chunk with a
+/// function call: Gemini CLI must still record that call in its history
+/// (otherwise its next request carries a `functionResponse` with no matching
+/// `functionCall`), and the recorded text must be the correction.
+#[test]
+fn corrected_gemini_text_keeps_colocated_parts_in_gemini_cli_history() {
+    run_logged(
+        "corrected_gemini_text_keeps_colocated_parts_in_gemini_cli_history",
+        |log| {
+            let stream = concat!(
+                "data: {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \"I'll list\"}],",
+                "\"role\": \"model\"},\"index\": 0}],\"modelVersion\": \"gemini-2.5-pro\",",
+                "\"responseId\": \"r-mixed\"}\r\n\r\n",
+                "data: {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \" the sources.\"},",
+                "{\"functionCall\": {\"name\": \"run_shell_command\",\"args\": {\"command\": \"ls\"}},",
+                "\"thoughtSignature\": \"c2lnbmF0dXJl\"}],\"role\": \"model\"},",
+                "\"finishReason\": \"STOP\",\"index\": 0}],\"usageMetadata\": ",
+                "{\"promptTokenCount\": 10,\"totalTokenCount\": 20},",
+                "\"modelVersion\": \"gemini-2.5-pro\",\"responseId\": \"r-mixed\"}\r\n\r\n",
+            );
+            let mixed = body(
+                "gemini_text_then_call_in_one_chunk.sse",
+                WireFormat::GeminiGenerateContent,
+                Transport::Sse,
+                stream.as_bytes(),
+            );
+            // Control: the provider-original stream keeps the call.
+            let (history, executed) = gemini_cli_turn(&gemini_chunks(&mixed, &mixed.input)?);
+            if executed.len() != 1 || !history.iter().any(|p| p.get("functionCall").is_some()) {
+                return Err(format!("control history {history:?}").into());
+            }
+            let pipeline = DecisionPipeline::new(
+                "review-gemini-text",
+                PipelineMode::Correct,
+                FallbackPolicy::Passthrough,
+                DigestKey::new([0x3c; 32]),
+                AssemblyLimits::default(),
+                vec![PipelineStage {
+                    plugin: Arc::new(TextCorrector),
+                    rules: vec![rule()],
+                    failure_policy: FallbackPolicy::Passthrough,
+                }],
+            );
+            let run = drive(&mixed, &[], &pipeline);
+            let corrected = run.decisions.iter().filter(|d| d.correction.is_some()).count();
+            writeln!(
+                log,
+                "{corrected} corrected; output:\n{}",
+                String::from_utf8_lossy(&run.output)
+            )?;
+            let (history, executed) = gemini_cli_turn(&gemini_chunks(&mixed, &run.output)?);
+            writeln!(log, "history: {history:?}\nexecuted: {executed:?}")?;
+            let calls: Vec<&Value> = history.iter().filter_map(|p| p.get("functionCall")).collect();
+            if calls.len() != executed.len() {
+                return Err(format!(
+                    "Gemini CLI executes {} call(s) but records {} in history: {history:?}",
+                    executed.len(),
+                    calls.len()
+                )
+                .into());
+            }
+            let text: String =
+                history.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
+            let want = if corrected == 1 {
+                "I'll list the sources. (corrected)"
+            } else {
+                "I'll list the sources."
+            };
+            if text != want {
+                return Err(format!("Gemini CLI history text {text:?}, delivered {want:?}").into());
+            }
+            Ok(())
+        },
+    );
+}
