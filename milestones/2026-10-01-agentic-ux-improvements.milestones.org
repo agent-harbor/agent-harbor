@@ -111,6 +111,21 @@
     so tests placed there run from the =webui/shared= package's own =test= script
     rather than =just webui-test-unit=. Confirm CI runs that workspace before
     relying on them as gates.
+  - *M1's detached spelling of =sessions.parent_session_ids= is not
+    test-reachable, and that is settled rather than outstanding.*
+    =SpawnParentage::Detached= encodes to =None=, and both the insert and the
+    update in =crates/ah-local-db/src/models.rs= bind
+    =record.parent_session_ids.as_deref().unwrap_or("[]")=, so =None= and
+    =Some("[]")= store the same bytes. Reverting a registrar to the hand-rolled
+    spelling leaves every =ah-rest-server= unit test green — which is both the
+    proof that moving those registrars onto =SpawnParentage::encode= is inert and
+    the reason no behavioural test can pin it. The =review_session.rs= source
+    guard does not transfer, either: in =handlers/tasks.rs=, =models.rs= and
+    =ah-cli/src/task.rs= the identifier =parent_session_ids= is also the API
+    contract's =Vec<String>= wire field, so a line-text rule either flags the
+    contract's own struct literals or misses the record's. The invariant is held
+    by =encode= being the only place the column's spelling exists, and by the
+    merge guard's test, which does fail on a regression.
 
 * Milestones
 
@@ -150,9 +165,14 @@
       compaction surface finds it and concludes one exists
 
 *** Verification
-    Catalog metadata: every entry carries =@tag fanout= and
+    Catalog metadata: every catalogued entry carries =@tag fanout= and
     =@spec specs/Task-Orchestration-SDK.md=; the Rust entries add
     =@tag ah-rest-server= or =@tag ah-cli= and the boundary entries =@tag e2e=.
+    The Python entry carries none, and that is a gap in the catalog rather than
+    in the entry: =cargo-test-catalog= parses Rust and TypeScript doc comments,
+    no Python test in the tree is tagged, and tagging one would introduce a
+    convention nothing reads. =python-libs/agent-harbor-sdk= is therefore
+    reachable by name and not by tag.
     Determinism: the =ah-lib= entries script the SDK seam the way
     =ah-lib/tests/milestone-review-isolation.test.ts= already does, and the
     boundary entries drive the real =ah= binary and the real daemon through the
@@ -198,6 +218,16 @@
       description: A real fan-out driven through the loop-modes harness leaves one parented row per exploring session in the daemon's own ledger, read from the daemon rather than from the loop's bookkeeping. Fails if parentage holds in the helper's unit tests and not end to end, which is the seam the higher layer exists to hold
       status: passing
       file: tests/e2e-tests/loop-modes/tests/fan_out_parentage.rs
+
+    - test_name: test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent
+      description: A status projection that carries no parentage leaves the parent the spawn recorded in place. Fails if the projection merge compares the column to the literal "[]" instead of asking the shared type, which stopped matching the moment Detached began writing no column and would have erased a recorded parent
+      status: passing
+      file: crates/ah-rest-server/src/models.rs
+
+    - test_name: test_a_prompt_prefix_is_sent_under_the_name_the_server_documents
+      description: The Python SDK sends promptPrefix, and the deprecated compaction_prompt keyword still works and still sends the new name. Fails if a language wrapper keeps the old wire spelling, which the server's serde alias hides from every response-level assertion
+      status: passing
+      file: python-libs/agent-harbor-sdk/tests/test_sdk.py
 
 ** M2: A caller can ask what its session spawned
    :PROPERTIES:

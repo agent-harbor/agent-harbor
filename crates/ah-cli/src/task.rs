@@ -21,7 +21,7 @@ use ah_domain_types::{
     AgentUiStyle, AutoAnswerCategory, OutputFormat,
 };
 use ah_fs_snapshots::PreparedWorkspace;
-use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
+use ah_local_db::{SessionRecord, SpawnParentage, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ManagerRequest, OutputConfig as RestOutputConfig,
@@ -1735,7 +1735,13 @@ impl TaskCreateArgs {
                 ended_at: None,
                 agent_config: Some(primary_agent_config),
                 runtime_config: Some(runtime_config),
-                parent_session_ids: None,
+                // `ah task`'s local launch is a spawn from outside any session,
+                // and this says so by construction rather than by a `None` a
+                // reader has to interpret. Value-identical to the `None` that
+                // was here — `Detached` encodes to no column — so this is the
+                // intent, not the behaviour: the column's spelling lives in
+                // `SpawnParentage` and no registrar restates it.
+                parent_session_ids: SpawnParentage::Detached.encode(),
                 continues_from: None,
                 forked_from_session_id: None,
                 forked_from_moment_id: None,

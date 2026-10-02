@@ -4370,6 +4370,77 @@ mod tests {
         Ok(())
     }
 
+    /// A session update that names no parent must not erase the parent the
+    /// spawn recorded.
+    ///
+    /// `InternalSession` carries parentage as a `Vec<String>`, and a projection
+    /// an executor writes while advancing a session's status does not know what
+    /// spawned it, so it names nothing. `update_session` therefore merges:
+    /// a record that names no parent keeps the parent the row already holds.
+    ///
+    /// The merge asks `ah_local_db::SpawnParentage` whether the incoming record
+    /// names a parent, and that is load-bearing rather than stylistic.
+    /// `SpawnParentage::Detached` writes NO column, so the guard this replaced
+    /// — comparing the column against the literal `"[]"` — stopped matching the
+    /// detached projection the moment the shared encoding landed, and silently
+    /// let that projection overwrite a recorded parent with nothing. The
+    /// erasure is invisible to every other assertion in this suite, which is
+    /// why it is pinned here.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("projection-must-not-erase-recorded-parentage")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let spawner = "the-session-that-spawned-this-one";
+
+        let session_id = store
+            .create_session(&test_request(Some(spawner.to_string())))
+            .await?
+            .pop()
+            .expect("session id");
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let spawned = db_store.get(&session_id).await?.expect("the spawned row");
+        log.record(format!(
+            "row after the spawn: {:?}",
+            spawned.parent_session_ids
+        ))?;
+        // The premise, asserted rather than assumed: without a recorded parent
+        // there is nothing for the merge to erase and the test would pass for
+        // the wrong reason.
+        assert_eq!(
+            ah_local_db::SpawnParentage::decode(spawned.parent_session_ids.as_deref()),
+            ah_local_db::SpawnParentage::of_spawner(spawner),
+            "the spawn must record its parent before the merge can be tested"
+        );
+
+        // What an executor sends when the session starts running: the session
+        // as it knows it, which is without the parentage it never carried.
+        let mut projection = store.get_session(&session_id).await?.expect("the cached session");
+        projection.session.parent_session_ids = Vec::new();
+        projection.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &projection).await?;
+
+        let merged = db_store.get(&session_id).await?.expect("the row after the update");
+        log.record(format!(
+            "row after the projection: {:?}",
+            merged.parent_session_ids
+        ))?;
+        assert_eq!(
+            ah_local_db::SpawnParentage::decode(merged.parent_session_ids.as_deref()),
+            ah_local_db::SpawnParentage::of_spawner(spawner),
+            "a projection that names no parent erased the parentage the spawn recorded"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn database_store_round_trips_filesystem_starting_point_selection_after_cold_reload()
     -> anyhow::Result<()> {

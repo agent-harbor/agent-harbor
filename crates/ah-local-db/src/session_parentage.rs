@@ -129,9 +129,15 @@ impl SpawnParentage {
 
     /// Record this parentage on a session row being written.
     ///
-    /// The one line every registrar calls, so no registrar spells the encoding
-    /// itself. `ah review`'s reviewer registration and the REST server's
-    /// durable session store both go through here.
+    /// The one line a registrar that fills its record in steps calls, so no
+    /// registrar spells the encoding itself: `ah review`'s reviewer
+    /// registration. A registrar that builds its record as a single struct
+    /// literal — the REST server's durable session store, its task-creation
+    /// anchor row, `ah task`'s local launch row, and `ah review`'s blank
+    /// record — names the column once and calls [`Self::encode`] in the field
+    /// instead. Two call shapes, one encoding, which is the whole point:
+    /// `encode` is where the column's spelling lives and nothing outside this
+    /// type knows it.
     pub fn record_on(&self, record: &mut SessionRecord) {
         record.parent_session_ids = self.encode();
     }

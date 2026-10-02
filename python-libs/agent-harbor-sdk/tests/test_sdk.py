@@ -51,6 +51,10 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
     etag = '"initial"'
     memory: dict[str, str] = {}
     requests: list[dict[str, object]] = []
+    # Recorded separately from `requests`, which cannot read the body: `_record`
+    # runs before the handler consumes the stream. What a wire-name test asserts
+    # on is the body, so the sub-session route keeps its own copies.
+    sub_session_bodies: list[dict[str, object]] = []
 
     def do_GET(self) -> None:
         self._record()
@@ -131,6 +135,7 @@ class FakeSdkHandler(BaseHTTPRequestHandler):
         self._record()
         if self.path == "/api/v1/tasks/task-1/sub-sessions":
             body = self._read_json()
+            self.sub_session_bodies.append(body)
             # A reviewer is the role this fake has no budget for, so the same
             # endpoint answers both the admitted and the refused case.
             if body["role"] == "reviewer":
@@ -212,6 +217,7 @@ class TaskOrchestrationSDKTests(SdkTestCase):
         FakeSdkHandler.etag = '"initial"'
         FakeSdkHandler.memory = {}
         FakeSdkHandler.requests = []
+        FakeSdkHandler.sub_session_bodies = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeSdkHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -295,6 +301,54 @@ class TaskOrchestrationSDKTests(SdkTestCase):
         with self.assertRaises(SdkError) as counted:
             sdk.request("/ask", method="POST", body={"prompt": "hi"})
         self.assertNotIsInstance(counted.exception, BudgetExhausted)
+
+    def test_a_prompt_prefix_is_sent_under_the_name_the_server_documents(self) -> None:
+        """The spawn request's prefix field goes out as ``promptPrefix``.
+
+        The field was renamed because ``compactionPrompt`` claimed a behaviour
+        the server does not have — its whole effect is a prefix and a blank
+        line. The server still accepts the old spelling through a serde alias,
+        which is exactly what makes this untestable by observing a response:
+        both names are admitted, so only the bytes on the wire say which one
+        this SDK sends. Hence the body assertion.
+
+        The deprecated keyword is pinned in the same test, because "the new name
+        is sent" and "the old caller still works" are one change and a revert of
+        either half must fail here.
+        """
+        sdk = TaskOrchestrationSDK(base_url=self.base_url, token="token", task_id="task-1")
+
+        sdk.spawn_session(
+            role="implementation",
+            prompt="implement M1",
+            prompt_prefix="here is what happened so far",
+        )
+
+        # The deprecated spelling is still accepted and means the same field,
+        # so an existing caller keeps working rather than failing on a kwarg.
+        with self.assertWarns(DeprecationWarning):
+            sdk.spawn_session(
+                role="implementation",
+                prompt="implement M1",
+                compaction_prompt="here is what happened so far",
+            )
+
+        self.log(json.dumps(FakeSdkHandler.sub_session_bodies, indent=2))
+        self.assertEqual(len(FakeSdkHandler.sub_session_bodies), 2)
+        for body in FakeSdkHandler.sub_session_bodies:
+            self.assertEqual(body["promptPrefix"], "here is what happened so far")
+            self.assertNotIn("compactionPrompt", body)
+
+        # Naming the same field twice with different text has no sensible
+        # reading, so it is refused rather than resolved by a precedence rule
+        # nobody would remember.
+        with self.assertRaises(TypeError):
+            sdk.spawn_session(
+                role="implementation",
+                prompt="implement M1",
+                prompt_prefix="new",
+                compaction_prompt="old",
+            )
 
 
 if __name__ == "__main__":
