@@ -38,18 +38,109 @@
 #
 # So `runs-on` is the label set the one existing tart-based workflow in this
 # repository uses — build-and-push-ah-base-images.yml, which runs packer/tart
-# macOS builds on [self-hosted, macOS, aarch64-darwin]. That runner is the only
-# one demonstrated to boot macOS guests. It additionally needs the Nix dev shell
-# (sshpass, just, python3, the Rust toolchain) and a free macOS guest slot.
+# macOS builds on [self-hosted, macOS, aarch64-darwin]. It additionally needs
+# the Nix dev shell (sshpass, just, python3, the Rust toolchain) and a free
+# macOS guest slot.
 #
-# THAT SECOND REQUIREMENT IS THIS DESIGN'S LOAD-BEARING RISK, and it is not yet
-# settled. The repository's OTHER macOS label set,
-# [self-hosted, nix-darwin, aarch64-darwin], is the one demonstrated to provide
-# the dev shell, and no workflow has ever needed both at once. If the tart
-# runner turns out not to carry the dev shell, this workflow cannot work as
-# written and the two label sets have to be reconciled by whoever owns the
-# runners. That is why the item is recorded as partial in the milestone and why
-# this workflow has never been executed.
+# ── The label-set risk this header used to record does not exist ───────────
+#
+# An earlier revision of this comment called "does the tart runner also carry
+# the dev shell?" the design's load-bearing risk, and said the two macOS label
+# sets would have to be reconciled by whoever owns the runners. Measured against
+# the live runner registry on 2026-10-02, that is wrong: THE TWO LABEL SETS ARE
+# THE SAME TWO RUNNERS.
+#
+#   * the only macOS runners registered for the `agent-harbor` org are
+#     m3-agent-harbor-001 and m3-agent-harbor-002, both on one host (`m3`), and
+#     both carry `self-hosted, macOS, ARM64, darwin, nix-darwin,
+#     aarch64-darwin`. So [self-hosted, macOS, aarch64-darwin] and
+#     [self-hosted, nix-darwin, aarch64-darwin] select the same pool, and the
+#     Nix dev shell is settled by the same observation: nix-ci.yml,
+#     backstore-macos.yml and release.yml already drive `setup-nix ... devshell:
+#     default` on those runners.
+#   * `runs-on` is therefore left exactly as it was. It is not wrong, and it is
+#     the only macOS label set a tart-driving workflow in this repository names,
+#     which is what check 16 of the M0.d suite
+#     (tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh)
+#     requires. Narrowing it to the nix-darwin set would select the identical
+#     runners today while breaking that corroboration, so it would buy nothing.
+#   * what IS missing is narrower, and now known exactly: tart is installed on
+#     that host — tart 2.30.0 at /run/current-system/sw/bin/tart, from its
+#     nix-darwin system closure — but the runner LaunchDaemon's PATH is an
+#     explicit list of store paths that does not include
+#     /run/current-system/sw/bin, so `command -v tart` fails INSIDE a job while
+#     succeeding in any login shell on the same machine. That is one infra
+#     change on the runner host (put tart, or that directory, on the runner's
+#     PATH), not a workflow change, which is why nothing here tries to work
+#     around it by extending PATH itself: a workflow that quietly reaches
+#     outside the runner's declared environment is how "it works on m3" becomes
+#     an undocumented host dependency.
+#   * build-and-push-ah-base-images.yml has never been executed either (zero
+#     runs), so its label set records intent, not a measurement. Treat "this
+#     runner boots macOS guests" as unproven until one run proves it.
+#
+# ── Why the live job is GATED, and why the gate cannot lie ────────────────
+#
+# Until that infra change lands, this workflow's live half cannot run — and the
+# first revision of it handled that by failing. The preflight below `exit 1`-ed
+# on a missing tart, so every Computer-Use PR that touched a path in the filter
+# got a red X from a job the header itself documented as never-executed and
+# pending somebody's confirmation. A workflow that contradicts itself like that
+# teaches people to ignore its result, which is the opposite of the reason it
+# was written.
+#
+# So the live job is now gated on the repository variable
+# AH_MACOS_EXECUTOR_RUNNER_READY, computed once by the `Live-suite gate` step of
+# the `definition` job and consumed as this job's `if:`. Unset or anything other
+# than `true`, the live job is SKIPPED — not failed. Four properties make that
+# honest rather than a way of hiding:
+#
+#   1. THE GATE IS NOT DERIVED FROM THE THING IT GATES. It reads a repository
+#      variable, which only somebody with repo admin can set and which no PR
+#      diff can influence. A gate computed by probing the host instead (`is
+#      tart here?`) would let a genuine defect — a broken tart, a recipe that
+#      stopped installing it — report itself as "cannot run". That failure mode
+#      is the whole reason this is a variable and not a capability probe.
+#   2. A FLAG THAT LIES IS A HARD ERROR. Reaching the preflight step at all
+#      means somebody asserted readiness, so a missing tart there is a FAILURE,
+#      with the same `::error::` and `exit 1` as before. The gate removes the
+#      red X from "nobody has confirmed a runner"; it does not remove it from
+#      "somebody said yes and was wrong".
+#   3. THE SKIP IS LOUD. The gate always runs, on the Linux fleet, before
+#      anything that can fail, and states its decision and its reason in a
+#      `::notice::` and in the run summary — including the exact commands to
+#      turn the live half on. The `live` job's NAME carries the same verdict
+#      (it is an expression over the gate's output), so the PR checks list reads
+#      "Live guest suites — NOT RUN (no confirmed runner)" rather than an
+#      unexplained grey Skipped. A suite that skips invisibly forever is how an
+#      unrunnable suite becomes an unnoticed one, which is the exact failure
+#      shape this milestone has spent its whole length removing.
+#   4. THE GATE IS AT JOB LEVEL, NOT STEP LEVEL. Skipping the suites with a
+#      step-level `if:` would leave the job GREEN while it measured nothing —
+#      the M0.d false-pass shape. A skipped job is reported as skipped.
+#
+# Alternatives considered and rejected:
+#
+#   * `continue-on-error: true` on the live job. gui-tests.yml:38 already does
+#      this and the result is actively confusing: the run reads green while the
+#      published check run still reads `failure`, so the PR shows both answers.
+#      It also masks a real failure once the runner works, which is the one
+#      thing this job exists to report.
+#   * a preflight that exits 0 with a `::notice::` instead of `::error::`. That
+#      is property 2 thrown away: the day tart disappears from a runner that
+#      had it, the suites stop running and CI stays green.
+#   * `workflow_dispatch`-only for the live job. Same end state as an
+#      indefinitely closed gate, but with no record of why and nothing to flip
+#      when the runner is ready — and it would have to be reverted, rather than
+#      a variable set, to turn the live half on.
+#
+# The bootstrap problem — nobody can honestly set the variable before one run
+# has proved the runner — is handled by the `force_live` dispatch input, which
+# runs the live job once with the gate closed. A forced run is held to exactly
+# the same hard preflight, so it is a measurement, not an exemption.
+#
+# M0.d item B stays `[-]` for the same reason it did before: the live half has
+# still never executed. The gate makes that legible instead of red.
 #
 # All three requirements ARE checked, and each fails loudly rather than
 # producing a mystery timeout — but in three different places, so do not read
@@ -115,6 +206,17 @@ on:
         description: 'Leave the guest running after the run (for debugging)'
         type: boolean
         default: false
+      # The bootstrap path for the gate (see the header). The live job is off
+      # until AH_MACOS_EXECUTOR_RUNNER_READY is `true`, and nobody can set that
+      # variable honestly before one run has proved the runner — so an operator
+      # forces exactly one run here, reads the result, and only then flips the
+      # variable. A forced run meets the SAME hard preflight: if the runner
+      # cannot host a guest it fails loudly, which is how readiness gets
+      # measured instead of assumed.
+      force_live:
+        description: 'Run the live job even though AH_MACOS_EXECUTOR_RUNNER_READY is not true (the one-time readiness probe)'
+        type: boolean
+        default: false
   pull_request:
     branches: [dev]
     paths:
@@ -131,7 +233,8 @@ on:
   # macOS guest slots for up to 180 minutes before anybody had checked that the
   # `[self-hosted, macOS, aarch64-darwin]` set also carries the Nix dev shell.
   # Restore it -- `schedule: - cron: '0 3 * * *'` -- as part of the same change
-  # that flips the `computer-use-macos-executor-ci` pointer away from `pending`,
+  # that sets AH_MACOS_EXECUTOR_RUNNER_READY and flips the
+  # `computer-use-macos-executor-ci` pointer away from `pending`,
   # so that the recipe keeps being measured during weeks when nobody touches it.
   # Until then the only entry points are the two human-initiated ones above.
 
@@ -154,8 +257,69 @@ jobs:
     name: Image definition (no guest)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
+    outputs:
+      live_enabled: ${{ steps.gate.outputs.live_enabled }}
+      live_name: ${{ steps.gate.outputs.live_name }}
 
     steps:
+      # FIRST, before the checkout and before anything that can fail: whatever
+      # else this run does, it states in the run summary whether the live half
+      # ran and why. See the header for why this is a repository variable and
+      # not a probe of the host, and why reaching the live job's preflight with
+      # the flag set is a hard error rather than another skip.
+      #
+      # This step must keep exiting 0 in both directions. It decides whether the
+      # live half runs; it is not itself a test of anything, and a gate that can
+      # fail would put back the red X it exists to remove.
+      - name: Live-suite gate
+        id: gate
+        env:
+          AH_RUNNER_READY: ${{ vars.AH_MACOS_EXECUTOR_RUNNER_READY }}
+          AH_FORCE_LIVE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_live }}
+        run: |
+          set -euo pipefail
+          ready="${AH_RUNNER_READY:-}"
+          forced="${AH_FORCE_LIVE:-false}"
+          if [[ "$ready" == "true" ]]; then
+            enabled=true
+            why="repository variable AH_MACOS_EXECUTOR_RUNNER_READY is 'true'"
+          elif [[ "$forced" == "true" ]]; then
+            enabled=true
+            why="forced by the workflow_dispatch force_live input (the one-time readiness probe)"
+          else
+            enabled=false
+            why="repository variable AH_MACOS_EXECUTOR_RUNNER_READY is ${ready:-unset}, so no runner has been confirmed to host a macOS guest"
+          fi
+          if [[ "$enabled" == "true" ]]; then
+            verdict="RUNS"
+            name="Live guest suites"
+          else
+            verdict="DID NOT RUN"
+            name="Live guest suites — NOT RUN (no confirmed runner)"
+          fi
+          echo "::notice title=Computer-Use live guest suites::$verdict — $why"
+          {
+            echo "### Live guest suites: $verdict"
+            echo ""
+            echo "- reason: $why"
+            echo "- the definition half of this workflow needs no guest and ran regardless."
+            if [[ "$enabled" != "true" ]]; then
+              echo "- this is a SKIP, not a pass: nothing about the live macOS executor suites"
+              echo "  was measured by this run, and Computer-Use M0.d item B stays \`[-]\` until"
+              echo "  one run measures them."
+              echo "- to measure readiness once, dispatch this workflow with \`force_live=true\`."
+              echo "  It will FAIL loudly if the runner cannot host a macOS guest — that failure"
+              echo "  is the measurement."
+              echo "- to run the live half on every matching PR afterwards:"
+              echo "  \`gh variable set AH_MACOS_EXECUTOR_RUNNER_READY --repo <owner>/<repo> --body true\`"
+              echo "- as of 2026-10-02 the one thing missing on the macOS runners is tart on the"
+              echo "  runner daemon's PATH; it is installed on the host but outside it. See the"
+              echo "  workflow header."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "live_enabled=$enabled" >>"$GITHUB_OUTPUT"
+          echo "live_name=$name" >>"$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v5
         with:
@@ -179,8 +343,16 @@ jobs:
   # The live half. Needs a self-hosted Apple-Silicon Mac with tart.
   # --------------------------------------------------------------------------
   live:
-    name: Live guest suites
+    # An expression, so the PR checks list carries the verdict instead of an
+    # unexplained grey "Skipped". It falls back to the plain name if the gate
+    # never produced one (a failed `definition` job), in which case this job is
+    # skipped by `needs` anyway.
+    name: ${{ needs.definition.outputs.live_name || 'Live guest suites' }}
     needs: definition
+    # The gate. Job level, deliberately: a step-level `if:` would leave this job
+    # GREEN while it measured nothing, which is the false-pass shape M0.d exists
+    # to avoid. Never `continue-on-error` — see the header.
+    if: ${{ needs.definition.outputs.live_enabled == 'true' }}
     runs-on: [self-hosted, macOS, aarch64-darwin]
     timeout-minutes: 180
 
@@ -188,6 +360,12 @@ jobs:
       # Every one of these is a failure mode that otherwise surfaces as a
       # 180-second "no IP address found" or as a suite silently skipping its
       # live half and reporting success.
+      #
+      # This step FAILS. It is not the gate and must never become one: reaching
+      # it means AH_MACOS_EXECUTOR_RUNNER_READY was 'true' or an operator passed
+      # force_live, i.e. somebody asserted this runner can host a macOS guest.
+      # If it cannot, that assertion is wrong and has to be visible — a
+      # readiness flag nobody can be wrong about loudly is worse than no flag.
       - name: Preflight — this runner can host a macOS guest
         run: |
           set -euo pipefail
@@ -196,10 +374,25 @@ jobs:
           [[ "$(uname -m)" == "arm64" ]] || problems+=("not Apple Silicon (tart and VZ macOS guests are arm64-only)")
           command -v tart >/dev/null 2>&1 || problems+=("tart is not on PATH")
           if [[ ${#problems[@]} -gt 0 ]]; then
-            printf '::error::this runner cannot host a macOS guest: %s\n' "${problems[*]}"
+            printf '::error::readiness was asserted for a runner that cannot host a macOS guest: %s\n' "${problems[*]}"
             echo "The live half needs a self-hosted Apple-Silicon Mac with tart — the same"
             echo "class of host build-and-push-ah-base-images.yml uses. GitHub-hosted macOS"
             echo "runners cannot do this: nested virtualization is unsupported there."
+            echo ""
+            echo "This is a hard failure, not a skip: the gate in the \`definition\` job"
+            echo "already skips this whole job when nobody has confirmed a runner, so getting"
+            echo "here means the confirmation was wrong. Clear"
+            echo "AH_MACOS_EXECUTOR_RUNNER_READY until the runner really is ready."
+            echo ""
+            echo "Before concluding the HOST cannot do this: tart may be installed and simply"
+            echo "not on the runner daemon's PATH. On the nix-darwin Macs it lives in"
+            echo "/run/current-system/sw/bin, which the runner LaunchDaemon's explicit PATH"
+            echo "does not include. Checking the usual locations:"
+            for candidate in /run/current-system/sw/bin/tart /opt/homebrew/bin/tart /usr/local/bin/tart; do
+              if [[ -x "$candidate" ]]; then
+                echo "  INSTALLED but not on this job's PATH: $candidate"
+              fi
+            done
             exit 1
           fi
           tart --version

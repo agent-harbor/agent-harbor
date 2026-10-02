@@ -77,13 +77,15 @@ builder="$recipe_dir/build-macos-executor-image.sh"
 # or silently falling back to the definition half - must.
 # computer-use-macos-managed-executor-image was measured at 21/0/0 before M0.d
 # grew the artifact and CI-wiring checks; its definition half then stood at 19
-# checks (a healthy live run of 29) and is 22 now - the three added are the ones
+# checks (a healthy live run of 29), went to 22 - the three added are the ones
 # that execute THIS script's first-console-login and clone-auth logic against a
-# stubbed guest - so a healthy live run is 32. Bump this row whenever the
-# definition half grows: it is a minimum, and a stale one only ever makes CI
-# more forgiving.
+# stubbed guest - and is 25 now, the three latest being the ones that hold the
+# workflow's live-suite gate honest (it may SKIP when no runner is confirmed; it
+# may not hide, and a readiness flag that turns out to be wrong must still fail
+# hard). So a healthy live run is 35. Bump this row whenever the definition half
+# grows: it is a minimum, and a stale one only ever makes CI more forgiving.
 default_suites=(
-  "computer-use-macos-managed-executor-image 32 0"
+  "computer-use-macos-managed-executor-image 35 0"
   "computer-use-macos-isolated-session-contract 17 0"
   "computer-use-macos-isolated-listings 26 0"
   "computer-use-macos-isolated-screenshot-recording 24 1"

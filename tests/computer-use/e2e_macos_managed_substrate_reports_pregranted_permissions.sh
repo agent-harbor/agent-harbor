@@ -1437,6 +1437,263 @@ else
     "$(tr '\n' ';' <<<"$clone_problems")"
 fi
 
+# --- 22-24. the live half's gate: it may skip, it may not hide --------------
+#
+# The live job cannot run until an infra owner puts tart on the macOS runners'
+# PATH (see the workflow header), and the first revision of this workflow handled
+# that by FAILING: the preflight exited 1 on a missing tart, so every PR that
+# touched a filtered path got a red X from a job the workflow itself documented
+# as never-executed. The live job is now SKIPPED instead, gated on the repository
+# variable AH_MACOS_EXECUTOR_RUNNER_READY.
+#
+# That trade is only safe while four properties hold, and all four are exactly
+# the kind of thing that rots silently, so they are asserted here rather than
+# described in a paragraph nobody re-reads:
+#
+#   * the gate is at JOB level. A step-level `if:` would leave the job green
+#     while it measured nothing -- the M0.d false-pass shape.
+#   * the gate reads a repository VARIABLE, not the host. A gate that probed for
+#     tart would let a real defect report itself as "cannot run".
+#   * nothing in the live job is `continue-on-error`. gui-tests.yml:38 shows what
+#     that produces: the run reads green while the published check run reads
+#     failure.
+#   * the preflight still FAILS. Reaching it means somebody asserted readiness,
+#     so a missing tart there is a wrong assertion, not a reason to skip. A
+#     readiness flag nobody can be caught lying about is worse than no flag.
+#
+# Check 22 reads the parsed YAML structurally -- `yaml.safe_load` has already
+# dropped every comment by the time it is asked anything, so unlike a needle
+# search none of this can be satisfied by the prose above explaining it.
+# Checks 23 and 24 do not look at the text at all: they lift the gate's and the
+# preflight's `run:` scripts out of the workflow and EXECUTE them against stubs,
+# which is the only way to assert "exits non-zero" rather than "contains the
+# characters exit 1".
+
+workflow="$repo_root/.github/workflows/computer-use-macos-executor.yml"
+
+gate_structure="$(py '
+import pathlib, sys
+import yaml
+
+doc = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text())
+problems = []
+jobs = doc.get("jobs") or {}
+live = jobs.get("live") or {}
+definition = jobs.get("definition") or {}
+
+gate = [s for s in (definition.get("steps") or []) if s.get("id") == "gate"]
+if len(gate) != 1:
+    problems.append("the definition job must hold exactly one step with id: gate (found %d)" % len(gate))
+elif "if" in gate[0]:
+    problems.append("the gate step must not be conditional: it is what states the verdict")
+
+outputs = definition.get("outputs") or {}
+for key in ("live_enabled", "live_name"):
+    value = str(outputs.get(key, ""))
+    if "steps.gate.outputs." + key not in value:
+        problems.append("definition must publish %s from the gate step, got %r" % (key, value))
+
+condition = str(live.get("if", ""))
+if "needs.definition.outputs.live_enabled" not in condition:
+    problems.append("the live job must be gated at JOB level on the gate output, got if=%r" % condition)
+if "== " not in condition or "true" not in condition:
+    problems.append("the live gate must compare against the exact string true, got if=%r" % condition)
+
+name = str(live.get("name", ""))
+if "needs.definition.outputs.live_name" not in name:
+    problems.append("the live job name must carry the gate verdict, or a skip is an unexplained grey check, got name=%r" % name)
+
+if "continue-on-error" in live:
+    problems.append("the live job must not use continue-on-error")
+for s in (live.get("steps") or []):
+    if "continue-on-error" in s:
+        problems.append("live step %r must not use continue-on-error" % s.get("name"))
+
+suites = [s for s in (live.get("steps") or []) if "computer-use-macos-executor-ci" in str(s.get("run", ""))]
+if len(suites) != 1:
+    problems.append("expected exactly one step running the suites, found %d" % len(suites))
+for s in suites:
+    if "if" in s:
+        problems.append("the suites step must not carry its own if: a step-level gate leaves the job green while measuring nothing")
+
+preflight = [s for s in (live.get("steps") or []) if str(s.get("name", "")).startswith("Preflight")]
+if len(preflight) != 1:
+    problems.append("expected exactly one preflight step in the live job, found %d" % len(preflight))
+elif "if" in preflight[0]:
+    problems.append("the preflight must not be conditional: it is the check that catches a wrong readiness flag")
+
+print("\n".join(problems))
+' "$workflow")" || gate_structure="UNREADABLE"
+
+if [[ ! -f "$workflow" ]]; then
+  ko "the live half is gated at job level on a flag no PR can set" "no workflow"
+elif [[ "$gate_structure" == "UNREADABLE" ]]; then
+  ko "the live half is gated at job level on a flag no PR can set" \
+    "the check could not read the workflow"
+elif [[ -z "$gate_structure" ]]; then
+  ok "the live half is gated at job level on a flag no PR can set" \
+    "AH_MACOS_EXECUTOR_RUNNER_READY, no continue-on-error, no step-level skip"
+else
+  ko "the live half is gated at job level on a flag no PR can set" \
+    "$(tr '\n' ';' <<<"$gate_structure")"
+fi
+
+# The gate's own behaviour, executed. A gate that silently answered "disabled"
+# for every input would satisfy check 22 completely, and the live half would
+# then never run again even once the runner works -- so both directions are
+# exercised, plus the near-miss value that must NOT open it and the forced
+# dispatch that must.
+gate_behaviour="$(py '
+import pathlib, shutil, subprocess, sys, tempfile
+import yaml
+
+bash = shutil.which("bash") or "/bin/bash"
+doc = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text())
+definition = (doc.get("jobs") or {}).get("definition") or {}
+gate = [s for s in (definition.get("steps") or []) if s.get("id") == "gate"]
+problems = []
+if len(gate) != 1:
+    print("no single gate step to execute")
+    sys.exit(0)
+script = gate[0].get("run") or ""
+
+cases = [
+    ("nothing set", {"AH_RUNNER_READY": "", "AH_FORCE_LIVE": "false"}, False),
+    ("the variable set to true", {"AH_RUNNER_READY": "true", "AH_FORCE_LIVE": "false"}, True),
+    ("a forced dispatch with the variable unset", {"AH_RUNNER_READY": "", "AH_FORCE_LIVE": "true"}, True),
+    ("a near-miss variable value", {"AH_RUNNER_READY": "yes", "AH_FORCE_LIVE": "false"}, False),
+]
+
+for label, env, expected in cases:
+    with tempfile.TemporaryDirectory() as tmp:
+        out = pathlib.Path(tmp) / "out"
+        summary = pathlib.Path(tmp) / "summary"
+        out.write_text("")
+        summary.write_text("")
+        full = dict(env)
+        full["PATH"] = "/usr/bin:/bin"
+        full["GITHUB_OUTPUT"] = str(out)
+        full["GITHUB_STEP_SUMMARY"] = str(summary)
+        done = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                              env=full, text=True, capture_output=True, timeout=30)
+        if done.returncode != 0:
+            problems.append("%s: the gate exited %d; it decides, it never fails [%s]"
+                            % (label, done.returncode, (done.stderr or done.stdout).strip()))
+            continue
+        values = {}
+        for line in out.read_text().splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                values[key] = value
+        enabled = values.get("live_enabled")
+        if enabled != ("true" if expected else "false"):
+            problems.append("%s: live_enabled=%r, expected %s" % (label, enabled, expected))
+        text = summary.read_text()
+        if not text.strip():
+            problems.append("%s: the gate wrote no run summary, so the verdict is invisible" % label)
+        if "::notice" not in done.stdout:
+            problems.append("%s: the gate emitted no ::notice:: with its verdict" % label)
+        name = values.get("live_name", "")
+        if expected:
+            if "NOT RUN" in name:
+                problems.append("%s: the job name still says NOT RUN" % label)
+        else:
+            if "NOT RUN" not in name:
+                problems.append("%s: the job name must say NOT RUN, got %r" % (label, name))
+            if "AH_MACOS_EXECUTOR_RUNNER_READY" not in text:
+                problems.append("%s: the summary does not name the variable that turns the live half on" % label)
+            if "force_live" not in text:
+                problems.append("%s: the summary does not name the one-time readiness probe" % label)
+            if "SKIP" not in text.upper():
+                problems.append("%s: the summary does not say this is a skip rather than a pass" % label)
+
+print("\n".join(problems))
+' "$workflow")" || gate_behaviour="UNREADABLE"
+
+if [[ "$gate_behaviour" == "UNREADABLE" ]]; then
+  ko "the gate opens for a confirmed runner and for one forced probe, and stays shut otherwise" \
+    "the check could not execute the gate"
+elif [[ -z "$gate_behaviour" ]]; then
+  ok "the gate opens for a confirmed runner and for one forced probe, and stays shut otherwise" \
+    "4 executed scenarios, both directions"
+else
+  ko "the gate opens for a confirmed runner and for one forced probe, and stays shut otherwise" \
+    "$(tr '\n' ';' <<<"$gate_behaviour")"
+fi
+
+# The preflight, executed against stub hosts. `uname` and `tart` are the only
+# external commands it runs, so PATH is the stub directory and nothing else.
+# The third scenario matters because the gate removing the red X for "nobody
+# confirmed a runner" must not also remove it for "the confirmation was wrong":
+# a preflight rewritten to echo ::notice:: and exit 0 would pass the first two
+# scenarios and lose the whole invariant.
+preflight_behaviour="$(py '
+import pathlib, shutil, subprocess, sys, tempfile
+import yaml
+
+# Resolved from the PARENT environment on purpose: the stubbed PATH below holds
+# nothing but uname and tart, which are the only external commands the preflight
+# runs, so `bash` itself has to be named absolutely.
+bash = shutil.which("bash") or "/bin/bash"
+doc = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text())
+live = (doc.get("jobs") or {}).get("live") or {}
+steps = [s for s in (live.get("steps") or []) if str(s.get("name", "")).startswith("Preflight")]
+if len(steps) != 1:
+    print("no single preflight step to execute")
+    sys.exit(0)
+script = steps[0].get("run") or ""
+problems = []
+
+def stub(directory, name, body):
+    path = pathlib.Path(directory) / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+cases = [
+    ("Apple Silicon macOS without tart", "Darwin", "arm64", False, False, "tart is not on PATH"),
+    ("Apple Silicon macOS with tart", "Darwin", "arm64", True, True, ""),
+    ("a Linux runner that does have tart", "Linux", "x86_64", True, False, "not macOS"),
+]
+
+for label, system, machine, have_tart, should_pass, needle in cases:
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = pathlib.Path(tmp) / "bin"
+        binaries.mkdir()
+        stub(binaries, "uname",
+             "case \"$1\" in\n  -s) echo " + system + " ;;\n  -m) echo " + machine
+             + " ;;\n  *) echo " + system + " ;;\nesac\n")
+        if have_tart:
+            stub(binaries, "tart", "echo tart-stub \"$@\"\n")
+        done = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                              env={"PATH": str(binaries)}, text=True,
+                              capture_output=True, timeout=30)
+        output = done.stdout + done.stderr
+        if should_pass and done.returncode != 0:
+            problems.append("%s: exited %d, expected success [%s]" % (label, done.returncode, output.strip()))
+        if not should_pass:
+            if done.returncode == 0:
+                problems.append("%s: exited 0 -- a wrong readiness flag must be a hard failure, never a skip" % label)
+            if "::error::" not in output:
+                problems.append("%s: no ::error:: annotation, so the failure is not legible in the UI" % label)
+            if "::notice" in output:
+                problems.append("%s: downgraded its complaint to a ::notice::" % label)
+            if needle and needle not in output:
+                problems.append("%s: output does not name the problem (%s) [%s]" % (label, needle, output.strip()))
+
+print("\n".join(problems))
+' "$workflow")" || preflight_behaviour="UNREADABLE"
+
+if [[ "$preflight_behaviour" == "UNREADABLE" ]]; then
+  ko "a runner that was declared ready and cannot host a guest fails hard" \
+    "the check could not execute the preflight"
+elif [[ -z "$preflight_behaviour" ]]; then
+  ok "a runner that was declared ready and cannot host a guest fails hard" \
+    "3 executed scenarios, stubbed hosts"
+else
+  ko "a runner that was declared ready and cannot host a guest fails hard" \
+    "$(tr '\n' ';' <<<"$preflight_behaviour")"
+fi
+
 # --- the live half ----------------------------------------------------------
 
 echo ""
