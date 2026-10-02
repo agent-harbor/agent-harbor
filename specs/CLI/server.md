@@ -826,10 +826,10 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
-### ah agent sandbox
+### ah sandbox
 
 ```text
-ah agent sandbox [OPTIONS] -- <CMD> [ARGS...]
+ah sandbox [OPTIONS] -- <CMD> [ARGS...]
 
 DESCRIPTION
   Launch a process inside the configured sandbox profile (Linux namespaces/seccomp; macOS Seatbelt). Useful for testing.
@@ -858,7 +858,7 @@ OPTIONS
 
 BEHAVIOR:
 
-The `ah agent sandbox` command provides a seamless workflow for launching a process (e.g. a shell) within a sandboxed environment with automatic filesystem snapshot management.
+The `ah sandbox` command provides a seamless workflow for launching a process (e.g. a shell) within a sandboxed environment with automatic filesystem snapshot management.
 
 **Filesystem Detection and Snapshot Strategy:**
 
@@ -915,7 +915,7 @@ Example:
 #   - overlay `~/.cargo` as session-discarded cache
 #   - carve out a persistent build-output dir on D:
 #   - deny access to a sensitive secrets dir even though it's under home
-ah agent sandbox \
+ah sandbox \
   --fs-snapshots agentharborfs \
   --overlay ~/.cargo \
   --mount-rw D:/persistent-build-out \
@@ -2045,7 +2045,7 @@ NOTES
 > `ah agent branch` is the interactive, **AgentHarborFS-specific** convenience that
 > _enters_ a branch shell by default and is tuned for hands-on local use. Both
 > create branches through the same resource-intent ledger, both honor the
-> `[branch]` lifecycle hooks, and both stack with `ah agent sandbox`.
+> `[branch]` lifecycle hooks, and both stack with `ah sandbox`.
 
 ```text
 ah agent branch [SUBCOMMAND] [OPTIONS]
@@ -2056,7 +2056,7 @@ DESCRIPTION
   opens an interactive fuzzy selector to choose and enter an existing branch.
 
   Branches provide isolated filesystem views (copy-on-write overlays) for
-  agent coding sessions. They are stackable with `ah agent sandbox` — enter
+  agent coding sessions. They are stackable with `ah sandbox` — enter
   a branch first, then launch a sandbox inside the branch shell for full
   process + filesystem isolation.
 
@@ -2118,7 +2118,7 @@ DESCRIPTION
   Enter an existing AgentHarborFS branch. If no branch ID or name is given, opens
   an interactive fuzzy selector. Spawns $SHELL by default, or the specified
   command. Sets the AH_BRANCH_ID environment variable in the spawned process
-  for integration with `ah agent sandbox`.
+  for integration with `ah sandbox`.
 
 ARGUMENTS
   BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
@@ -2197,7 +2197,7 @@ Exit codes:
 
 - 0 success; non-zero on deletion errors.
 
-#### Stacking with ah agent sandbox
+#### Stacking with ah sandbox
 
 Branches and sandboxes are designed to be stackable. The recommended workflow is:
 
@@ -2209,10 +2209,10 @@ Branches and sandboxes are designed to be stackable. The recommended workflow is
 
 2. Inside the branch shell, add process isolation:
    ```bash
-   ah agent sandbox -- bash
+   ah sandbox -- bash
    ```
 
-The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
+The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
 
 - Filesystem (AgentHarborFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.

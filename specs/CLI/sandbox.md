@@ -90,6 +90,38 @@ CLI flags > Environment variables > CLI config file > Repo-local config > Repo c
 - `--cpu-max "<QUOTA> <PERIOD>"`:
   CPU quota and period in microseconds (e.g., `"80000 100000"` for 80% of one CPU core).
 
+### Daemon Sandbox Jobs
+
+With `--via-daemon`, the local daemon is started if it is not already running.
+The command is launched as a **sandbox job**, its stdout and stderr are
+streamed to this terminal, and `ah sandbox` exits with the job's exit status.
+Ctrl-C destroys the job. Piped (non-terminal) stdin of up to 1 MiB and this
+process's environment are forwarded to the job. The daemon runs the job
+through the same sandbox launcher as the direct path, always in static mode
+with the escape hatch disabled.
+
+- `--via-daemon`:
+  Run as a sandbox job of the local daemon (auto-started). Environment: `AH_SANDBOX_VIA_DAEMON=1`.
+- `--detach`:
+  Like `--via-daemon`, but print the created sandbox job as JSON and return immediately.
+- `--ttl <SECONDS>`:
+  Job lifetime (`--via-daemon`/`--detach`); the job is destroyed when it elapses. Server default when omitted.
+- `--job-name <NAME>`:
+  Job name, unique among live jobs (`--via-daemon`/`--detach`).
+- `--label <KEY=VALUE>`:
+  Job label (`--via-daemon`/`--detach`; repeatable).
+
+With `--via-daemon`/`--detach`, the options that only make sense for an
+interactive in-process sandbox are **rejected with an error rather than
+ignored**: `--mode dynamic`, `--allow-vms`, `--seccomp`, `--debug`,
+`--mmap-exec-*`, `--mount-rw`, `--overlay`, `--blacklist`,
+`--agentharborfs-socket`, `--branch`.
+
+The lifecycle, TTL, cleanup and REST endpoints a job goes through are
+specified in [Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md);
+daemon discovery and on-demand start in
+[Auto-Daemonization](../Auto-Daemonization.md).
+
 ---
 
 ## Environment Variables
@@ -144,6 +176,18 @@ Attach to a designated AgentHarborFS branch with custom writable carve-outs:
 
 ```shell
 ah sandbox --branch br_01hz89k2 --mount-rw ./build_cache -- make release
+```
+
+Run the same command as a daemon sandbox job (auto-starts the daemon):
+
+```shell
+ah sandbox --via-daemon --allow-network yes -- curl https://example.com
+```
+
+Fire-and-forget job with a lifetime and labels; prints the job JSON:
+
+```shell
+ah sandbox --detach --ttl 3600 --job-name build-42 --label pool=ci -- make test
 ```
 
 ---
