@@ -59,6 +59,13 @@ use uuid::Uuid;
 /// [`assert_codex_responses_request`] expects two logical requests; 0.154.0
 /// keeps that shape.
 const VERIFIED_CODEX_VERSION: &str = "0.154.0";
+/// Kept equal to `goose-default` in `nix/agent-versions.nix` by
+/// [`assert_goose_version_matches_flake_pin`]. Every live-Goose assertion is
+/// written against this build first-hand: the `schema_version >= 8` floor on
+/// its SQLite store, the startup paint the composer gate reads
+/// (`NativeTuiHarness::goose_composer_ready_on_screen`), and the RA-Goose
+/// `goose run --interactive --text` launch.
+const VERIFIED_GOOSE_VERSION: &str = "1.50.1";
 // Gemini is the one agent whose dev-shell build is NOT pinned by
 // `nix/agent-versions.nix`: the Nix shell exposes `pkgs.gemini-cli` straight
 // from the pinned nixpkgs (see `reviewCodingAgents` in
@@ -2498,32 +2505,72 @@ fn agent_reported_version(binary: &Path, log: &PersistentTestLog) -> Result<Stri
 #[test]
 fn goose_on_path_matches_flake_pin() -> Result<()> {
     let log = PersistentTestLog::new("goose-on-path-matches-flake-pin")?;
-    let pin = unique_nix_agent_version_pin("goose-default", &log)?;
+    // The native-TUI entry point and the pin/constant agreement.
+    let pin = assert_goose_version_matches_flake_pin(&log)?;
+
+    // The second entry point: `goose-local`, which the ACP matrix prefers. A
+    // fix that pointed only one of them at the pin would leave the other
+    // driving nixpkgs' build.
+    let wrapper_path = AgentType::Goose
+        .resolve_binary()
+        .context("resolve the Goose binary the ACP matrix launches from PATH")?;
+    log.append(format!("resolved_path={}", wrapper_path.display()))?;
+    let reported = agent_reported_version(&wrapper_path, &log)?;
+    anyhow::ensure!(
+        reported == pin,
+        "the ACP-matrix Goose on PATH is {reported:?}, not the goose-default pin {pin:?} \
+         ({}); point it at goose-versions.${{agentVersions.goose-default}} in \
+         nix/package-sets/tools.nix; {}",
+        wrapper_path.display(),
+        log.failure_hint()
+    );
+    Ok(())
+}
+
+/// The Goose a live test actually drives must be the Goose this repo pins AND
+/// the one these assertions were written against. Returns that version.
+///
+/// Mirrors [`assert_codex_version_matches_flake_pin`], and closes the same two
+/// gaps for Goose:
+///
+/// - Comparing only the pin against [`VERIFIED_GOOSE_VERSION`] would prove the
+///   two repo-side constants agree and nothing about the binary on `PATH`.
+/// - Comparing only the binary against the pin would let a pin bump silently
+///   re-point every live Goose test at a build whose startup screen, SQLite
+///   schema and launch surface nobody has looked at.
+///
+/// Both halves matter here specifically because this repo spent the whole
+/// 1.44.0-1.50.1 window driving nixpkgs' 1.28.0 — out of the declared window
+/// entirely — with no live Goose test in a position to notice.
+fn assert_goose_version_matches_flake_pin(log: &PersistentTestLog) -> Result<String> {
+    let pin = unique_nix_agent_version_pin("goose-default", log)?;
+    log.append(format!(
+        "goose_pin={pin}\nverified_version={VERIFIED_GOOSE_VERSION}"
+    ))?;
+    anyhow::ensure!(
+        pin == VERIFIED_GOOSE_VERSION,
+        "live Goose assertion version drifted from the unique flake pin: {pin:?}; re-capture \
+         the startup screen and SQLite schema before moving VERIFIED_GOOSE_VERSION; {}",
+        log.failure_hint()
+    );
 
     let native = AgentType::Goose.native_tui_binary().context("Goose has a native TUI binary")?;
     let native_path = which::which(native)
         .with_context(|| format!("resolve native-TUI Goose binary {native:?} from PATH"))?;
-    let wrapper_path = AgentType::Goose
-        .resolve_binary()
-        .context("resolve the Goose binary the ACP matrix launches from PATH")?;
     log.append(format!(
-        "goose_pin={pin}\nnative_tui_binary={native}\nnative_tui_path={}\nresolved_path={}",
-        native_path.display(),
-        wrapper_path.display()
+        "native_tui_binary={native}\nnative_tui_path={}",
+        native_path.display()
     ))?;
-
-    for (role, binary) in [("native-TUI", &native_path), ("ACP-matrix", &wrapper_path)] {
-        let reported = agent_reported_version(binary, &log)?;
-        anyhow::ensure!(
-            reported == pin,
-            "the {role} Goose on PATH is {reported:?}, not the goose-default pin {pin:?} \
-             ({}); point it at goose-versions.${{agentVersions.goose-default}} in \
-             nix/package-sets/tools.nix; {}",
-            binary.display(),
-            log.failure_hint()
-        );
-    }
-    Ok(())
+    let reported = agent_reported_version(&native_path, log)?;
+    anyhow::ensure!(
+        reported == pin,
+        "the native-TUI Goose on PATH is {reported:?}, not the goose-default pin {pin:?} \
+         ({}); point it at goose-versions.${{agentVersions.goose-default}} in \
+         nix/package-sets/tools.nix; {}",
+        native_path.display(),
+        log.failure_hint()
+    );
+    Ok(pin)
 }
 
 fn read_goose_database_state(database: &std::path::Path) -> Result<Option<GooseDatabaseState>> {
@@ -4047,6 +4094,7 @@ async fn live_claude_current_session_is_captured_in_ahr() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn live_goose_direct_pty_send_prompt_projects_session_events() -> Result<()> {
     let log = PersistentTestLog::new("live-goose-direct-pty-send-prompt-projects-events")?;
+    assert_goose_version_matches_flake_pin(&log)?;
     let temp = TempDir::new().context("create isolated direct-PTY Goose workspace")?;
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
     let database = goose_sessions_db_path_under_path_root(&goose_isolated_path_root(temp.path()));
@@ -4431,6 +4479,7 @@ async fn live_copilot_events_jsonl_is_captured_in_ahr() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn live_goose_sqlite_session_is_captured_in_ahr() -> Result<()> {
     let log = PersistentTestLog::new("live-goose-sqlite-session-is-captured-in-ahr")?;
+    assert_goose_version_matches_flake_pin(&log)?;
     let temp = TempDir::new().context("create isolated live Goose workspace")?;
     let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
     let ahr_path = temp.path().join("goose-live.ahr");
