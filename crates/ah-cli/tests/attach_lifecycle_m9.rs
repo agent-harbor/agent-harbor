@@ -34,8 +34,21 @@ use attach_quic_harness::{
 const BACKLOG_MARKER: &str = "BACKLOG-MARKER";
 
 /// Read from an attach stream until `needle` appears or time runs out.
-async fn read_until(recv: &mut quinn::RecvStream, needle: &str, secs: u64) -> String {
-    let mut seen = Vec::new();
+///
+/// `leading` seeds the buffer with the session bytes that shared a read with
+/// the handshake answer: they ARE the front of the stream (usually the first
+/// backlog frame), and dropping them clips the replay whenever the executor's
+/// writes coalesce onto one datagram — which is exactly what a reattach's
+/// hot, immediately-available replay does. Production
+/// (`relay_terminal_ws_remote`) forwards `leading` first for the same reason.
+/// Pass an empty vec for follow-up reads on an already-seeded stream.
+async fn read_until(
+    recv: &mut quinn::RecvStream,
+    needle: &str,
+    secs: u64,
+    leading: Vec<u8>,
+) -> String {
+    let mut seen = leading;
     let mut buf = vec![0u8; 8192];
     let deadline = std::time::Instant::now() + Duration::from_secs(secs);
     while std::time::Instant::now() < deadline {
@@ -71,14 +84,17 @@ async fn e2e_attach_replays_backlog_then_live() -> Result<()> {
     let connection = client.connect(addr, SERVER_NAME)?.await?;
 
     let ah_connectivity::attach_client::AttachedStream {
-        mut send, mut recv, ..
+        mut send,
+        mut recv,
+        leading,
+        ..
     } = open_attach_stream(&connection, attach_request("m9-backlog", "rw"))
         .await?
         .map_err(|e| anyhow::anyhow!("refused: {e:?}"))?;
 
     // The backlog arrives without anyone asking: a terminal that attached to a
     // running session and saw nothing would look broken, not empty.
-    let painted = read_until(&mut recv, BACKLOG_MARKER, 15).await;
+    let painted = read_until(&mut recv, BACKLOG_MARKER, 15, leading).await;
     assert!(
         painted.contains(BACKLOG_MARKER),
         "attaching must replay what is already on screen; saw {painted:?}"
@@ -90,7 +106,7 @@ async fn e2e_attach_replays_backlog_then_live() -> Result<()> {
     )
     .await?;
     send.flush().await?;
-    let live = read_until(&mut recv, "LIVE-AFTER", 15).await;
+    let live = read_until(&mut recv, "LIVE-AFTER", 15, Vec::new()).await;
     assert!(
         live.contains("LIVE-AFTER"),
         "live output must follow the backlog; saw {live:?}"
@@ -121,7 +137,10 @@ async fn e2e_detach_does_not_disturb_the_session() -> Result<()> {
     // case that must not kill a session.
     {
         let ah_connectivity::attach_client::AttachedStream {
-            mut send, mut recv, ..
+            mut send,
+            mut recv,
+            leading,
+            ..
         } = open_attach_stream(&connection, attach_request("m9-detach", "rw"))
             .await?
             .map_err(|e| anyhow::anyhow!("refused: {e:?}"))?;
@@ -130,7 +149,7 @@ async fn e2e_detach_does_not_disturb_the_session() -> Result<()> {
         )
         .await?;
         send.flush().await?;
-        let seen = read_until(&mut recv, "BEFORE-DETACH", 15).await;
+        let seen = read_until(&mut recv, "BEFORE-DETACH", 15, leading).await;
         assert!(seen.contains("BEFORE-DETACH"), "saw {seen:?}");
     }
 
@@ -144,11 +163,14 @@ async fn e2e_detach_does_not_disturb_the_session() -> Result<()> {
 
     // Reattaching replays and resumes.
     let ah_connectivity::attach_client::AttachedStream {
-        mut send, mut recv, ..
+        mut send,
+        mut recv,
+        leading,
+        ..
     } = open_attach_stream(&connection, attach_request("m9-detach", "rw"))
         .await?
         .map_err(|e| anyhow::anyhow!("refused: {e:?}"))?;
-    let replayed = read_until(&mut recv, "BEFORE-DETACH", 15).await;
+    let replayed = read_until(&mut recv, "BEFORE-DETACH", 15, leading).await;
     assert!(
         replayed.contains("BEFORE-DETACH"),
         "reattaching must replay what happened while detached; saw {replayed:?}"
@@ -159,7 +181,7 @@ async fn e2e_detach_does_not_disturb_the_session() -> Result<()> {
     )
     .await?;
     send.flush().await?;
-    let resumed = read_until(&mut recv, "AFTER-REATTACH", 15).await;
+    let resumed = read_until(&mut recv, "AFTER-REATTACH", 15, Vec::new()).await;
     assert!(
         resumed.contains("AFTER-REATTACH"),
         "and resume live; saw {resumed:?}"
@@ -189,6 +211,7 @@ async fn e2e_two_attachments_fan_out_and_interleave() -> Result<()> {
     let ah_connectivity::attach_client::AttachedStream {
         send: mut send_a,
         recv: mut recv_a,
+        leading: leading_a,
         ..
     } = open_attach_stream(&connection, attach_request("m9-fanout", "rw"))
         .await?
@@ -196,6 +219,7 @@ async fn e2e_two_attachments_fan_out_and_interleave() -> Result<()> {
     let ah_connectivity::attach_client::AttachedStream {
         send: mut send_b,
         recv: mut recv_b,
+        leading: leading_b,
         ..
     } = open_attach_stream(&connection, attach_request("m9-fanout", "rw"))
         .await?
@@ -207,8 +231,8 @@ async fn e2e_two_attachments_fan_out_and_interleave() -> Result<()> {
         .write_all(&FollowerToServer::Keystrokes(b"FROM-A\r".to_vec()).to_length_prefixed_bytes())
         .await?;
     send_a.flush().await?;
-    let seen_a = read_until(&mut recv_a, "FROM-A", 15).await;
-    let seen_b = read_until(&mut recv_b, "FROM-A", 15).await;
+    let seen_a = read_until(&mut recv_a, "FROM-A", 15, leading_a).await;
+    let seen_b = read_until(&mut recv_b, "FROM-A", 15, leading_b).await;
     assert!(
         seen_a.contains("FROM-A"),
         "the typist sees their own input; saw {seen_a:?}"
@@ -224,8 +248,8 @@ async fn e2e_two_attachments_fan_out_and_interleave() -> Result<()> {
         .write_all(&FollowerToServer::Keystrokes(b"FROM-B\r".to_vec()).to_length_prefixed_bytes())
         .await?;
     send_b.flush().await?;
-    let seen_b = read_until(&mut recv_b, "FROM-B", 15).await;
-    let seen_a = read_until(&mut recv_a, "FROM-B", 15).await;
+    let seen_b = read_until(&mut recv_b, "FROM-B", 15, Vec::new()).await;
+    let seen_a = read_until(&mut recv_a, "FROM-B", 15, Vec::new()).await;
     assert!(seen_b.contains("FROM-B"), "saw {seen_b:?}");
     assert!(
         seen_a.contains("FROM-B"),

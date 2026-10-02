@@ -1139,10 +1139,17 @@ check-cross-tree-generated-artifacts:
     # same normalization the committed copy went through. Without this the job
     # would report drift for a reformatting difference, which is the failure
     # mode that gets a check disabled.
-    yarn prettier --write \
+    # yarn reports its own errors on stdout, so a failure must print what it
+    # captured; silencing stdout made a missing `yarn install` fail with no
+    # message at all.
+    if ! prettier_out="$(yarn prettier --write \
       js-libs/embed-protocol/src/generated/redteam-catalog.ts \
       js-libs/embed-protocol/src/generated/manifest-vectors.ts \
-      js-libs/embed-protocol/src/generated/manifest-fold-table.ts >/dev/null
+      js-libs/embed-protocol/src/generated/manifest-fold-table.ts 2>&1)"; then
+      echo "$prettier_out" >&2
+      echo "ERROR: prettier could not normalize the re-rendered .ts copies (run \`yarn install\` first)." >&2
+      exit 1
+    fi
     status=0
     for copy in "${copies[@]}"; do
       if ! cmp -s "$copy" "$snapshot/$(echo "$copy" | tr '/' '_')"; then
@@ -1869,6 +1876,28 @@ record-agent-archive tool version:
         --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
         --out "{{root-dir}}/agent-requests" \
         --agent "{{tool}}" --version "{{version}}"
+
+# Multi-Version-Agent-Compatibility M5: CAPTURE the recorded request bodies a
+# `record-agent-archive` replay needs, by driving the real per-version agent
+# binaries through the session_file_ahr_agreement harness against the mock LLM
+# backend. No provider credentials: the agent talks to the mock, which is what
+# makes this reproducible for every agent the harness supports (opencode,
+# goose, gemini, qwen, copilot, amp, grok).
+#
+# With no versions, captures every in-window version the Nix matrix builds for
+# this platform, then runs the change-point projection over the whole window.
+#
+# Routed through run-test-suite.sh — NOT bare cargo. The capture runs the full
+# agreement suite per version, so it needs the per-worktree tmux socket and the
+# cgroup cap exactly as much as any other test run; the script refuses to start
+# otherwise. The wrapper also makes the capture mark itself
+# (AH_AGENT_ARCHIVE_CAPTURE), which is what roots the agent workspace outside
+# $HOME so the recording cannot pick up personal instruction files — see
+# docs/contributors/recording-agent-archives.md.
+[doc('Capture recorded request bodies for an agent: just capture-agent-archive <agent> [version...]')]
+capture-agent-archive agent *versions: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" \
+        "{{root-dir}}/scripts/capture-agent-archives.sh" {{agent}} {{versions}}
 
 # ── Windows Sandbox Test Targets ──────────────────────────────────────
 # These targets exercise the Windows sandbox stack specifically.
@@ -5450,24 +5479,24 @@ start-rest-server-test:
 dev-services-start:
     @echo "Setting up PostgreSQL development environment..."
     @source ./scripts/dev-postgres-setup.sh && \
-        process-compose -f process-compose.dev.yaml up -d
+        process-compose -f process-compose.dev.yaml up -D -U
     @echo "Development services started. Use 'just dev-services-logs' to view logs."
 
 # Stop PostgreSQL and other development services
 dev-services-stop:
     @source ./scripts/dev-postgres-setup.sh && \
-        process-compose -f process-compose.dev.yaml down
+        process-compose down -U
     @echo "Development services stopped."
 
 # View development services logs
 dev-services-logs:
     @source ./scripts/dev-postgres-setup.sh && \
-        process-compose -f process-compose.dev.yaml logs -f
+        process-compose process logs -U -N default -f
 
 # Show development services status
 dev-services-status:
     @source ./scripts/dev-postgres-setup.sh && \
-        process-compose -f process-compose.dev.yaml ps
+        process-compose list -U
 
 # Print the PostgreSQL connection URL for this worktree
 dev-postgres-url:
@@ -5589,7 +5618,7 @@ identity-services-start:
     @echo "Setting up identity services development environment..."
     @source ./scripts/dev-identity-setup.sh && \
         echo "export PATH=\"$PATH\"" > "$AH_IDENTITY_DATA/.nix-path" && \
-        process-compose -f process-compose.identity.yaml up -d --tui=false
+        process-compose -f process-compose.identity.yaml up -D -U
     @echo ""
     @echo "Identity services started. Use 'just identity-services-logs' to view logs."
     @echo "To run Vault PKI tests: AH_VAULT_TESTS=1 just test-rust-single test_vault_provider_issues_cert"
@@ -5597,18 +5626,18 @@ identity-services-start:
 # Stop Vault and SPIRE identity services
 identity-services-stop:
     @source ./scripts/dev-identity-setup.sh && \
-        process-compose -f process-compose.identity.yaml down
+        process-compose down -U
     @echo "Identity services stopped."
 
 # View identity services logs
 identity-services-logs:
     @source ./scripts/dev-identity-setup.sh && \
-        process-compose -f process-compose.identity.yaml logs -f
+        process-compose process logs -U -N default -f
 
 # Show identity services status
 identity-services-status:
     @source ./scripts/dev-identity-setup.sh && \
-        process-compose -f process-compose.identity.yaml ps
+        process-compose list -U
 
 # Print Vault connection information for this worktree
 identity-vault-info:

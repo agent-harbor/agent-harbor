@@ -406,6 +406,12 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     "ah session audit",
     // Running a process inside an existing session.
     "ah session run",
+    // Vault credential write path, specified in specs/CLI/credentials.md
+    // but not implemented.
+    "ah credentials set",
+    // Federated cross-executor session search, specified in
+    // specs/CLI/session.md but not implemented.
+    "ah session search",
 ];
 
 /// Every command the CLI specs give a heading to must exist.

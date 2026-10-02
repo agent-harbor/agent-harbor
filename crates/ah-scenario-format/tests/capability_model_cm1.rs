@@ -119,7 +119,10 @@ fn test_capability_model_keys_on_agent_version_mode() {
 fn test_question_classify_preserved_over_mode_axis() {
     let versions: &[Option<&str>] = &[
         None,
-        Some("2.1.77"),
+        // An in-window Claude CLI release with no archive of its own: it only
+        // resolves through the change-point rule, so this row would go silently
+        // vacuous if that regressed.
+        Some("2.1.272"),
         Some("v0.16.1-acp"),
         Some("1.2.27"),
         Some("1.14.35"),

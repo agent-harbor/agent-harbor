@@ -18,7 +18,7 @@ on:
       - 'platform/**'
       - '.github/workflows/webui-tests.yml'
   pull_request:
-    branches-ignore: [agents]
+    branches: [dev, stable]
     paths:
       - 'webui/**'
       - 'platform'

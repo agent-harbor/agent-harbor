@@ -3760,11 +3760,7 @@ export interface CreateCredentialRequest {
  * Wire form is kebab-case (mirrors the Rust `RefreshUrgency` serde). Ordered
  * least → most urgent.
  */
-export type RefreshUrgency =
-  | 'none'
-  | 'rotation-due'
-  | 'expiry-re-login'
-  | 'reactive-invalidation';
+export type RefreshUrgency = 'none' | 'rotation-due' | 'expiry-re-login' | 'reactive-invalidation';
 
 /**
  * The M1 credential-kind taxonomy tag (kebab-case, mirrors Rust `CredentialKind`).

@@ -1,16 +1,16 @@
 # A command run from a second checkout cannot reach a running snapshots daemon, and demands sudo instead
 
-|             |                                                    |
-| ----------- | -------------------------------------------------- |
-| Status      | open                                               |
-| Recorded    | 2026-09-28                                         |
-| Observed in | agent-harbor @ 80cfc7fcde |
+|             |                                                                           |
+| ----------- | ------------------------------------------------------------------------- |
+| Status      | open                                                                      |
+| Recorded    | 2026-09-28                                                                |
+| Observed in | agent-harbor @ 80cfc7fcde                                                 |
 | Area        | `crates/ah-domain-types/src/workspace.rs` — daemon socket path resolution |
 
 ## Observed
 
 With a privileged daemon already running and serving the exact dataset required,
-`ah review --working-copy cow-overlay --fs-snapshots zfs` run from a *second* checkout
+`ah review --working-copy cow-overlay --fs-snapshots zfs` run from a _second_ checkout
 of the same repository failed:
 
 ```
@@ -24,7 +24,7 @@ Caused by:
 
 The daemon was running, as root, with `--allowed-zfs-dataset rpool/AH_test_zfs/test_dataset`
 — the dataset the second checkout lives on. The command could not see it because the
-socket path is derived from the *workspace* identity: the running daemon listened on
+socket path is derived from the _workspace_ identity: the running daemon listened on
 `/run/user/1000/agentharborfsd/agent-harbor-ab4a74fc/…`, keyed to the first checkout,
 while the command computed a different `{dirname}-{hash}` and found nothing there.
 
@@ -45,7 +45,7 @@ The per-workspace socket is deliberate, and the reason is good.
 > worktree's daemon instance by inserting a workspace identifier into socket and mount
 > paths
 
-That rationale covers a worktree carrying *modifications to the daemon*. It does not
+That rationale covers a worktree carrying _modifications to the daemon_. It does not
 cover the ordinary case observed here: a second checkout at the **same commit**, wanting
 the daemon that is already running and already authorised for its dataset. For that
 case the isolation has no cross-contamination to prevent, and its cost is a hard

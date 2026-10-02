@@ -1589,6 +1589,28 @@ def run_custom_script(
             if show_output:
                 sys.stdout.write(stdout_text)
                 sys.stderr.write(stderr_text)
+            # Show error details and persist logs for failed runs (even
+            # without --show-output), mirroring the AH sandbox branch
+            # below: without this, a failed vanilla cell leaves no
+            # diagnostics behind (its worktree is removed on cleanup).
+            if result.returncode != 0 and not show_output:
+                err_lines = [l for l in stderr_text.splitlines()
+                             if "error" in l.lower() or "fail" in l.lower()]
+                if err_lines:
+                    import re
+                    ansi = re.compile(r'\x1b\[[0-9;]*m')
+                    for line in err_lines[-3:]:
+                        print(f"      {ansi.sub('', line).strip()}", file=sys.stderr)
+                try:
+                    save_failed_run_logs(
+                        repo_dir.name,
+                        "vanilla",
+                        stdout_text,
+                        stderr_text,
+                        snapshot_mode=snapshot_mode,
+                    )
+                except Exception as e:
+                    print(f"    (could not save failed-run logs: {e})", file=sys.stderr)
             t2 = time.time_ns()
             phases["command"] = round((t2 - t1) / 1e6, 2)
 

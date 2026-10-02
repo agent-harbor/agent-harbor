@@ -323,7 +323,10 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       <For each={model.executors}>
                         {entry => (
                           <tr class="border-b border-bdr-subtle last:border-b-0 bg-surface-card">
-                            <td class="px-4 py-2.5 text-secondary" data-testid={`executor-${model.id}`}>
+                            <td
+                              class="px-4 py-2.5 text-secondary"
+                              data-testid={`executor-${model.id}`}
+                            >
                               {entry.executor}
                             </td>
                             <td class="px-4 py-2.5">
@@ -387,9 +390,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                 <FactorsCard
                   credential={credential}
                   factors={props.factorsByCredential?.[credential.id] ?? []}
-                  onEnroll={(kind, autonomy) =>
-                    props.onEnrollFactor?.(credential, kind, autonomy)
-                  }
+                  onEnroll={(kind, autonomy) => props.onEnrollFactor?.(credential, kind, autonomy)}
                   onDelete={factorId => props.onDeleteFactor?.(credential, factorId)}
                 />
               )}
@@ -440,7 +441,8 @@ const FactorsCard = (props: FactorsCardProps) => {
     >
       <div class="flex items-center justify-between border-b border-bdr-subtle bg-surface-card/50 px-4 py-2.5">
         <span class="font-medium text-heading">
-          {props.credential.agent} <span class="text-xs text-secondary">{props.credential.account}</span>
+          {props.credential.agent}{' '}
+          <span class="text-xs text-secondary">{props.credential.account}</span>
         </span>
       </div>
 

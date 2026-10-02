@@ -274,10 +274,10 @@ mod tests {
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
         assert_eq!(testable_agents.len(), 6, "All 6 agents should be testable");
 
-        // Verify Goose is testable (uses goose-local wrapper with vendor v1.19.0)
+        // Verify Goose is testable (uses the goose-local wrapper over the pinned build)
         assert!(
             AgentType::Goose.is_testable(),
-            "Goose should be testable (using goose-local wrapper with vendor v1.19.0)"
+            "Goose should be testable (using the goose-local wrapper over the pinned build)"
         );
 
         // Verify MockAgent doesn't require proxy (it IS the mock)

@@ -1,10 +1,10 @@
 # `session.finished` reports a review run as succeeded when the coordinator merge failed and the reviewers' work was lost
 
-|             |                                                    |
-| ----------- | -------------------------------------------------- |
-| Status      | open                                               |
-| Recorded    | 2026-09-28                                         |
-| Observed in | agent-harbor @ 80cfc7fcde |
+|             |                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                           |
+| Recorded    | 2026-09-28                                                                                     |
+| Observed in | agent-harbor @ 80cfc7fcde                                                                      |
 | Area        | `crates/ah-notification-routing/src/agent_session_producers.rs`; `crates/ah-cli/src/review.rs` |
 
 ## Observed
@@ -12,9 +12,14 @@
 A two-reviewer ZFS cow-overlay run whose coordinator merge failed outright published:
 
 ```json
-{"id":18,"kind":"session.finished","severity":"info",
- "summary":"review ea83bfc1-e32e-456c-a501-8e36f55201fa succeeded: 2 reviewers, 2 passed, 0 failed after 31m56s",
- "follow_up":"ah session report ea83bfc1-e32e-456c-a501-8e36f55201fa","trust":"substrate"}
+{
+  "id": 18,
+  "kind": "session.finished",
+  "severity": "info",
+  "summary": "review ea83bfc1-e32e-456c-a501-8e36f55201fa succeeded: 2 reviewers, 2 passed, 0 failed after 31m56s",
+  "follow_up": "ah session report ea83bfc1-e32e-456c-a501-8e36f55201fa",
+  "trust": "substrate"
+}
 ```
 
 The same run had already printed:
@@ -50,7 +55,7 @@ merging part of the outcome rather than a step after it:
 A run in which that did not happen has not succeeded, whatever its reviewers reported.
 
 **Where the specification is incomplete.** The notification spec does not say how a
-run's terminal state is *derived* when the unit of work has parts that can fail
+run's terminal state is _derived_ when the unit of work has parts that can fail
 independently of its workers — it names the three states without saying who computes
 them from what. **Proposed**: a fan-out run's terminal state is the conjunction of its
 workers' verdicts **and** of the steps the run itself owns (collection, merge,
@@ -73,7 +78,7 @@ how it derives its own terminal state.
 Give `FinishedRun` the run-owned outcomes and fold them into `RunTally::outcome`. The
 cheap alternative — leaving the rollup alone and relying on the non-zero exit code — is
 not sufficient here, because the notification exists precisely for a parent that is
-*not* watching the exit code.
+_not_ watching the exit code.
 
 ## Related
 

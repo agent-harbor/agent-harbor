@@ -22,6 +22,7 @@ pub mod ask;
 pub mod ask_engine;
 pub mod auto_answer;
 pub mod branch;
+pub mod branch_context;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
@@ -336,8 +337,17 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
-    /// Manage Extras — named bundles of skills + MCP servers + plugins + the
-    /// credentials they require (`ah extras list|info|add|remove|install|publish`).
+    /// Manage Extensions — named bundles of skills + MCP servers + plugins and
+    /// the credentials they require
+    /// (`ah extensions list|info|add|remove|options|install|publish`).
+    ///
+    /// `5ff13de22` rebranded the subsystem from "extras" to "extensions" —
+    /// the crate, the `[extensions]` config table and the
+    /// `$AH_HOME/extensions/` store all moved — and `specs/CLI/extensions.md`
+    /// documents the commands under the new name. The command keeps `extras`
+    /// as a visible alias so the older spelling, which appears in scripts and
+    /// in the `ah extras add` end-to-end tests, keeps working.
+    #[command(name = "extensions", visible_alias = "extras")]
     Extras(extras::ExtrasArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]

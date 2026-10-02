@@ -491,6 +491,14 @@ jobs:
       # this is the job that already checks the submodule out. Where a tree is
       # missing the check is ABSENT rather than skipped, and the recipe itself
       # exits non-zero if either tree is not there.
+      # The check normalizes the re-rendered `.ts` copies with the repository's
+      # prettier (`yarn prettier`), which needs the JS dependencies installed.
+      # On a fresh checkout yarn otherwise refuses with "Couldn't find the
+      # node_modules state file", and because the recipe silences prettier's
+      # stdout the job failed with no message at all.
+      - name: Install JS deps
+        run: yarn install
+
       - name: Check cross-tree generated artifacts agree
         run: just check-cross-tree-generated-artifacts
 

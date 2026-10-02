@@ -1167,10 +1167,15 @@ fn test_session_supervision_tlc_model_and_negative_controls() {
     assert!(nix_devshell.contains("tlaplus/releases/download/v1.7.2/tla2tools.jar"));
     assert!(nix_devshell.contains("pkgs.jre_headless"));
     assert!(nix_devshell.contains("export AH_TLA2TOOLS_JAR"));
-    let windows_pins = source(&root, "scripts/windows-devenv/toolchain-versions.env");
-    assert!(windows_pins.contains("DIY_JAVA_VERSION=21.0.8+9"));
-    assert!(windows_pins.contains("DIY_TLA2TOOLS_VERSION=1.7.2"));
-    assert!(windows_pins.contains(&format!("TLA2TOOLS_SHA256={TLA2TOOLS_SHA256}")));
+    // No Windows provisioning assertion: the port (268073246) deliberately
+    // did not carry the Windows DIY provisioning half — upstream deleted
+    // env.ps1 and the DIY system in c1eb1c9c8, and
+    // scripts/windows-devenv/toolchain-versions.env is now a residual-pins
+    // file whose header forbids new tool pins ("add a package instead").
+    // Windows TLA+ provisioning follows the repro-package campaign;
+    // until it lands, the suite below runs where AH_TLA2TOOLS_JAR is
+    // provided (the nix devShell above) and fails closed elsewhere via
+    // the runner's required_path_from_env.
     let configured: HashSet<_> = fs::read_dir(&formal)
         .expect("read formal-model directory")
         .map(|entry| entry.expect("read formal-model entry").path())

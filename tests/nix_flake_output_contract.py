@@ -24,9 +24,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 # Reviewed current-release identity, independent of the mutable lock under test.
-PLATFORM_REV = "606f23ae62158404c2e4847690c6ff39797b6934"
-PLATFORM_NAR = "sha256-cvW39+RsOqBl7aGMnA3UNaFlNAXytFYtGZDzGZlqwK4="
-PLATFORM_LAST_MODIFIED = 1790792303
+PLATFORM_REV = "c6b744331d75d8a246261c59f00d80e8de8a62b5"
+PLATFORM_NAR = "sha256-tnyi4e6MN6cKECqM2L6Y+ErgH9Xt/Ql28FP4PBr8qsU="
+PLATFORM_LAST_MODIFIED = 1790918979
 
 WORKFLOW = ROOT / ".github/workflows/cloud-adapter-mocks.yml"
 MOCK_RUNNER = ROOT / "tests/mock-cloud/run.sh"
@@ -2828,6 +2828,7 @@ fi
 case "$*" in
   *x86_64-linux*agent-harbor)
     printf 'STORE_PATH_x86_64_linux="/nix/store/test-linux"\n'
+    printf 'STORE_PATH_aarch64_linux="/nix/store/test-linux-aarch64"\n'
     ;;
   *aarch64-darwin*ah)
     printf 'STORE_PATH_aarch64_darwin="/nix/store/test-darwin"\n'
@@ -2845,6 +2846,7 @@ set -euo pipefail
 printf '%s\n' "$*" >>"$GENERATOR_BUNDLE_LOG"
 printf '%s\n' \
   "$STORE_PATH_x86_64_linux" \
+  "$STORE_PATH_aarch64_linux" \
   "$STORE_PATH_aarch64_darwin" \
   "$STORE_PATH_AGENTS_x86_64_linux" \
   "$STORE_PATH_AGENTS_aarch64_darwin" >>"$GENERATOR_BUNDLE_LOG"
@@ -2904,7 +2906,7 @@ def run_generator(source: str, fail_call: int = 0) -> GeneratorResult:
 
 
 EXPECTED_GENERATOR_CALLS = [
-    f"eval -o env -p x86_64-linux -p aarch64-linux {LINUX_PATTERN}",
+    f"eval -o env -p x86_64-linux,aarch64-linux {LINUX_PATTERN}",
     f"eval -o env -p aarch64-darwin {DARWIN_PATTERN}",
     f"eval -o env {AGENTS_PATTERN}",
 ]
@@ -2926,6 +2928,7 @@ def assert_generator_behavior() -> int:
         == [
             result.output_dir,
             "/nix/store/test-linux",
+            "/nix/store/test-linux-aarch64",
             "/nix/store/test-darwin",
             "/nix/store/test-agents-linux",
             "/nix/store/test-agents-darwin",
@@ -2965,14 +2968,14 @@ def assert_executable_mutations_rejected() -> int:
     mutations: list[tuple[str, str]] = [
         (LINUX_PATTERN, ".#packages.{system}.agent-harbor-cli"),
         (
-            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor'); then
+            """if linux_env=$("$eval_helper" eval -o env -p x86_64-linux,aarch64-linux '.#packages.{system}.agent-harbor'); then
   :
 else
   eval_status=$?
   echo "Failed to evaluate the Linux install payload (exit $eval_status)" >&2
   exit "$eval_status"
 fi""",
-            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor' || true)""",
+            """linux_env=$("$eval_helper" eval -o env -p x86_64-linux,aarch64-linux '.#packages.{system}.agent-harbor' || true)""",
         ),
         (
             """if darwin_env=$("$eval_helper" eval -o env -p aarch64-darwin '.#packages.{system}.ah'); then

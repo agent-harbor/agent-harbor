@@ -5286,6 +5286,43 @@ async fn handle_antigravity_stream_generate_content(
         }
     };
 
+    // agy opens every conversation with a title-generator request on the
+    // `<model>-executor` model: no tools, system prompt "You are a
+    // conversation title generator...". It is NOT part of the scenario
+    // timeline — answering it from scenario playback consumes the scripted
+    // turn (the title request gets "The answer is 4." as the title) and the
+    // real turn then reads past the end of the timeline: agy 1.2.3 rejects
+    // each empty response ("model output must contain either output text or
+    // tool calls") and retries ~21 times, writing bare PLANNER_RESPONSE rows
+    // the session watcher can project nothing from. Serve a synthesized
+    // title WITHOUT advancing playback (mirrors the gemini-cli
+    // structured-probe short-circuit and the OpenAI session-title bypass).
+    if let Some(title) = antigravity_title_request(&model, &request) {
+        let gemini_payload = serde_json::json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": title}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }],
+        });
+        tracing::debug!(
+            model,
+            "Answering agy title request without advancing scenario"
+        );
+        return proxy_response_to_axum_response(ProxyResponse {
+            status: 200,
+            payload: serde_json::Value::Null,
+            headers: std::collections::HashMap::from([
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                ("cache-control".to_string(), "no-cache".to_string()),
+            ]),
+            sse_data: Some(
+                GeminiResponseEnvelope::AntiGravityCloudCode.sse_payload(&gemini_payload),
+            ),
+            serving_credential_account: None,
+        });
+    }
+
     handle_gemini_generate_content_inner(
         proxy,
         format!("{model}:streamGenerateContent"),
@@ -5295,6 +5332,51 @@ async fn handle_antigravity_stream_generate_content(
         GeminiResponseEnvelope::AntiGravityCloudCode,
     )
     .await
+}
+
+/// Recognize agy's conversation-title request and synthesize its title.
+///
+/// All three signals must hold: the `-executor` model suffix agy uses for
+/// the title call, an empty tool surface (real turns offer the tool
+/// catalog), and the title-generator system prompt (verbatim from wire
+/// captures). Returns the synthesized title (first five words of the latest
+/// user text), or `None` when the request is a real turn.
+fn antigravity_title_request(model: &str, request: &serde_json::Value) -> Option<String> {
+    if !model.ends_with("-executor") {
+        return None;
+    }
+    let has_tools = request
+        .get("tools")
+        .and_then(|tools| tools.as_array())
+        .is_some_and(|tools| !tools.is_empty());
+    if has_tools {
+        return None;
+    }
+    let system_text = request
+        .get("systemInstruction")
+        .and_then(|instruction| instruction.get("parts"))
+        .and_then(|parts| parts.as_array())
+        .map(|parts| gemini_parts_text(parts))
+        .unwrap_or_default();
+    if !system_text.contains("conversation title generator") {
+        return None;
+    }
+    let user_text = request
+        .get("contents")
+        .and_then(|contents| contents.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|content| content.get("role").and_then(|role| role.as_str()) != Some("model"))
+        .filter_map(|content| content.get("parts").and_then(|parts| parts.as_array()))
+        .map(|parts| gemini_parts_text(parts))
+        .rfind(|text| !text.is_empty())
+        .unwrap_or_default();
+    let title = user_text.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+    Some(if title.is_empty() {
+        "Mock Title".to_string()
+    } else {
+        title
+    })
 }
 
 async fn handle_gemini_generate_content_inner(
@@ -10269,6 +10351,60 @@ timeline:
             tool_payload["candidates"][0]["finishReason"],
             "STOP",
             "Cloud Code adaptation must not mutate native Gemini payloads; log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn antigravity_title_request_matches_only_the_title_probe() {
+        // Verbatim shape from wire captures: agy 1.2.3 opens the
+        // conversation on `<model>-executor` with no tools and the
+        // title-generator system prompt.
+        let title_system = "You are a conversation title generator. The message provided is a \
+            transcript of a USER's request.";
+        let title_request = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": title_system}]},
+            "contents": [{"role": "user", "parts": [{"text": "What is 2+2?"}]}],
+        });
+        let log = write_unit_test_log(
+            "antigravity-title-discriminator",
+            &format!("request={title_request}"),
+        );
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test-executor", &title_request),
+            Some("What is 2+2?".to_string()),
+            "title probe must synthesize from the user text; log={}",
+            log.display()
+        );
+
+        // Each signal is load-bearing: a real turn (tools offered) on the
+        // executor model, the title system prompt on the planner model, and
+        // a tool-less non-title call must all fall through to playback.
+        let with_tools = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": title_system}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"functionDeclarations": [{"name": "run_command"}]}],
+        });
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test-executor", &with_tools),
+            None,
+            "tooled calls are real turns; log={}",
+            log.display()
+        );
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test", &title_request),
+            None,
+            "planner model is a real turn; log={}",
+            log.display()
+        );
+        let other_system = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": "You are Antigravity."}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        });
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test-executor", &other_system),
+            None,
+            "non-title prompts fall through; log={}",
             log.display()
         );
     }

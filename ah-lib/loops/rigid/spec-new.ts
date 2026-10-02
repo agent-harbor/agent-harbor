@@ -213,7 +213,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // command produced; M2 and M3 both recorded the gap and neither closed it
   // because the two halves are one decision. This is that decision, applied to
   // `ah research` in the same change.
-  const outputDir = flagString(args, 'output-dir', path.join('specs', 'Public'));
+  const outputDir = flagString(args, 'output-dir', 'specs');
   const projectDir = path.resolve(outputDir, projectName);
   const featuresDir = flagOptional(args, 'from-features');
   const featureContext = readContextDir(featuresDir, { extensions: ['.org', '.md'] });

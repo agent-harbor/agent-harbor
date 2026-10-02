@@ -1011,7 +1011,7 @@ struct ParityRow {
 #[test]
 fn verify_cli_rest_parity() -> Result<()> {
     let root = repo_root();
-    let cli_rows = parse_parity_rows(&root.join("specs/CLI.md"))?;
+    let cli_rows = parse_parity_rows(&root.join("specs/CLI/snapshot.md"))?;
     let api_rows = parse_parity_rows(&root.join("specs/REST-Service/API.md"))?;
 
     let cli_set: BTreeSet<_> = cli_rows.iter().cloned().collect();
@@ -1020,7 +1020,7 @@ fn verify_cli_rest_parity() -> Result<()> {
         let only_cli: Vec<_> = cli_set.difference(&api_set).collect();
         let only_api: Vec<_> = api_set.difference(&cli_set).collect();
         bail!(
-            "CLI/API parity tables disagree\nonly in CLI.md: {only_cli:#?}\nonly in API.md: {only_api:#?}"
+            "CLI/API parity tables disagree\nonly in CLI snapshot: {only_cli:#?}\nonly in API.md: {only_api:#?}"
         );
     }
 
@@ -1037,6 +1037,12 @@ fn verify_cli_rest_parity() -> Result<()> {
                         row.command
                     );
                 };
+                // Axum registers WebSocket upgrades as GET routes (the
+                // `WebSocketUpgrade` extractor runs inside a `get()` handler),
+                // so a mapping documented as `WS` is satisfied by a `GET`
+                // registration. The route's WebSocket behavior itself is
+                // covered by the streaming tests, not by this table.
+                let method = if method == "WS" { "GET" } else { method };
                 if !implemented_routes.contains_key(&format!("{method} {path}")) {
                     bail!(
                         "implemented CLI mapping `{}` -> `{}` is not registered in server.rs",

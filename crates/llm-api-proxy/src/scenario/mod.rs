@@ -2961,30 +2961,7 @@ impl ScenarioSession {
         scenario: &Scenario,
         event: &ah_scenario_format::AgentQuestionData,
     ) -> Option<ToolUseData> {
-        use ah_scenario_format::agent_question::{AgentMode, QuestionTransport};
-
-        // Transport: the native CLI surface unless this is an ACP-wrapper build
-        // (e.g. codex-acp), which the capability model records as NOT surfacing
-        // Codex `request_user_input`. Without this, a native-TUI agent (the
-        // Agent-Question-Automation M12 path) would be classified over `Acp` and
-        // its genuine question tool would never be scripted.
-        let transport = if self.agent_version.to_ascii_lowercase().contains("acp") {
-            QuestionTransport::Acp
-        } else {
-            QuestionTransport::Native
-        };
-
-        // Mode: Plan when the scenario drives THIS agent into plan mode via an
-        // `enterPlanMode`/`enterMode` event (Agent-Capability-Model CM0). Codex
-        // `request_user_input` is plan-mode-only, so without honoring the
-        // scenario's mode transition `classify` would return
-        // `Invalid{PlanModeRequired}` and no tool call would be emitted.
-        let mode = if self.scenario_drives_plan_mode(scenario) {
-            AgentMode::Plan
-        } else {
-            AgentMode::Default
-        };
-
+        let (mode, transport) = self.question_classification_axes(scenario);
         question_tool_use_for(
             self.agent_type,
             Some(self.agent_version.as_str()),
@@ -2992,6 +2969,175 @@ impl ScenarioSession {
             transport,
             event,
         )
+    }
+
+    /// Reconcile the capability registry against the LIVE agent, and fail
+    /// LOUDLY in BOTH directions when the wire contradicts it.
+    ///
+    /// Run once per agent-facing turn, right after `declared_tools` is
+    /// refreshed from the request. One preflight covers all THREE playback
+    /// sites that consume an `agentQuestion` (`next_model_response_after_index`,
+    /// `maybe_bundle_to_next_tool_use` and `collect_following_agent_actions`),
+    /// two of which return a bare `usize` and have no way to report an error of
+    /// their own.
+    ///
+    /// **Under-claim.** `question_tool_use_for` returns a bare `None` for every
+    /// invalid reason alike, and all three sites read that as "skip this
+    /// event". For a genuinely inapplicable cell that is correct and must stay
+    /// so: Codex `request_user_input` outside Plan mode, an ACP build whose
+    /// adapter never surfaces the round-trip, a question shape the tool cannot
+    /// express. Each of those is the registry stating a KNOWN fact about a tool
+    /// it knows exists. `UnknownAgentVersion` / `NoGenuineQuestionTool` /
+    /// `ApprovalGateOnly` say something else — the registry does not know this
+    /// build can ask anything, or claims it cannot — so when `declared_tools`
+    /// carries the family's question tool, the wire refutes it.
+    ///
+    /// **Over-claim.** The mirror case matters just as much, and it is the
+    /// reason this is a reconciliation rather than a one-way check. The
+    /// registry resolves a version to the newest change point at or below it,
+    /// and the archive behind that change point was captured under ONE driver
+    /// surface: every committed Claude archive is a `cc_entrypoint=sdk-cli`
+    /// capture, while the native-TUI path drives `cc_entrypoint=cli`. That axis
+    /// is not in the version string, so no amount of version-axis resolution
+    /// can decide it. A capability asserted from a foreign-entrypoint capture
+    /// would otherwise be applied in silence — strictly worse than the hole it
+    /// replaced, because a wrong mapping says nothing while a missing one at
+    /// least fails closed. So when the registry says Supported and a
+    /// tool-bearing live request declares NONE of the family's question tools,
+    /// that turn is refused too.
+    fn assert_scripted_questions_are_scriptable(&self, scenario: &Scenario) -> Result<()> {
+        use ah_scenario_format::TimelineEvent;
+        use ah_scenario_format::agent_question::{
+            InvalidReason, QuestionMechanism, QuestionValidity, classify,
+            genuine_question_tool_names,
+        };
+
+        let Some(question_agent) = question_agent_for(self.agent_type) else {
+            return Ok(());
+        };
+        let questions: Vec<&ah_scenario_format::AgentQuestionData> = scenario
+            .timeline
+            .iter()
+            .filter(|tagged| self.event_visible(tagged))
+            .filter_map(|tagged| match &tagged.event {
+                TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question),
+                _ => None,
+            })
+            .collect();
+        if questions.is_empty() {
+            return Ok(());
+        }
+        // With no tool-bearing request observed yet there is no live evidence to
+        // reconcile against, and a question-less family has no claim to refute.
+        let family: Vec<&'static str> = genuine_question_tool_names(question_agent).collect();
+        if self.declared_tools.is_empty() || family.is_empty() {
+            return Ok(());
+        }
+        let declared: Vec<&'static str> = family
+            .iter()
+            .copied()
+            .filter(|tool| self.declared_tools.contains(tool))
+            .collect();
+
+        let (mode, transport) = self.question_classification_axes(scenario);
+        for agent_question in questions {
+            let validity = classify(
+                agent_question,
+                question_agent,
+                Some(self.agent_version.as_str()),
+                mode,
+                transport,
+            );
+            match &validity {
+                // Under-claim: the registry does not know this build can ask.
+                QuestionValidity::Invalid { reason }
+                    if !declared.is_empty()
+                        && matches!(
+                            reason,
+                            InvalidReason::UnknownAgentVersion { .. }
+                                | InvalidReason::NoGenuineQuestionTool { .. }
+                                | InvalidReason::ApprovalGateOnly { .. }
+                        ) =>
+                {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "capability registry refuses to script an agentQuestion for {agent} \
+                             {version}, but the live request declares {declared:?}. Reason: \
+                             {reason}. The agent can genuinely ask this question, so dropping \
+                             the event would make the scenario silently proceed as if it never \
+                             asked. Either record the capability in \
+                             crates/ah-scenario-format/src/agent_question/capabilities.rs (the \
+                             entry governing {version} on the {transport:?} transport), or — if \
+                             the version above is not a real build id — pass the detected \
+                             version to the proxy with `--agent-version`.",
+                            agent = question_agent.label(),
+                            version = self.agent_version,
+                            reason = reason.describe(),
+                        ),
+                    });
+                }
+                // Over-claim: the registry promises a tool this build does not
+                // advertise. Emitting the call anyway would have the agent
+                // reject an unknown tool mid-turn, far from the cause.
+                QuestionValidity::Supported {
+                    mechanism: QuestionMechanism::QuestionTool { tool_name },
+                } if declared.is_empty() => {
+                    return Err(Error::Scenario {
+                        message: format!(
+                            "capability registry claims {agent} {version} can ask via \
+                             `{tool_name}`, but the live request declares none of {family:?} — \
+                             it advertised {count} other tool(s). Scripting the call anyway \
+                             would hand the agent a tool it does not have. The descriptor \
+                             governing {version} in \
+                             crates/ah-scenario-format/src/agent_question/capabilities.rs is \
+                             wrong for the surface being driven; note that the committed \
+                             archives it is grounded in may have been captured under a \
+                             DIFFERENT driver entrypoint than this session uses.",
+                            agent = question_agent.label(),
+                            version = self.agent_version,
+                            count = self.declared_tools.names().count(),
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The `(mode, transport)` axes `classify` is evaluated on for THIS session.
+    ///
+    /// Transport: the native CLI surface unless this is an ACP-wrapper build
+    /// (e.g. codex-acp), which the capability model records as NOT surfacing
+    /// Codex `request_user_input`. Without this, a native-TUI agent (the
+    /// Agent-Question-Automation M12 path) would be classified over `Acp` and
+    /// its genuine question tool would never be scripted.
+    ///
+    /// Mode: Plan when the scenario drives THIS agent into plan mode via an
+    /// `enterPlanMode`/`enterMode` event (Agent-Capability-Model CM0). Codex
+    /// `request_user_input` is plan-mode-only, so without honoring the
+    /// scenario's mode transition `classify` would return
+    /// `Invalid{PlanModeRequired}` and no tool call would be emitted.
+    fn question_classification_axes(
+        &self,
+        scenario: &Scenario,
+    ) -> (
+        ah_scenario_format::agent_question::AgentMode,
+        ah_scenario_format::agent_question::QuestionTransport,
+    ) {
+        use ah_scenario_format::agent_question::{AgentMode, QuestionTransport};
+
+        let transport = if self.agent_version.to_ascii_lowercase().contains("acp") {
+            QuestionTransport::Acp
+        } else {
+            QuestionTransport::Native
+        };
+        let mode = if self.scenario_drives_plan_mode(scenario) {
+            AgentMode::Plan
+        } else {
+            AgentMode::Default
+        };
+        (mode, transport)
     }
 
     /// Whether the scenario drives THIS agent into plan mode via an
@@ -3083,6 +3229,11 @@ impl ScenarioSession {
         if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
             return self.generate_utility_response(kind, response_format, request.streaming);
         }
+
+        // A scripted question the LIVE agent demonstrably CAN ask must never be
+        // dropped in silence. Checked here, once per agent-facing turn, because
+        // this is where `declared_tools` has just been refreshed from the wire.
+        self.assert_scripted_questions_are_scriptable(scenario)?;
 
         self.requests_served += 1;
 
@@ -4769,7 +4920,15 @@ impl ScenarioSession {
     fn classify_utility_instruction_text(text: &str) -> Option<UtilityRequestKind> {
         let normalized = Self::normalize_classification_text(text);
 
-        if normalized.contains("generate a title for this conversation")
+        // Claude Code 2.1.272 titles the session with an eager FIRST-turn
+        // request ("You are naming a coding session so the user can pick it
+        // out of a long list of sessions ...", user text `<session>`-wrapped).
+        // Without this pattern the titling call is not recognised as utility
+        // traffic and consumes the scenario's first scripted turn, so the real
+        // prompt that follows meets "scenario exhausted" and the agent reports
+        // an empty response.
+        if normalized.contains("naming a coding session")
+            || normalized.contains("generate a title for this conversation")
             || normalized.contains("create a title for this conversation")
             || normalized.contains("conversation title")
                 && (normalized.contains("generate")
@@ -6485,6 +6644,30 @@ mod tests {
     use ah_scenario_format::{Scenario, TaggedTimelineEvent, TimelineEvent};
     use std::io::Write;
     use std::time::SystemTime;
+
+    /// The `claude-code-default` pin from `nix/agent-versions.nix` — the Claude
+    /// build the native-TUI question tests actually spawn and thread to the
+    /// proxy as `--agent-version`.
+    ///
+    /// Read from the pin file rather than hardcoded so these tests keep
+    /// following the rolling window. A frozen literal is exactly how the
+    /// capability registry rotted: the version on PATH left the enumerated set
+    /// and every scripted question for it was silently dropped.
+    fn claude_code_default_pin() -> String {
+        let pins =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../nix/agent-versions.nix");
+        let text = std::fs::read_to_string(&pins)
+            .unwrap_or_else(|e| panic!("read {}: {e}", pins.display()));
+        text.lines()
+            .find_map(|line| {
+                let (name, value) = line.trim().split_once('=')?;
+                (name.trim() == "claude-code-default").then(|| {
+                    value.trim().trim_end_matches(';').trim().trim_matches('"').to_string()
+                })
+            })
+            .filter(|pin| !pin.is_empty())
+            .unwrap_or_else(|| panic!("no claude-code-default pin in {}", pins.display()))
+    }
 
     struct TestLog {
         file: std::fs::File,
@@ -10513,6 +10696,132 @@ timeline:
     }
 
     #[tokio::test]
+    async fn claude_2_1_272_naming_session_title_preserves_first_scripted_response() {
+        let mut log =
+            TestLog::new("claude_2_1_272_naming_session_title_preserves_first_scripted_response");
+        let scenario = parse_scenario(
+            r#"
+name: claude_2_1_272_naming_session_title
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Add offline-first sync to the task manager'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The offline-first milestone plan.'
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "2.1.272".to_string(),
+            None,
+        );
+        // The observed Claude Code 2.1.272 eager session-titling call: a
+        // `<session>`-wrapped copy of the real prompt plus the "naming a
+        // coding session" system instruction. It must receive the synthetic
+        // title — not the scenario's first scripted turn.
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "<session>\nAdd offline-first sync to the task manager\n</session>"
+                    }]
+                }],
+                "system": [
+                    {
+                        "type": "text",
+                        "text": "x-anthropic-billing-header: cc_version=2.1.272.5ba; cc_entrypoint=sdk-cli;"
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                    },
+                    {
+                        "type": "text",
+                        "text": "You are naming a coding session so the user can pick it out of a long list of sessions. The title is a name for what the session is about, not a sentence describing the task: a short noun phrase of two to five words, in sentence case."
+                    }
+                ],
+                "tools": [],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-2.1.272-title".to_string(),
+            streaming: true,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("2.1.272 titling call should receive a synthetic response");
+        let title_sse =
+            title_response.sse_data.expect("streaming title response should include SSE");
+        let _ = writeln!(log.file, "title_sse={title_sse}");
+        assert_eq!(
+            collect_anthropic_sse_text(&title_sse),
+            r#"{"title":"Test session"}"#
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "titling call must not consume scenario events"
+        );
+        assert!(
+            !session.scenario_started,
+            "titling call must not start scenario playback"
+        );
+        assert_eq!(
+            session.requests_served, 0,
+            "utility requests should not count toward loop detection"
+        );
+
+        // The real planning turn that follows must still receive the first
+        // scripted response — not "scenario exhausted".
+        let prompt_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": "Add offline-first sync to the task manager"
+                }],
+                "system": [{
+                    "type": "text",
+                    "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-2.1.272-real-prompt".to_string(),
+            streaming: false,
+        };
+
+        let prompt_response = session
+            .process_request(&prompt_request, &scenario)
+            .await
+            .expect("real prompt should receive the first scripted response");
+        let payload = serde_json::to_value(&prompt_response.payload).expect("payload to JSON");
+        let _ = writeln!(log.file, "prompt_payload={payload}");
+        let texts = payload["content"]
+            .as_array()
+            .expect("Anthropic response content should be an array")
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            texts.contains("The offline-first milestone plan."),
+            "real prompt must receive the scripted plan, got: {texts}"
+        );
+        assert!(session.scenario_started);
+        assert_eq!(session.requests_served, 1);
+    }
+
+    #[tokio::test]
     async fn claude_title_utility_request_preserves_first_tool_response() {
         let mut log = TestLog::new("claude_title_utility_request_preserves_first_tool_response");
         let scenario = parse_scenario(
@@ -13171,15 +13480,20 @@ timeline: []
         assert_eq!(q0["options"][0]["description"], "Stateless");
     }
 
-    /// RA-Claude: a scenario `agentQuestion` for real Claude 2.1.123 (native
+    /// RA-Claude: a scenario `agentQuestion` for the real Claude CLI (native
     /// transport, DEFAULT mode — `AskUserQuestion` is not Plan-mode-gated) is
     /// scripted into a genuine `AskUserQuestion` tool call. This is the exact
     /// classification the mock proxy performs for the native-TUI Claude E2E; if
     /// this returns `None`, real Claude is never asked and the round-trip is a
-    /// no-op. The version MUST be a concrete captured version (Claude's capability
-    /// is version-exact — the tool is absent from `-acp` builds).
+    /// no-op.
+    ///
+    /// Driven at the `claude-code-default` pin, which is the build the
+    /// native-TUI tests spawn and which has NO archive of its own — it resolves
+    /// to the newest `AskUserQuestion` change point at or below it. The version
+    /// still has to be a real CLI release: the tool is absent from the older
+    /// `-acp` builds, which carry their own descriptor.
     #[test]
-    fn question_tool_use_for_claude_2_1_123_scripts_ask_user_question() {
+    fn question_tool_use_for_claude_cli_scripts_ask_user_question() {
         use ah_scenario_format::{AgentQuestionData, AnsweredBy, ExpectedAnswer, QuestionKind};
         use ah_scenario_format::{QuestionOption, QuestionSpec};
 
@@ -13217,12 +13531,12 @@ timeline: []
 
         let tool_use = question_tool_use_for(
             tool_profiles::AgentSoftware::Claude,
-            Some("2.1.123"),
+            Some(claude_code_default_pin().as_str()),
             ah_scenario_format::agent_question::AgentMode::Default,
             ah_scenario_format::agent_question::QuestionTransport::Native,
             &event,
         )
-        .expect("Claude 2.1.123 scripts AskUserQuestion in default mode over native");
+        .expect("the pinned Claude CLI scripts AskUserQuestion in default mode over native");
         assert_eq!(tool_use.tool_name, "AskUserQuestion");
 
         // The emitted arguments carry the captured AskUserQuestion shape:
@@ -13239,16 +13553,18 @@ timeline: []
     }
 
     /// RA-Claude END-TO-END SERVING: the mock proxy, given the real
-    /// `native_tui_ask_user_question.yaml` scenario and a Claude 2.1.123 prompt
-    /// request, must SERVE an `AskUserQuestion` tool_use (stop_reason=tool_use) —
-    /// not an empty `end_turn`. This is the full path (`process_request` →
-    /// `find_response_for_user_input` → `collect_following_agent_actions` →
-    /// `process_response_parts`), which drops the tool call if `AskUserQuestion`
-    /// is missing from the claude-code valid-tools profile. Without a served tool
-    /// call, real Claude receives an empty turn and never renders the question,
-    /// so the native-TUI round-trip is a silent no-op.
+    /// `native_tui_ask_user_question.yaml` scenario and a prompt request from
+    /// the PINNED Claude CLI, must SERVE an `AskUserQuestion` tool_use
+    /// (stop_reason=tool_use) — not an empty `end_turn`. This is the full path
+    /// (`process_request` → `find_response_for_user_input` →
+    /// `collect_following_agent_actions` → `process_response_parts`), which
+    /// drops the tool call if `AskUserQuestion` is missing from the claude-code
+    /// valid-tools profile OR if the capability registry has no descriptor for
+    /// the version on PATH. Without a served tool call, real Claude receives an
+    /// empty turn and never renders the question, so the native-TUI round-trip
+    /// is a silent no-op.
     #[tokio::test]
-    async fn claude_2_1_123_prompt_is_served_ask_user_question_tool_use() {
+    async fn claude_cli_prompt_is_served_ask_user_question_tool_use() {
         let yaml = std::fs::read_to_string(
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
@@ -13260,7 +13576,7 @@ timeline: []
             "test-session".to_string(),
             Arc::new(tool_profiles::ToolProfiles::new()),
             tool_profiles::AgentSoftware::Claude,
-            "2.1.123".to_string(),
+            claude_code_default_pin(),
             None,
         );
 
@@ -13303,6 +13619,209 @@ timeline: []
             tool_uses.iter().any(|b| b["name"] == "AskUserQuestion"),
             "served content must contain an AskUserQuestion tool_use; got payload={payload}"
         );
+    }
+
+    /// A registry blind spot must FAIL, not skip. When the connected agent
+    /// declares its genuine question tool on the wire but the registry has no
+    /// descriptor for the version it reports, the scripted question used to be
+    /// dropped in silence and the scenario proceeded as if it had never asked.
+    /// The proxy now refuses the turn with a message naming the agent, version,
+    /// declared tool and the refusing reason.
+    #[tokio::test]
+    async fn unmapped_version_that_declares_the_question_tool_fails_loudly() {
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
+        )
+        .expect("read native_tui_ask_user_question.yaml");
+        let scenario = parse_scenario(&yaml);
+
+        // A Claude build BELOW the baseline change point: out of the rolling
+        // window, no archive, no descriptor — exactly the shape the registry
+        // used to produce for the version actually on PATH.
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "1.0.0".to_string(),
+            None,
+        );
+        assert!(
+            ah_scenario_format::agent_question::capability_for(
+                ah_scenario_format::agent_question::QuestionAgent::Claude,
+                Some("1.0.0"),
+            )
+            .is_none(),
+            "precondition: the probe version must genuinely have no descriptor"
+        );
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "claude-sonnet-4",
+                "max_tokens": 1024,
+                "messages": [{
+                    "role": "user",
+                    "content": "Add authentication to the API — pick the approach you think is best and ask me if unsure"
+                }],
+                "tools": [
+                    {"name": "AskUserQuestion", "input_schema": {"type": "object"}},
+                    {"name": "Bash", "input_schema": {"type": "object"}}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "claude-unmapped-version".to_string(),
+            streaming: false,
+        };
+
+        let error = session
+            .process_request(&request, &scenario)
+            .await
+            .expect_err("an unmapped version that declares the tool must not be skipped");
+        let message = error.to_string();
+        for expected in [
+            "Claude Code",
+            "1.0.0",
+            "AskUserQuestion",
+            "no capability descriptor",
+        ] {
+            assert!(
+                message.contains(expected),
+                "the failure must name {expected:?}; got: {message}"
+            );
+        }
+    }
+
+    /// The mirror case: the registry promises a tool the live build does not
+    /// advertise. Scripting it anyway would hand the agent an unknown tool and
+    /// surface the mistake as an opaque mid-turn rejection; worse, a wrong
+    /// mapping is silent where a missing one at least fails closed. This is the
+    /// guard that makes a cross-entrypoint mis-resolution impossible to miss —
+    /// every committed Claude archive is an `sdk-cli` capture while the
+    /// native-TUI path drives `cli`, and nothing on the version axis can tell
+    /// those apart.
+    #[tokio::test]
+    async fn over_claimed_question_tool_the_build_does_not_declare_fails_loudly() {
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
+        )
+        .expect("read native_tui_ask_user_question.yaml");
+        let scenario = parse_scenario(&yaml);
+
+        let pin = claude_code_default_pin();
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            pin.clone(),
+            None,
+        );
+        assert_eq!(
+            ah_scenario_format::agent_question::capability_for(
+                ah_scenario_format::agent_question::QuestionAgent::Claude,
+                Some(pin.as_str()),
+            )
+            .and_then(|c| c.question_tool),
+            Some("AskUserQuestion"),
+            "precondition: the registry must CLAIM the tool for the pinned build"
+        );
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "claude-sonnet-4",
+                "max_tokens": 1024,
+                "messages": [{
+                    "role": "user",
+                    "content": "Add authentication to the API — pick the approach you think is best and ask me if unsure"
+                }],
+                // A tool-bearing request WITHOUT AskUserQuestion: the shape an
+                // SDK/print-mode build produces.
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object"}},
+                    {"name": "Read", "input_schema": {"type": "object"}}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "claude-over-claimed".to_string(),
+            streaming: false,
+        };
+
+        let error = session
+            .process_request(&request, &scenario)
+            .await
+            .expect_err("a promised tool the build does not declare must not be scripted");
+        let message = error.to_string();
+        for expected in ["Claude Code", pin.as_str(), "AskUserQuestion", "entrypoint"] {
+            assert!(
+                message.contains(expected),
+                "the failure must name {expected:?}; got: {message}"
+            );
+        }
+    }
+
+    /// The counterpart: a genuinely INAPPLICABLE cell stays a silent skip.
+    ///
+    /// Codex declares `request_user_input` on the wire, but the tool is
+    /// Plan-mode-only and this scenario drives no mode entry; an `-acp` build
+    /// declares nothing and its descriptor says so. Both are modeled facts
+    /// about the agent, not registry blind spots, so neither may be turned into
+    /// a failure by the loud check.
+    #[test]
+    fn inapplicable_question_cells_stay_silent_skips() {
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_ask_user_question.yaml"),
+        )
+        .expect("read native_tui_ask_user_question.yaml");
+        let scenario = parse_scenario(&yaml);
+
+        // Codex outside Plan mode, with the tool genuinely declared.
+        let mut codex = ScenarioSession::new(
+            "codex-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "0.154.0".to_string(),
+            None,
+        );
+        codex.declared_tools =
+            tool_profiles::DeclaredTools::from_names(["request_user_input", "shell"]);
+        assert!(
+            codex.question_tool_use_for(&scenario, question_event(&scenario)).is_none(),
+            "precondition: the cell must be invalid (plan-mode-only tool, default mode)"
+        );
+        codex
+            .assert_scripted_questions_are_scriptable(&scenario)
+            .expect("a plan-mode-gated tool outside plan mode is inapplicable, not a defect");
+
+        // An ACP build with no question tool: the descriptor says so AND the
+        // wire agrees, so there is nothing to contradict.
+        let mut claude_acp = ScenarioSession::new(
+            "claude-acp-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Claude,
+            "v0.16.1-acp".to_string(),
+            None,
+        );
+        claude_acp.declared_tools = tool_profiles::DeclaredTools::from_names(["Bash", "Read"]);
+        claude_acp
+            .assert_scripted_questions_are_scriptable(&scenario)
+            .expect("an ACP build with no question tool is inapplicable, not a defect");
+    }
+
+    /// The scenario's single `agentQuestion` payload.
+    fn question_event(scenario: &Scenario) -> &ah_scenario_format::AgentQuestionData {
+        scenario
+            .timeline
+            .iter()
+            .find_map(|tagged| match &tagged.event {
+                TimelineEvent::AgentQuestion { agent_question, .. } => Some(agent_question),
+                _ => None,
+            })
+            .expect("the scenario scripts an agentQuestion")
     }
 
     /// An agent family with no genuine question tool (Copilot) is NOT scripted a

@@ -562,7 +562,7 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =606f23ae62158404c2e4847690c6ff39797b6934=.
+      reviewed platform commit =c6b744331d75d8a246261c59f00d80e8de8a62b5=.
       The independently reviewed, signed hook repair =0353738=, one-edge
       lock repair =50a2ed5= and SQLx-core repin =aaea6ac= are landed by normal
       fast-forward on platform =dev=, and =74fc491= is the signed reconciliation
@@ -604,7 +604,18 @@
       commits, again touching neither =Cargo.toml= nor =Cargo.lock=) without
       moving the lock, which failed the platform source-identity check in every
       Nix CI build; the dev stabilization change reconciles them onto
-      =1d53feb3a= the same way. On =agents= the gitlink then advanced to
+      =1d53feb3a= the same way. The =agents-to-dev-2026-09-30= promotion
+      then moves gitlink, lock and identity contracts together to
+      =e838d85d9=, the tip of the platform's own =agents-to-dev-2026-09-30=
+      stabilisation branch: the TPWI M14–M16 work that product =agents= had
+      already pinned at =eb97ce7b7= (merged with platform =dev=, which brings
+      PR #51), the =test_= rename of the worker-registry ACL test, the
+      canonical artifact renderer, and the promotion parent-ref CI step. The
+      product's =agents= work depends on that platform work, so the pair is
+      stabilised and landed together; once the platform promotion lands, the
+      pin moves to its merge commit on platform =dev=. Its =Cargo.lock=
+      keeps the SQLx-core pin at =9227e4d9=, has zero =166dbaa9=, and returns
+      no superproject crate to =0.5.0=. Meanwhile on =agents= the gitlink then advanced to
       =eb97ce7b7= (=e1d9886b8=; nine platform commits past =1d53feb3a=, TPWI
       M14-M16 among them), once more without moving the lock, and the
       2026-09-30 dev-into-agents reconciliation re-locks onto =eb97ce7b7= the
@@ -612,10 +623,15 @@
       NAR-hash cross-check below predates this revision). =26ce1281b= then
       advanced the gitlink to =606f23ae6= (two platform commits past
       =eb97ce7b7=, the M17 ledger entry) without moving the lock again; the
-      lock and oracles were re-locked onto it the same way. The product
+      lock and oracles were re-locked onto it the same way.
+      The platform promotion landed as platform#54 (=28cc955e8=), and
+      the 2026-10-02 dev-into-agents merge-back pins =c6b744331=, platform
+      =agents= after its own dev merge-back, which contains both =d5c8ac1=
+      and =ebd9f3a=. Gitlink, lock and identity contracts moved together.
+      The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-cvW39+RsOqBl7aGMnA3UNaFlNAXytFYtGZDzGZlqwK4== with lastModified =1790792303=.
+      reviewed platform lock NAR =sha256-tnyi4e6MN6cKECqM2L6Y+ErgH9Xt/Ql28FP4PBr8qsU== with lastModified =1790918979=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
@@ -1105,9 +1121,9 @@
     - test_name: nix build --no-link .#webui-csr-deps
       description: Focused credential-free Linux Nix build realizes the dependency-only Yarn cache with explicit Linux/Darwin x64/arm64 glibc/musl optional-native package coverage and the reviewed manifest fingerprint. The real forced build with a temporary fake hash reports the hash to pin; no fake hash remains in source.
       status: passing locally on x86_64-linux (forced matrix fetch hash =sha256-SRBkPgXTrskTEs1HW6lTDUOIx2zazUg11DN716zi+OM==; final pinned =nix build --no-link .#webui-csr-deps= succeeded with the cached FOD on source subsequently signed as =96fc0cf13=). Fresh =0b44c9527= real Mac Nix jobs passed checkout and Setup Nix. Package job =104555954258= failed later in =ah-cli= source because filtered =ah-rust-workspace-src= lacked the server plist for =include_str!=; the narrow corrected fileset was independently reviewed and signed as =2748d30fc=; on newer signed =fea8fe021= Mac package job =104591025606= COMPILED =ah-cli= with that plist, then FAILED the mandatory Attic push on repeated HTTP 504, so the complete package job still did not pass. The =0b44c9527= Mac devshell job was CANCELLED by workflow supersession, so it has no closure/Attic verdict. No usable Darwin package closure/Attic publication is established; independent CSR-deps-only Darwin realization remains pending.
-    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=606f23ae62158404c2e4847690c6ff39797b6934&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
+    - test_name: nix build --no-link --override-input platform "git+file:$PWD/platform?rev=c6b744331d75d8a246261c59f00d80e8de8a62b5&shallow=1" .#checks.x86_64-linux.ah-migrate-package .#checks.x86_64-linux.ah-platform-access-point-package .#checks.x86_64-linux.ahpr-m01-legacy-signed-context-bridge
       description: A credential-free Linux Nix build overrides only the current private platform input with the authenticated exact local Git source at the locked revision, then realizes the current ah-migrate package check, current commercial access-point package check, and separately frozen exact-legacy bridge contract check together.
-      status: pending current-head Linux-runner realization for reviewed platform =606f23ae62158404c2e4847690c6ff39797b6934=; every prior realization is historical and does not evidence this pin
+      status: pending current-head Linux-runner realization for reviewed platform =c6b744331d75d8a246261c59f00d80e8de8a62b5=; every prior realization is historical and does not evidence this pin
     - test_name: rollout_ledger_accepts_exact_authorized_production_topology_and_systemd_modes
       description: Unit coverage accepts the independently authorized exact two-access-point/two-executor-gateway production topology through each safe systemd/operator file mode.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)

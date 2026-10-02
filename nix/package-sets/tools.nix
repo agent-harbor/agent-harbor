@@ -631,6 +631,16 @@
         );
 
       goose-versions = mkGithubVersions "goose";
+      # The one Goose the interactive dev shell and the live-Goose tests drive.
+      # It must come from the rolling window, not from `pkgs.goose-cli`: the
+      # pinned nixpkgs carries 1.28.0, which is far outside the declared window
+      # (currently 1.46.0+), so every "real goose" assertion was really being
+      # made about a build this repo does not pin. Building ONE version at shell
+      # entry is cheap; the rest of the window stays in `agentVersionMatrix`,
+      # which is why goose is excluded from `agentVersionSymlinks` below.
+      goose-default-package =
+        assert builtins.elem agentVersions.goose-default agentVersions.goose;
+        goose-versions.${agentVersions.goose-default};
       opencode-versions = mkGithubVersions "opencode";
 
       # copilot: the runnable CLI is a ~140 MB self-contained native binary
@@ -661,6 +671,31 @@
           buildInputs = lib.optionals isLinux [
             pkgs.stdenv.cc.cc.lib
             pkgs.glibc
+          ];
+          # 1.0.78+ bundles @webviewjs/webview, a native module for the CLI's
+          # OPTIONAL desktop webview (the browser-based sign-in window). It
+          # links the whole GTK/WebKit stack, which auto-patchelf cannot
+          # satisfy from the two libraries above, so every in-window copilot
+          # version failed to build. The headless CLI this repo drives never
+          # loads that module, and pulling WebKitGTK into thirteen per-version
+          # closures to patch a module nothing dlopens is not a trade worth
+          # making. Ignore exactly its dependencies, by soname: a NEW missing
+          # dependency still fails the build loudly, which is what should
+          # happen when upstream links something else.
+          autoPatchelfIgnoreMissingDeps = lib.optionals isLinux [
+            "libcairo.so.2"
+            "libdbus-1.so.3"
+            "libgdk-3.so.0"
+            "libgdk_pixbuf-2.0.so.0"
+            "libgio-2.0.so.0"
+            "libglib-2.0.so.0"
+            "libgobject-2.0.so.0"
+            "libgtk-3.so.0"
+            "libjavascriptcoregtk-4.1.so.0"
+            "libsoup-3.0.so.0"
+            "libwayland-client.so.0"
+            "libwebkit2gtk-4.1.so.0"
+            "libxdo.so.3"
           ];
           dontConfigure = true;
           dontBuild = true;
@@ -996,8 +1031,12 @@
       # locally-built Goose binary as `goose-local`. AgentType::Goose prefers
       # this name so the matrix harness can target a specific Goose build
       # without competing with system-installed `goose` shells.
+      #
+      # Both this alias and the bare `goose` on the dev-shell PATH resolve to
+      # `goose-default-package`, so "the Goose the harness drives" and "the
+      # Goose this repo pins" are the same binary.
       goose-local = pkgs.writeShellScriptBin "goose-local" ''
-        exec ${pkgs.goose-cli}/bin/goose "$@"
+        exec ${goose-default-package}/bin/goose "$@"
       '';
 
       # Grok Build is xAI's coding-agent CLI. nixpkgs does not package it, but
@@ -1182,6 +1221,7 @@
           claude-code-versions
           codex-versions
           goose-versions
+          goose-default-package
           opencode-versions
           gemini-versions
           qwen-versions
@@ -1203,32 +1243,31 @@
         # in ordinary Linux VM starting-point builds. The full developer and
         # CI bundles below can include heavier or less-cached interactive tools,
         # but this shared subset keeps the common agent surface consistent.
-        reviewCodingAgents =
-          lib.optional (pkgs ? goose-cli) pkgs.goose-cli
-          ++ lib.optional (pkgs ? goose-cli) goose-local
-          ++ [
-            claude-code-default-package
-            pkgs.gemini-cli
-            opencode-package
-            opencode-local
-            qwen-default-package
-            cursor-default-package
-            codex-default-package
-            agy-default-package
-            claude-with-playwright
-            pkgs.github-copilot-cli
-            # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
-            # is Jordan MacDonald's modal text editor, which shadowed the agent and
-            # broke `ah agent start --agent amp` (it resolved `which amp` to the
-            # editor). `amp-cli` is sourced from nixpkgs-agents via the overlay in
-            # nix/package-sets/rust-toolchain.nix (absent in the pinned nixpkgs).
-            pkgs.amp-cli
-            claude-code-acp-package
-            claude-code-acp-alias
-            pkgs.codex-acp
-          ]
-          ++ lib.optional (grok-build != null) grok-build
-          ++ lib.optional (grok-build == null) grok-install-note;
+        reviewCodingAgents = [
+          goose-default-package
+          goose-local
+          claude-code-default-package
+          pkgs.gemini-cli
+          opencode-package
+          opencode-local
+          qwen-default-package
+          cursor-default-package
+          codex-default-package
+          agy-default-package
+          claude-with-playwright
+          pkgs.github-copilot-cli
+          # The REAL Sourcegraph coding agent (`bin/amp`), NOT `pkgs.amp` — that
+          # is Jordan MacDonald's modal text editor, which shadowed the agent and
+          # broke `ah agent start --agent amp` (it resolved `which amp` to the
+          # editor). `amp-cli` is sourced from nixpkgs-agents via the overlay in
+          # nix/package-sets/rust-toolchain.nix (absent in the pinned nixpkgs).
+          pkgs.amp-cli
+          claude-code-acp-package
+          claude-code-acp-alias
+          pkgs.codex-acp
+        ]
+        ++ lib.optional (grok-build != null) grok-build
+        ++ lib.optional (grok-build == null) grok-install-note;
 
         # AI-powered coding assistants and related tools
         # Prefer nixpkgs packages so flake input bumps reuse the official binary

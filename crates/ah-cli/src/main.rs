@@ -311,6 +311,11 @@ async fn run() -> Result<()> {
         Some(Commands::Plan(_)) => true,
         Some(Commands::Exec(_)) => true,
         Some(Commands::Design(_)) => true,
+        // `ah branch` exec/enter (and `create --exec`) hand the terminal to a
+        // command of the user's choosing. `ah`'s own tracing must not interleave
+        // with that command's stderr, so it goes to a file instead — the same
+        // reason the agent launchers do.
+        Some(Commands::Branch(args)) => args.runs_a_command(),
         // browser-profiles reads cookie databases which produces debug output
         Some(Commands::BrowserProfiles(_)) => true,
         // browser automation lifecycle/doctor checks may launch Electron.

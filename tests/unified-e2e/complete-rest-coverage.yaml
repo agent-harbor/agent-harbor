@@ -731,6 +731,14 @@ endpoints:
     scenarios: [complete-rest-m13-browser-open-ide-modes]
   - endpoint: POST /api/onboard/enable-fskit
     scenarios: [complete-rest-m13-browser-open-ide-modes]
+  # Onboarding decisions over REST (Fleet-Connect M6) — the GUI wizard's
+  # sign-in grant + mode switches, answered from the shared OnboardingBackend.
+  - endpoint: POST /api/onboard/sign-in
+    scenarios: [test_onboard_sign_in_starts_device_flow_grant]
+  - endpoint: GET /api/onboard/sign-in/status
+    scenarios: [test_onboard_signin_status_reports_daemon_enrollment_state]
+  - endpoint: POST /api/onboard/modes
+    scenarios: [test_onboard_modes_endpoint_returns_resolved_state]
   # Scheduled Tasks — CRUD (Scheduled-Tasks.milestones.org S.2)
   - endpoint: POST /api/v1/scheduled-tasks
     scenarios: [complete-rest-scheduled-tasks-s2-rest-crud]
@@ -843,6 +851,12 @@ endpoints:
     scenarios: [complete-rest-executor-enrollment-m13-cloud-vm-enroll]
   - endpoint: POST /api/v1/executors/bootstrap-pickup/{param}
     scenarios: [complete-rest-executor-enrollment-m13-cloud-vm-enroll]
+  # Executor self-enroll + team share (Fleet Connect M1) — add your own
+  # machine without an administrator, then widen it to the team.
+  - endpoint: POST /api/v1/executors/self-enroll
+    scenarios: [e2e_self_enroll_token_redeems_over_real_quic]
+  - endpoint: POST /api/v1/executors/{param}/share
+    scenarios: [test_enroll_share_widens_owner_scoped_executor_to_team]
   # VM Session Launch (Legacy-Retirement-Integration.plan.org LR3)
   - endpoint: POST /api/v1/vm-sessions/launch
     scenarios: [complete-rest-legacy-retirement-lr3-vm-session-launch]

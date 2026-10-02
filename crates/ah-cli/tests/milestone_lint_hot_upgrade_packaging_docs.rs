@@ -713,7 +713,18 @@ fn shell_words(text: &str) -> Vec<String> {
                 .trim_end_matches(';')
                 .to_string()
         })
-        .filter(|word| !word.is_empty() && !word.starts_with('$') && !word.contains('='))
+        // A retry loop such as `for _ in $(seq 1 30); do` contributes shell
+        // syntax fragments (`$(seq`, `1`, `30)`), not binary names. Binary
+        // names never contain parentheses and are never purely numeric, so
+        // those words are dropped rather than inventoried as components.
+        .filter(|word| {
+            !word.is_empty()
+                && !word.starts_with('$')
+                && !word.contains('=')
+                && !word.contains('(')
+                && !word.contains(')')
+                && !word.chars().all(|c| c.is_ascii_digit())
+        })
         .collect()
 }
 

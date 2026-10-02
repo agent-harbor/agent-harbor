@@ -47,7 +47,7 @@ that service at all, while `ah agent fs status` continues to advertise it.
 
 **The specification is incomplete here**, and the gap is the reason a packaging change
 could silently remove a documented capability: the overview specifies the provider's
-behaviour but says nothing about what the privileged daemon must be *able to do* for
+behaviour but says nothing about what the privileged daemon must be _able to do_ for
 that provider to work — that mounts it creates must be observable by its clients. That
 requirement exists only as an assertion in the client (`get_mounted_dataset_mountpoint`)
 and as an unstated assumption in the unit file. **Proposed**: the daemon's contract

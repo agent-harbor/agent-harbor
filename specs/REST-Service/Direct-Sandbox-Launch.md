@@ -5,6 +5,10 @@ last_updated: 2026-09-24
 ---
 
 <!-- cspell:words GARM GOSTI JIT pgid starttime -->
+<!-- JJZCI is not a word: it is a fragment the tokenizer finds inside the
+     base64 `cleanupToken` example below, so it is ignored here rather than
+     added to the shared dictionary. -->
+<!-- cspell:ignore JJZCI -->
 
 # Direct (no-agent) Sandbox Launch — REST API
 

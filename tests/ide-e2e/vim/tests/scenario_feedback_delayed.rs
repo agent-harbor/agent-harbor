@@ -8,12 +8,12 @@
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio as StdStdio};
+use std::process::Stdio as StdStdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use ide_e2e_harness::ScenarioHarness;
+use ide_e2e_harness::{ScenarioHarness, resolve_or_build_workspace_binary};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -207,11 +207,10 @@ struct PostedTask {
 }
 
 async fn post_feedback_task(harness: &ScenarioHarness, evidence_name: &str) -> Result<PostedTask> {
-    let repo = repo_root()?;
+    let _repo = repo_root()?;
     let workspace = prepare_workspace(evidence_name)?;
     install_feedback_gate_script(&workspace)?;
-    let mock_agent =
-        resolve_workspace_binary(&repo, "mock-agent", "mock-agent", "AH_MOCK_AGENT_BINARY")?;
+    let mock_agent = resolve_or_build_workspace_binary("mock-agent")?;
     let evidence_dir = harness.evidence_dir().join(evidence_name);
     std::fs::create_dir_all(&evidence_dir)
         .with_context(|| format!("creating {}", evidence_dir.display()))?;
@@ -694,32 +693,6 @@ fn configure_short_socket_dir() -> Result<()> {
     std::fs::create_dir_all(&socket_dir)?;
     std::env::set_var("AH_SOCKET_DIR", socket_dir);
     Ok(())
-}
-
-fn resolve_workspace_binary(
-    repo: &Path,
-    binary_name: &str,
-    package_name: &str,
-    env_name: &str,
-) -> Result<String> {
-    if let Ok(configured) = std::env::var(env_name) {
-        return Ok(configured);
-    }
-    let candidate = repo
-        .join("target")
-        .join("debug")
-        .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
-    if !candidate.exists() {
-        let status = StdCommand::new("cargo")
-            .args(["build", "-p", package_name, "--bin", binary_name])
-            .current_dir(repo)
-            .status()
-            .with_context(|| format!("building {binary_name}"))?;
-        if !status.success() {
-            bail!("cargo build -p {package_name} --bin {binary_name} failed with {status}");
-        }
-    }
-    Ok(candidate.to_string_lossy().into_owned())
 }
 
 fn http_client() -> Result<reqwest::Client> {

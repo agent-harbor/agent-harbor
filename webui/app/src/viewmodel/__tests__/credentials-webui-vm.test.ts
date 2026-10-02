@@ -131,7 +131,12 @@ describe('test_credentials_webui_viewmodel', () => {
         view({
           shared: false,
           executors: [
-            { executor: 'laptop', urgency: 'none', health: 'healthy', reactive_unauthorized: false },
+            {
+              executor: 'laptop',
+              urgency: 'none',
+              health: 'healthy',
+              reactive_unauthorized: false,
+            },
             {
               executor: 'ci',
               urgency: 'expiry-re-login',
@@ -168,7 +173,12 @@ describe('test_credentials_webui_viewmodel', () => {
         view({
           kind: 'static-key',
           executors: [
-            { executor: null, urgency: 'rotation-due', health: 'healthy', reactive_unauthorized: false },
+            {
+              executor: null,
+              urgency: 'rotation-due',
+              health: 'healthy',
+              reactive_unauthorized: false,
+            },
           ],
         }),
       );

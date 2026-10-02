@@ -1440,8 +1440,14 @@ Request:
 
 Behavior:
 
-- Appends the message to the session log stream and forwards it to the recorder/task controller as injected input so the running agent receives it immediately.
-- If the session is paused, the server responds `400 Bad Request` and does not enqueue the prompt.
+- Commits the message to the session's durable delivery inbox and then routes it through the
+  unified [`Session::deliver`](../Session-Lifecycle.md#unified-delivery) boundary. Delivery is
+  **liveness-agnostic**: a running session is pushed (through its registered structured-prompt
+  consumer when it has one, otherwise through the PTY that wraps its TUI), and a session that
+  is not running is resumed and then consumes the queued message. The caller does not need to
+  know which launcher started the session.
+- A paused session is therefore **resumed**, not rejected. (This replaces the earlier
+  "`400 Bad Request` if the session is paused" rule, which contradicted Session-Lifecycle.)
 - Rate limited per tenant/project (same bucket as `session/prompt` over ACP); bodies are capped at 16 KiB to align with recorder guardrails.
 
 Participant attribution (`from`):
@@ -1457,19 +1463,38 @@ Compatibility:
 
 Responses:
 
-- `200 OK` with echo payload:
+- `200 OK` with the durable delivery outcome:
 
 ```json
 {
   "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-  "accepted": true
+  "accepted": true,
+  "operationId": "sdo-01HVZ6...",
+  "deliveryState": "delivered"
 }
 ```
+
+- `operationId` is the stable journal identity of the delivery. It is absent only when no
+  operation was created at all (for example, a context-limit rejection). A caller may supply
+  it in the request to make a retry idempotent.
+- `deliveryState` is the durable operation's honest current state: `pending`, `claimed`,
+  `delivered`, `rejected`, `uncertain` or `reconciled`.
+- `accepted` is `true` for `pending`, `claimed`, `acknowledged` and `delivered` — the message
+  is committed and either delivered or still owned by a materializer that will deliver it.
+- When `accepted` is `false` the body carries a `stopReason`, one of
+  `structured_prompt_unavailable` (no transport could reach the session),
+  `delivery_rejected` (a registered consumer explicitly refused the frame),
+  `delivery_uncertain` (the outcome is ambiguous and awaits reconciliation),
+  `delivery_reconciled`, or `context_limit`.
 
 - `4xx` Problem+JSON on validation/auth errors as per convention.
 
 Notes:
 
+- `delivered` means the message reached the transport the session offered. Over a
+  structured-prompt consumer that is an acknowledged new agent turn; over the terminal it
+  means the bytes were written to the PTY, which cannot report whether the agent consumed
+  them. See [Session-Lifecycle § Unified Delivery](../Session-Lifecycle.md#unified-delivery).
 - This endpoint is transport-parity with ACP `session/prompt`; IDE/TUI clients can use REST when ACP is unavailable.
 - Binary payloads are not supported; attach files via existing workspace/upload APIs and reference them from the text prompt.
 
@@ -2085,10 +2110,16 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   `sessionId`, the response is delivered through the durable session
   delivery inbox required by
   [Session-Lifecycle.md](../Session-Lifecycle.md), and the feedback row is
-  finalized by that same transaction rather than beforehand. The status
-  therefore reports what actually committed:
+  finalized by that same transaction rather than beforehand. Delivery is
+  liveness-agnostic: a running session is pushed (through its registered
+  structured-prompt consumer, or else through the PTY that wraps its TUI),
+  and a session that is not running is resumed first. How the session
+  happens to be running never decides whether the answer is accepted. The
+  status therefore reports what actually committed:
   - `answered` — the durable operation reached `delivered`; the feedback
-    row and the session history were finalized together.
+    row and the session history were finalized together. Over the terminal
+    route `delivered` means the answer was written to the session's PTY,
+    which cannot report whether the agent consumed it.
   - `pending` — the response was accepted and durably reserved, but the
     operation has not finished yet (typically `pending`, awaiting the
     active session materializer, e.g. because the session is dormant and
@@ -2122,7 +2153,18 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   > Unifying them would be a breaking wire change.
 
   Responding to a request that is already `answered`, `expired`, or
-  `withdrawn` returns `409 Conflict`.
+  `withdrawn` returns `409 Conflict`. An exact replay of the decision that
+  was already committed is _not_ a conflict: it returns `200 OK` with the
+  committed state and delivers nothing a second time.
+
+  A pending request is never refused because of how its session is running.
+  The remaining failures are genuine transport failures, reported with the
+  problem type rather than as a feedback-state conflict: the session has no
+  reachable transport at all (no structured-prompt consumer, no terminal
+  connection, and, when it is not running, no successful resume); a
+  registered consumer explicitly refused the frame; or the outcome is
+  ambiguous and the operation is quarantined as `uncertain` until it is
+  reconciled.
 
 - `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}`
 
@@ -4802,7 +4844,7 @@ claims that an endpoint exists.
 | planned     | POST /api/v1/scheduled-tasks/validate-schedule          | none                                                                        | WebUI / TUI preview hook; CLI translates natural-language hints via this endpoint          |
 | planned     | GET /api/v1/scheduled-tasks/{id}/next-fires             | none                                                                        | Surfaced inline by `ah scheduled-task show`                                                |
 | planned     | none                                                    | ah session resume <SESSION_ID> --message <TEXT>                             | REST resume has no message body; use ah session prompt after resume                        |
-| planned     | none                                                    | ah session attach <SESSION_ID>                                              | Local multiplexer attach has no REST endpoint or CLI implementation in M18                 |
+| implemented | WS /api/v1/sessions/{id}/terminal                       | ah session attach <SESSION_ID>                                              | Cross-machine terminal attach; server mediates over the executor enrollment channel        |
 | planned     | none                                                    | ah session run <SESSION_ID> <PROCESS>                                       | Local namespace process launch has no REST endpoint or CLI implementation in M18           |
 | planned     | none                                                    | ah session diff --format split/html                                         | Current CLI prints server unified diffs only                                               |
 

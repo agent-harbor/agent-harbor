@@ -411,8 +411,9 @@ async fn test_session_supervision_pin_gc_root_publication_and_foreign_release() 
             let reference_id = ah_domain_types::session_obligation_payload_reference_id(&id, "tool")?;
             let reference_path = activation.store.live_references_dir().join(format!("{reference_id}.json"));
             let missing = activation._directory.path().join("never-created");
-            // read_json sees NotFound at preflight; actual create-if-absent
-            // encounters this owned dangling alias and cannot publish JSON.
+            // Preflight refuses this owned dangling alias before any read:
+            // validate_managed_path rejects the redirection, so neither the
+            // JSON read nor create-if-absent ever runs for this path.
             symlink(&missing, &reference_path)?;
             anyhow::ensure!(store.pin_persisted_payloads(&activation.store, &id, std::slice::from_ref(&payload)).await.is_err());
             anyhow::ensure!(std::fs::read_link(&reference_path)? == missing);
@@ -420,10 +421,16 @@ async fn test_session_supervision_pin_gc_root_publication_and_foreign_release() 
                 "failed reference publication must not create an orphan GC root");
             let terminal = authorized_terminal_state(&id, 0, ObservedExecution::Absent, TerminalActionKind::Cancel);
             anyhow::ensure!(store.commit_terminal(&terminal, 0).await?);
-            anyhow::ensure!(store.release_terminal_payloads(&activation.store, &id).await? == 0);
+            // Terminal release is fail-closed as well: a squatting alias is
+            // a refused redirection, not an absent reference, so release
+            // reports the refusal instead of silently completing.
+            anyhow::ensure!(store.release_terminal_payloads(&activation.store, &id).await.is_err());
             anyhow::ensure!(std::fs::read_link(&reference_path)? == missing);
             // Retire only our exact dangling fixture alias after assertions.
             std::fs::remove_file(&reference_path)?;
+            // After operator cleanup the retry completes: nothing was ever
+            // published, so zero references are removed.
+            anyhow::ensure!(store.release_terminal_payloads(&activation.store, &id).await? == 0);
 
             let id = unique("gc-foreign-target-release");
             let mut launch = activation.bind(admission(&id, nonterminal_state(
@@ -1864,8 +1871,14 @@ async fn test_session_supervision_legacy_explicit_model_remains_readable() -> Re
         // exact persisted shape without disabling the immutable-capsule trigger
         // or asking the current writer to serialize an obsolete representation.
         let session_id = unique("persisted-model-fixture");
+        // Persisted-capsule fixtures are never recovery candidates. The
+        // PostgreSQL database is shared by the whole suite, and
+        // list_recovery_candidates decodes every progressing row it
+        // selects: a malformed fixture left as progressing would fail
+        // unrelated tests that list candidates. Suspended fixtures stay
+        // readable by session id, which is all this test asserts.
         let copied_columns = "org_id, task_id, branch_id, owner_id, launch_surface_id, \
-            management_mode, desired_progress, observed_execution, profile_generation, \
+            management_mode, observed_execution, profile_generation, \
             execution_epoch, agent_software, integration_kind, agent_version_constraint, \
             capability_revision, native_session_id, acp_session_id, remote_thread_id, \
             conversation_id, provider_job_id, launch_capsule_revision, activation_payload_identity, \
@@ -1877,8 +1890,8 @@ async fn test_session_supervision_legacy_explicit_model_remains_readable() -> Re
         let query = format!(
             "INSERT INTO session_obligations \
              (obligation_id, session_id, launch_capsule_json, start_effect_root_id, \
-              payload_release_authority, {copied_columns}) \
-             SELECT {}, {}, {}, {}, {}, {copied_columns} FROM session_obligations \
+              payload_release_authority, desired_progress, {copied_columns}) \
+             SELECT {}, {}, {}, {}, {}, 'suspended', {copied_columns} FROM session_obligations \
              WHERE session_id = {}",
             binds[0], binds[1], binds[2], binds[3], binds[4], binds[5]
         );

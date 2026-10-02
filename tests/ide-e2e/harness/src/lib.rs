@@ -14,6 +14,7 @@ pub mod page_objects;
 
 pub use harness::{
     EvidenceBundleSummary, EvidenceInput, LlmMockServer, RestSurfaceKind, ScenarioHarness,
+    resolve_or_build_workspace_binary,
 };
 pub use host::{EditorHost, Screen};
 pub use ide_e2e_harness_macros::scenario_test;

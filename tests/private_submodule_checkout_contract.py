@@ -73,23 +73,8 @@ SHARED_LINT_SECRETS = {
     "CI_TOKEN_PROVIDER_APP_ID": "${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}",
     "CI_TOKEN_PROVIDER_PRIVATE_KEY": "${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}",
 }
-
-# A caller of the shared lint workflow in the shape the contract requires;
-# the mutation suite breaks it one way at a time.
-LINT_CALLER_SECRETS = (
-    "    secrets:\n"
-    "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n"
-    "      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}\n"
-)
-LINT_CALLER = (
-    "on: workflow_dispatch\n"
-    "jobs:\n"
-    "  lint:\n"
-    f"    uses: {SHARED_LINT_WORKFLOW}dev\n"
-    + LINT_CALLER_SECRETS
-    + "    permissions:\n"
-    "      contents: read\n"
-)
+# Name of the synthetic shared-lint caller the mutation suite adds.
+SHARED_LINT_FIXTURE = "zz-shared-lint-caller.yml"
 
 
 class ContractError(Exception):
@@ -221,16 +206,22 @@ def mutation_suite(workflows: dict[str, str]) -> int:
         require(old in text, f"mutation source missing in {name}: {old!r}")
         return {**workflows, name: text.replace(old, new, 1)}
 
-    # No workflow here calls the shared lint workflow any more (the
-    # agents-branch lint caller was removed: `agents` runs no CI), so the
-    # secrets rule for its callers is driven on a synthetic caller, shaped
-    # exactly as that one was.  The positive control proves the caller is
-    # accepted as written, so each negative arm fails for its own reason.
-    def with_lint_caller(old: str, new: str) -> dict[str, str]:
-        require(old in LINT_CALLER, f"mutation source missing in the lint caller: {old!r}")
-        return {**workflows, "zz-shared-lint.yml": LINT_CALLER.replace(old, new, 1)}
-
-    validate({**workflows, "zz-shared-lint.yml": LINT_CALLER})
+    # No workflow here calls the shared lint workflow any more: its only
+    # caller, the `agents` lint workflow, was withdrawn with the no-CI-on-
+    # `agents` policy. The rule still binds any future caller, so exercise it
+    # on a synthetic one. The unmutated caller must pass, or the two mutations
+    # below would be rejected for the wrong reason.
+    shared_lint_secrets = "".join(
+        f"      {name}: {value}\n" for name, value in SHARED_LINT_SECRETS.items()
+    )
+    shared_lint_caller = (
+        "on: workflow_dispatch\n"
+        "jobs:\n"
+        "  lint:\n"
+        f"    uses: {SHARED_LINT_WORKFLOW}dev\n"
+        "    secrets:\n" + shared_lint_secrets
+    )
+    validate({**workflows, SHARED_LINT_FIXTURE: shared_lint_caller})
 
     token = (
         "      - name: Generate token for internal submodules\n"
@@ -274,15 +265,20 @@ def mutation_suite(workflows: dict[str, str]) -> int:
             token,
             "      - name: Unrelated token\n        id: other-token\n",
         ),
-        "shared-lint-secrets-inherit": with_lint_caller(
-            LINT_CALLER_SECRETS,
-            "    secrets: inherit\n",
-        ),
-        "shared-lint-extra-secret": with_lint_caller(
-            "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n",
-            "      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}\n"
-            "      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}\n",
-        ),
+        "shared-lint-secrets-inherit": {
+            **workflows,
+            SHARED_LINT_FIXTURE: shared_lint_caller.replace(
+                shared_lint_secrets, "    secrets: inherit\n"
+            ),
+        },
+        "shared-lint-extra-secret": {
+            **workflows,
+            SHARED_LINT_FIXTURE: shared_lint_caller.replace(
+                shared_lint_secrets,
+                shared_lint_secrets
+                + "      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}\n",
+            ),
+        },
         "new-bare-checkout-yarn-job": {
             **workflows,
             "zz-new.yml": (

@@ -77,6 +77,69 @@ const SESSION_FILE_AGREEMENT_TIMEOUT_HEADROOM: Duration = Duration::from_secs(12
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Set by the archive-capture driver (`just capture-agent-archive` /
+/// `scripts/capture-agent-archives.sh`) to mark a run whose recorded request
+/// becomes a COMMITTED fixture.
+const CAPTURE_RUN_ENV: &str = "AH_AGENT_ARCHIVE_CAPTURE";
+
+/// This run's scratch tree, rooted so the capture cannot record personal files.
+///
+/// Agents discover instruction files by walking their ancestor directories and
+/// send what they find to the model — correct agent behavior. On Linux
+/// `scripts/run-test-suite.sh` roots `AH_TEST_TMPDIR` (and therefore `TMPDIR`)
+/// at `$HOME/.aht-<hash>/run-<pid>`, so that walk runs straight through the
+/// developer's home directory. A capture turns whatever the agent sent into a
+/// committed fixture, which is how 26 of them came to carry the capturing
+/// developer's `~/.claude/CLAUDE.md` — see
+/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`.
+///
+/// A capture run therefore roots its scratch tree outside `$HOME`, where no
+/// personal instruction file can be an ancestor. An ORDINARY run keeps the
+/// suite's shared root: it writes no committed artifact, and
+/// `scripts/cleanup-test-processes.sh` finds its strays by matching
+/// `/.aht-<hash>/run-` in process arguments, which only works while the tree
+/// stays where the wrapper put it.
+fn agreement_scratch_dir() -> Result<tempfile::TempDir> {
+    if std::env::var_os(CAPTURE_RUN_ENV).is_none() {
+        return Ok(tempfile::tempdir()?);
+    }
+
+    let base = capture_scratch_base();
+    std::fs::create_dir_all(&base)
+        .with_context(|| format!("create capture scratch base {}", base.display()))?;
+    let dir = tempfile::Builder::new()
+        .prefix("ah-capture-")
+        .tempdir_in(&base)
+        .with_context(|| format!("create capture scratch dir under {}", base.display()))?;
+    tracing::info!(
+        "{CAPTURE_RUN_ENV} set: rooting the agent workspace at {} so no personal \
+         instruction file is an ancestor",
+        dir.path().display(),
+    );
+    Ok(dir)
+}
+
+/// A scratch base with no user home directory above it.
+///
+/// `/var/tmp` rather than `/tmp`: it is disk-backed where `/tmp` is commonly a
+/// tmpfs sized for a fraction of RAM, and it is short, which matters because
+/// the suite binds unix sockets roughly 66 bytes below this base and Linux
+/// stops at 108 (`sockaddr_un`). The override exists for hosts where
+/// `/var/tmp` is unwritable or too small.
+fn capture_scratch_base() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("AH_AGENT_ARCHIVE_CAPTURE_BASE") {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\ah-capture")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/var/tmp/ah-capture")
+    }
+}
+
 /// Initialize tracing (idempotent).
 fn init_tracing() {
     let _ = FmtSubscriber::builder()
@@ -2139,7 +2202,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     let scenario_path = scenarios_dir().join(config.scenario);
     require_agreement_scenario(&scenario_path)?;
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = agreement_scratch_dir()?;
     let ah_binary = ah_core::agent_executor::ah_full_path()
         .map(PathBuf::from)
         .map_err(anyhow::Error::msg)
@@ -2249,6 +2312,23 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             "1".to_string(),
         ),
     ];
+
+    // A capture also has to move the agent's TEMP directory. The harness fakes
+    // HOME and the XDG roots but lets TMPDIR through, and on Linux
+    // scripts/run-test-suite.sh points that at $HOME/.aht-<hash>/run-<pid> —
+    // which opencode (for one) quotes verbatim into its bash tool description
+    // ("Use `<tmp>/opencode` for temporary work"). That lands in the `tools`
+    // array, so it reaches the canonical archive and not just the recorded
+    // prompt. Ordinary runs keep the suite's TMPDIR so their agent scratch
+    // stays where cleanup-test-processes.sh looks for it.
+    if std::env::var_os(CAPTURE_RUN_ENV).is_some() {
+        let capture_tmp = temp_dir.path().join("tmp");
+        std::fs::create_dir_all(&capture_tmp)?;
+        let capture_tmp = capture_tmp.to_string_lossy().to_string();
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            agent_env_overrides.push((key.to_string(), capture_tmp.clone()));
+        }
+    }
 
     // Multi-Version-Agent-Compatibility M4: when the caller pinned a
     // per-version binary (`AH_INSTALLED_*_VERSIONS` matrix), route the
@@ -5445,8 +5525,8 @@ fn resolve_agent_launch_in_install(install_dir: &Path, tool: &str) -> Result<Res
 #[cfg(test)]
 mod change_point_resolution_tests {
     use acp_client_runs_scenario::version_matrix::{
-        agent_archive_dir_for, nix_window_order, parse_nix_version_list, require_agent_archive_dir,
-        resolve_change_point, workspace_root,
+        nix_window_order, parse_nix_version_list, require_agent_archive_dir, resolve_change_point,
+        workspace_root,
     };
     use std::collections::HashSet;
     use std::fs::File;
@@ -5548,19 +5628,19 @@ mod change_point_resolution_tests {
     #[test]
     fn real_corpus_resolves_uncaptured_versions_to_change_points() {
         let mut log = TestLog::new("real_corpus_resolves_uncaptured_versions_to_change_points");
-        // copilot has a SINGLE change point (baseline 1.0.48); a late version
-        // with no own archive resolves to that single baseline.
-        let dir = agent_archive_dir_for("copilot", "1.0.70");
-        log.record(format_args!("copilot 1.0.70 -> {}", dir.display()));
-        assert!(
-            dir.join("tools.json").is_file(),
-            "resolved copilot dir missing tools.json: {dir:?}; {}",
-            log.hint()
-        );
+
+        // copilot: the probe this test lost when the window rolled past the
+        // only archive (1.0.48, against a 1.0.78+ window) is back, because
+        // `just capture-agent-archive copilot 1.0.78` recorded the in-window
+        // baseline. 1.0.85 has no archive of its own, so it must resolve DOWN
+        // to that baseline.
+        let dir = require_agent_archive_dir("copilot", "1.0.85")
+            .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+        log.record(format_args!("copilot 1.0.85 -> {}", dir.display()));
         assert_eq!(
             dir.file_name().unwrap().to_string_lossy(),
-            "1.0.48",
-            "copilot 1.0.70 must resolve to the single baseline change-point 1.0.48; {}",
+            "1.0.78",
+            "copilot 1.0.85 is uncaptured and must resolve to the 1.0.78 baseline; {}",
             log.hint()
         );
 
@@ -5598,27 +5678,37 @@ mod change_point_resolution_tests {
             log.hint()
         );
 
-        // claude-code: a version BETWEEN change points resolves to the right
-        // prior schema. 2.1.150 lies between change points 2.1.142 and 2.1.152,
-        // so it must resolve to 2.1.142.
-        let dir = require_agent_archive_dir("claude-code", "2.1.150")
+        // claude-code: an in-window version WITHOUT its own archive resolves
+        // to the right prior schema. 2.1.145 sits above the newest captured
+        // change point (2.1.142) and below the next in-window version with an
+        // archive, so it must resolve DOWN to 2.1.142.
+        //
+        // This used to probe 2.1.150, which has since rolled OUT of the nix
+        // window (it now jumps from 2.1.149 to 2.1.221). Out-of-window
+        // versions intentionally resolve to nothing so the matrices fail
+        // closed with the recording diagnostic, hence the move to a version
+        // that really is in-window and uncaptured.
+        let dir = require_agent_archive_dir("claude-code", "2.1.145")
             .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
-        log.record(format_args!("claude-code 2.1.150 -> {}", dir.display()));
+        log.record(format_args!("claude-code 2.1.145 -> {}", dir.display()));
         assert_eq!(
             dir.file_name().unwrap().to_string_lossy(),
             "2.1.142",
-            "claude-code 2.1.150 (between change-points 2.1.142 and 2.1.152) must resolve to 2.1.142; {}",
+            "claude-code 2.1.145 (between change-points 2.1.142 and 2.1.152) must resolve to 2.1.142; {}",
             log.hint()
         );
 
-        // opencode: 1.17.5 lies between change points 1.17.0 and 1.17.10 → 1.17.0.
-        let dir = agent_archive_dir_for("opencode", "1.17.5");
-        log.record(format_args!("opencode 1.17.5 -> {}", dir.display()));
-        assert!(dir.join("tools.json").is_file(), "{}", log.hint());
+        // opencode: likewise restored. The window rolled past every opencode
+        // archive (1.18.12+ against a newest archive of 1.17.18) until
+        // `just capture-agent-archive opencode 1.18.12` recorded the in-window
+        // baseline; 1.18.20 is uncaptured and must resolve DOWN to it.
+        let dir = require_agent_archive_dir("opencode", "1.18.20")
+            .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+        log.record(format_args!("opencode 1.18.20 -> {}", dir.display()));
         assert_eq!(
             dir.file_name().unwrap().to_string_lossy(),
-            "1.17.0",
-            "opencode 1.17.5 (between change-points 1.17.0 and 1.17.10) must resolve to 1.17.0; {}",
+            "1.18.12",
+            "opencode 1.18.20 is uncaptured and must resolve to the 1.18.12 baseline; {}",
             log.hint()
         );
 
@@ -5628,6 +5718,131 @@ mod change_point_resolution_tests {
             "{}",
             log.hint()
         );
+    }
+
+    /// The `nix/agent-versions.nix` window order for an agent, plus the scalar
+    /// `<slug>-default` pin, keyed by the question-capability agent axis.
+    ///
+    /// Claude is the one agent whose nix attribute (`claude-code`) differs from
+    /// its `software_key` (`claude`); every other key is identical. Spelled out
+    /// here rather than guessed so a rename surfaces as the empty-window
+    /// assertion below instead of silently skipping an agent.
+    fn nix_window_key(agent: ah_scenario_format::agent_question::QuestionAgent) -> &'static str {
+        use ah_scenario_format::agent_question::QuestionAgent;
+        match agent {
+            QuestionAgent::Claude => "claude-code",
+            other => other.software_key(),
+        }
+    }
+
+    /// EVERY version Agent Harbor can actually drive must map to a capability
+    /// descriptor — the product ruling "all versions should have correctly
+    /// mapped out capabilities", made durable.
+    ///
+    /// Without this the registry rots silently in one direction only. The
+    /// fixture survey
+    /// (`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`) iterates
+    /// the CAPTURED versions, so it can only check registry claims against
+    /// archives that exist; it can never notice that a version AH installs has
+    /// no descriptor at all. An unmapped version classifies as
+    /// `UnknownAgentVersion`, and the proxy turns that into a scripted question
+    /// that is never emitted — a scenario that proceeds as though it had never
+    /// asked. Walking the real window from the authoritative pin file is the
+    /// assertion that closes that direction, so the next window refresh cannot
+    /// re-open the hole.
+    #[test]
+    fn every_in_window_agent_version_resolves_to_a_question_capability() {
+        use acp_client_runs_scenario::version_matrix::nix_scalar_pin;
+        use ah_scenario_format::agent_question::QuestionAgent;
+        use ah_scenario_format::agent_question::capabilities::capability_for;
+
+        let mut log =
+            TestLog::new("every_in_window_agent_version_resolves_to_a_question_capability");
+        let mut unmapped: Vec<String> = Vec::new();
+
+        for &agent in QuestionAgent::ALL {
+            let key = nix_window_key(agent);
+            let mut window = nix_window_order(key);
+            assert!(
+                !window.is_empty(),
+                "no `{key} = [ … ]` version window in nix/agent-versions.nix for {}; the \
+                 registry cannot be checked against an agent whose window cannot be read \
+                 (renamed attribute?); {}",
+                agent.label(),
+                log.hint()
+            );
+            // The installed default is the build the native-TUI and
+            // real-agent tests actually drive, so it is checked explicitly
+            // even though it is also a window member.
+            let default_pin = nix_scalar_pin(&format!("{key}-default"))
+                .unwrap_or_else(|error| panic!("{error:#}; {}", log.hint()));
+            assert!(
+                window.contains(&default_pin),
+                "{key}-default = {default_pin:?} is not a member of the {key} window; {}",
+                log.hint()
+            );
+            window.push(default_pin);
+
+            for version in &window {
+                match capability_for(agent, Some(version)) {
+                    Some(capability) => log.record(format_args!(
+                        "{key} {version} -> question_tool={:?}",
+                        capability.question_tool
+                    )),
+                    None => unmapped.push(format!("{key} {version}")),
+                }
+            }
+        }
+
+        assert!(
+            unmapped.is_empty(),
+            "{} in-window agent version(s) resolve to NO capability descriptor \
+             (`UnknownAgentVersion`), so a scripted agentQuestion would be silently dropped \
+             for them: {unmapped:?}. Add or extend the governing entry in \
+             crates/ah-scenario-format/src/agent_question/capabilities.rs — a \
+             `VersionScope::From(<earliest in-window version>)` change point covers a whole \
+             release line. {}",
+            unmapped.len(),
+            log.hint()
+        );
+    }
+
+    /// The registry's version ordering must agree with the authoritative
+    /// chronological order in `nix/agent-versions.nix`.
+    ///
+    /// `VersionScope::From` resolves a version to the newest change point at or
+    /// below it, which is only the same thing the corpus does if "below" means
+    /// the same thing in both places. The nix list order is the corpus order
+    /// (`resolve_change_point` indexes into it directly), so this pins the
+    /// registry's comparison against it for every shape the repo pins — amp's
+    /// `0.0.<epoch>-g<sha>`, cursor's calendar ids, qwen's two-digit patches.
+    #[test]
+    fn real_window_order_matches_registry_version_ordering() {
+        use ah_scenario_format::agent_question::QuestionAgent;
+        use ah_scenario_format::agent_question::capabilities::version_at_or_above;
+
+        for &agent in QuestionAgent::ALL {
+            let key = nix_window_key(agent);
+            let window = nix_window_order(key);
+            assert!(!window.is_empty(), "no version window for {key}");
+            for pair in window.windows(2) {
+                let (earlier, later) = (&pair[0], &pair[1]);
+                assert!(
+                    version_at_or_above(later, earlier),
+                    "nix window order says {key} {later} comes after {earlier}, but the \
+                     capability registry's version ordering disagrees. `VersionScope::From` \
+                     resolution would then pick the wrong change point. Fix \
+                     `version_order_key` in \
+                     crates/ah-scenario-format/src/agent_question/capabilities.rs, or the \
+                     window list order."
+                );
+                assert!(
+                    !version_at_or_above(earlier, later),
+                    "{key} {earlier} must NOT resolve forward to the later change point \
+                     {later}"
+                );
+            }
+        }
     }
 }
 

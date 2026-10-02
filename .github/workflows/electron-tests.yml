@@ -14,7 +14,7 @@ on:
       - 'js-libs/rest-client/**'
       - '.github/workflows/electron-tests.yml'
   pull_request:
-    branches-ignore: [agents]
+    branches: [dev, stable]
     paths:
       - 'electron-app/**'
       - 'webui/app/**'

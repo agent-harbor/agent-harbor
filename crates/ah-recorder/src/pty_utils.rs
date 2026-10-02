@@ -1959,7 +1959,7 @@ mod tests {
     /// — so this runs inside the unreaped window deterministically rather than
     /// after a hopeful sleep.
     #[test]
-    fn capture_of_a_just_exited_session_leader_still_yields_a_tracker() {
+    fn test_capture_of_a_just_exited_session_leader_still_yields_a_tracker() {
         use std::io::Read as _;
 
         let mut child = spawn_session_leader("exit 0");
@@ -1988,7 +1988,7 @@ mod tests {
     /// because that comparison is what stops a recycled process-group ID or a
     /// recycled PID from being signalled.
     #[test]
-    fn an_unknown_start_time_never_proves_an_identity_current() {
+    fn test_an_unknown_start_time_never_proves_an_identity_current() {
         let mut child = spawn_session_leader("exec cat");
         let pid = child.id() as libc::pid_t;
 
@@ -2030,7 +2030,7 @@ mod tests {
     /// an unreaped child is never recovered, and the caller is never selected.
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn an_exited_leader_is_recovered_only_for_a_pinned_esrch_child() {
+    fn test_an_exited_leader_is_recovered_only_for_a_pinned_esrch_child() {
         use std::io::Read as _;
 
         let esrch = || io::Error::from_raw_os_error(libc::ESRCH);

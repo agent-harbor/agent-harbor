@@ -8,6 +8,7 @@
 
 pub mod active_team;
 pub mod admission;
+pub mod branch_workspaces;
 pub mod command_journal;
 pub mod commands;
 pub mod config_files;
@@ -159,6 +160,11 @@ pub use resource_intents::{
     ResourceIntentState, ResourceIntentStore, ResourceProvider, TenantResourceIntentStore,
 };
 
+/// Where a persistent branch's working copy lives: the durable locator
+/// `ah branch exec` / `ah branch enter` resolve a branch id or `--name`
+/// against. It is a locator only — cleanup authority stays in
+/// `resource_intents`.
+pub use branch_workspaces::{BranchWorkspace, BranchWorkspaceStore, NewBranchWorkspace};
 /// CFG7 database virtual-files source: named-file store keyed by
 /// `(org_id, scope, scope_key, name)` that holds the content an `ah-db://`
 /// file-reference points at (a reviewer prompt, an org constraints spec, a

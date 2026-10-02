@@ -31,9 +31,9 @@ export default function PortalCredentialsPage() {
   });
 
   const [factors, setFactors] = createSignal<Record<string, CredentialFactorView[]>>({});
-  const [sessions, setSessions] = createSignal<
-    Record<string, CredentialBrowserSessionView | null>
-  >({});
+  const [sessions, setSessions] = createSignal<Record<string, CredentialBrowserSessionView | null>>(
+    {},
+  );
   const [error, setError] = createSignal<string | undefined>(undefined);
 
   const loadFactors = async (id: string) => {

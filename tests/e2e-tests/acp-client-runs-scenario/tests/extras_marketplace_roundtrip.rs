@@ -27,7 +27,7 @@
 //!    fetches the artifact into a temp dir, VERIFIES its ed25519 signature
 //!    against the registry trust anchor (recomputing the content hash from the
 //!    artifact bytes), and reduces to the add-from-file primitive — landing the
-//!    store tree at `$AH_HOME/extras/<name>/` and appending `<name>` to the
+//!    store tree at `$AH_HOME/extensions/<name>/` and appending `<name>` to the
 //!    user-scope `[extras] default`. Asserted: the CLI (NOT a direct `--from`)
 //!    wrote the store tree AND the config, proving fetch+verify+add-from-file.
 //! 3. **Launch.** `ah <agent> --non-interactive --llm-api <proxy>` launches the
@@ -727,8 +727,9 @@ async fn run_cell(
     // ==================================================================
     drive_ah_extras_install(ah_bin, &ah_home, root.path(), &registry_dir).await?;
 
-    // Assert the install landed the store tree at $AH_HOME/extras/<name>/.
-    let stored = ah_home.join("extras").join(EXTRA_NAME);
+    // Assert the install landed the store tree at the canonical
+    // $AH_HOME/extensions/<name>/ (`extras/` is the legacy read fallback).
+    let stored = ah_home.join("extensions").join(EXTRA_NAME);
     if !stored.join("extra.toml").is_file() {
         bail!(
             "{:?}: `ah extras install --marketplace` did not land the store tree; expected {}",
