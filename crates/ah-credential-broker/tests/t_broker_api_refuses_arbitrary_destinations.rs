@@ -22,6 +22,12 @@
 //! claim only that instrument can settle is how you build a mirror and call it a
 //! measurement.
 
+// Unix only, but only because the library under test is: `ah_credential_broker` is
+// `#![cfg(unix)]` (src/lib.rs), so `destination`, `egress`, `redirect`, `vault` and the
+// root re-exports this file imports do not exist on other platforms. This file calls
+// no unix API itself; it runs wherever the library does.
+#![cfg(unix)]
+
 use std::fmt::Write as _;
 use std::io::Write as _;
 

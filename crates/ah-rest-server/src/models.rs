@@ -1772,7 +1772,13 @@ impl DatabaseSessionStore {
             ended_at: session.session.ended_at.map(|dt| dt.to_rfc3339()),
             agent_config: Some(serde_json::to_string(&session.session.agent)?),
             runtime_config: Some(persisted_runtime_config_json(&session.session)),
-            parent_session_ids: Some(serde_json::to_string(&session.session.parent_session_ids)?),
+            // Encoded by the SHARED helper, so a session the REST server
+            // persists and a session `ah review`'s registrar writes carry the
+            // same shape in the one ledger that serves `ah session`.
+            parent_session_ids: ah_local_db::SpawnParentage::from_ids(
+                &session.session.parent_session_ids,
+            )
+            .encode(),
             continues_from: session.session.continues_from.clone(),
             forked_from_session_id: session
                 .session
@@ -1844,11 +1850,12 @@ impl DatabaseSessionStore {
                 .map(|ts| ts.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now())
         });
-        let parent_session_ids = record
-            .parent_session_ids
-            .as_deref()
-            .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
-            .unwrap_or_default();
+        // The same type that encoded it, so a column this server cannot read
+        // back is one it could not have written.
+        let parent_session_ids =
+            ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
+                .ids()
+                .to_vec();
         let fork_snapshot =
             record.forked_from_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
                 kind: "snapshot".to_string(),
@@ -2848,12 +2855,10 @@ impl SessionStore for DatabaseSessionStore {
                         ended_at: None,
                         agent_config: Some(serialized_agent_config),
                         runtime_config: Some(runtime_config_json),
-                        parent_session_ids: Some(
-                            serde_json::to_string(
-                                &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
-                            )
-                            .unwrap_or_else(|_| "[]".to_string()),
-                        ),
+                        parent_session_ids: ah_local_db::SpawnParentage::from_ids(
+                            &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
+                        )
+                        .encode(),
                         continues_from: None,
                         forked_from_session_id: request.parent_session_id.clone(),
                         forked_from_moment_id: None,
@@ -3171,7 +3176,14 @@ impl SessionStore for DatabaseSessionStore {
                 record.pid_agent = existing.pid_agent;
                 record.log_path = existing.log_path;
                 record.workspace_path = existing.workspace_path;
-                if record.parent_session_ids.as_deref() == Some("[]") {
+                // "This projection names no parent" must not erase a parent
+                // the spawn already recorded. Asked through the shared type
+                // rather than by comparing the column to the literal `"[]"`,
+                // because a detached session is now written as a NULL column and
+                // the literal comparison silently stopped matching it.
+                if ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
+                    == ah_local_db::SpawnParentage::Detached
+                {
                     record.parent_session_ids = existing.parent_session_ids;
                 }
                 if record.continues_from.is_none() {
@@ -4354,6 +4366,77 @@ mod tests {
         let db_store = DbSessionStore::new(db.pool(), &tenant);
         let record = db_store.get(&session_id).await?.expect("session record");
         assert_eq!(record.base_snapshot_id.as_deref(), Some("clean"));
+
+        Ok(())
+    }
+
+    /// A session update that names no parent must not erase the parent the
+    /// spawn recorded.
+    ///
+    /// `InternalSession` carries parentage as a `Vec<String>`, and a projection
+    /// an executor writes while advancing a session's status does not know what
+    /// spawned it, so it names nothing. `update_session` therefore merges:
+    /// a record that names no parent keeps the parent the row already holds.
+    ///
+    /// The merge asks `ah_local_db::SpawnParentage` whether the incoming record
+    /// names a parent, and that is load-bearing rather than stylistic.
+    /// `SpawnParentage::Detached` writes NO column, so the guard this replaced
+    /// — comparing the column against the literal `"[]"` — stopped matching the
+    /// detached projection the moment the shared encoding landed, and silently
+    /// let that projection overwrite a recorded parent with nothing. The
+    /// erasure is invisible to every other assertion in this suite, which is
+    /// why it is pinned here.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("projection-must-not-erase-recorded-parentage")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let spawner = "the-session-that-spawned-this-one";
+
+        let session_id = store
+            .create_session(&test_request(Some(spawner.to_string())))
+            .await?
+            .pop()
+            .expect("session id");
+
+        let tenant = TenantContext::default();
+        let db_store = DbSessionStore::new(db.pool(), &tenant);
+        let spawned = db_store.get(&session_id).await?.expect("the spawned row");
+        log.record(format!(
+            "row after the spawn: {:?}",
+            spawned.parent_session_ids
+        ))?;
+        // The premise, asserted rather than assumed: without a recorded parent
+        // there is nothing for the merge to erase and the test would pass for
+        // the wrong reason.
+        assert_eq!(
+            ah_local_db::SpawnParentage::decode(spawned.parent_session_ids.as_deref()),
+            ah_local_db::SpawnParentage::of_spawner(spawner),
+            "the spawn must record its parent before the merge can be tested"
+        );
+
+        // What an executor sends when the session starts running: the session
+        // as it knows it, which is without the parentage it never carried.
+        let mut projection = store.get_session(&session_id).await?.expect("the cached session");
+        projection.session.parent_session_ids = Vec::new();
+        projection.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &projection).await?;
+
+        let merged = db_store.get(&session_id).await?.expect("the row after the update");
+        log.record(format!(
+            "row after the projection: {:?}",
+            merged.parent_session_ids
+        ))?;
+        assert_eq!(
+            ah_local_db::SpawnParentage::decode(merged.parent_session_ids.as_deref()),
+            ah_local_db::SpawnParentage::of_spawner(spawner),
+            "a projection that names no parent erased the parentage the spawn recorded"
+        );
 
         Ok(())
     }

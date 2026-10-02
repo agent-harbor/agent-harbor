@@ -27,6 +27,12 @@
 
 use std::path::PathBuf;
 
+/// Driving a REAL `ah review` against a mocked LLM provider.
+///
+/// Shared by every test here that needs a real run rather than only the
+/// scripted file-system effects `review_gate_cells.rs` drives directly.
+pub mod review_run;
+
 /// Locate the workspace's `ah` binary. Honours `AH_BIN` if set, falls back to
 /// `<workspace>/target/debug/ah`.
 pub fn ah_binary_path() -> PathBuf {

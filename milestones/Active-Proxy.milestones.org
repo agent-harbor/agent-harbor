@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 is in_progress: slice M2a (crates/ah-active-proxy: logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits) passed independent review on 2026-10-01 except for one review finding, a fail-open identifier defect (M2 Outstanding Tasks) whose fix awaits approval; M2b (CorrectionPlugin, item transactions, lossless fast path) and M2c (HTTP/2, WebSocket, cancellation propagation) follow.
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 is in_progress: slice M2a (crates/ah-active-proxy: logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits) passed independent review on 2026-10-01, and the one review finding (a fail-open reused-routing-key defect) was fixed and independently verified the same day; M2b (CorrectionPlugin, item transactions, lossless fast path) and M2c (HTTP/2, WebSocket, cancellation propagation) follow.
   :last_updated: 2026-10-01
   :current_milestone: M0
   :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
@@ -8922,7 +8922,7 @@
     - [ ] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
       WebSockets. Buffer every repeated representation of an eligible item but
       continue streaming unrelated text and completed items when ordering allows.
-    - [ ] Key parallel calls independently by provider item ID and call ID; apply
+    - [X] Key parallel calls independently by provider item ID and call ID; apply
       maximum bytes, nesting, token count, open items, and buffering duration
       without truncating and correcting partial input.
     - [ ] Preserve an immutable provider-original item and require every proposal
@@ -8942,7 +8942,7 @@
     - test_name: test_parallel_tool_items_are_buffered_independently
       description: Interleaved parallel tool calls do not mix identifiers, arguments, terminal events, or cancellation state.
       file: crates/ah-active-proxy/tests/logical_item_assembly.rs
-      status: passed 2026-10-01 (M2a); independent review re-ran the package: 31/31 passed, 0 skipped (just test-rust-package-focused); one review finding, a call reusing an opaque item's routing key escaping buffering, is open under Outstanding Tasks
+      status: passed 2026-10-01 (M2a); independent review re-ran the package: 31/31 passed, 0 skipped (just test-rust-package-focused); its one finding, a call reusing an opaque item's routing key escaping buffering, is fixed (b3eff787f) and independently verified: 33/33 passed, 0 skipped
     - test_name: test_unchanged_item_uses_lossless_fast_path
       description: An unchanged known or unknown item preserves raw bytes or frames when possible and never drops an unknown event.
       status: pending
@@ -8961,9 +8961,10 @@
       (=test_unchanged_item_uses_lossless_fast_path=). *M2c* adds HTTP/2
       DATA-frame and WebSocket-message frame sources and propagates downstream
       disconnect and upstream cancellation. Deliverable 1 is complete.
-      Deliverable 4 was ticked by the author; the independent review unticked
-      it because of the open identifier defect under Outstanding Tasks (its
-      limits half is complete). Deliverable 3 is complete for JSON and SSE only
+      Deliverable 4 was ticked by the author, unticked by the independent
+      review for the reused-routing-key defect, and re-ticked once the fix
+      was independently verified (see "Reused-key fix" below). Deliverable 3
+      is complete for JSON and SSE only
       and stays unticked until M2c; deliverables 2, 5, 6 and 7 are untouched.
     - Home: a new leaf crate, =crates/ah-active-proxy=, depending only on
       =ah-domain-types=, =serde=, =serde_json= (=raw_value=) and =thiserror=.
@@ -9052,12 +9053,12 @@
       - Gemini: candidate and call or text-run ordinal.
       A reused =call_id= or item id, a restated id or name that differs, a
       fragment for a never-opened item (an orphan), and an unmodelled event
-      naming an open item each fail only the item concerned. Exception found
-      by the independent review (open, see Outstanding Tasks): a tool call
+      naming an open item each fail only the item concerned. An eligible item
       whose routing key equals that of an earlier opaque or non-selected item
-      (a Responses reasoning item's id, an Anthropic thinking block's index)
-      inherits that item's ignored route, so it streams unbuffered with no
-      typed failure.
+      (a Responses reasoning or message item's id, an Anthropic thinking
+      block's index) gets its own slot that fails at once as
+      =IdentifierConflict=, so its frames stay attributed and held; a
+      restart of a completed item is a =RepresentationConflict= on it.
     - Limits (=AssemblyLimits=, typed =LimitViolation=). Item bytes (the raw
       bytes of every frame carrying the item, or its exact JSON span); frame
       bytes (one SSE event or one JSON body; exceeding it fails the stream into
@@ -9176,8 +9177,54 @@
         stream-failure events, bypass frames after an abort) and are caught
         again here. Log:
         =target/test-logs/active-proxy-mutations/m2-20261001T044006Z-*.log=.
-      - Finding: the reused-key defect under Outstanding Tasks. All other
-        author claims held.
+      - Finding: the reused-routing-key defect (fixed, see "Reused-key fix"
+        below). All other author claims held.
+    - Reused-key fix, 2026-10-01. The M2a reviewer found the defect and wrote
+      the fix (reviewed as =b3eff787f=, cherry-picked as its own commit).
+      Under the campaign rule that a reviewer never lands its own production
+      code, a separate independent reviewer verified and landed it:
+      - Defect reproduced on the unfixed base: for a Responses
+        =function_call= or =custom_tool_call= reusing a reasoning or message
+        item's id (SSE, with and without the =response.completed= echo, and
+        JSON =output[]=) and an Anthropic =tool_use= reusing a thinking
+        block's index, the call got no completion and no failure, and none of
+        its frames carried an item. The regression test
+        =reused_item_identifiers_never_silently_unbuffer_a_call= fails there;
+        three of its four cases fail when run separately (the completed-id
+        case already passed).
+      - With the fix all six collision streams fail typed as
+        =IdentifierConflict= with every frame of the call attributed. The
+        three invariants hold under every single split, byte-at-a-time, and
+        every prefix of each stream, under all four item selections (132,048
+        runs). No false conflict: every fixture under all four selections and
+        every split (44,116 partitions) reports no identifier or
+        representation conflict and the same items as before; a call after a
+        completed opaque item, and a fresh response reusing the previous
+        response's ids, complete normally. Keys are per response (one
+        assembler per body), and Chat and Gemini keys never collide across
+        kinds.
+      - Mutation testing of the changed code, serial, in place, landed suite
+        only, sources SHA-256-identical before and after each run:
+        - cargo-mutants 27.1.0 over =FrameCx::open=, =has_slot=,
+          =unsupported= and Responses =settle= / =settle_message=: 21 mutants,
+          21 caught, 0 missed, 0 timed out, 0 unviable.
+        - Nine verifier-chosen semantic mutants of the new branches: with the
+          fix's own tests only 3 were caught. Six survived full 32/32 runs:
+          dropping the completed-restart conflict (twice, once as the base
+          behaviour), dropping the restart frame's attribution, dropping the
+          selection check on an ignored route (which creates a false
+          conflict under a text-only selection), returning early from
+          =unsupported= on an ignored route, and =settle_message= keyed on
+          =is_known=. None showed the fix wrong; each was an unpinned
+          behaviour. The verifier added
+          =reused_key_fix_paths_are_typed_and_selection_scoped= (bare
+          restart, unsupported call on an ignored key, text part on an
+          ignored part key, every SSE fixture under text-only and no
+          selection), and all nine are now caught (0 missed, 0 timed out).
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 33/33 passed, 0 skipped.
+      - The probe tests behind the reproduction and the false-conflict and
+        split analysis are review evidence only and are not landed.
 
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
@@ -9198,7 +9245,7 @@
       generator =generate_fixtures.py=.
     - =crates/ah-active-proxy/tests/adversarial_assembly.rs= — the
       independent review's adversarial framing, conflict, limit, prefix, and
-      corruption suite.
+      corruption suite, plus the reused-routing-key regressions.
     - =crates/ah-active-proxy/src/test_log.rs= — per-test unit-test logs.
     - =scripts/run-active-proxy-m0-mutations.py= (=--scope m2=) and
       =just test-active-proxy-m2-mutations= — the M2 mutation gate.
@@ -9215,21 +9262,6 @@
       disconnect and upstream cancellation propagated through
       =ItemAssembler::abort= into the item transaction; the HTTP/2 and
       WebSocket halves of =test_logical_item_assembler_handles_arbitrary_fragmentation=.
-    - Review finding (fail-open, M2a): a tool call whose provider routing
-      key equals an earlier opaque or non-selected item's (a Responses
-      =function_call= reusing a reasoning item's =id=, streamed or in a JSON
-      =output[]=; an Anthropic =tool_use= reusing a thinking block's =index=)
-      takes that item's ignored route in =FrameCx::open=. It is never
-      buffered, completed, or failed, so it would bypass correction with no
-      typed decision. A call reusing a *completed* call's id is reported only
-      through later =RepresentationConflict=s. Providers guarantee unique ids,
-      so this needs a provider fault, but the spec requires a typed decision.
-      The reviewer's fix (an eligible item on an ignored route gets its own
-      slot that fails as =IdentifierConflict=; a restart of a completed item
-      reports a conflict; Responses =settle= keys on owned slots) and its
-      regression test =reused_item_identifiers_never_silently_unbuffer_a_call=
-      are held for approval and not landed. Re-tick deliverable 4 when they
-      land.
 
 ** M3: Proxy-Side ah-plugin-host Adoption and Isolation Conformance
    :PROPERTIES:

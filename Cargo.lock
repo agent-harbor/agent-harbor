@@ -15202,6 +15202,7 @@ name = "review-harness"
 version = "0.1.0"
 dependencies = [
  "ah-credentials",
+ "ah-local-db",
  "anyhow",
  "ci-skip-tracker",
  "loop-modes-e2e",

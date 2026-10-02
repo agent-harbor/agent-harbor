@@ -6,8 +6,8 @@
 * Document
   :PROPERTIES:
   :next_steps: M8 and M9 are the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M1 then precedes M2 as a prerequisite rather than a preference: M2 adds a query surface, and a query surface over unrecorded parentage answers confidently and wrongly. M1-M2 together are the slice that makes a fan-out visible at all, and they can be validated by running the next review session under them. M3 must land before the batching workaround in `ReviewRunSessions::finish_reviewer` is touched, because that batch currently protects a real invariant. M4 is the largest and is independent of M1-M3, so it can proceed in parallel. M5 is a small, self-contained fix worth taking early for the measurement value it restores.
-  :last_updated: 2026-10-01
-  :current_milestone: M1
+  :last_updated: 2026-10-02
+  :current_milestone: M2
   :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
   :END:
 
@@ -111,12 +111,27 @@
     so tests placed there run from the =webui/shared= package's own =test= script
     rather than =just webui-test-unit=. Confirm CI runs that workspace before
     relying on them as gates.
+  - *M1's detached spelling of =sessions.parent_session_ids= is not
+    test-reachable, and that is settled rather than outstanding.*
+    =SpawnParentage::Detached= encodes to =None=, and both the insert and the
+    update in =crates/ah-local-db/src/models.rs= bind
+    =record.parent_session_ids.as_deref().unwrap_or("[]")=, so =None= and
+    =Some("[]")= store the same bytes. Reverting a registrar to the hand-rolled
+    spelling leaves every =ah-rest-server= unit test green — which is both the
+    proof that moving those registrars onto =SpawnParentage::encode= is inert and
+    the reason no behavioural test can pin it. The =review_session.rs= source
+    guard does not transfer, either: in =handlers/tasks.rs=, =models.rs= and
+    =ah-cli/src/task.rs= the identifier =parent_session_ids= is also the API
+    contract's =Vec<String>= wire field, so a line-text rule either flags the
+    contract's own struct literals or misses the record's. The invariant is held
+    by =encode= being the only place the column's spelling exists, and by the
+    merge guard's test, which does fail on a regression.
 
 * Milestones
 
 ** M1: One parentage path, taken by every spawn
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :END:
 
@@ -127,32 +142,37 @@
     it answers confidently and wrongly.
 
 *** Deliverables
-    - [ ] =runSession= and =runSessionsConcurrently= in =ah-lib/loops/utils.ts= set
+    - [X] =runSession= and =runSessionsConcurrently= in =ah-lib/loops/utils.ts= set
       =parentSessionIds= from the enclosing session, so every =ah-lib= fan-out is
       parented without its call sites opting in
-    - [ ] The enclosing session id is resolved once, in one place, and a spawn from
+    - [X] The enclosing session id is resolved once, in one place, and a spawn from
       outside a session is parentless *by construction* rather than by an unset
       environment variable silently meaning "root"
-    - [ ] =ah review='s bespoke =ReviewRunSessions= registration
+    - [X] =ah review='s bespoke =ReviewRunSessions= registration
       (=crates/ah-cli/src/review_session.rs=) is re-expressed on the shared path,
       or the shared path is what it calls — one implementation, not two
-    - [ ] The grandchild case is recorded: a sub-session that itself spawns is
+    - [X] The grandchild case is recorded: a sub-session that itself spawns is
       parented to *its* spawner, so depth is not capped at one. This campaign
       observed two agents sharing clone =branch-a68cc00b= while the ledger held
       three sessions, because the grandchild registered nowhere
-    - [ ] =specs/Task-Orchestration-SDK.md= states that parentage is set by the
+    - [X] =specs/Task-Orchestration-SDK.md= states that parentage is set by the
       spawn helper and not by callers, so the next helper does not re-introduce the
       opt-in
-    - [ ] =SpawnSessionRequest.compactionPrompt= is renamed or documented. It reads
+    - [X] =SpawnSessionRequest.compactionPrompt= is renamed or documented. It reads
       as a compaction control and is none: the handler concatenates it onto the
       prompt (=crates/ah-rest-server/src/handlers/sdk.rs:641=,
       =format!("{compaction}\n\n{}", request.prompt)=). A reader looking for a
       compaction surface finds it and concludes one exists
 
 *** Verification
-    Catalog metadata: every entry carries =@tag fanout= and
+    Catalog metadata: every catalogued entry carries =@tag fanout= and
     =@spec specs/Task-Orchestration-SDK.md=; the Rust entries add
     =@tag ah-rest-server= or =@tag ah-cli= and the boundary entries =@tag e2e=.
+    The Python entry carries none, and that is a gap in the catalog rather than
+    in the entry: =cargo-test-catalog= parses Rust and TypeScript doc comments,
+    no Python test in the tree is tagged, and tagging one would introduce a
+    convention nothing reads. =python-libs/agent-harbor-sdk= is therefore
+    reachable by name and not by tag.
     Determinism: the =ah-lib= entries script the SDK seam the way
     =ah-lib/tests/milestone-review-isolation.test.ts= already does, and the
     boundary entries drive the real =ah= binary and the real daemon through the
@@ -161,43 +181,53 @@
 
     - test_name: test_ah_lib_fan_out_records_parentage_without_call_site_opt_in
       description: A workflow spawning three sub-sessions through runSessionsConcurrently produces three rows whose parent is the enclosing session, with no call site passing parentSessionIds. Fails if parentage is reintroduced as a caller responsibility, which is the present defect
-      status: pending
+      status: passing
       file: ah-lib/tests/fan-out-parentage.test.ts
 
     - test_name: test_a_grandchild_is_parented_to_its_spawner_not_to_the_root
       description: A sub-session that spawns its own sub-session yields a two-level chain. Fails if depth is capped at one, which is what made a live grandchild invisible while it shared a workspace clone with its parent
-      status: pending
+      status: passing
       file: ah-lib/tests/fan-out-parentage.test.ts
 
     - test_name: test_a_spawn_outside_any_session_is_parentless_not_misparented
       description: Spawning with no enclosing session records no parent and does not inherit a stale id from the environment. Fails if an unset variable is read as "root" by accident rather than by decision
-      status: pending
+      status: passing
       file: ah-lib/tests/fan-out-parentage.test.ts
 
     - test_name: test_the_sub_session_handler_persists_parentage_and_depth
       description: The SDK sub-session handler stores parent_session_ids exactly as the spawn helper sent them, including when the spawner is itself a child. Fails if the handler flattens or drops the chain, which would leave the shared spawn path correct and the ledger still wrong
-      status: pending
+      status: passing
       file: crates/ah-rest-server/src/handlers/sdk.rs
 
     - test_name: test_compaction_prompt_is_named_for_what_the_handler_does_with_it
       description: The field the handler concatenates onto the prompt is named and documented as a prompt prefix, and no compaction behaviour answers to it. Fails if a reader looking for a compaction surface finds this field and concludes one exists, which is the misreading the rename exists to prevent
-      status: pending
+      status: passing
       file: crates/ah-rest-server/src/handlers/sdk.rs
 
     - test_name: test_the_review_registrar_delegates_to_the_shared_spawn_path
       description: ReviewRunSessions registration calls the shared parentage helper rather than writing parent ids itself, asserted on the call and not only on the result. Fails if a second implementation survives, which is how the two drift apart one commit at a time
-      status: pending
+      status: passing
       file: crates/ah-cli/src/review_session.rs
 
     - test_name: test_review_and_ah_lib_register_through_the_same_path
       description: A review run's children and an ah-lib workflow's children are indistinguishable in shape from the ledger's point of view. Fails if the bespoke registrar survives alongside the shared one, which is the drift Auto-Daemonization item 3 exists to prevent
-      status: pending
+      status: passing
       file: tests/e2e-tests/review-harness/tests/review_parentage_shape.rs
 
     - test_name: test_a_real_fan_out_is_parented_in_the_ledger_the_daemon_serves
       description: A real fan-out driven through the loop-modes harness leaves one parented row per exploring session in the daemon's own ledger, read from the daemon rather than from the loop's bookkeeping. Fails if parentage holds in the helper's unit tests and not end to end, which is the seam the higher layer exists to hold
-      status: pending
+      status: passing
       file: tests/e2e-tests/loop-modes/tests/fan_out_parentage.rs
+
+    - test_name: test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent
+      description: A status projection that carries no parentage leaves the parent the spawn recorded in place. Fails if the projection merge compares the column to the literal "[]" instead of asking the shared type, which stopped matching the moment Detached began writing no column and would have erased a recorded parent
+      status: passing
+      file: crates/ah-rest-server/src/models.rs
+
+    - test_name: test_a_prompt_prefix_is_sent_under_the_name_the_server_documents
+      description: The Python SDK sends promptPrefix, and the deprecated compaction_prompt keyword still works and still sends the new name. Fails if a language wrapper keeps the old wire spelling, which the server's serde alias hides from every response-level assertion
+      status: passing
+      file: python-libs/agent-harbor-sdk/tests/test_sdk.py
 
 ** M2: A caller can ask what its session spawned
    :PROPERTIES:
@@ -228,6 +258,18 @@
       branches*, and =ah session branches= lists the branch DAG. Three neighbouring
       commands, one word, three objects — a reader cannot currently tell them apart
       without reading source
+    - [ ] =ah review= registers its reviewer children on *every* execution path, not
+      only the prepared-workspaces one. *Measured during M1's verification and left
+      open there*, because M1's premise — "for =ah review= the parentage *is*
+      recorded and merely unexposed" — does not hold for one shape of run:
+      =register_reviewer= is reached from exactly one call site
+      (=run_prepared_reviewers=, =crates/ah-cli/src/review.rs=), and
+      =ReviewExecution::uses_prepared_workspaces= is false when the working copy is
+      =in-place= *and* only one reviewer runs. Such a run registers the run's own
+      session and *no children at all*. Shipping =children= over that state produces
+      exactly the failure this milestone's goal forbids — a confident "no children"
+      for a review that really fanned out to one — so the registration has to move
+      to the shared path before, or with, the query surface
 
 *** Verification
     Catalog metadata: =@tag ah-cli=, =@tag session-lifecycle= and

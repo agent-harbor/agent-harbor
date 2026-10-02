@@ -1846,7 +1846,12 @@ pub async fn create_task(
             ended_at: None,
             agent_config: agent.map(|a| serde_json::to_string(a).unwrap_or_default()),
             runtime_config: None,
-            parent_session_ids: Some("[]".to_string()),
+            // Spelled by the shared type rather than by hand. `Some("[]")` was
+            // a second spelling of `SpawnParentage::Detached`, which now writes
+            // no column at all, and two spellings of one fact is how the
+            // projection merge in `models.rs` came to compare the column
+            // against a literal that had stopped matching.
+            parent_session_ids: ah_local_db::SpawnParentage::Detached.encode(),
             continues_from: None,
             forked_from_session_id: None,
             forked_from_moment_id: None,

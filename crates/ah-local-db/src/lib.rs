@@ -45,6 +45,7 @@ pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_obligations;
+pub mod session_parentage;
 pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
@@ -227,6 +228,10 @@ pub use session_obligations::{
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
     StartEffects, StartPhase, StoredContinuationOperation,
 };
+/// Who spawned a session, in the one encoding the ledger stores it in — shared
+/// by `ah review`'s registrar and the REST server's durable session store so
+/// their rows cannot drift apart.
+pub use session_parentage::SpawnParentage;
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

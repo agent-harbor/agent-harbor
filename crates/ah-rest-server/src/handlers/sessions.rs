@@ -2899,12 +2899,12 @@ pub async fn create_session(
                 "failed to serialize agent configuration for session {session_id}: {err}"
             ))
         })?;
-    let serialized_parent_session_ids =
-        serde_json::to_string(&parent_session_ids).map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to serialize parent session IDs for session {session_id}: {err}"
-            ))
-        })?;
+    // One encoding of parentage for the whole tree. This route used to spell it
+    // itself, `ah review`'s registrar spelled it a second way, and the durable
+    // session store a third; three spellings of one fact is how a `children`
+    // query comes to answer correctly for sessions one route created and wrongly
+    // for the others.
+    let session_parentage = ah_local_db::SpawnParentage::from_ids(&parent_session_ids);
     let session_record = SessionRecord {
         id: session_id.clone(),
         task_id: request.task_id.clone(),
@@ -2941,7 +2941,7 @@ pub async fn create_session(
         ended_at: None,
         agent_config: serialized_agent_config,
         runtime_config: runtime_config_json,
-        parent_session_ids: Some(serialized_parent_session_ids),
+        parent_session_ids: session_parentage.encode(),
         continues_from: request.continues_from.clone(),
         forked_from_session_id: request.parent_session_id.clone(),
         forked_from_moment_id: None,

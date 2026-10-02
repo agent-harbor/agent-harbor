@@ -1328,3 +1328,423 @@ fn corrupted_streams_never_panic_lose_bytes_or_complete_failed_items() {
         },
     );
 }
+
+/// A tool call that reuses the routing key of an earlier opaque item (a
+/// Responses reasoning item's `id`, an Anthropic thinking block's `index`)
+/// must not inherit that item's "ignored" route: it fails as an identifier
+/// conflict and every later frame of it stays attributed (so it is held until
+/// the failure is resolved). A call reusing a completed call's id reports a
+/// conflict on the completed call at the restart. Regression for the M2a
+/// review finding that such calls streamed unbuffered with no typed decision.
+#[test]
+fn reused_item_identifiers_never_silently_unbuffer_a_call() {
+    run_logged(
+        "reused_item_identifiers_never_silently_unbuffer_a_call",
+        |log| {
+            let now = Instant::now();
+            let event = |ty: &str, body: serde_json::Value| {
+                let mut body = body;
+                body["type"] = serde_json::Value::from(ty);
+                format!("event: {ty}\ndata: {body}\n\n")
+            };
+            let call = |id: &str, call_id: &str, args: &str, status: &str| {
+                serde_json::json!({"id": id, "type": "function_call", "status": status,
+                    "call_id": call_id, "name": "shell", "arguments": args})
+            };
+            let reasoning = serde_json::json!({"id": "rs_1", "type": "reasoning", "summary": []});
+            let created = event(
+                "response.created",
+                serde_json::json!({"response": {"id": "resp_dup", "status": "in_progress",
+                    "output": []}}),
+            );
+            let function_call = |id: &str, call_id: &str, index: u32| {
+                let args = "{\"command\":[\"ls\"]}";
+                event(
+                    "response.output_item.added",
+                    serde_json::json!({"output_index": index,
+                        "item": call(id, call_id, "", "in_progress")}),
+                ) + &event(
+                    "response.function_call_arguments.delta",
+                    serde_json::json!({"item_id": id, "output_index": index, "delta": args}),
+                ) + &event(
+                    "response.function_call_arguments.done",
+                    serde_json::json!({"item_id": id, "output_index": index, "arguments": args}),
+                ) + &event(
+                    "response.output_item.done",
+                    serde_json::json!({"output_index": index,
+                        "item": call(id, call_id, args, "completed")}),
+                )
+            };
+            let completed_event = event(
+                "response.completed",
+                serde_json::json!({"response": {"id": "resp_dup", "status": "completed",
+                    "output": []}}),
+            );
+            let conflict = |item_id: &str, call_id: &str, failure: &ItemFailure| {
+                failure.identity.item_id.as_deref() == Some(item_id)
+                    && failure.identity.call_id.as_deref() == Some(call_id)
+                    && matches!(failure.kind, ItemFailureKind::IdentifierConflict { .. })
+            };
+
+            // (a) Streaming: a function call reusing a reasoning item's id.
+            let stream = created.clone()
+                + &event(
+                    "response.output_item.added",
+                    serde_json::json!({"output_index": 0, "item": reasoning}),
+                )
+                + &event(
+                    "response.output_item.done",
+                    serde_json::json!({"output_index": 0, "item": reasoning}),
+                )
+                + &function_call("rs_1", "call_x", 1)
+                + &completed_event;
+            let events = run_all(WireFormat::OpenAiResponses, stream.as_bytes(), now);
+            assert_lossless(&events, stream.as_bytes())?;
+            assert_release_order(&events)?;
+            let failed = failures(&events);
+            if failed.len() != 1
+                || !conflict("rs_1", "call_x", &failed[0])
+                || !completed(&events).is_empty()
+            {
+                return Err(format!("(a) reasoning id reused by a call: {failed:?}").into());
+            }
+            // Every frame of the call (its own events, and the argument events
+            // naming `item_id` rs_1) carries the failed item.
+            let contains =
+                |raw: &[u8], needle: &[u8]| raw.windows(needle.len()).any(|w| w == needle);
+            let call_frames: Vec<_> = frames(&events)
+                .into_iter()
+                .filter(|f| {
+                    contains(&f.raw, b"call_x") || contains(&f.raw, b"\"item_id\":\"rs_1\"")
+                })
+                .collect();
+            let unattributed = call_frames
+                .iter()
+                .filter(|f| !f.carries.iter().any(|c| c.item == failed[0].item))
+                .count();
+            if call_frames.len() != 4 || unattributed != 0 {
+                return Err(format!("(a) {unattributed} frames of the call carry nothing").into());
+            }
+            writeln!(
+                log,
+                "(a) reasoning id reused by a streamed call: identifier conflict"
+            )?;
+
+            // (b) A second call reusing a completed call's id: the first call
+            // stays completed and unchanged, and a conflict names it.
+            let stream = created.clone()
+                + &function_call("fc_1", "call_a", 0)
+                + &function_call("fc_1", "call_b", 1)
+                + &completed_event;
+            let events = run_all(WireFormat::OpenAiResponses, stream.as_bytes(), now);
+            assert_lossless(&events, stream.as_bytes())?;
+            assert_release_order(&events)?;
+            let done = completed(&events);
+            let conflicted = conflicts(&events);
+            if done.len() != 1
+                || done[0].identity.call_id.as_deref() != Some("call_a")
+                || conflicted.is_empty()
+                || conflicted.iter().any(|item| *item != done[0].item_ref)
+            {
+                return Err(format!("(b) completed id reused: {done:?} {conflicted:?}").into());
+            }
+            writeln!(
+                log,
+                "(b) completed id reused: {} conflicts",
+                conflicted.len()
+            )?;
+
+            // (c) Anthropic: a tool_use block reusing a thinking block's index.
+            let text = sse_fixture("anthropic_messages_tools.sse").text;
+            let reindexed = text.replace("\"index\":2", "\"index\":0");
+            let events = run_all(WireFormat::AnthropicMessages, reindexed.as_bytes(), now);
+            assert_lossless(&events, reindexed.as_bytes())?;
+            assert_release_order(&events)?;
+            let failed = failures(&events);
+            let tools: Vec<_> = completed(&events)
+                .into_iter()
+                .filter_map(|i| i.tool_call().map(|c| c.name.clone()))
+                .collect();
+            if failed.len() != 1
+                || failed[0].identity.call_id.as_deref() != Some("toolu_01Hq7VnK3mX9pL2rT6wY4zB8")
+                || !matches!(failed[0].kind, ItemFailureKind::IdentifierConflict { .. })
+                || tools != ["Write"]
+            {
+                return Err(format!("(c) thinking index reused: {failed:?} / {tools:?}").into());
+            }
+            writeln!(
+                log,
+                "(c) thinking index reused by tool_use: identifier conflict"
+            )?;
+
+            // (d) Non-streaming Responses body: the same reuse inside
+            // `output[]`.
+            let body = serde_json::json!({
+                "id": "resp_dup", "object": "response", "status": "completed", "error": null,
+                "output": [reasoning, call("rs_1", "call_x", "{}", "completed")],
+            })
+            .to_string();
+            let mut assembler = ItemAssembler::new(
+                WireFormat::OpenAiResponses,
+                Transport::Json,
+                AssemblyLimits::default(),
+                ItemSelection::ALL,
+            );
+            let mut events = assembler.push(body.as_bytes(), now);
+            events.extend(assembler.finish(now));
+            assert_lossless(&events, body.as_bytes())?;
+            let failed = failures(&events);
+            if failed.len() != 1
+                || !conflict("rs_1", "call_x", &failed[0])
+                || !completed(&events).is_empty()
+            {
+                return Err(format!("(d) JSON body reuse: {failed:?}").into());
+            }
+            writeln!(log, "(d) JSON body reuse: identifier conflict")?;
+            Ok(())
+        },
+    );
+}
+
+/// Pins each behaviour of the reused-routing-key fix that the regression test
+/// above leaves open (found by the fix's independent verification, whose
+/// mutants of these branches otherwise survived):
+///
+/// * a restart of a completed call with no later fragment is itself reported
+///   as a conflict of that call, and the restart frame is attributed to it;
+/// * a call the assembler cannot assemble (no `call_id`) on an ignored key
+///   still fails typed through `unsupported`;
+/// * a message text part on a key first seen as a non-text part fails typed;
+/// * no selection ever turns a legitimate item's own repeated representations
+///   into a conflict (an ignored item stays ignored when its kind is not
+///   selected).
+#[test]
+fn reused_key_fix_paths_are_typed_and_selection_scoped() {
+    run_logged(
+        "reused_key_fix_paths_are_typed_and_selection_scoped",
+        |log| {
+            let now = Instant::now();
+            let mut rng = SplitMix(0x2026_1002_0EED_0001);
+            let event = |ty: &str, body: serde_json::Value| {
+                let mut body = body;
+                body["type"] = serde_json::Value::from(ty);
+                format!("event: {ty}\ndata: {body}\n\n")
+            };
+            let call = |id: &str, args: &str, status: &str| {
+                serde_json::json!({"id": id, "type": "function_call", "status": status,
+                    "call_id": "call_a", "name": "shell", "arguments": args})
+            };
+            let args = "{\"command\":[\"ls\"]}";
+            let created = event(
+                "response.created",
+                serde_json::json!({"response": {"id": "resp_k", "status": "in_progress",
+                    "output": []}}),
+            );
+            let completed_event = event(
+                "response.completed",
+                serde_json::json!({"response": {"id": "resp_k", "status": "completed",
+                    "output": []}}),
+            );
+            let full_call = event(
+                "response.output_item.added",
+                serde_json::json!({"output_index": 0, "item": call("fc_1", "", "in_progress")}),
+            ) + &event(
+                "response.function_call_arguments.delta",
+                serde_json::json!({"item_id": "fc_1", "output_index": 0, "delta": args}),
+            ) + &event(
+                "response.output_item.done",
+                serde_json::json!({"output_index": 0, "item": call("fc_1", args, "completed")}),
+            );
+            let reasoning = serde_json::json!({"id": "rs_1", "type": "reasoning", "summary": []});
+            let reasoning_events = event(
+                "response.output_item.added",
+                serde_json::json!({"output_index": 0, "item": reasoning}),
+            ) + &event(
+                "response.output_item.done",
+                serde_json::json!({"output_index": 0, "item": reasoning}),
+            );
+
+            // (a) A bare restart of a completed call: no fragment follows.
+            let restart = event(
+                "response.output_item.added",
+                serde_json::json!({"output_index": 1, "item": call("fc_1", "", "in_progress")}),
+            );
+            let stream = created.clone() + &full_call + &restart + &completed_event;
+            let (events, _) = assert_fragmentation_invariant(
+                "(a) bare restart",
+                WireFormat::OpenAiResponses,
+                stream.as_bytes(),
+                &mut rng,
+                now,
+            )?;
+            let done = completed(&events);
+            let restart_frame = frames(&events)
+                .into_iter()
+                .find(|f| f.raw.as_ref() == restart.as_bytes())
+                .ok_or("(a) restart frame missing")?;
+            let at_restart: Vec<ItemRef> = events
+                .iter()
+                .filter_map(|e| match e {
+                    AssemblyEvent::RepresentationConflict { item, frame, .. }
+                        if *frame == restart_frame.id =>
+                    {
+                        Some(*item)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if done.len() != 1
+                || !failures(&events).is_empty()
+                || at_restart != [done[0].item_ref]
+                || !restart_frame.carries.iter().any(|c| c.item == done[0].item_ref)
+            {
+                return Err(format!(
+                    "(a) bare restart: done {done:?}, conflicts at restart {at_restart:?}, \
+                     carries {:?}",
+                    restart_frame.carries
+                )
+                .into());
+            }
+            writeln!(
+                log,
+                "(a) bare restart: conflict and attribution at the restart"
+            )?;
+
+            // (b) A call without call_id (unsupported) reusing a reasoning id.
+            let bare = serde_json::json!({"id": "rs_1", "type": "function_call",
+                "status": "in_progress", "name": "shell", "arguments": ""});
+            let added = event(
+                "response.output_item.added",
+                serde_json::json!({"output_index": 1, "item": bare}),
+            );
+            let stream = created.clone() + &reasoning_events + &added + &completed_event;
+            let (events, _) = assert_fragmentation_invariant(
+                "(b) unsupported reuse",
+                WireFormat::OpenAiResponses,
+                stream.as_bytes(),
+                &mut rng,
+                now,
+            )?;
+            let failed = failures(&events);
+            let added_frame = frames(&events)
+                .into_iter()
+                .find(|f| f.raw.as_ref() == added.as_bytes())
+                .ok_or("(b) frame missing")?;
+            if failed.len() != 1
+                || failed[0].identity.item_id.as_deref() != Some("rs_1")
+                || !completed(&events).is_empty()
+                || !added_frame.carries.iter().any(|c| c.item == failed[0].item)
+            {
+                return Err(format!("(b) unsupported reuse: {failed:?}").into());
+            }
+            writeln!(log, "(b) unsupported call on an ignored key: typed failure")?;
+
+            // (c) A message text part on a key first seen as a non-text part.
+            let message = |status: &str, content: serde_json::Value| {
+                serde_json::json!({"id": "msg_1", "type": "message", "status": status,
+                    "role": "assistant", "content": content})
+            };
+            let stream = created.clone()
+                + &event(
+                    "response.output_item.added",
+                    serde_json::json!({"output_index": 0,
+                        "item": message("in_progress", serde_json::json!([]))}),
+                )
+                + &event(
+                    "response.content_part.added",
+                    serde_json::json!({"item_id": "msg_1", "output_index": 0,
+                        "content_index": 0, "part": {"type": "output_audio"}}),
+                )
+                + &event(
+                    "response.output_item.done",
+                    serde_json::json!({"output_index": 0, "item": message("completed",
+                        serde_json::json!([{"type": "output_text", "text": "hi",
+                            "annotations": []}]))}),
+                )
+                + &completed_event;
+            let (events, _) = assert_fragmentation_invariant(
+                "(c) text part reuse",
+                WireFormat::OpenAiResponses,
+                stream.as_bytes(),
+                &mut rng,
+                now,
+            )?;
+            let failed = failures(&events);
+            if failed.len() != 1
+                || !matches!(failed[0].kind, ItemFailureKind::IdentifierConflict { .. })
+                || !completed(&events).is_empty()
+            {
+                return Err(format!("(c) text part on an ignored part key: {failed:?}").into());
+            }
+            writeln!(
+                log,
+                "(c) text part on an ignored part key: identifier conflict"
+            )?;
+
+            // (d) Selections: a non-selected item's repeated representations
+            // stay ignored. Every SSE fixture, and a call with its
+            // response.completed echo, under text-only and no selection.
+            let echo = created.clone()
+                + &full_call
+                + &event(
+                    "response.completed",
+                    serde_json::json!({"response": {"id": "resp_k", "status": "completed",
+                        "output": [reasoning, call("fc_1", args, "completed")]}}),
+                );
+            let mut inputs: Vec<(String, WireFormat, Vec<u8>)> = SSE_FIXTURES
+                .iter()
+                .map(|f| (f.name.to_owned(), f.format, f.text.as_bytes().to_vec()))
+                .collect();
+            inputs.push((
+                "call with echo".to_owned(),
+                WireFormat::OpenAiResponses,
+                echo.into_bytes(),
+            ));
+            let text_only = ItemSelection {
+                tool_calls: false,
+                text: true,
+            };
+            let nothing = ItemSelection {
+                tool_calls: false,
+                text: false,
+            };
+            for selection in [text_only, nothing] {
+                for (name, format, input) in &inputs {
+                    let events = run(
+                        *format,
+                        selection,
+                        AssemblyLimits::default(),
+                        input,
+                        &[],
+                        now,
+                    );
+                    assert_lossless(&events, input)?;
+                    assert_release_order(&events)?;
+                    let tool_items =
+                        completed(&events).iter().filter(|i| i.tool_call().is_some()).count();
+                    let identifier_conflicts = failures(&events)
+                        .into_iter()
+                        .filter(|f| matches!(f.kind, ItemFailureKind::IdentifierConflict { .. }))
+                        .count();
+                    if identifier_conflicts != 0
+                        || !conflicts(&events).is_empty()
+                        || tool_items != 0
+                    {
+                        return Err(format!(
+                            "(d) {name} under {selection:?}: {identifier_conflicts} identifier \
+                             conflicts, {:?} representation conflicts, {tool_items} tool items",
+                            conflicts(&events)
+                        )
+                        .into());
+                    }
+                }
+            }
+            writeln!(
+                log,
+                "(d) {} inputs under text-only and no selection: no conflict",
+                inputs.len()
+            )?;
+            Ok(())
+        },
+    );
+}

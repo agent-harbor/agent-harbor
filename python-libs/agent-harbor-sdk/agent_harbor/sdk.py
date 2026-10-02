@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -260,19 +261,48 @@ class TaskOrchestrationSDK:
         prompt: str,
         parent_session_ids: list[str] | None = None,
         continues_from: str | None = None,
+        prompt_prefix: str | None = None,
         compaction_prompt: str | None = None,
         labels: dict[str, str] | None = None,
         metadata: Any | None = None,
         timeout_minutes: int | None = None,
     ) -> dict[str, Any]:
+        """Spawn a sub-session of this task.
+
+        ``prompt_prefix`` is text placed in front of ``prompt``, separated by a
+        blank line, and that is the whole of what it does. It was called
+        ``compaction_prompt``, and that name claimed a behaviour the server does
+        not have: nothing is compacted, nothing is summarised and no context
+        window is consulted, with or without ``continues_from``. A reader
+        looking for a compaction surface found this field and concluded one
+        existed.
+
+        ``compaction_prompt`` is deprecated and still accepted, so an existing
+        caller is not broken; it means a prompt prefix, because it always did.
+        Passing both is an error rather than a silent precedence rule, since the
+        two spellings naming different text has no sensible reading.
+        """
+        if compaction_prompt is not None:
+            if prompt_prefix is not None:
+                raise TypeError(
+                    "spawn_session() got both prompt_prefix and its former name "
+                    "compaction_prompt; pass prompt_prefix only"
+                )
+            warnings.warn(
+                "spawn_session(compaction_prompt=...) is deprecated: the field never "
+                "controlled compaction. Use prompt_prefix instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            prompt_prefix = compaction_prompt
         task_id = self.task_id()
         request: dict[str, Any] = {"role": role, "prompt": prompt}
         if parent_session_ids is not None:
             request["parentSessionIds"] = parent_session_ids
         if continues_from is not None:
             request["continuesFrom"] = continues_from
-        if compaction_prompt is not None:
-            request["compactionPrompt"] = compaction_prompt
+        if prompt_prefix is not None:
+            request["promptPrefix"] = prompt_prefix
         if labels is not None:
             request["labels"] = labels
         if metadata is not None:

@@ -29,6 +29,13 @@
 //! wrong, so no value-checking test would have found it; asking *which channel has no
 //! probe* did.
 
+// Unix only, by mechanism: its kernel-permission stages are the unix-only isolation
+// probe's agent-uid reads of `/proc/<broker>/{environ,mem,maps}`, run inside an
+// `unshare -U` Linux user namespace (tests/support/mod.rs); and every module it imports
+// (`destination`, `egress`, `escape`, `redirect`, `vault`, `admin`) exists only on unix
+// because the library is `#![cfg(unix)]`.
+#![cfg(unix)]
+
 mod support;
 
 use ah_config_types::credential_storage::{

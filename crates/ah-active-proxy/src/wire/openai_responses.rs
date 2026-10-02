@@ -329,7 +329,9 @@ fn settle(cx: &mut FrameCx<'_>, item: &Value, output_index: u32, pointer: &str) 
     let spec = tool_spec(item, carrier);
     let content_pointer = format!("{pointer}/{field}");
     let content = str_field(item, field);
-    if cx.is_known(&key) {
+    // A key that routes to an ignored item (a reasoning item's id) is not
+    // this call's own slot: `open` below fails the call as reusing it.
+    if cx.has_slot(&key) {
         if let Some(name) = str_field(item, "name") {
             cx.check_field(&key, Field::Name, name);
         }
@@ -412,11 +414,11 @@ fn settle_message(cx: &mut FrameCx<'_>, item: &Value, id: &str, output_index: u3
         let part_pointer = format!("{pointer}/content/{ci}");
         let text = str_field(part, field).unwrap_or_default();
         let spec = OpenSpec::Text { channel };
-        if cx.is_known(&key) && !cx.is_open(&key) {
+        if cx.has_slot(&key) && !cx.is_open(&key) {
             cx.echo(&key, Some(text), &part_pointer);
             continue;
         }
-        if !cx.is_known(&key) {
+        if !cx.has_slot(&key) {
             let identity = cx.identity(
                 Some(id.to_owned()),
                 None,

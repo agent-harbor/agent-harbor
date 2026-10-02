@@ -26,6 +26,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The agent CLIs `ah ask --only-agents` knows how to invoke.
 ///
@@ -1240,6 +1241,15 @@ impl LoopModeTest {
             "AH_SDK_BASE_URL",
             "AH_SDK_TOKEN",
             "AH_SERVER_PORT",
+            // Which session the caller is RUNNING AS, which the ah-lib spawn
+            // path parents its fan-out to
+            // (`ah-lib/loops/spawn-parentage.ts`). Inherited from a developer
+            // who happens to run this suite from inside an `ah` session, it
+            // would parent the suite's own sub-sessions to a session in the
+            // developer's daemon — and `fan_out_parentage.rs`, which SETS this
+            // deliberately, would stop being able to tell its own value from an
+            // ambient one. A test that wants an enclosing session asks for one.
+            "AH_SESSION_ID",
             "AH_TASK_MANAGER_DIRECT_SOCKET",
             "AH_TASK_MANAGER_SOCKET",
             PRIVATE_REST_SERVER_BINARY_ENV,
@@ -1251,9 +1261,24 @@ impl LoopModeTest {
 
     /// Run `ah <args>` in the workspace and return `(stdout, stderr, ok)`.
     pub fn run_ah(&self, args: &[&str]) -> (String, String, bool) {
+        self.run_ah_with_env(args, &[])
+    }
+
+    /// Run `ah <args>` with `extra` on top of the hermetic environment.
+    ///
+    /// `extra` is applied AFTER the fence, so it can set a variable
+    /// [`Self::configure_command`] removes. Exactly one thing needs that today
+    /// and it is worth the seam: `AH_SESSION_ID`, which names the session the
+    /// caller is running as. It is scrubbed from the fence precisely so an
+    /// ambient one cannot leak in, which leaves a test that wants to run a
+    /// command *inside* a session no way to say so.
+    pub fn run_ah_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> (String, String, bool) {
         let mut command = std::process::Command::new(&self.ah);
         command.args(args).current_dir(&self.workspace);
         self.configure_command(&mut command);
+        for (key, value) in extra {
+            command.env(key, value);
+        }
         let output = command.output().expect("spawn ah");
         (
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1426,6 +1451,86 @@ impl LoopModeTest {
                 })
             })
             .collect())
+    }
+
+    /// Bring this test's private daemon up, so a REST call can be made before
+    /// any workflow has run.
+    ///
+    /// The daemon is normally auto-started by the first `ah` command that needs
+    /// it, which is fine for every assertion made AFTER a run. A test that has
+    /// to set something up in the ledger BEFORE the run under test — an
+    /// enclosing session, say — has no such command yet, and reading the PID
+    /// file of a daemon nobody started fails with "PID file does not exist".
+    ///
+    /// `ah session list` is the cheapest command that goes through the daemon
+    /// client: it starts nothing of its own and launches no agent. Its exit
+    /// status is deliberately ignored — an empty ledger is not an error here,
+    /// and what is being waited for is the daemon's REST endpoint, which is
+    /// polled for rather than assumed from the command returning.
+    pub fn ensure_daemon(&self) {
+        if self.daemon_rest_base_url().is_ok() {
+            return;
+        }
+        let (stdout, stderr, _) = self.run_ah(&["session", "list"]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if self.daemon_rest_base_url().is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the private daemon never advertised a REST endpoint at {}\n--- ah session list \
+                 stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n--- daemon log ---\n{}",
+                self.daemon_pid_file_path().display(),
+                std::fs::read_to_string(self.daemon_log_file()).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// Create a real session row in this test's private daemon and return its
+    /// id, to stand in for the session a command runs INSIDE.
+    ///
+    /// `POST /api/v1/sessions` writes the row and launches nothing, which is
+    /// exactly the premise needed: the spawn path refuses a parent that is not a
+    /// session (`require_tenant_parent_sessions`), so an invented id would make
+    /// every spawn a 404 rather than a parented row. The alternative — running
+    /// a whole agent session to own the fan-out — would test the agent launcher
+    /// instead of the parentage.
+    pub fn create_enclosing_session(&self, prompt: &str) -> String {
+        self.ensure_daemon();
+        let url = self
+            .rest_url("/sessions")
+            .expect("the private daemon advertises a REST endpoint in its PID file");
+        let created: serde_json::Value = ureq::post(&url)
+            .send_json(serde_json::json!({ "prompt": prompt }))
+            .expect("create the enclosing session")
+            .into_json()
+            .expect("the create-session response is JSON");
+        created["id"]
+            .as_str()
+            .or_else(|| created["session_id"].as_str())
+            .expect("the create-session response names the new session")
+            .to_string()
+    }
+
+    /// Every session the private daemon holds for `task_id`, as the DAG route
+    /// serves them.
+    ///
+    /// Read from the DAEMON rather than from the loop's own bookkeeping, which
+    /// is the whole point of asking at this layer: a loop that tracked its
+    /// children in a local variable would answer correctly about them and tell
+    /// a supervising agent nothing.
+    pub fn task_sessions(&self, task_id: &str) -> Vec<serde_json::Value> {
+        let url = self
+            .rest_url(&format!("/tasks/{task_id}/sessions"))
+            .expect("the private daemon advertises a REST endpoint in its PID file");
+        let body: serde_json::Value = ureq::get(&url)
+            .call()
+            .expect("list the task's sessions")
+            .into_json()
+            .expect("the task-sessions response is JSON");
+        body["sessions"].as_array().cloned().unwrap_or_default()
     }
 
     /// Whether the daemon still honours a task-scoped SDK token for `task_id`.
