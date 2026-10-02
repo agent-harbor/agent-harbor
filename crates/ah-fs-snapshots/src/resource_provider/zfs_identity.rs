@@ -948,11 +948,24 @@ impl ResourceProvider for ZfsResourceProvider {
     }
 
     async fn inventory(&self, deployment_id: &str) -> Result<Vec<DiscoveredResource>> {
-        // The two `zfs list` scans are independent and each costs ~1-2s on
-        // hosts with large pools, so run them concurrently on the blocking
-        // pool. Row processing below stays sequential (and filesystem-first)
-        // so duplicate detection and error precedence are unchanged.
-        let list = |resource_type: &'static str| {
+        // ONE `zfs list` for both types. Each full-pool enumeration costs
+        // ~0.5-2s on its own, and the cost is paid in the kernel behind a
+        // pool-wide lock, so two scans do not overlap even when they are
+        // issued concurrently — they queue, and on a host whose ZFS control
+        // plane is already busy they queue behind everyone else's scans too.
+        // Since this inventory runs inside the M3/M4 startup passes the daemon
+        // awaits before publishing its PID file, every avoidable enumeration
+        // is added directly to how long the daemon takes to become
+        // discoverable. `-t filesystem,snapshot` returns exactly the union of
+        // the two separate listings, so the rows below are identical; they
+        // simply arrive interleaved (each dataset followed by its snapshots)
+        // instead of grouped.
+        //
+        // Row processing stays FILESYSTEM-FIRST, and duplicate detection stays
+        // per-type, by splitting the single output on the snapshot `@`
+        // separator. That keeps both the ordering and the error precedence the
+        // two-scan version had.
+        let out = {
             let runner = self.runner.clone();
             tokio::task::spawn_blocking(move || {
                 runner.run(
@@ -962,37 +975,28 @@ impl ResourceProvider for ZfsResourceProvider {
                         "-H",
                         "-p",
                         "-t",
-                        resource_type,
+                        "filesystem,snapshot",
                         "-o",
                         ZFS_INVENTORY_COLUMNS,
                     ],
                 )
             })
+            .await
+            .map_err(|error| Error::provider(format!("ZFS inventory worker failed: {error}")))?
         };
-        let (filesystems, snapshots) = tokio::join!(list("filesystem"), list("snapshot"));
-        let outputs = [
-            (
-                "filesystem",
-                filesystems.map_err(|error| {
-                    Error::provider(format!("ZFS filesystem inventory worker failed: {error}"))
-                })?,
-            ),
-            (
-                "snapshot",
-                snapshots.map_err(|error| {
-                    Error::provider(format!("ZFS snapshot inventory worker failed: {error}"))
-                })?,
-            ),
-        ];
+        if !out.success {
+            return Err(Error::provider(format!(
+                "zfs list -t filesystem,snapshot failed: {}",
+                out.stderr.trim()
+            )));
+        }
+        let (snapshot_rows, filesystem_rows): (Vec<_>, Vec<_>) =
+            parse_zfs_inventory_output(&out.stdout)
+                .into_iter()
+                .partition(|row| row.name.contains('@'));
+        let outputs = [("filesystem", filesystem_rows), ("snapshot", snapshot_rows)];
         let mut discovered = Vec::new();
-        for (resource_type, out) in outputs {
-            if !out.success {
-                return Err(Error::provider(format!(
-                    "zfs list -t {resource_type} failed: {}",
-                    out.stderr.trim()
-                )));
-            }
-            let rows = parse_zfs_inventory_output(&out.stdout);
+        for (resource_type, rows) in outputs {
             let mut names = std::collections::HashSet::new();
             if rows.iter().any(|row| !names.insert(row.name.clone())) {
                 return Err(Error::provider(format!(
@@ -1446,7 +1450,19 @@ impl ResourceProvider for ZfsResourceProvider {
         // reconciler may still inventory for diagnostics, but its health gate
         // will prohibit a false "absent" observation from authorizing terminal
         // state when the `zfs` executable or permissions are missing.
-        let output = self.runner.run("zfs", &["list", "-H", "-o", "name"]);
+        //
+        // `-d 0` keeps the probe O(pools) instead of O(every dataset and
+        // snapshot on the host). The question this asks is only "can we reach
+        // and are we allowed to use the ZFS control plane" — the pool roots
+        // answer it through the exact same libzfs/ioctl path a full listing
+        // takes, so a missing binary, a missing module and a permission denial
+        // all still surface identically. Enumerating the whole pool to answer
+        // it is a third full-pool scan on top of the two the inventory already
+        // runs, and it sits inside the startup reconcile pass the daemon awaits
+        // before publishing its PID file: on a host whose ZFS control plane is
+        // busy, that scan alone has pushed daemon startup past the budget its
+        // callers wait on.
+        let output = self.runner.run("zfs", &["list", "-H", "-o", "name", "-d", "0"]);
         if output.success {
             ProviderHealth::Ok
         } else {
@@ -1584,19 +1600,34 @@ mod tests {
             );
             let joined = args.join(" ");
             if joined.starts_with("list ") && args.contains(&"-t") {
-                let resource_type =
-                    args.iter().position(|arg| *arg == "-t").and_then(|index| args.get(index + 1));
-                if let Some(error) = resource_type
-                    .and_then(|resource_type| self.list_error_by_type.get(*resource_type))
+                // `-t` carries a comma-separated type list (the inventory asks
+                // for `filesystem,snapshot` in ONE call), so resolve each
+                // requested type against the per-type fixtures and concatenate
+                // them in the order the caller asked for. A per-type error
+                // anywhere in the list fails the whole call, which is what a
+                // single `zfs list` does.
+                let requested: Vec<&str> = args
+                    .iter()
+                    .position(|arg| *arg == "-t")
+                    .and_then(|index| args.get(index + 1))
+                    .map(|types| types.split(',').collect())
+                    .unwrap_or_default();
+                if let Some(error) =
+                    requested.iter().find_map(|kind| self.list_error_by_type.get(*kind))
                 {
                     return CommandResult::failure(error.clone());
                 }
+                let per_type: Vec<&String> = requested
+                    .iter()
+                    .filter_map(|kind| self.list_stdout_by_type.get(*kind))
+                    .collect();
                 return CommandResult {
                     success: true,
-                    stdout: resource_type
-                        .and_then(|resource_type| self.list_stdout_by_type.get(*resource_type))
-                        .cloned()
-                        .unwrap_or_else(|| self.list_stdout.clone()),
+                    stdout: if per_type.is_empty() {
+                        self.list_stdout.clone()
+                    } else {
+                        per_type.into_iter().cloned().collect::<Vec<String>>().concat()
+                    },
                     stderr: String::new(),
                 };
             }
@@ -1661,6 +1692,17 @@ mod tests {
                 };
             }
             if joined.starts_with("list ") {
+                // Control-plane liveness probe: `zfs list -H -o name -d 0`
+                // names no dataset, so it is not an existence probe and must
+                // not be answered out of `existing_names`. A reachable fake
+                // control plane answers it.
+                if args.contains(&"-d") {
+                    return CommandResult {
+                        success: true,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    };
+                }
                 // existence probe: `zfs list -H -o name <name>`
                 if let Some(error) = args.last().and_then(|name| self.existence_errors.get(*name)) {
                     return CommandResult::failure(error.clone());
@@ -2422,35 +2464,22 @@ mod tests {
             .inventory("ah-local")
             .await
             .expect_err("duplicate rows must fail closed");
-        // The two `zfs list` scans run concurrently, so both are recorded in
-        // an unspecified order — but nothing else may run: no per-row `zfs
-        // get` authority probe and no mutating command.
-        let mut calls = runner.recorded();
-        calls.sort();
+        // The inventory is ONE `zfs list` covering both types, and nothing
+        // else may run: no per-row `zfs get` authority probe and no mutating
+        // command.
+        let calls = runner.recorded();
         assert_eq!(
             calls,
-            vec![
-                vec![
-                    "zfs",
-                    "list",
-                    "-H",
-                    "-p",
-                    "-t",
-                    "filesystem",
-                    "-o",
-                    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
-                ],
-                vec![
-                    "zfs",
-                    "list",
-                    "-H",
-                    "-p",
-                    "-t",
-                    "snapshot",
-                    "-o",
-                    "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
-                ],
-            ],
+            vec![vec![
+                "zfs",
+                "list",
+                "-H",
+                "-p",
+                "-t",
+                "filesystem,snapshot",
+                "-o",
+                "name,ah:branch,ah:owner,ah:lease-id,ah:lease-expires,ah:lifecycle,creation",
+            ]],
             "duplicate inventory must stop before any authority or mutation command; log={}",
             log.display()
         );
