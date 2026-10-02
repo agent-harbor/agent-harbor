@@ -123,8 +123,46 @@ export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
    * default agent whatever the operator asked for.
    */
   agent?: string;
+  /**
+   * Extra DAG edges into this session — merge parents, never the spawner's own
+   * edge.
+   *
+   * The spawner's edge is recorded by the SPAWN HELPER, not by the caller:
+   * `ah-lib/loops/spawn-parentage.ts` resolves the enclosing session once and
+   * `runSession` applies it to every request. Leaving it to call sites is what
+   * produced the gap this field exists to close — the field was read by the
+   * server from the day it was added and set by nothing, so every `ah-lib`
+   * fan-out created sessions with no recorded parent.
+   *
+   * What a caller legitimately adds here is a dependency edge the spawn helper
+   * cannot know about: the supervisor in §"Loop driver patterns" naming every
+   * reviewer whose verdict it must read. Those are UNIONED with the spawner's
+   * edge rather than replacing it.
+   */
   parentSessionIds?: string[];
   continuesFrom?: string;
+  /**
+   * Text placed in front of `prompt`, separated by a blank line.
+   *
+   * It was called `compactionPrompt`, and that name claimed something the
+   * server does not do. The handler's entire treatment of this field is
+   * `format!("{prefix}\n\n{prompt}")`
+   * (`crates/ah-rest-server/src/handlers/sdk.rs`): nothing is compacted,
+   * nothing is summarised, and no context window is consulted — with or
+   * without `continuesFrom`. A reader looking for a compaction surface found
+   * this field and concluded one existed.
+   *
+   * The old spelling is still accepted on the wire so an older client keeps
+   * working; it means exactly this and nothing more.
+   *
+   * @see continuesFrom for the field that actually records a continuation.
+   */
+  promptPrefix?: string;
+  /**
+   * @deprecated The former name of {@link promptPrefix}. It never controlled
+   * compaction. Accepted so an older caller is not broken; write
+   * `promptPrefix` in new code.
+   */
   compactionPrompt?: string;
   labels?: Record<string, string>;
   metadata?: unknown;

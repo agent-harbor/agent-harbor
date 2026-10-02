@@ -1772,7 +1772,13 @@ impl DatabaseSessionStore {
             ended_at: session.session.ended_at.map(|dt| dt.to_rfc3339()),
             agent_config: Some(serde_json::to_string(&session.session.agent)?),
             runtime_config: Some(persisted_runtime_config_json(&session.session)),
-            parent_session_ids: Some(serde_json::to_string(&session.session.parent_session_ids)?),
+            // Encoded by the SHARED helper, so a session the REST server
+            // persists and a session `ah review`'s registrar writes carry the
+            // same shape in the one ledger that serves `ah session`.
+            parent_session_ids: ah_local_db::SpawnParentage::from_ids(
+                &session.session.parent_session_ids,
+            )
+            .encode(),
             continues_from: session.session.continues_from.clone(),
             forked_from_session_id: session
                 .session
@@ -1844,11 +1850,12 @@ impl DatabaseSessionStore {
                 .map(|ts| ts.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now())
         });
-        let parent_session_ids = record
-            .parent_session_ids
-            .as_deref()
-            .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
-            .unwrap_or_default();
+        // The same type that encoded it, so a column this server cannot read
+        // back is one it could not have written.
+        let parent_session_ids =
+            ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
+                .ids()
+                .to_vec();
         let fork_snapshot =
             record.forked_from_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
                 kind: "snapshot".to_string(),
@@ -2848,12 +2855,10 @@ impl SessionStore for DatabaseSessionStore {
                         ended_at: None,
                         agent_config: Some(serialized_agent_config),
                         runtime_config: Some(runtime_config_json),
-                        parent_session_ids: Some(
-                            serde_json::to_string(
-                                &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
-                            )
-                            .unwrap_or_else(|_| "[]".to_string()),
-                        ),
+                        parent_session_ids: ah_local_db::SpawnParentage::from_ids(
+                            &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
+                        )
+                        .encode(),
                         continues_from: None,
                         forked_from_session_id: request.parent_session_id.clone(),
                         forked_from_moment_id: None,
@@ -3171,7 +3176,14 @@ impl SessionStore for DatabaseSessionStore {
                 record.pid_agent = existing.pid_agent;
                 record.log_path = existing.log_path;
                 record.workspace_path = existing.workspace_path;
-                if record.parent_session_ids.as_deref() == Some("[]") {
+                // "This projection names no parent" must not erase a parent
+                // the spawn already recorded. Asked through the shared type
+                // rather than by comparing the column to the literal `"[]"`,
+                // because a detached session is now written as a NULL column and
+                // the literal comparison silently stopped matching it.
+                if ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
+                    == ah_local_db::SpawnParentage::Detached
+                {
                     record.parent_session_ids = existing.parent_session_ids;
                 }
                 if record.continues_from.is_none() {

@@ -68,7 +68,8 @@ use std::time::Duration;
 use ah_core::db::DatabaseManager;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
-    CreateTaskParams, SessionRecord, TaskId, TaskLaunchParamsRecord, TaskStore, TenantContext,
+    CreateTaskParams, SessionRecord, SpawnParentage, TaskId, TaskLaunchParamsRecord, TaskStore,
+    TenantContext,
 };
 use ah_notification_routing::TerminalOutcome;
 use tracing::warn;
@@ -303,8 +304,25 @@ impl ReviewRunSessions {
         console_log: Option<&Path>,
         agent: AgentSoftware,
     ) {
+        let record = self.reviewer_session_record(reviewer, workspace, console_log, agent);
+        self.upsert(&record, &format!("{reviewer}'s child session")).await;
+    }
+
+    /// The row [`Self::register_reviewer`] writes.
+    ///
+    /// Separated from the write so a unit test can assert what the registrar
+    /// *records* without a database, which is the only layer at which "this
+    /// goes through the shared parentage helper" can be asserted on the call
+    /// rather than inferred from a column.
+    fn reviewer_session_record(
+        &self,
+        reviewer: &str,
+        workspace: &Path,
+        console_log: Option<&Path>,
+        agent: AgentSoftware,
+    ) -> SessionRecord {
         let child_id = reviewer_child_session_id(&self.run_id, reviewer);
-        let record = SessionRecord {
+        let mut record = SessionRecord {
             // The run's task, so a child is reachable from the same task row.
             task_id: Some(self.run_id.clone()),
             role: Some(reviewer.to_string()),
@@ -312,13 +330,30 @@ impl ReviewRunSessions {
             workspace_path: Some(workspace.to_string_lossy().to_string()),
             log_path: console_log.map(|path| path.to_string_lossy().to_string()),
             agent_config: agent_config_json(agent),
-            // The DAG edge M8 asks for. Not `forked_from_session_id`: a worker
-            // is a child in the fan-out, not a timeline fork of its parent, and
-            // a fork pointer without a snapshot reads back as no fork at all.
-            parent_session_ids: Some(serde_json::json!([self.run_id.clone()]).to_string()),
             ..blank_record(&child_id)
         };
-        self.upsert(&record, &format!("{reviewer}'s child session")).await;
+        // The DAG edge M8 asks for, written by the SHARED helper rather than by
+        // this module. Not `forked_from_session_id`: a worker is a child in the
+        // fan-out, not a timeline fork of its parent, and a fork pointer
+        // without a snapshot reads back as no fork at all.
+        //
+        // This used to be `serde_json::json!([run_id]).to_string()` right here,
+        // which is a second implementation of the ledger's encoding — the drift
+        // `specs/Auto-Daemonization.md` §"Implementation gap" item 3 exists to
+        // prevent, and the reason `ah review`'s children and an `ah-lib`
+        // workflow's children could have ended up different shapes in one
+        // ledger.
+        self.reviewer_parentage().record_on(&mut record);
+        record
+    }
+
+    /// Who spawned a reviewer: this run.
+    ///
+    /// One expression of the fact, so the registrar and the test that pins it
+    /// cannot disagree about it.
+    #[must_use]
+    pub(crate) fn reviewer_parentage(&self) -> SpawnParentage {
+        SpawnParentage::of_spawner(self.run_id.clone())
     }
 
     /// Mark one reviewer's child session terminal.
@@ -475,7 +510,11 @@ fn blank_record(id: &str) -> SessionRecord {
         ended_at: None,
         agent_config: None,
         runtime_config: None,
-        parent_session_ids: None,
+        // Detached BY CONSTRUCTION, said through the shared type rather than as
+        // a bare `None`: a blank record is one nothing spawned, and the two
+        // facts "no parent" and "nobody filled this in" must not be spelled the
+        // same way.
+        parent_session_ids: SpawnParentage::Detached.encode(),
         continues_from: None,
         forked_from_session_id: None,
         forked_from_moment_id: None,
@@ -540,6 +579,93 @@ mod tests {
                 "{status} must read back as {outcome}"
             );
         }
+    }
+
+    /// `ReviewRunSessions` registration calls the shared parentage helper
+    /// rather than writing parent ids itself.
+    ///
+    /// ## Why this is asserted on the call and not only on the result
+    ///
+    /// A test that compared the column to the literal `["<run>"]` would pass
+    /// for both implementations — the shared helper's and the hand-rolled
+    /// `serde_json::json!([run_id]).to_string()` this module used to contain —
+    /// and so would not notice the second one surviving. That is exactly the
+    /// drift `specs/Auto-Daemonization.md` §"Implementation gap" item 3 exists
+    /// to prevent: "*one* resolution helper … *shared by every launching
+    /// command so their behaviour cannot drift apart*". Two implementations do
+    /// not drift on the commit that adds the second one; they drift on the one
+    /// after.
+    ///
+    /// So the expectation here is PRODUCED BY the shared helper rather than
+    /// written out, and the module's own source is checked for a second
+    /// encoding. The first assertion fails if the registrar writes something
+    /// the helper would not; the second fails if it writes the same thing by
+    /// its own means.
+    ///
+    /// The end-to-end half — that a review run's children and an `ah-lib`
+    /// workflow's children really are one shape in the ledger — is
+    /// `tests/e2e-tests/review-harness/tests/review_parentage_shape.rs`.
+    ///
+    /// @tag fanout
+    /// @tag ah-cli
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn test_the_review_registrar_delegates_to_the_shared_spawn_path() {
+        let run_id = "6f1e5b0e-0000-4000-8000-000000000002";
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let runs =
+            ReviewRunSessions::with_database_path(&directory.path().join("daemon.sqlite"), run_id)
+                .await
+                .expect("open a review run's session database");
+
+        // The registrar's own statement of who spawned a reviewer…
+        assert_eq!(
+            runs.reviewer_parentage(),
+            SpawnParentage::of_spawner(run_id),
+            "a reviewer is spawned by its run, and that is said through the shared type"
+        );
+
+        // …and the row it writes carries exactly what that type encodes. The
+        // expected value is the HELPER's output, so an encoding change moves
+        // both sides together and a divergence moves only one.
+        let record = runs.reviewer_session_record(
+            "security-injection",
+            std::path::Path::new("/tmp/review-workspace"),
+            Some(std::path::Path::new("/tmp/review-workspace/console.log")),
+            AgentSoftware::Claude,
+        );
+        assert_eq!(
+            record.parent_session_ids,
+            SpawnParentage::of_spawner(run_id).encode(),
+            "the reviewer row's parentage must be whatever the shared helper encodes"
+        );
+        assert_eq!(
+            record.id,
+            reviewer_child_session_id(run_id, "security-injection")
+        );
+
+        // No second implementation survives in this module. Every line of the
+        // non-test half that touches the column must go through the shared
+        // type; the spelling that was here — `serde_json::json!([run_id])` — and
+        // any other hand-rolled encoding names the column without it.
+        //
+        // A source check rather than a behavioural one because the behaviour of
+        // a second implementation is INDISTINGUISHABLE today: it writes the same
+        // bytes. What a reviewer has to be stopped from doing is adding it back,
+        // and that is a property of the text.
+        const SOURCE: &str = include_str!("review_session.rs");
+        let body = SOURCE.split("mod tests {").next().expect("the module has a non-test half");
+        let offenders: Vec<&str> = body
+            .lines()
+            .filter(|line| line.contains("parent_session_ids"))
+            .filter(|line| !line.contains("SpawnParentage"))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "this module encodes `parent_session_ids` without the shared helper: {offenders:?}. \
+             Parentage belongs to ah_local_db::SpawnParentage so `ah review` and the ah-lib spawn \
+             path cannot drift apart"
+        );
     }
 
     #[test]

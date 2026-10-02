@@ -30,19 +30,29 @@ name = "review_recording_cleanup"
 path = "tests/review_recording_cleanup.rs"
 harness = true
 
-[dependencies]
-serde_json = { workspace = true }
+[[test]]
+name = "review_parentage_shape"
+path = "tests/review_parentage_shape.rs"
+harness = true
 
-[dev-dependencies]
+# `src/review_run.rs` drives a real `ah review` against the mocked provider, so
+# what used to be dev-dependencies of one test file are now dependencies of the
+# library every test file shares.
+[dependencies]
 ah-credentials = { workspace = true }
 anyhow = { workspace = true }
-ci-skip-tracker = { workspace = true }
 # The mocked-LLM-provider harness (`LlmProxy`, `read_request_log`,
 # `unavailable_for`). Reused rather than re-derived: see the module docs on
-# `review_recording_cleanup.rs` for why this suite mocks the PROVIDER and not
-# the agent.
+# `src/review_run.rs` for why this suite mocks the PROVIDER and not the agent.
 loop-modes-e2e = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+# The ledger `ah review` registers its sessions in, and the ONE parentage
+# encoding both it and the ah-lib spawn path go through
+# (`ah_local_db::SpawnParentage`). `review_parentage_shape.rs` reads both.
+ah-local-db = { workspace = true }
+ci-skip-tracker = { workspace = true }
 tracing = { workspace = true }

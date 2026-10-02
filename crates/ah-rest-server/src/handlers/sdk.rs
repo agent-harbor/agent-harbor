@@ -116,12 +116,37 @@ pub struct SpawnSubSessionRequest {
     prompt: String,
     #[serde(default)]
     agent: Option<SubSessionAgent>,
+    /// The DAG edges into this session, exactly as the spawner sent them.
+    ///
+    /// Stored verbatim and never flattened: a spawner that is itself a child
+    /// names ITSELF here, so a grandchild records a two-level chain rather than
+    /// being re-parented to the root. The chain is what makes a fan-out of a
+    /// fan-out visible at all — this campaign observed two agents sharing one
+    /// workspace clone while the ledger held three sessions, because the
+    /// grandchild registered nowhere.
+    ///
+    /// Set by the SPAWN HELPER rather than by loop call sites
+    /// (`ah-lib/loops/spawn-parentage.ts`); see
+    /// `specs/Task-Orchestration-SDK.md` §"Who records parentage".
     #[serde(default)]
     parent_session_ids: Vec<String>,
     #[serde(default)]
     continues_from: Option<String>,
-    #[serde(default)]
-    compaction_prompt: Option<String>,
+    /// Text placed in front of [`Self::prompt`], separated by a blank line.
+    ///
+    /// It was called `compactionPrompt`, and the name claimed a behaviour that
+    /// does not exist here. The whole of this field's effect is
+    /// [`Self::effective_prompt`]'s concatenation: nothing is compacted,
+    /// nothing is summarised, and no context window is consulted — with or
+    /// without [`Self::continues_from`]. A reader looking for a compaction
+    /// surface found this field and concluded one existed, which is the
+    /// misreading the rename exists to prevent.
+    ///
+    /// `compactionPrompt` stays accepted on the wire (`serde(alias)`) so an
+    /// older client is not broken by the rename; it means a prompt prefix there
+    /// too, because it always did.
+    #[serde(default, alias = "compactionPrompt")]
+    prompt_prefix: Option<String>,
     #[serde(default)]
     labels: HashMap<String, String>,
     #[serde(default)]
@@ -160,6 +185,27 @@ pub struct SpawnSubSessionRequest {
     /// `o3` would be an escalation. An unknown tier is refused.
     #[serde(default)]
     pub(crate) tier: Option<String>,
+}
+
+impl SpawnSubSessionRequest {
+    /// The prompt the spawned session actually receives.
+    ///
+    /// The WHOLE of what [`Self::prompt_prefix`] does, which is why it is one
+    /// named function rather than three lines inline: a field whose only
+    /// behaviour is "is placed in front of the prompt" should have exactly one
+    /// place where a reader can confirm that, and a test should be able to pin
+    /// it without booting a server.
+    ///
+    /// No compaction, no summarisation, no context-window arithmetic — with or
+    /// without [`Self::continues_from`]. If a compaction surface is ever added,
+    /// it will be a different field and this function will still say so.
+    #[must_use]
+    pub(crate) fn effective_prompt(&self) -> String {
+        match self.prompt_prefix.as_deref() {
+            Some(prefix) => format!("{prefix}\n\n{}", self.prompt),
+            None => self.prompt.clone(),
+        }
+    }
 }
 
 /// `POST /api/v1/sessions/{id}/result` body — any JSON the session produced.
@@ -605,7 +651,7 @@ pub(crate) async fn create_sub_session(
         ));
     }
 
-    let mut labels = request.labels;
+    let mut labels = request.labels.clone();
     // Strip the labels the SERVER owns. A spawner that could pre-write its
     // child's `sdk.result` would be manufacturing the child's verdict, which is
     // exactly what a declared shape exists to prevent.
@@ -637,11 +683,7 @@ pub(crate) async fn create_sub_session(
         );
     }
 
-    let prompt = request
-        .compaction_prompt
-        .as_ref()
-        .map(|compaction| format!("{compaction}\n\n{}", request.prompt))
-        .unwrap_or_else(|| request.prompt.clone());
+    let prompt = request.effective_prompt();
     // WHICH AGENT — one rule, in one place, for every route that admits work
     // into a task's envelope. See [`resolve_envelope_agent`].
     //
@@ -1331,7 +1373,7 @@ async fn advance_graph(
                 agent: None,
                 parent_session_ids: Vec::new(),
                 continues_from: None,
-                compaction_prompt: None,
+                prompt_prefix: None,
                 labels: HashMap::from([("sdk.graphNode".to_string(), admission.node_id.clone())]),
                 metadata: Value::Null,
                 timeout_minutes: None,
@@ -3284,7 +3326,7 @@ mod tests {
             agent: Some(SubSessionAgent::Name("claude".to_string())),
             parent_session_ids: vec![parent.to_string()],
             continues_from: None,
-            compaction_prompt: None,
+            prompt_prefix: None,
             labels: HashMap::new(),
             metadata: Value::Null,
             timeout_minutes: None,
@@ -3398,7 +3440,7 @@ mod tests {
             agent: Some(SubSessionAgent::Name("claude".to_string())),
             parent_session_ids: Vec::new(),
             continues_from: None,
-            compaction_prompt: None,
+            prompt_prefix: None,
             labels: HashMap::new(),
             metadata: Value::Null,
             timeout_minutes: None,
@@ -3616,6 +3658,206 @@ mod tests {
         assert_eq!(
             error.to_problem().status,
             Some(StatusCode::BAD_REQUEST.as_u16())
+        );
+    }
+    /// The SDK sub-session handler stores `parent_session_ids` exactly as the
+    /// spawn helper sent them, including when the spawner is itself a child.
+    ///
+    /// The shared spawn path in `ah-lib/loops/spawn-parentage.ts` can be
+    /// perfectly correct and the ledger still wrong, because what the ledger
+    /// holds is whatever THIS handler writes. Two ways it could be wrong are
+    /// pinned here, and they fail differently: flattening a grandchild to the
+    /// root (the chain's second level replaced by its first) and dropping the
+    /// chain (no edge at all). Both would have left a live grandchild
+    /// invisible while it shared a workspace clone with its parent, which is
+    /// what this campaign observed.
+    ///
+    /// Read back through `SessionStore::get` — the durable row the local daemon
+    /// serves `ah session` from — rather than off the handler's own response,
+    /// because the response is the handler repeating itself.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn test_the_sub_session_handler_persists_parentage_and_depth() {
+        let task_id = "sdk-parentage-depth";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+
+        // The root: a session that exists before the fan-out, which is what a
+        // spawner names. `require_tenant_parent_sessions` refuses a parent that
+        // is not a session at all, so this row is the premise of the test
+        // rather than scaffolding around it.
+        let root = "sdk-parentage-root";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            root,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+
+        let spawn = |parent: &str, prompt: &str| {
+            let mut request = spawn_request(None, prompt);
+            request.parent_session_ids = vec![parent.to_string()];
+            request
+        };
+
+        let stored_parents = |state: AppState, tenant: TenantContext, id: String| async move {
+            let record = DbSessionStore::for_database(state.db.as_ref(), &tenant)
+                .get(&id)
+                .await
+                .unwrap()
+                .expect("the spawned session has a durable row");
+            ah_local_db::SpawnParentage::decode(record.parent_session_ids.as_deref())
+        };
+
+        let (_, Json(child)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, &tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn(root, "the child of the root")),
+        )
+        .await
+        .expect("spawn a child of the root");
+
+        assert_eq!(
+            stored_parents(state.clone(), tenant.clone(), child.id.clone()).await,
+            ah_local_db::SpawnParentage::of_spawner(root),
+            "a child must be stored as a child of the session that spawned it"
+        );
+
+        // The spawner is now itself a child. Nothing about this request says so
+        // — which is the point: the handler must not consult the spawner's own
+        // parentage and re-derive an answer from it.
+        let (_, Json(grandchild)) = spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, &tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(spawn(&child.id, "the child of the child")),
+        )
+        .await
+        .expect("spawn a grandchild");
+
+        let recorded = stored_parents(state.clone(), tenant.clone(), grandchild.id.clone()).await;
+        assert_eq!(
+            recorded,
+            ah_local_db::SpawnParentage::of_spawner(child.id.clone()),
+            "a grandchild must be stored as a child of ITS spawner, verbatim"
+        );
+        // Stated separately so the failure says which defect occurred: a
+        // flattening handler writes the root here, and a dropping one writes
+        // nothing.
+        assert!(
+            !recorded.ids().contains(&root.to_string()),
+            "the grandchild's chain was flattened to the root: {recorded:?}"
+        );
+        assert_ne!(
+            recorded,
+            ah_local_db::SpawnParentage::Detached,
+            "the grandchild's chain was dropped"
+        );
+
+        // And the response the spawner reads agrees with the row, so a loop
+        // that trusts the response is not told a different story from the one
+        // a supervising agent reads out of the ledger.
+        assert_eq!(grandchild.parent_session_ids, vec![child.id.clone()]);
+    }
+
+    /// The field the handler concatenates onto the prompt is named and
+    /// documented as a prompt prefix, and no compaction behaviour answers to it.
+    ///
+    /// Three claims, because the misreading had three parts. The NAME: the field
+    /// is `prompt_prefix`, asserted by being read by that name, so renaming it
+    /// back to `compaction_prompt` does not compile. The BEHAVIOUR: the whole of
+    /// its effect is a prefix and a blank line, with the caller's prompt
+    /// surviving byte for byte — a compaction surface would shorten or rewrite
+    /// it. And the INDEPENDENCE from continuation: the same request with and
+    /// without `continuesFrom` produces an identical prompt, so nothing about
+    /// "this is a continuation" is what the field is for.
+    ///
+    /// The old spelling is still accepted, and that is asserted too: a rename
+    /// that broke every older client would be a worse defect than the
+    /// misleading name.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[test]
+    fn test_compaction_prompt_is_named_for_what_the_handler_does_with_it() {
+        /// Long enough that a summarising or truncating implementation could
+        /// not return it unchanged by accident.
+        fn long_prompt() -> String {
+            (0..200).map(|i| format!("line {i} of the work to be done\n")).collect()
+        }
+
+        let parse = |body: Value| {
+            serde_json::from_value::<SpawnSubSessionRequest>(body)
+                .expect("a spawn request deserialises")
+        };
+
+        let prompt = long_prompt();
+        let prefix = "Context carried forward from the previous session.";
+
+        // THE NAME. Read by field name, so the rename is pinned at compile time.
+        let canonical = parse(serde_json::json!({
+            "role": "reviewer",
+            "prompt": prompt,
+            "promptPrefix": prefix,
+        }));
+        assert_eq!(canonical.prompt_prefix.as_deref(), Some(prefix));
+
+        // THE BEHAVIOUR. A prefix, a blank line, and the caller's prompt
+        // untouched — asserted on the bytes rather than on a `contains`, which
+        // a truncating implementation would also satisfy.
+        let effective = canonical.effective_prompt();
+        assert_eq!(effective, format!("{prefix}\n\n{prompt}"));
+        assert_eq!(effective.len(), prefix.len() + 2 + prompt.len());
+        assert!(effective.ends_with(&prompt));
+
+        // No prefix: the prompt is the prompt.
+        let bare = parse(serde_json::json!({ "role": "reviewer", "prompt": prompt }));
+        assert_eq!(bare.prompt_prefix, None);
+        assert_eq!(bare.effective_prompt(), prompt);
+
+        // INDEPENDENCE FROM CONTINUATION. If this field were a compaction
+        // control, whether the session continues another would have to matter
+        // to it. It does not, and that is the whole reason the old name was
+        // wrong.
+        let continuation = parse(serde_json::json!({
+            "role": "reviewer",
+            "prompt": prompt,
+            "promptPrefix": prefix,
+            "continuesFrom": "ses-previous",
+        }));
+        assert_eq!(continuation.effective_prompt(), effective);
+
+        // THE OLD SPELLING still arrives and still means a prefix.
+        let legacy = parse(serde_json::json!({
+            "role": "reviewer",
+            "prompt": prompt,
+            "compactionPrompt": prefix,
+        }));
+        assert_eq!(legacy.prompt_prefix.as_deref(), Some(prefix));
+        assert_eq!(legacy.effective_prompt(), effective);
+
+        // And the TypeScript end of the same wire contract agrees about the
+        // name, so a reader of the SDK is not sent looking for a compaction
+        // surface that the server does not have. Included from source for the
+        // same reason `crates/ah-cli/src/editor.rs` includes the VS Code
+        // manifest: the two ends of a contract that can disagree should fail a
+        // test rather than a user.
+        const SDK_TYPES: &str = include_str!("../../../../js-libs/sdk/src/index.ts");
+        assert!(
+            SDK_TYPES.contains("promptPrefix?: string;"),
+            "the SDK's SpawnSessionRequest must declare `promptPrefix`"
+        );
+        assert!(
+            SDK_TYPES.contains("@deprecated The former name of {@link promptPrefix}"),
+            "the SDK must keep `compactionPrompt` documented as the former name, so an older \
+             caller reading it learns what it actually does"
         );
     }
 }

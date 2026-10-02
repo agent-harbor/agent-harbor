@@ -21,6 +21,7 @@ import {
 } from '@agent-harbor/workflow-sdk';
 import * as fs from 'fs';
 import * as path from 'path';
+import { spawnOrigin, withRecordedParentage } from './spawn-parentage.js';
 
 export type { ParsedArgs, RefinementDomain };
 export { flagBool, flagList, flagNumber, flagOptional, flagString };
@@ -277,15 +278,30 @@ export async function waitForSession(sessionId: string, timeoutMs?: number): Pro
   }
 }
 
-/** Spawn a session, log its id, and wait for it to finish. */
+/**
+ * Spawn a session, log its id, and wait for it to finish.
+ *
+ * PARENTAGE IS RECORDED HERE, and only here. Every `ah-lib` fan-out funnels
+ * through this function — `runSessionsConcurrently` included, which is why it
+ * delegates rather than calling `sdk.spawnSession` itself — so a spawn is
+ * parented without its call site opting in, and a thirteenth call site added
+ * next month is parented too. See `./spawn-parentage.ts` for why the enclosing
+ * session is resolved in one place and why a spawn outside any session is
+ * parentless by construction rather than by an unset variable.
+ */
 export async function runSession(
   label: string,
   request: SpawnSessionRequest,
   timeoutMs?: number,
 ): Promise<TaskSessionInfo> {
   console.log(`  -> ${label}`);
-  const session = await sdk.spawnSession(request);
-  console.log(`     session ${session.id}`);
+  const origin = spawnOrigin();
+  const session = await sdk.spawnSession(withRecordedParentage(request, origin));
+  console.log(
+    `     session ${session.id}${
+      origin.kind === 'session' ? ` (child of ${origin.sessionId})` : ''
+    }`,
+  );
   await waitForSession(session.id, timeoutMs);
   return session;
 }

@@ -186,9 +186,9 @@ Body:
     "role": "implementation" | "coordinator" | "reviewer" | "supervisor"
             | "research" | "planning",
     "prompt": "Markdown text",
-    "parentSessionIds": [string]?,    // for branching / merging
+    "parentSessionIds": [string]?,    // merge edges only; see Who records parentage
     "continuesFrom":    string?,       // for context-window compaction
-    "compactionPrompt": string?,       // injected at the start of a continuation
+    "promptPrefix":     string?,       // placed in front of `prompt`; see below
     "labels":           Record<string,string>?,
     "metadata":         object?,       // free-form, surfaced on the session record
     "timeoutMinutes":   number?,
@@ -207,6 +207,58 @@ body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
 `role` is required and is the _one_ discriminator the Manager cares
 about — it picks the prompt template, the timeout class, and the
 post-completion handler on the server side.
+
+`promptPrefix` is placed in front of `prompt`, separated by a blank line,
+and that is the whole of what it does. It was called `compactionPrompt`,
+and that name claimed a behaviour the server does not have: the handler's
+entire treatment of the field is `format!("{prefix}\n\n{prompt}")`
+(`crates/ah-rest-server/src/handlers/sdk.rs`), with or without
+`continuesFrom` — nothing is compacted, nothing is summarised, and no
+context window is consulted. A reader looking for a compaction surface
+found this field and concluded one existed. **There is no compaction
+surface on `spawnSession`;** the compaction a continuation performs is
+`sdk.requestCompaction` plus `continuesFrom`, and `promptPrefix` is how
+the continuation's reconstruction text is carried, not what performs it.
+The old spelling stays accepted on the wire so an older client is not
+broken by the rename.
+
+#### Who records parentage
+
+**Parentage is set by the spawn helper, never by the caller.** A call
+site that has to remember to pass `parentSessionIds` is a call site that
+will forget, and that is not hypothetical: the field was read by the
+handler from the day it was added and set by no `ah-lib` caller at all,
+so every fan-out through `runSession` / `runSessionsConcurrently` —
+`research`, `spec`, `plan`, `implement`, `design` and
+`milestone-execution` — created sessions with no recorded parent, and a
+supervising agent asking what a run fanned out into was told "nothing"
+for a fan-out of six.
+
+The three rules a helper must satisfy, and which the next helper added
+to this SDK inherits rather than re-litigates:
+
+1. **The spawner's edge is the helper's.** The enclosing session is
+   resolved in exactly one place — `ah-lib/loops/spawn-parentage.ts` for
+   the TypeScript loops, `ah_local_db::SpawnParentage` for the Rust
+   registrars — and applied to every request that passes through the
+   spawn helper. No call site opts in and no call site can opt out.
+2. **A spawn from outside any session is parentless by construction.**
+   "Nothing is spawning this" is a _value_ (`SpawnOrigin.detached`,
+   `SpawnParentage::Detached`), not an unset environment variable read as
+   "root". An id that is blank or absent is a detached spawn, decided,
+   not inherited.
+3. **Depth is not capped at one.** The spawner is whoever is running,
+   not whoever started the campaign, so a sub-session that itself spawns
+   records _itself_ and the handler stores the chain verbatim. A ledger
+   that re-parents grandchildren to the root reports a depth-two fan-out
+   as a wide depth-one one — which is how two agents came to share one
+   workspace clone while the ledger held three sessions.
+
+What a caller may legitimately put in `parentSessionIds` is therefore
+only a **merge edge**: a dependency the helper cannot know about, such
+as the supervisor in §"Loop driver patterns" naming every reviewer whose
+verdict it must read. Those are unioned with the spawner's edge rather
+than replacing it.
 
 ### Structured results
 
@@ -654,8 +706,10 @@ them as part of its tool surface:
   to read another memory file or whether it should compact.
 - `sdk.requestCompaction(reason)` — flags the current session for
   compaction at the next natural break. The loop driver picks it up,
-  spawns a continuation session with a `compactionPrompt`, and
-  terminates the current one.
+  spawns a continuation session with a `continuesFrom` and a
+  `promptPrefix` carrying the reconstruction text, and terminates the
+  current one. The prefix does not perform the compaction — see
+  §`spawnSession`.
 
 ## Authentication and scope
 
