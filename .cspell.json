@@ -2081,6 +2081,7 @@
     "redhook",
     "redirector",
     "redispatches",
+    "redteam",
     "Reentrancy",
     "refcounts",
     "refinespec",
@@ -2871,6 +2872,7 @@
     "virtualenv",
     "virtualisation",
     "virtualised",
+    "virtualizes",
     "virtualmachineinstances",
     "virtualmachinerestores",
     "virtualmachines",
@@ -3060,7 +3062,6 @@
     "zulip",
     "Zulip",
     "zulipchat",
-    "zwlr",
-    "virtualizes"
+    "zwlr"
   ]
 }

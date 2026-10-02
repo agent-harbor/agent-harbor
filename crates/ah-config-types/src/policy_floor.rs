@@ -1206,7 +1206,17 @@ pub fn apply_scope_floor(request: &KeyRequest) -> (Option<SecurityValue>, Constr
 /// keys with no lattice order at all — guessing one would be a silent relaxation
 /// for half the domain, which is exactly why `Configuration.md` says
 /// `agent-session-user` is disclosed and pinned rather than clamped.
-fn intrinsic_safe_value(key: SecurityCriticalKey) -> Option<SecurityValue> {
+///
+/// # Why this is public (TPWI M19)
+///
+/// A **refused** key has no effective value — deliberately, because *"a refused
+/// resolution must never fall back to the permissive value"*. But a consumer that
+/// substitutes the floor's decisions into the document it reads then has nothing to
+/// write for that key, and leaving the *requested* relaxation standing is the same
+/// fail-open shape one layer out. `ah_cli::security_floor` therefore writes this
+/// value on a refusal, and it reads it from here rather than transcribing the table
+/// into a second crate.
+pub fn intrinsic_safe_value(key: SecurityCriticalKey) -> Option<SecurityValue> {
     if key.absent_floor() == AbsentFloor::LowerScopeStands {
         return None;
     }

@@ -32,7 +32,7 @@
 
 use ah_config_types::policy_floor::{
     Constraint, FloorRefusal, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey,
-    SecurityValue, SessionPolicy, apply_policy_floor,
+    SecurityValue, SessionPolicy, apply_policy_floor, intrinsic_safe_value,
 };
 use config_core::provenance::Provenance;
 use serde_json::Value as Json;
@@ -198,6 +198,298 @@ pub fn evaluate(provenance: &Provenance, session: SessionPolicy) -> PolicyFloorR
 pub fn gate_launch(provenance: &Provenance, session: SessionPolicy) -> Result<(), FloorRefusal> {
     evaluate(provenance, session).into_result()
 }
+
+// ---------------------------------------------------------------------------
+// TPWI M19: substituting the CLAMPED value back, once, for every consumer
+// ---------------------------------------------------------------------------
+
+/// What the floor has decided about one consumer key.
+///
+/// Three states, and the reason it is not a `bool` or an `Option<bool>` is the whole of
+/// M17 residual 1 and M18 residual 2. Those two residuals are **one defect with two
+/// consumers**: the floor *computed* a clamp and nothing substituted it back into the
+/// document every consumer reads, so a repo's `rw-paths = ["~/.ssh"]` was *reported* as
+/// clamped and still reached sandbox construction, and a granted session that merely
+/// *omitted* `credentials.native-projection` got the pin computed and not applied.
+///
+/// Collapsing the three states into two is exactly how that happens again:
+///
+/// - [`Self::Decided`] — the floor pinned or clamped the key. The consumer **must** use
+///   this value and not its own default.
+/// - [`Self::NoOpinion`] — no scope asked and no floor applied. The consumer's own
+///   default stands, and **this is not permission** — it is the absence of an
+///   instruction. A `bool` return would have to map it to one of the two answers, and
+///   whichever one it chose would be wrong for the other key.
+/// - [`Self::Refused`] — the floor refused the configuration. The consumer must not run
+///   at all; reading this as the permissive answer is the fail-open shape M16's census
+///   row `LP04` found in report form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FloorVerdict {
+    /// The floor fixed the value. Use it.
+    Decided(bool),
+    /// The floor expressed no opinion. The consumer's documented default stands.
+    NoOpinion,
+    /// The floor refused this configuration.
+    Refused,
+}
+
+impl FloorVerdict {
+    /// Whether an operation the floor governs may proceed, given the consumer's own
+    /// default for the no-opinion case.
+    ///
+    /// The default is a **parameter** rather than a constant inside this method, because
+    /// the two consumers have different documented defaults and a shared constant here
+    /// would silently impose one of them on the other.
+    pub const fn permits(self, default_when_no_opinion: bool) -> bool {
+        match self {
+            Self::Decided(value) => value,
+            Self::NoOpinion => default_when_no_opinion,
+            // A refusal is never permission, whatever the default.
+            Self::Refused => false,
+        }
+    }
+}
+
+/// What [`ClampedConsumerKeys::apply_to_sandbox`] changed.
+///
+/// Returned rather than logged, so a test can assert from the **substitution** rather
+/// than from the floor's report — which is the distinction both residuals turn on. M17
+/// can already show the floor computed the clamp; only a report of what was written back
+/// shows it was used.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SandboxClampReport {
+    /// Keys whose value the floor replaced, as dotted names in sweep order.
+    ///
+    /// A **refused** key appears here as well as in [`Self::refused_keys`] when the
+    /// lattice defines a safe value to write in place of the refused request — the two
+    /// lists answer different questions ("what was rewritten" and "what was refused")
+    /// and a key can honestly be in both.
+    pub clamped_keys: Vec<&'static str>,
+    /// Keys the floor refused. A non-empty list means the launch must not proceed.
+    pub refused_keys: Vec<&'static str>,
+}
+
+impl SandboxClampReport {
+    /// Whether anything was substituted.
+    pub fn is_empty(&self) -> bool {
+        self.clamped_keys.is_empty() && self.refused_keys.is_empty()
+    }
+}
+
+/// The floor's **effective** values for the keys consumers read.
+///
+/// # Why this type exists instead of two fixes at two consumers
+///
+/// The ledger says of M18 residual 2: *"This is **M17 residual 1 exactly**, with the
+/// credential projection as a second consumer, so it is placed immediately beside it: one
+/// fix — resolving consumer keys through `ah_config_types::policy_floor` rather than from
+/// `Resolved.json` — covers both."*
+///
+/// So the fix is **in the resolution path**: [`crate::config::load_config`] builds one of
+/// these once and substitutes the sandbox keys back into the typed `Config` every
+/// consumer already reads, and carries the credential verdict alongside. A consumer
+/// cannot opt out by forgetting to call something, because by the time it holds a
+/// `Config` the substitution has happened.
+///
+/// Two consumers were patched at their own sites instead, in an earlier draft of this
+/// work, and the reason that is wrong is not tidiness: the sandbox keys are read in
+/// fourteen places and the next one added would have been unclamped.
+#[derive(Clone, Debug)]
+pub struct ClampedConsumerKeys {
+    report: PolicyFloorReport,
+}
+
+impl ClampedConsumerKeys {
+    /// Resolve every security-critical key through the floor.
+    ///
+    /// Takes the already-built requests rather than only a provenance, because the launch
+    /// gate must fold the invocation's own flags in as `Flags`-scope requests before
+    /// applying the floor, and a function that could not accept those would send that
+    /// caller back to reading the merged document — which is the defect.
+    pub fn from_requests(requests: &[KeyRequest], session: SessionPolicy) -> Self {
+        Self {
+            report: apply_policy_floor(requests, session),
+        }
+    }
+
+    /// Resolve from a provenance alone.
+    pub fn resolve(provenance: &Provenance, session: SessionPolicy) -> Self {
+        Self::from_requests(&key_requests_from_provenance(provenance), session)
+    }
+
+    /// The underlying report, for `--explain-security`.
+    pub fn report(&self) -> &PolicyFloorReport {
+        &self.report
+    }
+
+    /// The floor's verdict on one boolean key.
+    fn boolean_verdict(&self, key: SecurityCriticalKey) -> FloorVerdict {
+        match self.report.row(key) {
+            None => FloorVerdict::NoOpinion,
+            Some(row) if row.refusal().is_some() => FloorVerdict::Refused,
+            Some(row) => match &row.effective {
+                Some(SecurityValue::Bool(value)) => FloorVerdict::Decided(*value),
+                // A boolean key whose effective value is not a boolean is a floor bug,
+                // and the fail-safe reading of one is a refusal rather than a default.
+                Some(_) => FloorVerdict::Refused,
+                None => FloorVerdict::NoOpinion,
+            },
+        }
+    }
+
+    /// The floor's effective list for one list key, when it fixed one.
+    fn list_effective(&self, key: SecurityCriticalKey) -> Option<Result<Vec<String>, ()>> {
+        let row = self.report.row(key)?;
+        if row.refusal().is_some() {
+            return Some(Err(()));
+        }
+        // Only a key the floor actually constrained is substituted. `Constraint::Honoured`
+        // means the merged document already carries the right answer, and rewriting it
+        // would be a no-op that nonetheless reports a clamp — which would make the
+        // report's own assertions vacuous.
+        match &row.constraint {
+            Constraint::Honoured => None,
+            Constraint::ClampedToScopeFloor { .. } | Constraint::PinnedByGrantFloor => {
+                match &row.effective {
+                    Some(SecurityValue::List(items)) => Some(Ok(items.clone())),
+                    _ => None,
+                }
+            }
+            Constraint::Refused(_) => Some(Err(())),
+        }
+    }
+
+    /// Whether the agent may project a native credential file.
+    ///
+    /// **M18 residual 2.** Under a third-party grant, `credentials.native-projection` is
+    /// pinned to `false` even when the configuration does not mention it — the key's
+    /// `GrantFloor` is `PinBool { required: false }` — so the verdict is
+    /// `Decided(false)` and projection is forbidden. With no grant and no scope setting
+    /// it, the verdict is `NoOpinion` and the caller's own default stands, which is what
+    /// distinguishes *"the pin was applied"* from *"projection never happens"*.
+    pub fn native_credential_projection(&self) -> FloorVerdict {
+        self.boolean_verdict(SecurityCriticalKey::CredentialsNativeProjection)
+    }
+
+    /// The five sandbox keys the lattice clamps, substituted into `config`.
+    ///
+    /// **M17 residual 1.** The sweep is over an explicit list because these five are
+    /// named in the ledger and each maps to a differently-typed field; a sweep over
+    /// `SecurityCriticalKey::ALL` would have nothing to write for the other twenty-two.
+    /// The list is reconciled against the ledger's own enumeration by a test, so a key
+    /// added to the clamped set and not to this function is visible.
+    pub fn apply_to_sandbox(
+        &self,
+        config: &mut ah_config_types::sandbox::SandboxConfig,
+    ) -> SandboxClampReport {
+        let mut report = SandboxClampReport::default();
+
+        // The three path lists, in the ledger's own order. `GrowIsRelaxing` for rw and
+        // overlay means a lower scope may only REMOVE entries, so the effective list is a
+        // subset of what was requested — and substituting it is what makes `~/.ssh` absent
+        // from the *constructed mount set* rather than merely absent from a report.
+        //
+        // Written as three explicit arms rather than a loop over field pointers. A loop
+        // needs either `unsafe` or a trait, and an `unsafe` block inside the fix for a
+        // fail-open defect is a poor trade for three saved lines. The reconciliation test
+        // against `CLAMPED_SANDBOX_KEYS` is what catches a key added here and not there.
+        let mut apply_list =
+            |key: SecurityCriticalKey, field: &mut Vec<String>| match self.list_effective(key) {
+                Some(Ok(items)) => {
+                    *field = items;
+                    report.clamped_keys.push(key.dotted());
+                }
+                Some(Err(())) => {
+                    report.refused_keys.push(key.dotted());
+                    // THE FAIL-SAFE HALF OF THE SUBSTITUTION, and it is not symmetry for
+                    // its own sake. A refused key has **no** effective value — the floor
+                    // withholds one on purpose, because *"a refused resolution must never
+                    // fall back to the permissive value"*. But the thing standing in
+                    // `field` at this moment is the REQUEST, which under a grant is the
+                    // `~/.ssh` the floor just refused. Writing nothing therefore leaves
+                    // the hostile relaxation in the document every consumer reads, and
+                    // only a consumer that also checks `refused()` is protected — which
+                    // is the "a consumer can opt out by forgetting to call something"
+                    // defect this type exists to remove, one layer out.
+                    //
+                    // So where the lattice defines a safe value for the key, write it.
+                    // Where it does not (`blacklist-paths` is `GrowIsTightening`, and
+                    // there is no strictest finite list) leave the value alone and report
+                    // the refusal: emptying a blacklist would itself be a relaxation.
+                    if let Some(SecurityValue::List(safe)) = intrinsic_safe_value(key) {
+                        if *field != safe {
+                            *field = safe;
+                            report.clamped_keys.push(key.dotted());
+                        }
+                    }
+                }
+                None => {}
+            };
+        apply_list(SecurityCriticalKey::SandboxRwPaths, &mut config.rw_paths);
+        apply_list(
+            SecurityCriticalKey::SandboxOverlayPaths,
+            &mut config.overlay_paths,
+        );
+        apply_list(
+            SecurityCriticalKey::SandboxBlacklistPaths,
+            &mut config.blacklist_paths,
+        );
+
+        // The two booleans. `Option<bool>` on the consumer side, so a `Decided` value is
+        // written as `Some`, which is what makes `effective_allow_network()` return it
+        // instead of falling through to its own default — the `None` case is precisely the
+        // "config omits the key" shape both residuals are about.
+        let mut apply_bool =
+            |key: SecurityCriticalKey, field: &mut Option<bool>| match self.boolean_verdict(key) {
+                FloorVerdict::Decided(value) => {
+                    if *field != Some(value) {
+                        *field = Some(value);
+                        report.clamped_keys.push(key.dotted());
+                    }
+                }
+                FloorVerdict::Refused => {
+                    report.refused_keys.push(key.dotted());
+                    // Same fail-safe as the lists above. Both booleans declare
+                    // `AbsentFloor::SafeValueIsTheDefault` with `BoolSafe(false)`, so the
+                    // safe value exists and a refused `allow-network = true` must not be
+                    // the value a consumer reads.
+                    if let Some(SecurityValue::Bool(safe)) = intrinsic_safe_value(key) {
+                        if *field != Some(safe) {
+                            *field = Some(safe);
+                            report.clamped_keys.push(key.dotted());
+                        }
+                    }
+                }
+                FloorVerdict::NoOpinion => {}
+            };
+        apply_bool(
+            SecurityCriticalKey::SandboxAllowNetwork,
+            &mut config.allow_network,
+        );
+        apply_bool(SecurityCriticalKey::SandboxAllowKvm, &mut config.allow_kvm);
+
+        report
+    }
+
+    /// Whether any key the floor governs was refused.
+    pub fn refused(&self) -> Option<&FloorRefusal> {
+        self.report.first_refusal()
+    }
+}
+
+/// The five sandbox keys [`ClampedConsumerKeys::apply_to_sandbox`] substitutes.
+///
+/// Public so a test can reconcile it against the ledger's own enumeration without
+/// re-deriving it from the function body. The ledger's sentence is: *"the sandbox is the
+/// consumer whose keys the lattice clamps (`sandbox.rw-paths`, `overlay-paths`,
+/// `blacklist-paths`, `allow-network`, `allow-kvm`)"*.
+pub const CLAMPED_SANDBOX_KEYS: &[SecurityCriticalKey] = &[
+    SecurityCriticalKey::SandboxRwPaths,
+    SecurityCriticalKey::SandboxOverlayPaths,
+    SecurityCriticalKey::SandboxBlacklistPaths,
+    SecurityCriticalKey::SandboxAllowNetwork,
+    SecurityCriticalKey::SandboxAllowKvm,
+];
 
 /// One rendered row of `ah config --explain-security`.
 ///

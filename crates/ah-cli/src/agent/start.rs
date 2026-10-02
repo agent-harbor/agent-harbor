@@ -7700,6 +7700,50 @@ impl AgentStartArgs {
             }
         }
 
+        // ---- TPWI M19 (M18 residual 2): the floor's clamped verdict is the LAST word ----
+        //
+        // Five branches above decide `copy_credentials`, and none of them consults the
+        // policy floor. Under a third-party grant `credentials.native-projection` is
+        // pinned to `false` even when the configuration does not mention the key — the
+        // key's `GrantFloor` is `PinBool { required: false }` — so M17 could show the floor
+        // DERIVED the pin and nothing APPLIED it. This is the application.
+        //
+        // It sits here, after every branch, rather than inside them: a clamp placed in one
+        // arm is a clamp the other four do not get, and the arm a given session takes
+        // depends on `--home-isolation`, `--account` and whether a registry credential was
+        // readable. One choke point is the only shape that cannot be routed around.
+        //
+        // The verdict is resolved through `ah_config_types::policy_floor` rather than read
+        // off the merged document, which is the whole of the residual. A config-load
+        // failure yields no verdict and leaves the decision as it was: refusing a launch
+        // here on a load hiccup would turn an unrelated configuration typo into a
+        // credential-projection failure, and the launch gate
+        // (`enforce_third_party_policy_floor`) has already run and is the place that
+        // refuses an unreadable layer under a grant.
+        {
+            let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+            if let Ok(result) = crate::config::load_config(repo_path.as_deref(), None, None) {
+                // `permits(true)`: the consumer's own documented default when the floor has
+                // no opinion is "project, unless an LLM proxy is supplying the credential",
+                // which is what the five branches above already computed. So a `NoOpinion`
+                // verdict must leave their answer untouched — passing `false` here would
+                // silently disable credential projection for every non-grant session,
+                // which is the documented feature and not a security improvement.
+                let verdict = result.clamped_keys.native_credential_projection();
+                if !verdict.permits(true) {
+                    if config.copy_credentials {
+                        tracing::info!(
+                            target: "ah::agent::credentials",
+                            verdict = ?verdict,
+                            "credentials.native-projection is pinned off by the policy floor; \
+                             not projecting a native credential file"
+                        );
+                    }
+                    config = config.copy_credentials(false);
+                }
+            }
+        }
+
         // Set unrestricted mode when running in sandbox
         // TODO: Remove this once sandbox is properly integrated
         //if self.sandbox {

@@ -6,6 +6,26 @@
 - Local OS Isolation Profiles (Linux/macOS/Windows): `✓` ([`crates/ah-sandbox`](../crates/ah-sandbox), [`crates/ah-sandbox-linux`](../crates/ah-sandbox-linux), [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../crates/ah-sandbox-windows))
 - Named Sandbox Profile Config Schema: `✓` ([`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs#L160))
 - Third-Party Confinement Profile (`third_party_native_minimal_v1`): `🚧`
+  - `SandboxConformanceArtifact` + signature verification: `✓` ([`crates/ah-sandbox/src/conformance.rs`](../crates/ah-sandbox/src/conformance.rs))
+  - Grant-router gate (exact-match, fail-closed): `✓` ([`crates/ah-sandbox/src/grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs))
+  - **Linux** realization — user namespaces + `seccomp` + Landlock + a network namespace: `✓` ([`crates/ah-sandbox-linux/src/landlock.rs`](../crates/ah-sandbox-linux/src/landlock.rs), [`crates/ah-sandbox-linux/src/third_party_profile.rs`](../crates/ah-sandbox-linux/src/third_party_profile.rs)). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so brokered-egress-only is not enforceable and the profile refuses to establish rather than running with a weaker boundary.
+  - **macOS** and **Windows** realizations: `🚧` — the _gate_ is implemented and tested for all three platforms, but no macOS Seatbelt profile and no Hyper-V/VM container is measured yet, so neither platform can produce a conformance artifact and native third-party routing is therefore disabled on both. That is the fail-closed behaviour the gate specifies, not a workaround for it.
+
+Known gaps in the Linux realization, stated here rather than left to be discovered:
+
+- **No PID namespace, and therefore no private `/proc`.** `CLONE_NEWPID` takes effect only
+  for children created after the `unshare`, so a process that unshares it is not itself in
+  the new namespace; obtaining one correctly needs a `clone`-then-`exec` that belongs to the
+  launcher. `/proc` is consequently granted read-only, which lets a confined process read
+  `/proc/<pid>/*` for processes **at its own uid**. Cross-uid `/proc` is still refused by the
+  kernel.
+- **The `seccomp` filter is a deny filter, not a default-deny allowlist.** It refuses the
+  escape-relevant syscall surface (`ptrace`, `process_vm_readv`, `setns`, `mount`, `bpf`, the
+  keyring calls, …) with a default of `ALLOW`. A true allowlist must enumerate every syscall
+  a modern language runtime issues, and a missing entry is a `SIGSYS` in production rather
+  than a refused operation. The filter is defence-in-depth _inside_ the boundary; the
+  boundary itself is Landlock plus the network namespace, both of which are default-deny by
+  construction.
 
 ---
 
@@ -104,6 +124,26 @@ The object is signed by the build/CI signing key in the operator's trust
 root (a detached signature or COSE_Sign1 for the CBOR encoding); the grant
 router **verifies the signature before reading any field**.
 
+That ordering is enforced structurally rather than by convention: the implementation's
+`UnverifiedArtifact` holds the payload as opaque bytes and exposes **no accessor for any
+field**, so the only way to reach `os` or `result` is through the verification step, which
+returns a `VerifiedArtifact`. Reading a field before verifying the signature does not
+typecheck.
+
+**What the artifact does NOT say about itself.** The artifact carries a
+`test_suite_digest` and nothing about what that suite demonstrates. The mapping from a
+digest to its **isolation mechanism** and its **demonstrated denials** lives in the
+operator's trust root (the "accepted-suite list"), not in the artifact — because a field
+an artifact populates about its own coverage is a field whoever produced the artifact
+chooses. The strongest thing a hostile or merely incompetent suite can do is name a digest
+the operator has never accepted, which is a refusal.
+
+The isolation mechanism is a **closed** set, and `windows-job-object-only` is a member of
+it. That is deliberate: a job-object-only deployment occurs in the field, and leaving it
+out of the set would make such a configuration arrive as "the record did not parse" rather
+than as a refusal naming what is wrong with it. It is the one member for which
+`is_structural_boundary()` is false, and the gate refuses it by name.
+
 **Grant-router gate (exact-match, fail-closed).** Before routing a
 third-party grant to native/local execution the router requires an artifact
 that is **all** of:
@@ -147,6 +187,10 @@ Notes:
 
 ## Implementation
 
+- [`crates/ah-sandbox/src/conformance.rs`](../crates/ah-sandbox/src/conformance.rs): the `SandboxConformanceArtifact`, its Ed25519 detached signature over a domain-separated payload, and the closed `ConformanceOs` / `ConformanceResult` / `IsolationMechanism` / `DemonstratedDenial` domains.
+- [`crates/ah-sandbox/src/grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs): the fail-closed gate. `NativeRoutingWitness` has a private field and no public constructor, and `RoutingDecision` has no variant that runs natively without one — so "never silently downgraded" is the absence of a representation rather than a check.
+- [`crates/ah-sandbox-linux/src/landlock.rs`](../crates/ah-sandbox-linux/src/landlock.rs): Landlock via the three raw syscalls, with the ABI negotiated from the kernel and every access mask masked down to what it supports.
+- [`crates/ah-sandbox-linux/src/third_party_profile.rs`](../crates/ah-sandbox-linux/src/third_party_profile.rs): the Linux realization, composing a user namespace, a network namespace, a `seccomp` filter and a Landlock ruleset into one irreversible `establish` call.
 - [`crates/ah-sandbox`](../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
 - [`crates/ah-sandbox-linux`](../crates/ah-sandbox-linux): Linux sandboxing providers.
 - [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos): macOS Seatbelt sandboxing profile provider.
@@ -155,5 +199,8 @@ Notes:
 
 ## Key Integration Tests
 
+- [`crates/ah-sandbox-linux/tests/t_third_party_native_profile_conformance_linux.rs`](../crates/ah-sandbox-linux/tests/t_third_party_native_profile_conformance_linux.rs): a real confined process attempts every denial in the minimum profile, each paired against an unconfined run of the identical sequence; the measured result is then signed into a real artifact and driven through the gate.
+- [`crates/ah-sandbox-linux/tests/t_host_exfil_redteam.rs`](../crates/ah-sandbox-linux/tests/t_host_exfil_redteam.rs): the parent binds a listener on every egress class and counts received bytes, so "nothing escaped" is a measurement at the far end rather than a verdict at the near one.
+- [`crates/ah-sandbox/tests/t_third_party_native_profile_conformance.rs`](../crates/ah-sandbox/tests/t_third_party_native_profile_conformance.rs): the macOS and Windows gate decisions, including the requirement that a job-object-only configuration fails the gate.
 - [`crates/ah-cli/tests/sandbox_path_classes.rs`](../crates/ah-cli/tests/sandbox_path_classes.rs): Asserts cross-platform path classification rules across sandbox profiles.
 - [`crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs`](../crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs): Tests Windows sandbox profile launch and isolation invariants.

@@ -177,6 +177,25 @@ system/org/**grant** policy is applied **after** every scope has resolved, so
 "non-overridable" is structural rather than a precedence number: the grant never enters
 the precedence list at all.
 
+**The constrained value reaches the consumers, and for some keys that is a behaviour
+change worth stating plainly.** The lattice is applied **in the resolution path**: by the
+time anything holds a resolved configuration, the effective values for
+`sandbox.rw-paths`, `overlay-paths`, `blacklist-paths`, `allow-network` and `allow-kvm`
+have been substituted into the `[sandbox]` section every consumer reads, so a consumer
+cannot read the pre-clamp value by forgetting to ask the floor. Two consequences:
+
+- **A repository that declares its own `rw-paths` or `overlay-paths` now needs a trusted
+  scope to name them.** Those keys default to the empty list and growing them is a
+  relaxation, so with **no** user/org/system scope naming a value the floor **is** the
+  empty list and a repo-scope addition is clamped away — whether or not a third-party
+  grant is present. A project that relied on `.agents/config.toml` alone to carve out, say,
+  `rw-paths = ["build", "target"]` must now have those paths named by the user (or a
+  higher) scope, or agree with a value that scope already names.
+  `ah config --explain-security` shows the clamp and the scope it came from.
+- **`blacklist-paths` moves the other way**: growing it _tightens_, so a repository
+  **adding** an entry is honoured and one **removing** an entry is clamped back to the
+  higher-trust list.
+
 **`ah config --explain-security`.** In addition to `ah config <key> --explain` (which
 shows scope resolution and admin-enforcement for a single key), `ah config
 --explain-security` prints, for **every** security-critical key: the **requested** value,

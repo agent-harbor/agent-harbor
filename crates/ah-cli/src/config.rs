@@ -354,6 +354,19 @@ pub struct ConfigResult {
     /// launch gate **refuses**, because under a grant the policy floor cannot certify
     /// a configuration it never saw.
     pub layer_errors: Vec<config_core::LayerLoadError>,
+    /// The policy floor's **clamped** values for the keys consumers read (TPWI **M19**,
+    /// closing **M17 residual 1** and **M18 residual 2**).
+    ///
+    /// [`Self::config`]'s `sandbox` section has already had the floor's effective values
+    /// substituted into it by the time this struct exists, so a consumer reading
+    /// `config.sandbox()` gets the clamped lists and booleans with no edit of its own.
+    /// This field carries the rest of the floor's verdicts — the credential-projection one
+    /// in particular, which has no field in [`Config`] to be substituted into — plus the
+    /// report of what was changed, so a caller can tell a clamped session from an
+    /// unconstrained one.
+    pub clamped_keys: crate::security_floor::ClampedConsumerKeys,
+    /// What the substitution changed in `config.sandbox`.
+    pub sandbox_clamp: crate::security_floor::SandboxClampReport,
 }
 
 /// Load and merge configuration from all sources (system, user, repo, repo-user, env, CLI)
@@ -409,7 +422,50 @@ pub fn load_config_with_injected(
     let command_execution = command_execution_from_resolved(&resolved.json)?;
 
     // Extract typed configuration from the merged JSON
-    let config: Config = serde_json::from_value(resolved.json.clone())?;
+    let mut config: Config = serde_json::from_value(resolved.json.clone())?;
+
+    // ---- TPWI M19: substitute the floor's CLAMPED values back, ONCE, here ----
+    //
+    // This is **M17 residual 1 and M18 residual 2, fixed in the resolution path rather
+    // than at the consumers.** M17 landed the monotonic lattice and enforced it in two of
+    // the three places it is needed — the launch gate refuses and
+    // `ah config --explain-security` reports — but nothing substituted the constrained
+    // value back into the merged document every consumer reads. So a repo's
+    // `rw-paths = ["~/.ssh"]` was *reported* as clamped and still reached sandbox
+    // construction unclamped, and a granted session that merely *omitted*
+    // `credentials.native-projection` got the pin computed and not applied.
+    //
+    // Doing it here rather than at `SandboxRunArgs::build_effective_config` and at
+    // `ah-agents`'s projection paths is deliberate and is what the ledger asks for: the
+    // sandbox keys are read from `config.sandbox()` in a dozen places, and a fix at the
+    // consumers leaves the next consumer unclamped. By the time anything holds a
+    // `ConfigResult`, the substitution has happened.
+    //
+    // `SessionPolicy::from_env()` is the same read `--explain-security` performs, so the
+    // report and the substitution cannot disagree about whether a grant is present.
+    let clamped_keys = crate::security_floor::ClampedConsumerKeys::resolve(
+        &resolved.provenance,
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    );
+    // `get_or_insert_with` rather than `if let Some(..)`: a configuration with **no**
+    // `[sandbox]` section at all is exactly the "config omits the key" case the grant
+    // floor pins, and skipping the substitution when the section is absent would leave
+    // that case — the one the residual names — unfixed. The section is created only when
+    // the floor actually decided something, so a non-grant session with no sandbox
+    // configuration still ends up with `sandbox: None` and unchanged behaviour.
+    let sandbox_clamp = {
+        let mut probe = config.sandbox.clone().unwrap_or_default();
+        let report = clamped_keys.apply_to_sandbox(&mut probe);
+        // `!report.is_empty()` rather than `!report.clamped_keys.is_empty()`: a **refused**
+        // key is also substituted (with the lattice's safe value, where one exists), and
+        // gating the write-back on the clamp list alone discarded exactly that case — it is
+        // what left a granted session's refused `rw-paths = ["~/.ssh"]` standing in the
+        // typed configuration.
+        if !report.is_empty() {
+            config.sandbox = Some(probe);
+        }
+        report
+    };
 
     Ok(ConfigResult {
         config,
@@ -419,6 +475,8 @@ pub fn load_config_with_injected(
         conflicts: resolved.conflicts,
         command_execution,
         layer_errors: resolved.layer_errors,
+        clamped_keys,
+        sandbox_clamp,
     })
 }
 

@@ -40,9 +40,25 @@
 //!      Phase F spec's intent (the threat model is *write*
 //!      escalation, not metadata enumeration).
 
+//! 3. **TPWI M19**: [`landlock`], the kernel-enforced filesystem and network
+//!    confinement `third_party_native_minimal_v1` names on Linux, and
+//!    [`third_party_profile`], which composes it with a user namespace, a network
+//!    namespace and a `seccomp` allowlist into the named, versioned profile the
+//!    grant router gates on. Note what that adds over the bwrap surface above:
+//!    bwrap's egress control is a synthesized `/etc/hosts`, which is a
+//!    *resolver* boundary and not a *connect* boundary — a confined process that
+//!    skips `getaddrinfo` and dials an IP literal is unaffected. Landlock ABI 4's
+//!    `CONNECT_TCP` denial is enforced by the kernel at `connect(2)`, which is
+//!    the boundary the third-party profile requires.
+
 use std::path::{Path, PathBuf};
 
 use ah_sandbox::{Result, SandboxConfig, SandboxProvider, SandboxResult};
+
+#[cfg(target_os = "linux")]
+pub mod landlock;
+#[cfg(target_os = "linux")]
+pub mod third_party_profile;
 use async_trait::async_trait;
 use tokio::process::Command;
 

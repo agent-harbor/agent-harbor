@@ -18,7 +18,19 @@ linux = []
 agentharborfs-core = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
+chrono = { workspace = true }
+# The conformance artifact is SIGNED, and the grant router verifies the signature
+# before reading any field. A trait-object "verifier" injected here would be a mock in
+# the isolation path, which is the one thing `specs/Sandbox-Profiles.md`'s gate cannot
+# have -- so the real primitive is a direct dependency. `verify_strict` is the entry
+# point used, because it rejects the small-order keys and malleable encodings that
+# plain `verify` accepts.
+ed25519-dalek = { version = "2.2.0", default-features = false, features = [
+  "std",
+  "zeroize",
+] }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

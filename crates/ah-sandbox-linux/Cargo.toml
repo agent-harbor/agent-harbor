@@ -23,6 +23,15 @@ tracing = { workspace = true }
 [dependencies.ah-sandbox]
 path = "../ah-sandbox"
 
+# TPWI M19: the third_party_native_minimal_v1 conformance probe. A separate binary
+# rather than a test, because `landlock_restrict_self` and `unshare(CLONE_NEWUSER)`
+# are both irreversible -- a test that confined itself would change every later
+# test in the same binary -- and because a probe that runs INSIDE the confinement
+# is the only one whose answers mean anything.
+[[bin]]
+name = "ah-sandbox-linux-conformance-probe"
+path = "src/bin/conformance_probe.rs"
+
 [dev-dependencies]
 ci-skip-tracker = { workspace = true }
 
