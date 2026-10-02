@@ -614,16 +614,46 @@ impl ParentChainGate {
         released
     }
 
-    /// Emit `event`, then everything that was waiting on its `uuid`,
-    /// recursively, in file-offset order.
+    /// Emit `event`, then everything that was waiting on its `uuid`, and so on
+    /// down the chain, depth first in file-offset order.
+    ///
+    /// The traversal uses an explicit stack rather than recursion: the depth is
+    /// the length of the longest HELD chain, which is agent-controlled, and a
+    /// recursive walk would turn a pathologically reverse-threaded transcript
+    /// into a stack overflow inside the recorder's watcher task.
     fn release(
         &mut self,
-        mut event: SessionFileEvent,
+        event: SessionFileEvent,
         uuid: Option<String>,
         out: &mut Vec<SessionFileEvent>,
     ) {
-        // Re-stamp so a reordered release never moves a downstream timestamp
-        // backwards; the AHR payload and the REST projection both read this.
+        let mut pending = vec![(event, uuid)];
+        while let Some((event, uuid)) = pending.pop() {
+            self.emit(event, out);
+            let Some(uuid) = uuid else {
+                continue;
+            };
+            self.seen.insert(uuid.clone());
+            let Some(mut children) = self.waiting_on.remove(&uuid) else {
+                continue;
+            };
+            children.sort_unstable();
+            // Reversed, because the stack pops last-in first: the lowest
+            // offset must come out first, and a child's own descendants must
+            // precede the next sibling.
+            for offset in children.into_iter().rev() {
+                let Some(record) = self.held.remove(&offset) else {
+                    continue;
+                };
+                pending.push((record.event, record.uuid));
+            }
+        }
+    }
+
+    /// Hand one event to the output, re-stamped so a reordered release never
+    /// moves a downstream timestamp backwards; the AHR payload and the REST
+    /// projection both read `detected_at`.
+    fn emit(&mut self, mut event: SessionFileEvent, out: &mut Vec<SessionFileEvent>) {
         if let Some(last) = self.last_emitted {
             if event.detected_at < last {
                 event.detected_at = last;
@@ -631,22 +661,6 @@ impl ParentChainGate {
         }
         self.last_emitted = Some(event.detected_at);
         out.push(event);
-
-        let Some(uuid) = uuid else {
-            return;
-        };
-        self.seen.insert(uuid.clone());
-
-        let Some(mut children) = self.waiting_on.remove(&uuid) else {
-            return;
-        };
-        children.sort_unstable();
-        for offset in children {
-            let Some(record) = self.held.remove(&offset) else {
-                continue;
-            };
-            self.release(record.event, record.uuid, out);
-        }
     }
 
     /// Remove one held record, keeping `waiting_on` consistent.
