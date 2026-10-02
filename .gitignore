@@ -195,6 +195,7 @@ node_modules/
 package-lock.json
 webui/package-lock.json
 !scripts/windows-devenv/node-tools/package-lock.json
+!scripts/agent-tools/package-lock.json
 
 # Type coverage reports
 .type-coverage/
