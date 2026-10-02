@@ -79,13 +79,16 @@ builder="$recipe_dir/build-macos-executor-image.sh"
 # grew the artifact and CI-wiring checks; its definition half then stood at 19
 # checks (a healthy live run of 29), went to 22 - the three added are the ones
 # that execute THIS script's first-console-login and clone-auth logic against a
-# stubbed guest - and is 25 now, the three latest being the ones that hold the
+# stubbed guest - then to 25, the three added there being the ones that hold the
 # workflow's live-suite gate honest (it may SKIP when no runner is confirmed; it
 # may not hide, and a readiness flag that turns out to be wrong must still fail
-# hard). So a healthy live run is 35. Bump this row whenever the definition half
-# grows: it is a minimum, and a stale one only ever makes CI more forgiving.
+# hard), and is 28 now: the three latest execute the tart resolution in the
+# workflow preflight and in the region below, in both directions, and hold the
+# two copies of it in step. So a healthy live run is 38. Bump this row whenever
+# the definition half grows: it is a minimum, and a stale one only ever makes CI
+# more forgiving.
 default_suites=(
-  "computer-use-macos-managed-executor-image 35 0"
+  "computer-use-macos-managed-executor-image 38 0"
   "computer-use-macos-isolated-session-contract 17 0"
   "computer-use-macos-isolated-listings 26 0"
   "computer-use-macos-isolated-screenshot-recording 24 1"
@@ -132,7 +135,86 @@ done
 
 [[ "$(uname -s)" == "Darwin" ]] || die "tart guests require a macOS host"
 [[ "$(uname -m)" == "arm64" ]] || die "tart guests require Apple Silicon"
-command -v tart >/dev/null || die "tart is not installed"
+# AH-EXTRACT-BEGIN tart-resolution
+# --- resolving tart ----------------------------------------------------------
+#
+# NOT `command -v tart`, and putting that back breaks every CI run of this
+# driver on a nix-darwin host. The reason is launchd, not the host:
+#
+# A nix-darwin host installs system packages into the system profile and
+# exposes them to LOGIN SHELLS (/etc/zshenv and friends). A LaunchDaemon gets no
+# login shell, and the GitHub runner on these Macs is a LaunchDaemon whose plist
+# sets an explicit, closed PATH — an enumerated list of store paths for bash,
+# coreutils, git, gnutar, gzip, nix, direnv, openssh, gawk, util-linux, procps,
+# curl, jq, docker, gnupg, gh and git-lfs — which lists neither tart nor
+# /run/current-system/sw/bin. Measured on `m3` on 2026-10-02: tart 2.30.0 is
+# installed at /run/current-system/sw/bin/tart, `command -v tart` succeeds in
+# any login shell there, and fails inside every job. So "tart is not installed"
+# was a diagnosis this script was not entitled to make.
+#
+# The order is fixed, and each position earns its place:
+#
+#   1. AH_TART_BIN           — what the CI workflow's preflight already
+#                              resolved. One answer per run, so the binary the
+#                              preflight ran `--version` on is the binary the
+#                              suites use. Set but not executable is a hard
+#                              error, never a silent fall-through to something
+#                              else: a caller who named a tart meant that one.
+#   2. PATH                  — a dev shell, a login shell, or an infra change
+#                              that puts tart on the runner daemon's PATH. This
+#                              position is why the fallback is not in
+#                              competition with that infra change: the day it
+#                              lands, position 3 stops firing by itself.
+#   3. the nix-darwin system profile — the platform's documented location for
+#                              system packages on a host carrying the
+#                              `nix-darwin` runner label, the same kind of fact
+#                              as /opt/homebrew/bin on a Homebrew host. It is a
+#                              stable symlink that nix-darwin repoints on every
+#                              activation; a /nix/store/... path would be a pin
+#                              to one closure and must never appear here.
+#
+# Finding nothing is a hard `die` naming both places searched. This is a
+# RESOLUTION, not a capability probe, and it is not the live-suite gate: that
+# gate is a repository variable in the workflow, deliberately not derived from
+# the host, so nothing here can turn a real defect into "cannot run".
+tart_profile_dir="${AH_TART_SYSTEM_PROFILE_DIR:-/run/current-system/sw/bin}"
+tart_bin=""
+tart_source=""
+if [[ -n "${AH_TART_BIN:-}" ]]; then
+  [[ -x "$AH_TART_BIN" ]] ||
+    die "AH_TART_BIN is set to '$AH_TART_BIN', which is not an executable file; refusing to fall back to a different tart than the caller named"
+  tart_bin="$AH_TART_BIN"
+  tart_source="AH_TART_BIN"
+elif tart_bin="$(command -v tart 2>/dev/null)"; then
+  tart_source="PATH"
+elif [[ -x "$tart_profile_dir/tart" ]]; then
+  tart_bin="$tart_profile_dir/tart"
+  tart_source="the nix-darwin system profile ($tart_profile_dir)"
+else
+  die "tart was found neither on PATH nor at $tart_profile_dir/tart (the nix-darwin system profile); on a nix-darwin host it is usually the latter and not the former, because a launchd job's PATH does not include the system profile"
+fi
+
+# Everything this driver spawns calls `tart` by BARE NAME: the image builder
+# and all five suites, which gate their live halves on `command -v tart` and
+# would otherwise skip — and a skip is a failure here, every suite's allowance
+# being 0. So the resolved binary goes on PATH.
+#
+# As a directory holding exactly ONE entry, never $tart_profile_dir itself: the
+# suites run inside the Nix dev shell, and prepending a whole system profile
+# would re-resolve bash, git, python3 and the rest of that closure ahead of the
+# dev shell's. That is a far larger change than exposing the one tool, and it is
+# also the honest reason this is not simply an infra request to widen the
+# runner daemon's PATH — doing it there would change tool resolution for every
+# job on a shared CI host.
+tart_shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/ah-tart-shim-XXXXXX")" ||
+  die "could not create a directory to expose $tart_bin on PATH"
+ln -sfn "$tart_bin" "$tart_shim_dir/tart" ||
+  die "could not link $tart_bin into $tart_shim_dir"
+PATH="$tart_shim_dir:$PATH"
+export PATH
+export AH_TART_BIN="$tart_bin"
+echo "==> tart: $tart_bin (resolved from $tart_source)"
+# AH-EXTRACT-END tart-resolution
 command -v sshpass >/dev/null || die "sshpass is not installed (it is in the dev shell)"
 command -v just >/dev/null || die "just is not on PATH (run inside the dev shell)"
 [[ -f "$builder" ]] || die "missing $builder"
@@ -235,7 +317,7 @@ teardown() {
     echo ""
     echo "==> leaving $vm_name up (--keep-guest); delete it with: tart delete $vm_name"
   fi
-  rm -rf "$work_dir"
+  rm -rf "$work_dir" "$tart_shim_dir"
   exit "$rc"
 }
 # INT/TERM as well as EXIT: a cancelled CI job SIGTERMs the step, and a guest

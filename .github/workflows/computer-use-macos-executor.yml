@@ -64,25 +64,58 @@
 #     (tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh)
 #     requires. Narrowing it to the nix-darwin set would select the identical
 #     runners today while breaking that corroboration, so it would buy nothing.
-#   * what IS missing is narrower, and now known exactly: tart is installed on
-#     that host — tart 2.30.0 at /run/current-system/sw/bin/tart, from its
-#     nix-darwin system closure — but the runner LaunchDaemon's PATH is an
-#     explicit list of store paths that does not include
-#     /run/current-system/sw/bin, so `command -v tart` fails INSIDE a job while
-#     succeeding in any login shell on the same machine. That is one infra
-#     change on the runner host (put tart, or that directory, on the runner's
-#     PATH), not a workflow change, which is why nothing here tries to work
-#     around it by extending PATH itself: a workflow that quietly reaches
-#     outside the runner's declared environment is how "it works on m3" becomes
-#     an undocumented host dependency.
+#   * what was missing turned out not to be an infra fact at all, and is now
+#     fixed here. tart IS installed on that host — tart 2.30.0 at
+#     /run/current-system/sw/bin/tart, from its nix-darwin system closure — but
+#     the runner LaunchDaemon's PATH is an explicit list of store paths that
+#     does not include /run/current-system/sw/bin, so `command -v tart` fails
+#     INSIDE a job while succeeding in any login shell on the same machine. A
+#     launchd job gets no login shell; "tart is not on PATH" was never a
+#     statement about the host.
+#
+#     An earlier revision of this header recorded the remedy as one infra
+#     change (put tart, or that directory, on the runner daemon's PATH) and
+#     refused to resolve tart here, on the ground that a workflow quietly
+#     reaching outside the runner's declared environment is how "it works on
+#     m3" becomes an undocumented host dependency. That objection stands
+#     against an UNDOCUMENTED reach. The preflight below instead performs a
+#     documented, ordered, tested resolution — PATH, then the nix-darwin system
+#     profile — and the difference is load-bearing, not cosmetic:
+#
+#       - PATH comes FIRST, so the infra change is not foreclosed: the day tart
+#         lands on the runner daemon's PATH, this resolves identically and the
+#         fallback stops firing by itself. The two are not alternatives.
+#       - the fallback is a PLATFORM location, not a host's private layout.
+#         /run/current-system/sw/bin is where a nix-darwin host keeps system
+#         packages, by definition, and these runners carry the `nix-darwin`
+#         label. A /nix/store/... path would be the undocumented host
+#         dependency; it is forbidden, and check 27 of the M0.d suite enforces
+#         that.
+#       - finding nothing anywhere is still `::error::` + exit 1, naming both
+#         places searched. This is a RESOLUTION, not a capability probe, and it
+#         is not the gate — see below.
+#       - the order is executed in both directions by checks 25-27 of
+#         tests/computer-use/e2e_macos_managed_substrate_reports_pregranted_permissions.sh,
+#         including the case where nothing is found, so "simplifying" it back
+#         to `command -v tart` fails the suite rather than quietly breaking the
+#         live half on every nix-darwin runner.
+#       - and the infra change is the WIDER one, not the narrower: putting the
+#         system profile on the runner daemon's PATH changes tool resolution
+#         for every job on a shared CI host, and needs a darwin-rebuild that
+#         restarts the runners, to expose one binary to one workflow.
+#
+#     So no infra change is required for tart any more. What an infra owner
+#     still has to do is set AH_MACOS_EXECUTOR_RUNNER_READY — see the gate
+#     section below — and, only for the `from_published` path, run
+#     `tart login ghcr.io` once.
 #   * build-and-push-ah-base-images.yml has never been executed either (zero
 #     runs), so its label set records intent, not a measurement. Treat "this
 #     runner boots macOS guests" as unproven until one run proves it.
 #
 # ── Why the live job is GATED, and why the gate cannot lie ────────────────
 #
-# Until that infra change lands, this workflow's live half cannot run — and the
-# first revision of it handled that by failing. The preflight below `exit 1`-ed
+# Until somebody confirms a runner, this workflow's live half does not run — and
+# the first revision of it handled that by failing. The preflight below `exit 1`-ed
 # on a missing tart, so every Computer-Use PR that touched a path in the filter
 # got a red X from a job the header itself documented as never-executed and
 # pending somebody's confirmation. A workflow that contradicts itself like that
@@ -147,7 +180,9 @@
 # producing a mystery timeout — but in three different places, so do not read
 # the preflight step below as covering all of them:
 #
-#   * host is Apple Silicon macOS with tart  — the preflight step below;
+#   * host is Apple Silicon macOS with tart  — the preflight step below, which
+#     RESOLVES tart (PATH, then the nix-darwin system profile) instead of
+#     requiring it on PATH, and publishes the absolute path as AH_TART_BIN;
 #   * the Nix dev shell                      — the `Setup Nix` step, and again
 #     inside the driver (`command -v sshpass`, `command -v just`, both `die`);
 #   * a free macOS guest slot                — the driver, which refuses when
@@ -310,8 +345,11 @@ jobs:
               echo "  is the measurement."
               echo "- to run the live half on every matching PR afterwards:"
               echo "  \`gh variable set AH_MACOS_EXECUTOR_RUNNER_READY --repo <owner>/<repo> --body true\`"
-              echo "- as of 2026-10-02 the one thing missing on the macOS runners is tart on the"
-              echo "  runner daemon's PATH; it is installed on the host but outside it. See the"
+              echo "- tart is NOT the blocker any more. It is installed on the macOS runners"
+              echo "  (tart 2.30.0 at /run/current-system/sw/bin/tart as of 2026-10-02) and the"
+              echo "  live job's preflight resolves it there when the runner daemon's PATH does"
+              echo "  not carry it, which on a nix-darwin host it does not. Nothing is waiting"
+              echo "  on an infra change; this gate is waiting on one measured run. See the"
               echo "  workflow header."
             fi
           } >>"$GITHUB_STEP_SUMMARY"
@@ -370,13 +408,94 @@ jobs:
       # force_live, i.e. somebody asserted this runner can host a macOS guest.
       # If it cannot, that assertion is wrong and has to be visible — a
       # readiness flag nobody can be wrong about loudly is worse than no flag.
+      #
+      # It runs BEFORE the checkout on purpose, which is why the tart resolution
+      # below is spelled out here instead of sourcing the driver's copy of it:
+      # there is no repository to source from yet, and discovering that the host
+      # cannot host a guest should not cost a clone first. The two copies are
+      # held in step by check 27 of the M0.d suite, which asserts both name the
+      # same fallback directory and that neither names a /nix/store path.
       - name: Preflight — this runner can host a macOS guest
+        env:
+          # The nix-darwin SYSTEM PROFILE directory, and the single source for
+          # it: the script below has NO default and fails loudly when this is
+          # empty, so deleting or renaming this block cannot quietly drop the
+          # fallback and leave a `command -v` behind.
+          #
+          # Naming this path is legitimate; naming a /nix/store/... path would
+          # not be. /run/current-system/sw/bin is the stable symlink nix-darwin
+          # repoints on every activation — it is the platform's documented
+          # location for system packages, the same kind of fact as
+          # /opt/homebrew/bin on a Homebrew host. A store path is a pin to one
+          # closure and goes stale on the next activation.
+          AH_TART_SYSTEM_PROFILE_DIR: /run/current-system/sw/bin
         run: |
           set -euo pipefail
           problems=()
           [[ "$(uname -s)" == "Darwin" ]] || problems+=("not macOS")
           [[ "$(uname -m)" == "arm64" ]] || problems+=("not Apple Silicon (tart and VZ macOS guests are arm64-only)")
-          command -v tart >/dev/null 2>&1 || problems+=("tart is not on PATH")
+
+          # --- ordered tool resolution for tart --------------------------------
+          #
+          # WHY THIS IS NOT `command -v tart`, and why "simplifying" it back to
+          # that breaks the live half on every nix-darwin runner:
+          #
+          # A nix-darwin host installs system packages into the system profile
+          # and exposes them to LOGIN SHELLS, which get their PATH from
+          # /etc/zshenv and friends. A launchd daemon gets no login shell. The
+          # GitHub runner on these Macs is a LaunchDaemon whose plist sets an
+          # explicit, closed PATH — an enumerated list of store paths for bash,
+          # coreutils, git, gnutar, gzip, nix, direnv, openssh, gawk,
+          # util-linux, procps, curl, jq, docker, gnupg, gh and git-lfs — and
+          # that list contains neither tart nor /run/current-system/sw/bin. So
+          # on `m3`, measured 2026-10-02: tart 2.30.0 IS installed at
+          # /run/current-system/sw/bin/tart and `command -v tart` succeeds in
+          # any login shell on that machine, while failing inside every job.
+          # "tart is not on PATH" was therefore never a statement about the
+          # host; it was a statement about launchd.
+          #
+          # The alternative was an infra change — put tart, or that directory,
+          # on the runner daemon's PATH. An earlier revision of this file
+          # insisted on exactly that and refused to resolve here, on the ground
+          # that reaching outside the runner's declared environment is how
+          # "works on m3" becomes an undocumented host dependency. That
+          # objection holds against an UNDOCUMENTED reach. It does not hold
+          # here, and the difference is not cosmetic:
+          #
+          #   * the order is documented, fixed and tested (checks 25-27 EXECUTE
+          #     it, including the case where nothing is found);
+          #   * PATH wins. The day infra does put tart on the runner's PATH,
+          #     this resolves identically and the fallback never fires, so the
+          #     two routes are not in competition;
+          #   * the fallback is a platform location, not a host's private
+          #     layout. The runners carry the `nix-darwin` label; the system
+          #     profile is where a nix-darwin host keeps system packages, by
+          #     definition;
+          #   * finding nothing is still a HARD failure that names both places
+          #     searched — this is a resolution, not a capability probe, and it
+          #     is not the gate (see the header);
+          #   * widening the runner daemon's PATH to the whole system profile
+          #     would change the tool resolution of EVERY job on a shared CI
+          #     host, to expose one binary. Resolving one tool in the one
+          #     workflow that needs it is the narrower change, and it needs no
+          #     darwin-rebuild on a machine with jobs in flight.
+          profile_dir="${AH_TART_SYSTEM_PROFILE_DIR:-}"
+          if [[ -z "$profile_dir" ]]; then
+            echo "::error::AH_TART_SYSTEM_PROFILE_DIR is empty. The step's env: block is the only source for the nix-darwin system profile path and this script has no default on purpose, so that losing the block fails instead of silently reverting to a bare \`command -v tart\`."
+            exit 1
+          fi
+          tart_bin=""
+          tart_from=""
+          if tart_bin="$(command -v tart 2>/dev/null)"; then
+            tart_from="PATH"
+          elif [[ -x "$profile_dir/tart" ]]; then
+            tart_bin="$profile_dir/tart"
+            tart_from="the nix-darwin system profile ($profile_dir)"
+          else
+            tart_bin=""
+            problems+=("tart was found neither on PATH nor at $profile_dir/tart")
+          fi
+
           if [[ ${#problems[@]} -gt 0 ]]; then
             printf '::error::readiness was asserted for a runner that cannot host a macOS guest: %s\n' "${problems[*]}"
             echo "The live half needs a self-hosted Apple-Silicon Mac with tart — the same"
@@ -387,20 +506,47 @@ jobs:
             echo "already skips this whole job when nobody has confirmed a runner, so getting"
             echo "here means the confirmation was wrong. Clear"
             echo "AH_MACOS_EXECUTOR_RUNNER_READY until the runner really is ready."
-            echo ""
-            echo "Before concluding the HOST cannot do this: tart may be installed and simply"
-            echo "not on the runner daemon's PATH. On the nix-darwin Macs it lives in"
-            echo "/run/current-system/sw/bin, which the runner LaunchDaemon's explicit PATH"
-            echo "does not include. Checking the usual locations:"
-            for candidate in /run/current-system/sw/bin/tart /opt/homebrew/bin/tart /usr/local/bin/tart; do
-              if [[ -x "$candidate" ]]; then
-                echo "  INSTALLED but not on this job's PATH: $candidate"
-              fi
-            done
+            if [[ -z "$tart_bin" ]]; then
+              echo ""
+              echo "tart was searched for in exactly two places, in this order:"
+              echo "  1. PATH                        = $PATH"
+              echo "  2. nix-darwin system profile   = $profile_dir/tart"
+              echo ""
+              echo "Both came up empty, so this is not the launchd-PATH problem the"
+              echo "resolution above exists for: on a nix-darwin host that HAS tart, place 2"
+              echo "finds it. If tart is installed somewhere else on this host, that is an"
+              echo "infra fact this workflow does not know — put it on the runner daemon's"
+              echo "PATH, or add its directory to the resolution order here AND in"
+              echo "nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh."
+              for candidate in /opt/homebrew/bin/tart /usr/local/bin/tart; do
+                if [[ -x "$candidate" ]]; then
+                  echo "  INSTALLED, but outside the resolution order: $candidate"
+                fi
+              done
+            fi
             exit 1
           fi
-          tart --version
-          tart list
+
+          echo "tart resolved from $tart_from: $tart_bin"
+          "$tart_bin" --version
+          "$tart_bin" list
+
+          # Publish the ANSWER, not a modified PATH. Later steps and the driver
+          # read AH_TART_BIN as an absolute path.
+          #
+          # Nothing here puts $profile_dir on PATH: the suites run inside the
+          # Nix dev shell, and prepending a whole system profile would
+          # re-resolve bash, git, python3 and the rest of that closure ahead of
+          # the dev shell's — a far larger change to the job's environment than
+          # the one tool anybody asked for. The driver turns AH_TART_BIN into a
+          # directory holding exactly one entry and puts THAT on PATH, because
+          # the image builder and all five suites call `tart` by bare name; see
+          # the tart-resolution region in
+          # nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh.
+          #
+          # uname and tart stay the only external commands this step runs, so
+          # the check that executes it can hand it a PATH holding nothing else.
+          printf 'AH_TART_BIN=%s\n' "$tart_bin" >>"${GITHUB_ENV:-/dev/null}"
 
       - name: Checkout
         uses: actions/checkout@v5
@@ -451,8 +597,13 @@ jobs:
       - name: Drop the guest
         if: ${{ always() && !inputs.keep_guest }}
         run: |
+          # AH_TART_BIN is what the preflight resolved. The `:-tart` fallback is
+          # for the one case where it is unset: the preflight itself failed
+          # before resolving anything, in which case there is no guest to drop
+          # and every command below is a no-op anyway.
+          tart="${AH_TART_BIN:-tart}"
           vm="ah-macos-executor-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          tart stop "$vm" >/dev/null 2>&1 || true
-          tart delete "$vm" >/dev/null 2>&1 || true
+          "$tart" stop "$vm" >/dev/null 2>&1 || true
+          "$tart" delete "$vm" >/dev/null 2>&1 || true
           echo "Remaining VMs on this host:"
-          tart list || true
+          "$tart" list || true

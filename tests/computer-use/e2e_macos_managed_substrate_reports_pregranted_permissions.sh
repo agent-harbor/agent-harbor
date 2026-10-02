@@ -1627,7 +1627,10 @@ else
 fi
 
 # The preflight, executed against stub hosts. `uname` and `tart` are the only
-# external commands it runs, so PATH is the stub directory and nothing else.
+# external commands it runs, so PATH is the stub directory and nothing else --
+# which is also why the preflight publishes its answer as AH_TART_BIN instead of
+# building a shim directory of its own: `mkdir` and `ln` would have to be stubbed
+# too, and the step would stop being executable against a closed PATH.
 # The third scenario matters because the gate removing the red X for "nobody
 # confirmed a runner" must not also remove it for "the confirmation was wrong":
 # a preflight rewritten to echo ::notice:: and exit 0 would pass the first two
@@ -1655,7 +1658,8 @@ def stub(directory, name, body):
     path.chmod(0o755)
 
 cases = [
-    ("Apple Silicon macOS without tart", "Darwin", "arm64", False, False, "tart is not on PATH"),
+    ("Apple Silicon macOS without tart", "Darwin", "arm64", False, False,
+     "tart was found neither on PATH nor at"),
     ("Apple Silicon macOS with tart", "Darwin", "arm64", True, True, ""),
     ("a Linux runner that does have tart", "Linux", "x86_64", True, False, "not macOS"),
 ]
@@ -1669,9 +1673,14 @@ for label, system, machine, have_tart, should_pass, needle in cases:
              + " ;;\n  *) echo " + system + " ;;\nesac\n")
         if have_tart:
             stub(binaries, "tart", "echo tart-stub \"$@\"\n")
+        # This scenario is about the HOST CLASS, so the tart fallback directory
+        # is pointed at nothing: "has tart" here means "on PATH". Checks 25-26
+        # are the ones that exercise the fallback, in both directions.
         done = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
-                              env={"PATH": str(binaries)}, text=True,
-                              capture_output=True, timeout=30)
+                              env={"PATH": str(binaries),
+                                   "AH_TART_SYSTEM_PROFILE_DIR": str(pathlib.Path(tmp) / "no-system-profile"),
+                                   "GITHUB_ENV": str(pathlib.Path(tmp) / "github_env")},
+                              text=True, capture_output=True, timeout=30)
         output = done.stdout + done.stderr
         if should_pass and done.returncode != 0:
             problems.append("%s: exited %d, expected success [%s]" % (label, done.returncode, output.strip()))
@@ -1697,6 +1706,383 @@ elif [[ -z "$preflight_behaviour" ]]; then
 else
   ko "a runner that was declared ready and cannot host a guest fails hard" \
     "$(tr '\n' ';' <<<"$preflight_behaviour")"
+fi
+
+# --- 25-27. tart is RESOLVED, not assumed to be on PATH ---------------------
+#
+# The live half spent its whole existence unable to run for one reason, and the
+# reason was never the host. Measured on `m3` on 2026-10-02: tart 2.30.0 is
+# installed at /run/current-system/sw/bin/tart, `command -v tart` succeeds in
+# any login shell on that machine, and fails inside every job — because the
+# GitHub runner there is a LaunchDaemon whose plist sets an explicit, closed
+# PATH (store paths for bash, coreutils, git, gnutar, gzip, nix, direnv,
+# openssh, gawk, util-linux, procps, curl, jq, docker, gnupg, gh, git-lfs) that
+# includes neither tart nor the nix-darwin system profile. A launchd job gets no
+# login shell, so it never sees what a login shell sees.
+#
+# So the workflow preflight and the driver both RESOLVE tart — PATH first, then
+# the nix-darwin system profile — and publish the absolute path. An earlier
+# revision refused to, on the ground that reaching outside the runner's declared
+# environment turns "works on m3" into an undocumented host dependency. These
+# three checks are what makes the difference real rather than asserted: the
+# order is executed in both directions, PATH is proved to win so an infra change
+# would still take precedence, the not-found case is proved to be a hard failure
+# naming both places searched, and the fallback is proved not to be a store path.
+#
+# None of this is the live-suite gate and none of it may become one: the gate is
+# the repository variable checked by 22-24 above, deliberately not derived from
+# the host.
+#
+# Checks 25 and 26 EXECUTE the real resolution code (lifted from the workflow's
+# `run:` and from the driver's AH-EXTRACT region), which is the only way to
+# assert "PATH wins" and "exits non-zero" rather than "contains some characters".
+
+preflight_resolution="$(py '
+import json, pathlib, shutil, subprocess, sys, tempfile
+import yaml
+
+bash = shutil.which("bash") or "/bin/bash"
+doc = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text())
+live = (doc.get("jobs") or {}).get("live") or {}
+steps = [s for s in (live.get("steps") or []) if str(s.get("name", "")).startswith("Preflight")]
+if len(steps) != 1:
+    print("no single preflight step to execute")
+    sys.exit(0)
+script = steps[0].get("run") or ""
+problems = []
+
+
+def stub(directory, name, body):
+    path = pathlib.Path(directory) / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+
+# Each scenario says where a tart stub exists, and what the resolution must then
+# do. `profile` is the directory the step would read /run/current-system/sw/bin
+# from on a real runner; it is overridden here so the case where it holds
+# nothing is reachable at all.
+#
+# "both" is the ordering scenario and is not optional: PATH winning is the whole
+# reason this resolution does not compete with an infra change that puts tart on
+# the runner daemon-s PATH. A resolution that checked the profile first would
+# satisfy every other scenario here.
+cases = [
+    ("tart on PATH only", True, False, "path"),
+    ("tart in the nix-darwin system profile only", False, True, "profile"),
+    ("tart in both", True, True, "path"),
+    ("tart nowhere", False, False, None),
+]
+
+for label, on_path, in_profile, expected in cases:
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = pathlib.Path(tmp) / "bin"
+        profile = pathlib.Path(tmp) / "profile"
+        binaries.mkdir()
+        profile.mkdir()
+        stub(binaries, "uname",
+             "case \"$1\" in\n  -s) echo Darwin ;;\n  -m) echo arm64 ;;\n"
+             "  *) echo Darwin ;;\nesac\n")
+        if on_path:
+            stub(binaries, "tart", "echo tart-from-path \"$@\"\n")
+        if in_profile:
+            stub(profile, "tart", "echo tart-from-profile \"$@\"\n")
+        env_file = pathlib.Path(tmp) / "github_env"
+        env_file.write_text("")
+        done = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                              env={"PATH": str(binaries),
+                                   "AH_TART_SYSTEM_PROFILE_DIR": str(profile),
+                                   "GITHUB_ENV": str(env_file)},
+                              text=True, capture_output=True, timeout=60)
+        output = done.stdout + done.stderr
+        exported = {}
+        for line in env_file.read_text().splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                exported[key] = value
+        if expected is None:
+            if done.returncode == 0:
+                problems.append("%s: exited 0; a runner declared ready with no tart anywhere must fail hard" % label)
+            if "::error::" not in output:
+                problems.append("%s: no ::error:: annotation" % label)
+            # Both places searched have to be named, or the next person has
+            # nowhere to look.
+            if str(binaries) not in output:
+                problems.append("%s: the failure does not name the PATH it searched [%s]" % (label, output.strip()))
+            if str(profile / "tart") not in output:
+                problems.append("%s: the failure does not name the system-profile path it searched [%s]" % (label, output.strip()))
+            if "AH_TART_BIN" in exported:
+                problems.append("%s: exported AH_TART_BIN=%r after finding nothing" % (label, exported["AH_TART_BIN"]))
+            continue
+        want = str((binaries if expected == "path" else profile) / "tart")
+        if done.returncode != 0:
+            problems.append("%s: exited %d, expected success [%s]" % (label, done.returncode, output.strip()))
+            continue
+        if exported.get("AH_TART_BIN") != want:
+            problems.append("%s: exported AH_TART_BIN=%r, expected %r (resolution order is PATH, then the nix-darwin system profile)"
+                            % (label, exported.get("AH_TART_BIN"), want))
+        # It must RUN the thing it resolved, not merely name it: `tart --version`
+        # on the wrong binary is how a resolution passes a review and fails a job.
+        marker = "tart-from-%s --version" % expected
+        if marker not in output:
+            problems.append("%s: did not run %r [%s]" % (label, marker, output.strip()))
+
+# The step env: block is the single source for the fallback directory - the
+# script has no default - so losing it has to fail rather than quietly revert to
+# a bare `command -v tart`.
+with tempfile.TemporaryDirectory() as tmp:
+    binaries = pathlib.Path(tmp) / "bin"
+    binaries.mkdir()
+    stub(binaries, "uname",
+         "case \"$1\" in\n  -s) echo Darwin ;;\n  -m) echo arm64 ;;\n  *) echo Darwin ;;\nesac\n")
+    stub(binaries, "tart", "echo tart-from-path \"$@\"\n")
+    env_file = pathlib.Path(tmp) / "github_env"
+    env_file.write_text("")
+    done = subprocess.run([bash, "--noprofile", "--norc", "-c", script],
+                          env={"PATH": str(binaries), "GITHUB_ENV": str(env_file)},
+                          text=True, capture_output=True, timeout=60)
+    output = done.stdout + done.stderr
+    if done.returncode == 0:
+        problems.append("the env: block lost: exited 0, so the fallback directory can go missing unnoticed")
+    if "::error::" not in output:
+        problems.append("the env: block lost: no ::error:: annotation [%s]" % output.strip())
+
+print("\n".join(problems))
+' "$workflow")" || preflight_resolution="UNREADABLE"
+
+if [[ "$preflight_resolution" == "UNREADABLE" ]]; then
+  ko "the preflight resolves tart from PATH first and the nix-darwin profile second" \
+    "the check could not execute the preflight"
+elif [[ -z "$preflight_resolution" ]]; then
+  ok "the preflight resolves tart from PATH first and the nix-darwin profile second" \
+    "5 executed scenarios: PATH wins, the profile is the fallback, nothing anywhere is a hard error"
+else
+  ko "the preflight resolves tart from PATH first and the nix-darwin profile second" \
+    "$(tr '\n' ';' <<<"$preflight_resolution")"
+fi
+
+# 26. The driver's own resolution, executed. It is a SEPARATE copy on purpose -
+# the workflow's preflight runs before the checkout, so it has no repository to
+# source this from - and the properties that matter are not the same ones:
+# besides resolving, the driver has to make the resolved tart reachable by BARE
+# NAME, because the image builder and all five suites call it that way and gate
+# their live halves on `command -v tart`. A suite that skips its live half is a
+# failure here (every allowance is 0), so losing this would not look like a
+# missing tool; it would look like the image being broken.
+driver_resolution_problems=""
+driver_resolution_rc=0
+driver_resolution="$(extract_region "$driver" tart-resolution)" || driver_resolution_rc=$?
+if ((driver_resolution_rc != 0)); then
+  driver_resolution_problems="could not extract the tart-resolution region from ${driver#"$repo_root"/}"
+else
+  printf '%s\n' "$driver_resolution" >"$work_dir/tart-resolution-region.sh"
+
+  # `set -uo pipefail` and no -e, matching the driver.
+  cat >"$work_dir/tart-resolution-harness.sh" <<'TARTHARNESS'
+#!/usr/bin/env bash
+set -uo pipefail
+die() {
+  echo "DIE: $*"
+  exit 9
+}
+. "$1"
+resolved="$(command -v tart || true)"
+echo "BARE_NAME_RESOLVES_TO=$resolved"
+echo "EXPORTED=${AH_TART_BIN:-<unset>}"
+# The directory put on PATH must expose tart and NOTHING ELSE. Prepending the
+# directory tart happens to live in would re-resolve everything else in it -
+# on a real host that is a whole system profile, with its own bash, git and
+# python3 ahead of the dev shell the suites run in.
+#
+# Two reports, because the obvious one is too weak on its own: counting the
+# entries of `dirname $(command -v tart)` is trivially satisfied when the
+# source directory holds only tart, which is exactly what a stub directory
+# does. The decoy is the real assertion - the scenarios plant one NEXT TO the
+# tart they expect to be resolved, in a directory that is not otherwise on
+# PATH, and it must stay unreachable.
+if [[ -n "$resolved" ]]; then
+  echo "EXPOSED_ENTRIES=$(ls -A "$(dirname "$resolved")" 2>/dev/null | tr '\n' ',')"
+else
+  echo "EXPOSED_ENTRIES="
+fi
+echo "DECOY_RESOLVES_TO=$(command -v ah-closure-decoy || true)"
+tart --version
+TARTHARNESS
+
+  driver_resolution_problems="$(py '
+import os, pathlib, shutil, subprocess, sys, tempfile
+
+bash = shutil.which("bash") or "/bin/bash"
+harness, region = sys.argv[1], sys.argv[2]
+problems = []
+
+# /usr/bin and /bin are on PATH because the region really does run mktemp and
+# ln; neither directory holds tart on any host this suite runs on, and the
+# scenarios that must find nothing assert that rather than assuming it.
+base_path = "/usr/bin:/bin"
+
+
+def stub(directory, name, body):
+    path = pathlib.Path(directory) / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+
+# label, tart on PATH, tart in the profile dir, AH_TART_BIN, expected source
+cases = [
+    ("tart on PATH only", True, False, None, "path"),
+    ("tart in the nix-darwin system profile only", False, True, None, "profile"),
+    ("tart in both", True, True, None, "path"),
+    ("AH_TART_BIN names one", False, True, "path", "path"),
+    ("AH_TART_BIN names something unexecutable", True, True, "missing", None),
+    ("tart nowhere", False, False, None, None),
+]
+
+for label, on_path, in_profile, named, expected in cases:
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = pathlib.Path(tmp) / "bin"
+        profile = pathlib.Path(tmp) / "profile"
+        named_dir = pathlib.Path(tmp) / "named"
+        for d in (binaries, profile, named_dir):
+            d.mkdir()
+        if on_path:
+            stub(binaries, "tart", "echo tart-from-path \"$@\"\n")
+        if in_profile:
+            stub(profile, "tart", "echo tart-from-profile \"$@\"\n")
+        stub(named_dir, "tart", "echo tart-from-named \"$@\"\n")
+        # The closure decoy. It sits beside the tart in the two directories that
+        # are NOT otherwise on PATH, so it is reachable afterwards only if the
+        # driver put one of those whole directories on PATH instead of a
+        # one-entry shim. Without this, a check that merely counts the entries
+        # of the directory holding the resolved tart passes that mutation: a
+        # stub directory holds one file either way. Measured - it did.
+        for decoy_dir in (profile, named_dir):
+            stub(decoy_dir, "ah-closure-decoy", "echo decoy \"$@\"\n")
+        env = {"PATH": str(binaries) + ":" + base_path if on_path else base_path,
+               "AH_TART_SYSTEM_PROFILE_DIR": str(profile) if in_profile else str(profile / "absent"),
+               "TMPDIR": tmp}
+        if named == "path":
+            env["AH_TART_BIN"] = str(named_dir / "tart")
+        elif named == "missing":
+            env["AH_TART_BIN"] = str(named_dir / "not-a-file")
+        done = subprocess.run([bash, harness, region], env=env, text=True,
+                              capture_output=True, timeout=60)
+        output = done.stdout + done.stderr
+        values = {}
+        for line in done.stdout.splitlines():
+            if "=" in line:
+                key, _, value = line.partition("=")
+                values[key] = value
+        if expected is None:
+            if done.returncode == 0:
+                problems.append("%s: exited 0; the driver must die rather than guess [%s]" % (label, output.strip()))
+            if "DIE:" not in output:
+                problems.append("%s: did not die through the driver-s own die() [%s]" % (label, output.strip()))
+            if named == "missing":
+                if "AH_TART_BIN" not in output:
+                    problems.append("%s: the complaint does not name AH_TART_BIN [%s]" % (label, output.strip()))
+                # Falling back here would silently run a DIFFERENT tart than the
+                # caller named, which is the one thing worse than failing.
+                if "tart-from-" in output:
+                    problems.append("%s: fell back to another tart instead of failing [%s]" % (label, output.strip()))
+            else:
+                if "PATH" not in output or str(profile / "absent" / "tart") not in output:
+                    problems.append("%s: the failure does not name both places searched [%s]" % (label, output.strip()))
+            continue
+        if done.returncode != 0:
+            problems.append("%s: exited %d, expected success [%s]" % (label, done.returncode, output.strip()))
+            continue
+        want = {"path": str(named_dir / "tart") if named == "path" else str(binaries / "tart"),
+                "profile": str(profile / "tart")}[expected]
+        if values.get("EXPORTED") != want:
+            problems.append("%s: exported AH_TART_BIN=%r, expected %r"
+                            % (label, values.get("EXPORTED"), want))
+        bare = values.get("BARE_NAME_RESOLVES_TO", "")
+        if not bare:
+            problems.append("%s: `tart` is not reachable by bare name afterwards, so the builder and the five suites would still skip their live halves" % label)
+        elif os.path.realpath(bare) != os.path.realpath(want):
+            problems.append("%s: bare `tart` resolves to %r, which is not %r" % (label, bare, want))
+        entries = [e for e in values.get("EXPOSED_ENTRIES", "").split(",") if e]
+        if entries != ["tart"]:
+            problems.append("%s: the directory added to PATH exposes %r; it must expose tart and nothing else, or the suites- dev shell is re-resolved against a whole system profile"
+                            % (label, entries))
+        leaked = values.get("DECOY_RESOLVES_TO", "")
+        if leaked:
+            problems.append("%s: a neighbour of the resolved tart became reachable (%s); the directory tart lives in must not go on PATH, only a shim exposing tart"
+                            % (label, leaked))
+        marker = "tart-from-%s --version" % ("named" if named == "path" else expected)
+        if marker not in output:
+            problems.append("%s: bare `tart` did not run %r [%s]" % (label, marker, output.strip()))
+
+print("\n".join(problems))
+' "$work_dir/tart-resolution-harness.sh" "$work_dir/tart-resolution-region.sh")" ||
+    driver_resolution_problems="the check could not execute the driver-s tart resolution"
+fi
+
+if [[ -z "$driver_resolution_problems" ]]; then
+  ok "the driver resolves tart the same way and exposes it to everything it spawns" \
+    "6 executed scenarios; a one-entry directory on PATH, not a whole system profile"
+else
+  ko "the driver resolves tart the same way and exposes it to everything it spawns" \
+    "$(tr '\n' ';' <<<"$driver_resolution_problems")"
+fi
+
+# 27. The two copies must stay in step, and neither may pin a store path.
+#
+# /run/current-system/sw/bin is a stable symlink nix-darwin repoints on every
+# activation, which is why naming it is legitimate. A /nix/store/... path is a
+# pin to one closure: it would work on the day it was written and silently stop
+# resolving after the next `darwin-rebuild`, which is the failure this check
+# exists to make impossible rather than to describe.
+#
+# The driver side is read through code_of(), so the paragraph above it
+# explaining the fallback cannot satisfy the needle.
+fallback_dir="/run/current-system/sw/bin"
+resolution_agreement="$(py '
+import pathlib, sys
+import yaml
+
+workflow, driver, fallback = sys.argv[1], sys.argv[2], sys.argv[3]
+problems = []
+doc = yaml.safe_load(pathlib.Path(workflow).read_text())
+live = (doc.get("jobs") or {}).get("live") or {}
+steps = [s for s in (live.get("steps") or []) if str(s.get("name", "")).startswith("Preflight")]
+if len(steps) != 1:
+    print("no single preflight step")
+    sys.exit(0)
+env = steps[0].get("env") or {}
+if env.get("AH_TART_SYSTEM_PROFILE_DIR") != fallback:
+    problems.append("the preflight step env must set AH_TART_SYSTEM_PROFILE_DIR to %r, got %r"
+                    % (fallback, env.get("AH_TART_SYSTEM_PROFILE_DIR")))
+for key, value in env.items():
+    if "/nix/store/" in str(value):
+        problems.append("the preflight env pins a store path in %s=%r" % (key, value))
+
+driver_code = code_of(driver, "shell")
+if fallback not in driver_code:
+    problems.append("the driver code does not name the fallback directory %r" % fallback)
+if "/nix/store/" in driver_code:
+    problems.append("the driver code pins a /nix/store path")
+# The preflight publishes its answer and the driver consumes it, so one run uses
+# one binary: the one the preflight ran --version on.
+if not occurs(driver_code, "AH_TART_BIN"):
+    problems.append("the driver code does not read AH_TART_BIN, so the preflight-s answer is discarded")
+preflight_code = str(steps[0].get("run") or "")
+if "AH_TART_BIN" not in preflight_code:
+    problems.append("the preflight does not publish AH_TART_BIN")
+
+print("\n".join(problems))
+' "$workflow" "$driver" "$fallback_dir")" || resolution_agreement="UNREADABLE"
+
+if [[ "$resolution_agreement" == "UNREADABLE" ]]; then
+  ko "the workflow and the driver name the same tart fallback, and neither pins a store path" \
+    "the check could not read both files"
+elif [[ -z "$resolution_agreement" ]]; then
+  ok "the workflow and the driver name the same tart fallback, and neither pins a store path" \
+    "$fallback_dir, a nix-darwin profile symlink"
+else
+  ko "the workflow and the driver name the same tart fallback, and neither pins a store path" \
+    "$(tr '\n' ';' <<<"$resolution_agreement")"
 fi
 
 # --- the live half ----------------------------------------------------------
