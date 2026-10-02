@@ -44,6 +44,30 @@
 | `ah desktop`                                                                    | [desktop.md](CLI/desktop.md)                   | Accessibility tree inspection, window matching, and GUI automation actions                                     |
 | `ah system`                                                                     | [system.md](CLI/system.md)                     | System-level configuration and hardware inspection                                                             |
 
+## Two graphs, and three commands named `branch`
+
+Stated here because this index is where a reader looking for "the CLI spec"
+arrives, and because conflating the two is what made one command look like the
+answer to the other's question:
+
+- A session's **branch DAG** is its _timeline forks_ — created by
+  [`ah session branch`](CLI/session.md#ah-session-timelinetime-travelbranching),
+  listed by `ah session branches`, edged by `forkedFrom.parentSessionId`.
+- A session's **session DAG** is what it _spawned_ — recorded in
+  `parentSessionIds` by the shared spawn path, listed by
+  [`ah session children` and `ah session tree`](CLI/session.md#ah-session-children--ah-session-tree).
+
+`ah session branches` reports the **branch** DAG. It is not the command that
+answers "what did my session spawn?", however close its name reads; that is
+`ah session children`.
+
+And `branch` names three different objects across three neighbouring commands:
+`ah session branch` forks a **session**, `ah session branches` lists the
+**branch DAG**, and [`ah branch`](CLI/snapshot.md#ah-branch) manages
+**filesystem** branches. See
+[session.md](CLI/session.md#three-commands-are-named-branch-for-three-different-objects)
+for the table.
+
 ## Backward Compatibility Anchors
 
 The anchors below ensure existing cross-references from specs, contributor guides, and milestone plans remain functional:
@@ -60,6 +84,8 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="ah-session-view"></a>**ah session view**: see [session.md](CLI/session.md#ah-session-view)
 - <a id="ah-session-audit"></a>**ah session audit**: see [session.md](CLI/session.md#ah-session-audit)
 - <a id="ah-session-timeline"></a>**ah session timeline**: see [session.md](CLI/session.md#ah-session-timelinetime-travelbranching)
+- <a id="ah-session-children"></a><a id="ah-session-tree"></a>**ah session children / ah session tree**: see [session.md](CLI/session.md#ah-session-children--ah-session-tree)
+- <a id="ah-session-branches"></a>**ah session branches**: see [session.md](CLI/session.md#the-session-dag-and-the-branch-dag-are-two-different-graphs)
 - <a id="ah-branch"></a>**ah branch**: see [snapshot.md](CLI/snapshot.md#ah-branch)
 - <a id="ah-health"></a>**ah health**: see [repo.md](CLI/repo.md#ah-health)
 - <a id="ah-browser-profiles"></a>**ah browser-profiles**: see [browser.md](CLI/browser.md#ah-browser-profiles)

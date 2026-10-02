@@ -186,3 +186,148 @@ fn test_review_and_ah_lib_register_through_the_same_path() -> Result<()> {
 
     Ok(())
 }
+
+/// The run directory — and therefore the run id — of the in-place case below.
+const IN_PLACE_RUN_ID: &str = "parentage-in-place-run";
+
+/// `ah review` registers its reviewer children on EVERY execution path, not
+/// only the prepared-workspaces one.
+///
+/// ## The gap, measured
+///
+/// `register_reviewer` had exactly one call site, inside
+/// `run_prepared_reviewers`, and `ReviewExecution::uses_prepared_workspaces`
+/// is `concurrent_sessions > 1 || working_copy != InPlace`. So this run shape
+/// — one reviewer, in the caller's own checkout, which is `ah review`'s
+/// DEFAULT (`default_review_execution_runs_in_place_sequentially`) —
+/// registered the run's own session and *no children at all*.
+///
+/// That is not a cosmetic hole. `ah session children` over that state answers
+/// "no children" for a run that fanned out to one: confidently, in the
+/// agent-facing JSON, for the commonest way the command is invoked. Milestone
+/// M2's goal forbids exactly that answer, which is why the milestone grew a
+/// deliverable for the registration rather than shipping the query over it.
+///
+/// ## Why this is an end-to-end case and not a unit test
+///
+/// The defect was never in a function; every function involved was correct.
+/// It was in *which* function the call sat inside — a property of the control
+/// flow of a 19,000-line command, reachable only by running it. A unit test of
+/// `register_reviewers` would have passed with the defect fully present, and
+/// so would a unit test of `uses_prepared_workspaces`. What fails here, and
+/// nowhere cheaper, is "drive the default shape and look in the ledger".
+///
+/// This is the same run as the case above with `working_copy` changed, per
+/// `Designing-Automated-Tests.md` §"Test the failure path with the same
+/// scaffolding as the success path".
+///
+/// @tag fanout
+/// @tag ah-cli
+/// @tag e2e
+/// @spec specs/Task-Orchestration-SDK.md
+#[test]
+fn test_an_in_place_review_registers_its_children_too() -> Result<()> {
+    require_host!();
+    let result = run_review_command(&ReviewRunOptions {
+        scenario: "review-recording-cleanup-success.yaml",
+        test_name: "review-parentage-in-place",
+        run_dir_name: IN_PLACE_RUN_ID,
+        reviewer: REVIEWER,
+        // THE one parameter that differs from the case above, and the one that
+        // decided whether any child was registered at all.
+        working_copy: "in-place",
+    })?;
+    assert_llm_traffic_was_mocked(&result)?;
+
+    let ledger = result.ledger.clone();
+    anyhow::ensure!(
+        ledger.is_file(),
+        "the run registered no ledger at {}; {}",
+        ledger.display(),
+        log_hint(&result.log)
+    );
+
+    let runtime = tokio::runtime::Runtime::new().context("create a runtime to read the ledger")?;
+    runtime.block_on(async {
+        let database =
+            ah_local_db::Database::open_sqlite_path(&ledger, &ah_local_db::PoolConfig::default())
+                .await
+                .context("open the ledger the review run registered into")?;
+        let tenant = ah_local_db::TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(database.pool(), &tenant);
+
+        let parent = sessions
+            .get(IN_PLACE_RUN_ID)
+            .await
+            .context("read the run's own session row")?
+            .with_context(|| {
+                format!(
+                    "the run registered no session for itself; {}",
+                    log_hint(&result.log)
+                )
+            })?;
+
+        // THE ASSERTION. Before the fix this row did not exist, because the
+        // only `register_reviewer` call site was on a path this run never
+        // takes.
+        let child_id = format!("{IN_PLACE_RUN_ID}.{REVIEWER}");
+        let child = sessions
+            .get(&child_id)
+            .await
+            .context("read the reviewer's child session row")?
+            .with_context(|| {
+                format!(
+                    "an in-place single-reviewer run registered NO child for {REVIEWER}. \
+                     `ah session children {IN_PLACE_RUN_ID}` would report no children for a \
+                     run that fanned out to one, which is the confident wrong answer M2 \
+                     exists to remove; {}",
+                    log_hint(&result.log)
+                )
+            })?;
+
+        // Parented through the shared encoding, so an in-place child and a
+        // prepared-workspace child are one shape in the ledger.
+        let expected = ah_local_db::SpawnParentage::of_spawner(IN_PLACE_RUN_ID).encode();
+        anyhow::ensure!(
+            child.parent_session_ids == expected,
+            "the in-place reviewer's parentage column is {actual:?} and the shared \
+             encoding is {expected:?}; {hint}",
+            actual = child.parent_session_ids,
+            hint = log_hint(&result.log)
+        );
+
+        // And the child is TERMINAL, because the run is over. Registering a
+        // child without ever finishing it would trade one defect for another:
+        // the parent's row is decided after the reviewer loop returns, and a
+        // finished parent over a child still claiming to run is the ordering
+        // `specs/Task-Resource-Management.md` §6 forbids — the invariant the
+        // fan-out path's `finish_reviewer` batch exists to hold.
+        let parent_terminal =
+            ah_notification_routing::TerminalOutcome::from_status(&parent.status).is_some();
+        let child_terminal =
+            ah_notification_routing::TerminalOutcome::from_status(&child.status).is_some();
+        anyhow::ensure!(
+            child_terminal,
+            "the in-place reviewer's child session is still {:?} after the run ended; a \
+             child that never reaches a terminal state leaves a finished parent over a \
+             live child; {}",
+            child.status,
+            log_hint(&result.log)
+        );
+        // And the parent reached a terminal state too, which is what makes the
+        // assertion above mean something: "no finished parent over a live
+        // child" is satisfied vacuously by a parent that never finished, and a
+        // run whose own row stayed `running` would be its own defect. Both
+        // ends of the ordering are asserted, so neither can hold by default.
+        anyhow::ensure!(
+            parent_terminal,
+            "the run's own session is still {:?} after the run ended; {}",
+            parent.status,
+            log_hint(&result.log)
+        );
+
+        Ok::<_, anyhow::Error>(())
+    })?;
+
+    Ok(())
+}

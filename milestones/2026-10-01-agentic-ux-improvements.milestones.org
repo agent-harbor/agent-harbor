@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: M8 and M9 are the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M1 then precedes M2 as a prerequisite rather than a preference: M2 adds a query surface, and a query surface over unrecorded parentage answers confidently and wrongly. M1-M2 together are the slice that makes a fan-out visible at all, and they can be validated by running the next review session under them. M3 must land before the batching workaround in `ReviewRunSessions::finish_reviewer` is touched, because that batch currently protects a real invariant. M4 is the largest and is independent of M1-M3, so it can proceed in parallel. M5 is a small, self-contained fix worth taking early for the measurement value it restores.
   :last_updated: 2026-10-02
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
   :END:
 
@@ -231,34 +231,44 @@
 
 ** M2: A caller can ask what its session spawned
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: small
    :END:
 
 *** Goal
-    Expose the parentage M1 records. Closes
-    =issues/2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.md=, whose
-    measurement was that the data is in the ledger and no command reads it:
+    Expose the parentage M1 records. This answers the measured complaint of
+    =issues/2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.md= —
+    that the data is in the ledger and no command reads it:
     =select id,status from sessions where parent_session_ids like '%…%'= returned
     three reviewers while =ah session --help= offered only =branches=, "List child
     branches in the session DAG" — the branch DAG, not the session one.
 
+    It does *not* close that issue, and the issue was **narrowed** rather than
+    deleted (=ah-lib/guides/Recording-Issues.md=: "Closing an issue is deleting
+    its file"). Two of its parts survive M2 by design and are recorded in the
+    narrowed file: the inverse query is still client-side — =FilterQuery= has no
+    parent field, so =children= lists every visible session and filters in
+    memory — and the aggregate the issue proposed for =session.slow= /
+    =session.finished= ("12 descendants, 1 slow", rather than twelve events) is
+    not implemented; =FinishedRun= carries direct =workers= and no descendant
+    roll-up.
+
 *** Deliverables
-    - [ ] =ah session children <id>= lists direct children with their statuses
-    - [ ] =ah session show <id>= reports a child count, so a reader who did not know
+    - [X] =ah session children <id>= lists direct children with their statuses
+    - [X] =ah session show <id>= reports a child count, so a reader who did not know
       to ask still learns the session fanned out
-    - [ ] =ah session tree <id>= (or =children --recursive=) walks the chain M1
+    - [X] =ah session tree <id>= (or =children --recursive=) walks the chain M1
       makes possible, with cycle protection
-    - [ ] =--json= on each, because the consumer is an agent
-    - [ ] The distinction between the session DAG and the branch DAG is stated in
+    - [X] =--json= on each, because the consumer is an agent
+    - [X] The distinction between the session DAG and the branch DAG is stated in
       =specs/CLI.md= where =branches= is documented, since conflating them is what
       made =branches= look like the answer
-    - [ ] The =branch= collision is disambiguated in help text and docs:
+    - [X] The =branch= collision is disambiguated in help text and docs:
       =ah session branch= *forks a session*, =ah branch= *manages filesystem
       branches*, and =ah session branches= lists the branch DAG. Three neighbouring
       commands, one word, three objects — a reader cannot currently tell them apart
       without reading source
-    - [ ] =ah review= registers its reviewer children on *every* execution path, not
+    - [X] =ah review= registers its reviewer children on *every* execution path, not
       only the prepared-workspaces one. *Measured during M1's verification and left
       open there*, because M1's premise — "for =ah review= the parentage *is*
       recorded and merely unexposed" — does not hold for one shape of run:
@@ -270,43 +280,100 @@
       exactly the failure this milestone's goal forbids — a confident "no children"
       for a review that really fanned out to one — so the registration has to move
       to the shared path before, or with, the query surface
+    - [X] Moving the registration earlier makes the children outlive more
+      failure paths, so the ordering has to move with it:
+      =ReviewRunSessions::finish_run= settles any still-running reviewer as
+      =cancelled= before it writes the parent's terminal status. Without that,
+      every failure between registration and the reviewer loop — the starting
+      point, the launch validation, the daemon pid, the prompt package,
+      workspace preparation, and the detached launcher's =DiedImmediately= arm —
+      left a terminal parent over children reading =running=, which is the
+      ordering =specs/Task-Resource-Management.md= §6 forbids and the state
+      =fan_out_parent.rs='s derivation exists to make unreachable. Enforced in
+      the one method that writes the parent's status, rather than asked of each
+      caller, because the list of callers grows with every =?= added above them
 
 *** Verification
-    Catalog metadata: =@tag ah-cli=, =@tag session-lifecycle= and
-    =@spec specs/CLI/session.md=; the resolver entries add =@tag unit= and the
-    crate-integration entries =@tag integration=. Determinism: no entry launches
-    an agent -- the children a test reads are seeded into the ledger directly,
-    as =crates/ah-cli/tests/session_report.rs= already does.
+    Catalog metadata: the entries divide by which deliverable they pin, and
+    are tagged for the subsystem each exercises rather than uniformly.
+    The =ah session= query-surface entries carry =@tag ah-cli=,
+    =@tag session-lifecycle= and =@spec specs/CLI/session.md=; the resolver
+    entries add =@tag unit= and the crate-integration entries
+    =@tag integration=. The three =ah review= entries carry =@tag fanout= and
+    =@tag ah-cli= instead of =@tag session-lifecycle=, which is also how M1's
+    entries in the same files are tagged; the registration entry adds
+    =@tag e2e= and =@spec specs/Task-Orchestration-SDK.md=, and the two
+    ordering entries add =@tag unit= and
+    =@spec specs/Task-Resource-Management.md=, which is the specification whose
+    §6 states the ordering they pin.
+    Determinism: no =ah session= entry launches an agent -- the children a test
+    reads are seeded into the ledger directly, as
+    =crates/ah-cli/tests/session_report.rs= already does, and served back over
+    the real REST server in-process so the command under test takes its own
+    production path to them. The two ordering entries are likewise agent-free:
+    they drive the real registrar against a temporary database through
+    =ReviewRunSessions::with_database_path=, the seam that exists so a test can
+    take the production write path without setting process-wide environment
+    variables. The registration entry is the one that *does* drive a real run,
+    and has to: the defect it pins is not in any function but in which
+    control-flow path the registration call sits on, which only running the
+    command can see. Only the LLM provider is mocked, by the
+    =tests/e2e-tests/review-harness/= harness M1 already uses.
 
     - test_name: test_the_children_projection_reads_parentage_not_the_branch_dag
       description: The resolver behind children derives its rows from parent_session_ids, and a session with branches but no children yields an empty list. Fails if the two DAGs are conflated in the implementation the way the help text currently conflates them for the reader
-      status: pending
+      status: passing
       file: crates/ah-cli/src/session_cmd.rs
 
     - test_name: test_session_tree_terminates_on_a_cycle
       description: A parentage cycle, however it arose, yields an error rather than an unbounded walk. Fails if the recursive query trusts the ledger to be acyclic
-      status: pending
+      status: passing
       file: crates/ah-cli/src/session_cmd.rs
 
     - test_name: test_session_children_lists_a_fan_out_with_statuses
       description: A parent with three children lists three rows and their statuses. Fails if the command reports the branch DAG, the mistake the help text currently invites
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/session_children.rs
 
     - test_name: test_session_show_reports_a_child_count
       description: show names the number of children for a fanned-out session and zero for a leaf. Fails if discovering a fan-out still requires knowing to run a second command
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/session_children.rs
 
     - test_name: test_children_and_tree_emit_json_an_agent_can_consume
       description: --json on children and tree emits one documented shape with ids, statuses and depth, parsed in the test rather than matched as text. Fails if the agent-facing consumer has to scrape the human table, which is the gap this milestone exists to close
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/session_children.rs
 
     - test_name: test_the_three_branch_named_commands_are_distinguishable_in_help
       description: The help text for ah session branch, ah branch and ah session branches names a different object in each case. Fails if a reader still cannot tell three neighbouring commands apart without reading source
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/cli_help_snapshots.rs
+
+    - test_name: a_child_count_that_could_not_be_computed_is_not_zero
+      description: show's child-count line renders zero, a real count and "unknown" as three different things. Fails if a count the command could not compute prints as 0, which is the confident wrong answer this milestone exists to remove, in miniature
+      status: passing
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: test_an_in_place_review_registers_its_children_too
+      description: A real `ah review --working-copy in-place` single-reviewer run -- ah review's default shape -- leaves a parented, terminal child row in the ledger. Fails if the reviewer registration lives on the prepared-workspaces path only, in which case `ah session children` reports no children for a run that fanned out to one
+      status: passing
+      file: tests/e2e-tests/review-harness/tests/review_parentage_shape.rs
+
+    - test_name: test_children_are_not_truncated_at_the_default_page_size
+      description: A fan-out of 60 is reported as 60 by both children and show. Fails if the command fetches a page instead of the full list, which no narrower fixture can see because the server's default page size is 50 and a three-child fan-out fits inside it -- so the regression would be a confident undercount with nothing in the output to suggest it
+      status: passing
+      file: crates/ah-cli/tests/session_children.rs
+
+    - test_name: a_run_cannot_go_terminal_over_a_reviewer_still_claiming_to_run
+      description: A run finished without any child being finished leaves no child non-terminal. Fails if moving the registration before the execution branch left the children outliving the failure paths above the reviewer loop, which would put a terminal parent over a live child -- the ordering specs/Task-Resource-Management.md §6 forbids. Cannot be caught on the success path, where the reviewer loop finishes each child itself
+      status: passing
+      file: crates/ah-cli/src/review_session.rs
+
+    - test_name: settling_the_children_does_not_overwrite_a_verdict_a_reviewer_reported
+      description: A reviewer that already succeeded keeps that verdict when the run settles the rest. Fails if enforcing the ordering rewrote every child as cancelled, which would make the parent's roll-up derive from outcomes that are all false -- a worse defect than the one the sweep fixes
+      status: passing
+      file: crates/ah-cli/src/review_session.rs
 
 ** M3: A terminal status that distinguishes finished work from released resources
    :PROPERTIES:

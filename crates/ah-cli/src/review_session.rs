@@ -105,6 +105,16 @@ pub struct ReviewRunSessions {
     /// parent of a fan-out that died during setup came to be left `running`
     /// forever.
     parent_decided: std::sync::atomic::AtomicBool,
+    /// The reviewers registered as this run's children.
+    ///
+    /// Held because the parent's terminal state must not be written over a
+    /// child still claiming to run (`specs/Task-Resource-Management.md` §6),
+    /// and [`Self::finish_run`] is the one place that writes it. Knowing the
+    /// child set there is what lets that one place enforce the ordering for
+    /// **every** caller, instead of each failure path in `ah review`
+    /// remembering to finish the children first — which is a list that grows
+    /// with every `?` added between registration and the reviewer loop.
+    reviewers: std::sync::Mutex<Vec<String>>,
 }
 
 impl ReviewRunSessions {
@@ -143,6 +153,7 @@ impl ReviewRunSessions {
                 db,
                 run_id: run_id.to_string(),
                 parent_decided: std::sync::atomic::AtomicBool::new(false),
+                reviewers: std::sync::Mutex::new(Vec::new()),
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -168,6 +179,7 @@ impl ReviewRunSessions {
                 db,
                 run_id: run_id.to_string(),
                 parent_decided: std::sync::atomic::AtomicBool::new(false),
+                reviewers: std::sync::Mutex::new(Vec::new()),
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -296,6 +308,57 @@ impl ReviewRunSessions {
         }
     }
 
+    /// Register every reviewer of a run as a child of it.
+    ///
+    /// ## Why this exists separately from [`Self::register_reviewer`]
+    ///
+    /// Not as a convenience loop. It exists so that "a review run's reviewers
+    /// are its children" is recorded at a point in `ah review` that **every**
+    /// execution shape passes through, rather than inside one of them.
+    ///
+    /// It was inside one of them. `register_reviewer` had exactly one call
+    /// site, in `run_prepared_reviewers`, and
+    /// `ReviewExecution::uses_prepared_workspaces` is
+    /// `concurrent_sessions > 1 || working_copy != InPlace`. So a review run
+    /// with one reviewer in the caller's own checkout — which is
+    /// `ah review`'s DEFAULT shape
+    /// (`default_review_execution_runs_in_place_sequentially`) — registered the
+    /// run's own session and *no children at all*. A `children` query over
+    /// that state answers "no children" for a run that fanned out, confidently
+    /// and wrongly, which is the single failure milestone M2's goal forbids.
+    ///
+    /// Called before the execution shape is branched on, so omitting a path is
+    /// not something a future reviewer can do by adding one.
+    ///
+    /// ## The workspace it records, and why it is overwritten later
+    ///
+    /// `workspace` is the caller's checkout, which is where an in-place
+    /// reviewer genuinely runs. The prepared-workspaces path calls
+    /// [`Self::register_reviewer`] again, per plan, once the clones exist and
+    /// before any reviewer is launched — the same upsert, with the real
+    /// workspace and console log. One method writes a reviewer row; two
+    /// callers supply what they know.
+    pub async fn register_reviewers(
+        &self,
+        reviewers: &[String],
+        workspace: &Path,
+        agent: AgentSoftware,
+    ) {
+        // Remembered before the rows are written, so that a registration which
+        // partly failed still leaves [`Self::finish_run`] able to refuse to
+        // mark the parent terminal over a child it did manage to write.
+        if let Ok(mut known) = self.reviewers.lock() {
+            for reviewer in reviewers {
+                if !known.iter().any(|existing| existing == reviewer) {
+                    known.push(reviewer.clone());
+                }
+            }
+        }
+        for reviewer in reviewers {
+            self.register_reviewer(reviewer, workspace, None, agent).await;
+        }
+    }
+
     /// Register one reviewer as a child of the run, with the parent recorded.
     pub async fn register_reviewer(
         &self,
@@ -376,9 +439,77 @@ impl ReviewRunSessions {
     pub async fn finish_run(&self, outcome: TerminalOutcome, children_released: bool) {
         self.parent_decided.store(true, std::sync::atomic::Ordering::SeqCst);
         if children_released {
+            // Children before parents, enforced HERE rather than asked of each
+            // caller (`specs/Task-Resource-Management.md` §6).
+            //
+            // The reviewers are registered as soon as the run has an identity,
+            // before the execution shape is branched on, so that no execution
+            // path can omit them. That is the right place to register and it
+            // puts a great deal of code between the registration and the
+            // reviewer loop that finishes them: resolving the starting point,
+            // validating the launch, capturing the daemon pid, building the
+            // prompt package, preparing workspaces, and the detached
+            // launcher's own `DiedImmediately` arm. Every one of those can
+            // fail, and each failure used to arrive here with children still
+            // reading `running` — whereupon this method marked the parent
+            // terminal over them, which is precisely the state the ordering
+            // forbids and that a reader following `session.finished` into the
+            // session graph must never find.
+            //
+            // So the sweep is unconditional and the enforcement is structural:
+            // one method writes the parent's terminal status, and it cannot do
+            // so while a child of its own is non-terminal. A child that
+            // already reached a real verdict keeps it — only a non-terminal
+            // one is settled, as `cancelled`, which is true of a reviewer
+            // whose run died before it could start.
+            self.cancel_unfinished_reviewers().await;
             self.set_status(&self.run_id.clone(), session_status_for(outcome), true).await;
         } else {
+            // Deliberately no sweep: the parent stays NON-terminal, so a child
+            // still reading `running` violates nothing, and it is the signal
+            // the reconciler needs to come back for the closure this parent
+            // still names.
             self.set_status(&self.run_id.clone(), "stopping", false).await;
+        }
+    }
+
+    /// Settle every registered reviewer that has not reached a terminal status.
+    ///
+    /// Reads each child's current status rather than tracking it in memory,
+    /// because the run may have been registered by one process (the detached
+    /// launcher) and finished by another (the detached child): the ledger is
+    /// the only place that knows what has actually happened. `cancelled` is
+    /// the honest verdict for a reviewer whose run ended before it produced
+    /// one, and it is what the fan-out path already writes for a child with no
+    /// outcome.
+    ///
+    /// Silent when a child row cannot be read: this is a best-effort registrar
+    /// (see the module header), and a status that could not be fetched is not a
+    /// reason to turn a finished review into a failure.
+    async fn cancel_unfinished_reviewers(&self) {
+        let reviewers = match self.reviewers.lock() {
+            Ok(known) => known.clone(),
+            Err(_) => return,
+        };
+        if reviewers.is_empty() {
+            return;
+        }
+        let tenant = TenantContext::default();
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        for reviewer in reviewers {
+            let child_id = reviewer_child_session_id(&self.run_id, &reviewer);
+            let Ok(Some(record)) = sessions.get(&child_id).await else {
+                continue;
+            };
+            if TerminalOutcome::from_status(&record.status).is_some() {
+                continue;
+            }
+            self.set_status(
+                &child_id,
+                session_status_for(TerminalOutcome::Cancelled),
+                true,
+            )
+            .await;
         }
     }
 
@@ -665,6 +796,182 @@ mod tests {
             "this module encodes `parent_session_ids` without the shared helper: {offenders:?}. \
              Parentage belongs to ah_local_db::SpawnParentage so `ah review` and the ah-lib spawn \
              path cannot drift apart"
+        );
+    }
+
+    /// A run that dies before its reviewers do cannot mark itself terminal
+    /// over children still claiming to run.
+    ///
+    /// ## The ordering, and why it has to be enforced here
+    ///
+    /// `specs/Task-Resource-Management.md` §6 requires children to be settled
+    /// before parents, and
+    /// `crates/ah-notification-routing/src/fan_out_parent.rs` derives the
+    /// parent's terminal state from its children for exactly that reason: "a
+    /// reader that follows the event to the session graph never finds a
+    /// finished parent over a child still claiming to run."
+    ///
+    /// Milestone M2 moved reviewer registration to the point where the run
+    /// gets its identity — before the execution shape is branched on, before
+    /// the detach decision, before any workspace exists — because that is the
+    /// only point *every* execution path passes through. The consequence is
+    /// that a great deal of fallible work now sits between registration and
+    /// the loop that finishes the children: the starting point, the launch
+    /// validation, the daemon pid, the prompt package, workspace preparation,
+    /// and the detached launcher's `DiedImmediately` arm. Each of those
+    /// reaches [`ReviewRunSessions::finish_run`] with children still
+    /// `running`.
+    ///
+    /// So the invariant is not a property of the happy path and cannot be
+    /// tested on it — `review_parentage_shape.rs` drives a run that *succeeds*
+    /// and its child is terminal because the reviewer loop finished it. What
+    /// is asserted here is the failure path with the same scaffolding: finish
+    /// the run without finishing a single child, which is what every one of
+    /// those failures does, and require that no child is left non-terminal.
+    ///
+    /// The second half is the opposite error: a sweep that clobbered a child
+    /// which had already reported a verdict would turn a succeeded reviewer
+    /// into a cancelled one, so the fan-out path's per-child outcomes must
+    /// survive it.
+    ///
+    /// @tag fanout
+    /// @tag ah-cli
+    /// @tag unit
+    /// @spec specs/Task-Resource-Management.md
+    #[tokio::test]
+    async fn a_run_cannot_go_terminal_over_a_reviewer_still_claiming_to_run() {
+        let run_id = "6f1e5b0e-0000-4000-8000-000000000003";
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let runs =
+            ReviewRunSessions::with_database_path(&directory.path().join("daemon.sqlite"), run_id)
+                .await
+                .expect("open a review run's session database");
+        let reviewers = vec!["security".to_string(), "idioms".to_string()];
+        let workspace = directory.path().join("checkout");
+        runs.register_run(
+            "Codebase review over all tracked files",
+            &workspace,
+            AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+        runs.register_reviewers(&reviewers, &workspace, AgentSoftware::Claude).await;
+
+        // Read back through a SECOND connection to the same file, so what is
+        // asserted is what the ledger holds rather than anything this handle
+        // remembers.
+        let tenant = TenantContext::default();
+        let database = ah_local_db::Database::open_sqlite_path(
+            &directory.path().join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .expect("reopen the ledger");
+        let store = ah_local_db::SessionStore::new(database.pool(), &tenant);
+        let read_status = |id: String| {
+            let store = &store;
+            async move {
+                store
+                    .get(&id)
+                    .await
+                    .expect("read a session row")
+                    .unwrap_or_else(|| panic!("{id} must have been registered"))
+                    .status
+            }
+        };
+
+        for reviewer in &reviewers {
+            let status = read_status(reviewer_child_session_id(run_id, reviewer)).await;
+            assert_eq!(
+                TerminalOutcome::from_status(&status),
+                None,
+                "a freshly registered reviewer is non-terminal, or this test proves nothing"
+            );
+        }
+
+        // What every failure between registration and the reviewer loop does:
+        // finish the run, having finished no child.
+        runs.finish_run(TerminalOutcome::Failed, true).await;
+
+        let parent_status = read_status(run_id.to_string()).await;
+        assert_eq!(
+            TerminalOutcome::from_status(&parent_status),
+            Some(TerminalOutcome::Failed),
+            "the run itself must still reach its terminal state: {parent_status}"
+        );
+        for reviewer in &reviewers {
+            let status = read_status(reviewer_child_session_id(run_id, reviewer)).await;
+            assert_eq!(
+                TerminalOutcome::from_status(&status),
+                Some(TerminalOutcome::Cancelled),
+                "{reviewer}'s child session is {status} under a parent that reached \
+                 {parent_status}: a terminal parent over a live child is the ordering \
+                 `specs/Task-Resource-Management.md` §6 forbids"
+            );
+        }
+    }
+
+    /// The sweep settles only what is unsettled: a reviewer that already
+    /// reported a verdict keeps it.
+    ///
+    /// Without this, enforcing the ordering would introduce a worse defect
+    /// than the one it fixes — every reviewer of every fan-out would read
+    /// `cancelled` in the ledger regardless of what it actually did, and the
+    /// parent's own outcome would be derived from children whose recorded
+    /// outcomes were all a lie.
+    ///
+    /// @tag fanout
+    /// @tag ah-cli
+    /// @tag unit
+    /// @spec specs/Task-Resource-Management.md
+    #[tokio::test]
+    async fn settling_the_children_does_not_overwrite_a_verdict_a_reviewer_reported() {
+        let run_id = "6f1e5b0e-0000-4000-8000-000000000004";
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let path = directory.path().join("daemon.sqlite");
+        let runs = ReviewRunSessions::with_database_path(&path, run_id)
+            .await
+            .expect("open a review run's session database");
+        let reviewers = vec!["security".to_string(), "idioms".to_string()];
+        let workspace = directory.path().join("checkout");
+        runs.register_run("review", &workspace, AgentSoftware::Claude, &reviewers).await;
+        runs.register_reviewers(&reviewers, &workspace, AgentSoftware::Claude).await;
+
+        // One reviewer finished for real, the way the reviewer loop and the
+        // fan-out path both finish one.
+        runs.finish_reviewer("security", TerminalOutcome::Succeeded).await;
+        runs.finish_run(TerminalOutcome::Failed, true).await;
+
+        let tenant = TenantContext::default();
+        let database =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the ledger");
+        let store = ah_local_db::SessionStore::new(database.pool(), &tenant);
+        let status_of = |id: String| {
+            let store = &store;
+            async move {
+                store
+                    .get(&id)
+                    .await
+                    .expect("read a session row")
+                    .unwrap_or_else(|| panic!("{id} must have been registered"))
+                    .status
+            }
+        };
+        assert_eq!(
+            TerminalOutcome::from_status(
+                &status_of(reviewer_child_session_id(run_id, "security")).await
+            ),
+            Some(TerminalOutcome::Succeeded),
+            "a reviewer that succeeded must not be rewritten as cancelled by the sweep"
+        );
+        assert_eq!(
+            TerminalOutcome::from_status(
+                &status_of(reviewer_child_session_id(run_id, "idioms")).await
+            ),
+            Some(TerminalOutcome::Cancelled),
+            "the reviewer that never reported is the one the sweep settles"
         );
     }
 

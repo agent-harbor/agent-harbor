@@ -322,14 +322,21 @@ pub struct ReviewRunOptions<'a> {
     pub reviewer: &'a str,
     /// `--working-copy`.
     ///
-    /// Load-bearing for anything about the run's SESSIONS: `ah review`
-    /// registers a child session per reviewer only on the prepared-workspaces
-    /// path, and `ReviewExecution::uses_prepared_workspaces`
-    /// (`crates/ah-cli/src/review.rs`) takes that path only when the working
-    /// copy is not `in-place` or more than one reviewer runs at once. An
-    /// `in-place` single-reviewer run therefore registers the run and no
-    /// children at all, which is why `review_parentage_shape.rs` asks for
-    /// `worktree`.
+    /// Selects the run's execution shape:
+    /// `ReviewExecution::uses_prepared_workspaces`
+    /// (`crates/ah-cli/src/review.rs`) takes the prepared-workspaces path only
+    /// when the working copy is not `in-place` or more than one reviewer runs
+    /// at once, so `in-place` with one reviewer is the OTHER path — and
+    /// `ah review`'s default one.
+    ///
+    /// It used to be load-bearing for anything about the run's SESSIONS,
+    /// because `register_reviewer` was reached only from inside
+    /// `run_prepared_reviewers`: an `in-place` single-reviewer run registered
+    /// the run and no children at all. Milestone M2 moved the registration to
+    /// a point before the execution shape is branched on, so both values now
+    /// register the same children —
+    /// `tests/review_parentage_shape.rs::test_an_in_place_review_registers_its_children_too`
+    /// is what keeps that true.
     pub working_copy: &'a str,
 }
 

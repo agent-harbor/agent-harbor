@@ -15203,6 +15203,7 @@ version = "0.1.0"
 dependencies = [
  "ah-credentials",
  "ah-local-db",
+ "ah-notification-routing",
  "anyhow",
  "ci-skip-tracker",
  "loop-modes-e2e",

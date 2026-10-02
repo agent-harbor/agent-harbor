@@ -28,6 +28,14 @@ snapshot provider) and, when `--remote-server` is given, against a server's
 `/api/v1/branches` endpoints. Every subcommand accepts `--json` for
 machine-readable output.
 
+**`ah branch` is not `ah session branch`.** A `branch` here is a **filesystem**
+branch — a writable working copy over a snapshot. `ah session branch` forks a
+**session**'s timeline, and `ah session branches` lists the forks taken from a
+session. Three neighbouring commands, one word, three objects; see
+[session.md § Three commands are named `branch`](session.md#three-commands-are-named-branch-for-three-different-objects).
+None of them answers "what did this session spawn?" — that is
+[`ah session children`](session.md#ah-session-children--ah-session-tree).
+
 > **Supersedes `ah agent workspace prepare`.** `ah branch create` subsumes every
 > use case of the former `ah agent workspace prepare` (provider selection,
 > working-copy mode, `--cwd`, `--task-id`, `--json`, and the `exec_path` +

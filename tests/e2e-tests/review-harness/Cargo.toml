@@ -54,5 +54,9 @@ tokio = { workspace = true }
 # encoding both it and the ah-lib spawn path go through
 # (`ah_local_db::SpawnParentage`). `review_parentage_shape.rs` reads both.
 ah-local-db = { workspace = true }
+# `TerminalOutcome::from_status`, which is the product's own answer to "is this
+# status terminal?". Asked rather than restated, so a status added to the
+# taxonomy (M3 adds two) moves this test with it instead of past it.
+ah-notification-routing = { workspace = true }
 ci-skip-tracker = { workspace = true }
 tracing = { workspace = true }

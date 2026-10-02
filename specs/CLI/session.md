@@ -503,6 +503,96 @@ ah session recording <SESSION_ID> [--start-time <SECONDS>] [--end-time <SECONDS>
 
 These commands reflect the current timeline and time-travel REST surface. They fork sessions from stable moments/snapshots rather than reviving older local-session shapes.
 
+#### The session DAG and the branch DAG are two different graphs
+
+A session sits in **two** graphs, and `ah session branches` reports one of them.
+
+- The **branch DAG** is made of _timeline forks_: `ah session branch` takes a
+  session plus a snapshot or moment and produces a new session that continues
+  that timeline. The edge is `forkedFrom.parentSessionId`, each node carries a
+  filesystem snapshot and a workspace mount, and `ah session branches
+<SESSION_ID>` lists the forks taken from one session.
+- The **session DAG** is made of _spawn edges_: a command that fans out — `ah
+review` to its reviewers, an `ah-lib` loop to its explorers, an SDK caller to
+  a sub-session — records the spawner in `parentSessionIds`. `ah session
+children <SESSION_ID>` lists those, and `ah session tree <SESSION_ID>` walks
+  them (see [below](#ah-session-children--ah-session-tree)).
+
+`ah session branches` used to be described as listing "child branches in the
+session DAG", which names the second graph while serving the first. A supervising
+agent looking for a fan-out of three reviewers ran it, read its empty output as
+"nothing was spawned", and was right about the output and wrong about the run. The
+two graphs answer different questions and are never interchangeable.
+
+#### Three commands are named `branch`, for three different objects
+
+| Command                              | Object                  | Question it answers                         |
+| ------------------------------------ | ----------------------- | ------------------------------------------- |
+| `ah session branch <SESSION_ID>`     | a **session**           | "fork this session's timeline from here"    |
+| `ah session branches <SESSION_ID>`   | the **branch DAG**      | "which forks were taken from this session?" |
+| [`ah branch`](snapshot.md#ah-branch) | a **filesystem branch** | "which writable workspaces do I hold?"      |
+
+None of the three answers "what did this session spawn?" — that is `ah session
+children`.
+
+### ah session children / ah session tree
+
+```text
+ah session children <SESSION_ID> [--recursive] [--max-depth <N>] [--remote-server <URL>] [--json]
+ah session tree <SESSION_ID> [--max-depth <N>] [--remote-server <URL>] [--json]
+```
+
+Both read the **session DAG** — `parentSessionIds`, which the spawn helper sets
+for every sub-session rather than each caller setting it for itself (see
+[Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md)). `ah session tree` is
+exactly `ah session children --recursive`; one implementation serves both, so they
+cannot answer differently.
+
+- A direct child is at `depth` 1 and each further generation adds one. Depth is
+  not capped: a sub-session that spawns its own sub-session is parented to _its_
+  spawner, so a chain reads back as a chain.
+- A merge node — a session naming several spawners, which `parentSessionIds` is
+  plural for — appears once, at the shallowest depth it is reached.
+- A parentage cycle is reported as an **error** naming the session that closes it,
+  rather than walked. The ledger is meant to be acyclic and the walk does not
+  trust it to be, because an unbounded walk is the one failure a caller cannot
+  tell from a slow answer.
+- An id the server does not know is an **error**, not an empty list: "no children"
+  and "no such session" are different answers.
+
+`--json` emits one documented shape for both verbs, because the consumer is an
+agent rather than a reader of tables:
+
+```json
+{
+  "session": "<SESSION_ID>",
+  "recursive": true,
+  "count": 2,
+  "children": [
+    { "id": "<child>", "status": "running", "depth": 1, "parents": ["<SESSION_ID>"] },
+    { "id": "<grandchild>", "status": "completed", "depth": 2, "parents": ["<child>"] }
+  ]
+}
+```
+
+`ah session show <SESSION_ID>` also reports the number of direct children — as a
+`Children:` line, and as `childCount` / `childSessionIds` under `--json` — so a
+reader who did not know to ask still learns that the session fanned out. A leaf
+reports `0`; a count the command could not compute reports `unknown` rather than
+`0`.
+
+**What the session DAG is, and is not.** It records what **Agent Harbor**
+spawned: every edge is written by the shared spawn path, so a worker is in the
+graph exactly when `ah` started it. An agent that spawns a worker through its
+_own_ tooling — a built-in subagent facility, a process it forks inside its
+workspace — does not reach that path, and such a worker is **not** a node here.
+This has been measured: a reviewer ran a sub-agent inside its own clone while
+the ledger held three sessions under the run and four agent processes were
+alive. So `children` and `tree` answer "what did Agent Harbor start under this
+session?", which is a question about the ledger, and a reader who needs to know
+what is _running_ must not read the count as that. The two coincide for every
+`ah`-mediated fan-out and can differ for an agent that brought its own.
+
 #### Branching / Forking Agent-Native Sessions
 
 When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.

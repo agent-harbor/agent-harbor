@@ -25,7 +25,7 @@ Follow [`ah-lib/guides/Recording-Issues.md`](../../ah-lib/guides/Recording-Issue
 for the format. Two rules carry most of the weight:
 
 1. **Ground the expectation in the specs**, quoting the contradicted passage
-   *verbatim*. Do not invent a section heading to cite — if what you need is body
+   _verbatim_. Do not invent a section heading to cite — if what you need is body
    text, quote the body text and say so. If no spec covers the case, say the spec
    is incomplete and argue why it should cover it; that is a legitimate issue and
    an honest one.
@@ -69,6 +69,18 @@ Start with the interface: `ah session report` is written for a reader, `logs` an
 both are thin. If the report cannot answer a question it should be able to answer,
 that is itself a finding.
 
+**Ask what a session spawned, and ask the right command.** `ah session children
+<id>` and `ah session tree <id>` read the session DAG — `parentSessionIds`, which
+every spawn records — and both take `--json`. `ah session show` reports the child
+count, so a fan-out is visible without knowing to ask. Do **not** reach for `ah
+session branches`: that is the _branch_ DAG, a session's timeline forks, and it is
+empty for a run that fanned out to six reviewers. Reading its empty output as
+"nothing was spawned" is exactly the confident wrong conclusion this document's bar
+is about, and it happened. The same word splits three ways:
+`ah session branch` forks a **session**, `ah session branches` lists the **branch
+DAG**, `ah branch` manages **filesystem** branches
+([specs/CLI.md](../../specs/CLI.md#two-graphs-and-three-commands-named-branch)).
+
 **Raise the log level in the environment, not with flags.** `AH_LOG_LEVEL` and
 `AH_LOG_DIR` are inherited by child processes; the `--log-level` and `--log-dir`
 flags are not forwarded, so a child runs at the default level.
@@ -83,7 +95,7 @@ to, and why a recipient could not be resolved.
 
 **Instrumented local builds.** To see inside a failing session, build the CLI from
 this tree and run that binary against a real branch at debug level. Enter the
-development environment the way the *Testing your changes* section of
+development environment the way the _Testing your changes_ section of
 [`AGENTS.md`](../../AGENTS.md) prescribes for your platform — the `just` recipes
 already do it, and on native Windows `just` is invoked directly because the recipes
 enter the environment through `repro exec`. A bare `cargo` or `ah` invocation

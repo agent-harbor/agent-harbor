@@ -9,7 +9,7 @@ description: Drive software development through Agent Harbor's CLI — fork your
 
 This skill is for **driving Agent Harbor from outside** — you are an agent with
 your own tooling, and `ah` is a system you launch work into. If you are yourself
-running *inside* an Agent Harbor session, the in-session capabilities (when to fork
+running _inside_ an Agent Harbor session, the in-session capabilities (when to fork
 yourself, how to message peer sessions) come from your role's system prompt, not
 from here.
 
@@ -89,16 +89,16 @@ ah session prompt "$session" "Now write a failing test for the expiry boundary."
 ah agent monitor --session "$session"
 ```
 
-Your own subagent tools give you a *function call*: brief it completely, wait, get
-prose back. This is a *colleague with a workspace*. If you find yourself composing
+Your own subagent tools give you a _function call_: brief it completely, wait, get
+prose back. This is a _colleague with a workspace_. If you find yourself composing
 one enormous prompt and waiting, you are using your own tools with extra steps.
 
 ### Choosing the launching command
 
-| Form | Use when |
-| ---- | -------- |
-| `ah session new` | You do not care which agent, or want the project's choice — resolves it from the `default-agents` configuration |
-| `ah claude`, `ah codex`, `ah gemini`, `ah goose`, `ah copilot`, `ah amp`, `ah cursor` | You want a specific agent |
+| Form                                                                                  | Use when                                                                                                        |
+| ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `ah session new`                                                                      | You do not care which agent, or want the project's choice — resolves it from the `default-agents` configuration |
+| `ah claude`, `ah codex`, `ah gemini`, `ah goose`, `ah copilot`, `ah amp`, `ah cursor` | You want a specific agent                                                                                       |
 
 Prefer `ah session new`, which leaves the choice with configuration instead of
 hard-coding your preference into a script. `--agent TYPE[@VERSION]` overrides it.
@@ -132,25 +132,30 @@ foreground is how you lose an hour.
 `ah session prompt` is a conversation: small steps, and look at the result before
 the next one.
 
-| Want | Command |
-| ---- | ------- |
-| Say something | `ah session prompt <id> "…"` |
-| Current state | `ah session show <id>` |
-| What it did, in prose | `ah session report <id>` |
-| Ordered events | `ah session timeline <id>` |
-| Raw output | `ah session logs <id> --tail 50` |
-| What it changed | `ah session diff <id>` |
-| What it spawned | `ah session children <id>` |
-| Fork it | `ah session branch <id> --moment <m> --message "…"` |
-| Mark a fork point | `ah session moment <id>` |
-| Interrupt it | `ah session stop <id>` |
+| Want                  | Command                                             |
+| --------------------- | --------------------------------------------------- |
+| Say something         | `ah session prompt <id> "…"`                        |
+| Current state         | `ah session show <id>`                              |
+| What it did, in prose | `ah session report <id>`                            |
+| Ordered events        | `ah session timeline <id>`                          |
+| Raw output            | `ah session logs <id> --tail 50`                    |
+| What it changed       | `ah session diff <id>`                              |
+| What it spawned       | `ah session children <id>`                          |
+| Fork it               | `ah session branch <id> --moment <m> --message "…"` |
+| Mark a fork point     | `ah session moment <id>`                            |
+| Interrupt it          | `ah session stop <id>`                              |
 
 Prefer `ah session report` over reading logs: the report is written for a reader,
 logs for a debugger. Drop to `logs`, `timeline` or the recording when the report
 does not answer your question.
 
-Note that `ah session branch` forks a *session*, while `ah branch` manages
-*filesystem* branches. Same word, two different objects.
+Three commands are named `branch` and they act on three different objects:
+`ah session branch` forks a _session_, `ah session branches` lists the forks
+already taken from a session (the _branch_ DAG), and `ah branch` manages
+_filesystem_ branches. None of them answers "what did this session spawn?" —
+that is `ah session children`, which reads the _session_ DAG. Reaching for
+`ah session branches` and reading its empty output as "nothing was spawned" is
+the mistake these names invite.
 
 ### Do not poll
 
@@ -238,9 +243,8 @@ will reclaim. Fork without hesitation; clean up on the way out.
 Parts of the flow above are not implemented yet. If a command does not exist, that
 is a tracked gap rather than something you have done wrong: starting a session with
 no prompt as a non-interactive caller, `--branch` and `--role` on the launching
-commands, `ah session new`, `ah session children` and `tree`, the `finished` versus
-`reclaimed` distinction, and `ah executor list` / `show`. In the Agent Harbor
-repository these are
+commands, `ah session new`, the `finished` versus `reclaimed` distinction, and
+`ah executor list` / `show`. In the Agent Harbor repository these are
 `milestones/2026-10-01-agentic-ux-improvements.milestones.org`.
 
 Until they land, the working path is `ah task --prompt "…"`, which requires the

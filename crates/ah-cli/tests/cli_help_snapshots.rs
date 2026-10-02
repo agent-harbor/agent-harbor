@@ -26,3 +26,129 @@ fn task_help_snapshot() {
         );
     }
 }
+
+/// The help text for `ah session branch`, `ah branch` and `ah session branches`
+/// names a different object in each case.
+///
+/// ## The defect
+///
+/// Three neighbouring commands used one word for three objects, and the
+/// shortest description of each was so close to the others that a reader could
+/// not tell them apart without opening the source:
+///
+///   * `ah session branch` — "Fork a session from a persisted snapshot or
+///     moment"
+///   * `ah session branches` — "List child branches in the session DAG"
+///   * `ah branch` — "REST AgentHarborFS branch commands"
+///
+/// The middle one is the expensive mistake: it says "session DAG" and lists the
+/// *branch* DAG, which is how a supervising agent came to run it looking for a
+/// fan-out and read an empty list as "nothing was spawned"
+/// (`milestones/2026-10-01-agentic-ux-improvements.milestones.org` M2).
+///
+/// ## Why the assertions are shaped this way
+///
+/// Asserting on fixed sentences would pin the wording and fail on a rephrasing
+/// that was still clear. What is asserted instead is the property the
+/// deliverable asks for: each command's help names ITS object (a session, a
+/// filesystem branch, the branch DAG) AND points at the neighbour it is most
+/// often confused with, and `branches` no longer claims to be about the session
+/// DAG while serving forks. The last clause is the one that fails if the old
+/// text comes back.
+///
+/// @tag ah-cli
+/// @tag session-lifecycle
+/// @tag integration
+/// @spec specs/CLI/session.md
+#[test]
+fn test_the_three_branch_named_commands_are_distinguishable_in_help() {
+    let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
+    let help_for = |argv: &[&str]| -> String {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(argv).arg("--help");
+        let output = cmd.assert().success().get_output().stdout.clone();
+        String::from_utf8_lossy(&output).to_string()
+    };
+
+    // 1. `ah session branch` forks a SESSION, and says so.
+    let session_branch = help_for(&["session", "branch"]);
+    assert!(
+        session_branch.to_lowercase().contains("session"),
+        "`ah session branch` must name the object it forks: {session_branch}"
+    );
+    for neighbour in ["ah session branches", "ah branch"] {
+        assert!(
+            session_branch.contains(neighbour),
+            "`ah session branch` must point a confused reader at {neighbour}: \
+             {session_branch}"
+        );
+    }
+
+    // 2. `ah branch` manages FILESYSTEM branches, not sessions.
+    let filesystem_branch = help_for(&["branch"]);
+    assert!(
+        filesystem_branch.to_lowercase().contains("filesystem"),
+        "`ah branch` must say that its branches are filesystem branches: \
+         {filesystem_branch}"
+    );
+    assert!(
+        filesystem_branch.contains("ah session branch"),
+        "`ah branch` must disclaim the session commands it is confused with: \
+         {filesystem_branch}"
+    );
+
+    // 3. `ah session branches` lists the BRANCH DAG and no longer claims the
+    //    session DAG, and it names the command that does serve the session DAG.
+    let branches = help_for(&["session", "branches"]);
+    assert!(
+        branches.contains("BRANCH DAG"),
+        "`ah session branches` must name the DAG it actually lists: {branches}"
+    );
+    assert!(
+        branches.contains("ah session children"),
+        "`ah session branches` must hand a reader looking for a fan-out the \
+         command that answers them: {branches}"
+    );
+    assert!(
+        !branches.contains("List child branches in the session DAG"),
+        "the old description claimed the session DAG while serving the branch \
+         DAG, which is the confusion this test exists to keep out: {branches}"
+    );
+
+    // And the three one-line descriptions a reader sees in the parent listings
+    // are distinct, which is the property "distinguishable" actually means.
+    let session_listing = help_for(&["session"]);
+    let branch_line = session_listing
+        .lines()
+        .find(|line| line.trim_start().starts_with("branch "))
+        .expect("`ah session --help` lists `branch`")
+        .trim()
+        .to_string();
+    let branches_line = session_listing
+        .lines()
+        .find(|line| line.trim_start().starts_with("branches "))
+        .expect("`ah session --help` lists `branches`")
+        .trim()
+        .to_string();
+    let children_line = session_listing
+        .lines()
+        .find(|line| line.trim_start().starts_with("children "))
+        .expect("`ah session --help` lists `children`")
+        .trim()
+        .to_string();
+    for (left, right) in [
+        (&branch_line, &branches_line),
+        (&branch_line, &children_line),
+        (&branches_line, &children_line),
+    ] {
+        let left_words: std::collections::BTreeSet<&str> =
+            left.split_whitespace().skip(1).collect();
+        let right_words: std::collections::BTreeSet<&str> =
+            right.split_whitespace().skip(1).collect();
+        assert_ne!(
+            left_words, right_words,
+            "two of the session subcommand descriptions are interchangeable:\n\
+             {left}\n{right}"
+        );
+    }
+}

@@ -366,7 +366,12 @@ pub enum Commands {
     Repo(repo::RepoArgs),
     /// REST AgentHarborFS snapshot commands
     Snapshot(snapshot_cmd::SnapshotArgs),
-    /// REST AgentHarborFS branch commands
+    /// Manage FILESYSTEM branches — AgentHarborFS/snapshot-provider branches,
+    /// which are writable workspaces, not sessions.
+    ///
+    /// Not `ah session branch`, which forks a SESSION's timeline, and not
+    /// `ah session branches`, which lists the forks taken from a session. Three
+    /// neighbouring commands, one word, three objects (milestone M2).
     Branch(rest_branch_cmd::RestBranchArgs),
     /// Human feedback commands
     Feedback(feedback_cmd::FeedbackArgs),

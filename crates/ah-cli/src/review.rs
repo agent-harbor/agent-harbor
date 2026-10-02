@@ -720,6 +720,19 @@ impl ReviewInvocation {
                 sessions
                     .register_run(&subject.summary, &repo_root, self.common.agent, &reviewers)
                     .await;
+                // The run's children, registered HERE — before the execution
+                // shape is branched on, before the detach decision, before any
+                // workspace exists — so no execution path can omit them
+                // (milestone M2). This used to live inside
+                // `run_prepared_reviewers`, which an `--working-copy in-place`
+                // single-reviewer run never reaches: such a run registered
+                // itself and no children, and a `children` query over that
+                // state reports "no children" for a run that fanned out to
+                // one. `register_reviewers` records the caller's checkout as
+                // each child's workspace, which is where an in-place reviewer
+                // really runs; the prepared path re-registers each child with
+                // its clone and console log before launching it.
+                sessions.register_reviewers(&reviewers, &repo_root, self.common.agent).await;
             }
             sessions
         };
@@ -896,8 +909,44 @@ impl ReviewInvocation {
                 return Ok(());
             }
 
-            for run in reviewer_runs {
-                self.run_single_reviewer(&run, &repo_root, execution.working_copy).await?;
+            // The in-place path's children reach a terminal state one by one,
+            // here, because this is where their work ends.
+            //
+            // Registering them (above) without finishing them would be a
+            // regression, not a half-fix: the parent's terminal state is
+            // decided after this block returns, and a child still claiming to
+            // run under a finished parent is the ordering
+            // `specs/Task-Resource-Management.md` §6 forbids and the exact
+            // thing `ReviewRunSessions::finish_reviewer` exists to prevent on
+            // the fan-out path. A reviewer that never ran because an earlier
+            // one failed is `cancelled` — true, and terminal — rather than
+            // left `running` forever.
+            let mut reviewer_failure = None;
+            for (index, run) in reviewer_runs.iter().enumerate() {
+                let result =
+                    self.run_single_reviewer(run, &repo_root, execution.working_copy).await;
+                let outcome = if result.is_ok() {
+                    TerminalOutcome::Succeeded
+                } else {
+                    TerminalOutcome::Failed
+                };
+                if let Some(sessions) = run_sessions.as_ref() {
+                    sessions.finish_reviewer(&run.reviewer, outcome).await;
+                }
+                if let Err(error) = result {
+                    if let Some(sessions) = run_sessions.as_ref() {
+                        for skipped in &reviewer_runs[index + 1..] {
+                            sessions
+                                .finish_reviewer(&skipped.reviewer, TerminalOutcome::Cancelled)
+                                .await;
+                        }
+                    }
+                    reviewer_failure = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = reviewer_failure {
+                return Err(error);
             }
 
             println!("All review agents completed with pass verdicts.");
@@ -1110,8 +1159,12 @@ impl ReviewInvocation {
                     channel.publish_finished(&finished).await;
                 }
                 if let Some(sessions) = run_sessions {
-                    // No children were ever registered, so there is nothing to
-                    // reap first and the parent is terminal immediately.
+                    // The children WERE registered — before the detach
+                    // decision, so that no execution path can omit them — and
+                    // none of them ever ran, because the process that was to
+                    // run them died. `finish_run` settles them as `cancelled`
+                    // before it marks the parent, which is the only reason
+                    // this call is entitled to assert a terminal parent here.
                     sessions.finish_run(TerminalOutcome::Failed, true).await;
                 }
                 anyhow::bail!(

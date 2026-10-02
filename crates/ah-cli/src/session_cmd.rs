@@ -95,13 +95,67 @@ pub enum SessionCommands {
     Moment(SessionMomentCreateArgs),
     /// Seek to a read-only time-travel view.
     Seek(SessionSeekArgs),
-    /// Fork a session from a persisted snapshot or moment.
+    /// FORK THIS SESSION from a persisted snapshot or moment, producing a new
+    /// session that continues its timeline.
+    ///
+    /// Three neighbouring commands use the word "branch" for three different
+    /// objects, and a reader could not tell them apart without reading source
+    /// (milestone M2).
+    ///
+    /// `ah session branch` — this one. Forks a SESSION, producing a new session.
+    ///
+    /// `ah session branches` — lists the forks already taken from a session:
+    /// the BRANCH DAG.
+    ///
+    /// `ah branch` — manages FILESYSTEM branches (AgentHarborFS /
+    /// snapshot-provider branches), which are writable workspaces, not
+    /// sessions.
+    ///
+    /// None of the three answers "what did my session spawn?"; that is
+    /// `ah session children`.
     Branch(SessionBranchArgs),
     /// Fork a session from a timestamp, moment, or snapshot.
     #[command(name = "branch-from-session")]
     BranchFromSession(SessionBranchFromSessionArgs),
-    /// List child branches in the session DAG.
+    /// List the forks taken FROM this session — the BRANCH DAG, not the session
+    /// DAG.
+    ///
+    /// A row here is a session `ah session branch` created from this one's
+    /// timeline: it carries a filesystem snapshot and a workspace mount, and
+    /// the server selects it by `forkedFrom.parentSessionId`.
+    ///
+    /// These are NOT the sessions this one SPAWNED. A fan-out's workers are
+    /// recorded in `parentSessionIds` and listed by `ah session children`.
+    //
+    // This command's help used to read "List child branches in the session
+    // DAG" — which is the branch DAG described as the session one. A
+    // supervising agent ran it looking for a fan-out of three reviewers, read
+    // the empty list as "nothing was spawned", and was right about the output
+    // and wrong about the run (milestone M2). The sentence above is the fix,
+    // and `cli_help_snapshots.rs` keeps the old one out. Kept as a source
+    // comment rather than in the help text, because a user does not need the
+    // history and a test that forbids the old phrasing cannot quote it.
     Branches(SessionIdArgs),
+    /// List the sessions THIS SESSION SPAWNED — the SESSION DAG.
+    ///
+    /// Reads `parentSessionIds`, the edge every spawn records (milestone M1),
+    /// so a fan-out's workers appear here whichever command launched them:
+    /// `ah review`'s reviewers, an `ah-lib` loop's explorers, an SDK
+    /// sub-session. Distinct from `ah session branches`, which lists timeline
+    /// forks, and from `ah branch`, which manages filesystem branches.
+    ///
+    /// Records what AGENT HARBOR spawned. An agent that starts a worker through
+    /// its own tooling never reaches the spawn path, so such a worker is not a
+    /// node here — a count that is right about the ledger can be lower than the
+    /// number of agents running. See `specs/CLI/session.md`.
+    Children(SessionChildrenArgs),
+    /// Walk the SESSION DAG downward from one session, children of children
+    /// included.
+    ///
+    /// Exactly `ah session children <ID> --recursive`, sharing one
+    /// implementation so the two spellings cannot answer differently. A
+    /// parentage cycle is reported as an error rather than walked forever.
+    Tree(SessionChildrenArgs),
     /// Generate a lightweight summary for the session.
     Summarize(SessionSummarizeArgs),
     /// Download durable session recording data.
@@ -182,6 +236,29 @@ pub struct SessionShowArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+}
+
+/// Args for `ah session children` and `ah session tree` (milestone M2).
+///
+/// One struct for both because `tree` *is* `children --recursive`: a second
+/// args type would be a second place for a flag to be added to only one of
+/// them.
+#[derive(Args, Clone)]
+pub struct SessionChildrenArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session whose children are listed.
+    pub session_id: String,
+    /// Walk children of children too, instead of only the direct children.
+    ///
+    /// Implied by `ah session tree`.
+    #[arg(long)]
+    pub recursive: bool,
+    /// Stop the recursive walk at this depth (`1` = direct children only).
+    ///
+    /// Ignored without `--recursive`, which is already depth 1.
+    #[arg(long = "max-depth", value_name = "N")]
+    pub max_depth: Option<usize>,
 }
 
 #[derive(Args, Clone)]
@@ -700,10 +777,51 @@ pub async fn handle_session_command(
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target.rest_client().get_session_view(&args.session_id).await?;
+            // Milestone M2's second deliverable: a reader who did not know to
+            // ask still learns the session fanned out. Never fatal — a session
+            // that resolves must still render when the child listing does not,
+            // and the count then reads `unknown` rather than `0`.
+            let children = match fetch_all_sessions(&target).await {
+                Ok(sessions) => {
+                    resolve_session_children(&sessions, &args.session_id, false, None).ok()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "could not list sessions to count {}'s children: {error:#}",
+                        args.session_id
+                    );
+                    None
+                }
+            };
             if json {
-                print_json(&response)
+                let mut value =
+                    serde_json::to_value(&response).context("failed to serialize the session")?;
+                if let Some(object) = value.as_object_mut() {
+                    match &children {
+                        Some(rows) => {
+                            object.insert("childCount".to_string(), serde_json::json!(rows.len()));
+                            object.insert(
+                                "childSessionIds".to_string(),
+                                serde_json::json!(
+                                    rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>()
+                                ),
+                            );
+                        }
+                        // Absent rather than zero: see
+                        // `format_session_child_count`.
+                        None => {
+                            object.insert("childCount".to_string(), serde_json::Value::Null);
+                        }
+                    }
+                }
+                print_json_value(value)
             } else {
-                write_stdout(format_session_detail(&response.session))
+                let mut rendered = format_session_detail(&response.session);
+                rendered.push_str(&format_session_child_count(
+                    &args.session_id,
+                    children.as_ref().map(Vec::len),
+                ));
+                write_stdout(rendered)
             }
         }
         // Reads the report the run assembled on the caller's side, so it
@@ -1000,6 +1118,10 @@ pub async fn handle_session_command(
                 Ok(())
             }
         }
+        // The SESSION DAG, as against `Branches`'s branch DAG. `Tree` is
+        // `Children --recursive` with the flag implied, one implementation.
+        SessionCommands::Children(args) => handle_session_children(config, json, args, false).await,
+        SessionCommands::Tree(args) => handle_session_children(config, json, args, true).await,
         SessionCommands::Summarize(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -2714,6 +2836,237 @@ fn write_session_recording_output(
     Ok(bytes.len() as u64)
 }
 
+/// One session in the DAG below a requested session, as `ah session children`
+/// and `ah session tree` report it.
+///
+/// `depth` is 1 for a direct child and grows with each generation, so a
+/// consumer can rebuild the shape of a fan-out from a flat array without
+/// parsing indentation out of a table — which is what an agent caller had to
+/// do before this command existed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChildRow {
+    /// The child's session id, usable with every other `ah session` verb.
+    pub id: String,
+    /// The child's status, as the server reports it.
+    pub status: String,
+    /// Generations below the requested session: 1 for a direct child.
+    pub depth: usize,
+    /// Every session the child names as a spawner.
+    ///
+    /// Plural because the DAG admits merge nodes — a supervisor that reads
+    /// several workers' verdicts names all of them — so a child is not always
+    /// reachable by exactly one edge.
+    pub parents: Vec<String>,
+}
+
+/// The documented `--json` shape of `ah session children` and
+/// `ah session tree`.
+///
+/// One shape for both verbs, with `recursive` saying which walk produced it, so
+/// a consumer parses one schema rather than two.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChildrenReport {
+    /// The session that was asked about.
+    pub session: String,
+    /// Whether the walk descended past the direct children.
+    pub recursive: bool,
+    /// `children.len()`, so a reader does not have to count.
+    pub count: usize,
+    /// The rows, in depth-first order, each session appearing once.
+    pub children: Vec<SessionChildRow>,
+}
+
+/// The sessions below `session_id` in the SESSION DAG.
+///
+/// ## Which DAG, and why that is the whole point
+///
+/// The rows are derived from [`Session::parent_session_ids`] — the edge every
+/// spawn records (milestone M1) — and from nothing else. A session that is a
+/// *branch* of `session_id` (`forkedFrom.parentSessionId`) is deliberately not
+/// a child here: that is the branch DAG, which `ah session branches` serves.
+/// Conflating the two is what made `branches` look like the answer to "what did
+/// my session spawn?", and a resolver that mixed them would move the same
+/// confusion from the help text into the data.
+///
+/// ## Why it is a pure function over a session list
+///
+/// The caller fetches the sessions once, unbounded, and this walks them in
+/// memory. That keeps `children` and `tree` to a single round trip each — a
+/// per-generation query would be N — and it makes the walk, including its cycle
+/// protection, testable without a server.
+///
+/// ## Cycle protection
+///
+/// The ledger is *supposed* to be acyclic and this does not trust it to be. A
+/// node that reappears on the current path is reported as an error naming the
+/// session, rather than walked forever: an unbounded walk is the one failure
+/// mode a caller cannot distinguish from a slow answer. Re-reaching a node that
+/// is *not* on the current path is a merge/diamond, not a cycle, so it is
+/// emitted once and not re-walked.
+fn resolve_session_children(
+    sessions: &[Session],
+    session_id: &str,
+    recursive: bool,
+    max_depth: Option<usize>,
+) -> Result<Vec<SessionChildRow>> {
+    let mut by_parent: std::collections::BTreeMap<&str, Vec<&Session>> =
+        std::collections::BTreeMap::new();
+    let mut by_id: std::collections::BTreeMap<&str, &Session> = std::collections::BTreeMap::new();
+    for session in sessions {
+        by_id.insert(session.id.as_str(), session);
+        for parent in &session.parent_session_ids {
+            by_parent.entry(parent.as_str()).or_default().push(session);
+        }
+    }
+    // Deterministic output: two runs over one ledger must print the same rows
+    // in the same order, whatever order the server listed them in.
+    for children in by_parent.values_mut() {
+        children.sort_by(|left, right| left.id.cmp(&right.id));
+    }
+
+    // `--max-depth` without `--recursive` cannot deepen the walk; direct
+    // children are already depth 1.
+    let depth_limit = if recursive {
+        max_depth.unwrap_or(usize::MAX)
+    } else {
+        1
+    };
+
+    enum Step<'a> {
+        Enter(&'a str, usize),
+        Leave(&'a str),
+    }
+
+    let mut rows = Vec::new();
+    let mut emitted: BTreeSet<&str> = BTreeSet::new();
+    let mut on_path: BTreeSet<&str> = BTreeSet::new();
+    let mut stack = vec![Step::Enter(session_id, 0)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Leave(id) => {
+                on_path.remove(id);
+            }
+            Step::Enter(id, depth) => {
+                if !on_path.insert(id) {
+                    bail!(
+                        "the session DAG below {session_id} contains a parentage cycle: \
+                         {id} is its own descendant. Refusing to walk it; the ledger's \
+                         `parent_session_ids` for {id} name a session that {id} spawned"
+                    );
+                }
+                stack.push(Step::Leave(id));
+                if depth > 0 {
+                    // A node reached twice without being on the path is a merge
+                    // node, already reported at its first (shallower) depth.
+                    if !emitted.insert(id) {
+                        continue;
+                    }
+                    let session = by_id.get(id).expect("a child row came from the session index");
+                    rows.push(SessionChildRow {
+                        id: session.id.clone(),
+                        status: session.status.to_string(),
+                        depth,
+                        parents: session.parent_session_ids.clone(),
+                    });
+                }
+                if depth >= depth_limit {
+                    continue;
+                }
+                for child in by_parent.get(id).into_iter().flatten().rev() {
+                    stack.push(Step::Enter(child.id.as_str(), depth + 1));
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Every session the target can see, in one unbounded request.
+///
+/// `perPage: 0` is the REST surface's own spelling of "the full list"
+/// (`FilterQuery::per_page`), and it is what `ah session list --all` sends.
+async fn fetch_all_sessions(target: &RestTarget) -> Result<Vec<Session>> {
+    let filters = FilterQuery {
+        status: None,
+        agent: None,
+        project_id: None,
+        org_id: None,
+        task_id: None,
+        page: None,
+        per_page: Some(0),
+    };
+    Ok(target.rest_client().list_sessions(Some(&filters)).await?.items)
+}
+
+/// `ah session children` / `ah session tree`.
+async fn handle_session_children(
+    config: &Config,
+    json: bool,
+    args: SessionChildrenArgs,
+    always_recursive: bool,
+) -> Result<()> {
+    let recursive = always_recursive || args.recursive;
+    let target = args.rest.client_or_observe_local_daemon(config).await?;
+    let sessions = fetch_all_sessions(&target).await?;
+    // "No children" and "no such session" are different answers, and answering
+    // the second with the first is exactly the confident wrong answer this
+    // command exists to remove.
+    if !sessions.iter().any(|session| session.id == args.session_id) {
+        bail!(
+            "no session {} is visible on this server, so it has no children to list. \
+             Run `ah session show {}` for the authoritative answer about the id itself",
+            args.session_id,
+            args.session_id
+        );
+    }
+    let rows = resolve_session_children(&sessions, &args.session_id, recursive, args.max_depth)?;
+    if json {
+        return print_json(&SessionChildrenReport {
+            session: args.session_id,
+            recursive,
+            count: rows.len(),
+            children: rows,
+        });
+    }
+    if rows.is_empty() {
+        return write_stdout_line(format!(
+            "{} spawned no sessions (the session DAG; `ah session branches` lists timeline forks)",
+            args.session_id
+        ));
+    }
+    for row in &rows {
+        write_stdout_line(format!(
+            "{}{}\t{}\t{}",
+            "  ".repeat(row.depth.saturating_sub(1)),
+            row.id,
+            row.status,
+            row.depth
+        ))?;
+    }
+    Ok(())
+}
+
+/// The `Children:` line `ah session show` appends (milestone M2).
+///
+/// Rendered unconditionally, zero included: a reader who did not know to ask is
+/// the reader this line exists for, and "Children: 0" is the only form that
+/// tells them the question was asked and answered. `None` means the child
+/// listing itself failed, which is reported as unknown rather than as zero —
+/// a count the command could not compute must not be printed as a fact.
+fn format_session_child_count(session_id: &str, children: Option<usize>) -> String {
+    match children {
+        Some(0) => "Children:  0\n".to_string(),
+        Some(count) => {
+            format!("Children:  {count} (ah session children {session_id})\n")
+        }
+        None => format!(
+            "Children:  unknown (could not list sessions; try `ah session children {session_id}`)\n"
+        ),
+    }
+}
+
 fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
     let (page, per_page) = if args.all {
         (None, Some(0))
@@ -2930,9 +3283,9 @@ mod tests {
     use super::*;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
     use ah_rest_api_contract::{
-        LogEntry, RuntimeConfig, RuntimeType, Session, SessionFsSnapshot, SessionFsSnapshotRef,
-        SessionLinks, SessionLogsResponse, SessionMoment, SessionStatus, SessionTimelineResponse,
-        TaskInfo, VcsInfo, WorkspaceInfo,
+        LogEntry, RuntimeConfig, RuntimeType, Session, SessionForkPoint, SessionFsSnapshot,
+        SessionFsSnapshotRef, SessionLinks, SessionLogsResponse, SessionMoment, SessionStatus,
+        SessionTimelineResponse, SnapshotReference, TaskInfo, VcsInfo, WorkspaceInfo,
     };
     use chrono::TimeZone;
 
@@ -3387,5 +3740,199 @@ mod tests {
             }
             scalar => f(&path, scalar),
         }
+    }
+
+    // ----------------------------------------------------------------------
+    // Milestone M2: `ah session children` / `ah session tree`.
+    // ----------------------------------------------------------------------
+
+    /// A session in the list, with the parentage and status a case needs.
+    ///
+    /// Built from [`sample_session`] so the fixture is the real REST contract
+    /// struct and a schema change breaks the test rather than sliding past it.
+    fn child_of(id: &str, parents: &[&str], status: SessionStatus) -> Session {
+        Session {
+            id: id.to_string(),
+            status,
+            parent_session_ids: parents.iter().map(|parent| parent.to_string()).collect(),
+            ..sample_session()
+        }
+    }
+
+    /// A session that is a *branch* of `parent` — the other DAG — and no child
+    /// of it.
+    fn branch_of(id: &str, parent: &str) -> Session {
+        Session {
+            id: id.to_string(),
+            // The branch edge, and ONLY the branch edge: this is the row
+            // `ah session branches` selects on
+            // (`handlers/sessions.rs::list_session_branches` filters on
+            // `forked_from.parent_session_id`).
+            forked_from: Some(SessionForkPoint {
+                parent_session_id: parent.to_string(),
+                moment_id: None,
+                snapshot: SnapshotReference {
+                    kind: "snapshot".to_string(),
+                    id: "snap-1".to_string(),
+                    content_id: "ah1s:fixture".to_string(),
+                },
+                branch_id: Some("branch-1".to_string()),
+            }),
+            parent_session_ids: Vec::new(),
+            ..sample_session()
+        }
+    }
+
+    /// The resolver behind `children` derives its rows from
+    /// `parent_session_ids`, and a session with branches but no children yields
+    /// an empty list.
+    ///
+    /// ## Why both halves are one test
+    ///
+    /// The defect this closes is not "children are missing"; it is that two
+    /// different DAGs were spoken of as one. `ah session branches` — "List
+    /// child branches in the session DAG" — lists timeline FORKS, and a
+    /// supervising agent that ran it looking for a fan-out read an empty list
+    /// as "nothing was spawned". A resolver that answered the branch DAG would
+    /// reproduce that confusion in the data instead of the help text, and a
+    /// test that only checked "three children come back" would not notice.
+    ///
+    /// So the fixture holds both edges at once: one session parented to the
+    /// run (`parentSessionIds`), one session FORKED from it
+    /// (`forkedFrom.parentSessionId`). The first must appear and the second
+    /// must not.
+    ///
+    /// @tag ah-cli
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/CLI/session.md
+    #[test]
+    fn test_the_children_projection_reads_parentage_not_the_branch_dag() {
+        let sessions = vec![
+            child_of("run", &[], SessionStatus::Running),
+            child_of("run.security", &["run"], SessionStatus::Running),
+            branch_of("run-fork", "run"),
+        ];
+
+        let rows = resolve_session_children(&sessions, "run", false, None)
+            .expect("an acyclic fixture resolves");
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["run.security"],
+            "children must come from parentSessionIds, and a timeline fork is \
+             not a child: {rows:#?}"
+        );
+        assert_eq!(rows[0].depth, 1);
+        assert_eq!(rows[0].parents, vec!["run".to_string()]);
+
+        // The converse, with the same scaffolding minus the parented row: a
+        // session with branches and no children yields an EMPTY list rather
+        // than its forks.
+        let only_branches = vec![
+            child_of("run", &[], SessionStatus::Running),
+            branch_of("run-fork", "run"),
+        ];
+        assert!(
+            resolve_session_children(&only_branches, "run", true, None)
+                .expect("an acyclic fixture resolves")
+                .is_empty(),
+            "a session with branches but no children has no children"
+        );
+    }
+
+    /// A parentage cycle, however it arose, yields an error rather than an
+    /// unbounded walk.
+    ///
+    /// ## Why a cycle is tested rather than argued away
+    ///
+    /// Nothing is supposed to write one: `parent_session_ids` records the
+    /// spawner, and a session cannot spawn its own ancestor. But "supposed to"
+    /// is the whole class — a restored backup, a derived child id that collided
+    /// with its parent's, a projection merge that wrote the wrong column. The
+    /// cost of trusting the ledger is the one failure an agent caller cannot
+    /// tell from a slow answer: a command that never returns. So the walk
+    /// carries its own path set and refuses.
+    ///
+    /// The second half is the case a naive "have I seen this node?" guard gets
+    /// WRONG in the opposite direction: a diamond. `parent_session_ids` is
+    /// plural precisely so a merge node can name several spawners
+    /// (`SpawnParentage::SpawnedBy`), so reaching one node by two paths is
+    /// ordinary and must not be reported as a cycle — nor emitted twice.
+    ///
+    /// @tag ah-cli
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/CLI/session.md
+    #[test]
+    fn test_session_tree_terminates_on_a_cycle() {
+        // root -> a -> b -> a. Reachable only by the recursive walk, which is
+        // the walk that could run forever.
+        let cyclic = vec![
+            child_of("root", &[], SessionStatus::Running),
+            child_of("a", &["root", "b"], SessionStatus::Running),
+            child_of("b", &["a"], SessionStatus::Running),
+        ];
+        let error = resolve_session_children(&cyclic, "root", true, None)
+            .expect_err("a parentage cycle must be refused, not walked");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("parentage cycle") && message.contains('a'),
+            "the error must name the cycle and the session it closes on: {message}"
+        );
+
+        // A one-node cycle: a session recorded as its own spawner.
+        let self_parented = vec![child_of("root", &["root"], SessionStatus::Running)];
+        assert!(
+            resolve_session_children(&self_parented, "root", true, None).is_err(),
+            "a session that names itself as its spawner is a cycle too"
+        );
+
+        // A DIAMOND is not a cycle: root spawns a and b, and c names both.
+        // Emitted once, at the depth it was first reached.
+        let diamond = vec![
+            child_of("root", &[], SessionStatus::Running),
+            child_of("a", &["root"], SessionStatus::Running),
+            child_of("b", &["root"], SessionStatus::Running),
+            child_of("c", &["a", "b"], SessionStatus::Completed),
+        ];
+        let rows = resolve_session_children(&diamond, "root", true, None)
+            .expect("a merge node is not a cycle");
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "b"],
+            "a merge node appears exactly once: {rows:#?}"
+        );
+        assert_eq!(
+            rows.iter().find(|row| row.id == "c").map(|row| row.depth),
+            Some(2)
+        );
+
+        // And `--max-depth` bounds the walk without needing a cycle to stop it.
+        let bounded = resolve_session_children(&diamond, "root", true, Some(1))
+            .expect("a bounded walk resolves");
+        assert_eq!(
+            bounded.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"],
+            "--max-depth 1 is the direct children: {bounded:#?}"
+        );
+    }
+
+    /// `show`'s child-count line distinguishes zero from unknown.
+    ///
+    /// A count the command could not compute must not render as `0`: that is
+    /// the confident wrong answer in miniature, and it is the exact shape this
+    /// milestone exists to remove.
+    ///
+    /// @tag ah-cli
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/CLI/session.md
+    #[test]
+    fn a_child_count_that_could_not_be_computed_is_not_zero() {
+        assert!(format_session_child_count("run", Some(0)).contains("Children:  0"));
+        assert!(format_session_child_count("run", Some(3)).contains("Children:  3"));
+        let unknown = format_session_child_count("run", None);
+        assert!(unknown.contains("unknown"), "{unknown}");
+        assert!(!unknown.contains('0'), "{unknown}");
     }
 }
