@@ -2847,11 +2847,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1790282053,
-        "narHash": "sha256-A9IEIwdQUd30W6sR6QUhdj6MccC1amWBVzPJgfWarIs=",
+        "lastModified": 1791019488,
+        "narHash": "sha256-WKuawe6n3J3fdngsCsulsax35BztcPL8LIXMgZcgp3Y=",
         "owner": "metacraft-labs",
         "repo": "gosti",
-        "rev": "9544c282de059be8561a1a34cffc4331ff2fea87",
+        "rev": "237a770e69da79d5844c14467a35d8a35238236e",
         "type": "github"
       },
       "original": {
