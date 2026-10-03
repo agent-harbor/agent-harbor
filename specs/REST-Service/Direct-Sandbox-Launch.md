@@ -125,15 +125,15 @@ apply: base URL `/api/v1`, JSON bodies in `camelCase`, Problem+JSON errors, the
                                                   (free resources)          (tombstone)
 ```
 
-| state        | meaning                                                                                | GARM `InstanceStatus` |
-| ------------ | -------------------------------------------------------------------------------------- | --------------------- |
-| `pending`    | Ledger entry written (R1); substrate resource not created yet.                         | `pending_create`      |
-| `starting`   | Substrate resource being created / process being spawned.                              | `creating`            |
-| `running`    | Process alive in the substrate.                                                        | `running`             |
-| `exited`     | Process exited on its own; `exitCode` is set. Substrate already freed (R2).            | `stopped`             |
-| `failed`     | Launch failed (substrate error, spawn error); `error` is set. Substrate already freed. | `error`               |
-| `destroying` | Teardown in progress (by request, TTL, idle timeout, or reconcile).                    | `deleting`            |
-| `destroyed`  | All resources freed; the record is a tombstone until `tombstoneExpiresAt`.             | _(not listed)_        |
+| state        | meaning                                                                                                                               | GARM `InstanceStatus` |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| `pending`    | Ledger entry written (R1); substrate resource not created yet.                                                                        | `pending_create`      |
+| `starting`   | Substrate resource being created / process being spawned.                                                                             | `creating`            |
+| `running`    | Process alive in the substrate.                                                                                                       | `running`             |
+| `exited`     | Process exited on its own; `exitCode` (and, when observable, `commandExitCode`/`commandSignal`) is set. Substrate already freed (R2). | `stopped`             |
+| `failed`     | Launch failed (substrate error, spawn error); `error` is set. Substrate already freed.                                                | `error`               |
+| `destroying` | Teardown in progress (by request, TTL, idle timeout, or reconcile).                                                                   | `deleting`            |
+| `destroyed`  | All resources freed; the record is a tombstone until `tombstoneExpiresAt`.                                                            | _(not listed)_        |
 
 `terminationReason` (set once the job leaves `running`): `completed` (process
 exited), `destroyed` (DELETE), `ttlExpired`, `idleTimeout`, `launchFailed`,
@@ -148,11 +148,29 @@ code and logs, and becomes a tombstone on `DELETE` or when its TTL elapses.
 
 `exitCode` is the exit status of the job's launcher. For `local-sandbox` that is
 `ah agent sandbox`, whose stable CLI contract is `0` when the command succeeded
-and `1` when it failed; the command's own code is reported on the job's stderr
-(`Child process exited with code N`). A launcher killed by signal `N` reports
-`128 + N`. Direct `ah agent sandbox`, `--via-daemon` and a raw `POST` therefore
-all observe the same status. Surfacing the command's own exit code is a
-follow-up that must change all three paths together.
+and `1` when it failed; the command's own code is also reported on the job's
+stderr (`Child process exited with code N`). A launcher killed by signal `N`
+reports `128 + N`. Direct `ah agent sandbox`, `--via-daemon` and a raw `POST`
+therefore all observe the same `exitCode`.
+
+The job command's **own** status is reported separately, so a caller can tell
+"the command exited non-zero" from "the command exited cleanly" and from "the
+command never ran":
+
+- `commandExitCode` — the command's exit code, or `null`.
+- `commandSignal` — the signal that terminated the command, or `null`.
+
+Both are `null` while the job runs, when the command never started (a launch
+or sandbox-setup failure after the job reached `running`), when the job was
+destroyed before the command ended, and on substrates that cannot observe the
+command (today: everything but `local-sandbox` on Linux). The server attaches
+no meaning to the values; interpreting them is the caller's business.
+
+The launcher records the status in a file the server names with the hidden
+`ah agent sandbox --command-status-file PATH` flag (`{"exitCode":N}` or
+`{"signal":S}`, written atomically after the command ends). The direct CLI
+path writes the same record when given the flag, so CLI-path ≡ REST-path holds
+for the command's status too.
 
 ### TTL and idle timeout (R3)
 
@@ -420,6 +438,8 @@ substrate tears the resource down from the token alone. Malformed tokens →
   "state": "running",
   "terminationReason": null,
   "exitCode": null,
+  "commandExitCode": null,
+  "commandSignal": null,
   "error": null,
   "labels": { "garm-pool-id": "p-123" },
   "command": ["bash", "-s"],

@@ -60,6 +60,8 @@ fn local_sandbox_isolation() -> Vec<String> {
 pub fn launcher_argv(ah_exe: &Path, spec: &SpawnSpec) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![ah_exe.into(), "agent".into(), "sandbox".into()];
     argv.extend(spec.options.to_cli_args().into_iter().map(OsString::from));
+    argv.push("--command-status-file".into());
+    argv.push(spec.command_status_path.clone().into_os_string());
     argv.push("--".into());
     argv.extend(spec.command.iter().map(OsString::from));
     argv
@@ -406,6 +408,7 @@ mod tests {
             labels: req.labels.clone(),
             stdout_path: "/o".into(),
             stderr_path: "/e".into(),
+            command_status_path: "/s".into(),
         };
         let argv: Vec<String> = launcher_argv(Path::new("/bin/ah"), &spec)
             .into_iter()
@@ -424,6 +427,8 @@ mod tests {
                 "yes",
                 "--pids-max",
                 "64",
+                "--command-status-file",
+                "/s",
                 "--",
                 "sh",
                 "-c",

@@ -157,6 +157,87 @@ async fn job_runs_to_completion_with_stdin_env_and_exit_code() {
     assert!(!fx.config.ledger_dir.join(&job.id).join("work").exists());
 }
 
+/// A backend whose launcher follows the real launcher's status contract:
+/// it exits 0/1 and records the command's own status in
+/// `spec.command_status_path` (what `ah agent sandbox --command-status-file`
+/// does), unless the command is `skip-record` (a launcher that died first).
+fn status_recording_backend() -> Arc<dyn SubstrateBackend> {
+    const LAUNCHER: &str = r#"
+status_file="$1"; shift
+if [ "$1" = skip-record ]; then exit 1; fi
+"$@"; rc=$?
+if [ "$rc" -gt 128 ]; then
+  printf '{"signal":%d}' "$((rc - 128))" > "$status_file"
+else
+  printf '{"exitCode":%d}' "$rc" > "$status_file"
+fi
+[ "$rc" -eq 0 ]
+"#;
+    Arc::new(
+        ProcessSubstrateBackend::new(
+            SandboxSubstrate::LocalSandbox,
+            vec!["test-launcher".into()],
+            Arc::new(|spec: &SpawnSpec| {
+                let mut argv: Vec<std::ffi::OsString> =
+                    vec!["sh".into(), "-c".into(), LAUNCHER.into(), "launcher".into()];
+                argv.push(spec.command_status_path.clone().into_os_string());
+                argv.extend(spec.command.iter().map(Into::into));
+                Ok(argv)
+            }),
+        )
+        .expect("backend"),
+    )
+}
+
+#[tokio::test]
+async fn command_status_is_reported_apart_from_the_launcher_status() {
+    let fx = Fixture::new();
+    let m = SandboxJobManager::open(
+        fx.config.clone(),
+        vec![status_recording_backend()],
+        HashMap::new(),
+        fx.signer.clone(),
+    )
+    .await
+    .expect("open manager");
+    for (name, argv, expected) in [
+        ("clean", &["true"][..], (Some(0), Some(0), None)),
+        (
+            "fails",
+            &["sh", "-c", "exit 7"][..],
+            (Some(1), Some(7), None),
+        ),
+        (
+            "signalled",
+            &["sh", "-c", "kill -TERM $$"][..],
+            (Some(1), None, Some(15)),
+        ),
+        // No record: the command's status is unknown, not success.
+        ("no-record", &["skip-record"][..], (Some(1), None, None)),
+    ] {
+        let created = m.create(TENANT, None, req(name, argv)).await.expect("create");
+        let job = wait_state(&m, &created.job.id, |j| j.state == SandboxJobState::Exited).await;
+        assert_eq!(
+            (job.exit_code, job.command_exit_code, job.command_signal),
+            expected,
+            "{name}"
+        );
+        // The status survives a ledger reload (it is part of the record).
+        let reloaded: SandboxJob =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(reloaded, job);
+    }
+    // Records written before the field existed still deserialize.
+    let mut legacy = serde_json::to_value(m.get(TENANT, "clean").unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("commandExitCode");
+    legacy.as_object_mut().unwrap().remove("commandSignal");
+    let legacy: SandboxJob = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        (legacy.command_exit_code, legacy.command_signal),
+        (None, None)
+    );
+}
+
 #[tokio::test]
 async fn destroy_kills_process_tree_and_is_idempotent() {
     let fx = Fixture::new();

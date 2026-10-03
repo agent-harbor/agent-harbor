@@ -301,9 +301,27 @@ async fn t_ah_rest_direct_launch() {
     ];
 
     // ---- 1. direct (in-process) CLI path ------------------------------------
-    let mut direct_args = vec!["agent", "sandbox", "--mode", "static", "--no-escape", "--"];
+    let direct_status_file = h.root.join("direct-command-status.json");
+    let direct_status_arg = direct_status_file.to_string_lossy().into_owned();
+    let mut direct_args = vec![
+        "agent",
+        "sandbox",
+        "--mode",
+        "static",
+        "--no-escape",
+        "--command-status-file",
+        direct_status_arg.as_str(),
+        "--",
+    ];
     direct_args.extend_from_slice(&probe_argv);
     let direct = h.run_ah(&direct_args, "stdin-line\n");
+    let direct_status: serde_json::Value = std::fs::read(&direct_status_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| h.fail("direct path wrote no --command-status-file record"));
+    if direct_status != serde_json::json!({ "exitCode": 3 }) {
+        h.fail(format!("direct command status: {direct_status}"));
+    }
 
     // ---- 2. CLI via the (auto-started) daemon -------------------------------
     let mut via_args = vec![
@@ -331,6 +349,14 @@ async fn t_ah_rest_direct_launch() {
     let id = body["id"].as_str().unwrap().to_string();
     let job = h.wait_terminal(&id, Duration::from_secs(120)).await;
     let rest = (job.exit_code.unwrap_or(-1), h.logs(&id, "stdout").await);
+    // The launcher keeps its 0/1 contract in `exitCode`; the command's own
+    // status is reported separately (spec § Exit codes).
+    if (job.command_exit_code, job.command_signal) != (Some(3), None) {
+        h.fail(format!(
+            "REST command status: expected (Some(3), None), got ({:?}, {:?})",
+            job.command_exit_code, job.command_signal
+        ));
+    }
 
     // ---- CLI-path ≡ REST-path ---------------------------------------------
     let expected = (
@@ -348,6 +374,35 @@ async fn t_ah_rest_direct_launch() {
     }
     let _ = host_marker.kill();
     let _ = host_marker.wait();
+
+    // A clean command is told apart from a failing one. (A signal death is
+    // covered at the manager level, ah-rest-server sandbox_jobs tests: the
+    // command runs as its PID namespace's init, which no signal from inside
+    // the sandbox can kill, so it cannot be provoked from the probe itself.)
+    for (name, argv, expected) in [
+        ("rest-clean", &["true"][..], (Some(0), Some(0), None)),
+        (
+            "rest-fails",
+            &["sh", "-c", "exit 7"][..],
+            (Some(1), Some(7), None),
+        ),
+    ] {
+        let mut r = job_request(name, argv);
+        r.working_directory = Some(h.root.join("work").to_string_lossy().into_owned());
+        let (status, body) = h.post_job(&r, None).await;
+        if status != 201 {
+            h.fail(format!("{name}: REST launch -> {status} {body}"));
+        }
+        let id = body["id"].as_str().unwrap().to_string();
+        let job = h.wait_terminal(&id, Duration::from_secs(120)).await;
+        let got = (job.exit_code, job.command_exit_code, job.command_signal);
+        if job.state != SandboxJobState::Exited || got != expected {
+            h.fail(format!(
+                "{name}: expected exited {expected:?}, got {:?} {got:?}",
+                job.state
+            ));
+        }
+    }
 
     // ---- REST lifecycle -------------------------------------------------------
     // Signed capability manifest, verified against the daemon's own key file.

@@ -425,6 +425,15 @@ pub struct SandboxJob {
     pub state: SandboxJobState,
     pub termination_reason: Option<SandboxTerminationReason>,
     pub exit_code: Option<i32>,
+    /// The job command's OWN exit code, when the substrate could observe it
+    /// (spec § Exit codes). `None` while running, when the command never
+    /// started, when it died by a signal (see `command_signal`), or when the
+    /// substrate cannot report it.
+    #[serde(default)]
+    pub command_exit_code: Option<i32>,
+    /// The signal that terminated the job command, when it died by one.
+    #[serde(default)]
+    pub command_signal: Option<i32>,
     pub error: Option<String>,
     pub labels: BTreeMap<String, String>,
     pub command: Vec<String>,

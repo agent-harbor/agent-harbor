@@ -130,7 +130,7 @@ pub fn exit_code_for_exec_failure(error: nix::errno::Errno) -> i32 {
 
 /// A one-line human description of how a child ended, for the error that
 /// [`ProcessManager::exec_as_pid1`] returns when the command did not succeed.
-fn describe_child_exit(status: std::process::ExitStatus) -> String {
+pub fn describe_child_exit(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(code), _) => format!("Child process exited with code {code}"),
