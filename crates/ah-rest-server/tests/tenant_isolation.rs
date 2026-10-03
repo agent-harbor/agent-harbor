@@ -5415,7 +5415,14 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
             .await
             .expect("record active executor SVID");
         gateways
-            .claim_authorized(DEFAULT_CELL_ID, executor_id, gateway_id, 300, serial)
+            .claim_authorized(
+                DEFAULT_CELL_ID,
+                executor_id,
+                org_id,
+                gateway_id,
+                300,
+                serial,
+            )
             .await
             .expect("claim authorized executor gateway");
     }

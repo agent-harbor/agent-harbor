@@ -335,14 +335,15 @@ let
       # role `ah_executor_gateway`, no parent role) that alone holds the
       # gateway control plane; the request role holds no privilege on
       # `executor_gateways`. The exact-legacy gateway predates it: its startup
-      # probe reads `executor_gateways.tenant_id`, a column the current
-      # genesis schema does not have (it carries `org_id`, which product
-      # migration 20260928000001 drops as well), so it cannot serve a current
-      # catalog under any login.
+      # probe reads `executor_gateways.tenant_id`, a column no current schema
+      # has (the relation's organization column is `org_id`: product
+      # migration 20260928000001 dropped the genesis one and 20261001000001
+      # re-added it as `text NOT NULL`, part of the lease key), so it cannot
+      # serve a current catalog under any login.
       database_login = {
         current_product_executor_gateway = "ah_executor_gateway";
         exact_legacy_gateway_compatible_with_current_catalog = false;
-        reason = "the exact-legacy gateway's startup probe reads executor_gateways.tenant_id, which the current genesis schema lacks (it has org_id, dropped by product migration 20260928000001), and that gateway predates the dedicated gateway login's control plane";
+        reason = "the exact-legacy gateway's startup probe reads executor_gateways.tenant_id, which no current schema has (the organization column is org_id, part of the lease key since product migration 20261001000001), and that gateway predates the dedicated gateway login's control plane";
       };
       startup_database_api = "Database::connect_existing_postgres";
       raw_historical_binary_exposed_as_bundle_entrypoint = false;

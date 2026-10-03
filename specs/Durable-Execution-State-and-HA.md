@@ -520,9 +520,14 @@ connection cannot belong to any single team owner:
    concurrency justifies it; the routing and schema never assume one
    partition per org.
 
-2. **Executor-connection ownership — sharded by `executor_id`.** An
-   **executor gateway** owns the QUIC connection for each executor it
-   holds, independent of which teams that executor serves. Gateway is a
+2. **Executor-connection ownership — sharded by `(executor_id, org_id)`.**
+   An **executor gateway** owns the QUIC connection for each executor it
+   holds, independent of which teams that executor serves. An executor id
+   alone does not name one executor: an attested id is the cloud instance
+   id, which is not unique across organizations, so the unit of ownership is
+   the executor id together with the organization its validated SVID
+   authorizes (see "Connection ownership is keyed by `(executor_id,
+org_id)`" below). Gateway is a
    _role_ (it may share the binary), but in **hosted production it runs as a
    separate deployment pool** from the HTTP/API replicas (Finding from
    review): long-lived QUIC gateways and stateless HTTP have different
@@ -582,7 +587,8 @@ owner-lease + actor model is a later, load-justified addition, not the launch
 posture.
 
 **Shard leases + fencing (both axes).** A durable `shards` row (team) and
-`executor_gateways` row (executor) each carry `owner_node`, a monotonic
+`executor_gateways` row (one organization's executor) each carry
+`owner_node`, a monotonic
 `epoch`, and a `lease_deadline` the owner renews by heartbeat. Replicas
 claim unowned/expired rows leaderlessly with `SELECT … FOR UPDATE SKIP
 LOCKED` (bumping `epoch`); on owner death a peer claims and runs reconcile
@@ -708,14 +714,22 @@ release), read-only `issued_svids` lookups of the serial a connection
 presents, `commands` claiming (SELECT, DELETE for retention, and UPDATE of the
 claim/result columns only — it never enqueues and cannot retarget a command),
 and `executor_features` writes stamped with the organization of the SVID it
-validated. `executor_gateways` is pure control plane: it carries no
-organization or team column, the request role holds no privilege on it, and
-the tenant binding of a connection is its `svid_serial`, whose
-`issued_svids.tenant` is the authority. Hosted placement and the executor
-inventory read the rows of their own organization through a SECURITY DEFINER
-presence resolver (`executor_gateway_presence()`), inside the requesting
-organization's signed transaction; `issued_svids` itself is forced
-row-level security keyed on `tenant`. The gateway's policies on the
+validated (replace and clear, plus UPDATE of `health`, `health_detail` and
+`updated_at` only, for a heartbeat's health diff). `executor_gateways` is
+control plane, keyed by `(cell_id, executor_id, org_id)`: `org_id` is the
+organization the connection's validated SVID authorizes, copied from
+`issued_svids.tenant` of the exact serial the gateway validated (never a
+`Hello` claim), and the gateway refuses to bind a lease to any other. It
+carries no team column. It takes the forced tenant floor keyed on `org_id`,
+but no request traffic is served from it: the request role holds no
+privilege on it, and the gateway reaches it through a constant-true policy
+scoped to its login, so every gateway statement names the organization
+itself. Hosted placement and the executor inventory read their own
+organization's leases through a SECURITY DEFINER presence resolver
+(`executor_gateway_presence()`), inside the requesting organization's signed
+transaction; it returns a lease only when its `org_id` is the signed
+organization and its bound `svid_serial` is an issuance of that organization.
+`issued_svids` itself is forced row-level security keyed on `tenant`. The gateway's policies on the
 forced-RLS relations it shares with tenant traffic are constant `true`, so the
 tenant predicate (whose signed-context verifier only the request, worker and
 maintenance roles may execute) is folded out of the gateway's plans. The
@@ -737,7 +751,8 @@ explicit and distinct steps, not "a peer adopts the connection":
 1. the owning gateway dies;
 2. the **executor detects connection loss**;
 3. it **reconnects and re-authenticates** to another gateway (load-balanced);
-4. **gateway ownership** of that `executor_id` is reassigned (lease claim);
+4. **gateway ownership** of that `(executor_id, org_id)` lease is reassigned
+   (lease claim);
 5. **expired command claims** are reclaimed by the new owner;
 6. **executor-side durable dedupe** prevents double execution on redelivery.
 
@@ -820,8 +835,11 @@ CREATE TABLE executor_gateways (        -- connection ownership (axis 2)
   cell_id TEXT NOT NULL,
   executor_id TEXT NOT NULL,
   owner_node TEXT REFERENCES server_nodes(node_id),
-  epoch INTEGER NOT NULL DEFAULT 0, lease_deadline TIMESTAMPTZ NOT NULL,
-  PRIMARY KEY (cell_id, executor_id)
+  epoch INTEGER NOT NULL DEFAULT 0,     -- meaningful ONLY for this (cell_id, executor_id, org_id)
+  lease_deadline TIMESTAMPTZ NOT NULL,
+  svid_serial TEXT,                     -- the exact issued SVID the live connection presented
+  org_id TEXT NOT NULL,                 -- issued_svids.tenant of that SVID (never a Hello claim)
+  PRIMARY KEY (cell_id, executor_id, org_id)
 );
 CREATE TABLE shard_retirements (        -- durable RetireShard tombstones (offline-safe fencing, see split/merge)
   cell_id TEXT NOT NULL,
@@ -954,16 +972,19 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   dead-lettered as a poison command. The requeue is bounded by the attempt
   limit (`DEFAULT_MAX_ATTEMPTS`) and the command's TTL, like any other
   retryable failure.
-- **Connection ownership is still keyed by `executor_id` alone.** The
-  `executor_gateways` lease has one row per `(cell_id, executor_id)`. When a
-  second organization's executor under the same id connects to the **same**
-  gateway, its claim re-takes the row at a higher epoch and the first
-  connection's next renewal is fenced out, which closes it; on **another**
-  gateway, the second claim is refused until the first lease lapses. So two
-  organizations' same-id executors cannot yet stay connected at once. Keying
-  the lease by organization changes a pure control-plane relation and needs an
-  owner decision; see
-  [the ownership-lease issue](../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md).
+- **Connection ownership is keyed by `(executor_id, org_id)`.** The
+  `executor_gateways` lease has one row per `(cell_id, executor_id, org_id)`,
+  `org_id` being the organization the connection's validated SVID authorizes
+  (owner decision, 2026-10-01). Two organizations' executors under one id
+  each hold their own lease and epoch, on one gateway or on two: one's claim,
+  renewal, same-node re-claim, release or expiry never fences or frees the
+  other's, and each stays connected. The gateway's in-process structures
+  follow the same key: its fleet registry (heartbeat counters and the HTTP
+  CONNECT relay, which refuses an executor id that names more than one
+  organization's connected executor), the session routes it drops when a
+  connection ends (that organization's routes, and routes bound to no
+  organization), and the reconciler's lease liveness, which reads only the
+  presence of the lease's own organization in a multi-tenant deployment.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
 - **Cancellation vs delivery.** Cancel is a state transition that races

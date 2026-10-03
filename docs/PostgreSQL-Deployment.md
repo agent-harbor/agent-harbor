@@ -94,10 +94,12 @@ with NOINHERIT and no parent role at all: unlike the delivery login it does not
 inherit `ah_worker`, whose cross-organization authority spans sessions, tasks,
 channel secrets and tenant data keys. It holds exactly the gateway's control
 plane — `server_nodes` (SELECT/INSERT/UPDATE), `executor_gateways`
-(SELECT/INSERT/UPDATE, a relation the request role cannot touch at all),
-read-only by-serial `issued_svids` lookups, `commands` SELECT/DELETE plus UPDATE
-of the claim and result columns only, and `executor_features`
-SELECT/INSERT/DELETE; on the relations under row-level security it reads and
+(SELECT/INSERT/UPDATE: its ownership leases, one per executor id and
+organization, a relation the request role cannot touch at all), read-only
+by-serial `issued_svids` lookups, `commands` SELECT/DELETE plus UPDATE of the
+claim and result columns only, and `executor_features` SELECT/INSERT/DELETE
+plus UPDATE of the `health`, `health_detail` and `updated_at` columns only;
+on the relations under row-level security it reads and
 writes through constant `true` policies scoped to it. The gateway refuses to
 start on any other login (its startup probe checks every one of these
 privileges), and the hosted REST server refuses to start when the login or its

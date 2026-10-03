@@ -1380,6 +1380,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         db.pool().clone(),
                         deployment_id,
                         presence,
+                        state.config.deployment_mode,
                         Duration::from_secs(interval_secs.max(1)),
                         Some(db_budget.clone()),
                     )
@@ -1577,6 +1578,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                             ah_local_db::DEFAULT_CELL_ID.to_string(),
                             node_id,
                             deployment_id,
+                            state.config.deployment_mode,
                             presence,
                             orchestrators,
                             lease_ttl_secs,

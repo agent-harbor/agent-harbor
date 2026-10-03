@@ -854,21 +854,29 @@ impl StaticExecutorRouter {
         );
     }
 
-    /// SC22 D1: drop every route whose `executor_id` matches
-    /// `executor_id`. Invoked by the fleet QUIC accept loop after an
-    /// executor's enrollment connection tears down (Goodbye or
-    /// `accept_bi` failure) so a session_id that was last routed to
-    /// the now-gone executor doesn't keep pointing at a stale
-    /// `ExecutorPullClient` handle. Returns the count of routes
-    /// removed for log/metrics purposes.
+    /// SC22 D1: drop every route to `org_id`'s executor `executor_id`.
+    /// Invoked by the fleet QUIC accept loop after an executor's
+    /// enrollment connection tears down (Goodbye or `accept_bi` failure)
+    /// so a session_id that was last routed to the now-gone executor
+    /// doesn't keep pointing at a stale `ExecutorPullClient` handle.
+    /// Returns the count of routes removed for log/metrics purposes.
     ///
-    /// Server-resident routes (`set_local_route`) are left alone —
+    /// `org_id` is the organization the closed connection's SVID
+    /// authorized. An executor id is not unique across organizations, so a
+    /// route bound to another organization stays: that organization's
+    /// executor under the same id may still be connected. A route bound to
+    /// no organization (a single-user or development route) under the id
+    /// goes too, since it cannot prove it belongs to a connection that is
+    /// still up; dropping a route only makes the next dispatch resolve it
+    /// afresh. Server-resident routes (`set_local_route`) are left alone —
     /// they have no executor binding.
-    pub async fn forget_routes_for_executor(&self, executor_id: &str) -> usize {
+    pub async fn forget_routes_for_executor(&self, executor_id: &str, org_id: &str) -> usize {
         let mut routes = self.routes.write().await;
         let mut victims: Vec<String> = Vec::new();
         for (session_id, entry) in routes.iter() {
-            if entry.executor_id.as_deref() == Some(executor_id) {
+            if entry.executor_id.as_deref() == Some(executor_id)
+                && entry.org_id.as_deref().is_none_or(|route_org| route_org == org_id)
+            {
                 victims.push(session_id.clone());
             }
         }
@@ -1446,7 +1454,7 @@ mod tests {
         router.set_executor_route("sess-c", "other-exec", stub.clone()).await;
         router.set_local_route("sess-local").await;
 
-        let removed = router.forget_routes_for_executor("doomed-exec").await;
+        let removed = router.forget_routes_for_executor("doomed-exec", "org").await;
         assert_eq!(removed, 2, "should report two doomed routes removed");
 
         // Routes for the doomed executor are gone.
@@ -1467,8 +1475,60 @@ mod tests {
         }
 
         // A second call is a no-op (idempotent).
-        let removed_again = router.forget_routes_for_executor("doomed-exec").await;
+        let removed_again = router.forget_routes_for_executor("doomed-exec", "org").await;
         assert_eq!(removed_again, 0);
+    }
+
+    /// Hosted-Tenant-Isolation Batch 11d: two organizations' executors under
+    /// one id hold their own session routes. When org B's connection closes,
+    /// only org B's routes (and a route bound to no organization) under the
+    /// id are dropped; org A's route keeps resolving to its executor.
+    #[tokio::test]
+    async fn forget_routes_for_executor_keeps_another_orgs_routes_under_the_same_id() {
+        let router = StaticExecutorRouter::new();
+        let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "ignored".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+        router
+            .set_executor_route_with_tenant("sess-a", "i-shared", "org-a", stub.clone())
+            .await;
+        router
+            .set_executor_route_with_tenant("sess-b", "i-shared", "org-b", stub.clone())
+            .await;
+        router.set_executor_route("sess-unbound", "i-shared", stub.clone()).await;
+
+        let removed = router.forget_routes_for_executor("i-shared", "org-b").await;
+        let routed = |route: Option<ExecutorRoute>| match route {
+            Some(ExecutorRoute::Executor { executor_id, .. }) => Some(executor_id),
+            _ => None,
+        };
+        assert_eq!(
+            (
+                removed,
+                routed(router.route_session("sess-a").await),
+                routed(router.route_session("sess-b").await),
+                routed(router.route_session("sess-unbound").await),
+                router.route_tenant_id("sess-a").await,
+            ),
+            (
+                2,
+                Some("i-shared".to_string()),
+                None,
+                None,
+                Some("org-a".to_string())
+            ),
+            "org B's disconnect must leave org A's route under the shared id"
+        );
     }
 
     #[tokio::test]

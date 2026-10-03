@@ -137,7 +137,10 @@ pub use scheduled_tasks::{
 };
 
 /// Executor capability advertisement persistence (M8.d).
-pub use executor_features::{ExecutorFeaturesStore, HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY};
+pub use executor_features::{
+    ExecutorFeaturesStore, HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
+    HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS,
+};
 
 /// Durable instance-lease store (Durable-Execution-State-and-HA M1): the
 /// write-ahead lease layer (I1/I2/I3) plus the shared `lease_id` +
@@ -322,8 +325,8 @@ pub use crash_recovery::{
 
 /// Executor-gateway ownership coordinator (Durable-Execution-State-and-HA M5
 /// §4, axis 2): leaderless claim + DB-time lease over the `executor_gateways`
-/// table — a gateway owns the QUIC connection for each executor, sharded by
-/// `executor_id` and independent of the teams it serves.
+/// table — a gateway owns the QUIC connection for each executor, one lease per
+/// `(cell_id, executor_id, org_id)` and independent of the teams it serves.
 pub use executor_gateways::{
     ExecutorGateway, ExecutorGatewayStore, GatewayClaim, GatewayError, GatewayResult,
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,

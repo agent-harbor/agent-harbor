@@ -111,6 +111,15 @@ use crate::{Error, Result};
 /// ([`crate::hosted_executor_gateway_role`]) and nothing else.
 pub const HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY: &str = "ah_gateway_inventory";
 
+/// The `executor_features` columns the hosted executor-gateway login may
+/// update in place, sorted: [`ExecutorFeaturesStore::apply_health_diff_of_org`]
+/// (a heartbeat's health diff, Executor-Enrollment M8.e) writes only these.
+/// The inventory's identity, organization, version, attributes and scope
+/// change only through a full replace. `ah-migrate` grants exactly these as a
+/// column-level UPDATE and the hosted boot posture check asserts it.
+pub const HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS: [&str; 3] =
+    ["health", "health_detail", "updated_at"];
+
 /// The predicate selecting one executor's rows stamped with one organization,
 /// and its legacy unstamped rows. It binds the executor id, then the
 /// organization. The organization comparison is textual: `org_id` is UUID on

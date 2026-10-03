@@ -362,23 +362,22 @@ async fn test_team_owned_tables_have_nullable_team_id() {
         );
     }
 
-    // `executor_gateways` is pure control plane (Durable-Execution-State-and-HA.md
-    // §4): connection ownership keyed by `executor_id` alone. OT1 once gave it a
-    // team scope beside its denormalized org; both were dropped, because an
-    // executor's team scope lives on its enrollment record (`issued_svids`) and
-    // in `executor_team_authorizations` (Organizations-and-Teams.md
-    // "Executors"), and its organization is its bound SVID's `tenant`.
+    // `executor_gateways` is connection ownership (Durable-Execution-State-and-HA.md
+    // §4), one lease per executor id AND organization: an attested executor id
+    // is not unique across organizations, so `org_id` (the tenant of the SVID
+    // the connection presented) is part of its key. OT1 once gave it a team
+    // scope too; that stays dropped, because an executor's team scope lives on
+    // its enrollment record (`issued_svids`) and in
+    // `executor_team_authorizations` (Organizations-and-Teams.md "Executors").
     let gateway_columns = columns(pool, "executor_gateways").await;
     assert!(
-        !gateway_columns.is_empty(),
-        "expected executor_gateways to exist in the store"
+        gateway_columns.contains(&"org_id".to_string()),
+        "executor_gateways must key its lease by organization: {gateway_columns:?}"
     );
-    for tenant_hint in ["org_id", "team_id"] {
-        assert!(
-            !gateway_columns.contains(&tenant_hint.to_string()),
-            "executor_gateways must carry no {tenant_hint}: {gateway_columns:?}"
-        );
-    }
+    assert!(
+        !gateway_columns.contains(&"team_id".to_string()),
+        "executor_gateways must carry no team_id: {gateway_columns:?}"
+    );
 
     db.close().await;
 }

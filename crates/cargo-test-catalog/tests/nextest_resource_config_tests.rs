@@ -85,6 +85,7 @@ const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
     "package(ah-admin-api) & binary(hosted_portal_pg)",
+    "package(ah-cli) & binary(executor_gateway_org_lease)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-migrate) & binary(migration_pg)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
@@ -126,6 +127,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-admin-api",
         cargo_target_args: &["--test", "hosted_portal_pg"],
         nextest_target: "ah-admin-api::hosted_portal_pg",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-cli/tests/executor_gateway_org_lease.rs",
+        package: "ah-cli",
+        cargo_target_args: &["--test", "executor_gateway_org_lease"],
+        nextest_target: "ah-cli::executor_gateway_org_lease",
     },
     PgcryptoMutationTarget {
         source: "crates/ah-m16-redteam-check/tests/m16_redteam.rs",

@@ -89,12 +89,13 @@ fn build_reconciler(
     orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
     presence: Arc<ExecutorPresenceRegistry>,
     deployment_id: &str,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
     salvage_window: Duration,
 ) -> Reconciler {
     let reattach = presence.cfg().reattach_window;
     let config =
         ReconcileConfig::new(deployment_id, reattach).with_salvage_window(salvage_window, reattach);
-    let liveness = PresenceLiveness::new(presence) as Arc<dyn SessionLiveness>;
+    let liveness = PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
     Reconciler::new(pool, orchestrators, liveness, config)
 }
 
@@ -112,6 +113,7 @@ pub async fn crash_recovery_pass(
     cell_id: &str,
     node_id: &str,
     deployment_id: &str,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
     presence: Arc<ExecutorPresenceRegistry>,
     orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
     lease_ttl_secs: i64,
@@ -188,6 +190,7 @@ pub async fn crash_recovery_pass(
         orchestrators,
         presence,
         deployment_id,
+        deployment_mode,
         salvage_window,
     );
     let rr = recon.reconcile_once().await;
@@ -253,6 +256,7 @@ pub fn spawn_crash_recovery_loop(
     cell_id: String,
     node_id: String,
     deployment_id: String,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
     presence: Arc<ExecutorPresenceRegistry>,
     orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
     lease_ttl_secs: i64,
@@ -269,6 +273,7 @@ pub fn spawn_crash_recovery_loop(
                 &cell_id,
                 &node_id,
                 &deployment_id,
+                deployment_mode,
                 presence.clone(),
                 orchestrators.clone(),
                 lease_ttl_secs,

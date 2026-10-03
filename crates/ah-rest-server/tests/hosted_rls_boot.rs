@@ -1679,6 +1679,7 @@ async fn hosted_server_refuses_drifted_executor_features_relation() {
     )
     .expect("quote the hosted delivery worker role");
     let gateway_policy = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY;
+    let health_columns = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS.join(", ");
     let table = "public.executor_features";
     let org_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
     let exact_tenant_policy = format!(
@@ -1727,11 +1728,26 @@ async fn hosted_server_refuses_drifted_executor_features_relation() {
         ),
         (
             format!("GRANT UPDATE ON TABLE {table} TO {gateway}"),
-            format!("REVOKE UPDATE ON TABLE {table} FROM {gateway}"),
+            // A table-level REVOKE also revokes the gateway's converged
+            // column-level UPDATE of the health columns; restore it.
+            format!(
+                "REVOKE UPDATE ON TABLE {table} FROM {gateway}; \
+                 GRANT UPDATE ({health_columns}) ON TABLE {table} TO {gateway}"
+            ),
         ),
         (
             format!("REVOKE DELETE ON TABLE {table} FROM {gateway}"),
             format!("GRANT DELETE ON TABLE {table} TO {gateway}"),
+        ),
+        // Executor-Enrollment M8.e: the gateway updates the health columns
+        // only, and needs all three.
+        (
+            format!("REVOKE UPDATE (health) ON TABLE {table} FROM {gateway}"),
+            format!("GRANT UPDATE (health) ON TABLE {table} TO {gateway}"),
+        ),
+        (
+            format!("GRANT UPDATE (attributes) ON TABLE {table} TO {gateway}"),
+            format!("REVOKE UPDATE (attributes) ON TABLE {table} FROM {gateway}"),
         ),
         (
             format!("GRANT SELECT, INSERT, DELETE ON TABLE {table} TO {delivery}"),
@@ -1868,6 +1884,7 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
         ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
     );
     let tenant_predicate = format!("tenant = {}.current_org_id()", names.sec_schema);
+    let lease_predicate = format!("org_id::text = {}.current_org_id()", names.sec_schema);
     // (label that must appear in the refusal, drift, exact revert)
     let drifts = [
         (
@@ -1904,6 +1921,21 @@ async fn hosted_server_refuses_drifted_executor_gateway_control_plane() {
             "relation `executor_gateways`",
             "ALTER TABLE public.executor_gateways NO FORCE ROW LEVEL SECURITY".to_string(),
             "ALTER TABLE public.executor_gateways FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        // Batch 11d: the ownership lease carries the forced tenant floor on
+        // its organization and maintenance's gated read.
+        (
+            "relation `executor_gateways`",
+            "DROP POLICY ah_tenant_isolation ON public.executor_gateways".to_string(),
+            format!(
+                "CREATE POLICY ah_tenant_isolation ON public.executor_gateways \
+                   USING ({lease_predicate}) WITH CHECK ({lease_predicate})"
+            ),
+        ),
+        (
+            "relation `executor_gateways`",
+            format!("REVOKE SELECT ON TABLE public.executor_gateways FROM {maintenance}"),
+            format!("GRANT SELECT ON TABLE public.executor_gateways TO {maintenance}"),
         ),
         (
             "relation `executor_gateways`",

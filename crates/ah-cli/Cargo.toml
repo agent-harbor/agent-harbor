@@ -550,6 +550,11 @@ ah-m15-substrate = { workspace = true }
 # AR M0: validate the emitted Authoritative-Requirements.md / feature `:origin:`
 # provenance against the Manager-side reader built in MDM M0.
 ah-manager-agent = { workspace = true }
+# Hosted-Tenant-Isolation Batch 11d: `executor_gateway_org_lease` drives the
+# access point's executor connection handler against a hosted catalog that
+# `ah-migrate` converges, through the platform's restricted-login fixtures.
+ah-migrate = { path = "../ah-migrate" }
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
 # SSH-Remote-Sessions M4 e2e: the local sshd loopback fixture
 # (`ah_remote_exec::test_support::LocalSshd`) and the deployable daemon binary
 # (`ah-remote-session-daemon`, located in target/ at test time).

@@ -6,11 +6,11 @@
 //!
 //! An executor serves multiple teams, so its single long-lived QUIC connection
 //! cannot belong to any one team owner. Instead, an **executor gateway** owns
-//! the connection for each executor it holds, **sharded by `executor_id`** and
-//! independent of which teams that executor serves (the team may be invisible at
-//! the QUIC handshake). The [`ExecutorGatewayStore`] is the leaderless
-//! ownership coordinator over the `executor_gateways` table, mirroring the
-//! axis-1 [`crate::shards::ShardStore`]:
+//! the connection for each executor it holds, independent of which teams that
+//! executor serves (the team may be invisible at the QUIC handshake). The
+//! [`ExecutorGatewayStore`] is the leaderless ownership coordinator over the
+//! `executor_gateways` table, mirroring the axis-1
+//! [`crate::shards::ShardStore`]:
 //!
 //! - **Leaderless claim.** A peer claims an unowned/expired row with a single
 //!   atomic conditional `UPDATE` whose `WHERE` carries the claimability
@@ -25,23 +25,44 @@
 //! - **Failover is reconnect + reassignment, never connection adoption.** A
 //!   live QUIC connection terminates at one server instance and cannot be handed
 //!   to a peer. On owner death the executor reconnects to another gateway, which
-//!   claims the `executor_id` row (this store) and then reclaims that executor's
+//!   claims its lease row (this store) and then reclaims that executor's
 //!   in-flight command claims (see [`crate::commands`]).
 //!
 //! Ownership is committed only after certificate and `Hello` validation, but
 //! before `HelloAck` publishes the connection as usable. This prevents two
 //! gateways from acknowledging the same executor concurrently.
 //!
-//! ## Pure control plane
+//! ## The lease key: `(cell_id, executor_id, org_id)`
 //!
-//! A row carries no organization or team (Durable-Execution-State-and-HA.md
-//! §4 DDL): its tenant binding is `svid_serial`, the exact issued SVID the
-//! connection presented, whose `issued_svids.tenant` is the authority. On the
-//! hosted backend the relation belongs to the dedicated executor-gateway login
-//! ([`hosted_executor_gateway_role`]); the request role holds no privilege on
-//! it and reads its own organization's rows only through the SECURITY DEFINER
-//! presence resolver [`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`] (see
-//! [`ExecutorGatewayStore::list_active_for_team_on`]).
+//! An executor id alone does not name one executor. An attested executor id is
+//! the cloud instance id, which is not unique across organizations, and an
+//! instance re-enrolled into another organization keeps it. So a lease is one
+//! row per cell, executor id **and** organization
+//! (`20261001000001_executor_gateways_org_lease`): two organizations' executors
+//! under one id each hold their own lease and epoch, on one gateway or on two,
+//! and one's claim, renewal, release or expiry never fences or frees the
+//! other's. Every statement of this store names the whole key
+//! ([`LEASE_KEY`]).
+//!
+//! `org_id` is the organization the connection's validated SVID authorizes,
+//! never a cleartext `Hello` claim: on the hosted backend it is
+//! `issued_svids.tenant` of the exact serial the gateway validated at the mTLS
+//! handshake, and [`ExecutorGatewayStore::claim_authorized`] refuses to bind a
+//! lease to any other organization. On SQLite (the workstation access point)
+//! it is the local fleet's tenant.
+//!
+//! ## Control plane
+//!
+//! On the hosted backend the relation belongs to the dedicated executor-gateway
+//! login ([`hosted_executor_gateway_role`]). It carries the forced tenant floor
+//! keyed on `org_id`, but no request traffic is served from it: the request
+//! role holds no privilege on it and reads its own organization's rows only
+//! through the SECURITY DEFINER presence resolver
+//! [`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`] (see
+//! [`ExecutorGatewayStore::list_active_for_team_on`]). The gateway, which
+//! cannot sign an organization context, reaches it through one constant-true
+//! policy scoped to its login, so every gateway statement names the
+//! organization itself.
 
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
@@ -85,8 +106,9 @@ pub fn hosted_executor_gateway_role(platform_worker_role: &str) -> crate::Result
 }
 
 /// The hosted gateway's policy on `executor_gateways`: `ALL`, scoped to the
-/// gateway login, `USING (true) WITH CHECK (true)`. The relation carries no
-/// tenant column; connection ownership is keyed by `executor_id` alone.
+/// gateway login, `USING (true) WITH CHECK (true)`. The gateway serves every
+/// organization and cannot sign an organization context, so the organization
+/// is part of every one of its statements instead ([`LEASE_KEY`]).
 pub const HOSTED_EXECUTOR_GATEWAY_POLICY: &str = "ah_executor_gateway";
 
 /// The SELECT-only policy on `executor_gateways` through which the owner of
@@ -124,16 +146,16 @@ pub const HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS: [&str; 8] = [
 /// Name of the hosted presence resolver: a SECURITY DEFINER function in
 /// `public`, owned by the platform schema-owner role, with a pinned
 /// `search_path` and EXECUTE granted only to the request role. It returns the
-/// `executor_gateways` rows bound to an issued SVID of the calling
-/// transaction's signed organization, and nothing without a signed
-/// organization. `ah-migrate` converges it and the real-hosted boot check in
-/// ah-rest-server refuses startup when its hardening drifts.
+/// calling transaction's signed organization's own `executor_gateways` leases,
+/// each bound to an issued SVID of that organization, and nothing without a
+/// signed organization. `ah-migrate` converges it and the real-hosted boot
+/// check in ah-rest-server refuses startup when its hardening drifts.
 pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION: &str = "executor_gateway_presence";
 
 /// The presence resolver's result type as `pg_get_function_result` prints it:
-/// the connection-ownership columns only.
+/// the connection-ownership columns, the lease's organization included.
 pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT: &str = "TABLE(cell_id text, executor_id text, \
-     owner_node text, epoch integer, lease_deadline text, svid_serial text)";
+     org_id text, owner_node text, epoch integer, lease_deadline text, svid_serial text)";
 
 /// The presence resolver's pinned `search_path` (`pg_catalog` first, so no
 /// object in `public` can shadow a built-in operator or function in its body).
@@ -142,28 +164,36 @@ pub const HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH: &str = "pg_catalog, publ
 /// The presence resolver's exact SQL body, for the platform security schema
 /// `security_schema` (an already-quoted identifier).
 ///
-/// A gateway row is returned only when its `svid_serial` names an
-/// `issued_svids` row for the row's own `executor_id` whose `tenant` is the
-/// signed organization. The organization predicate is explicit and is the
-/// boundary, not a convenience: the resolver runs as the schema-owner role,
-/// which the platform makes a member of the maintenance role, so the gated
-/// `ah_maintenance_read` policy on `issued_svids` applies to it and would
-/// otherwise open every organization's SVIDs to a caller that sets the
-/// `ah.maintenance` setting. Without a signed organization
-/// `current_org_id()` is NULL and nothing matches. Liveness, revocation,
-/// expiry and the team predicate are the caller's (see
-/// [`ExecutorGatewayStore::list_active_for_team_on`]), in the same signed
-/// transaction.
+/// A lease row is returned only when it is the signed organization's own
+/// (`gateway.org_id`) **and** its `svid_serial` names an `issued_svids` row
+/// for the row's own `executor_id` and organization. Both organization
+/// predicates are the boundary, not a convenience:
+///
+/// * the resolver runs as the schema-owner role, which the platform makes a
+///   member of the maintenance role and which reads the relation through its
+///   own constant-true SELECT policy, so row security narrows nothing here;
+/// * one executor id holds one lease per organization, so the SVID predicate
+///   alone would also return a lease of another organization whose bound
+///   serial happened to be the caller's (the gateway login, whose policy is
+///   organization-agnostic, is the only writer, and
+///   [`ExecutorGatewayStore::claim_authorized`] refuses that binding; the
+///   resolver does not rely on it).
+///
+/// Without a signed organization `current_org_id()` is NULL and nothing
+/// matches. Liveness, revocation, expiry and the team predicate are the
+/// caller's (see [`ExecutorGatewayStore::list_active_for_team_on`]), in the
+/// same signed transaction.
 pub fn hosted_executor_gateway_presence_body(security_schema: &str) -> String {
     format!(
         "
-    SELECT gateway.cell_id, gateway.executor_id, gateway.owner_node, gateway.epoch,
-           gateway.lease_deadline, gateway.svid_serial
+    SELECT gateway.cell_id, gateway.executor_id, gateway.org_id, gateway.owner_node,
+           gateway.epoch, gateway.lease_deadline, gateway.svid_serial
     FROM public.executor_gateways AS gateway
     JOIN public.issued_svids AS svid
       ON svid.serial_hex = gateway.svid_serial
      AND svid.vm_id = gateway.executor_id
-    WHERE svid.tenant = {security_schema}.current_org_id()
+     AND svid.tenant = gateway.org_id
+    WHERE gateway.org_id = {security_schema}.current_org_id()
 "
     )
 }
@@ -173,8 +203,10 @@ pub fn hosted_executor_gateway_presence_body(security_schema: &str) -> String {
 /// ownership, the presented SVID's by-serial lookup, command claiming,
 /// dispatch bookkeeping and retention, and the capability inventory it
 /// replaces on `Hello` and clears on disconnect. `commands` UPDATE is
-/// column-scoped ([`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`]) and checked
-/// separately.
+/// column-scoped ([`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`]), and so is the
+/// inventory's health update
+/// ([`crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`]); both are
+/// checked separately.
 const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 12] = [
     ("server_nodes", "SELECT"),
     ("server_nodes", "INSERT"),
@@ -196,9 +228,10 @@ const EXECUTOR_GATEWAY_TABLE_PRIVILEGES: [(&str, &str); 12] = [
 /// It fails fast, before the gateway accepts a connection, when the login
 /// cannot run the gateway: every relation the gateway reads must exist in its
 /// current shape and be readable, and the login must hold every privilege the
-/// gateway later exercises ([`EXECUTOR_GATEWAY_TABLE_PRIVILEGES`] and UPDATE of
-/// each [`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] column). On a converged
-/// hosted catalog only the dedicated gateway login
+/// gateway later exercises ([`EXECUTOR_GATEWAY_TABLE_PRIVILEGES`], UPDATE of
+/// each [`HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS`] column and of each
+/// [`crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`] column). On a
+/// converged hosted catalog only the dedicated gateway login
 /// ([`hosted_executor_gateway_role`]) passes: the request role holds nothing on
 /// `server_nodes` or `executor_gateways`, and the session delivery worker and
 /// the platform worker hold nothing on the gateway's relations.
@@ -212,7 +245,7 @@ pub async fn verify_executor_gateway_database(database: &Database) -> crate::Res
     let pool = database.pool();
     for statement in [
         "SELECT node_id FROM server_nodes WHERE 1 = 0",
-        "SELECT executor_id, svid_serial FROM executor_gateways WHERE 1 = 0",
+        "SELECT executor_id, org_id, svid_serial FROM executor_gateways WHERE 1 = 0",
         "SELECT serial_hex, tenant, revoked_at FROM issued_svids WHERE 1 = 0",
         "SELECT command_id, org_id, state FROM commands WHERE 1 = 0",
         "SELECT executor_id, org_id FROM executor_features WHERE 1 = 0",
@@ -242,20 +275,28 @@ pub async fn verify_executor_gateway_database(database: &Database) -> crate::Res
             missing.push(format!("{privilege} on {relation}"));
         }
     }
-    for column in HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS {
-        let held: bool =
-            sqlx::query_scalar("SELECT has_column_privilege('commands', $1, 'UPDATE')")
-                .bind(column)
-                .fetch_one(pool)
-                .await
-                .map_err(|error| {
-                    crate::Error::generic(format!(
-                        "inspect the executor gateway's UPDATE privilege on commands.{column}: \
-                         {error}"
-                    ))
-                })?;
+    let column_updates = HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS
+        .iter()
+        .map(|column| ("commands", *column))
+        .chain(
+            crate::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS
+                .iter()
+                .map(|column| ("executor_features", *column)),
+        );
+    for (relation, column) in column_updates {
+        let held: bool = sqlx::query_scalar("SELECT has_column_privilege($1, $2, 'UPDATE')")
+            .bind(relation)
+            .bind(column)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| {
+                crate::Error::generic(format!(
+                    "inspect the executor gateway's UPDATE privilege on {relation}.{column}: \
+                     {error}"
+                ))
+            })?;
         if !held {
-            missing.push(format!("UPDATE on commands.{column}"));
+            missing.push(format!("UPDATE on {relation}.{column}"));
         }
     }
     if !missing.is_empty() {
@@ -269,17 +310,20 @@ pub async fn verify_executor_gateway_database(database: &Database) -> crate::Res
     Ok(())
 }
 
-/// A `executor_gateways` row.
+/// A `executor_gateways` row: one organization's lease on one executor id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutorGateway {
     pub cell_id: String,
     pub executor_id: String,
+    /// The organization whose executor this lease is for: the tenant of the
+    /// issued SVID the connection presented (on SQLite, the local fleet's
+    /// tenant). Part of the lease key.
+    pub org_id: String,
     pub owner_node: Option<String>,
     pub epoch: i64,
     pub lease_deadline: Option<String>,
-    /// Exact issued-SVID serial on the current connection: the row's tenant
-    /// binding. The organization it authorizes is that serial's
-    /// `issued_svids.tenant`.
+    /// Exact issued-SVID serial on the current connection. On the hosted
+    /// backend its `issued_svids.tenant` is [`Self::org_id`].
     pub svid_serial: Option<String>,
 }
 
@@ -290,6 +334,13 @@ pub enum GatewayError {
     Db(#[from] sqlx::Error),
     #[error("no executor_gateways row for executor {0:?}")]
     NotFound(String),
+    /// [`ExecutorGatewayStore::claim_authorized`] was asked to bind a lease to
+    /// an organization (or executor) the presented SVID does not authorize.
+    #[error(
+        "SVID serial {serial:?} is not an issuance of executor {executor_id:?} for the \
+         lease's organization"
+    )]
+    SvidNotForLease { serial: String, executor_id: String },
 }
 
 /// Result alias.
@@ -307,6 +358,12 @@ pub struct GatewayClaim {
     pub owner_node: Option<String>,
 }
 
+/// The lease key every statement of [`ExecutorGatewayStore`] names: the cell,
+/// the executor id and the organization, bound in that order. A predicate on
+/// the executor id alone would claim, renew, release or read another
+/// organization's lease under the same id.
+const LEASE_KEY: &str = "cell_id = ? AND executor_id = ? AND org_id = ?";
+
 /// Leaderless executor-gateway ownership coordinator over the
 /// `executor_gateways` table.
 pub struct ExecutorGatewayStore<'a> {
@@ -318,34 +375,42 @@ impl<'a> ExecutorGatewayStore<'a> {
         Self { pool }
     }
 
-    /// Ensure a row exists for `(cell_id, executor_id)`, unowned and at epoch 0.
-    /// Idempotent; never resets an existing row.
-    pub async fn ensure(&self, cell_id: &str, executor_id: &str) -> GatewayResult<()> {
+    /// Ensure a lease row exists for `(cell_id, executor_id, org_id)`, unowned
+    /// and at epoch 0. Idempotent; never resets an existing row.
+    pub async fn ensure(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        org_id: &str,
+    ) -> GatewayResult<()> {
         let now = db_now(self.pool).await?;
         let sql = portable(
             self.pool,
             r#"
-            INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch, lease_deadline)
-            VALUES (?, ?, NULL, 0, ?)
-            ON CONFLICT(executor_id) DO NOTHING
+            INSERT INTO executor_gateways
+                (cell_id, executor_id, org_id, owner_node, epoch, lease_deadline)
+            VALUES (?, ?, ?, NULL, 0, ?)
+            ON CONFLICT (cell_id, executor_id, org_id) DO NOTHING
             "#,
         )
         .await?;
         sqlx::query(&sql)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .bind(&now)
             .execute(self.pool)
             .await?;
         Ok(())
     }
 
-    /// **Leaderless claim (§4).** Claim the gateway entry for `executor_id` for
+    /// **Leaderless claim (§4).** Claim `org_id`'s lease on `executor_id` for
     /// `node_id` if it is unowned, already owned by this node, or its lease has
     /// expired in **database time**. A win bumps `epoch`, sets
     /// `owner_node = node_id`, and renews `lease_deadline = db_now + ttl`. Ensures
     /// the row first so a never-before-seen executor is claimable on first
-    /// connect.
+    /// connect. Another organization's lease under the same executor id is a
+    /// different row: this claim never takes, bumps or fences it.
     ///
     /// The claim is a single atomic conditional `UPDATE`: on PostgreSQL the row
     /// write-lock makes the loser skip; on SQLite the single-writer
@@ -356,12 +421,26 @@ impl<'a> ExecutorGatewayStore<'a> {
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
         node_id: &str,
         ttl_secs: i64,
     ) -> GatewayResult<GatewayClaim> {
-        self.ensure(cell_id, executor_id).await?;
+        self.ensure(cell_id, executor_id, org_id).await?;
         let now = db_now(self.pool).await?;
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
+        let update_sql = format!(
+            r#"
+            UPDATE executor_gateways
+               SET owner_node = ?,
+                   epoch = epoch + 1,
+                   lease_deadline = ?
+             WHERE {LEASE_KEY}
+               AND ( owner_node IS NULL
+                     OR owner_node = ?
+                     OR lease_deadline IS NULL
+                     OR lease_deadline < ? )
+            "#
+        );
 
         // Fix #7: report the epoch/owner produced by THIS claim, not a separate
         // `get()`. On PostgreSQL use `RETURNING`; on SQLite read inside the same
@@ -369,25 +448,13 @@ impl<'a> ExecutorGatewayStore<'a> {
         // interleave between the write and the read. The `claimed` bool (rows
         // affected) was already sound — only the reported epoch/owner were racy.
         if backend_is_postgres(self.pool).await? {
-            let sql = to_pg_placeholders(
-                r#"
-                UPDATE executor_gateways
-                   SET owner_node = ?,
-                       epoch = epoch + 1,
-                       lease_deadline = ?
-                 WHERE cell_id = ? AND executor_id = ?
-                   AND ( owner_node IS NULL
-                         OR owner_node = ?
-                         OR lease_deadline IS NULL
-                         OR lease_deadline < ? )
-                RETURNING epoch, owner_node
-                "#,
-            );
+            let sql = to_pg_placeholders(&format!("{update_sql} RETURNING epoch, owner_node"));
             let returned = sqlx::query(&sql)
                 .bind(node_id)
                 .bind(&deadline)
                 .bind(cell_id)
                 .bind(executor_id)
+                .bind(org_id)
                 .bind(node_id)
                 .bind(&now)
                 .fetch_optional(self.pool)
@@ -400,7 +467,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                 }),
                 None => {
                     let g = self
-                        .get(cell_id, executor_id)
+                        .get(cell_id, executor_id, org_id)
                         .await?
                         .ok_or_else(|| GatewayError::NotFound(executor_id.to_string()))?;
                     Ok(GatewayClaim {
@@ -414,33 +481,23 @@ impl<'a> ExecutorGatewayStore<'a> {
 
         // SQLite: serialized writers. Conditional update + read of the resulting
         // epoch/owner in ONE transaction so no sibling claim can interleave.
-        let update_sql = r#"
-            UPDATE executor_gateways
-               SET owner_node = ?,
-                   epoch = epoch + 1,
-                   lease_deadline = ?
-             WHERE cell_id = ? AND executor_id = ?
-               AND ( owner_node IS NULL
-                     OR owner_node = ?
-                     OR lease_deadline IS NULL
-                     OR lease_deadline < ? )
-            "#;
-        let read_sql =
-            "SELECT epoch, owner_node FROM executor_gateways WHERE cell_id = ? AND executor_id = ?";
+        let read_sql = format!("SELECT epoch, owner_node FROM executor_gateways WHERE {LEASE_KEY}");
         let mut tx = self.pool.begin().await?;
-        let affected = sqlx::query(update_sql)
+        let affected = sqlx::query(&update_sql)
             .bind(node_id)
             .bind(&deadline)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .bind(node_id)
             .bind(&now)
             .execute(&mut *tx)
             .await?
             .rows_affected();
-        let row = sqlx::query(read_sql)
+        let row = sqlx::query(&read_sql)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| GatewayError::NotFound(executor_id.to_string()))?;
@@ -454,34 +511,44 @@ impl<'a> ExecutorGatewayStore<'a> {
         })
     }
 
-    /// Claim a hosted executor connection and bind the winning lease to the
-    /// exact active SVID used at the mTLS handshake. Placement only considers
-    /// these bound rows, never an unqualified executor id, and derives the
-    /// organization from the bound serial's `issued_svids.tenant`.
+    /// Claim a hosted executor connection's lease and bind the winning lease to
+    /// the exact active SVID used at the mTLS handshake. Placement only
+    /// considers these bound rows, never an unqualified executor id.
+    ///
+    /// `org_id` must be the organization `svid_serial` authorizes: the gateway
+    /// passes the tenant it resolved from that serial
+    /// (`authoritative_executor_tenant` in the access point), never a `Hello`
+    /// claim. On PostgreSQL, where the issuance record is the authority, the
+    /// claim refuses ([`GatewayError::SvidNotForLease`]) before writing
+    /// anything unless `issued_svids` has that serial for this executor id and
+    /// this organization. SQLite (the workstation access point) keys the lease
+    /// by its single fleet tenant, which is not an issuance tenant, so there
+    /// the binding is not cross-checked.
     pub async fn claim_authorized(
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
         node_id: &str,
         ttl_secs: i64,
         svid_serial: &str,
     ) -> GatewayResult<GatewayClaim> {
-        let claim = self.claim(cell_id, executor_id, node_id, ttl_secs).await?;
+        self.ensure_serial_authorizes_lease(executor_id, org_id, svid_serial).await?;
+        let claim = self.claim(cell_id, executor_id, org_id, node_id, ttl_secs).await?;
         if claim.claimed {
             let sql = portable(
                 self.pool,
-                r#"
-                UPDATE executor_gateways
-                   SET svid_serial = ?
-                 WHERE cell_id = ? AND executor_id = ?
-                   AND owner_node = ? AND epoch = ?
-                "#,
+                &format!(
+                    "UPDATE executor_gateways SET svid_serial = ? \
+                     WHERE {LEASE_KEY} AND owner_node = ? AND epoch = ?"
+                ),
             )
             .await?;
             let affected = sqlx::query(&sql)
                 .bind(svid_serial)
                 .bind(cell_id)
                 .bind(executor_id)
+                .bind(org_id)
                 .bind(node_id)
                 .bind(claim.epoch)
                 .execute(self.pool)
@@ -494,13 +561,46 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(claim)
     }
 
-    /// **DB-time lease renewal (§4).** Conditional update fenced on
-    /// `owner_node` + `epoch`; the new deadline is computed in database time.
-    /// Returns `true` when this node still owns the gateway at the given epoch.
+    /// On PostgreSQL, refuse unless `svid_serial` is an issuance of
+    /// `executor_id` for `org_id` (see [`Self::claim_authorized`]).
+    async fn ensure_serial_authorizes_lease(
+        &self,
+        executor_id: &str,
+        org_id: &str,
+        svid_serial: &str,
+    ) -> GatewayResult<()> {
+        if !backend_is_postgres(self.pool).await? {
+            return Ok(());
+        }
+        let sql = to_pg_placeholders(
+            "SELECT COUNT(*) FROM issued_svids \
+             WHERE serial_hex = ? AND vm_id = ? AND tenant = ?",
+        );
+        let matching: i64 = sqlx::query_scalar(&sql)
+            .bind(svid_serial)
+            .bind(executor_id)
+            .bind(org_id)
+            .fetch_one(self.pool)
+            .await?;
+        if matching == 1 {
+            Ok(())
+        } else {
+            Err(GatewayError::SvidNotForLease {
+                serial: svid_serial.to_string(),
+                executor_id: executor_id.to_string(),
+            })
+        }
+    }
+
+    /// **DB-time lease renewal (§4).** Conditional update of `org_id`'s lease on
+    /// `executor_id`, fenced on `owner_node` + `epoch`; the new deadline is
+    /// computed in database time. Returns `true` when this node still owns
+    /// that lease at the given epoch.
     pub async fn renew(
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
         node_id: &str,
         epoch: i64,
         ttl_secs: i64,
@@ -508,18 +608,17 @@ impl<'a> ExecutorGatewayStore<'a> {
         let deadline = db_now_plus(self.pool, ttl_secs).await?;
         let sql = portable(
             self.pool,
-            r#"
-            UPDATE executor_gateways
-               SET lease_deadline = ?
-             WHERE cell_id = ? AND executor_id = ?
-               AND owner_node = ? AND epoch = ?
-            "#,
+            &format!(
+                "UPDATE executor_gateways SET lease_deadline = ? \
+                 WHERE {LEASE_KEY} AND owner_node = ? AND epoch = ?"
+            ),
         )
         .await?;
         let affected = sqlx::query(&sql)
             .bind(&deadline)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .bind(node_id)
             .bind(epoch)
             .execute(self.pool)
@@ -528,30 +627,31 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(affected > 0)
     }
 
-    /// Release ownership this node holds (graceful drain / clean disconnect):
-    /// clear `owner_node` + the deadline so a peer can claim immediately. Fenced
-    /// on `owner_node` + `epoch`. Returns `true` when it applied.
+    /// Release `org_id`'s lease on `executor_id` this node holds (graceful
+    /// drain / clean disconnect): clear `owner_node` + the deadline so a peer
+    /// can claim immediately. Fenced on `owner_node` + `epoch`. Returns `true`
+    /// when it applied.
     pub async fn release(
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
         node_id: &str,
         epoch: i64,
     ) -> GatewayResult<bool> {
         let sql = portable(
             self.pool,
-            r#"
-            UPDATE executor_gateways
-               SET owner_node = NULL, lease_deadline = NULL,
-                   svid_serial = NULL
-             WHERE cell_id = ? AND executor_id = ?
-               AND owner_node = ? AND epoch = ?
-            "#,
+            &format!(
+                "UPDATE executor_gateways \
+                 SET owner_node = NULL, lease_deadline = NULL, svid_serial = NULL \
+                 WHERE {LEASE_KEY} AND owner_node = ? AND epoch = ?"
+            ),
         )
         .await?;
         let affected = sqlx::query(&sql)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .bind(node_id)
             .bind(epoch)
             .execute(self.pool)
@@ -560,25 +660,26 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(affected > 0)
     }
 
-    /// Read a gateway row by `(cell_id, executor_id)`.
+    /// Read `org_id`'s lease row on `executor_id`.
     pub async fn get(
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
     ) -> GatewayResult<Option<ExecutorGateway>> {
         let sql = portable(
             self.pool,
-            r#"
-            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
-                   svid_serial
-              FROM executor_gateways
-             WHERE cell_id = ? AND executor_id = ?
-            "#,
+            &format!(
+                "SELECT cell_id, executor_id, org_id, owner_node, epoch, lease_deadline, \
+                        svid_serial \
+                   FROM executor_gateways WHERE {LEASE_KEY}"
+            ),
         )
         .await?;
         let row = sqlx::query(&sql)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .fetch_optional(self.pool)
             .await?;
         match row {
@@ -587,14 +688,16 @@ impl<'a> ExecutorGatewayStore<'a> {
         }
     }
 
-    /// The current owner of a gateway entry, or `None` if the row is missing /
-    /// unowned. Used to route a command's dispatch to the owning gateway.
+    /// The current owner of `org_id`'s lease on `executor_id`, or `None` if the
+    /// row is missing / unowned. Used to route a command's dispatch to the
+    /// owning gateway.
     pub async fn owner_of(
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
     ) -> GatewayResult<Option<String>> {
-        Ok(self.get(cell_id, executor_id).await?.and_then(|g| g.owner_node))
+        Ok(self.get(cell_id, executor_id, org_id).await?.and_then(|g| g.owner_node))
     }
 
     /// Select one live, non-revoked executor authorized for `org_id`, ignoring
@@ -735,17 +838,24 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// On the hosted (PostgreSQL) backend the gateway rows come from the
     /// SECURITY DEFINER presence resolver
     /// [`HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`]: the request role holds no
-    /// privilege on `executor_gateways`, and the resolver returns only the rows
-    /// bound to an issued SVID of the transaction's signed organization, so an
-    /// unsigned connection sees none. `issued_svids` is under forced tenant
-    /// row-level security keyed on `tenant`, and the team predicate reads
+    /// privilege on `executor_gateways`, and the resolver returns only the
+    /// transaction's signed organization's own leases, each bound to an issued
+    /// SVID of that organization, so an unsigned connection sees none and
+    /// another organization's lease under the same executor id is never a
+    /// candidate. `issued_svids` is under forced tenant row-level security
+    /// keyed on `tenant`, and the team predicate reads
     /// `executor_team_authorizations`, forced on `org_id`: in the signed
     /// transaction each holds exactly the org's rows. Every query of the
     /// selection (the database clock included) runs on `conn`, and the org is
     /// also an explicit predicate on the issued SVID (`issued_svids.tenant`)
     /// and on the authorization, so the answer does not depend on row security
-    /// alone. Locally (SQLite) the same predicates read `executor_gateways`
-    /// directly.
+    /// alone.
+    ///
+    /// Locally (SQLite) the same predicates read `executor_gateways` directly.
+    /// There a lease is keyed by the local fleet's tenant, which need not be
+    /// the tenant the local issuance store stamped, so the organization
+    /// boundary is the bound SVID's issuance row, as before the lease carried
+    /// an organization.
     pub async fn list_active_for_team_on(
         conn: &mut sqlx::AnyConnection,
         cell_id: &str,
@@ -799,8 +909,8 @@ impl<'a> ExecutorGatewayStore<'a> {
             conn,
             &format!(
                 r#"
-                SELECT g.cell_id, g.executor_id, g.owner_node, g.epoch, g.lease_deadline,
-                       g.svid_serial
+                SELECT g.cell_id, g.executor_id, g.org_id, g.owner_node, g.epoch,
+                       g.lease_deadline, g.svid_serial
                   FROM {relation} g
                  WHERE g.cell_id = ?
                    AND g.owner_node IS NOT NULL
@@ -818,7 +928,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                           {team_clause}
                  )
                    {requested_clause}
-                 ORDER BY g.executor_id
+                 ORDER BY g.executor_id, g.org_id
                  {limit_clause}
                 "#
             ),
@@ -834,16 +944,16 @@ impl<'a> ExecutorGatewayStore<'a> {
         rows.iter().map(row_to_gateway).collect()
     }
 
-    /// List the gateway entries owned by `node_id`.
+    /// List the leases owned by `node_id`, every organization's.
     pub async fn list_owned_by(&self, node_id: &str) -> GatewayResult<Vec<ExecutorGateway>> {
         let sql = portable(
             self.pool,
             r#"
-            SELECT cell_id, executor_id, owner_node, epoch, lease_deadline,
+            SELECT cell_id, executor_id, org_id, owner_node, epoch, lease_deadline,
                    svid_serial
               FROM executor_gateways
              WHERE owner_node = ?
-             ORDER BY executor_id
+             ORDER BY executor_id, org_id
             "#,
         )
         .await?;
@@ -851,25 +961,28 @@ impl<'a> ExecutorGatewayStore<'a> {
         rows.iter().map(row_to_gateway).collect()
     }
 
-    /// Test-support: force the gateway's `lease_deadline` to a DB-time value
-    /// `offset_secs` from `db_now` (negative = past) so a test can model a
-    /// dead/expired gateway without sleeping. The deadline is still DB-time.
+    /// Test-support: force `org_id`'s lease `lease_deadline` on `executor_id`
+    /// to a DB-time value `offset_secs` from `db_now` (negative = past) so a
+    /// test can model a dead/expired gateway without sleeping. The deadline is
+    /// still DB-time.
     pub async fn set_deadline_for_test(
         &self,
         cell_id: &str,
         executor_id: &str,
+        org_id: &str,
         offset_secs: i64,
     ) -> GatewayResult<()> {
         let deadline = db_now_plus(self.pool, offset_secs).await?;
         let sql = portable(
             self.pool,
-            "UPDATE executor_gateways SET lease_deadline = ? WHERE cell_id = ? AND executor_id = ?",
+            &format!("UPDATE executor_gateways SET lease_deadline = ? WHERE {LEASE_KEY}"),
         )
         .await?;
         sqlx::query(&sql)
             .bind(&deadline)
             .bind(cell_id)
             .bind(executor_id)
+            .bind(org_id)
             .execute(self.pool)
             .await?;
         Ok(())
@@ -911,6 +1024,7 @@ fn row_to_gateway(row: &sqlx::any::AnyRow) -> GatewayResult<ExecutorGateway> {
     Ok(ExecutorGateway {
         cell_id: row.try_get("cell_id")?,
         executor_id: row.try_get("executor_id")?,
+        org_id: row.try_get("org_id")?,
         owner_node: row.try_get("owner_node")?,
         epoch: row.try_get("epoch")?,
         lease_deadline: row.try_get("lease_deadline")?,
@@ -933,30 +1047,30 @@ mod tests {
         nodes.register("g2", "v", "e").await.unwrap();
         let store = ExecutorGatewayStore::new(db.pool());
 
-        let claim = store.claim("c", "exec-1", "g1", 300).await.unwrap();
+        let claim = store.claim("c", "exec-1", "org", "g1", 300).await.unwrap();
         assert!(claim.claimed);
         assert_eq!(claim.epoch, 1);
         assert_eq!(claim.owner_node.as_deref(), Some("g1"));
 
         // A live lease is not stealable by a peer.
-        let other = store.claim("c", "exec-1", "g2", 300).await.unwrap();
+        let other = store.claim("c", "exec-1", "org", "g2", 300).await.unwrap();
         assert!(!other.claimed);
         assert_eq!(other.owner_node.as_deref(), Some("g1"));
 
         // Renew is fenced on owner+epoch.
-        assert!(store.renew("c", "exec-1", "g1", 1, 300).await.unwrap());
-        assert!(!store.renew("c", "exec-1", "g1", 99, 300).await.unwrap());
+        assert!(store.renew("c", "exec-1", "org", "g1", 1, 300).await.unwrap());
+        assert!(!store.renew("c", "exec-1", "org", "g1", 99, 300).await.unwrap());
 
         // Expire the lease in DB time → a peer reclaims (bumps epoch).
-        store.set_deadline_for_test("c", "exec-1", -10).await.unwrap();
-        let reclaim = store.claim("c", "exec-1", "g2", 300).await.unwrap();
+        store.set_deadline_for_test("c", "exec-1", "org", -10).await.unwrap();
+        let reclaim = store.claim("c", "exec-1", "org", "g2", 300).await.unwrap();
         assert!(reclaim.claimed);
         assert_eq!(reclaim.epoch, 2);
         assert_eq!(reclaim.owner_node.as_deref(), Some("g2"));
 
         // Release makes it claimable again.
-        assert!(store.release("c", "exec-1", "g2", 2).await.unwrap());
-        assert_eq!(store.owner_of("c", "exec-1").await.unwrap(), None);
+        assert!(store.release("c", "exec-1", "org", "g2", 2).await.unwrap());
+        assert_eq!(store.owner_of("c", "exec-1", "org").await.unwrap(), None);
     }
 
     /// The owning node may re-affirm its OWN live lease via `claim` (the
@@ -973,13 +1087,13 @@ mod tests {
         nodes.register("g2", "v", "e").await.unwrap();
         let store = ExecutorGatewayStore::new(db.pool());
 
-        let first = store.claim("c", "exec-1", "g1", 300).await.unwrap();
+        let first = store.claim("c", "exec-1", "org", "g1", 300).await.unwrap();
         assert!(first.claimed);
         assert_eq!(first.epoch, 1);
 
         // Same node re-claims its own still-live lease (the failover-reconnect
         // shape) → wins, epoch advances.
-        let reaffirm = store.claim("c", "exec-1", "g1", 300).await.unwrap();
+        let reaffirm = store.claim("c", "exec-1", "org", "g1", 300).await.unwrap();
         assert!(
             reaffirm.claimed,
             "owner must be able to re-claim its own live lease"
@@ -988,9 +1102,100 @@ mod tests {
         assert_eq!(reaffirm.owner_node.as_deref(), Some("g1"));
 
         // A peer still cannot steal the live lease.
-        let thief = store.claim("c", "exec-1", "g2", 300).await.unwrap();
+        let thief = store.claim("c", "exec-1", "org", "g2", 300).await.unwrap();
         assert!(!thief.claimed);
         assert_eq!(thief.owner_node.as_deref(), Some("g1"));
+    }
+
+    /// Hosted-Tenant-Isolation Batch 11d: one executor id, two organizations,
+    /// one gateway node. Each organization's executor holds its own lease and
+    /// epoch: org B's claim (on the node that already holds org A's lease)
+    /// neither re-takes nor bumps org A's, both renew at their own epochs, org
+    /// B's same-node reconnect fences only org B's earlier connection, org B's
+    /// release leaves org A's lease owned, and org A's lease lapsing lets a
+    /// peer take over org A's lease alone. Before the key carried the
+    /// organization, org B's claim bumped the one row to epoch 2 and org A's
+    /// next renewal at epoch 1 failed, which closed org A's connection.
+    #[tokio::test]
+    async fn two_orgs_hold_independent_leases_on_one_executor_id() {
+        let db = Database::open_in_memory().await.unwrap();
+        let nodes = ServerNodeStore::new(db.pool());
+        nodes.register("g1", "v", "e").await.unwrap();
+        nodes.register("g2", "v", "e").await.unwrap();
+        let store = ExecutorGatewayStore::new(db.pool());
+        let mut observed = Vec::new();
+        let mut note = |line: String| observed.push(line);
+
+        let a = store.claim("c", "i-0shared", "org-a", "g1", 300).await.unwrap();
+        let b = store.claim("c", "i-0shared", "org-b", "g1", 300).await.unwrap();
+        note(format!(
+            "claims A={:?} B={:?}",
+            (a.claimed, a.epoch),
+            (b.claimed, b.epoch)
+        ));
+        note(format!(
+            "renew A@1={} B@1={}",
+            store.renew("c", "i-0shared", "org-a", "g1", 1, 300).await.unwrap(),
+            store.renew("c", "i-0shared", "org-b", "g1", 1, 300).await.unwrap()
+        ));
+        // Org B's executor reconnects to the same node: only org B's earlier
+        // connection is fenced.
+        let b2 = store.claim("c", "i-0shared", "org-b", "g1", 300).await.unwrap();
+        note(format!(
+            "B reconnects epoch={} renew A@1={} B@1={} B@2={}",
+            b2.epoch,
+            store.renew("c", "i-0shared", "org-a", "g1", 1, 300).await.unwrap(),
+            store.renew("c", "i-0shared", "org-b", "g1", 1, 300).await.unwrap(),
+            store.renew("c", "i-0shared", "org-b", "g1", 2, 300).await.unwrap()
+        ));
+        note(format!(
+            "release B@2={} owners A={:?} B={:?}",
+            store.release("c", "i-0shared", "org-b", "g1", 2).await.unwrap(),
+            store.owner_of("c", "i-0shared", "org-a").await.unwrap(),
+            store.owner_of("c", "i-0shared", "org-b").await.unwrap()
+        ));
+        // Org B reconnects; then org A's gateway dies and its lease lapses: a
+        // peer takes over org A's lease, org B's stays where it is.
+        let b3 = store.claim("c", "i-0shared", "org-b", "g1", 300).await.unwrap();
+        store.set_deadline_for_test("c", "i-0shared", "org-a", -10).await.unwrap();
+        let takeover_a = store.claim("c", "i-0shared", "org-a", "g2", 300).await.unwrap();
+        let takeover_b = store.claim("c", "i-0shared", "org-b", "g2", 300).await.unwrap();
+        note(format!(
+            "B back epoch={}; peer takes A={:?} B={:?}",
+            b3.epoch,
+            (takeover_a.claimed, takeover_a.epoch, takeover_a.owner_node),
+            (takeover_b.claimed, takeover_b.epoch, takeover_b.owner_node)
+        ));
+        note(format!(
+            "renew A@1 on g1={} B@3 on g1={}",
+            store.renew("c", "i-0shared", "org-a", "g1", 1, 300).await.unwrap(),
+            store.renew("c", "i-0shared", "org-b", "g1", 3, 300).await.unwrap()
+        ));
+        let owned: Vec<(String, String, i64)> = store
+            .list_owned_by("g1")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|lease| (lease.executor_id, lease.org_id, lease.epoch))
+            .collect();
+        note(format!("g1 owns {owned:?}"));
+
+        assert_eq!(
+            observed,
+            vec![
+                "claims A=(true, 1) B=(true, 1)".to_string(),
+                "renew A@1=true B@1=true".to_string(),
+                "B reconnects epoch=2 renew A@1=true B@1=false B@2=true".to_string(),
+                "release B@2=true owners A=Some(\"g1\") B=None".to_string(),
+                "B back epoch=3; peer takes A=(true, 2, Some(\"g2\")) \
+                 B=(false, 3, Some(\"g1\"))"
+                    .to_string(),
+                "renew A@1 on g1=false B@3 on g1=true".to_string(),
+                "g1 owns [(\"i-0shared\", \"org-b\", 3)]".to_string(),
+            ],
+            "each organization's lease on one executor id must be claimed, renewed, fenced, \
+             released and taken over on its own"
+        );
     }
 
     /// Production keeps the readable gateway login name; fixtures get a
@@ -1020,14 +1225,16 @@ mod tests {
         }
     }
 
-    /// The presence resolver's body names the security schema it is given
-    /// and scopes every row to the signed organization through the bound SVID.
+    /// The presence resolver's body names the security schema it is given and
+    /// returns only the signed organization's own leases, each bound to an
+    /// SVID of that organization.
     #[test]
-    fn presence_resolver_body_joins_the_bound_svid_of_the_signed_org() {
+    fn presence_resolver_body_matches_the_lease_org_and_its_bound_svid() {
         let body = hosted_executor_gateway_presence_body("\"ah_security\"");
         assert!(body.contains("ON svid.serial_hex = gateway.svid_serial"));
         assert!(body.contains("AND svid.vm_id = gateway.executor_id"));
-        assert!(body.contains("WHERE svid.tenant = \"ah_security\".current_org_id()"));
+        assert!(body.contains("AND svid.tenant = gateway.org_id"));
+        assert!(body.contains("WHERE gateway.org_id = \"ah_security\".current_org_id()"));
     }
 
     #[tokio::test]
@@ -1035,7 +1242,10 @@ mod tests {
         let db = Database::open_in_memory().await.unwrap();
         ServerNodeStore::new(db.pool()).register("g1", "v", "e").await.unwrap();
         let gateways = ExecutorGatewayStore::new(db.pool());
-        gateways.claim_authorized("c", "exec-a", "g1", 300, "01").await.unwrap();
+        gateways
+            .claim_authorized("c", "exec-a", "tenant-a", "g1", 300, "01")
+            .await
+            .unwrap();
         IssuedSvidStore::new(db.pool())
             .record_issued(&IssuedSvidRow {
                 serial_hex: "01".to_string(),
@@ -1058,6 +1268,7 @@ mod tests {
             .unwrap()
             .expect("active tenant executor");
         assert_eq!(selected.executor_id, "exec-a");
+        assert_eq!(selected.org_id, "tenant-a");
         assert_eq!(selected.svid_serial.as_deref(), Some("01"));
         assert!(
             gateways
@@ -1076,6 +1287,110 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "revocation removes the executor from placement"
+        );
+    }
+
+    /// The SQLite migration `20261001000001_executor_gateways_org_lease`
+    /// rebuilds the relation keyed by `(cell_id, executor_id, org_id)` and
+    /// clears it. A workstation database is migrated when it is opened, before
+    /// its access point accepts a connection, so no row it held was a live
+    /// lease, and its leases were keyed by the local fleet's tenant, which no
+    /// row recorded. The pre-11d shape refused a second organization's row
+    /// under one executor id; the new one admits it.
+    #[tokio::test]
+    async fn sqlite_upgrade_rekeys_executor_gateways_by_org_and_clears_stale_leases() {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("open sqlite");
+        let mut before = Vec::new();
+        for migration in crate::migrations::SQLITE_MIGRATOR.iter() {
+            if migration.migration_type.is_down_migration() {
+                continue;
+            }
+            if migration.version >= 20261001000001 {
+                before.push(migration);
+                continue;
+            }
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "apply {} {}: {error}",
+                        migration.version, migration.description
+                    )
+                });
+        }
+        sqlx::raw_sql(
+            "INSERT INTO server_nodes (node_id, version, endpoint, started_at, heartbeat_at) \
+             VALUES ('g1', 'v', 'e', 't', 't'); \
+             INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch, \
+                 lease_deadline, svid_serial) \
+             VALUES ('c', 'i-0shared', 'g1', 4, '2100-01-01T00:00:00.000Z', 'a1'), \
+                    ('c', 'exec-released', NULL, 2, NULL, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed pre-11d leases");
+        let second_org_before = sqlx::raw_sql(
+            "INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch) \
+             VALUES ('c', 'i-0shared', NULL, 0)",
+        )
+        .execute(&pool)
+        .await
+        .map(|_| "admitted".to_string())
+        .unwrap_or_else(|_| "refused".to_string());
+        let pending: Vec<i64> = before.iter().map(|migration| migration.version).collect();
+        assert_eq!(
+            pending,
+            vec![20261001000001],
+            "this test pins the upgrade into the org-keyed lease"
+        );
+        for migration in before {
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&pool)
+                .await
+                .expect("apply the org-lease migration");
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM executor_gateways")
+            .fetch_one(&pool)
+            .await
+            .expect("count leases");
+        let key: String = sqlx::query_scalar(
+            "SELECT group_concat(name, ',') FROM \
+               (SELECT name FROM pragma_table_info('executor_gateways') WHERE pk > 0 ORDER BY pk)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the primary key");
+        let org_not_null: i64 = sqlx::query_scalar(
+            "SELECT \"notnull\" FROM pragma_table_info('executor_gateways') WHERE name = 'org_id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read org_id nullability");
+        let two_orgs = sqlx::raw_sql(
+            "INSERT INTO executor_gateways (cell_id, executor_id, org_id, owner_node, epoch) \
+             VALUES ('c', 'i-0shared', 'org-a', 'g1', 1), ('c', 'i-0shared', 'org-b', 'g1', 1)",
+        )
+        .execute(&pool)
+        .await
+        .map(|done| format!("admitted {}", done.rows_affected()))
+        .unwrap_or_else(|error| format!("refused: {error}"));
+        pool.close().await;
+        assert_eq!(
+            (
+                second_org_before.as_str(),
+                rows,
+                key.as_str(),
+                org_not_null,
+                two_orgs.as_str()
+            ),
+            ("refused", 0, "cell_id,executor_id,org_id", 1, "admitted 2"),
+            "the SQLite upgrade must key the lease by organization and clear the stale rows"
         );
     }
 }

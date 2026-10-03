@@ -1443,8 +1443,12 @@ the command queue delivers only that organization's commands
 A request, placement or command reads the executor of its own organization and
 never another organization's under the same id; a single-user deployment has
 one organization. The gateway's connection-ownership lease
-(`executor_gateways`) is still keyed by the executor id alone; see
-[the ownership-lease issue](../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md).
+(`executor_gateways`) is keyed the same way, `(cell_id, executor_id, org_id)`:
+each organization's executor under one id holds its own lease and epoch, so
+one's claim, renewal or release never fences out or frees the other's
+connection
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+"Connection ownership is keyed by `(executor_id, org_id)`").
 
 **Duplicate-identity (incarnation) fencing.** The presence model above
 assumes one live executor per identity. A **cloned or snapshot-restored
@@ -1659,11 +1663,25 @@ Both apply to the inventory of the organization whose SVID the connection
 presented: the store's diff, hash and listing statements name
 `(executor_id, org_id)`, because the gateway's inventory policy is
 organization-agnostic and one executor id can carry one inventory per
-organization (see [Feature-set storage](#feature-set-storage)). The access
-point does not yet apply heartbeat diffs or answer a hash mismatch with
-`FeaturesReannounce`; that is milestone M8.e in
-[Executor-Enrollment.plan.org](../milestones/Executor-Enrollment.plan.org),
-which is pending.
+organization (see [Feature-set storage](#feature-set-storage)). On the hosted
+backend the gateway login may update only the `health`, `health_detail` and
+`updated_at` columns of that inventory.
+
+The control protocol carries one message per QUIC stream, so the access point
+answers a follow-up `Heartbeat` on that heartbeat's own stream. It applies
+the heartbeat's `feature_health_diff` first, then compares a non-zero
+`feature_set_hash` with the hash of the organization's stored inventory
+(an organization with no stored inventory diverges from any non-zero hash).
+When they agree it finishes the stream empty; when they diverge it writes a
+`FeaturesReannounceRequest` (reason `hash_mismatch`) there, and the executor
+answers with a `FeaturesReannounceResponse` on a stream of its own, which the
+access point persists as that organization's full inventory, exactly like a
+`Hello`'s. While a request is outstanding (30 s) a further mismatching
+heartbeat does not repeat it, and a response nobody requested is ignored.
+The enrollment daemon does not send these frames yet: it heartbeats with a
+short marker on a unidirectional stream and its `Hello` carries no
+features (the executor-side half of milestone M8.d in
+[Executor-Enrollment.plan.org](../milestones/Executor-Enrollment.plan.org)).
 
 #### Executor-side manifest
 

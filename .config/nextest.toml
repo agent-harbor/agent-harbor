@@ -289,6 +289,7 @@ threads-required = "num-test-threads"
 filter = '''
   package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
   | package(ah-admin-api) & binary(hosted_portal_pg)
+  | package(ah-cli) & binary(executor_gateway_org_lease)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-migrate) & binary(migration_pg)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
@@ -1170,6 +1171,7 @@ store-failure-output = true
 filter = '''
   package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
   | package(ah-admin-api) & binary(hosted_portal_pg)
+  | package(ah-cli) & binary(executor_gateway_org_lease)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-migrate) & binary(migration_pg)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)

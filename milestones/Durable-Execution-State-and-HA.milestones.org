@@ -1056,7 +1056,10 @@
         request-invisible) and =issued_svids= (forced on =tenant=), behind the
         dedicated =ah_executor_gateway= login. Product =4103c73f6=, platform
         =4e49af2=; tests =migrator_converges_the_executor_gateway_control_plane=,
-        =hosted_server_refuses_drifted_executor_gateway_control_plane=.
+        =hosted_server_refuses_drifted_executor_gateway_control_plane=. Since
+        Hosted-Tenant-Isolation Batch 11d (2026-10-01) the lease is keyed by
+        =(cell_id, executor_id, org_id)= and the relation carries the forced
+        tenant floor on =org_id= (Hosted-Tenant-Isolation M6).
       - [X] =commands=: platform-registered, forced. The gateway claims by
         =(executor_id, org_id)= and requeues on a tenant change at dispatch.
         Product =e3726eb6a=; tests

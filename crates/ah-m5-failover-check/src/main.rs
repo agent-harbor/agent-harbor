@@ -101,7 +101,7 @@ async fn run() -> anyhow::Result<()> {
             let claim = shards.claim(CELL, &shard(), &node, 300).await?;
             anyhow::ensure!(claim.claimed, "owner {node} failed to claim the shard");
             let gw = ExecutorGatewayStore::new(&pool);
-            let gclaim = gw.claim(CELL, EXECUTOR, &node, 300).await?;
+            let gclaim = gw.claim(CELL, EXECUTOR, ORG, &node, 300).await?;
             anyhow::ensure!(
                 gclaim.claimed,
                 "owner {node} failed to claim the executor gateway"
@@ -140,7 +140,7 @@ async fn run() -> anyhow::Result<()> {
             // its in-flight command claim, WITHOUT a graceful release.
             ShardStore::new(&pool).set_deadline_for_test(CELL, &shard(), -30).await?;
             ExecutorGatewayStore::new(&pool)
-                .set_deadline_for_test(CELL, EXECUTOR, -30)
+                .set_deadline_for_test(CELL, EXECUTOR, ORG, -30)
                 .await?;
             // Expire the command claim deadline so the peer can reclaim it.
             // (claim with a negative TTL by the same node is the modelled expiry;
@@ -168,7 +168,7 @@ async fn run() -> anyhow::Result<()> {
                 before.epoch
             );
             let gw = ExecutorGatewayStore::new(&pool);
-            let gclaim = gw.claim(CELL, EXECUTOR, &node, 300).await?;
+            let gclaim = gw.claim(CELL, EXECUTOR, ORG, &node, 300).await?;
             anyhow::ensure!(
                 gclaim.claimed,
                 "peer {node} failed to reclaim the executor gateway"
@@ -227,7 +227,7 @@ async fn run() -> anyhow::Result<()> {
                 s.epoch
             );
             let gw = ExecutorGatewayStore::new(&pool);
-            let g = gw.get(CELL, EXECUTOR).await?.expect("gateway row exists");
+            let g = gw.get(CELL, EXECUTOR, ORG).await?.expect("gateway row exists");
             anyhow::ensure!(
                 g.owner_node.as_deref() == Some("replica-2"),
                 "expected the peer to own the executor gateway, got {:?}",

@@ -8,40 +8,17 @@
 //! against a real `quinn::Endpoint` to prove the M8.d Hello→store and
 //! disconnect→clear data flow.
 //!
-//! ## Integration gap (Heartbeat / FeaturesReannounce)
+//! ## Heartbeat / FeaturesReannounce
 //!
-//! The full M8.e heartbeat path (hash-mismatch → `FeaturesReannounce`
-//! RPC; `feature_health_diff` apply) is **not** covered by an
-//! integration test here because the existing executor↔access-point
-//! control protocol uses a **one-shot stream per message**: the
-//! production `send_control_message` calls `quinn::SendStream::finish`
-//! after every write, which closes the send half and causes the
-//! receiver's stream to drain to EOF. The production
-//! `handle_executor_connection` reads the Hello, sends HelloAck (which
-//! finishes its send side), then loops reading from a recv stream that
-//! the executor already EOFed on its first Hello — so today the
-//! executor cannot in practice send a heartbeat on the same stream.
-//!
-//! This protocol limitation is **pre-existing** (the M0-M7 enrollment
-//! work shipped the one-shot-per-stream pattern, and the production
-//! `enroll.rs::run_connection_loop` currently has a `TODO: Send actual
-//! heartbeat message` comment — heartbeats are never actually emitted
-//! end-to-end on the wire today). Reworking the protocol to support
-//! multi-message streams (length-prefixed framing, or one bi-stream
-//! per message exchange) is a cross-cutting change scoped outside
-//! M8.e.
-//!
-//! The M8.e heartbeat-side wire-up logic in
-//! `handle_executor_connection` is still verified by:
-//!
-//! * The unit tests in `crates/ah-connectivity/src/control_messages.rs`
-//!   (Heartbeat backward compat, JSON/postcard round-trip, envelope
-//!   tag), and
-//! * The unit tests in `crates/ah-local-db/src/executor_features.rs`
-//!   (`get_feature_set_hash_*`, `apply_health_diff_*`), and
-//! * The integration tests in
-//!   `crates/ah-local-db/tests/executor_features_health_diff.rs`
-//!   (diff persistence, idempotency, Available↔Degraded round-trip).
+//! The M8.e heartbeat path (a follow-up `Heartbeat` frame on its own
+//! bidirectional stream: `feature_health_diff` applied in place, and a
+//! diverging `feature_set_hash` answered on that stream with a
+//! `FeaturesReannounceRequest` whose reply arrives on a stream of its own) is
+//! driven end to end, on every platform, by
+//! `crates/ah-cli/tests/executor_gateway_org_lease.rs`
+//! (`feature_health_diff_in_place`,
+//! `heartbeat_hash_mismatch_triggers_reannounce` and the hosted
+//! `hosted_heartbeat_diff_and_reannounce_touch_only_their_own_org`).
 //!
 //! The M8.d Hello→store wire-up gap (which M8.d deferred) is closed
 //! by the test below.

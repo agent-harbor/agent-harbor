@@ -263,7 +263,14 @@ async fn seed_live_byo_gateway(
         .await
         .expect("record live BYO executor SVID");
     let claim = ExecutorGatewayStore::new(pool)
-        .claim_authorized(DEFAULT_CELL_ID, executor_id, gateway_id, 300, serial)
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            executor_id,
+            org_id,
+            gateway_id,
+            300,
+            serial,
+        )
         .await
         .expect("claim live BYO executor gateway");
     assert!(claim.claimed, "fresh BYO gateway claim must win");
@@ -2350,7 +2357,14 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     );
     assert_eq!(presented.vm_id, executor_id);
     let claim = ExecutorGatewayStore::new(&gateway)
-        .claim_authorized(DEFAULT_CELL_ID, &executor_id, &gateway_id, 300, &serial)
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            &executor_id,
+            &org_id,
+            &gateway_id,
+            300,
+            &serial,
+        )
         .await
         .expect("the gateway login claims the executor connection");
     assert!(claim.claimed, "fresh BYO gateway claim must win");
@@ -7701,7 +7715,14 @@ async fn seed_live_team_gateway(
         .await
         .expect("record live BYO executor SVID");
     let claim = ExecutorGatewayStore::new(pool)
-        .claim_authorized(DEFAULT_CELL_ID, executor_id, &gateway_id, 300, &serial)
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            executor_id,
+            org_id,
+            &gateway_id,
+            300,
+            &serial,
+        )
         .await
         .expect("claim live BYO executor gateway");
     assert!(claim.claimed, "fresh BYO gateway claim must win");
@@ -8154,6 +8175,270 @@ async fn real_hosted_gateway_claims_only_the_connection_orgs_command_for_a_share
         ],
         "each connection must claim exactly its own organization's command; nothing is \
          dead-lettered or lost"
+    );
+}
+
+/// Hosted-Tenant-Isolation Batch 11d: the executor-gateway ownership lease is
+/// one row per `(cell_id, executor_id, org_id)` on the converged catalog, as
+/// the restricted gateway login sees it, and a signed request sees only its
+/// own organization's lease through the presence resolver.
+///
+/// One instance id is enrolled by org A and org B. On one gateway node both
+/// claim their own lease at epoch 1 and both renew; org B's release leaves
+/// org A's lease owned; org A's lease lapsing lets a second node take over
+/// org A's lease alone (epoch 2) while org B's live lease refuses it. The
+/// store refuses to bind a lease to an organization its SVID does not name.
+/// A lease row the gateway login writes for org B but binds to org A's serial
+/// (only the organization-agnostic gateway policy admits such a write) is
+/// returned to neither organization by the resolver: the lease is not org A's,
+/// and its SVID is not org B's. The request role cannot read the relation
+/// directly, unsigned requests see nothing, and maintenance reads it only
+/// with its audited setting.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_hosted_gateway_leases_are_per_org_and_presence_returns_only_the_callers_lease() {
+    let mut log = TestLog::new("per-org-gateway-lease");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedorglease_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let gateway = admin_pool(&prepare_executor_gateway_login(&admin, &url, &names).await).await;
+    let raw_request =
+        admin_pool(&test_support::prepare_request_login(&admin, &url, &names).await).await;
+    let signer = test_support::org_context_signer_for_names(&names);
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let alice = create_user(&seed, &format!("lease-alice-{suffix}@hb.test")).await;
+    let bob = create_user(&seed, &format!("lease-bob-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-lease-a-{suffix}"), &alice).await;
+    let org_b = create_org(&seed, &format!("hb-lease-b-{suffix}"), &bob).await;
+    let shared = format!("i-0lease{suffix}");
+    let stray = format!("i-0stray{suffix}");
+    let serial_a = format!("a11ce{suffix}");
+    let serial_b = format!("b0b{suffix}");
+    let serial_stray_a = format!("5a{suffix}");
+    seed_instance_svid(&seed, &serial_a, &org_a, &shared).await;
+    seed_instance_svid(&seed, &serial_b, &org_b, &shared).await;
+    seed_instance_svid(&seed, &serial_stray_a, &org_a, &stray).await;
+    seed.close().await;
+    for node in ["gw-1", "gw-2"] {
+        ServerNodeStore::new(&gateway)
+            .register(node, "lease-test", &format!("internal-{node}"))
+            .await
+            .expect("the gateway login registers its node");
+    }
+
+    let leases = ExecutorGatewayStore::new(&gateway);
+    let mut observed = Vec::new();
+    let claim_a = leases
+        .claim_authorized(DEFAULT_CELL_ID, &shared, &org_a, "gw-1", 300, &serial_a)
+        .await
+        .expect("org A's lease");
+    let claim_b = leases
+        .claim_authorized(DEFAULT_CELL_ID, &shared, &org_b, "gw-1", 300, &serial_b)
+        .await
+        .expect("org B's lease");
+    observed.push(format!(
+        "claims A={:?} B={:?}",
+        (claim_a.claimed, claim_a.epoch),
+        (claim_b.claimed, claim_b.epoch)
+    ));
+    observed.push(format!(
+        "renew A@1={} B@1={}",
+        leases
+            .renew(DEFAULT_CELL_ID, &shared, &org_a, "gw-1", 1, 300)
+            .await
+            .expect("renew A"),
+        leases
+            .renew(DEFAULT_CELL_ID, &shared, &org_b, "gw-1", 1, 300)
+            .await
+            .expect("renew B")
+    ));
+    let forged = leases
+        .claim_authorized(DEFAULT_CELL_ID, &shared, &org_b, "gw-2", 300, &serial_a)
+        .await;
+    observed.push(format!(
+        "bind org B's lease to org A's SVID: {}",
+        match forged {
+            Err(ah_local_db::GatewayError::SvidNotForLease { .. }) => "refused".to_string(),
+            other => format!("{other:?}"),
+        }
+    ));
+
+    // The presence resolver, per signed organization and unsigned.
+    sqlx::query(
+        "INSERT INTO executor_gateways (cell_id, executor_id, org_id, owner_node, epoch, \
+           lease_deadline, svid_serial) \
+         VALUES ($1, $2, $3, 'gw-1', 1, '2100-01-01T00:00:00.000Z', $4)",
+    )
+    .bind(DEFAULT_CELL_ID)
+    .bind(&stray)
+    .bind(&org_b)
+    .bind(&serial_stray_a)
+    .execute(&gateway)
+    .await
+    .expect("the gateway login writes a lease of org B bound to org A's serial");
+    let presence_sql = format!(
+        "SELECT executor_id || '@' || org_id FROM {}() ORDER BY 1",
+        ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
+    );
+    for (label, org) in [("A", Some(&org_a)), ("B", Some(&org_b)), ("unsigned", None)] {
+        let mut tx = match org {
+            Some(org) => ah_platform_api::security::begin_org_tx(&raw_request, &signer, org)
+                .await
+                .expect("a signed organization transaction"),
+            None => raw_request.begin().await.expect("an unsigned transaction"),
+        };
+        let seen: Vec<String> = sqlx::query_scalar(&presence_sql)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("read the presence resolver");
+        let direct = sqlx::query("SELECT 1 FROM executor_gateways").execute(&mut *tx).await;
+        tx.rollback().await.expect("end the read");
+        observed.push(format!(
+            "presence for {label}: {seen:?}; direct read: {}",
+            match direct {
+                Ok(_) => "allowed".to_string(),
+                Err(error) if error.to_string().contains("permission denied") => {
+                    "permission denied".to_string()
+                }
+                Err(error) => error.to_string(),
+            }
+        ));
+    }
+
+    // Org B releases; org A's lease lapses and another node takes it over.
+    observed.push(format!(
+        "release B@1={}",
+        leases
+            .release(DEFAULT_CELL_ID, &shared, &org_b, "gw-1", 1)
+            .await
+            .expect("release B")
+    ));
+    let claim_b = leases
+        .claim_authorized(DEFAULT_CELL_ID, &shared, &org_b, "gw-1", 300, &serial_b)
+        .await
+        .expect("org B reconnects");
+    leases
+        .set_deadline_for_test(DEFAULT_CELL_ID, &shared, &org_a, -10)
+        .await
+        .expect("org A's gateway dies");
+    let takeover_a = leases
+        .claim_authorized(DEFAULT_CELL_ID, &shared, &org_a, "gw-2", 300, &serial_a)
+        .await
+        .expect("a peer claims org A's lapsed lease");
+    let takeover_b = leases
+        .claim_authorized(DEFAULT_CELL_ID, &shared, &org_b, "gw-2", 300, &serial_b)
+        .await
+        .expect("a peer tries org B's live lease");
+    observed.push(format!(
+        "B back at epoch {}; peer takes A={:?} B={:?}",
+        claim_b.epoch,
+        (takeover_a.claimed, takeover_a.epoch, takeover_a.owner_node),
+        (takeover_b.claimed, takeover_b.epoch, takeover_b.owner_node)
+    ));
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT executor_id || '@' || org_id || ':' || COALESCE(owner_node, '-') || ':' || epoch \
+         FROM executor_gateways ORDER BY 1",
+    )
+    .fetch_all(&admin)
+    .await
+    .expect("read every lease as the superuser");
+    let mut rows: Vec<String> = rows
+        .into_iter()
+        .map(|row| {
+            relabel(
+                row,
+                &[
+                    (&shared, "<shared>"),
+                    (&stray, "<stray>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    rows.sort();
+    observed.push(format!("leases {rows:?}"));
+
+    // Maintenance reads the relation only with its audited setting.
+    let maintenance_login = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let maintenance = admin_pool(&maintenance_login).await;
+    let mut tx = maintenance.begin().await.expect("a maintenance transaction");
+    let closed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM executor_gateways")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("maintenance reads without the setting");
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("enable the audited maintenance context");
+    let gated: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM executor_gateways")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("maintenance reads with the setting");
+    tx.rollback().await.expect("end the maintenance read");
+    observed.push(format!("maintenance closed={closed} gated={gated}"));
+
+    let observed: Vec<String> = observed
+        .into_iter()
+        .map(|line| {
+            relabel(
+                line,
+                &[
+                    (&shared, "<shared>"),
+                    (&stray, "<stray>"),
+                    (&org_a, "<org-a>"),
+                    (&org_b, "<org-b>"),
+                ],
+            )
+        })
+        .collect();
+    log.record(format!("observed={observed:#?}"));
+
+    maintenance.close().await;
+    raw_request.close().await;
+    gateway.close().await;
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "claims A=(true, 1) B=(true, 1)".to_string(),
+            "renew A@1=true B@1=true".to_string(),
+            "bind org B's lease to org A's SVID: refused".to_string(),
+            "presence for A: [\"<shared>@<org-a>\"]; direct read: permission denied".to_string(),
+            "presence for B: [\"<shared>@<org-b>\"]; direct read: permission denied".to_string(),
+            "presence for unsigned: []; direct read: permission denied".to_string(),
+            "release B@1=true".to_string(),
+            "B back at epoch 2; peer takes A=(true, 2, Some(\"gw-2\")) \
+             B=(false, 2, Some(\"gw-1\"))"
+                .to_string(),
+            "leases [\"<shared>@<org-a>:gw-2:2\", \"<shared>@<org-b>:gw-1:2\", \
+             \"<stray>@<org-b>:gw-1:1\"]"
+                .to_string(),
+            "maintenance closed=0 gated=3".to_string(),
+        ],
+        "each organization's lease on one executor id must be its own, and the presence \
+         resolver must return a lease only to its own organization through its own SVID"
     );
 }
 
@@ -8632,9 +8917,10 @@ impl ah_ampa_placement::InstallChannelLookup for UnusedInstallLookup {
 ///
 /// * The org-qualified store functions, read the way the executor gateway reads
 ///   them (through its organization-agnostic inventory policy), list and hash
-///   one organization's inventory only. The gateway login holds no UPDATE on
-///   the inventory, so a heartbeat health diff cannot be applied on hosted yet
-///   (Executor-Enrollment M8.e, recorded as pending).
+///   one organization's inventory only. A heartbeat health diff (Executor-Enrollment
+///   M8.e, Batch 11d) updates the diff's own organization's rows only, through
+///   the gateway login's UPDATE of the health columns, which covers no other
+///   column; the request role cannot update the inventory at all.
 /// * The chat-install placement evaluation and the cross-agent directory's
 ///   capability snapshot, read in the organization's signed transaction on the
 ///   restricted request login, see that organization's executors only. On the
@@ -8770,6 +9056,64 @@ async fn hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id
         }
     });
     observed.push(format!("gateway applies org A's health diff: {applied:?}"));
+    // Executor-Enrollment M8.e: the gateway login updates the health columns
+    // of the diff's own organization only, and no other column; the request
+    // role updates none, even in its own organization's signed transaction.
+    let health_of = |features: Vec<ah_domain_types::executor_features::FeatureDescriptor>| {
+        features
+            .into_iter()
+            .map(|feature| {
+                format!(
+                    "{}={}",
+                    feature.name.as_str(),
+                    match feature.health {
+                        ah_domain_types::executor_features::FeatureHealth::Available => "available",
+                        _ => "not-available",
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for org in [&org_a, &org_b] {
+        let listed = store
+            .list_for_executor_of_org(&shared, org)
+            .await
+            .map(health_of)
+            .map_err(|error| error.to_string());
+        observed.push(format!("after the diff {org} holds {listed:?}"));
+    }
+    let denied = |result: Result<sqlx::any::AnyQueryResult, sqlx::Error>| match result {
+        Ok(done) => format!("ok:{}", done.rows_affected()),
+        Err(error) if error.to_string().contains("permission denied") => {
+            "permission denied".to_string()
+        }
+        Err(error) => error.to_string(),
+    };
+    let mut gateway_tx = gateway.begin().await.expect("a gateway transaction");
+    let other_column = sqlx::query(
+        "UPDATE executor_features SET feature_version = '9.9.9' WHERE executor_id = $1",
+    )
+    .bind(&shared)
+    .execute(&mut *gateway_tx)
+    .await;
+    gateway_tx.rollback().await.expect("roll back the gateway probe");
+    observed.push(format!(
+        "gateway updates another column: {}",
+        denied(other_column)
+    ));
+    let mut signed_a = request_db.begin_tenant_tx(&org_a).await.expect("signed org transaction");
+    let request_update = sqlx::query(
+        "UPDATE executor_features SET health = 'unavailable', health_detail = 'forged', \
+           updated_at = 'now' WHERE executor_id = $1",
+    )
+    .bind(&shared)
+    .execute(&mut *signed_a)
+    .await;
+    drop(signed_a);
+    observed.push(format!(
+        "request role updates its own org's health: {}",
+        denied(request_update)
+    ));
 
     // The chat-install placement evaluation, in each org's signed transaction
     // and on the bare request pool.
@@ -8899,7 +9243,12 @@ async fn hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id
              inventory's: true"
                 .to_string(),
             "the two orgs' hashes differ: true".to_string(),
-            "gateway applies org A's health diff: Err(\"permission denied\")".to_string(),
+            "gateway applies org A's health diff: Ok(1)".to_string(),
+            "after the diff <org-a> holds Ok([\"os.linux=available\", \"vm.kvm=not-available\"])"
+                .to_string(),
+            "after the diff <org-b> holds Ok([\"os.windows=available\"])".to_string(),
+            "gateway updates another column: permission denied".to_string(),
+            "request role updates its own org's health: permission denied".to_string(),
             "install placement for A: candidates=[\"<a-only>\", \"<shared>\"] \
              report=[(\"<a-only>\", 0), (\"<shared>\", 0)]"
                 .to_string(),

@@ -1470,32 +1470,49 @@ async fn mark_stopping_if_needed(
 /// `Degraded`, or `Lost` (still within its reattach window). A `Reaped` or
 /// absent executor is dead. A lease with no `executor_id` (create never
 /// enrolled) is not live.
+///
+/// The executor is the lease organization's own. Presence is keyed by
+/// `(executor_id, org_id)`, and an executor id is not unique across
+/// organizations (an attested id is the cloud instance id). In a
+/// multi-tenant deployment the lease reads only its own organization's
+/// presence row ([`PresenceScope::for_request`]): another organization's row
+/// under the same id says nothing about this lease's instance, and any
+/// member of an organization can create its organization's row under any
+/// executor id through the REST heartbeat, which must not keep another
+/// organization's instance from being reaped. A single-user deployment has
+/// one organization, whose request tenant need not match the label its local
+/// gateway stamps on presence rows, so there the lease reads the id's only
+/// row (its unscoped binding).
+///
+/// [`PresenceScope::for_request`]: ah_rest_server::executor_presence::PresenceScope::for_request
 pub struct PresenceLiveness {
     registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
 }
 
 impl PresenceLiveness {
-    /// Wrap the shared presence registry.
+    /// Wrap the shared presence registry of a `deployment_mode` deployment.
     pub fn new(
         registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+        deployment_mode: ah_rest_server::config::DeploymentMode,
     ) -> Arc<Self> {
-        Arc::new(Self { registry })
+        Arc::new(Self {
+            registry,
+            deployment_mode,
+        })
     }
 }
 
 #[async_trait]
 impl SessionLiveness for PresenceLiveness {
     async fn is_live(&self, lease: &InstanceLease, salvage_window: Duration) -> bool {
-        use ah_rest_server::executor_presence::ExecutorPresence;
+        use ah_rest_server::executor_presence::{ExecutorPresence, PresenceScope};
         let Some(executor_id) = lease.executor_id.as_deref() else {
             return false;
         };
-        // The lease names one cloud instance, and an attested executor id is
-        // that instance's id. Presence is keyed by `(executor_id, org_id)`, so
-        // the id can have one row per organization; the instance is live when
-        // any of them is. Liveness must never be under-reported here: a false
-        // "dead" lets the reaper destroy a running instance.
-        self.registry.snapshots_of_executor(executor_id).await.iter().any(|record| {
+        // Only the lease's own organization's row (see the type's docs).
+        let scope = PresenceScope::for_request(self.deployment_mode, &lease.org_id);
+        self.registry.snapshot_in(executor_id, &scope).await.is_some_and(|record| {
             // The presence FSM declares an executor `Reaped` only after the
             // canonical `reattach_window` elapses. The reconciler's
             // EFFECTIVE salvage window is `>= reattach_window` and may be
@@ -1527,6 +1544,7 @@ pub fn spawn_reconciler(
     pool: AnyPool,
     deployment_id: String,
     presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
     interval: Duration,
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
@@ -1558,7 +1576,7 @@ pub fn spawn_reconciler(
         )
         .await;
 
-        let liveness = PresenceLiveness::new(presence) as Arc<dyn SessionLiveness>;
+        let liveness = PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
         let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
         let metrics = reconciler.metrics();
 
@@ -1698,6 +1716,65 @@ mod tests {
         let now = ah_local_db::instance_leases::now_iso8601_pub();
         let age = age_since(&now).expect("parse");
         assert!(age < Duration::from_secs(5));
+    }
+
+    fn lease_of(org_id: &str, executor_id: &str) -> InstanceLease {
+        InstanceLease {
+            lease_id: format!("lease-{org_id}"),
+            org_id: org_id.to_string(),
+            session_id: None,
+            session_group_id: None,
+            orchestrator: "test".to_string(),
+            lease_kind: ah_local_db::LeaseKind::SessionInstance,
+            state: LeaseState::Running,
+            desired: ah_local_db::DesiredState::Running,
+            cloud_resource_uri: None,
+            vm_id: Some(executor_id.to_string()),
+            executor_id: Some(executor_id.to_string()),
+            region: None,
+            team_id: None,
+            shard_id: None,
+            last_seen_at: None,
+            attributes: None,
+            created_at: ah_local_db::instance_leases::now_iso8601_pub(),
+            updated_at: ah_local_db::instance_leases::now_iso8601_pub(),
+        }
+    }
+
+    /// Hosted-Tenant-Isolation Batch 11d: in a multi-tenant deployment a
+    /// lease reads only its own organization's presence row. Org B's live
+    /// executor under the same instance id says nothing about org A's lease,
+    /// whose executor is gone; before, any organization's live row kept org
+    /// A's instance from being reaped. A single-user deployment has one
+    /// organization and reads the id's only row whatever label it carries.
+    #[tokio::test]
+    async fn presence_liveness_reads_only_the_lease_orgs_row() {
+        use ah_rest_server::config::DeploymentMode;
+        use ah_rest_server::executor_presence::{
+            EnrollmentProvenance, ExecutorPresenceRegistry, PresenceConfig,
+        };
+        let registry = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+        registry
+            .register_in_org(
+                "i-shared",
+                "org-b",
+                "i-shared",
+                EnrollmentProvenance::Operator,
+                std::time::Instant::now(),
+            )
+            .await;
+        let window = registry.cfg().reattach_window;
+        let hosted = PresenceLiveness::new(registry.clone(), DeploymentMode::MultiTenant);
+        let local = PresenceLiveness::new(registry, DeploymentMode::SingleUser);
+        assert_eq!(
+            (
+                hosted.is_live(&lease_of("org-a", "i-shared"), window).await,
+                hosted.is_live(&lease_of("org-b", "i-shared"), window).await,
+                local.is_live(&lease_of("tenant-zero", "i-shared"), window).await,
+            ),
+            (false, true, true),
+            "a multi-tenant lease is live only on its own organization's presence row"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

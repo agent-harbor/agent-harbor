@@ -40,6 +40,7 @@ use ah_local_db::{
     AnyPool, Database, IntendParams, LeaseKind, LeaseState, LeaseStore, SalvageWindowStore,
     ServerNodeStore, lease_tags,
 };
+use ah_rest_server::config::DeploymentMode;
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -237,7 +238,8 @@ fn reconciler(
     let reattach = registry.cfg().reattach_window;
     let mut config = ReconcileConfig::new(DEPLOYMENT, reattach);
     config.creating_ttl = Duration::from_millis(1);
-    let liveness = PresenceLiveness::new(registry) as Arc<dyn SessionLiveness>;
+    let liveness =
+        PresenceLiveness::new(registry, DeploymentMode::SingleUser) as Arc<dyn SessionLiveness>;
     let mut orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>> = HashMap::new();
     orchestrators.insert(cloud.cloud_id().to_string(), cloud);
     Reconciler::new(pool, orchestrators, liveness, config)

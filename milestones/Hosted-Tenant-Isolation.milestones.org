@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :spec: Hosted-Tenant-Isolation.md
-  :next_steps: M3 (Batch 10, instance_leases in the platform registry with a signed orchestrator) is the highest-exposure open gap; M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) follow; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 and the executor_gateways ownership lease (filed issue) need owner decisions before any code.
-  :last_updated: 2026-09-30
+  :next_steps: M3 (Batch 10, instance_leases in the platform registry with a signed orchestrator) is the highest-exposure open gap; M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) follow; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 needs an owner decision before any code.
+  :last_updated: 2026-10-01
   :current_milestone: M3
-  :executive_summary: 76 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory and presence org-keyed (B11c); open: vault x3 (B9), instance_leases (B10), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch and executor_gateways lease decisions.
+  :executive_summary: 77 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); open: vault x3 (B9), instance_leases (B10), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch decision.
   :END:
 
 * Introduction
@@ -41,7 +41,8 @@
   - the vault uses split user-scoped and org-scoped storage;
   - =share_grants= resolves through a SECURITY DEFINER keyed by
     =(session_id, token)=, with no token hashing;
-  - =executor_gateways= is pure control plane, per the HA spec;
+  - =executor_gateways= is pure control plane, per the HA spec (revised on
+    2026-10-01: its ownership lease is keyed by organization too, see M6);
   - =org_deletion_jobs= gets an org policy plus a worker-pool sweeper.
 
 * Milestones
@@ -169,8 +170,8 @@
       status: passing
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: migrator_converges_the_executor_gateway_control_plane
-      description: Batch 11; exact gateway privileges, issued_svids forced on tenant, the presence definer
-      status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
+      description: Batch 11; exact gateway privileges, issued_svids forced on tenant, the presence definer (Batch 11d - executor_gateways under the forced floor on org_id, a dropped tenant policy and maintenance grant repaired)
+      status: passing 2026-10-01 (Batch 11d, ephemeral PostgreSQL 16.14)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: real_hosted_gateway_claims_only_the_connection_orgs_command_for_a_shared_executor_id
       description: Batch 11b; with two orgs holding the same executor id, each connection claims only its own org's command
@@ -311,10 +312,10 @@
       description: a tenant-column table that nobody registered or exempted makes hosted boot refuse (tracked as the pending platform M14 entry of the same name)
       status: pending
 
-** M6: Hosted executor inventory and presence keyed by org
+** M6: Hosted executor inventory, presence and ownership lease keyed by org
    :PROPERTIES:
    :status: completed
-   :completed: 2026-09-30
+   :completed: 2026-10-01
    :depends_on: M1
    :complexity: medium
    :END:
@@ -327,21 +328,31 @@
    presence keyed by executor id alone). No grant, convergence or schema
    changed.
 
-   One durable executor-id-only structure is left, and it needs an owner
-   decision: the =executor_gateways= ownership lease is keyed by
-   =(cell_id, executor_id)=, so two orgs' same-id executors still cannot both
-   hold a gateway connection. It is filed as
-   [[file:../issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md][the ownership-lease issue]]
-   and listed under the open decisions of
-   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md]].
-   The in-process structures that only matter once that lease allows two
-   orgs per id (the access point's fleet registry and its route cleanup, and
-   the reconciler's any-org lease liveness) are recorded with that issue and
-   rule 8 of the spec.
-   The heartbeat health-diff wiring the org-qualified store functions exist
-   for is Executor-Enrollment M8.e, recorded there as pending. The served
-   chat-install placement info still fails on hosted before it reads any
-   inventory, because chat org installs have no hosted store; that is filed as
+   Batch 11d closed the last executor-id-only structures, after the owner
+   decided on 2026-10-01 to key the =executor_gateways= ownership lease by
+   organization (reversing the org-free relation of Batch 11). The lease is
+   one row per =(cell_id, executor_id, org_id)= (migration
+   =20261001000001_executor_gateways_org_lease=, both backends), =org_id=
+   being the tenant of the SVID the connection presented; the relation is
+   class G under the forced tenant floor with no request access, and the
+   presence resolver matches the lease's organization as well as its bound
+   SVID's. Two organizations' executors under one id now both stay connected
+   to one gateway. The in-process structures that only mattered once that was
+   possible are keyed the same way: the access point's fleet registry
+   (=ExecutorRegistry=, whose HTTP CONNECT lookup refuses an id that names two
+   organizations' executors), its disconnect's session-route cleanup
+   (=forget_routes_for_executor= drops the organization's routes and
+   untenanted ones only), and the reconciler's lease liveness
+   (=PresenceLiveness= reads the lease's own organization in a multi-tenant
+   deployment). This closed
+   =issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md=.
+   The same batch wired the heartbeat health diff (Executor-Enrollment M8.e)
+   and gave the gateway login UPDATE of =executor_features= =health=,
+   =health_detail= and =updated_at= only.
+
+   The served chat-install placement info still fails on hosted before it
+   reads any inventory, because chat org installs have no hosted store; that
+   is filed as
    [[file:../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.md][the chat-install store issue]].
 
 *** Deliverables
@@ -360,6 +371,33 @@
       =apply_health_diff_of_org=. The executor-id-only forms are removed.
     - [X] The reaper revokes only the reaped org's SVIDs, in that org's signed
       transaction (=revoke_by_tenant_and_vm_on=).
+    - [X] Batch 11d: the =executor_gateways= ownership lease is one row per
+      =(cell_id, executor_id, org_id)= (migration
+      =20261001000001_executor_gateways_org_lease=, SQLite and PostgreSQL;
+      =org_id text NOT NULL=, the type of =issued_svids.tenant= and
+      =commands.org_id=). On upgrade a live lease takes its bound SVID's tenant
+      and keeps its owner and epoch; every other row is deleted (PostgreSQL),
+      and the SQLite relation is rebuilt empty. =ExecutorGatewayStore= names
+      the organization in every statement (claim, renew, release, read,
+      takeover), and =claim_authorized= refuses to bind a lease to an
+      organization its SVID does not name.
+    - [X] Batch 11d: =executor_gateways= is class G: the forced tenant floor
+      keyed on =org_id= with maintenance's gated read, the gateway's
+      constant-true policy, no request access. The presence resolver returns a
+      lease only when =gateway.org_id= is the signed org and its bound SVID is
+      that org's. Convergence, the boot posture check
+      (=validate_real_hosted_executor_gateway_control_plane=) and the
+      guardrail (covered as forced with =ah_tenant_isolation=) agree; it is not
+      a known gap.
+    - [X] Batch 11d: the access point's fleet registry (=ExecutorRegistry=) is
+      keyed by =(executor_id, org_id)=, and its HTTP CONNECT lookup refuses an
+      id two organizations share; =forget_routes_for_executor= takes the
+      organization and keeps another organization's routes;
+      =PresenceLiveness= reads only the lease's own organization's presence
+      row in a multi-tenant deployment.
+    - [X] Batch 11d: Executor-Enrollment M8.e (heartbeat health diff and
+      re-announce) with the gateway login's UPDATE of =executor_features=
+      =health=, =health_detail= and =updated_at= only.
 
 *** Verification
     - test_name: hosted_executor_inventory_endpoints_read_in_the_signed_org_context
@@ -367,8 +405,8 @@
       status: passing 2026-09-30
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
     - test_name: hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id
-      description: the gateway's org-qualified listing and hash, the chat-install placement evaluation and the cross-agent directory each see one org's inventory under a shared executor id; the gateway login cannot yet apply a health diff (M8.e)
-      status: passing 2026-09-30
+      description: the gateway's org-qualified listing and hash, the chat-install placement evaluation and the cross-agent directory each see one org's inventory under a shared executor id; the gateway login applies a health diff to its own org's rows and updates no other column, and the request role updates none
+      status: passing 2026-10-01
       file: crates/ah-rest-server/tests/hosted_boot_pg.rs
     - test_name: same_executor_id_of_two_orgs_on_one_gateway_stays_present_and_dispatches_independently
       description: two orgs' executors under one id on one gateway both stay connected; each org's commands go over its own connection; one org's disconnect leaves the other
@@ -390,6 +428,42 @@
       description: a multi-tenant REST heartbeat registers and refreshes the caller's org's presence row and never another org's under the same id
       status: passing 2026-10-01
       file: crates/ah-rest-server/src/handlers/executor_enrollment.rs
+    - test_name: two_orgs_share_one_executor_id_on_one_hosted_gateway
+      description: Batch 11d; through the access point's connection handler over mTLS QUIC as the restricted gateway login on a converged catalog, two orgs' executors under one instance id each hold, renew and release their own lease on one gateway, stay connected past a renewal, receive only their own org's commands (nothing dead-lettered), keep their own registry entry, presence row and session routes, and a Hello claiming another org than its SVID's is refused
+      status: passing 2026-10-01
+      file: crates/ah-cli/tests/executor_gateway_org_lease.rs
+    - test_name: real_hosted_gateway_leases_are_per_org_and_presence_returns_only_the_callers_lease
+      description: Batch 11d; per-org claim, renewal, release and takeover as the gateway login; the store refuses a lease bound to another org's SVID; the presence resolver returns each signed org its own lease only, and neither org a lease of one org bound to the other's serial
+      status: passing 2026-10-01
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: two_orgs_hold_independent_leases_on_one_executor_id
+      description: Batch 11d; the store's per-org claim, renewal, same-node re-claim, release and takeover on SQLite
+      status: passing 2026-10-01
+      file: crates/ah-local-db/src/executor_gateways.rs
+    - test_name: executor_gateways_org_lease_migration_keeps_live_leases_on_real_postgres
+      description: Batch 11d; the PostgreSQL upgrade under a non-superuser owner with forced row security keeps a live lease with its SVID's tenant, deletes the rest, restores FORCE, and the down migration refuses while two orgs share an id
+      status: passing 2026-10-01
+      file: crates/ah-local-db/tests/test_postgres.rs
+    - test_name: sqlite_upgrade_rekeys_executor_gateways_by_org_and_clears_stale_leases
+      description: Batch 11d; the SQLite upgrade rebuilds the lease keyed by org and empty
+      status: passing 2026-10-01
+      file: crates/ah-local-db/src/executor_gateways.rs
+    - test_name: executor_registry_keeps_two_orgs_executors_under_one_id_apart
+      description: Batch 11d; the fleet registry keeps two orgs' executors under one id apart (heartbeat counters, disconnect)
+      status: passing 2026-10-01
+      file: crates/ah-cli/src/agent/access_point.rs
+    - test_name: http_connect_refuses_an_executor_id_two_orgs_share
+      description: Batch 11d; the HTTP CONNECT relay refuses an id two orgs share with 409 and names neither org
+      status: passing 2026-10-01
+      file: crates/ah-cli/src/agent/access_point.rs
+    - test_name: forget_routes_for_executor_keeps_another_orgs_routes_under_the_same_id
+      description: Batch 11d; one org's disconnect drops its own and untenanted routes under the id, never another org's
+      status: passing 2026-10-01
+      file: crates/ah-rest-server/src/executor_routing.rs
+    - test_name: presence_liveness_reads_only_the_lease_orgs_row
+      description: Batch 11d; a multi-tenant lease is live only on its own org's presence row; a single-user lease reads the id's only row
+      status: passing 2026-10-01
+      file: crates/ah-cli/src/agent/reconciler.rs
 
 ** M7: Hosted resource-intent reaper
    :PROPERTIES:

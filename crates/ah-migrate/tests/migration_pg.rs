@@ -5143,7 +5143,8 @@ async fn migrator_forces_tenant_isolation_on_workspaces() {
 /// two tenant-floor policies plus the gateway's cross-org write policy scoped
 /// to the delivery worker login; request SELECT only; the delivery worker
 /// SELECT, INSERT and DELETE; maintenance SELECT; no platform worker
-/// authority. The table owns no sequence.
+/// authority. The table owns no sequence. The only column grant is the
+/// gateway's UPDATE of the health columns (a heartbeat's health diff).
 fn expected_executor_features_posture(names: &PgNames, gateway: &str) -> (String, Vec<String>) {
     let mut acl = vec![
         format!("{gateway}:DELETE"),
@@ -5159,11 +5160,15 @@ fn expected_executor_features_posture(names: &PgNames, gateway: &str) -> (String
         "ah_tenant_isolation",
     ];
     let org_predicate = format!("((org_id)::text = {}.current_org_id())", names.sec_schema);
+    let columns: Vec<String> = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS
+        .iter()
+        .map(|column| format!("{gateway}:{column}:UPDATE"))
+        .collect();
     (
         format!(
             "executor_features: enabled=true forced=true policies={policies:?} \
              tenant_policy_exact=true acl={acl:?} request=[\"SELECT\"] column_access=true \
-             sequences=[]"
+             sequences=[] columns={columns:?}"
         ),
         vec![
             format!(
@@ -5183,7 +5188,11 @@ fn expected_executor_features_posture(names: &PgNames, gateway: &str) -> (String
 /// `executor_features` posture: the relation posture and every policy.
 async fn executor_features_posture(pool: &PgPool, names: &PgNames) -> (String, Vec<String>) {
     (
-        signed_request_tenant_posture(pool, names, "executor_features").await,
+        format!(
+            "{} columns={:?}",
+            signed_request_tenant_posture(pool, names, "executor_features").await,
+            relation_column_acl(pool, "public.executor_features").await
+        ),
         owner_keyed_policies(pool, "executor_features").await,
     )
 }
@@ -5290,6 +5299,8 @@ async fn migrator_forces_tenant_isolation_on_executor_features() {
          GRANT UPDATE (health) ON TABLE executor_features TO {request}; \
          GRANT SELECT ON TABLE executor_features TO {worker}; \
          GRANT UPDATE ON TABLE executor_features TO {gateway}; \
+         GRANT UPDATE (attributes, org_id) ON TABLE executor_features TO {gateway}; \
+         REVOKE UPDATE (health) ON TABLE executor_features FROM {gateway}; \
          GRANT SELECT, INSERT, DELETE ON TABLE executor_features TO {delivery_worker}; \
          REVOKE SELECT ON TABLE executor_features FROM {maintenance}",
         gateway_policy = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
@@ -5387,11 +5398,27 @@ async fn migrator_forces_tenant_isolation_on_executor_features() {
         .map(|done| done.rows_affected());
     gateway_tx.rollback().await.expect("rollback gateway probe");
     let mut gateway_tx = role_transaction(&inspect, &gateway).await;
-    let gateway_update = sqlx::query("UPDATE executor_features SET health = 'degraded'")
+    let gateway_update = sqlx::query(
+        "UPDATE executor_features SET health = 'degraded', health_detail = 'probe', \
+           updated_at = 'now' WHERE executor_id = 'exec-a'",
+    )
+    .execute(&mut *gateway_tx)
+    .await
+    .map(|done| done.rows_affected());
+    gateway_tx.rollback().await.expect("rollback gateway update probe");
+    let mut gateway_tx = role_transaction(&inspect, &gateway).await;
+    let gateway_restamp = sqlx::query("UPDATE executor_features SET org_id = org_id")
         .execute(&mut *gateway_tx)
         .await
         .map(|done| done.rows_affected());
-    gateway_tx.rollback().await.expect("rollback gateway update probe");
+    gateway_tx.rollback().await.expect("rollback gateway re-stamp probe");
+    let mut gateway_tx = role_transaction(&inspect, &gateway).await;
+    let gateway_attributes =
+        sqlx::query("UPDATE executor_features SET attributes = '\\x7b7d'::bytea")
+            .execute(&mut *gateway_tx)
+            .await
+            .map(|done| done.rows_affected());
+    gateway_tx.rollback().await.expect("rollback gateway attributes probe");
     let mut gateway_tx = role_transaction(&inspect, &gateway).await;
     let orgless = sqlx::query(
         "INSERT INTO executor_features (executor_id, feature_name, feature_version, \
@@ -5410,10 +5437,13 @@ async fn migrator_forces_tenant_isolation_on_executor_features() {
         other => probe_outcome(other),
     };
     observed.push(format!(
-        "gateway select={} clear exec-b={} update={} org-less insert={orgless}",
+        "gateway select={} clear exec-b={} update health={} re-stamp org={} \
+         update attributes={} org-less insert={orgless}",
         probe_outcome(gateway_read),
         probe_outcome(gateway_clear),
         probe_outcome(gateway_update),
+        probe_outcome(gateway_restamp),
+        probe_outcome(gateway_attributes),
     ));
 
     let mut maintenance = role_transaction(&inspect, &names.maintenance).await;
@@ -5488,8 +5518,9 @@ async fn migrator_forces_tenant_isolation_on_executor_features() {
         "mark own unavailable signed-a=permission-denied".to_string(),
         "erase own signed-a=permission-denied".to_string(),
         "truncate signed-a=permission-denied".to_string(),
-        "gateway select=ok:[\"exec-a\", \"exec-b\"] clear exec-b=ok:1 \
-         update=permission-denied org-less insert=not-null-violation"
+        "gateway select=ok:[\"exec-a\", \"exec-b\"] clear exec-b=ok:1 update health=ok:1 \
+         re-stamp org=permission-denied update attributes=permission-denied \
+         org-less insert=not-null-violation"
             .to_string(),
         "maintenance closed=ok:[] gated=ok:[\"exec-a\", \"exec-b\"] delete=permission-denied \
          platform worker=permission-denied delivery worker=permission-denied"
@@ -5633,7 +5664,9 @@ fn expected_gateway_control_plane_posture(names: &PgNames) -> Vec<String> {
     ];
     let mut gateways_acl = gateway_writes.clone();
     gateways_acl.push(format!("{}:SELECT", names.owner));
+    gateways_acl.push(format!("{}:SELECT", names.maintenance));
     gateways_acl.sort();
+    let lease_predicate = format!("(org_id = {}.current_org_id())", names.sec_schema);
     gateway_writes.sort();
     let mut svid_acl = vec![
         format!("{gateway}:SELECT"),
@@ -5671,14 +5704,20 @@ fn expected_gateway_control_plane_posture(names: &PgNames) -> Vec<String> {
                     ah_local_db::HOSTED_EXECUTOR_GATEWAY_POLICY
                 ),
                 format!(
+                    "ah_maintenance_read|r|{}|(current_setting('ah.maintenance'::text, true) \
+                     = 'on'::text)|<null>",
+                    names.maintenance
+                ),
+                format!(
                     "{}|r|{}|true|<null>",
                     ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY,
                     names.owner
                 ),
+                format!("ah_tenant_isolation|*|PUBLIC|{lease_predicate}|{lease_predicate}"),
             ]
         ),
         format!("executor_gateways request={none}"),
-        format!("executor_gateways maintenance={none}"),
+        "executor_gateways maintenance=[\"SELECT\"] column_access=true".to_string(),
         format!("executor_gateways worker={none}"),
         format!("executor_gateways delivery={none}"),
         "executor_gateways gateway=[\"SELECT\", \"INSERT\", \"UPDATE\"] column_access=true"
@@ -5825,6 +5864,8 @@ async fn migrator_converges_the_executor_gateway_control_plane() {
          GRANT SELECT, INSERT ON TABLE server_nodes TO {request}; \
          ALTER TABLE executor_gateways NO FORCE ROW LEVEL SECURITY; \
          CREATE POLICY stale_permissive_policy ON executor_gateways USING (true); \
+         DROP POLICY ah_tenant_isolation ON executor_gateways; \
+         REVOKE SELECT ON TABLE executor_gateways FROM {maintenance}; \
          GRANT SELECT, UPDATE ON TABLE executor_gateways TO {request}; \
          DROP POLICY {svid_policy} ON issued_svids; \
          GRANT DELETE ON TABLE issued_svids TO {request}; \
@@ -5835,6 +5876,7 @@ async fn migrator_converges_the_executor_gateway_control_plane() {
          GRANT EXECUTE ON FUNCTION {presence}() TO PUBLIC",
         worker = names.worker,
         request = names.request,
+        maintenance = names.maintenance,
         svid_policy = ah_local_db::HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
         commands_policy = ah_local_db::HOSTED_COMMANDS_GATEWAY_POLICY,
         presence = ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
@@ -5862,9 +5904,9 @@ async fn migrator_converges_the_executor_gateway_control_plane() {
            VALUES ('a1', '{org_a}', 'exec-a', 'spiffe://t/ah/executor/exec-a', 1, 4102444800), \
                   ('b1', '{org_b}', 'exec-b', 'spiffe://t/ah/executor/exec-b', 1, 4102444800); \
          INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch, \
-             lease_deadline, svid_serial) \
-           VALUES ('c', 'exec-a', 'gw-1', 1, '2100-01-01T00:00:00.000Z', 'a1'), \
-                  ('c', 'exec-b', 'gw-1', 1, '2100-01-01T00:00:00.000Z', 'b1'); \
+             lease_deadline, svid_serial, org_id) \
+           VALUES ('c', 'exec-a', 'gw-1', 1, '2100-01-01T00:00:00.000Z', 'a1', '{org_a}'), \
+                  ('c', 'exec-b', 'gw-1', 1, '2100-01-01T00:00:00.000Z', 'b1', '{org_b}'); \
          INSERT INTO commands (command_id, executor_id, cell_id, shard_id, org_id, \
              shard_epoch, verb, idempotent, state, created_at) \
            VALUES ('cmd-b', 'exec-b', 'c', 's', '{org_b}', 1, 'v', 0, 'queued', 't')",
@@ -6098,9 +6140,7 @@ async fn migrator_converges_the_executor_gateway_control_plane() {
         "worker nodes/gateways/svids=[\"permission-denied\", \"permission-denied\", \
          \"permission-denied\"]"
             .to_string(),
-        "maintenance nodes/gateways/svids=[\"permission-denied\", \"permission-denied\", \
-         \"ok:0\"]"
-            .to_string(),
+        "maintenance nodes/gateways/svids=[\"permission-denied\", \"ok:0\", \"ok:0\"]".to_string(),
         "maintenance gated svids=ok:[\"a1\", \"b1\"]".to_string(),
     ];
     assert_eq!(

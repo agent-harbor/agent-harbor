@@ -217,7 +217,7 @@ pub async fn serve_over_l4(url: &str) -> anyhow::Result<()> {
     // The gateway claims the executor's connection by executor_id (durable-HA
     // executor-gateway ownership — the M5 store).
     let gw = ExecutorGatewayStore::new(&pool);
-    let gclaim = gw.claim(CELL, &executor_id, &gateway_node, 300).await?;
+    let gclaim = gw.claim(CELL, &executor_id, &org, &gateway_node, 300).await?;
     anyhow::ensure!(
         gclaim.claimed,
         "gateway {gateway_node} must claim the executor connection by executor_id"

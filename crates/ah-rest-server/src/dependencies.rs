@@ -1157,6 +1157,9 @@ const REAL_HOSTED_EXECUTOR_FEATURES_REQUEST_PRIVILEGES: &str = "SELECT";
 /// `executor_features`, sorted and comma-separated: replace-on-`Hello` and
 /// clear-on-disconnect are DELETE and INSERT, and DELETE's WHERE needs SELECT
 /// (`EXECUTOR_FEATURES_GATEWAY_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
+/// Its UPDATE is column-level
+/// ([`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`]), so
+/// `has_table_privilege(..., 'UPDATE')` is false.
 const REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES: &str = "DELETE,INSERT,SELECT";
 
 /// Assert `executor_features` carries exactly the posture ah-migrate
@@ -1169,8 +1172,10 @@ const REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES: &str = "DELETE,INSERT,SE
 /// [`REAL_HOSTED_EXECUTOR_FEATURES_REQUEST_PRIVILEGES`] for the request role,
 /// `SELECT` for maintenance, [`REAL_HOSTED_EXECUTOR_FEATURES_GATEWAY_PRIVILEGES`]
 /// for the gateway and nothing for the platform or delivery worker; a direct
-/// ACL of exactly those non-grantable entries; and no column privilege for any
-/// role.
+/// ACL of exactly those non-grantable entries; and a column ACL of exactly the
+/// gateway's non-grantable UPDATE of
+/// [`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`] (a
+/// heartbeat's health diff), with no other column privilege for any role.
 async fn validate_real_hosted_executor_features_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -1191,7 +1196,7 @@ async fn validate_real_hosted_executor_features_relation(
         String,
         String,
         String,
-        bool,
+        String,
     );
     let effective = |role: &str| {
         format!(
@@ -1242,11 +1247,20 @@ async fn validate_real_hosted_executor_features_relation(
              FROM aclexplode(COALESCE( \
                relation.relacl, acldefault('r', relation.relowner))) privilege \
              WHERE privilege.grantee <> relation.relowner), ''), \
-           NOT EXISTS (SELECT 1 \
+           COALESCE((SELECT string_agg(attribute.attname::text || ':' \
+                          || CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                                  ELSE pg_get_userbyid(privilege.grantee)::text END \
+                          || ':' || privilege.privilege_type \
+                          || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END, \
+                        ',' ORDER BY (attribute.attname::text || ':' \
+                                      || CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                                              ELSE pg_get_userbyid(privilege.grantee)::text \
+                                         END || ':' || privilege.privilege_type) \
+                                     COLLATE \"C\") \
              FROM pg_catalog.pg_attribute attribute \
              CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
              WHERE attribute.attrelid = relation.oid \
-               AND privilege.grantee <> relation.relowner) \
+               AND privilege.grantee <> relation.relowner), '') \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
@@ -1284,7 +1298,7 @@ async fn validate_real_hosted_executor_features_relation(
         worker_privileges,
         delivery_privileges,
         direct_acl,
-        no_column_acl,
+        column_acl,
     )) = posture
     else {
         anyhow::bail!(
@@ -1309,6 +1323,13 @@ async fn validate_real_hosted_executor_features_relation(
         && worker_privileges.is_empty()
         && delivery_privileges.is_empty();
     let exact_acl = direct_acl == expected_acl.join(",");
+    let mut expected_column_acl: Vec<String> =
+        ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS
+            .iter()
+            .map(|column| format!("{column}:{gateway_role}:UPDATE"))
+            .collect();
+    expected_column_acl.sort();
+    let exact_column_acl = column_acl == expected_column_acl.join(",");
     if !(rls
         && forced
         && owner_safe
@@ -1318,14 +1339,14 @@ async fn validate_real_hosted_executor_features_relation(
         && exact_policy_set
         && grants
         && exact_acl
-        && no_column_acl)
+        && exact_column_acl)
     {
         anyhow::bail!(
             "real-hosted executor inventory relation `executor_features` lacks exact \
              forced-RLS policies/grants (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
              tenant_policy={tenant_policy}, maintenance_policy={maintenance_policy}, \
              gateway_policy={gateway_policy}, exact_policy_set={exact_policy_set}, \
-             grants={grants}, exact_acl={exact_acl}, no_column_acl={no_column_acl}); \
+             grants={grants}, exact_acl={exact_acl}, exact_column_acl={exact_column_acl}); \
              refusing production startup"
         );
     }
@@ -1668,11 +1689,11 @@ const REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES: &str = "DELETE,SELECT";
 ///
 /// * `server_nodes`: no row security, the gateway's SELECT/INSERT/UPDATE and
 ///   no other grantee;
-/// * `executor_gateways`: ENABLE+FORCE row security with exactly the gateway's
-///   `ALL USING (true) WITH CHECK (true)` policy and the schema owner's
-///   SELECT-only presence policy, the gateway's SELECT/INSERT/UPDATE and the
-///   owner's SELECT, and no privilege for the request role, maintenance, or
-///   either worker;
+/// * `executor_gateways`: the forced tenant floor keyed on `org_id` (the
+///   lease's organization), the gateway's `ALL USING (true) WITH CHECK (true)`
+///   policy and the schema owner's SELECT-only presence policy, the gateway's
+///   SELECT/INSERT/UPDATE, maintenance's gated SELECT and the owner's SELECT,
+///   and no privilege for the request role or either worker;
 /// * `issued_svids`: the forced tenant floor keyed on `tenant`, the gateway's
 ///   SELECT-only lookup policy, request SELECT/INSERT plus UPDATE of
 ///   `revoked_at` only, SELECT for maintenance, the gateway and the resolver
@@ -1741,8 +1762,12 @@ async fn validate_real_hosted_executor_gateway_control_plane(
     )
     .await?;
 
+    // The ownership lease is keyed by organization: the forced tenant floor
+    // keyed on `org_id`, with no request access.
+    let lease_predicate = format!("org_id={}.current_org_id", names.sec_schema);
     let mut gateways_acl = gateway_writes(gateway_role);
     gateways_acl.push(format!("{}:SELECT", names.owner));
+    gateways_acl.push(format!("{}:SELECT", names.maintenance));
     require_exact_relation_posture(
         pool,
         &principals,
@@ -1752,13 +1777,19 @@ async fn validate_real_hosted_executor_gateway_control_plane(
             policies: vec![
                 format!("{HOSTED_EXECUTOR_GATEWAY_POLICY}|*|{gateway_role}|true|true"),
                 format!(
+                    "ah_maintenance_read|r|{}|current_setting'ah.maintenance'::text,true='on'::text\
+                     |<null>",
+                    names.maintenance
+                ),
+                format!(
                     "{HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY}|r|{}|true|<null>",
                     names.owner
                 ),
+                format!("ah_tenant_isolation|*|PUBLIC|{lease_predicate}|{lease_predicate}"),
             ],
             acl: sorted(gateways_acl),
             column_acl: Vec::new(),
-            effective: effective("", "", "INSERT,SELECT,UPDATE"),
+            effective: effective("", "SELECT", "INSERT,SELECT,UPDATE"),
         },
     )
     .await?;

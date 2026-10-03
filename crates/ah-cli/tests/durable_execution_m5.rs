@@ -164,7 +164,7 @@ async fn one_executor_serves_multiple_teams() {
     // owned by exactly one gateway, independent of team.
     let executor_id = "exec-shared";
     let gw = ExecutorGatewayStore::new(&pool);
-    let claim = gw.claim(CELL, executor_id, "gateway-1", 300).await.unwrap();
+    let claim = gw.claim(CELL, executor_id, "org", "gateway-1", 300).await.unwrap();
     assert!(
         claim.claimed,
         "gateway claims the executor connection by executor_id"
@@ -632,7 +632,7 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
 
     // The OLD gateway owns the connection and claims a command, then "dies"
     // mid-dispatch: the command is left claimed with an EXPIRED claim deadline.
-    let old_claim = gw.claim(CELL, executor_id, "gateway-old", 300).await.unwrap();
+    let old_claim = gw.claim(CELL, executor_id, "org", "gateway-old", 300).await.unwrap();
     assert!(old_claim.claimed);
     store.enqueue(&mk_cmd("cmd-x", executor_id, &shard, 1, false)).await.unwrap();
     // Claim with a negative TTL to model a dead gateway whose claim has expired.
@@ -648,7 +648,7 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
     assert_eq!(claimed.command_id, "cmd-x");
     store.mark_sent("cmd-x", "gateway-old").await.unwrap();
     // The old gateway dies before recording a result. Its gateway lease expires.
-    gw.set_deadline_for_test(CELL, executor_id, -10).await.unwrap();
+    gw.set_deadline_for_test(CELL, executor_id, "org", -10).await.unwrap();
 
     // ---- STEP 1: the executor RECONNECTS + re-auths to ANOTHER gateway. This is
     // a brand-new QUIC connection/endpoint — the peer does NOT adopt the old
@@ -657,7 +657,7 @@ async fn gateway_failover_reconnect_reassign_redeliver() {
 
     // ---- STEP 2: gateway OWNERSHIP of the executor_id is REASSIGNED via the
     // leaderless lease claim by the new gateway. ----
-    let new_claim = gw.claim(CELL, executor_id, "gateway-new", 300).await.unwrap();
+    let new_claim = gw.claim(CELL, executor_id, "org", "gateway-new", 300).await.unwrap();
     assert!(
         new_claim.claimed,
         "ownership reassigned to the new gateway via lease claim"
@@ -714,7 +714,7 @@ async fn gateway_reconnect_storm() {
     for i in 0..N {
         let exec = format!("exec-{i}");
         let shard = shard_id_for("org", "session", &i.to_string());
-        gw.claim(CELL, &exec, "gateway-a", 300).await.unwrap();
+        gw.claim(CELL, &exec, "org", "gateway-a", 300).await.unwrap();
         store
             .enqueue(&mk_cmd(&format!("cmd-{i}"), &exec, &shard, 1, true))
             .await
@@ -747,7 +747,7 @@ async fn gateway_reconnect_storm() {
     // ---- Gateway A dies: every gateway lease + command claim expires. ----
     for i in 0..N {
         let exec = format!("exec-{i}");
-        gw.set_deadline_for_test(CELL, &exec, -10).await.unwrap();
+        gw.set_deadline_for_test(CELL, &exec, "org", -10).await.unwrap();
     }
 
     // ---- While the executors are ABSENT (no gateway holds their connections),
@@ -767,7 +767,7 @@ async fn gateway_reconnect_storm() {
     for i in 0..reconnected {
         let exec = format!("exec-{i}");
         presence_b_connect(&presence_a, &exec).await; // reuse helper map (gateway B presence)
-        let claim = gw.claim(CELL, &exec, "gateway-b", 300).await.unwrap();
+        let claim = gw.claim(CELL, &exec, "org", "gateway-b", 300).await.unwrap();
         assert!(
             claim.claimed,
             "reconnecting executor's gateway ownership reassigned"
@@ -1323,7 +1323,7 @@ async fn non_idempotent_exec_dispatch_crash_reports_outcome_unknown() {
     let (presence, _server_task, _client, _conn, _ec) = stand_up_executor(&pool, executor_id).await;
     let store = CommandStore::new(&pool);
     let gw = ExecutorGatewayStore::new(&pool);
-    gw.claim(CELL, executor_id, "gateway-m5", 300).await.unwrap();
+    gw.claim(CELL, executor_id, "org", "gateway-m5", 300).await.unwrap();
     let mut cmd = mk_cmd(command_id, executor_id, &shard, 1, false);
     cmd.payload = Some(r#"{"agent":"claude","prompt":"do the irreversible thing"}"#.to_string());
     store.enqueue(&cmd).await.unwrap();

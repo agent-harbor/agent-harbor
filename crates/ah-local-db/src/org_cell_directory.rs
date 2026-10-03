@@ -843,20 +843,21 @@ impl<'a> OrgMove<'a> {
         // shard. No lease row is deleted on the source or created on the target —
         // the SAME lease rows survive, so no instance is leaked on either side.
         //
-        // executor_gateways are NOT re-stamped here, and deliberately so: the
-        // table is keyed by `executor_id` (PRIMARY KEY) with no org_id/team_id
-        // column — a gateway owns one executor's QUIC connection INDEPENDENT of
-        // which orgs/teams that executor serves (see `executor_gateways.rs`), so
-        // there is no such thing as "this org's gateway rows" to move. Gateway
-        // ownership re-binds via the relocated `commands`: after cutover the org's
-        // command rows carry the target cell, and the gateway that owns the
-        // executor consumes its commands for whichever cell now owns them. On
-        // failover the row is reclaimed on reconnect (reconnect + reassignment,
-        // never connection adoption). Because gateways are per-executor and not
-        // org-scoped, leaving them untouched leaks nothing for this org: the
-        // move's leak-freedom invariant is measured over the org-scoped,
-        // cell-stamped state (shards/operations/commands + the leases/sessions
-        // that hang off the shard), which is exactly what we re-home above.
+        // executor_gateways are NOT re-stamped here, and deliberately so. A row
+        // is one organization's short-lived connection-ownership lease on one
+        // executor id (keyed `(cell_id, executor_id, org_id)` since
+        // `20261001000001_executor_gateways_org_lease`; see
+        // `executor_gateways.rs`): it names the live QUIC connection a gateway
+        // holds, not durable execution state. It is never moved; it is
+        // released on disconnect or lapses with its DB-time deadline, and the
+        // executor's reconnect claims a fresh lease (reconnect + reassignment,
+        // never connection adoption). Gateway ownership re-binds via the
+        // relocated `commands`: after cutover the org's command rows carry the
+        // target cell, and the gateway that owns the executor's connection
+        // consumes its commands for whichever cell now owns them. The move's
+        // leak-freedom invariant is measured over the org-scoped, cell-stamped
+        // durable state (shards/operations/commands + the leases/sessions that
+        // hang off the shard), which is exactly what we re-home above.
         tx.commit().await?;
         Ok(moved)
     }

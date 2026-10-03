@@ -73,6 +73,7 @@ use ah_local_db::{
     connection::{PoolConfig, PostgresConfig, SslMode},
     lease_tags, shard_id_for,
 };
+use ah_rest_server::config::DeploymentMode;
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_vm::{
     ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
@@ -697,6 +698,7 @@ async fn e2e_noncoop_crash_two_replica_takeover_and_fence_cell() {
         &cell,
         &peer_node,
         DEPLOYMENT,
+        DeploymentMode::SingleUser,
         registry.clone(),
         orchestrators(cloud.clone()),
         300,
@@ -871,6 +873,7 @@ async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
         &cell,
         &peer_node,
         DEPLOYMENT,
+        DeploymentMode::SingleUser,
         registry.clone(),
         orchestrators(cloud.clone()),
         300,

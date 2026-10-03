@@ -445,7 +445,7 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
     // command, dispatches it (mark_sent). The executor journals it and starts
     // executing the side effect — then the GATEWAY DIES mid-command.
     let gw = ExecutorGatewayStore::new(&pool);
-    let g1 = gw.claim(CELL, &executor, "gw-1", 300).await?;
+    let g1 = gw.claim(CELL, &executor, &org, "gw-1", 300).await?;
     anyhow::ensure!(g1.claimed, "gw-1 should claim the executor gateway");
 
     let store = CommandStore::new(&pool);
@@ -487,13 +487,13 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
     // ---- GATEWAY gw-1 DIES (kill -9 in the VM). Model the death: its gateway
     //      lease + its command claim expire in DB time with NO graceful
     //      release. ----
-    gw.set_deadline_for_test(CELL, &executor, -30).await?;
+    gw.set_deadline_for_test(CELL, &executor, &org, -30).await?;
     store.set_claim_deadline_for_test(&command, -30).await?;
 
     // ---- The executor RECONNECTS to a PEER gateway gw-2, which reclaims the
     //      executor-gateway ownership leaderlessly and reclaims the expired
     //      command claim, then REDELIVERS. ----
-    let g2 = gw.claim(CELL, &executor, "gw-2", 300).await?;
+    let g2 = gw.claim(CELL, &executor, &org, "gw-2", 300).await?;
     anyhow::ensure!(
         g2.claimed,
         "gw-2 should reclaim the executor gateway after gw-1's lease expired"
@@ -537,7 +537,7 @@ pub async fn gateway_dies_midcommand(url: &str) -> anyhow::Result<()> {
     // The command is resolved on the queue exactly once (no double-action), with
     // the gateway now owned by the peer and no leaked claims.
     store.mark_succeeded(&command, Some("{\"exit\":0}"), "gw-2").await?;
-    let g = gw.get(CELL, &executor).await?.expect("gateway row");
+    let g = gw.get(CELL, &executor, &org).await?.expect("gateway row");
     anyhow::ensure!(
         g.owner_node.as_deref() == Some("gw-2"),
         "peer owns the gateway, got {:?}",

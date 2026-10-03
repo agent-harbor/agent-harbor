@@ -826,10 +826,9 @@ struct EnrolledExecutor {
     /// Unique identifier for this executor (from Hello message)
     executor_id: String,
 
-    /// Tenant this executor is bound to (validated during enrollment)
-    ///
-    /// Stored for future use in task dispatching and access control.
-    #[allow(dead_code)]
+    /// The organization this executor's validated SVID authorizes (never the
+    /// cleartext `Hello` claim): the other half of its [`ExecutorRegistry`]
+    /// key.
     org_id: String,
 
     /// The QUIC connection handle for this executor
@@ -923,6 +922,45 @@ impl EnrolledExecutor {
     }
 }
 
+/// The key of one live connection in the [`ExecutorRegistry`]: the executor id
+/// and the organization the connection's validated SVID authorizes.
+///
+/// An executor id alone does not name one executor: an attested id is the
+/// cloud instance id, which is not unique across organizations, so two
+/// organizations' executors can be connected to one gateway under one id at
+/// once, each holding its own ownership lease
+/// (Durable-Execution-State-and-HA.md §4).
+type ExecutorKey = (String, String);
+
+/// The registry key of `executor_id`'s connection bound to `org_id`.
+fn executor_key(executor_id: &str, org_id: &str) -> ExecutorKey {
+    (executor_id.to_string(), org_id.to_string())
+}
+
+/// What an executor-id lookup that names no organization found (the HTTP
+/// CONNECT relay's: its bearer token is the deployment's, not an
+/// organization's).
+enum ExecutorLookup {
+    /// No connected executor answers to the id.
+    Missing,
+    /// Exactly one connected executor answers to it.
+    Unique(Arc<RwLock<EnrolledExecutor>>),
+    /// More than one connected executor answers to it (under one executor id
+    /// that means executors of more than one organization); the lookup
+    /// refuses to pick one.
+    Ambiguous,
+}
+
+impl ExecutorLookup {
+    fn from_matches(mut matches: Vec<Arc<RwLock<EnrolledExecutor>>>) -> Self {
+        match matches.len() {
+            0 => Self::Missing,
+            1 => Self::Unique(matches.remove(0)),
+            _ => Self::Ambiguous,
+        }
+    }
+}
+
 /// Thread-safe registry tracking all enrolled executors.
 ///
 /// The registry provides methods to add, conditionally remove, list, and query executors.
@@ -931,12 +969,16 @@ impl EnrolledExecutor {
 ///
 /// # Security
 ///
-/// All operations that access executors should verify org_id to prevent
-/// cross-tenant data leakage.
+/// Every entry is keyed by `(executor_id, org_id)` ([`ExecutorKey`]), the
+/// organization being the one the connection's validated SVID authorizes, so
+/// two organizations' executors under one id are two entries: each keeps its
+/// own heartbeat counters and its own connection, and one's disconnect never
+/// removes the other. A lookup that names no organization (the HTTP CONNECT
+/// relay) answers only when the id names exactly one connected executor.
 #[derive(Clone, Default)]
 pub struct ExecutorRegistry {
-    /// Map of executor_id to enrolled executor entry
-    executors: Arc<RwLock<HashMap<String, Arc<RwLock<EnrolledExecutor>>>>>,
+    /// Map of `(executor_id, org_id)` to enrolled executor entry.
+    executors: Arc<RwLock<HashMap<ExecutorKey, Arc<RwLock<EnrolledExecutor>>>>>,
 }
 
 impl ExecutorRegistry {
@@ -945,53 +987,94 @@ impl ExecutorRegistry {
         Self::default()
     }
 
-    /// Add a new executor to the registry.
-    ///
-    /// # Arguments
-    ///
-    /// * `executor` - The enrolled executor to add
+    /// Add a new executor to the registry, under its executor id and the
+    /// organization it is bound to. A same-organization reconnect replaces
+    /// that organization's entry only.
     ///
     /// # Security
     ///
     /// The executor MUST have been validated before calling this method.
     async fn add(&self, executor: EnrolledExecutor) {
-        let executor_id = executor.executor_id.clone();
+        let key = executor_key(&executor.executor_id, &executor.org_id);
         let mut executors = self.executors.write().await;
-        executors.insert(executor_id, Arc::new(RwLock::new(executor)));
+        executors.insert(key, Arc::new(RwLock::new(executor)));
     }
 
-    /// Remove only the entry backed by `expected`. A same-node reconnect can
-    /// replace the map entry before the stale connection finishes teardown.
+    /// Remove only the entry of `(executor_id, org_id)` backed by `expected`. A
+    /// same-node reconnect can replace the map entry before the stale
+    /// connection finishes teardown, and another organization's executor under
+    /// the same id is a different entry altogether.
     async fn remove_if_connection_matches(
         &self,
         executor_id: &str,
+        org_id: &str,
         expected: &quinn::Connection,
     ) -> Option<Arc<RwLock<EnrolledExecutor>>> {
-        let current = self.get(executor_id).await?;
+        let current = self.get_in(executor_id, org_id).await?;
         if current.read().await.connection.stable_id() != expected.stable_id() {
             return None;
         }
+        let key = executor_key(executor_id, org_id);
         let mut executors = self.executors.write().await;
-        if executors.get(executor_id).is_some_and(|entry| Arc::ptr_eq(entry, &current)) {
-            executors.remove(executor_id)
+        if executors.get(&key).is_some_and(|entry| Arc::ptr_eq(entry, &current)) {
+            executors.remove(&key)
         } else {
             None
         }
     }
 
-    /// Get an executor by ID.
-    async fn get(&self, executor_id: &str) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+    /// Get `org_id`'s executor under `executor_id`.
+    async fn get_in(
+        &self,
+        executor_id: &str,
+        org_id: &str,
+    ) -> Option<Arc<RwLock<EnrolledExecutor>>> {
         let executors = self.executors.read().await;
-        executors.get(executor_id).cloned()
+        executors.get(&executor_key(executor_id, org_id)).cloned()
     }
 
-    /// List all executor IDs currently enrolled.
+    /// The connected executor `executor_id` names when the caller names no
+    /// organization: the one entry under that id, or nothing when there is
+    /// none or more than one ([`ExecutorLookup::Ambiguous`]).
+    async fn lookup_unique(&self, executor_id: &str) -> ExecutorLookup {
+        let executors = self.executors.read().await;
+        ExecutorLookup::from_matches(
+            executors
+                .iter()
+                .filter(|((id, _), _)| id == executor_id)
+                .map(|(_, entry)| entry.clone())
+                .collect(),
+        )
+    }
+
+    /// List every distinct executor id currently enrolled, sorted. An id that
+    /// two organizations' executors share is listed once; see
+    /// [`Self::list_bindings`].
     ///
     /// Available for fleet inventory queries, command dispatch, and
     /// integration tests asserting registration outcomes.
     pub async fn list_ids(&self) -> Vec<String> {
         let executors = self.executors.read().await;
-        executors.keys().cloned().collect()
+        let mut ids: Vec<String> = executors.keys().map(|(id, _)| id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// List every enrolled `(executor_id, org_id)` binding, sorted.
+    pub async fn list_bindings(&self) -> Vec<(String, String)> {
+        let executors = self.executors.read().await;
+        let mut bindings: Vec<(String, String)> = executors.keys().cloned().collect();
+        bindings.sort();
+        bindings
+    }
+
+    /// The `(running_tasks, free_slots)` the last heartbeat of `org_id`'s
+    /// executor under `executor_id` reported, if it is enrolled.
+    pub async fn load_of(&self, executor_id: &str, org_id: &str) -> Option<(usize, usize)> {
+        let entry = self.get_in(executor_id, org_id).await?;
+        let executor = entry.read().await;
+        Some((executor.running_tasks, executor.free_slots))
     }
 
     /// Count the number of enrolled executors.
@@ -1005,13 +1088,13 @@ impl ExecutorRegistry {
     /// This method scans all executors and removes those whose QUIC
     /// connections have been closed.
     async fn prune_disconnected(&self) {
-        let to_remove: Vec<String> = {
+        let to_remove: Vec<ExecutorKey> = {
             let executors = self.executors.read().await;
             let mut disconnected = Vec::new();
-            for (id, executor_lock) in executors.iter() {
+            for (key, executor_lock) in executors.iter() {
                 let executor = executor_lock.read().await;
                 if !executor.is_connected() {
-                    disconnected.push(id.clone());
+                    disconnected.push(key.clone());
                 }
             }
             disconnected
@@ -1019,9 +1102,9 @@ impl ExecutorRegistry {
 
         if !to_remove.is_empty() {
             let mut executors = self.executors.write().await;
-            for id in &to_remove {
-                executors.remove(id);
-                info!(executor_id = %id, "pruned disconnected executor");
+            for key in &to_remove {
+                executors.remove(key);
+                info!(executor_id = %key.0, "pruned disconnected executor");
             }
         }
     }
@@ -3052,16 +3135,23 @@ async fn handle_http_connect(
         "parsed CONNECT request"
     );
 
-    // Look up the executor by hostname/executor_id
-    let executor = registry.get(&connect_req.host).await;
-    let executor = match executor {
-        Some(exec) => exec,
-        None => {
+    // Look up the executor by executor_id, then by hostname label. The relay's
+    // bearer token is the deployment's, not an organization's, so an id that
+    // names more than one organization's connected executor is refused rather
+    // than resolved to one of them.
+    let executor = match registry.lookup_unique(&connect_req.host).await {
+        ExecutorLookup::Unique(exec) => exec,
+        ExecutorLookup::Ambiguous => {
+            return refuse_ambiguous_connect(&mut stream, &connect_req.host).await;
+        }
+        ExecutorLookup::Missing => {
             // Try finding by label (e.g., hostname label)
-            let executor = find_executor_by_hostname(&registry, &connect_req.host).await;
-            match executor {
-                Some(exec) => exec,
-                None => {
+            match find_executor_by_hostname(&registry, &connect_req.host).await {
+                ExecutorLookup::Unique(exec) => exec,
+                ExecutorLookup::Ambiguous => {
+                    return refuse_ambiguous_connect(&mut stream, &connect_req.host).await;
+                }
+                ExecutorLookup::Missing => {
                     // Send 502 Bad Gateway response
                     let response = format!(
                         "HTTP/1.1 502 Bad Gateway\r\n\
@@ -3186,6 +3276,23 @@ async fn handle_http_connect(
     Ok(())
 }
 
+/// Refuse an HTTP CONNECT whose host names more than one connected executor
+/// (`409 Conflict`). The body names the requested host only, never an
+/// organization.
+async fn refuse_ambiguous_connect(stream: &mut tokio::net::TcpStream, host: &str) -> Result<()> {
+    let body = format!("Executor id is ambiguous: {host}");
+    let response = format!(
+        "HTTP/1.1 409 Conflict\r\n\
+         Content-Type: text/plain\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    bail!("executor id {host} names more than one organization's executor")
+}
+
 fn connect_request_authorized(request: &ConnectRequest, required_token: &str) -> bool {
     match request.auth_token.as_deref() {
         Some(token) => constant_time_compare(required_token.as_bytes(), token.as_bytes()),
@@ -3269,26 +3376,20 @@ async fn read_http_request(
 /// Find an executor by hostname label.
 ///
 /// Some executors may be registered with an executor_id that differs from their
-/// hostname. This function searches for executors with a matching "hostname" label.
-async fn find_executor_by_hostname(
-    registry: &ExecutorRegistry,
-    hostname: &str,
-) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+/// hostname. This function searches for executors with a matching "hostname"
+/// label, or an executor id matching case-insensitively, and answers only when
+/// exactly one connected executor matches.
+async fn find_executor_by_hostname(registry: &ExecutorRegistry, hostname: &str) -> ExecutorLookup {
     let executors = registry.executors.read().await;
+    let mut matches = Vec::new();
     for executor_lock in executors.values() {
         let executor = executor_lock.read().await;
-        // Check if executor has a hostname label matching the requested hostname
-        if let Some(executor_hostname) = executor.labels.get("hostname") {
-            if executor_hostname == hostname {
-                return Some(executor_lock.clone());
-            }
-        }
-        // Also check if the executor_id matches (case-insensitive)
-        if executor.executor_id.eq_ignore_ascii_case(hostname) {
-            return Some(executor_lock.clone());
+        let label_matches = executor.labels.get("hostname").is_some_and(|label| label == hostname);
+        if label_matches || executor.executor_id.eq_ignore_ascii_case(hostname) {
+            matches.push(executor_lock.clone());
         }
     }
-    None
+    ExecutorLookup::from_matches(matches)
 }
 
 /// Open an `AttachSessionTerminal` stream to an executor (Fleet-Connect M9/M10).
@@ -3899,10 +4000,15 @@ pub async fn handle_executor_connection(
         Some(db) => {
             let node_id = gateway_node_id();
             let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
+            // The lease is this organization's own: one executor id holds one
+            // lease per organization, so another organization's executor under
+            // the same id never fences this connection out, nor this one it.
+            // The organization is the one the presented SVID authorizes.
             match store
                 .claim_authorized(
                     ah_local_db::DEFAULT_CELL_ID,
                     &executor_id,
+                    &authoritative_tenant_id,
                     &node_id,
                     GATEWAY_LEASE_TTL_SECS,
                     &cert_identity.serial_hex,
@@ -4035,6 +4141,9 @@ pub async fn handle_executor_connection(
 
     let mut gateway_renewal = tokio::time::interval(GATEWAY_LEASE_RENEW_INTERVAL);
     gateway_renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // M8.e: when this connection last asked its executor to re-announce its
+    // features (`None`: no request is outstanding).
+    let mut reannounce_requested_at: Option<Instant> = None;
     loop {
         tokio::select! {
             biased;
@@ -4067,6 +4176,7 @@ pub async fn handle_executor_connection(
                         .renew(
                             ah_local_db::DEFAULT_CELL_ID,
                             &executor_id,
+                            &authoritative_tenant_id,
                             node_id,
                             *epoch,
                             GATEWAY_LEASE_TTL_SECS,
@@ -4135,12 +4245,14 @@ pub async fn handle_executor_connection(
                         // A subsequent bidi stream may carry Heartbeat,
                         // Goodbye, or FeaturesReannounceResponse frames.
                         // Read until EOF (one-shot per stream) and
-                        // dispatch.
+                        // dispatch. The access point's only reply on such a
+                        // stream is a heartbeat's FeaturesReannounceRequest.
                         match read_control_message(&mut bi_recv).await {
                             Ok(ControlMessage::Heartbeat(hb)) => {
                                 if hb.validate_tenant(&authoritative_tenant_id).is_ok() {
-                                    if let Some(exec_lock) =
-                                        registry.get(&executor_id).await
+                                    if let Some(exec_lock) = registry
+                                        .get_in(&executor_id, &authoritative_tenant_id)
+                                        .await
                                     {
                                         let mut exec = exec_lock.write().await;
                                         exec.last_heartbeat = hb.timestamp;
@@ -4154,6 +4266,65 @@ pub async fn handle_executor_connection(
                                                 Instant::now(),
                                             )
                                             .await;
+                                    }
+                                    // M8.e: the heartbeat's health diff and
+                                    // feature-set hash, against this
+                                    // connection's own organization's
+                                    // inventory.
+                                    if let Some(db) = database.as_deref() {
+                                        let diverged = apply_heartbeat_features(
+                                            db,
+                                            &executor_id,
+                                            &authoritative_tenant_id,
+                                            &hb,
+                                        )
+                                        .await;
+                                        let outstanding = reannounce_requested_at
+                                            .is_some_and(|at| {
+                                                at.elapsed() < FEATURES_REANNOUNCE_RETRY
+                                            });
+                                        if diverged && !outstanding {
+                                            match request_features_reannounce(
+                                                &mut bi_send,
+                                                &executor_id,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    reannounce_requested_at = Some(Instant::now());
+                                                }
+                                                Err(err) => {
+                                                    warn!(
+                                                        executor_id = %executor_id,
+                                                        error = %err,
+                                                        "Failed to request a feature re-announce"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ControlMessage::FeaturesReannounceResponse(response)) => {
+                                if reannounce_requested_at.take().is_none() {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        "Ignoring a FeaturesReannounceResponse nobody requested"
+                                    );
+                                } else if let Some(db) = database.as_deref() {
+                                    if let Err(err) = persist_features_reannounce(
+                                        db,
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &response,
+                                    )
+                                    .await
+                                    {
+                                        warn!(
+                                            executor_id = %executor_id,
+                                            error = %format!("{err:#}"),
+                                            "Failed to persist re-announced features (continuing)"
+                                        );
                                     }
                                 }
                             }
@@ -4204,7 +4375,16 @@ pub async fn handle_executor_connection(
     // had claimed expire and are reclaimed+redelivered by the new owner.
     if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
         let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
-        match store.release(ah_local_db::DEFAULT_CELL_ID, &executor_id, node_id, *epoch).await {
+        match store
+            .release(
+                ah_local_db::DEFAULT_CELL_ID,
+                &executor_id,
+                &authoritative_tenant_id,
+                node_id,
+                *epoch,
+            )
+            .await
+        {
             Ok(true) => {
                 info!(executor_id = %executor_id, "M5: released executor-gateway ownership on disconnect")
             }
@@ -4217,8 +4397,11 @@ pub async fn handle_executor_connection(
         }
     }
 
-    // Remove executor from registry on disconnect
-    registry.remove_if_connection_matches(&executor_id, &connection).await;
+    // Remove this connection's entry from the registry on disconnect; another
+    // organization's executor under the same id is a different entry.
+    registry
+        .remove_if_connection_matches(&executor_id, &authoritative_tenant_id, &connection)
+        .await;
 
     // SC3 / LR4: drop the row from the REST presence registry too so
     // a stale `Available` entry doesn't survive the QUIC tear-down.
@@ -4267,9 +4450,12 @@ pub async fn handle_executor_connection(
     // wraps a torn-down QUIC connection, and the next REST pull-RPC
     // (`GET /sessions/{id}/diff`, `…/branches`, etc.) fails late
     // instead of falling back to local AgentHarborFS or surfacing
-    // `503 executor_unreachable` immediately.
+    // `503 executor_unreachable` immediately. Only this organization's
+    // routes (and routes bound to no organization) go: another
+    // organization's executor under the same id may still be connected.
     if let Some(router) = executor_router.as_ref() {
-        let removed = router.forget_routes_for_executor(&executor_id).await;
+        let removed =
+            router.forget_routes_for_executor(&executor_id, &authoritative_tenant_id).await;
         if removed > 0 {
             debug!(
                 executor_id = %executor_id,
@@ -4288,59 +4474,107 @@ pub async fn handle_executor_connection(
     Ok(())
 }
 
-/// Issue a `FeaturesReannounceRequest` to the executor and wait for
-/// the matching response on the same control stream; persist the
-/// re-announced inventory (M8.e).
-///
-/// On any error (RPC failure, malformed response, persistence error)
-/// the caller logs a warn and continues the connection — a re-announce
-/// failure should not tear down the executor connection.
-///
-/// `org_id` is the connection's authoritative tenant (the org of the SVID
-/// validated at `Hello`); the re-announced rows are stamped with it exactly
-/// like the `Hello` inventory.
-#[allow(dead_code)] // SC3: the one-shot stream protocol limitation
-// prevents this from being exercised on the wire today; kept so the
-// future multi-message protocol can re-enable it without rebuilding.
-async fn issue_features_reannounce(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
-    executor_id: &str,
-    reason: &str,
-    org_id: &str,
-    database: &Database,
-) -> Result<()> {
-    let req = FeaturesReannounceRequest::new(executor_id.to_string(), reason.to_string());
-    send_control_message(send, &ControlMessage::FeaturesReannounceRequest(req)).await?;
+/// How long a `FeaturesReannounceRequest` stays outstanding (M8.e): a
+/// further heartbeat whose hash still diverges sends another only after this.
+const FEATURES_REANNOUNCE_RETRY: Duration = Duration::from_secs(30);
 
-    // The executor replies on the same control stream — read until
-    // we see a FeaturesReannounceResponse. Tolerate intervening
-    // heartbeats (the executor may have queued one before our
-    // request) by skipping them; bail on any other unexpected message
-    // type to avoid spinning forever.
-    let response: FeaturesReannounceResponse = loop {
-        match read_control_message(recv).await? {
-            ControlMessage::FeaturesReannounceResponse(resp) => break resp,
-            ControlMessage::Heartbeat(_) => {
-                debug!(
+/// Apply a follow-up `Heartbeat`'s feature fields to the inventory of
+/// `org_id`'s executor `executor_id` (Executor-Enrollment §6.8, M8.e), and
+/// report whether the executor must re-announce.
+///
+/// The health diff is applied first, in place
+/// ([`ExecutorFeaturesStore::apply_health_diff_of_org`]); then a non-zero
+/// `feature_set_hash` is compared with the hash of the stored inventory
+/// ([`ExecutorFeaturesStore::get_feature_set_hash_of_org`]). Returns `true`
+/// when they differ, including when the organization has no stored
+/// inventory. Both name the connection's own organization: the gateway's
+/// inventory policy is organization-agnostic, and one executor id can carry
+/// one inventory per organization. Persistence errors are logged and treated
+/// as "no drift": the executor is still operational.
+async fn apply_heartbeat_features(
+    database: &Database,
+    executor_id: &str,
+    org_id: &str,
+    heartbeat: &ah_connectivity::control_messages::Heartbeat,
+) -> bool {
+    let store = ExecutorFeaturesStore::new(database.pool());
+    if let Some(diff) = heartbeat.feature_health_diff.as_ref().filter(|diff| !diff.is_empty()) {
+        match store.apply_health_diff_of_org(executor_id, org_id, diff).await {
+            Ok(updated) if updated < diff.len() => {
+                warn!(
                     executor_id = %executor_id,
-                    "Skipping heartbeat while awaiting FeaturesReannounceResponse"
+                    named = diff.len(),
+                    updated,
+                    "Heartbeat health diff updated fewer features than it names"
                 );
-                continue;
             }
-            other => {
-                bail!(
-                    "expected FeaturesReannounceResponse, got {:?}",
-                    std::mem::discriminant(&other)
+            Ok(updated) => {
+                debug!(executor_id = %executor_id, updated, "Applied heartbeat health diff");
+            }
+            Err(err) => {
+                warn!(
+                    executor_id = %executor_id,
+                    error = %err,
+                    "Failed to apply heartbeat health diff (continuing)"
                 );
             }
         }
-    };
+    }
+    if heartbeat.feature_set_hash == 0 {
+        return false;
+    }
+    match store.get_feature_set_hash_of_org(executor_id, org_id).await {
+        Ok(stored) => {
+            let diverged = stored != Some(heartbeat.feature_set_hash);
+            if diverged {
+                info!(
+                    executor_id = %executor_id,
+                    reported = heartbeat.feature_set_hash,
+                    stored = ?stored,
+                    "Heartbeat feature-set hash diverges from the stored inventory"
+                );
+            }
+            diverged
+        }
+        Err(err) => {
+            warn!(
+                executor_id = %executor_id,
+                error = %err,
+                "Failed to read the stored feature-set hash (continuing)"
+            );
+            false
+        }
+    }
+}
 
-    // Verify the executor's self-computed hash matches what we'd
-    // compute over the same set. A mismatch here means the executor's
-    // canonical-hash impl has drifted from ours, which is a critical
-    // protocol bug we surface but don't recover from automatically.
+/// Ask the executor to re-announce its features (M8.e) by answering its
+/// heartbeat's stream with a `FeaturesReannounceRequest`. The control
+/// protocol carries one message per stream, so the executor replies with a
+/// `FeaturesReannounceResponse` on a stream of its own, which the connection
+/// loop persists ([`persist_features_reannounce`]).
+async fn request_features_reannounce(
+    send: &mut quinn::SendStream,
+    executor_id: &str,
+) -> Result<()> {
+    let request = FeaturesReannounceRequest::new(executor_id.to_string(), "hash_mismatch");
+    send_control_message(send, &ControlMessage::FeaturesReannounceRequest(request)).await?;
+    info!(executor_id = %executor_id, "Requested a feature re-announce");
+    Ok(())
+}
+
+/// Persist a re-announced inventory (M8.e) as `org_id`'s full inventory of
+/// `executor_id`, exactly like a `Hello`'s.
+///
+/// `org_id` is the connection's authoritative tenant (the org of the SVID
+/// validated at `Hello`), never anything the response claims.
+async fn persist_features_reannounce(
+    database: &Database,
+    executor_id: &str,
+    org_id: &str,
+    response: &FeaturesReannounceResponse,
+) -> Result<()> {
+    // A mismatch here means the executor's canonical-hash implementation has
+    // drifted from ours: a protocol bug surfaced, not recovered from.
     let recomputed = ah_domain_types::executor_features::feature_set_hash(&response.features);
     if recomputed != response.feature_set_hash {
         warn!(
@@ -4350,9 +4584,7 @@ async fn issue_features_reannounce(
             "FeaturesReannounceResponse hash does not match recompute; persisting anyway"
         );
     }
-
-    let store = ExecutorFeaturesStore::new(database.pool());
-    store
+    ExecutorFeaturesStore::new(database.pool())
         .replace_features_for_org(executor_id, org_id, &response.features)
         .await
         .context("persist FeaturesReannounceResponse features")?;
@@ -6188,7 +6420,7 @@ mod tests {
         assert!(registry.list_ids().await.is_empty());
 
         // Test get on non-existent executor
-        assert!(registry.get("executor-1").await.is_none());
+        assert!(registry.get_in("executor-1", "tenant-123").await.is_none());
     }
 
     #[tokio::test]
@@ -6462,9 +6694,16 @@ mod tests {
     }
 
     async fn http_connect_response(raw_request: &str, required_token: &str) -> String {
+        http_connect_response_in(ExecutorRegistry::new(), raw_request, required_token).await
+    }
+
+    async fn http_connect_response_in(
+        registry: ExecutorRegistry,
+        raw_request: &str,
+        required_token: &str,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("test listener should bind");
         let addr = listener.local_addr().expect("test listener should have addr");
-        let registry = ExecutorRegistry::new();
         let required_token = Arc::<str>::from(required_token.to_string());
 
         let server = tokio::spawn(async move {
@@ -6487,6 +6726,147 @@ mod tests {
         server.await.expect("test server task should not panic");
 
         String::from_utf8(response).expect("HTTP response should be utf8")
+    }
+
+    /// A loopback QUIC connection as the access point accepts it (its side
+    /// first), with both endpoints kept alive by the caller.
+    async fn loopback_executor_connection() -> (quinn::Connection, quinn::Connection, [Endpoint; 2])
+    {
+        let (server_config, cert) = gen_fleet_server_config();
+        let server = Endpoint::server(
+            server_config,
+            "127.0.0.1:0".parse().expect("loopback address"),
+        )
+        .expect("bind the loopback access point");
+        let addr = server.local_addr().expect("access point address");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("trust the access point certificate");
+        let mut crypto = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+        let mut client = Endpoint::client("127.0.0.1:0".parse().expect("loopback address"))
+            .expect("bind the loopback executor");
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("QUIC client config"),
+        )));
+        let connecting = client.connect(addr, "ap.fleet").expect("start the handshake");
+        let (client_side, server_side) = tokio::join!(connecting, async {
+            server.accept().await.expect("an incoming connection").await
+        });
+        (
+            server_side.expect("the access point's side"),
+            client_side.expect("the executor's side"),
+            [server, client],
+        )
+    }
+
+    fn enrolled_executor(
+        executor_id: &str,
+        org_id: &str,
+        connection: quinn::Connection,
+    ) -> EnrolledExecutor {
+        EnrolledExecutor::from_hello(
+            &Hello::new(executor_id, AuthzContext::new(org_id)),
+            org_id,
+            connection,
+        )
+    }
+
+    /// Hosted-Tenant-Isolation Batch 11d: the fleet registry keys each live
+    /// connection by `(executor_id, org_id)`. Two organizations' executors
+    /// under one id are two entries: a heartbeat lands on its own
+    /// organization's counters, one organization's connection never removes
+    /// the other's entry, and a lookup that names no organization refuses
+    /// the id while two organizations share it.
+    #[tokio::test]
+    async fn executor_registry_keeps_two_orgs_executors_under_one_id_apart() {
+        let (connection_a, _executor_a, _endpoints_a) = loopback_executor_connection().await;
+        let (connection_b, _executor_b, _endpoints_b) = loopback_executor_connection().await;
+        let registry = ExecutorRegistry::new();
+        registry.add(enrolled_executor("i-shared", "org-a", connection_a.clone())).await;
+        registry.add(enrolled_executor("i-shared", "org-b", connection_b.clone())).await;
+        let pairs = |bindings: Vec<(String, String)>| {
+            bindings
+                .into_iter()
+                .map(|(executor, org)| format!("{executor}@{org}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs(registry.list_bindings().await),
+            vec!["i-shared@org-a", "i-shared@org-b"],
+            "both organizations' executors stay registered under the shared id"
+        );
+        assert_eq!(registry.list_ids().await, vec!["i-shared".to_string()]);
+        assert_eq!(registry.count().await, 2);
+
+        // Org B's heartbeat updates org B's counters only.
+        if let Some(entry) = registry.get_in("i-shared", "org-b").await {
+            let mut executor = entry.write().await;
+            executor.running_tasks = 4;
+            executor.free_slots = 6;
+        }
+        assert_eq!(registry.load_of("i-shared", "org-a").await, Some((0, 10)));
+        assert_eq!(registry.load_of("i-shared", "org-b").await, Some((4, 6)));
+        assert!(matches!(
+            registry.lookup_unique("i-shared").await,
+            ExecutorLookup::Ambiguous
+        ));
+
+        // Org B's disconnect removes org B's entry only.
+        assert!(
+            registry
+                .remove_if_connection_matches("i-shared", "org-a", &connection_b)
+                .await
+                .is_none(),
+            "org B's connection never matches org A's entry"
+        );
+        assert!(
+            registry
+                .remove_if_connection_matches("i-shared", "org-b", &connection_b)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            pairs(registry.list_bindings().await),
+            vec!["i-shared@org-a"]
+        );
+        assert!(matches!(
+            registry.lookup_unique("i-shared").await,
+            ExecutorLookup::Unique(_)
+        ));
+    }
+
+    /// The HTTP CONNECT relay's bearer token is the deployment's, not an
+    /// organization's: an executor id that two organizations' connected
+    /// executors share is refused with `409 Conflict`, and the response names
+    /// neither organization.
+    #[tokio::test]
+    async fn http_connect_refuses_an_executor_id_two_orgs_share() {
+        let log = create_test_log("http-connect-ambiguous-executor");
+        let (connection_a, _executor_a, _endpoints_a) = loopback_executor_connection().await;
+        let (connection_b, _executor_b, _endpoints_b) = loopback_executor_connection().await;
+        let registry = ExecutorRegistry::new();
+        registry.add(enrolled_executor("i-shared", "org-a-secret", connection_a)).await;
+        registry.add(enrolled_executor("i-shared", "org-b-secret", connection_b)).await;
+        let response = http_connect_response_in(
+            registry,
+            "CONNECT i-shared:22 HTTP/1.1\r\nHost: i-shared:22\r\n\
+             Proxy-Authorization: Bearer correct-token\r\n\r\n",
+            "correct-token",
+        )
+        .await;
+        write_test_log(&log, &response);
+        assert!(
+            response.starts_with("HTTP/1.1 409 Conflict"),
+            "a shared executor id must be refused; see {}",
+            log.display()
+        );
+        assert!(
+            !response.contains("org-a-secret") && !response.contains("org-b-secret"),
+            "the refusal must not name an organization; see {}",
+            log.display()
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,1578 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The executor gateway's per-organization ownership lease and the heartbeat
+//! feature path, driven through the real access-point connection handler
+//! ([`ah_cli::agent::access_point::handle_executor_connection`]) over mTLS
+//! QUIC with real SVID certificates.
+//!
+//! * **Hosted (PostgreSQL).** Hosted-Tenant-Isolation Batch 11d. The catalog
+//!   is migrated and converged by `ah-migrate` (`full-current`); the gateway
+//!   runs as the restricted executor-gateway login, commands are enqueued by
+//!   the restricted delivery-worker login, and presence is read by the
+//!   restricted request login in a signed organization transaction. Two
+//!   organizations each enroll an executor under one attested instance id and
+//!   connect to one gateway. Each holds its own `executor_gateways` lease
+//!   (`(cell_id, executor_id, org_id)`), both stay connected across lease
+//!   renewals, each organization's command goes over its own connection, and
+//!   one's disconnect releases only its own lease, registry entry, presence
+//!   row and session routes. A `Hello` claiming another organization than its
+//!   SVID's is refused before any lease is touched.
+//! * **Heartbeat features (Executor-Enrollment M8.e).** A follow-up
+//!   `Heartbeat` applies its `feature_health_diff` to the inventory of the
+//!   connection's own organization, and a `feature_set_hash` that differs
+//!   from that inventory's makes the gateway answer the heartbeat's stream
+//!   with a `FeaturesReannounceRequest`; the executor's
+//!   `FeaturesReannounceResponse`, on a stream of its own, replaces that
+//!   organization's inventory. Both on the hosted gateway login and on the
+//!   workstation's SQLite database.
+//!
+//! These run on every platform: the helpers use nothing Unix-specific.
+
+#![allow(clippy::print_stderr)]
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ah_access_pointd::inventory_snapshot;
+use ah_cli::agent::access_point::{ExecutorRegistry, gateway_node_id, handle_executor_connection};
+use ah_cli::agent::command_dispatch_worker;
+use ah_cli::server::pull_rpc_dispatcher::{
+    ExecuteAgentRequest, ExecutorEpochFence, LocalServices, serve_connection_fenced,
+};
+use ah_connectivity::control_messages::{
+    AuthzContext, ControlMessage, FeaturesReannounceResponse, Heartbeat, Hello,
+};
+use ah_connectivity::install_default_crypto_provider;
+use ah_domain_types::executor_features::{
+    FeatureDescriptor, FeatureHealth, FeatureHealthDiff, FeatureName, FeatureScope,
+    feature_set_hash,
+};
+use ah_executor_control_proto::{
+    AgentExitPayload, BranchFilePayload, BranchFileWrittenPayload, PullRpcError, SessionDiffPayload,
+};
+use ah_identity_provider::PeerPolicy;
+use ah_local_db::{
+    AnyPool, CommandState, CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand,
+    ExecutorFeaturesStore, ExecutorGatewayStore, GatewayError, PoolConfig, ServerNodeStore,
+    shard_id_for,
+};
+use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
+use ah_platform_api::schema::PgNames;
+use ah_platform_api::test_support::{self, HostedFixture};
+use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig, PresenceScope};
+use ah_rest_server::executor_routing::{
+    ExecutorPullClient, ExecutorRoute, ExecutorSessionRouter, PullClientError, StaticExecutorRouter,
+};
+use anyhow::{Context, Result};
+use quinn::{ClientConfig, Endpoint, ServerConfig};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
+};
+use rustls::RootCertStore;
+use rustls::SignatureScheme;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName as RustlsDn, Error as RustlsError};
+use sqlx::Row as _;
+use sqlx::any::{AnyPoolOptions, install_default_drivers};
+use tokio::sync::{Mutex, RwLock};
+use tokio::time::timeout;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+const TRUST_DOMAIN: &str = "executors.agentharbor.test";
+/// The local fleet tenant a workstation access point stamps (tenant zero).
+const LOCAL_TENANT: &str = "00000000-0000-0000-0000-000000000000";
+/// Longer than the access point's lease renewal interval (five seconds), so
+/// every connection's lease is renewed at least once in between.
+const PAST_ONE_RENEWAL: Duration = Duration::from_millis(6_500);
+
+// ---------------------------------------------------------------------------
+// Logging (one log file per test; its path is printed only on failure)
+// ---------------------------------------------------------------------------
+
+struct TestLog {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/cli");
+        std::fs::create_dir_all(&directory).expect("create the test log directory");
+        let path = directory.join(format!(
+            "executor-gateway-org-lease-{name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create the test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+        self.file.flush().expect("flush the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+fn uniq() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!("{nanos}_{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// The executor CA, SVIDs with known serials, and the mTLS QUIC configs
+// ---------------------------------------------------------------------------
+
+struct TestCa {
+    cert: Certificate,
+    key: KeyPair,
+}
+
+fn generate_test_ca() -> TestCa {
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, "AH Gateway Lease Test CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let key = KeyPair::generate().expect("CA key");
+    let cert = params.self_signed(&key).expect("self-sign CA");
+    TestCa { cert, key }
+}
+
+fn executor_spiffe_id(vm_id: &str) -> String {
+    format!("spiffe://{TRUST_DOMAIN}/ah/executor/{vm_id}")
+}
+
+/// An executor SVID: its certificate, key and serial (lowercase hex, the form
+/// the access point resolves in `issued_svids`).
+struct Svid {
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    serial_hex: String,
+}
+
+/// Issue a leaf chained to `ca` with a fresh serial. `client` selects the
+/// clientAuth extended key usage (an executor SVID) over serverAuth (the
+/// access point's).
+fn issue_leaf(ca: &TestCa, spiffe_id: &str, dns_names: &[&str], client: bool) -> Svid {
+    let mut params =
+        CertificateParams::new(dns_names.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+            .expect("leaf params");
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![if client {
+        ExtendedKeyUsagePurpose::ClientAuth
+    } else {
+        ExtendedKeyUsagePurpose::ServerAuth
+    }];
+    params.subject_alt_names.push(SanType::URI(
+        spiffe_id.to_string().try_into().expect("SPIFFE URI SAN"),
+    ));
+    // A positive DER integer without a leading zero byte, so the serial the
+    // access point reads back is exactly these bytes.
+    let mut serial = uuid::Uuid::new_v4().as_bytes().to_vec();
+    serial[0] = 0x10 | (serial[0] & 0x0f);
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    let serial_hex = serial.iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = KeyPair::generate().expect("leaf key");
+    let cert = params.signed_by(&key, &ca.cert, &ca.key).expect("sign leaf");
+    Svid {
+        cert_der: cert.der().to_vec(),
+        key_der: key.serialize_der(),
+        serial_hex,
+    }
+}
+
+/// The production `PeerPolicyClientVerifier` shape: chain verification
+/// against the CA plus the executor SPIFFE-prefix allowlist.
+#[derive(Debug)]
+struct ExecutorCertVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: PeerPolicy,
+}
+
+impl ClientCertVerifier for ExecutorCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[RustlsDn] {
+        self.inner.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|err| RustlsError::General(err.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn gateway_server_config(ca: &TestCa) -> ServerConfig {
+    install_default_crypto_provider();
+    let server = issue_leaf(
+        ca,
+        &format!("spiffe://{TRUST_DOMAIN}/ah/access-point"),
+        &["localhost"],
+        false,
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("add CA to server roots");
+    let verifier = Arc::new(ExecutorCertVerifier {
+        inner: WebPkiClientVerifier::builder(Arc::new(roots)).build().expect("client verifier"),
+        policy: PeerPolicy::SanAllowlist {
+            allowed_dns: Vec::new(),
+            allowed_uris: vec![format!("spiffe://{TRUST_DOMAIN}/ah/executor/*")],
+        },
+    });
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(server.cert_der)],
+            PrivateKeyDer::try_from(server.key_der).expect("server key"),
+        )
+        .expect("server TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("QUIC server config"),
+    ))
+}
+
+fn executor_client_config(ca: &TestCa, svid: &Svid) -> ClientConfig {
+    install_default_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("add CA to client roots");
+    let mut crypto = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(svid.cert_der.clone())],
+            PrivateKeyDer::try_from(svid.key_der.clone()).expect("client key"),
+        )
+        .expect("client TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("QUIC client config"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The gateway: the production connection handler behind one QUIC endpoint
+// ---------------------------------------------------------------------------
+
+/// One access point: its endpoint, the shared in-process structures every
+/// connection handler of the gateway uses, and each handler's outcome.
+struct Gateway {
+    addr: SocketAddr,
+    registry: ExecutorRegistry,
+    presence: Arc<ExecutorPresenceRegistry>,
+    router: Arc<StaticExecutorRouter>,
+    outcomes: Arc<Mutex<Vec<String>>>,
+    finished: Arc<AtomicU32>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl Gateway {
+    /// Bind the gateway, register its node in `server_nodes` (as production
+    /// `run_fleet_service` does before accepting a connection) and run
+    /// `handle_executor_connection` for every connection it accepts.
+    async fn start(ca: &TestCa, database: Arc<Database>, local_tenant: &str) -> Self {
+        let endpoint = Endpoint::server(gateway_server_config(ca), "127.0.0.1:0".parse().unwrap())
+            .expect("bind the gateway endpoint");
+        let addr = endpoint.local_addr().expect("gateway address");
+        ServerNodeStore::new(database.pool())
+            .register(
+                &gateway_node_id(),
+                env!("CARGO_PKG_VERSION"),
+                &addr.to_string(),
+            )
+            .await
+            .expect("register the gateway node");
+        let registry = ExecutorRegistry::new();
+        let presence = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+        let router = Arc::new(StaticExecutorRouter::new());
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let finished = Arc::new(AtomicU32::new(0));
+        let inventory = Arc::new(RwLock::new(inventory_snapshot("lease-test", &Vec::new())));
+        let accept_task = {
+            let (registry, presence, router) = (registry.clone(), presence.clone(), router.clone());
+            let (outcomes, finished) = (outcomes.clone(), finished.clone());
+            let local_tenant = local_tenant.to_string();
+            tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    let Ok(connection) = incoming.await else {
+                        continue;
+                    };
+                    let (registry, presence, router) =
+                        (registry.clone(), presence.clone(), router.clone());
+                    let (outcomes, finished) = (outcomes.clone(), finished.clone());
+                    let (inventory, database, local_tenant) =
+                        (inventory.clone(), database.clone(), local_tenant.clone());
+                    tokio::spawn(async move {
+                        let outcome = handle_executor_connection(
+                            connection,
+                            registry,
+                            Some(presence),
+                            inventory,
+                            &local_tenant,
+                            Some(database),
+                            Some(router),
+                        )
+                        .await;
+                        outcomes.lock().await.push(match outcome {
+                            Ok(()) => "ok".to_string(),
+                            Err(error) => format!("refused: {error:#}"),
+                        });
+                        finished.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+            })
+        };
+        Self {
+            addr,
+            registry,
+            presence,
+            router,
+            outcomes,
+            finished,
+            accept_task,
+        }
+    }
+
+    /// Wait until `count` connection handlers have returned.
+    async fn wait_finished(&self, count: u32) {
+        timeout(STEP_TIMEOUT, async {
+            while self.finished.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("connection handlers finish");
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The executor side: an mTLS client that says `Hello`, heartbeats and serves
+// the gateway's pull-RPCs the way the enrollment daemon does
+// ---------------------------------------------------------------------------
+
+/// Pull-RPC services that count the agent runs dispatched to this executor.
+struct CountingServices {
+    exec_calls: Arc<AtomicU32>,
+}
+
+#[async_trait::async_trait]
+impl LocalServices for CountingServices {
+    async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented(format!(
+            "diff of {session_id}"
+        )))
+    }
+
+    async fn read_branch_file(
+        &self,
+        _branch: &str,
+        _path: &str,
+    ) -> Result<BranchFilePayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("stub"))
+    }
+
+    async fn write_branch_file(
+        &self,
+        _branch: &str,
+        _path: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("stub"))
+    }
+
+    async fn execute_agent(
+        &self,
+        _request: ExecuteAgentRequest<'_>,
+    ) -> Result<AgentExitPayload, PullRpcError> {
+        self.exec_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(AgentExitPayload {
+            exit_code: 0,
+            stdout: "ran".to_string(),
+            stderr: String::new(),
+            output_files: Vec::new(),
+        })
+    }
+}
+
+struct Executor {
+    org_id: String,
+    connection: quinn::Connection,
+    exec_calls: Arc<AtomicU32>,
+    _endpoint: Endpoint,
+    _serving: tokio::task::JoinHandle<()>,
+}
+
+/// Write one control message on a stream and finish it (the production
+/// one-message-per-stream framing).
+async fn write_message(send: &mut quinn::SendStream, message: &ControlMessage) -> Result<()> {
+    send.write_all(&serde_json::to_vec(message)?).await?;
+    send.finish().context("finish the stream")?;
+    Ok(())
+}
+
+/// Read one control message to the end of the stream; `None` for a stream
+/// the peer finished without writing.
+async fn read_message(recv: &mut quinn::RecvStream) -> Result<Option<ControlMessage>> {
+    let bytes = recv.read_to_end(1024 * 1024).await?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        serde_json::from_slice(&bytes).context("decode a control message")?,
+    ))
+}
+
+impl Executor {
+    /// Connect presenting `svid`, send `Hello` as `executor_id` claiming
+    /// `hello_org`, and return the `HelloAck` verdict. An authorized executor
+    /// then serves the gateway's pull-RPCs on its connection.
+    async fn connect(
+        ca: &TestCa,
+        gateway: SocketAddr,
+        executor_id: &str,
+        svid: &Svid,
+        hello_org: &str,
+        features: Vec<FeatureDescriptor>,
+    ) -> (std::result::Result<Self, String>, quinn::Connection) {
+        let mut endpoint =
+            Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        endpoint.set_default_client_config(executor_client_config(ca, svid));
+        let connection = endpoint
+            .connect(gateway, "localhost")
+            .expect("start the QUIC handshake")
+            .await
+            .expect("complete the mTLS handshake");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
+        let hello = Hello::new(executor_id, AuthzContext::new(hello_org)).with_features(features);
+        write_message(&mut send, &ControlMessage::Hello(hello))
+            .await
+            .expect("send Hello");
+        // A refused connection can be closed before its negative HelloAck is
+        // read; the gateway's own outcome says why.
+        let ack = timeout(STEP_TIMEOUT, read_message(&mut recv)).await.expect("HelloAck in time");
+        let verdict = match ack {
+            Ok(Some(ControlMessage::HelloAck(ack))) if ack.authorized => Ok(()),
+            Ok(Some(ControlMessage::HelloAck(ack))) => Err(ack.message.unwrap_or_default()),
+            Ok(other) => Err(format!("expected HelloAck, got {other:?}")),
+            Err(error) => Err(format!("connection closed: {error}")),
+        };
+        if let Err(refusal) = verdict {
+            return (Err(refusal), connection);
+        }
+        let exec_calls = Arc::new(AtomicU32::new(0));
+        let services: Arc<dyn LocalServices> = Arc::new(CountingServices {
+            exec_calls: exec_calls.clone(),
+        });
+        let fence_db = Database::open_in_memory().await.expect("executor-local epoch store");
+        let fence = ExecutorEpochFence::new(fence_db.pool().clone());
+        let serving_connection = connection.clone();
+        let serving = tokio::spawn(async move {
+            let _keep = fence_db;
+            serve_connection_fenced(serving_connection, services, fence).await;
+        });
+        (
+            Ok(Self {
+                org_id: hello_org.to_string(),
+                connection: connection.clone(),
+                exec_calls,
+                _endpoint: endpoint,
+                _serving: serving,
+            }),
+            connection,
+        )
+    }
+
+    /// Send `heartbeat` on a stream of its own and return the gateway's reply
+    /// on that stream (`None`: it had nothing to ask).
+    async fn heartbeat(&self, heartbeat: Heartbeat) -> Option<ControlMessage> {
+        let (mut send, mut recv) =
+            self.connection.open_bi().await.expect("open a heartbeat stream");
+        write_message(&mut send, &ControlMessage::Heartbeat(heartbeat))
+            .await
+            .expect("send Heartbeat");
+        timeout(STEP_TIMEOUT, read_message(&mut recv))
+            .await
+            .expect("the heartbeat stream ends in time")
+            .expect("read the heartbeat reply")
+    }
+
+    /// Answer a `FeaturesReannounceRequest` on a stream of its own.
+    async fn reannounce(&self, features: Vec<FeatureDescriptor>) {
+        let (mut send, mut recv) = self.connection.open_bi().await.expect("open a reply stream");
+        write_message(
+            &mut send,
+            &ControlMessage::FeaturesReannounceResponse(FeaturesReannounceResponse::from_features(
+                features,
+            )),
+        )
+        .await
+        .expect("send FeaturesReannounceResponse");
+        let _ = timeout(STEP_TIMEOUT, read_message(&mut recv)).await;
+    }
+
+    fn heartbeat_message(&self, running_tasks: usize) -> Heartbeat {
+        Heartbeat::new(AuthzContext::new(self.org_id.clone()), running_tasks, 7)
+    }
+
+    fn close(&self) {
+        self.connection.close(0u32.into(), b"test done");
+    }
+}
+
+fn descriptor(name: &str, health: FeatureHealth) -> FeatureDescriptor {
+    FeatureDescriptor {
+        name: FeatureName::new(name).expect("feature name"),
+        version: "1.0.0".to_string(),
+        attributes: BTreeMap::new(),
+        scope: FeatureScope::SystemWide,
+        health,
+    }
+}
+
+fn base_features() -> Vec<FeatureDescriptor> {
+    vec![
+        descriptor("os.linux", FeatureHealth::Available),
+        descriptor("vm.kvm", FeatureHealth::Available),
+    ]
+}
+
+/// `org_id`'s stored inventory of `executor_id`, as `name=health` entries.
+async fn inventory(pool: &AnyPool, executor_id: &str, org_id: &str) -> Vec<String> {
+    ExecutorFeaturesStore::new(pool)
+        .list_for_executor_of_org(executor_id, org_id)
+        .await
+        .expect("list an organization's inventory")
+        .into_iter()
+        .map(|feature| {
+            let health = match feature.health {
+                FeatureHealth::Available => "available".to_string(),
+                FeatureHealth::Degraded { reason } => format!("degraded({reason})"),
+                FeatureHealth::Unavailable { reason } => format!("unavailable({reason})"),
+            };
+            format!("{}={health}", feature.name.as_str())
+        })
+        .collect()
+}
+
+/// A pull client the session routes can name; the tests never dispatch on it.
+struct InertPullClient;
+
+#[async_trait::async_trait]
+impl ExecutorPullClient for InertPullClient {
+    async fn call(
+        &self,
+        _request: ah_executor_control_proto::PullRpcRequest,
+    ) -> Result<ah_executor_control_proto::PullRpcResponse, PullClientError> {
+        Err(PullClientError::Transport("inert".to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The hosted fixture: a converged catalog and the restricted logins
+// ---------------------------------------------------------------------------
+
+const GATEWAY_PASSWORD: &str = "ah_gateway_lease_test_pw";
+const WORKER_PASSWORD: &str = "ah_worker_lease_test_pw";
+
+fn postgres_url() -> String {
+    let url = std::env::var("DATABASE_URL").unwrap_or_default();
+    assert!(
+        url.starts_with("postgres:") || url.starts_with("postgresql:"),
+        "DATABASE_URL must name the real ephemeral PostgreSQL \
+         (scripts/with-ephemeral-postgres.sh); refusing a vacuous pass"
+    );
+    url
+}
+
+fn url_with_database(admin_url: &str, dbname: &str) -> String {
+    let (scheme, rest) = admin_url.split_once("://").expect("url has a scheme");
+    let (authority_and_path, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (rest, None),
+    };
+    let authority = authority_and_path
+        .rsplit_once('/')
+        .map(|(authority, _)| authority)
+        .unwrap_or(authority_and_path);
+    match query {
+        Some(query) => format!("{scheme}://{authority}/{dbname}?{query}"),
+        None => format!("{scheme}://{authority}/{dbname}"),
+    }
+}
+
+fn url_with_login(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("url has a scheme");
+    let host_and_db = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    format!("{scheme}://{role}:{password}@{host_and_db}")
+}
+
+async fn any_pool(url: &str) -> AnyPool {
+    install_default_drivers();
+    AnyPoolOptions::new()
+        .max_connections(5)
+        .connect(url)
+        .await
+        .unwrap_or_else(|error| panic!("connect to {url}: {error}"))
+}
+
+/// Two organizations, one executor instance id enrolled into both, on a
+/// converged hosted catalog.
+struct HostedCell {
+    admin: AnyPool,
+    names: PgNames,
+    fixture: HostedFixture,
+    /// The executor-gateway login's database, as the gateway connects.
+    gateway: Arc<Database>,
+    /// The delivery worker, which enqueues commands.
+    worker: AnyPool,
+    /// The raw request login, for signed presence reads.
+    request: AnyPool,
+    org_a: String,
+    org_b: String,
+    instance_id: String,
+    svid_a: Svid,
+    svid_b: Svid,
+}
+
+impl HostedCell {
+    async fn prepare(ca: &TestCa, label: &str) -> Self {
+        let admin_url = postgres_url();
+        let dbname = format!("gwlease{label}_{}", uniq());
+        let admin_server = any_pool(&admin_url).await;
+        sqlx::raw_sql(&format!("CREATE DATABASE {dbname}"))
+            .execute(&admin_server)
+            .await
+            .expect("create the fixture database");
+        admin_server.close().await;
+        let url = url_with_database(&admin_url, &dbname);
+        let mut names = PgNames::with_suffix(&uniq());
+        names.schema = "public".to_string();
+        let log_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/cli");
+        let fixture = HostedFixture::with_database(&log_dir, &admin_url, &dbname, &names);
+        run_migration(MigrationConfig {
+            migration_database_url: url.clone(),
+            org_context_signer: test_support::org_context_signer_for_tests(),
+            phase: MigrationPhase::FullCurrent,
+            platform_names: Some(names.clone()),
+        })
+        .await
+        .expect("migrate and converge the hosted catalog");
+        let admin = any_pool(&url).await;
+
+        let gateway_role =
+            ah_local_db::hosted_executor_gateway_role(&names.worker).expect("gateway role");
+        let worker_role = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("delivery worker role");
+        sqlx::raw_sql(&format!(
+            "ALTER ROLE {gateway_role} PASSWORD '{GATEWAY_PASSWORD}'; \
+             ALTER ROLE {worker_role} LOGIN PASSWORD '{WORKER_PASSWORD}'"
+        ))
+        .execute(&admin)
+        .await
+        .expect("give the restricted logins credentials");
+        let gateway = Arc::new(
+            Database::connect_existing_postgres(
+                &url_with_login(&url, &gateway_role, GATEWAY_PASSWORD),
+                &PoolConfig::default(),
+            )
+            .await
+            .expect("connect as the executor-gateway login"),
+        );
+        ah_local_db::verify_executor_gateway_database(&gateway)
+            .await
+            .expect("the gateway login passes the gateway's startup probe");
+        let worker = any_pool(&url_with_login(&url, &worker_role, WORKER_PASSWORD)).await;
+        let request =
+            any_pool(&test_support::prepare_request_login(&admin, &url, &names).await).await;
+
+        let suffix = uniq();
+        let mut orgs = Vec::new();
+        for org_label in ["a", "b"] {
+            let org_id = uuid::Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO orgs (id, name, slug, status, plan) \
+                 VALUES ($1::uuid, 'Lease Org', $2, 'active', 'team')",
+            )
+            .bind(&org_id)
+            .bind(format!("lease-{org_label}-{suffix}"))
+            .execute(&admin)
+            .await
+            .expect("seed an organization");
+            orgs.push(org_id);
+        }
+        let instance_id = format!("i-0shared{}", &suffix[..10]);
+        let now = chrono::Utc::now().timestamp();
+        let mut svids = Vec::new();
+        for org_id in &orgs {
+            let svid = issue_leaf(ca, &executor_spiffe_id(&instance_id), &[], true);
+            ah_local_db::IssuedSvidStore::new(&admin)
+                .record_issued(&ah_local_db::IssuedSvidRow {
+                    serial_hex: svid.serial_hex.clone(),
+                    tenant: org_id.clone(),
+                    team_id: None,
+                    owner_user_id: None,
+                    project: None,
+                    vm_id: instance_id.clone(),
+                    spiffe_id: executor_spiffe_id(&instance_id),
+                    issued_at: now - 1,
+                    expires_at: now + 3_600,
+                    revoked_at: None,
+                })
+                .await
+                .expect("record the organization's SVID for the instance");
+            svids.push(svid);
+        }
+        let svid_b = svids.pop().expect("org B's SVID");
+        let svid_a = svids.pop().expect("org A's SVID");
+        let org_b = orgs.pop().expect("org B");
+        let org_a = orgs.pop().expect("org A");
+        Self {
+            admin,
+            names,
+            fixture,
+            gateway,
+            worker,
+            request,
+            org_a,
+            org_b,
+            instance_id,
+            svid_a,
+            svid_b,
+        }
+    }
+
+    /// Every lease row of the instance, as the superuser sees it:
+    /// `org=<a|b> owner=<node|-> epoch=<n> serial=<a|b|->`, in label order
+    /// (the organization ids are random UUIDs, so their order is not).
+    async fn leases(&self) -> Vec<String> {
+        let rows = sqlx::query(
+            "SELECT org_id, owner_node, epoch, svid_serial FROM executor_gateways \
+             WHERE executor_id = $1 ORDER BY org_id",
+        )
+        .bind(&self.instance_id)
+        .fetch_all(&self.admin)
+        .await
+        .expect("read the lease rows");
+        rows.iter()
+            .map(|row| {
+                let org: String = row.get("org_id");
+                let owner: Option<String> = row.get("owner_node");
+                let epoch: i32 = row.get("epoch");
+                let serial: Option<String> = row.get("svid_serial");
+                format!(
+                    "org={} owner={} epoch={epoch} serial={}",
+                    self.label(&org),
+                    if owner.as_deref() == Some(gateway_node_id().as_str()) {
+                        "gateway"
+                    } else if owner.is_none() {
+                        "-"
+                    } else {
+                        "other"
+                    },
+                    match serial.as_deref() {
+                        Some(serial) if serial == self.svid_a.serial_hex => "a",
+                        Some(serial) if serial == self.svid_b.serial_hex => "b",
+                        Some(_) => "other",
+                        None => "-",
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .tap_sort()
+    }
+
+    /// The lease deadlines of the instance, per organization label, in label
+    /// order.
+    async fn deadlines(&self) -> Vec<(String, Option<String>)> {
+        let rows = sqlx::query(
+            "SELECT org_id, lease_deadline FROM executor_gateways \
+             WHERE executor_id = $1 ORDER BY org_id",
+        )
+        .bind(&self.instance_id)
+        .fetch_all(&self.admin)
+        .await
+        .expect("read the lease deadlines");
+        rows.iter()
+            .map(|row| {
+                (
+                    self.label(&row.get::<String, _>("org_id")),
+                    row.get("lease_deadline"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .tap_sort()
+    }
+
+    fn label(&self, org_id: &str) -> String {
+        if org_id == self.org_a {
+            "a".to_string()
+        } else if org_id == self.org_b {
+            "b".to_string()
+        } else {
+            org_id.to_string()
+        }
+    }
+
+    /// The instance's presence as `org_id`'s signed request transaction
+    /// reads it through the presence resolver: `executor@org` per lease.
+    async fn signed_presence(&self, org_id: &str) -> Vec<String> {
+        let signer = test_support::org_context_signer_for_names(&self.names);
+        let mut tx = ah_platform_api::security::begin_org_tx(&self.request, &signer, org_id)
+            .await
+            .expect("a signed organization transaction on the request login");
+        let rows = sqlx::query(&format!(
+            "SELECT executor_id, org_id FROM {}() ORDER BY executor_id, org_id",
+            ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION
+        ))
+        .fetch_all(&mut *tx)
+        .await
+        .expect("read the presence resolver");
+        let placement = ExecutorGatewayStore::list_active_for_team_on(
+            &mut tx,
+            DEFAULT_CELL_ID,
+            org_id,
+            None,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .expect("hosted placement's gateway read");
+        tx.rollback().await.expect("end the signed read");
+        let mut seen: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let executor: String = row.get("executor_id");
+                let org: String = row.get("org_id");
+                format!("resolver {}@{}", self.relabel(&executor), self.label(&org))
+            })
+            .collect();
+        seen.extend(placement.into_iter().map(|lease| {
+            format!(
+                "placement {}@{}",
+                self.relabel(&lease.executor_id),
+                self.label(&lease.org_id)
+            )
+        }));
+        seen
+    }
+
+    fn relabel(&self, text: &str) -> String {
+        text.replace(&self.instance_id, "<shared>")
+    }
+
+    /// The delivery worker enqueues `command_id` for `org_id`'s executor.
+    async fn enqueue(&self, command_id: &str, org_id: &str) {
+        CommandStore::new(&self.worker)
+            .enqueue(&EnqueueCommand {
+                command_id: command_id.to_string(),
+                executor_id: self.instance_id.clone(),
+                cell_id: DEFAULT_CELL_ID.to_string(),
+                shard_id: shard_id_for(org_id, "session", command_id),
+                org_id: org_id.to_string(),
+                shard_epoch: 1,
+                verb: "execute_agent".to_string(),
+                payload: Some(r#"{"agent":"claude","prompt":"hi"}"#.to_string()),
+                idempotent: true,
+                priority: 0,
+                expires_in_secs: Some(600),
+            })
+            .await
+            .expect("the delivery worker enqueues the organization's command");
+    }
+
+    async fn command_state(&self, command_id: &str) -> Option<CommandState> {
+        CommandStore::new(&self.worker)
+            .state_of(command_id)
+            .await
+            .expect("read a command's state")
+    }
+
+    async fn release(mut self) {
+        self.gateway.pool().close().await;
+        self.worker.close().await;
+        self.request.close().await;
+        sqlx::raw_sql(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE; DROP SCHEMA IF EXISTS {} CASCADE;",
+            self.names.schema, self.names.sec_schema
+        ))
+        .execute(&self.admin)
+        .await
+        .expect("drop the fixture schemas");
+        self.admin.close().await;
+        self.fixture.release().await;
+    }
+}
+
+/// Sort a collected vector in place and return it, so a listing keyed by
+/// random organization ids reads in a stable (label) order.
+trait TapSort {
+    fn tap_sort(self) -> Self;
+}
+
+impl<T: Ord> TapSort for Vec<T> {
+    fn tap_sort(mut self) -> Self {
+        self.sort();
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hosted: two organizations, one executor id, one gateway
+// ---------------------------------------------------------------------------
+
+/// Hosted-Tenant-Isolation Batch 11d. Org A and org B each enroll an executor
+/// under one attested instance id and connect to ONE gateway, which runs as
+/// the restricted executor-gateway login on a converged catalog.
+///
+/// Each holds its own lease, keyed `(cell, executor, org)` and bound to its
+/// own SVID, at its own epoch; both stay connected and are renewed past a
+/// renewal interval (before the lease carried the organization, org B's claim
+/// re-took the one row at epoch 2 and org A's next renewal closed org A's
+/// connection). The fleet registry holds both bindings and a heartbeat
+/// updates only its sender's. Each organization's command is claimed by the
+/// delivery path for its own connection only, runs once over it, and nothing
+/// is dead-lettered. Each organization's signed presence read sees its own
+/// lease only. A `Hello` that claims org B while presenting org A's SVID is
+/// refused without touching any lease, and the store refuses to bind a lease
+/// to an organization its SVID does not authorize. Org B's disconnect
+/// releases org B's lease, registry entry, presence row and session route,
+/// and leaves org A's connected, renewed and routed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_orgs_share_one_executor_id_on_one_hosted_gateway() {
+    let mut log = TestLog::new("two-orgs-one-gateway");
+    let ca = generate_test_ca();
+    let cell = HostedCell::prepare(&ca, "share").await;
+    let gateway = Gateway::start(&ca, cell.gateway.clone(), "unused-on-postgres").await;
+    let shared = cell.instance_id.clone();
+    let mut observed = Vec::new();
+
+    let (a, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        &shared,
+        &cell.svid_a,
+        &cell.org_a,
+        base_features(),
+    )
+    .await;
+    let a = a.expect("org A's executor is admitted");
+    let (b, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        &shared,
+        &cell.svid_b,
+        &cell.org_b,
+        base_features(),
+    )
+    .await;
+    let b = b.expect("org B's executor is admitted on the same gateway");
+    observed.push(format!(
+        "leases after both connect {:?}",
+        cell.leases().await
+    ));
+    let deadlines_before = cell.deadlines().await;
+    tokio::time::sleep(PAST_ONE_RENEWAL).await;
+    let deadlines_after = cell.deadlines().await;
+    observed.push(format!(
+        "after a renewal interval: connected A={} B={}; leases {:?}; both renewed={}",
+        a.connection.close_reason().is_none(),
+        b.connection.close_reason().is_none(),
+        cell.leases().await,
+        deadlines_before.len() == 2
+            && deadlines_before
+                .iter()
+                .zip(&deadlines_after)
+                .all(|(before, after)| before.0 == after.0 && after.1 > before.1)
+    ));
+    let bindings: Vec<String> = gateway
+        .registry
+        .list_bindings()
+        .await
+        .into_iter()
+        .map(|(executor, org)| format!("{}@{}", cell.relabel(&executor), cell.label(&org)))
+        .collect::<Vec<_>>()
+        .tap_sort();
+    observed.push(format!("registry bindings {bindings:?}"));
+    assert_eq!(
+        b.heartbeat(b.heartbeat_message(3)).await,
+        None,
+        "nothing to re-announce"
+    );
+    observed.push(format!(
+        "after B's heartbeat: load A={:?} B={:?}",
+        gateway.registry.load_of(&shared, &cell.org_a).await,
+        gateway.registry.load_of(&shared, &cell.org_b).await
+    ));
+
+    // Each organization's command goes over its own connection.
+    cell.enqueue("cmd-a", &cell.org_a).await;
+    cell.enqueue("cmd-b", &cell.org_b).await;
+    for _ in 0..40 {
+        command_dispatch_worker::drain_once(
+            cell.gateway.pool(),
+            &gateway.presence,
+            &gateway_node_id(),
+        )
+        .await;
+        if cell.command_state("cmd-a").await == Some(CommandState::Succeeded)
+            && cell.command_state("cmd-b").await == Some(CommandState::Succeeded)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    observed.push(format!(
+        "commands A={:?} B={:?}; runs A={} B={}",
+        cell.command_state("cmd-a").await,
+        cell.command_state("cmd-b").await,
+        a.exec_calls.load(Ordering::SeqCst),
+        b.exec_calls.load(Ordering::SeqCst)
+    ));
+
+    observed.push(format!(
+        "signed A sees {:?}",
+        cell.signed_presence(&cell.org_a).await
+    ));
+    observed.push(format!(
+        "signed B sees {:?}",
+        cell.signed_presence(&cell.org_b).await
+    ));
+
+    // A forged claim: org A's SVID, a Hello naming org B.
+    let (forged, forged_connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        &shared,
+        &cell.svid_a,
+        &cell.org_b,
+        base_features(),
+    )
+    .await;
+    forged_connection.close(0u32.into(), b"refused");
+    gateway.wait_finished(1).await;
+    let forged_outcome = gateway.outcomes.lock().await.first().cloned().unwrap_or_default();
+    observed.push(format!(
+        "forged Hello (org A's SVID claiming org B): admitted={}; gateway {}",
+        forged.is_ok(),
+        forged_outcome.replace(&cell.org_b, "<b>").replace(&cell.org_a, "<a>")
+    ));
+    observed.push(format!(
+        "leases after the forged Hello {:?}",
+        cell.leases().await
+    ));
+    let forged_store = ExecutorGatewayStore::new(cell.gateway.pool())
+        .claim_authorized(
+            DEFAULT_CELL_ID,
+            &shared,
+            &cell.org_b,
+            "forger",
+            300,
+            &cell.svid_a.serial_hex,
+        )
+        .await;
+    observed.push(format!(
+        "store binds org B's lease to org A's SVID: {}",
+        match forged_store {
+            Err(GatewayError::SvidNotForLease { .. }) => "refused".to_string(),
+            other => format!("{other:?}"),
+        }
+    ));
+
+    // Routes of both organizations' sessions under the shared id.
+    let client: Arc<dyn ExecutorPullClient> = Arc::new(InertPullClient);
+    gateway
+        .router
+        .set_executor_route_with_tenant(
+            "sess-a",
+            shared.clone(),
+            cell.org_a.clone(),
+            client.clone(),
+        )
+        .await;
+    gateway
+        .router
+        .set_executor_route_with_tenant("sess-b", shared.clone(), cell.org_b.clone(), client)
+        .await;
+
+    // Org B's executor disconnects.
+    b.close();
+    gateway.wait_finished(2).await;
+    let route = |session: &'static str| {
+        let router = gateway.router.clone();
+        async move {
+            matches!(
+                router.route_session(session).await,
+                Some(ExecutorRoute::Executor { .. })
+            )
+        }
+    };
+    observed.push(format!(
+        "after B disconnects: leases {:?}; bindings {:?}; presence A={:?} B={:?}; routes A={} B={}",
+        cell.leases().await,
+        gateway.registry.list_bindings().await.len(),
+        gateway
+            .presence
+            .snapshot_in(&shared, &PresenceScope::org(cell.org_a.clone()))
+            .await
+            .map(|record| record.state.presence),
+        gateway
+            .presence
+            .snapshot_in(&shared, &PresenceScope::org(cell.org_b.clone()))
+            .await
+            .map(|record| record.state.presence),
+        route("sess-a").await,
+        route("sess-b").await
+    ));
+    let deadline_of_a = |deadlines: Vec<(String, Option<String>)>| {
+        deadlines
+            .into_iter()
+            .find(|(label, _)| label == "a")
+            .and_then(|(_, deadline)| deadline)
+    };
+    let a_deadline = deadline_of_a(cell.deadlines().await);
+    tokio::time::sleep(PAST_ONE_RENEWAL).await;
+    observed.push(format!(
+        "org A still connected={} and renewed={}",
+        a.connection.close_reason().is_none(),
+        a_deadline.is_some() && deadline_of_a(cell.deadlines().await) > a_deadline
+    ));
+    observed.push(format!(
+        "handler outcomes {:?}",
+        gateway.outcomes.lock().await.len()
+    ));
+
+    let observed: Vec<String> = observed.into_iter().map(|line| cell.relabel(&line)).collect();
+    log.record(format!("observed={observed:#?}"));
+    a.close();
+    gateway.wait_finished(3).await;
+    drop(gateway);
+    cell.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "leases after both connect [\"org=a owner=gateway epoch=1 serial=a\", \
+             \"org=b owner=gateway epoch=1 serial=b\"]"
+                .to_string(),
+            "after a renewal interval: connected A=true B=true; leases \
+             [\"org=a owner=gateway epoch=1 serial=a\", \"org=b owner=gateway epoch=1 serial=b\"]; \
+             both renewed=true"
+                .to_string(),
+            "registry bindings [\"<shared>@a\", \"<shared>@b\"]".to_string(),
+            "after B's heartbeat: load A=Some((0, 10)) B=Some((3, 7))".to_string(),
+            "commands A=Some(Succeeded) B=Some(Succeeded); runs A=1 B=1".to_string(),
+            "signed A sees [\"resolver <shared>@a\", \"placement <shared>@a\"]".to_string(),
+            "signed B sees [\"resolver <shared>@b\", \"placement <shared>@b\"]".to_string(),
+            "forged Hello (org A's SVID claiming org B): admitted=false; gateway refused: \
+             tenant validation failed: tenant mismatch: expected <a>, got <b>"
+                .to_string(),
+            "leases after the forged Hello [\"org=a owner=gateway epoch=1 serial=a\", \
+             \"org=b owner=gateway epoch=1 serial=b\"]"
+                .to_string(),
+            "store binds org B's lease to org A's SVID: refused".to_string(),
+            "after B disconnects: leases [\"org=a owner=gateway epoch=1 serial=a\", \
+             \"org=b owner=- epoch=1 serial=-\"]; bindings 1; presence A=Some(Available) B=None; \
+             routes A=true B=false"
+                .to_string(),
+            "org A still connected=true and renewed=true".to_string(),
+            "handler outcomes 2".to_string(),
+        ],
+        "two organizations' executors under one id must hold, renew and release their own \
+         leases on one gateway, and receive only their own organization's commands"
+    );
+}
+
+/// Executor-Enrollment M8.e on the hosted gateway login. Org A and org B
+/// advertise the same inventory under one instance id. Org A's heartbeat
+/// carries a health diff (`vm.kvm` degraded) and the hash of its inventory
+/// after that diff: the gateway applies the diff to org A's rows only, the
+/// hashes then agree and nothing is re-announced. Org A's next heartbeat
+/// carries the hash of a changed inventory: the gateway answers it with a
+/// `FeaturesReannounceRequest`, org A replies with its full inventory, and
+/// the gateway replaces org A's rows only. A later heartbeat with the new
+/// hash is quiet. Org B's inventory is untouched throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_heartbeat_diff_and_reannounce_touch_only_their_own_org() {
+    let mut log = TestLog::new("hosted-heartbeat-features");
+    let ca = generate_test_ca();
+    let cell = HostedCell::prepare(&ca, "beat").await;
+    let gateway = Gateway::start(&ca, cell.gateway.clone(), "unused-on-postgres").await;
+    let shared = cell.instance_id.clone();
+    let pool = cell.gateway.pool().clone();
+    let (a, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        &shared,
+        &cell.svid_a,
+        &cell.org_a,
+        base_features(),
+    )
+    .await;
+    let a = a.expect("org A's executor is admitted");
+    let (b, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        &shared,
+        &cell.svid_b,
+        &cell.org_b,
+        base_features(),
+    )
+    .await;
+    let b = b.expect("org B's executor is admitted");
+
+    let observed = exercise_heartbeat_features(&a, &pool, &shared, &cell.org_a, |pool| {
+        let (pool, shared, org_b) = (pool.clone(), shared.clone(), cell.org_b.clone());
+        async move { inventory(&pool, &shared, &org_b).await }
+    })
+    .await;
+    log.record(format!("observed={observed:#?}"));
+    a.close();
+    b.close();
+    gateway.wait_finished(2).await;
+    drop(gateway);
+    cell.release().await;
+    assert_eq!(
+        observed,
+        expected_heartbeat_observations(true),
+        "a heartbeat must update and re-announce only its own organization's inventory"
+    );
+}
+
+/// Drive the M8.e heartbeat path for `executor` (whose stored inventory is
+/// [`base_features`]) and record what the gateway did. `other` reads the
+/// inventory that must never change (another organization's under the same
+/// id), when there is one.
+async fn exercise_heartbeat_features<F, Fut>(
+    executor: &Executor,
+    pool: &AnyPool,
+    executor_id: &str,
+    org_id: &str,
+    other: F,
+) -> Vec<String>
+where
+    F: Fn(&AnyPool) -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    let mut observed = Vec::new();
+    let kvm = FeatureName::new("vm.kvm").expect("feature name");
+    let degraded = FeatureHealth::Degraded {
+        reason: "kvm module unloaded".to_string(),
+    };
+    let after_diff = vec![
+        descriptor("os.linux", FeatureHealth::Available),
+        descriptor("vm.kvm", degraded.clone()),
+    ];
+    // 1. A health diff, with the hash of the inventory it produces.
+    let reply = executor
+        .heartbeat(
+            executor
+                .heartbeat_message(0)
+                .with_health_diff(FeatureHealthDiff::new().with_change(kvm, degraded))
+                .with_feature_set_hash(feature_set_hash(&after_diff)),
+        )
+        .await;
+    observed.push(format!(
+        "diff heartbeat reply={}; own={:?}; other={:?}",
+        render_reply(reply),
+        inventory(pool, executor_id, org_id).await,
+        other(pool).await
+    ));
+    // 2. A hash that matches no stored inventory: the executor's set changed.
+    let changed = vec![
+        descriptor("gpu.cuda", FeatureHealth::Available),
+        descriptor("os.linux", FeatureHealth::Available),
+    ];
+    let reply = executor
+        .heartbeat(executor.heartbeat_message(0).with_feature_set_hash(feature_set_hash(&changed)))
+        .await;
+    observed.push(format!("drifted heartbeat reply={}", render_reply(reply)));
+    executor.reannounce(changed.clone()).await;
+    let expected = vec![
+        "gpu.cuda=available".to_string(),
+        "os.linux=available".to_string(),
+    ];
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    while inventory(pool, executor_id, org_id).await != expected && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    observed.push(format!(
+        "after the re-announce: own={:?}; other={:?}",
+        inventory(pool, executor_id, org_id).await,
+        other(pool).await
+    ));
+    // 3. The hashes agree again.
+    let reply = executor
+        .heartbeat(executor.heartbeat_message(0).with_feature_set_hash(feature_set_hash(&changed)))
+        .await;
+    observed.push(format!("matching heartbeat reply={}", render_reply(reply)));
+    observed
+}
+
+fn render_reply(reply: Option<ControlMessage>) -> String {
+    match reply {
+        None => "none".to_string(),
+        Some(ControlMessage::FeaturesReannounceRequest(request)) => {
+            format!("FeaturesReannounceRequest({})", request.reason)
+        }
+        Some(other) => format!("{other:?}"),
+    }
+}
+
+fn expected_heartbeat_observations(with_other: bool) -> Vec<String> {
+    let other = if with_other {
+        "[\"os.linux=available\", \"vm.kvm=available\"]"
+    } else {
+        "[]"
+    };
+    vec![
+        format!(
+            "diff heartbeat reply=none; own=[\"os.linux=available\", \
+             \"vm.kvm=degraded(kvm module unloaded)\"]; other={other}"
+        ),
+        "drifted heartbeat reply=FeaturesReannounceRequest(hash_mismatch)".to_string(),
+        format!(
+            "after the re-announce: own=[\"gpu.cuda=available\", \"os.linux=available\"]; \
+             other={other}"
+        ),
+        "matching heartbeat reply=none".to_string(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// The workstation access point (SQLite)
+// ---------------------------------------------------------------------------
+
+async fn local_database() -> (Arc<Database>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("access_point.sqlite").display()
+    );
+    let database = Database::open(&url, &PoolConfig::default()).await.expect("open SQLite");
+    (Arc::new(database), dir)
+}
+
+/// Executor-Enrollment M8.e verification `feature_health_diff_in_place`, on
+/// the workstation access point: a heartbeat's diff updates only the named
+/// feature's health in place, the gateway recomputes the hash, and nothing is
+/// re-announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feature_health_diff_in_place() {
+    let mut log = TestLog::new("feature-health-diff-in-place");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-local"), &[], true);
+    let (executor, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-local",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the local executor is admitted");
+    let kvm = FeatureName::new("vm.kvm").expect("feature name");
+    let degraded = FeatureHealth::Degraded {
+        reason: "kvm module unloaded".to_string(),
+    };
+    let after = vec![
+        descriptor("os.linux", FeatureHealth::Available),
+        descriptor("vm.kvm", degraded.clone()),
+    ];
+    let reply = executor
+        .heartbeat(
+            executor
+                .heartbeat_message(0)
+                .with_health_diff(FeatureHealthDiff::new().with_change(kvm, degraded))
+                .with_feature_set_hash(feature_set_hash(&after)),
+        )
+        .await;
+    let stored = inventory(database.pool(), "exec-local", LOCAL_TENANT).await;
+    let hash = ExecutorFeaturesStore::new(database.pool())
+        .get_feature_set_hash_of_org("exec-local", LOCAL_TENANT)
+        .await
+        .expect("the stored hash");
+    let observed = format!(
+        "reply={} stored={stored:?} hash_recomputed={}",
+        render_reply(reply),
+        hash == Some(feature_set_hash(&after))
+    );
+    log.record(&observed);
+    executor.close();
+    gateway.wait_finished(1).await;
+    assert_eq!(
+        observed,
+        "reply=none stored=[\"os.linux=available\", \"vm.kvm=degraded(kvm module unloaded)\"] \
+         hash_recomputed=true",
+        "the diff must update vm.kvm in place without a re-announce"
+    );
+}
+
+/// Executor-Enrollment M8.e verification `heartbeat_hash_mismatch_triggers_reannounce`,
+/// on the workstation access point: a heartbeat whose hash diverges from the
+/// stored inventory's is answered with a `FeaturesReannounceRequest`, the
+/// executor's reply replaces the inventory, and subsequent heartbeats match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heartbeat_hash_mismatch_triggers_reannounce() {
+    let mut log = TestLog::new("heartbeat-hash-mismatch-triggers-reannounce");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-local"), &[], true);
+    let (executor, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-local",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the local executor is admitted");
+    let observed = exercise_heartbeat_features(
+        &executor,
+        database.pool(),
+        "exec-local",
+        LOCAL_TENANT,
+        |_| async { Vec::new() },
+    )
+    .await;
+    log.record(format!("observed={observed:#?}"));
+    executor.close();
+    gateway.wait_finished(1).await;
+    assert_eq!(
+        observed,
+        expected_heartbeat_observations(false),
+        "a diverging hash must re-announce and the reply must replace the inventory"
+    );
+}
+
+/// The workstation access point keys its lease by the local fleet's tenant:
+/// it holds the lease while the executor is connected, renews it, and
+/// releases it on disconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_gateway_leases_by_the_fleet_tenant_and_releases_on_disconnect() {
+    let mut log = TestLog::new("local-lease");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-local"), &[], true);
+    let (executor, _) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-local",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the local executor is admitted");
+    let store = ExecutorGatewayStore::new(database.pool());
+    let lease = |label: &'static str| {
+        let store = ExecutorGatewayStore::new(database.pool());
+        async move {
+            let lease = store
+                .get(DEFAULT_CELL_ID, "exec-local", LOCAL_TENANT)
+                .await
+                .expect("read the local lease");
+            format!(
+                "{label}: {:?}",
+                lease.map(|lease| (
+                    lease.owner_node.is_some(),
+                    lease.epoch,
+                    lease.svid_serial.is_some(),
+                    lease.lease_deadline
+                ))
+            )
+        }
+    };
+    let held = lease("held").await;
+    let first_deadline = store
+        .get(DEFAULT_CELL_ID, "exec-local", LOCAL_TENANT)
+        .await
+        .expect("read the lease")
+        .and_then(|lease| lease.lease_deadline);
+    tokio::time::sleep(PAST_ONE_RENEWAL).await;
+    let renewed = store
+        .get(DEFAULT_CELL_ID, "exec-local", LOCAL_TENANT)
+        .await
+        .expect("read the lease")
+        .and_then(|lease| lease.lease_deadline)
+        > first_deadline;
+    executor.close();
+    gateway.wait_finished(1).await;
+    let released = lease("released").await;
+    log.record(format!("{held}\nrenewed={renewed}\n{released}"));
+    assert!(
+        held.starts_with("held: Some((true, 1, true, Some("),
+        "{held}"
+    );
+    assert!(renewed, "the live lease is renewed");
+    assert_eq!(released, "released: Some((false, 1, false, None))");
+}

@@ -481,8 +481,12 @@ const EXECUTOR_FEATURES_REQUEST_PRIVILEGES: &str = "SELECT";
 /// The gateway replaces an executor's inventory on `Hello` (DELETE of that
 /// executor's rows for the SVID's organization, then INSERT stamped with that
 /// organization) and clears it on disconnect (DELETE); a DELETE's WHERE clause
-/// needs SELECT. Nothing updates a row in place (the M8.e health-diff writer
-/// has no production caller), so there is no UPDATE.
+/// needs SELECT. It updates rows in place only to apply a heartbeat's health
+/// diff (Executor-Enrollment M8.e), which writes the health columns alone, so
+/// its UPDATE is the column-level
+/// [`ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS`] grant, not a
+/// table privilege: it can never re-stamp a row's organization, executor,
+/// version, attributes or scope.
 ///
 /// A gateway cannot sign an org context, and one connection serves exactly
 /// the org its SVID names, so it writes through the cross-organization
@@ -502,11 +506,12 @@ const SERVER_NODES_GATEWAY_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 
 /// Privileges of the executor-gateway login on `executor_gateways`, the
 /// connection-ownership relation (Durable-Execution-State-and-HA.md §4, axis
-/// 2). The gateway ensures a row (INSERT ... ON CONFLICT DO NOTHING), claims,
-/// renews and releases it (UPDATE) and reads it back (SELECT). Nothing deletes
-/// a row. The request role holds nothing: hosted readers reach the live rows
-/// of their own organization only through the SECURITY DEFINER presence
-/// resolver [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`].
+/// 2), one lease per `(cell_id, executor_id, org_id)`. The gateway ensures a
+/// row (INSERT ... ON CONFLICT DO NOTHING), claims, renews and releases it
+/// (UPDATE) and reads it back (SELECT). Nothing deletes a row. The request
+/// role holds nothing: hosted readers reach their own organization's leases
+/// only through the SECURITY DEFINER presence resolver
+/// [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`].
 const EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 
 /// Table-level request-role privileges on `issued_svids`, the executor
@@ -1051,16 +1056,18 @@ async fn converge_share_grant_resolver(
 /// login `gateway` (already converged by [`product_login_role_sql`]):
 ///
 /// * `server_nodes`, the replica registry, and `executor_gateways`, the
-///   connection-ownership relation: control-plane relations with no tenant
-///   column. Their complete ACL is replaced by the gateway's privileges
-///   ([`SERVER_NODES_GATEWAY_PRIVILEGES`],
-///   [`EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES`]); the request role keeps none.
-///   `executor_gateways` is also ENABLE+FORCE row-level security with exactly
-///   two policies, the gateway's `ALL USING (true)` and the schema owner's
-///   SELECT-only one, so a stray grant (the platform migration re-grants the
-///   request role DML on every table before this pass revokes it) still reads
-///   nothing. The schema owner reads it only as the owner of the presence
-///   resolver.
+///   connection-ownership relation. `server_nodes` has no tenant column:
+///   its complete ACL is replaced by the gateway's
+///   [`SERVER_NODES_GATEWAY_PRIVILEGES`]. `executor_gateways` is keyed by the
+///   organization the connection's SVID authorizes (`org_id`), so it takes
+///   the forced tenant floor keyed on that column
+///   ([`converge_forced_tenant_isolation`]) and maintenance's gated SELECT,
+///   plus the gateway's `ALL USING (true)` policy with
+///   [`EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES`] and the schema owner's
+///   SELECT-only one. The request role keeps nothing on either relation (the
+///   platform migration re-grants it DML on every table before this pass
+///   revokes it), so it serves no request traffic; the schema owner reads the
+///   leases only as the owner of the presence resolver.
 /// * `issued_svids`, the enrollment record: the forced tenant floor keyed on
 ///   its text `tenant` column (`tenant = current_org_id()`, the signed org in
 ///   canonical lowercase UUID form), the request role limited to
@@ -1125,20 +1132,21 @@ async fn converge_executor_gateway_control_plane(
     .await?;
 
     let gateways = format!("{schema}.\"executor_gateways\"");
-    revoke_complete_relation_acl(connection, &gateways).await?;
-    sqlx::raw_sql(&format!(
-        "ALTER TABLE {gateways} ENABLE ROW LEVEL SECURITY; \
-         ALTER TABLE {gateways} FORCE ROW LEVEL SECURITY"
-    ))
-    .execute(&mut *connection)
+    converge_forced_tenant_isolation(
+        connection,
+        &gateways,
+        "org_id",
+        security_schema,
+        maintenance,
+    )
     .await?;
-    drop_every_policy(connection, &gateways).await?;
     sqlx::raw_sql(&format!(
         "CREATE POLICY {HOSTED_EXECUTOR_GATEWAY_POLICY} ON {gateways} TO {gateway} \
            USING (true) WITH CHECK (true); \
          CREATE POLICY {HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY} ON {gateways} \
            FOR SELECT TO {owner} USING (true); \
          GRANT {EXECUTOR_GATEWAYS_GATEWAY_PRIVILEGES} ON TABLE {gateways} TO {gateway}; \
+         GRANT SELECT ON TABLE {gateways} TO {maintenance}; \
          GRANT SELECT ON TABLE {gateways} TO {owner}"
     ))
     .execute(&mut *connection)
@@ -1654,8 +1662,12 @@ async fn converge_session_delivery_policy(
                        ON TABLE {executor_features_table} TO {request}; \
                      GRANT {EXECUTOR_FEATURES_GATEWAY_PRIVILEGES} \
                        ON TABLE {executor_features_table} TO {gateway}; \
+                     GRANT UPDATE ({gateway_columns}) \
+                       ON TABLE {executor_features_table} TO {gateway}; \
                      GRANT SELECT ON TABLE {executor_features_table} TO {maintenance}",
                     gateway_policy = ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_POLICY,
+                    gateway_columns =
+                        ah_local_db::HOSTED_EXECUTOR_FEATURES_GATEWAY_UPDATE_COLUMNS.join(", "),
                 ))
                 .execute(transaction.as_mut())
                 .await?;

@@ -227,7 +227,7 @@ async fn test_executor_selection_filters_by_org_and_team() {
     ServerNodeStore::new(pool).register("node-1", "v", "e").await.unwrap();
     let gateways = ExecutorGatewayStore::new(pool);
     gateways
-        .claim_authorized(CELL, "x-team1", "node-1", 300, "sx-t1")
+        .claim_authorized(CELL, "x-team1", org, "node-1", 300, "sx-t1")
         .await
         .unwrap();
 
@@ -394,7 +394,7 @@ async fn test_signed_transaction_readers_use_only_the_transaction_connection() {
         .unwrap();
     ServerNodeStore::new(pool).register("node-tx", "v", "e").await.unwrap();
     ExecutorGatewayStore::new(pool)
-        .claim_authorized(CELL, "tx-team1", "node-tx", 300, "stx-t1")
+        .claim_authorized(CELL, "tx-team1", org, "node-tx", 300, "stx-t1")
         .await
         .unwrap();
 

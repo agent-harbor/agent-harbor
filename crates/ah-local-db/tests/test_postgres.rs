@@ -549,10 +549,10 @@ async fn durable_ha_stores_roundtrip_on_real_postgres() {
     // ---- M5: executor gateways (leaderless claim over `?`-IN-free SQL). ----
     let gateways = ExecutorGatewayStore::new(pool);
     let exec_id = format!("exec-{}", uniq());
-    let g = gateways.claim(&cell, &exec_id, &node_a, 300).await.unwrap();
+    let g = gateways.claim(&cell, &exec_id, &org, &node_a, 300).await.unwrap();
     assert!(g.claimed && g.epoch == 1);
     assert_eq!(
-        gateways.owner_of(&cell, &exec_id).await.unwrap().as_deref(),
+        gateways.owner_of(&cell, &exec_id, &org).await.unwrap().as_deref(),
         Some(&node_a[..])
     );
 
@@ -717,7 +717,7 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
         .expect("register gateway node on Postgres");
     let gateways = ExecutorGatewayStore::new(pool);
     let claim = gateways
-        .claim_authorized(&cell_id, &vm_id, &node_id, 60, &serial)
+        .claim_authorized(&cell_id, &vm_id, &tenant, &node_id, 60, &serial)
         .await
         .expect("claim tenant-authorized gateway on Postgres");
     assert!(claim.claimed);
@@ -1121,6 +1121,214 @@ async fn executor_team_authorization_reads_compare_the_uuid_org_on_real_postgres
         "the authorization reads must compare the UUID org as text on PostgreSQL"
     );
     db.close().await;
+}
+
+/// Hosted-Tenant-Isolation Batch 11d: the PostgreSQL migration
+/// `20261001000001_executor_gateways_org_lease` on a database that already
+/// holds leases, applied by a non-superuser login that owns the relations,
+/// with row-level security forced on both `executor_gateways` and
+/// `issued_svids` and no policy the owner matches (the converged hosted
+/// posture, as far as the migrating owner is concerned).
+///
+/// A lease bound to an issuance of its own executor takes that issuance's
+/// tenant and keeps its owner and epoch; a released lease, one bound to an
+/// unknown serial and one bound to another executor's serial are deleted;
+/// FORCE is restored on both relations; the key becomes
+/// `(cell_id, executor_id, org_id)`, so a second organization's lease under
+/// the same id is admitted. The down migration then refuses while two
+/// organizations hold a lease on one id, and reverts once one is gone.
+#[tokio::test]
+async fn executor_gateways_org_lease_migration_keeps_live_leases_on_real_postgres() {
+    use sqlx::Row as _;
+    let Some(admin_url) = get_postgres_url() else {
+        panic!("DATABASE_URL must name a real PostgreSQL; refusing a vacuous pass");
+    };
+    sqlx::any::install_default_drivers();
+    let suffix = uniq().replace('-', "_");
+    let role = format!("ahupgrade_{suffix}");
+    let database = format!("ahupgrade_{suffix}");
+    let admin = sqlx::any::AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect as the cluster administrator");
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD 'upgrade_pw' NOSUPERUSER NOBYPASSRLS"
+    ))
+    .execute(&admin)
+    .await
+    .expect("create the migration owner");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER {role}"))
+        .execute(&admin)
+        .await
+        .expect("create the upgrade database");
+    let (scheme, rest) = admin_url.split_once("://").expect("url scheme");
+    let host_and_path = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    let host = host_and_path.split('/').next().expect("url host");
+    let owner_url = format!("{scheme}://{role}:upgrade_pw@{host}/{database}");
+    let superuser_url = {
+        let without_query = admin_url.split('?').next().unwrap_or(&admin_url);
+        let (base, _) = without_query.rsplit_once('/').expect("url database");
+        format!("{base}/{database}")
+    };
+    let owner = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&owner_url)
+        .await
+        .expect("connect as the migration owner");
+    let inspect = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&superuser_url)
+        .await
+        .expect("connect to the upgrade database as the administrator");
+
+    let mut org_lease = None;
+    for migration in ah_local_db::migrations::POSTGRES_MIGRATOR.iter() {
+        if migration.migration_type.is_down_migration() {
+            continue;
+        }
+        if migration.version >= 20261001000001 {
+            org_lease.get_or_insert(migration);
+            continue;
+        }
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&owner)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "apply {} {}: {error}",
+                    migration.version, migration.description
+                )
+            });
+    }
+    let org_lease = org_lease.expect("the org-lease migration is embedded");
+    assert_eq!(org_lease.version, 20261001000001);
+    let down = ah_local_db::migrations::POSTGRES_MIGRATOR
+        .iter()
+        .find(|m| m.version == 20261001000001 && m.migration_type.is_down_migration())
+        .expect("the org-lease down migration is embedded");
+
+    sqlx::raw_sql(
+        "INSERT INTO server_nodes VALUES ('g1', 'v', 'e', 't', 't'); \
+         INSERT INTO issued_svids (serial_hex, tenant, vm_id, spiffe_id, issued_at, expires_at) \
+           VALUES ('a1', 'org-a', 'i-shared', 'spiffe://t/ah/executor/i-shared', 1, 4102444800), \
+                  ('b9', 'org-b', 'i-other', 'spiffe://t/ah/executor/i-other', 1, 4102444800); \
+         INSERT INTO executor_gateways (cell_id, executor_id, owner_node, epoch, \
+             lease_deadline, svid_serial) \
+           VALUES ('c', 'i-shared', 'g1', 4, '2100-01-01T00:00:00.000Z', 'a1'), \
+                  ('c', 'exec-released', NULL, 2, NULL, NULL), \
+                  ('c', 'exec-unknown', 'g1', 3, '2100-01-01T00:00:00.000Z', 'zz'), \
+                  ('c', 'exec-mismatch', 'g1', 1, '2100-01-01T00:00:00.000Z', 'b9'); \
+         ALTER TABLE executor_gateways ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE executor_gateways FORCE ROW LEVEL SECURITY; \
+         ALTER TABLE issued_svids ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE issued_svids FORCE ROW LEVEL SECURITY",
+    )
+    .execute(&owner)
+    .await
+    .expect("seed pre-11d leases and force row security");
+
+    let mut tx = owner.begin().await.expect("begin the migration transaction");
+    sqlx::raw_sql(org_lease.sql.as_ref())
+        .execute(&mut *tx)
+        .await
+        .expect("apply the org-lease migration as the restricted owner");
+    tx.commit().await.expect("commit the org-lease migration");
+
+    let rows: Vec<String> = sqlx::query(
+        "SELECT executor_id || ':' || org_id || ':' || COALESCE(owner_node, '-') || ':' \
+                || epoch || ':' || COALESCE(svid_serial, '-') AS lease \
+         FROM executor_gateways ORDER BY 1",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("read the migrated leases")
+    .iter()
+    .map(|row| row.get::<String, _>("lease"))
+    .collect();
+    let posture: String = sqlx::query_scalar(
+        "SELECT (SELECT relforcerowsecurity::text FROM pg_class \
+                   WHERE oid = 'executor_gateways'::regclass) || ',' || \
+                (SELECT relforcerowsecurity::text FROM pg_class \
+                   WHERE oid = 'issued_svids'::regclass) || ',' || \
+                (SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                   WHERE conrelid = 'executor_gateways'::regclass AND contype = 'p') || ',' || \
+                (SELECT attnotnull::text FROM pg_attribute \
+                   WHERE attrelid = 'executor_gateways'::regclass AND attname = 'org_id')",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("read the migrated posture");
+    let second_org = sqlx::raw_sql(
+        "INSERT INTO executor_gateways (cell_id, executor_id, org_id, owner_node, epoch) \
+         VALUES ('c', 'i-shared', 'org-b', 'g1', 1)",
+    )
+    .execute(&inspect)
+    .await
+    .map(|done| format!("admitted {}", done.rows_affected()))
+    .unwrap_or_else(|error| format!("refused: {error}"));
+
+    let mut tx = owner.begin().await.expect("begin the down migration");
+    let down_with_two_orgs = match sqlx::raw_sql(down.sql.as_ref()).execute(&mut *tx).await {
+        Ok(_) => "reverted".to_string(),
+        Err(error) if error.to_string().contains("could not create unique index") => {
+            "refused: duplicate executor id".to_string()
+        }
+        Err(error) => format!("refused: {error}"),
+    };
+    drop(tx);
+    sqlx::raw_sql("DELETE FROM executor_gateways WHERE org_id = 'org-b'")
+        .execute(&inspect)
+        .await
+        .expect("end org B's lease");
+    let mut tx = owner.begin().await.expect("begin the down migration again");
+    sqlx::raw_sql(down.sql.as_ref())
+        .execute(&mut *tx)
+        .await
+        .expect("revert the org-lease migration with one organization per id");
+    tx.commit().await.expect("commit the down migration");
+    let reverted: String = sqlx::query_scalar(
+        "SELECT (SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                   WHERE conrelid = 'executor_gateways'::regclass AND contype = 'p') || ',' || \
+                (SELECT COUNT(*)::text FROM pg_attribute \
+                   WHERE attrelid = 'executor_gateways'::regclass AND attname = 'org_id' \
+                     AND NOT attisdropped) || ',' || \
+                (SELECT COUNT(*)::text FROM executor_gateways)",
+    )
+    .fetch_one(&inspect)
+    .await
+    .expect("read the reverted posture");
+
+    owner.close().await;
+    inspect.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .expect("drop the upgrade database");
+    sqlx::raw_sql(&format!("DROP ROLE {role}"))
+        .execute(&admin)
+        .await
+        .expect("drop the migration owner");
+    admin.close().await;
+
+    assert_eq!(
+        (
+            rows,
+            posture.as_str(),
+            second_org.as_str(),
+            down_with_two_orgs.as_str(),
+            reverted.as_str()
+        ),
+        (
+            vec!["i-shared:org-a:g1:4:a1".to_string()],
+            "true,true,PRIMARY KEY (cell_id, executor_id, org_id),true",
+            "admitted 1",
+            "refused: duplicate executor id",
+            "PRIMARY KEY (executor_id),0,1",
+        ),
+        "the upgrade must key live leases by their SVID's organization, delete the rest, \
+         keep row security forced, and revert only when one organization holds each id"
+    );
 }
 
 /// Process-unique suffix so repeated runs against the same Postgres database do
