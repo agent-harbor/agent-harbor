@@ -261,6 +261,10 @@ mod tests {
         // with exactly those, partitioned exactly.
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(
+            kind("issue.confirmed"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        allowlist.register(
             kind("session.finished"),
             AdmissionClass::SpawnedSessionProgress,
         );
@@ -284,6 +288,10 @@ mod tests {
             registered,
             vec![
                 (
+                    "issue.confirmed".to_string(),
+                    AdmissionClass::SpawnedSessionProgress
+                ),
+                (
                     "session.finished".to_string(),
                     AdmissionClass::SpawnedSessionProgress
                 ),
@@ -303,7 +311,7 @@ mod tests {
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 4);
+        assert_eq!(allowlist.len(), 5);
         assert!(allowlist.kinds_in(AdmissionClass::HaltingAndStalls).is_empty());
 
         // Everything the spec explicitly refuses stays refused — `register`
@@ -312,6 +320,81 @@ mod tests {
             assert!(
                 !allowlist.is_admitted(&kind(rejected)),
                 "{rejected} must not be admitted",
+            );
+        }
+    }
+
+    /// `issue.confirmed` resolves to **exactly one** class, and only because a
+    /// registrar put it there: before
+    /// [`register_issue_confirmed_producer`](crate::agent_session_producers::register_issue_confirmed_producer)
+    /// runs it fails closed, and neighbouring kinds that are merely *spelled*
+    /// like it keep failing closed afterwards.
+    ///
+    /// That distinction is the whole value of the allowlist. A channel whose
+    /// admission is "does the string look like one of ours?" has no decision in
+    /// it — the next publisher that invents `issue.noticed` is admitted by
+    /// accident, and the slow accumulation of individually defensible kinds is
+    /// the failure mode this list exists to make visible.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag security
+    /// @tag unit
+    #[test]
+    fn test_issue_confirmed_is_registered_in_the_admitted_classes() {
+        let confirmed = crate::agent_session_producers::issue_confirmed_kind();
+
+        // The premise: nothing is admitted until a detector registers it.
+        let empty = AdmissionAllowlist::new();
+        assert_eq!(
+            empty.admit(&confirmed),
+            Err(AdmissionError::NotAdmitted {
+                kind: confirmed.clone()
+            }),
+            "default-deny: the kind is not admitted by being spelled",
+        );
+
+        let mut allowlist = AdmissionAllowlist::new();
+        crate::agent_session_producers::register_issue_confirmed_producer(&mut allowlist);
+
+        // Exactly one class, and it is class 2 — progress from sessions this
+        // agent spawned, which is where the spec puts it.
+        assert_eq!(
+            allowlist.admit(&confirmed),
+            Ok(AdmissionClass::SpawnedSessionProgress)
+        );
+        assert_eq!(
+            allowlist.len(),
+            1,
+            "the registrar admits one kind, not a family"
+        );
+        assert_eq!(
+            allowlist.kinds_in(AdmissionClass::SpawnedSessionProgress),
+            vec![confirmed.clone()]
+        );
+        for empty_class in [
+            AdmissionClass::HaltingAndStalls,
+            AdmissionClass::MessagesAddressedToThisAgent,
+        ] {
+            assert!(
+                allowlist.kinds_in(empty_class).is_empty(),
+                "a kind lives in exactly one class: {empty_class}",
+            );
+        }
+
+        // The neighbourhood stays closed. Each of these is a kind an agent or
+        // a future publisher might reasonably reach for, and none has a
+        // detector behind it.
+        for neighbour in [
+            "issue.filed",
+            "issue.noticed",
+            "issue.closed",
+            "issue.confirmed.v2",
+            "issue",
+        ] {
+            assert!(
+                !allowlist.is_admitted(&kind(neighbour)),
+                "{neighbour} must stay refused: admission follows a detector, not a spelling",
             );
         }
     }

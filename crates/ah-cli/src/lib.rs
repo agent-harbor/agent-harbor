@@ -552,6 +552,22 @@ pub enum AgentCommands {
     /// reported facts, and `trust: external` marks text quoted from outside
     /// Agent Harbor. See `specs/Agent-Notification-Channel.md`.
     Monitor(agent::monitor::AgentMonitorArgs),
+    /// Report, withdraw or read a confirmed defect.
+    ///
+    /// The push side of the agent notification channel's `issue.confirmed`
+    /// (`specs/Agent-Notification-Channel.md` § "An issue was confirmed"): a
+    /// session that has just confirmed something discrete says so at the
+    /// moment it happens, instead of a supervising agent learning of it only
+    /// if it happens to read `issues/`.
+    ///
+    /// A confirmation is substrate-verified, never agent-asserted: it is
+    /// admitted only against a durable artifact Agent Harbor can check exists,
+    /// and the published event carries that artifact's identity plus the
+    /// command that reads it — never the defect's prose.
+    Issue {
+        #[command(subcommand)]
+        subcommand: agent::issue::IssueCommands,
+    },
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),

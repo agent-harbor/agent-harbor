@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M5 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is the nominal current milestone: `issue.confirmed` has a specification and no implementation, which is the campaign's most valuable output reaching a supervisor only if it happens to read a file.
+  :next_steps: M1-M5 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is four fifths landed and its third deliverable is **un-ticked**: `issue.confirmed` exists, and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so there is no signature anywhere that turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. What does **not** work is the sentence the milestone is named after. A reviewer that `ah review` launched cannot reach its supervisor: the launcher gives a recorded child its *own* recording id in `AH_SESSION_ID` (an existing cell asserts the ambient value must lose to it) and points its `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite`, so a confirmation is appended to a queue keyed by itself inside a database no supervisor monitor has open -- two independent reasons, either sufficient, and the end-to-end cell passes only because it sets `AH_SESSION_ID` to the supervisor the way a bootstrap would. Filed as `issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`, because the fix changes what the launcher exports or how every producer resolves a recipient, which is M5's settled precedence. What works today is a confirmation published from a process that already inherits the supervising session's environment: the supervising agent, its child processes, `ah exec` loop scripts. Three other things the plan did not name are recorded in the milestone: the issue *filename* is agent-chosen, so it is validated as a name over `[A-Za-z0-9._-]` rather than trusted; the `:executive_summary:` deliverable contradicted a sentence of the spec outright, and the spec is amended with the reasoning -- but narrowed by the verification pass, because the gate is the *presence* of a property every milestones file carries, so it cannot tell a recorded finding from a moved percentage, and the per-file coalescing that answers the spam concern also means the second finding in one file is never pushed; and the producer's own blank-confirming-session gate was unpinned and now has a cell. Mutation-measured: removing `register_issue_confirmed_producer` from `ProgressChannel::attach` leaves 2779 of 2780 cells green, and each of the three `main.rs` dispatch arms is killed by that same one cell and nothing else. M6 remains the current milestone until its third deliverable has a path that works unaided.
   :last_updated: 2026-10-03
   :current_milestone: M6
   :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), and self-publication with it (M5).
@@ -62,11 +62,13 @@
 
   - =IN_AGENT_SHELL= is honoured in exactly two files, both =ah review='s
     (=review_detach.rs=, =review.rs=). The other eleven commands block their caller.
-  - =issue.confirmed= has a specification (=specs/Agent-Notification-Channel.md=
+  - =issue.confirmed= had a specification (=specs/Agent-Notification-Channel.md=
     § "An issue was confirmed") and *zero* implementation. The campaign's most
-    valuable output — a confirmed defect — reaches a supervising agent only if it
-    happens to read a file. Thirteen issues were filed in one day and the supervisor
-    learned of each by polling the filesystem.
+    valuable output — a confirmed defect — reached a supervising agent only if it
+    happened to read a file. Thirteen issues were filed in one day and the supervisor
+    learned of each by polling the filesystem. **Closed by M6**: =ah agent issue
+    confirmed= pushes one at the moment a session confirms something, admitted
+    only against a durable artifact.
   - =ah session= offers =show=, =report=, =timeline= and =branches=. =branches= is
     the *branch* DAG. There is no =children= and no =--tree=.
 
@@ -233,6 +235,106 @@
     means resolving the recipient through =AgentSessionRecords= inside
     =attach=, which changes behaviour for every caller that today publishes to
     an unresolvable id, and is that issue's own fix rather than this one's.
+  - *M6's =:executive_summary:= deliverable contradicted the spec, and the spec
+    is amended rather than the contradiction left standing.*
+    =specs/Agent-Notification-Channel.md= § "Two ways a session tells its parent
+    something" said in so many words that the summary field "must never generate
+    an event", because it changes constantly; M6's fourth deliverable asks for
+    exactly that. The amendment keeps the concern and answers it: the
+    =correlation_id= is the **file**, so reporting after every edit costs a
+    parent one line refreshed in place at its original id, and the summary's own
+    prose never rides the channel. Recorded here as well as in the spec because
+    a reader who knows the old sentence should find out that it moved and why,
+    rather than discovering an implementation that contradicts a document.
+    *Narrowed by the verification pass*: the amendment first claimed the gate
+    admitted "a confirmed finding is recorded in this file" rather than "the
+    number moved", and no detector here can tell those apart — the gate is the
+    presence of a property every milestones file carries. The spec now says so,
+    and says what coalescing costs as well as what it buys (below).
+  - *What the substrate verifies for an =:executive_summary:= is **presence**,
+    not change.* The entry was named
+    =test_an_executive_summary_change_is_surfaced_on_the_same_channel= while
+    what the gate checks is that the file carries a non-empty property. "It changed"
+    is not substrate-verifiable without the producer holding the previous value,
+    and there is nowhere in an event to put one: the row has no spare field, and
+    parsing the digest back out of a summary the producer itself composed would
+    make the detector depend on its own output format. The anti-spam guarantee
+    therefore comes entirely from coalescing per file — which the cell measures
+    over four publishes with an advancing cursor — and **not** from change
+    detection. An agent that runs =ah agent issue confirmed --milestone= with no
+    edit at all refreshes one line in place and costs an attached reader
+    nothing, which is why presence is a sufficient gate here while it would not
+    be for a kind that was not coalesced. *Two corrections from the verification
+    pass.* First, the entry is renamed
+    =test_an_executive_summary_reaches_the_channel_as_one_coalesced_line=: the
+    old name said "change ... is surfaced" and nothing in the cell establishes
+    that a change caused the event, which is the shape of claim this campaign
+    has shipped three of. Second, the coalescing that makes presence a
+    sufficient gate has a cost the earlier text left out — the refreshed entry
+    keeps its **original id**, so a reader whose cursor is past it learns
+    nothing when the field moves again. The cell measures exactly this: after
+    the first publish, three further edits deliver *zero* rows past the cursor.
+    So the first finding recorded in a file is pushed and every later one is
+    pulled, which is the silence this arm was supposed to remove. The arm is
+    kept because it is =severity: info= and bounded to one line per file, and
+    because =issues/= is the artifact for a finding that must be delivered.
+  - *The mid-run path does not work in production, and that is why the third
+    deliverable is un-ticked.* =resolve_recipient_session= is reused unchanged,
+    so the recipient is =AH_SESSION_ID= when set — the spec's § "Whose queue a
+    producer publishes to" treats that variable as naming *the enclosing session
+    that is waiting*. Two things in the tree defeat that for a recorded child,
+    and the verification pass measured both:
+    1. =agent_launchers::recording_infrastructure_env_vars_for_session= exports
+       it as the launched session's **own** recording id — the
+       =uuid::Uuid::new_v4()= generated for that launch — and
+       =recording_infrastructure_env_for_session_forwards_recorder_session_id=
+       asserts that the ambient (supervisor's) value must lose to it.
+    2. =review.rs='s =review_recording_daemon_reviewer_env= sets =AH_HOME= and
+       =AH_DAEMON_DB_PATH= to the review run's own =daemon.sqlite=, both are in
+       the launcher's =PASSTHROUGH_KEYS=, and
+       =Database::default_daemon_path= honours =AH_DAEMON_DB_PATH= first. So
+       =ProgressChannel::attach= inside a reviewer opens a **different
+       database** from the one the supervisor's monitor is reading.
+    Either alone is sufficient: a reviewer's confirmation lands in a queue keyed
+    by itself, in a database nobody has open. The end-to-end cell sets
+    =AH_SESSION_ID= to the supervisor — the spec's semantics, and what a session
+    bootstrap that wanted the parent notified would do — so it proves the
+    mechanism and not the wiring. Filed as
+    =issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md=:
+    changing which id the launcher exports is a change to the recipient of
+    *every* producer, including the twelve launching commands'
+    =session.finished=, and is M5's settled precedence rather than this
+    milestone's to revisit. What works today is a confirmation published from a
+    process that inherits the supervising session's own environment — the
+    supervising agent, its child processes, =ah exec= loop scripts — where
+    =AH_SESSION_ID= and the daemon path are the supervisor's already.
+    =--session= names the confirming session separately for exactly this reason.
+  - *=ah agent issue confirmed= inherits the producer/consumer asymmetry.*
+    =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md=
+    stays open and M6 adds a third producer behind the same rule: =attach=
+    publishes to an =AH_SESSION_ID= it does not resolve, while =ah agent monitor=
+    requires a =sessions= row. So =ah agent issue confirmed= can print
+    "published to session X" for an X no monitor can open. Resolving it here for
+    one producer would be the inconsistency that issue warns against ("whichever
+    rule is right, both ends must apply it"), so the rule stays in one place and
+    this is recorded instead of patched.
+  - *The =ah agent issue= command group is not in the CLI drift guard, and the
+    =ah agent= group has no =specs/CLI/= reference file at all.*
+    =crates/ah-cli/tests/cli_doc_flag_parity.rs= enforces an opt-in table and
+    there is no heading for this group to resolve against (=specs/CLI/= holds
+    =agent-sandbox.md= and nothing for =ah agent= itself). The agent-facing
+    documentation is in =ah-lib/guides/Driving-The-AH-CLI.md= § "Say when you
+    confirm something", which is where an agent actually reads it, plus the spec
+    section. Adding the group to =specs/CLI/= is a documentation task of its own
+    and would be the prerequisite for a parity row.
+  - *No cell drives a confirmation out of a real fan-out's reviewer.* The
+    end-to-end entry runs the real =ah agent issue confirmed= and the real
+    =ah agent monitor= against real session rows, but the confirming session is
+    a row the test wrote rather than a reviewer =ah review= launched — the same
+    boundary =review_detached_launch='s own module documentation already
+    records, and for the same reason: reaching a reviewer needs a mocked agent.
+    What that leaves unpinned is whether a reviewer's *environment* lets it
+    reach its supervisor, which is the limitation two entries above.
 
 * Milestones
 
@@ -1130,7 +1232,7 @@
 
 ** M6: A confirmed issue reaches the supervising agent
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :complexity: medium
    :END:
 
@@ -1142,61 +1244,231 @@
     the supervisor learned of each by polling the filesystem.
 
 *** Deliverables
-    - [ ] =issue.confirmed= is published as one of the admitted classes, substrate-
+    - [X] =issue.confirmed= is published as one of the admitted classes, substrate-
       verified against a durable artifact — a file in =issues/= or a
-      =blocking_issues= entry — and never from prose alone
-    - [ ] The payload is a *pointer*, not an argument: the issue filename and the
-      session that confirmed it, per the channel's existing discipline
+      =blocking_issues= entry — and never from prose alone.
+
+      The gate is in the **type system**, not in a convention:
+      =verify_confirmation= is the only way to obtain a =VerifiedConfirmation=,
+      it reads the artifact off disk, and
+      =AgentSessionProgress::publish_issue_confirmed= accepts nothing else. So
+      there is no signature anywhere in the producer that turns an assertion
+      into an event, and a session asserting a confirmation with nothing on disk
+      gets a refusal naming the path that was looked at and **no event
+      composed**. The kind is registered by its own registrar
+      (=register_issue_confirmed_producer=, class 2) rather than being added to
+      =register_m3_producers=, because admission follows a detector and this
+      kind's detector is that verification — the allowlist stays able to answer
+      "which producers does this process have?"
+    - [X] The payload is a *pointer*, not an argument: the issue filename and the
+      session that confirmed it, per the channel's existing discipline.
+      =issue_confirmed_event= composes the whole payload and is split out of the
+      publisher so the rule is pinnable without a database;
+      =confirmation_summary= takes a =VerifiedConfirmation=, which knows where
+      the artifact is, and never reads a byte of its *contents*.
+
+      One thing the plan did not name and the implementation had to settle: an
+      issue's slug is **chosen by the agent that filed it**, so the filename is
+      the one agent-influenced string in a =trust: substrate= event. =ArtifactName=
+      accepts it only as a *name* — no path separator and no =..=, so resolution
+      cannot leave the directory the substrate chose — over the charset
+      =[A-Za-z0-9._-]=, so it cannot carry a newline, a quote or a brace into a
+      channel framed as one JSON object per line. The date prefix
+      =Recording-Issues.md= asks for is deliberately **not** enforced: that is a
+      filing convention rather than a safety property, and refusing a
+      non-conforming name would drop a real confirmation for nothing
     - [ ] A sub-session can cause one, by the command the spec's =follow_up= names,
       so an agent that has just confirmed something can say so without waiting to
-      finish
-    - [ ] =:executive_summary:= changes in =milestones/*.org= are surfaced the same
-      way, since that is the other place a confirmed finding is already written down
-    - [ ] Coalescing and retraction behave as the channel requires: a re-confirmed
+      finish: =ah agent issue confirmed= pushes, =ah agent issue show= reads and is
+      what the event names in =follow_up=, and =ah agent issue withdrawn= retracts.
+
+      The spec named no command for this kind, because it had none, so M6 both
+      introduces the push command and makes =follow_up= name its sibling — the
+      reading recorded in the spec beside the kind. The end-to-end cell runs the
+      advertised =follow_up= string **verbatim**, because a pointer-shaped event
+      is worth nothing if its pointer is not a command a reader can run and this
+      campaign measured two of five advertised coordinates being wrong in a real
+      review session.
+
+      **Un-ticked by M6's verification pass, because the three commands work and
+      the sentence they are supposed to deliver does not.** The mechanism is
+      built and pinned end to end — but only when something sets =AH_SESSION_ID=
+      to the *supervisor*, which in production nothing does for a launched
+      sub-session. The launcher gives a recorded child its **own** recording id
+      in that variable, deliberately
+      (=recording_infrastructure_env_for_session_forwards_recorder_session_id=
+      asserts the ambient value must lose), and =ah review= additionally points
+      its reviewers' =AH_HOME= and =AH_DAEMON_DB_PATH= at the run's **own**
+      =daemon.sqlite=, which =Database::default_daemon_path= honours first. So a
+      reviewer's confirmation is appended to a queue keyed by itself inside a
+      database no supervisor monitor has open: two independent reasons, either
+      sufficient. The e2e cell passes because it sets the variable the way a
+      bootstrap *would*; nothing in the tree does. Filed as
+      =issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md=,
+      because the fix is a change to what the launcher exports or to how every
+      producer resolves a recipient, which is M5's settled precedence rather than
+      this deliverable's to revisit. What *does* work today is a confirmation
+      published from a process that inherits the supervising session's own
+      environment — the supervising agent itself, its child processes, and
+      =ah exec= loop scripts, all of which see the supervisor's =AH_SESSION_ID=
+      and the default daemon database
+    - [X] =:executive_summary:= changes in =milestones/*.org= are surfaced the same
+      way, since that is the other place a confirmed finding is already written down:
+      a milestones file carrying a non-empty =:executive_summary:= is a third
+      admissible artifact for the same kind, with the same pointer discipline and a
+      =correlation_id= keyed on the **file**.
+
+      **This contradicted a sentence in the spec, and the spec is amended rather
+      than the contradiction left standing.** § "Two ways a session tells its
+      parent something" said the summary field "must never generate an event",
+      because it changes constantly. The amendment keeps that concern and
+      answers it concretely: coalescing per file means an agent that reports
+      after every edit costs its parent one line, refreshed in place at its
+      original id, so an attached reader is told once however often the field
+      moves — and the summary's own prose never rides the channel.
+
+      M6's verification pass **narrowed the amendment**, because as first
+      written it claimed a distinction the detector cannot make: "what is
+      admitted is 'a confirmed finding is recorded in this file', not 'the
+      number moved'". The gate is the *presence* of a non-empty
+      =:executive_summary:=, which every milestones file has unconditionally, so
+      the two are indistinguishable to the substrate and for this one artifact
+      the word "confirmed" is the reporting agent's. The spec now says that
+      outright, and says the cost the coalescing carries with it: because the
+      entry refreshes in place at its original id, a reader already past it is
+      told nothing when the field changes again, so the *second* finding
+      recorded in one file reaches a supervisor only when it next opens the file
+      — the silence this arm was invoked to remove. Kept rather than reverted
+      because it is harmless at =severity: info= and bounded to one line per
+      file, and because anything needing each finding delivered has =issues/=,
+      which is the kind's strong arm. See also *Known testing limitations*
+    - [X] Coalescing and retraction behave as the channel requires: a re-confirmed
       issue updates in place via =correlation_id= rather than arriving twice, and a
-      withdrawn confirmation is retracted with =supersedes=
+      withdrawn confirmation is retracted with =supersedes=.
+      =ConfirmedArtifact::correlation_id= is derived from the artifact and never
+      from the occasion, so two sessions confirming one issue key identically;
+      the reconfirmation cell advances a cursor after each of twenty-one passes,
+      the way =ah agent monitor= reads, because draining from the beginning
+      afterwards would pass however often the row had been re-keyed. A withdrawal
+      is the *same* existence check read backwards — admitted exactly when the
+      substrate can no longer see the artifact, which is what deleting the file
+      means (=ah-lib/guides/Recording-Issues.md=) — so a session cannot retract a
+      finding that is still recorded
 
 *** Verification
-    Catalog metadata: =@tag agent-notification-channel=, =@tag notifications=
-    and =@spec specs/Agent-Notification-Channel.md=; the trust entry adds
-    =@tag security=. Determinism: every entry drives the real router, store and
-    queue -- the channel's own anti-pattern list forbids a fake sink -- and the
-    artifact a confirmation points at is a real file in a tmpdir.
+    Catalog metadata: =@tag agent-notification-channel= and =@tag notifications=
+    on every entry, plus the layer (=@tag unit=, =@tag integration=, =@tag e2e=)
+    and =@tag security= on the two trust entries. **No =@spec= line**, unlike
+    this file's earlier milestones and unlike this milestone's own plan: the
+    catalog has no =spec= field and does not recognise the directive, so the line
+    survives verbatim inside the entry's =details_markdown= (see *Known testing
+    limitations*). Each tag is on its own test's doc comment, because a
+    module-level =//! @tag= block reaches no entry.
+
+    Determinism: every entry drives the real router, store and queue — the
+    channel's own anti-pattern list forbids a fake sink — and the artifact a
+    confirmation points at is a real file in a tmpdir. No clocks anywhere. The
+    only timing is in the end-to-end entry, and it is stated exactly rather than
+    glossed: three bounded polls of a captured stdout file (20s each, for the
+    confirmation's line, the retraction's line and the monitor's exit) and
+    **one** fixed 1s sleep, after the refused arm, which is the one place a
+    sleep is unavoidable — proving that a line did *not* appear means giving it
+    time to. 20s rather than the file's 60s =PROCESS_DEADLINE= on purpose:
+    nextest terminates a test after 60s, so a 60s wait turns every failure of
+    this cell into "timed out" instead of the assertion message naming the arm
+    that broke, which is what the withdrawal mutation produced before the
+    deadline was shortened.
+
+    Layers: unit entries beside the implementation for the admission
+    registration, the payload composition, the name validation, the two
+    verification gates and the CLI's own argument resolution; crate-integration
+    entries over the real SQLite queue for the four properties only persistence
+    can prove (coalescing against an advancing cursor, a retraction reaching a
+    reader past its cursor, an executive-summary change costing one line, and
+    the trust boundary — "nothing was published" has to be a fact about storage
+    rather than about a local variable); and one end-to-end entry that runs the
+    real binaries, because **nothing below it pins a production call site**. That was measured, not assumed: removing
+    =register_issue_confirmed_producer= from =ProgressChannel::attach= leaves
+    2779 of 2780 cells green and fails exactly
+    =test_a_child_can_report_a_confirmation_mid_run=.
 
     - test_name: test_issue_confirmed_is_registered_in_the_admitted_classes
       description: issue.confirmed resolves to exactly one admission class while an unregistered neighbouring kind still fails closed. Fails if a kind is admitted by being spelled rather than by a detector registering it, which is how the allowlist stops being a decision
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/src/agent_admission.rs
 
     - test_name: test_a_confirmation_payload_is_a_pointer_keyed_by_the_issue
-      description: The published payload carries the issue filename and the confirming session and nothing else, and its correlation_id is derived from the issue rather than from the occasion. Fails if the payload argues the case, or if two confirmations of one issue key differently
-      status: pending
+      description: The published payload carries the issue filename and the confirming session and nothing else, and its correlation_id is derived from the issue rather than from the occasion. Fails if the payload argues the case, or if two confirmations of one issue key differently. The blank-confirming-session arm was added by the verification pass: removing that gate from verify_confirmation left all 201 cells of the crate green, so an event could have pointed at an empty session with only the CLI's own resolution standing in the way
+      status: passing
       file: crates/ah-notification-routing/src/agent_session_producers.rs
 
     - test_name: test_issue_confirmed_requires_a_durable_artifact
       description: A session asserting a confirmed issue with no file in issues/ and no blocking_issues entry publishes nothing. Fails if agent prose alone can produce a substrate-trusted event, which is what the channel's trust model forbids
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/notification_trust_boundary.rs
 
     - test_name: test_a_reconfirmation_coalesces_instead_of_arriving_twice
       description: Confirming the same issue twice yields one delivery updated in place. Fails if it re-keys, the defect that produced 17 deliveries for one slow condition earlier in this campaign
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_a_withdrawn_confirmation_is_retracted_with_supersedes
       description: Withdrawing a confirmation emits a retraction carrying supersedes, and a reader that applies it no longer holds the confirmation. Fails if a withdrawn finding stays in a supervisor's queue, which is worse than never having published it
-      status: pending
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
-    - test_name: test_an_executive_summary_change_is_surfaced_on_the_same_channel
-      description: An edited :executive_summary: in a milestones file produces one admitted event with the same pointer discipline as a confirmed issue. Fails if the other place a confirmed finding is written down reaches a supervisor only by polling
-      status: pending
+    - test_name: test_an_executive_summary_reaches_the_channel_as_one_coalesced_line
+      description: A milestones file with no :executive_summary: publishes nothing, one with a non-empty property publishes one correctly-shaped line, and three further edits publish nothing more. Named for what it checks: the gate is the property's PRESENCE, so this is not change detection, and the three silent edits are both the coalescing guarantee and its cost -- a reader past the entry is not told when the field moves again
+      status: passing
       file: crates/ah-notification-routing/tests/agent_session_producers.rs
 
     - test_name: test_a_child_can_report_a_confirmation_mid_run
-      description: A sub-session confirming an issue reaches its parent before the sub-session finishes. Fails if a confirmation is only observable in a final report, which is the present state
-      status: pending
+      description: A sub-session confirming an issue reaches its parent before the sub-session finishes. Fails if a confirmation is only observable in a final report, which is the present state. Four arms through the real binaries: a refusal with nothing in issues/ puts no line on the stream, the filed issue publishes one while the child's row still reads running, the event's own follow_up string is run verbatim and fetches the finding, and deleting the file retracts it. The only entry that pins a production call site -- each of the four is killed by disabling its own
+      status: passing
       file: crates/ah-cli/tests/agent_monitor.rs
+
+    Added by M6's verification pass, because the seven entries above leave the
+    helper contracts and the CLI's own resolution unpinned:
+
+    - test_name: registering_m3_does_not_admit_the_issue_producers_kind
+      description: Arming M3's two producers does not admit M6's kind, and arming both admits exactly three. Fails if the registrars are folded together, which would make the allowlist unable to say which producers a process has
+      status: passing
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: an_artifact_name_is_a_name_and_not_a_path
+      description: An artifact name is accepted only as a name over [A-Za-z0-9._-] with the extension its kind requires. Fails if a path, a `..`, a newline, a quote or a brace can reach an event line -- the agent-chosen slug is the one agent-influenced string in a Trust::Substrate event
+      status: passing
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: a_withdrawal_needs_the_artifact_to_be_gone
+      description: A withdrawal is refused while the artifact is still recorded and admitted once it is deleted, and the confirmation stops being admissible at the same moment. Fails if a session can retract a live finding, which hides a defect from the one reader that cannot poll for it
+      status: passing
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: the_executive_summary_reader_joins_continuations_and_stops_at_the_next_property
+      description: The :executive_summary: reader over a wrapped value, a blank one, an absent one and a shouted key. Fails if every milestones file looks like it records a finding, which would make the third evidence source no evidence at all
+      status: passing
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: a_blocking_issue_confirmation_checks_the_reports_own_array
+      description: A blocking-issue confirmation is admitted against the report's own parsed array -- 1-based, out-of-range refused, a passing report confirming nothing, unparsable refused, no reports directory refused rather than guessed -- and the entry's description stays behind follow_up
+      status: passing
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: the_extension_chooses_the_directory_the_name_is_resolved_in
+      description: `ah agent issue show` resolves .md under issues/, .org under milestones/ and .json as a reviewer report needing --entry, and refuses anything else. Fails if the advertised read command can be pointed at an arbitrary file
+      status: passing
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: an_artifact_selector_validates_the_name_it_was_given
+      description: The CLI's artifact selector rejects a path, prose and a wrong extension before anything is published. Fails if validation lives only in the producer, where a second entry point could skip it
+      status: passing
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: the_confirming_session_comes_from_the_flag_or_the_environment
+      description: The confirming session is the flag, else AH_SESSION_ID, with a blank value in either source counting as absent and neither being a refusal. Fails if an event can point at an empty session, or if a blank variable becomes the answer
+      status: passing
+      file: crates/ah-cli/src/agent/issue.rs
 
 ** M7: A run tells the truth about its own outcome, including its retries
    :PROPERTIES:

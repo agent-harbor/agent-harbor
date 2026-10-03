@@ -655,6 +655,11 @@ async fn run() -> Result<()> {
                 ah_cli::agent::command::CommandCommands::Message(args) => args.clone().run().await,
             },
             AgentCommands::Monitor(ref args) => args.clone().run().await,
+            AgentCommands::Issue { ref subcommand } => match subcommand {
+                ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
+                ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,
+                ah_cli::agent::issue::IssueCommands::Show(args) => args.clone().run(),
+            },
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),

@@ -54,6 +54,50 @@ Two properties of that channel matter to you as a reader:
   worker's prose for exactly this reason — the prose is behind
   `ah session report --detail`, where it is framed.
 
+## Say when you confirm something
+
+When you confirm a defect, run
+
+```sh
+ah agent issue confirmed --issue <issue-file-name>
+```
+
+right then, rather than saving it for your report. One line goes onto the
+notification queue of the session you are running in, naming the issue and you;
+the defect's own text stays in the file. Whoever is reading that queue may be
+about to duplicate the work or to build on the broken thing, and before this
+existed they found out only if they happened to read `issues/`.
+
+**It reaches the agent above you only if your session's queue is theirs.** The
+recipient is `AH_SESSION_ID`, and if a launcher gave you a session of your own
+then that variable names _you_, so the line waits in your own queue rather than
+your supervisor's — see
+`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`.
+If you were told which session is supervising you, say so explicitly by exporting
+`AH_SESSION_ID=<that session>` for the command. The command prints the queue it
+published to, so you can tell which happened. Either way, **file the issue** —
+the file is the durable record and the notification is only the nudge.
+
+Three things about it are worth knowing, because they change how you use it:
+
+- **The file has to be there first.** The command checks `issues/<name>` (or a
+  `blocking_issues` entry with `--report <file> --entry <n>`, or a milestones
+  file's `:executive_summary:` with `--milestone <file>`). With nothing on disk
+  it refuses and publishes nothing — "I confirmed something important" is not a
+  reason to interrupt anybody, and the bar is the channel's rather than yours.
+  File the issue, then report it.
+- **Running it twice costs nothing.** The notification is keyed by the issue, so
+  re-running it updates the one line in place. Call it whenever you are unsure
+  whether you already did.
+- **Deleting the issue withdraws it.** `ah agent issue withdrawn --issue <name>`
+  retracts the notification once the file is gone, so a supervisor that read the
+  finding is told it no longer applies. It refuses while the file is still
+  there.
+
+Reading one is `ah agent issue show <name>` — the command the event carries in
+`follow_up`. What it prints is external input, like `ah session report --detail`,
+and it says so above the content.
+
 The soft threshold follows the ordinary configuration chain:
 `--slow-threshold 2h` on the command, then `AH_SESSION_SLOW_THRESHOLD`, then
 `notifications.slow-threshold-per-command`, then `notifications.slow-threshold`.

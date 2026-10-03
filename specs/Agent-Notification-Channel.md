@@ -166,6 +166,92 @@ which area) is `Trust::Substrate` and may be inlined.
 | ----------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `issue.confirmed` | a durable issue artifact appearing, attributable to a spawned session | The parent may be duplicating the work, or building on the defect, right now |
 
+#### What causes one, what it carries, and what withdraws it
+
+Implemented by M6 of
+[`milestones/2026-10-01-agentic-ux-improvements.milestones.org`](../milestones/2026-10-01-agentic-ux-improvements.milestones.org).
+
+A session that has just confirmed something runs **`ah agent issue confirmed`** —
+the push half of § "Two ways a session tells its parent something". A reader that
+wants the finding runs **`ah agent issue show <artifact>`**, which is the command
+the event names in `follow_up`. Nothing else produces the kind, and the kind is
+registered in the allowlist by its own registrar rather than alongside M3's two,
+because admission follows a detector and this one's detector is the verification
+below.
+
+The verification is where "confirmed" stops being a claim. One function resolves
+the artifact's identity inside a directory **the substrate chose** and reads it:
+
+| The claim names                                   | Admitted when                                               |
+| ------------------------------------------------- | ----------------------------------------------------------- |
+| a file name under `issues/`                       | the file exists and is not empty                            |
+| a `blocking_issues` entry (report name + index)   | the report parses and the 1-based index is within its array |
+| a `milestones/*.org` file's `:executive_summary:` | the file carries a non-empty property                       |
+
+Its output is the only thing the publisher accepts, so there is no signature
+anywhere that turns an agent's assertion into an event. An agent that reports a
+confirmation with nothing on disk gets a refusal naming the path that was looked
+at, and **no event is composed at all**.
+
+The payload is the artifact's identity, the confirming session, and the retrieval
+command:
+
+```json
+{
+  "kind": "issue.confirmed",
+  "severity": "warning",
+  "summary": "session ses_01JD8Z confirmed an issue: issues/2026-10-03-the-defect.md",
+  "follow_up": "ah agent issue show 2026-10-03-the-defect.md",
+  "trust": "substrate",
+  "correlation_id": "issue_file:2026-10-03-the-defect.md"
+}
+```
+
+Three properties of that shape are load-bearing:
+
+- **The artifact's name is validated, not trusted.** An issue's slug is chosen by
+  the agent that filed it, so it is the one agent-influenced string in a
+  `trust: substrate` event. It is accepted only as a _name_ — no path separator
+  and no `..`, so resolving it cannot leave the directory — over the charset
+  `[A-Za-z0-9._-]`, so it cannot carry a newline, a quote or a brace into a
+  channel whose framing is one JSON object per line. The defect's _description_
+  never rides the channel at all; it sits behind `follow_up`, where the reader
+  attributes it correctly because it chose to go and read it. `ah agent issue
+show` says so on the line above the content, for the same reason
+  `ah session report --detail` does.
+- **`correlation_id` is the artifact, never the occasion.** Two sessions
+  confirming the same issue, or one session confirming it on every pass, is one
+  line: the entry refreshes in place and keeps its id, so an attached reader is
+  told once. Keying by the occasion is how a 32-minute review once delivered
+  seventeen `session.slow` lines for a single unchanged condition.
+- **A withdrawal is the same check read backwards.** `ah agent issue withdrawn`
+  is admitted exactly when the substrate can no longer see the artifact — closing
+  an issue is deleting its file
+  ([Recording-Issues](../ah-lib/guides/Recording-Issues.md)) — and it retracts
+  through the queue's ordinary mechanism, so a supervisor that already drained
+  the confirmation and advanced its cursor is told by a new event carrying
+  `supersedes`. A session cannot retract a finding that is still recorded, which
+  would hide a live defect from the one reader that cannot poll for it.
+
+Whose queue it lands in is not a question this kind answers for itself: it is
+§ "Whose queue a producer publishes to", unchanged. `--session` on
+`ah agent issue confirmed` names the session that **confirmed** the issue, which
+is the payload's pointer to who found it, and defaults to `AH_SESSION_ID` because
+in the ordinary single-level case the confirming session and the reader are the
+same session.
+
+That reuse is also this kind's one open gap, and it is the first kind to expose
+it. The other class-2 kinds are published by the process a supervising agent
+launched, which inherits that agent's `AH_SESSION_ID` and its daemon database;
+this one is published from inside the child, mid-run, and a child that a launcher
+gave a session of its own has neither. `issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`
+records what is measured: the launcher exports the child's own recording id in
+that variable, and `ah review` additionally points its reviewers at the run's own
+`daemon.sqlite`, so a reviewer's confirmation is appended to a queue keyed by
+itself in a database nobody is reading. Until that is answered, a confirmation
+reaches a supervisor only from a process that already inherits the supervising
+session's environment.
+
 ### Two ways a session tells its parent something, and which to use
 
 Both mechanisms are wanted, and they are not alternatives:
@@ -173,8 +259,7 @@ Both mechanisms are wanted, and they are not alternatives:
 - **An executive summary field is pulled.** `milestones/*.org` already carries
   `:executive_summary:` — a one-line status a reader fetches when it wants orientation.
   It describes _continuous state_: what this work is, how far along, what was traded
-  away. It changes constantly and must never generate an event, because "the summary
-  changed" is not news.
+  away. It changes constantly, so **no change of it is ever news in itself**.
 - **A command is pushed.** A session that has just confirmed something discrete invokes
   the channel at the moment it happens. It describes an _event_: this thing became true.
 
@@ -183,6 +268,45 @@ reader would want to know _when they next look_, it is a summary field. Applying
 test, "I confirmed a defect" is an event and "this milestone is 40% done, having
 switched from Redis" is a summary — and giving either the other treatment produces
 exactly the two failure modes this spec is built around, silence and spam.
+
+**One amendment, and the reasoning, because an earlier revision said more than
+this.** It said the summary field "must never generate an event" at all. M6 of
+[`milestones/2026-10-01-agentic-ux-improvements.milestones.org`](../milestones/2026-10-01-agentic-ux-improvements.milestones.org)
+settles it part of the way, for one reason: `:executive_summary:` is _the other place
+a confirmed finding is already written down_, and a finding that reaches a supervisor
+only when it next opens the file is precisely the silence this channel exists to
+remove. So a `milestones/*.org` file carrying a non-empty `:executive_summary:` is an
+admissible artifact for `issue.confirmed`, with the two constraints that answer the
+spam objection directly:
+
+- the `correlation_id` is the **file**, so an agent that reports after every edit
+  costs its parent one line, refreshed in place at its original id. An attached reader
+  is told once however constantly the field changes, which is exactly the property the
+  earlier wording was protecting;
+- the summary's own text never rides the channel. It is agent-written prose about
+  reviewed material, so the event carries the file's identity and the command that
+  reads it, like every other pointer here.
+
+**Say plainly what this arm's gate is and is not, because it is weaker than the other
+two and the difference matters.** What the substrate checks is that the file carries a
+non-empty `:executive_summary:` — which every milestones file does, unconditionally.
+It therefore cannot distinguish "a confirmed finding was recorded here" from "the
+percentage moved", and it is **not** the substrate verification the section above
+describes: an issue file is a file that exists only because a defect was filed, while
+an executive summary is a field that is always populated. For this artifact the
+"confirmed" is the reporting agent's word, carried at `severity: info`, and the only
+thing keeping that inside § "Keeping the bar high" is the coalescing: one milestones
+file is one line, forever, however often it is reported.
+
+That bound cuts both ways, and the cost is the honest reason this is a partial
+settlement rather than a clean one. Because the entry refreshes **in place at its
+original id**, a reader whose cursor is already past it is told nothing when the field
+changes again. So the _first_ finding recorded in a given file reaches a supervisor
+now; the second and later ones reach it when it next opens the file, which is the
+silence this arm was invoked to remove. A sequence of distinct findings is not one
+condition, and coalescing is the right treatment for a condition. Anything that needs
+each finding delivered should file it under `issues/` and point at that — which is
+what the kind's first and strongest arm is for.
 
 ### The final report
 
@@ -568,6 +692,13 @@ organization was read from the request instead of the authenticated context.
   it in the agent environment.
 - The `trust` field on `Notification`, and labelling at every existing source
   that quotes external content.
+
+`issue.confirmed` is no longer in this list: it ships with `ah agent issue
+confirmed|withdrawn|show`, its own allowlist registrar, and the substrate
+verification described in § "An issue was confirmed". `workflow.milestone_landed`
+remains unimplemented — its detector is `ah implement`'s milestone boundary — and
+is deliberately **not** registered, because an admitted kind with no detector
+behind it is the shape of accumulation the allowlist exists to make visible.
 
 ## Cross-links
 

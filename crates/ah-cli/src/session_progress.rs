@@ -23,14 +23,20 @@
 //!     silently empty.
 //!   * **the threshold**, resolved through the standard configuration chain.
 //!
-//! ## Publishing never fails the work
+//! ## Publishing never fails the work — except where publishing *is* the work
 //!
-//! Every method here is best-effort and logs rather than propagating. A review
-//! that completed must not be reported as failed because a notification could
-//! not be appended — the notification exists to tell a parent what happened, and
-//! turning its absence into a different outcome would be worse than the silence
-//! it was meant to replace. The failures are logged at `warn` so they are
-//! diagnosable.
+//! [`ProgressChannel::publish_finished`] and [`ProgressChannel::note_slow`] are
+//! best-effort and log rather than propagating. A review that completed must not
+//! be reported as failed because a notification could not be appended — the
+//! notification exists to tell a parent what happened, and turning its absence
+//! into a different outcome would be worse than the silence it was meant to
+//! replace. The failures are logged at `warn` so they are diagnosable.
+//!
+//! [`ProgressChannel::publish_issue_confirmed`] and
+//! [`ProgressChannel::withdraw_issue_confirmed`] propagate instead, because
+//! they are reached from `ah agent issue`, whose *whole purpose* is to publish.
+//! A command that was asked to notify a supervisor and did not has failed, and
+//! saying so is the opposite of the absence this module exists to remove.
 //!
 //! ## No recipient, no lines
 //!
@@ -46,9 +52,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, FinishedRun, NotificationStore,
-    ResolvedSlowThreshold, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY,
-    SlowThresholdInputs, register_m3_producers, resolve_slow_threshold,
+    AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, FinishedRun, NotificationEvent,
+    NotificationStore, ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
+    register_issue_confirmed_producer, register_m3_producers, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -161,6 +168,13 @@ impl ProgressChannel {
             };
         let mut allowlist = AdmissionAllowlist::new();
         register_m3_producers(&mut allowlist);
+        // M6's kind has its own registrar because it has its own detector
+        // (`verify_confirmation`). This process has that detector — the
+        // `ah agent issue` commands are in the same binary — so it arms the
+        // kind here. Omitting this line makes every `issue.confirmed` publish
+        // fail closed at admission, which is the default-deny posture working
+        // as intended and is why the end-to-end cell notices.
+        register_issue_confirmed_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         debug!(
             component = "ah-cli",
@@ -220,6 +234,66 @@ impl ProgressChannel {
                 "could not publish session.slow: {error:#}"
             );
         }
+    }
+
+    /// The session whose queue this channel publishes to.
+    ///
+    /// Exposed so a command whose *whole purpose* is to publish can name the
+    /// recipient in its own output: `ah agent issue confirmed` has nothing else
+    /// to report, and "published" without saying where would send a caller
+    /// looking for the event in the wrong queue.
+    #[must_use]
+    pub fn recipient_session(&self) -> &str {
+        &self.recipient_session
+    }
+
+    /// Publish the one `issue.confirmed` for a verified confirmation.
+    ///
+    /// **Not best-effort, unlike its neighbours.** `publish_finished` and
+    /// `note_slow` swallow their errors because the work they report on
+    /// succeeded or failed on its own and must not be re-judged by whether a
+    /// notification landed. Here publishing *is* the work the caller asked for,
+    /// so a failure is the command's failure and is returned.
+    pub async fn publish_issue_confirmed(
+        &self,
+        confirmation: &VerifiedConfirmation,
+    ) -> anyhow::Result<NotificationEvent> {
+        let event = self
+            .progress
+            .publish_issue_confirmed(&self.org_id, &self.recipient_session, confirmation)
+            .await?;
+        debug!(
+            component = "ah-cli",
+            operation = "session_progress",
+            event_id = event.id,
+            recipient_session = %self.recipient_session,
+            "published issue.confirmed"
+        );
+        Ok(event)
+    }
+
+    /// Retract a standing `issue.confirmed` whose artifact is gone.
+    ///
+    /// `Ok(None)` when nothing was standing — see
+    /// [`AgentSessionProgress::withdraw_issue_confirmed`].
+    ///
+    /// [`AgentSessionProgress::withdraw_issue_confirmed`]: ah_notification_routing::AgentSessionProgress::withdraw_issue_confirmed
+    pub async fn withdraw_issue_confirmed(
+        &self,
+        withdrawal: &VerifiedWithdrawal,
+    ) -> anyhow::Result<Option<Retraction>> {
+        let retraction = self
+            .progress
+            .withdraw_issue_confirmed(&self.org_id, &self.recipient_session, withdrawal)
+            .await?;
+        debug!(
+            component = "ah-cli",
+            operation = "session_progress",
+            recipient_session = %self.recipient_session,
+            retracted = retraction.is_some(),
+            "withdrew issue.confirmed"
+        );
+        Ok(retraction)
     }
 }
 

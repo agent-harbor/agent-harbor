@@ -19,6 +19,7 @@ pub mod extras_remote;
 pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
+pub mod issue;
 pub mod models;
 pub mod monitor;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
