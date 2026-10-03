@@ -272,7 +272,7 @@ fn walk_and_archive<W: Write>(
                 manifest.files_exported += 1;
             }
         }
-        NodeKind::Symlink { target } => {
+        NodeKind::Symlink { target, .. } => {
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);

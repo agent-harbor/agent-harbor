@@ -227,6 +227,25 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable across already-deployed daemons + shims.
     Fs((Vec<u8>, FsRequest)),
+    /// Store a Windows link — a symbolic link, directory symbolic link or
+    /// junction / mount point — as a link node in the session's branch
+    /// (Windows-Sandbox-Transparency M2; `Local-Sandboxing-on-Windows.md`
+    /// § 1.2).  Sent by the Windows shim for `CreateSymbolicLinkW` and for
+    /// `FSCTL_SET_REPARSE_POINT` on a workspace handle, so the link is never
+    /// materialised as a reparse point in the backstore.  See
+    /// [`LinkCreateRequest`].
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    LinkCreate((Vec<u8>, LinkCreateRequest)),
+    /// Describe the link node at a path without following it (what
+    /// `FSCTL_GET_REPARSE_POINT` and the reparse-point attribute report).
+    /// Replies [`Response::LinkQuery`], or `Response::Error` with `EINVAL`
+    /// when the path exists but is not a link.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    LinkQuery((Vec<u8>, LinkQueryRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -424,6 +443,10 @@ pub enum Response {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable across already-deployed daemons + shims.
     Fs(FsResponse),
+    /// Reply to [`Request::LinkCreate`] (empty on success).
+    LinkCreate(LinkCreateResponse),
+    /// Reply to [`Request::LinkQuery`].
+    LinkQuery(LinkQueryResponse),
 }
 
 /// Error response
@@ -721,6 +744,81 @@ pub struct FdOpenWindowsResponse {
     /// set to `0` for regular-file opens.  See M3.7 in
     /// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
     pub fd_id: u64,
+    /// Non-zero when the open named a **link node** of the branch itself
+    /// (`FILE_FLAG_OPEN_REPARSE_POINT` / `FILE_OPEN_REPARSE_POINT`, sent as
+    /// `O_NOFOLLOW`): the reparse tag the link reports
+    /// ([`IO_REPARSE_TAG_SYMLINK`] or [`IO_REPARSE_TAG_MOUNT_POINT`]).  The
+    /// HANDLE then names an empty placeholder in the backstore — a link is
+    /// never a reparse point there — and the shim uses this tag to report
+    /// the handle as the link it stands for.  Zero for every other open.
+    /// Appended at the END (Windows-Sandbox-Transparency M2) for the same
+    /// byte-stability reason as `fd_id`.
+    pub reparse_tag: u32,
+}
+
+/// Wire code of a link node's kind (see [`LinkCreateRequest::kind`]): a
+/// symbolic link to a file.  A POSIX `symlink(2)` creates this kind.
+pub const LINK_KIND_SYMLINK: u8 = 1;
+/// A Windows directory symbolic link (`SYMBOLIC_LINK_FLAG_DIRECTORY`,
+/// `mklink /D`).
+pub const LINK_KIND_DIRECTORY_SYMLINK: u8 = 2;
+/// A Windows junction / mount point (`IO_REPARSE_TAG_MOUNT_POINT`,
+/// `mklink /J`).
+pub const LINK_KIND_JUNCTION: u8 = 3;
+
+/// `IO_REPARSE_TAG_SYMLINK`, the reparse tag of a Windows symbolic link
+/// (MS-FSCC 2.1.2.1,
+/// <https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/c8e77b37-3909-4fe6-a4ea-2b9d423b1ee4>).
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// `IO_REPARSE_TAG_MOUNT_POINT`, the reparse tag of a junction / mount point
+/// (same reference).
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+/// The reparse tag a link node of wire kind `kind` reports (`0` for a code
+/// that names no link kind).
+pub fn reparse_tag_for_link_kind(kind: u8) -> u32 {
+    match kind {
+        LINK_KIND_SYMLINK | LINK_KIND_DIRECTORY_SYMLINK => IO_REPARSE_TAG_SYMLINK,
+        LINK_KIND_JUNCTION => IO_REPARSE_TAG_MOUNT_POINT,
+        _ => 0,
+    }
+}
+
+/// [`Request::LinkCreate`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct LinkCreateRequest {
+    /// The link's own (absolute, workspace) path.
+    pub path: Vec<u8>,
+    /// The target as the link stores it: the reparse buffer's
+    /// *SubstituteName* — a relative path, or an absolute NT path such as
+    /// `\??\C:\dir` (MS-FSCC 2.1.2.4 / 2.1.2.5).
+    pub target: Vec<u8>,
+    /// One of the `LINK_KIND_*` codes.
+    pub kind: u8,
+    /// `true` when the link is set on an object that already exists (an
+    /// empty directory or a file — the `FSCTL_SET_REPARSE_POINT` route that
+    /// `mklink /J` takes); `false` to create a new link
+    /// (`CreateSymbolicLinkW`).
+    pub on_existing: bool,
+}
+
+/// [`Response::LinkCreate`] payload (empty on success).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct LinkCreateResponse {}
+
+/// [`Request::LinkQuery`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct LinkQueryRequest {
+    pub path: Vec<u8>,
+}
+
+/// [`Response::LinkQuery`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct LinkQueryResponse {
+    /// The stored target (SubstituteName), as given at creation.
+    pub target: Vec<u8>,
+    /// One of the `LINK_KIND_*` codes.
+    pub kind: u8,
 }
 
 /// Windows cross-process `DuplicateHandle` announcement payload (M3.10).
@@ -2642,6 +2740,29 @@ impl Request {
         ))
     }
 
+    /// [`Request::LinkCreate`]: store a link node at `path`.
+    pub fn link_create(path: String, target: String, kind: u8, on_existing: bool) -> Self {
+        Self::LinkCreate((
+            b"1".to_vec(),
+            LinkCreateRequest {
+                path: path.into_bytes(),
+                target: target.into_bytes(),
+                kind,
+                on_existing,
+            },
+        ))
+    }
+
+    /// [`Request::LinkQuery`]: describe the link node at `path`.
+    pub fn link_query(path: String) -> Self {
+        Self::LinkQuery((
+            b"1".to_vec(),
+            LinkQueryRequest {
+                path: path.into_bytes(),
+            },
+        ))
+    }
+
     pub fn unlink(path: String) -> Self {
         Self::Unlink((
             b"1".to_vec(),
@@ -2866,7 +2987,11 @@ impl Response {
     /// responsible for closing its own copy of the handle before sending this
     /// response.  The receiving shim owns the HANDLE thereafter.
     pub fn fd_open_windows(handle: u64) -> Self {
-        Self::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id: 0 })
+        Self::FdOpenWindows(FdOpenWindowsResponse {
+            handle,
+            fd_id: 0,
+            reparse_tag: 0,
+        })
     }
 
     /// Build a Windows-specific FdOpen response for a directory open,
@@ -2879,7 +3004,29 @@ impl Response {
     /// upper/lower merge + whiteout filtering) instead of passing
     /// through to the kernel on the backing-store HANDLE.
     pub fn fd_open_windows_with_fd_id(handle: u64, fd_id: u64) -> Self {
-        Self::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id })
+        Self::fd_open_windows_link(handle, fd_id, 0)
+    }
+
+    /// [`Self::fd_open_windows_with_fd_id`] for an open that may have named a
+    /// link node itself: `reparse_tag` is non-zero exactly then (see
+    /// [`FdOpenWindowsResponse::reparse_tag`]).
+    pub fn fd_open_windows_link(handle: u64, fd_id: u64, reparse_tag: u32) -> Self {
+        Self::FdOpenWindows(FdOpenWindowsResponse {
+            handle,
+            fd_id,
+            reparse_tag,
+        })
+    }
+
+    pub fn link_create() -> Self {
+        Self::LinkCreate(LinkCreateResponse {})
+    }
+
+    pub fn link_query(target: String, kind: u8) -> Self {
+        Self::LinkQuery(LinkQueryResponse {
+            target: target.into_bytes(),
+            kind,
+        })
     }
 
     pub fn fd_dup(fd: u32) -> Self {

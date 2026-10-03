@@ -15,6 +15,10 @@ mod case_sensitivity;
 /// Windows-specific still run; the clone witnesses are `cfg(windows)`.
 mod windows_reflink_copy_up;
 
+/// Links in the branch — symbolic links, directory symbolic links and
+/// junctions created in the workspace (Windows-Sandbox-Transparency M2).
+mod windows_links;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

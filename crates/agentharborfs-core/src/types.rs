@@ -540,6 +540,84 @@ impl Attributes {
     }
 }
 
+/// The kind of a link node (a `NodeKind::Symlink` in the branch).
+///
+/// POSIX has one kind of symbolic link.  Windows has three link objects that
+/// software creates and tells apart, and `Local-Sandboxing-on-Windows.md`
+/// § 1.2 requires each to be stored in the branch and to report itself as it
+/// does outside the sandbox (Windows-Sandbox-Transparency M2):
+///
+/// * a **symbolic link to a file** — `CreateSymbolicLinkW` without
+///   `SYMBOLIC_LINK_FLAG_DIRECTORY` (`mklink`), and what POSIX `symlink(2)`
+///   creates;
+/// * a **directory symbolic link** — `SYMBOLIC_LINK_FLAG_DIRECTORY`
+///   (`mklink /D`); a directory to the Win32 layer;
+/// * a **junction / mount point** — `IO_REPARSE_TAG_MOUNT_POINT` set with
+///   `FSCTL_SET_REPARSE_POINT` on an empty directory (`mklink /J`).
+///
+/// Both symbolic-link kinds carry `IO_REPARSE_TAG_SYMLINK`; a junction
+/// carries `IO_REPARSE_TAG_MOUNT_POINT` (MS-FSCC 2.1.2.1,
+/// <https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/c8e77b37-3909-4fe6-a4ea-2b9d423b1ee4>).
+/// Following a link is the same for all three: the target replaces the path
+/// up to the link (see `FsCore::link_target_path`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LinkKind {
+    /// A symbolic link to a file (and every POSIX symbolic link).
+    #[default]
+    Symlink,
+    /// A Windows directory symbolic link.
+    DirectorySymlink,
+    /// A Windows junction (mount point).
+    Junction,
+}
+
+impl LinkKind {
+    /// Is the link a directory to the Win32 layer
+    /// (`FILE_ATTRIBUTE_DIRECTORY` alongside `FILE_ATTRIBUTE_REPARSE_POINT`)?
+    pub fn is_directory(self) -> bool {
+        matches!(self, LinkKind::DirectorySymlink | LinkKind::Junction)
+    }
+
+    /// The control-plane wire code (`agentharborfs_proto::messages::LINK_KIND_*`).
+    pub fn wire_code(self) -> u8 {
+        use agentharborfs_proto::messages as m;
+        match self {
+            LinkKind::Symlink => m::LINK_KIND_SYMLINK,
+            LinkKind::DirectorySymlink => m::LINK_KIND_DIRECTORY_SYMLINK,
+            LinkKind::Junction => m::LINK_KIND_JUNCTION,
+        }
+    }
+
+    /// The kind a wire code names, or `None` for a code that names none.
+    pub fn from_wire_code(code: u8) -> Option<Self> {
+        use agentharborfs_proto::messages as m;
+        match code {
+            m::LINK_KIND_SYMLINK => Some(LinkKind::Symlink),
+            m::LINK_KIND_DIRECTORY_SYMLINK => Some(LinkKind::DirectorySymlink),
+            m::LINK_KIND_JUNCTION => Some(LinkKind::Junction),
+            _ => None,
+        }
+    }
+
+    /// The Windows reparse tag the link reports.
+    pub fn reparse_tag(self) -> u32 {
+        agentharborfs_proto::messages::reparse_tag_for_link_kind(self.wire_code())
+    }
+}
+
+/// Where a Windows interpose open is served from
+/// (`FsCore::fd_open_windows_resolve_target`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsOpenTarget {
+    /// The object the daemon opens: a backstore path for a workspace object,
+    /// or a host path for a passthrough / carve-out one.
+    pub path: std::path::PathBuf,
+    /// Non-zero when the open named a link node itself (`O_NOFOLLOW`): the
+    /// reparse tag it reports.  `path` is then an empty placeholder of the
+    /// link's type — a link is never materialised as a reparse point.
+    pub reparse_tag: u32,
+}
+
 /// Directory entry information
 #[derive(Clone, Debug)]
 pub struct DirEntry {

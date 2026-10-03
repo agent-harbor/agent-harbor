@@ -8621,20 +8621,25 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 // and recorded the gaps as issues:
 //
 //  * `issues/2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md`
+//    (closed by M2)
 //  * `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`
+//    (closed by M2)
 //  * `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`
 //
 // Three tests share one run of the probe matrix:
 //
 //  * `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1`
-//    pins today's per-cell outcomes. It passes on current code and fails
-//    when any outcome changes — which is what the M2–M4 fixes will do, so
-//    whoever lands one updates `LINK_PROBE_KNOWN_TODAY` (and closes the
-//    issue) in the same change.
+//    pins today's per-cell outcomes (measured in M1, updated by every fix
+//    since). It fails when any outcome changes, so whoever lands a fix
+//    updates `LINK_PROBE_KNOWN_TODAY` (and closes the issue) in the same
+//    change.
 //  * `e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host` and
 //    `e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host` are
-//    the § 1.2 targets. They are `#[ignore]`d as known gaps until the issues
-//    above are fixed (M6 un-ignores them).
+//    the § 1.2 targets for links in the WORKSPACE. M2 (links stored in the
+//    branch) made both pass on all three configurations.
+//  * `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host` is the
+//    § 1.2 target for links in a writable carve-out, `#[ignore]`d as a known
+//    gap until the WinFsp adapter implements reparse points (M4).
 
 /// A fixture for [`workspace_link_probe`]: a workspace with
 /// `tdir\inner.txt` and `tfile.txt`, an out-of-workspace directory with
@@ -8868,59 +8873,84 @@ fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
     Some(matrix)
 }
 
-/// Today's outcomes, measured for milestone M1 on `agents` @ 7c7bae3b4
-/// (2026-10-03). Identical on all three configurations except the two
-/// carve-out cells, which reach the WinFsp adapter only where the carve-out's
-/// drive is redirected into the branch (§ 5.8 device map on).
+/// Today's outcomes of the workspace cells — identical on all three
+/// configurations, and the host's own (`behave_as_on_the_host` checks that)
+/// except that a write through a link onto a read-only passthrough directory
+/// is denied, as § 5.2 classifies the link's target.
+///
+/// History: measured for milestone M1 on `agents` @ 7c7bae3b4 (2026-10-03),
+/// when relative symlinks could not be followed (`ERR:1117`), absolute
+/// targets were refused (`ERR:5`), every link reported as a plain entry, and
+/// junctions were real reparse points in the backstore that wrote through to
+/// the HOST. M2 (links stored in the branch, Windows-Sandbox-Transparency)
+/// moved every cell to the values below.
 ///
 /// Workspace paths never reach the WinFsp adapter: under
 /// `--fs-snapshots agentharborfs-winfsp` the shim still routes them to
 /// `agentharborfs-daemon`, exactly as under the interpose transport.
 const LINK_PROBE_KNOWN_TODAY: &[(&str, &str)] = &[
-    // Relative symlinks are created as branch nodes but cannot be opened,
-    // followed or read back (daemon EIO → ERROR_IO_DEVICE, 1117), and are
-    // reported as plain files/directories.
+    // Symbolic links (relative and absolute targets) are link nodes in the
+    // branch: followed anywhere in a path, reported as reparse points, and
+    // read back with `FSCTL_GET_REPARSE_POINT`.
     ("SYMDIR_REL_CREATE", "OK"),
-    ("SYMDIR_REL_ATTRS", "OK reparse=false"),
-    ("SYMDIR_REL_GETREPARSE", "ERR:1117"),
-    ("SYMDIR_REL_READ", "ERR:1117"),
-    ("SYMDIR_REL_WRITE", "ERR:1117"),
+    ("SYMDIR_REL_ATTRS", "OK reparse=true"),
+    ("SYMDIR_REL_GETREPARSE", "OK symlink"),
+    ("SYMDIR_REL_READ", "OK INNER"),
+    ("SYMDIR_REL_WRITE", "OK"),
+    ("SYMDIR_ABS_CREATE", "OK"),
+    ("SYMDIR_ABS_ATTRS", "OK reparse=true"),
+    ("SYMDIR_ABS_GETREPARSE", "OK symlink"),
+    ("SYMDIR_ABS_READ", "OK INNER"),
+    ("SYMDIR_ABS_WRITE", "OK"),
     ("SYMFILE_REL_CREATE", "OK"),
-    ("SYMFILE_REL_ATTRS", "OK reparse=false"),
-    ("SYMFILE_REL_GETREPARSE", "ERR:1117"),
-    ("SYMFILE_REL_READ", "ERR:1117"),
-    // Absolute targets are refused (`FsCore::validate_symlink_target`).
-    ("SYMDIR_ABS_CREATE", "ERR:5"),
-    ("SYMFILE_ABS_CREATE", "ERR:5"),
-    ("SYMDIR_OUT_CREATE", "ERR:5"),
-    // Junctions become real NTFS reparse points in the backstore: reads and
-    // writes through them reach the HOST target.
+    ("SYMFILE_REL_ATTRS", "OK reparse=true"),
+    ("SYMFILE_REL_GETREPARSE", "OK symlink"),
+    ("SYMFILE_REL_READ", "OK TFILE"),
+    ("SYMFILE_ABS_CREATE", "OK"),
+    ("SYMFILE_ABS_ATTRS", "OK reparse=true"),
+    ("SYMFILE_ABS_GETREPARSE", "OK symlink"),
+    ("SYMFILE_ABS_READ", "OK TFILE"),
+    // Junctions are link nodes too — never reparse points in the backstore.
     ("JUNC_WS_CREATE", "OK"),
-    ("JUNC_WS_ATTRS", "OK reparse=false"),
-    ("JUNC_WS_GETREPARSE", "ERR:4390"),
+    ("JUNC_WS_ATTRS", "OK reparse=true"),
+    ("JUNC_WS_GETREPARSE", "OK mount-point"),
     ("JUNC_WS_READ", "OK INNER"),
     ("JUNC_WS_WRITE", "OK"),
+    // A link to a read-only passthrough directory: read from the host,
+    // writes denied (ERROR_ACCESS_DENIED, as a direct write is).
     ("JUNC_OUT_CREATE", "OK"),
-    ("JUNC_OUT_ATTRS", "OK reparse=false"),
-    ("JUNC_OUT_GETREPARSE", "ERR:4390"),
+    ("JUNC_OUT_ATTRS", "OK reparse=true"),
+    ("JUNC_OUT_GETREPARSE", "OK mount-point"),
     ("JUNC_OUT_READ", "OK OUTSIDE"),
-    ("JUNC_OUT_WRITE", "OK"),
+    ("JUNC_OUT_WRITE", "ERR:5"),
+    ("SYMDIR_OUT_CREATE", "OK"),
+    ("SYMDIR_OUT_ATTRS", "OK reparse=true"),
+    ("SYMDIR_OUT_GETREPARSE", "OK symlink"),
+    ("SYMDIR_OUT_READ", "OK OUTSIDE"),
+    ("SYMDIR_OUT_WRITE", "ERR:5"),
 ];
 
 /// The carve-out cells: (key, with the § 5.8 device map on, with it off).
 const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str, &str)] = &[
-    // ERROR_INVALID_FUNCTION: the WinFsp adapter has no reparse-point support.
-    ("CARVE_SYMDIR_CREATE", "ERR:1", "OK"),
+    // The WinFsp adapter has no reparse-point support. M1 measured
+    // `CreateSymbolicLinkW` failing `ERR:1`; re-measured for M2 (before and
+    // after its change, with the WinFsp host built from the same tree) it
+    // succeeds, but the link it leaves cannot be inspected
+    // (`CARVE_SYMDIR_ATTRS` / `_GETREPARSE` = `ERR:5`) — still the gap in
+    // `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`.
+    ("CARVE_SYMDIR_CREATE", "OK", "OK"),
+    // ERROR_INVALID_FUNCTION from `FSCTL_SET_REPARSE_POINT`.
     ("CARVE_JUNC_CREATE", "ERR:set-reparse:1", "OK"),
 ];
 
-/// **Pins today's behaviour of links created in the workspace** (milestone M1).
+/// **Pins today's behaviour of links created in the workspace and in a
+/// carve-out** (measured in milestone M1, updated by M2).
 ///
 /// Passes on current code. A failure means an outcome changed: if the new
 /// outcome matches the host column of the printed table, a fix for one of the
 /// issues listed above this section has landed — update
 /// [`LINK_PROBE_KNOWN_TODAY`] / [`LINK_PROBE_CARVEOUT_KNOWN_TODAY`], delete the
-/// issue file, and consider un-ignoring the two § 1.2 tests below.
+/// issue file, and consider un-ignoring the carve-out § 1.2 test below.
 #[test]
 fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
     const TEST: &str = "links_in_the_workspace_behave_as_measured_in_m1";
@@ -8956,11 +8986,11 @@ fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
 }
 
 /// **§ 1.2 isolation: nothing done through a link in the workspace changes the
-/// host.** Known gap: a junction created in the workspace is stored as a real
-/// reparse point in the backstore, and a write through it lands on the host
-/// target.
+/// host.** Before M2 a junction created in the workspace was a real reparse
+/// point in the backstore, and writes through it landed on the HOST target —
+/// a workspace directory or a read-only passthrough one — on all three
+/// configurations. A junction is now a link node in the branch.
 #[test]
-#[ignore = "known gap: issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md"]
 fn e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host() {
     const TEST: &str = "links_in_the_workspace_never_reach_the_host";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
@@ -8980,20 +9010,44 @@ fn e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host() {
     );
 }
 
-/// **§ 1.2 transparency: every link operation behaves as it does on the
-/// host.** Known gaps: see the three issues listed above this section.
+/// **§ 1.2 transparency: every operation on a link in the workspace behaves
+/// as it does on the host** — creating it with a relative or absolute target,
+/// its attributes, `FSCTL_GET_REPARSE_POINT`, and reads and writes through
+/// it. Before M2 relative links could not be followed (`ERROR_IO_DEVICE`),
+/// absolute targets were refused, and every link reported as a plain entry.
 #[test]
-#[ignore = "known gap: issues/2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md, \
-            issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md, \
-            issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md"]
 fn e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host() {
     const TEST: &str = "links_in_the_workspace_behave_as_on_the_host";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
         return;
     };
+    assert_link_cells_behave_as_on_the_host(TEST, &matrix, |key| !key.starts_with("CARVE_"));
+}
+
+/// **§ 1.2 transparency for links in a writable carve-out**: "created on the
+/// host — the carve-out is host state by declaration". Known gap: with the
+/// § 5.8 device map on, the carve-out's drive is served by the WinFsp adapter,
+/// which implements no reparse points (milestone M4).
+#[test]
+#[ignore = "known gap: issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md"]
+fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host() {
+    const TEST: &str = "links_in_a_carveout_behave_as_on_the_host";
+    let Some(matrix) = run_link_probe_matrix(TEST) else {
+        return;
+    };
+    assert_link_cells_behave_as_on_the_host(TEST, &matrix, |key| key.starts_with("CARVE_"));
+}
+
+/// Assert every probe cell `selected` picks has the host's outcome in every
+/// sandbox configuration (§ 1.2).
+fn assert_link_cells_behave_as_on_the_host(
+    test: &str,
+    matrix: &LinkProbeMatrix,
+    selected: impl Fn(&str) -> bool,
+) {
     let mut differences = Vec::new();
     for run in &matrix.runs {
-        for (key, host) in &matrix.host {
+        for (key, host) in matrix.host.iter().filter(|(key, _)| selected(key)) {
             // § 1.2 classifies a link's resolved target like any other path:
             // a write through a link onto an out-of-workspace (read-only
             // passthrough, § 5.2) directory is denied in the sandbox, with the
@@ -9015,7 +9069,7 @@ fn e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host() {
     }
     assert!(
         differences.is_empty(),
-        "{TEST}: {} cell(s) differ from the host:\n{}\n\n{}",
+        "{test}: {} cell(s) differ from the host:\n{}\n\n{}",
         differences.len(),
         differences.join("\n"),
         matrix.table()

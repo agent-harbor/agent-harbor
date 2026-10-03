@@ -394,7 +394,7 @@ fn test_daemon_windows_fd_open_duplicates_handle_into_caller() {
         .expect("FdOpen request should round-trip");
 
     match response {
-        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id, .. }) => {
             assert!(handle != 0, "daemon returned a NULL HANDLE");
             // M3.7: regular-file opens return fd_id = 0; the shim only
             // consults fd_id for directory HANDLEs.
@@ -469,7 +469,7 @@ fn test_daemon_windows_fd_open_eager_upperize_on_first_write() {
         .expect("FdOpen RDWR request should round-trip");
 
     match response {
-        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id: _ }) => {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, .. }) => {
             assert!(handle != 0, "daemon returned a NULL HANDLE on write open");
         }
         Response::Error(e) => panic!(
@@ -684,7 +684,7 @@ fn test_daemon_windows_fd_open_directory_returns_nonzero_fd_id() {
         .expect("FdOpen directory request should round-trip");
 
     match response {
-        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id, .. }) => {
             assert!(
                 handle != 0,
                 "daemon returned a NULL HANDLE for the directory open"
@@ -841,7 +841,7 @@ fn test_daemon_windows_fd_open_lower_layer_file_readable_by_handle() {
         .expect("FdOpen request should round-trip");
 
     match response {
-        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id }) => {
+        Response::FdOpenWindows(FdOpenWindowsResponse { handle, fd_id, .. }) => {
             assert!(
                 handle != 0,
                 "lower-layer file FdOpen returned NULL HANDLE — the daemon's \

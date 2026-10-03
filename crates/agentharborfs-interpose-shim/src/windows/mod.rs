@@ -27,6 +27,7 @@ pub mod handle_hooks;
 pub mod handle_map;
 pub mod hooks;
 pub mod kbp_fallback;
+pub mod links;
 pub mod log;
 pub mod nt_hooks;
 pub mod process_arch;

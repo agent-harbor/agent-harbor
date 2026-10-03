@@ -390,7 +390,19 @@ stackable_hooks::hook! {
         // The daemon-side HANDLE already points at the backing-store
         // file — the real OS API returns the correct metadata.  No
         // daemon round-trip needed.
-        stackable_hooks::call_next!(hFile, lpFileInformation)
+        let ok = stackable_hooks::call_next!(hFile, lpFileInformation);
+        // A handle on a link itself names the link's placeholder: report
+        // the link (Windows-Sandbox-Transparency M2).
+        if ok != 0
+            && was_daemon_handle
+            && !lpFileInformation.is_null()
+            && super::handle_map::get().reparse_tag(hFile) != 0
+        {
+            // `BY_HANDLE_FILE_INFORMATION` is 52 bytes, attributes first.
+            let reply = unsafe { std::slice::from_raw_parts_mut(lpFileInformation as *mut u8, 52) };
+            super::links::patch_by_handle_file_information(reply);
+        }
+        ok
     }
 }
 
@@ -411,9 +423,23 @@ stackable_hooks::hook! {
                 Outcome::Ok,
             );
         }
-        stackable_hooks::call_next!(
+        let ok = stackable_hooks::call_next!(
             hFile, FileInformationClass, lpFileInformation, dwBufferSize
-        )
+        );
+        if ok != 0 && was_daemon_handle && !lpFileInformation.is_null() {
+            let reparse_tag = super::handle_map::get().reparse_tag(hFile);
+            if reparse_tag != 0 {
+                let reply = unsafe {
+                    std::slice::from_raw_parts_mut(lpFileInformation as *mut u8, dwBufferSize as usize)
+                };
+                super::links::patch_file_information_ex_reply(
+                    FileInformationClass,
+                    reply,
+                    reparse_tag,
+                );
+            }
+        }
+        ok
     }
 }
 

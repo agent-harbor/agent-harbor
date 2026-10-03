@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-10-03
-  :revision: 2
-  :current_milestone: M1 completed 2026-10-03 — all three observations confirmed on =agents= @ =7c7bae3b4= and recorded under =issues/=; the junction case is an isolation breach (writes reach the host).
-  :next_steps: M2 — links as branch nodes in FsCore; the junction write-through (=issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md=) is the priority.
+  :revision: 3
+  :current_milestone: M2 completed 2026-10-03 — links created in the workspace are link nodes in the branch (never reparse points in the backstore), followed anywhere in a path and classified by their target, and reported as on the host; the junction write-through and the unusable-symlink issues are closed.
+  :next_steps: M3 — the remaining shim work (links in a writable carve-out, the boundary-crossing refusal, directory-listing attributes, =FSCTL_DELETE_REPARSE_POINT=); M4 — reparse points in the WinFsp adapter.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -112,7 +112,8 @@
 
 ** M2: Links in the branch — FsCore
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-10-03
    :END:
 
 *** Deliverables
@@ -131,6 +132,49 @@
     - FsCore unit tests for creation, mid-path resolution, relative and
       absolute targets, junction vs. symlink semantics, and target
       classification, each proven to fail on the pre-M2 code.
+
+*** Notes — outcome (2026-10-03)
+    The two defects were not only in FsCore, so the fix went where they
+    were (=Local-Sandboxing-on-Windows.md= § 5.11, "Links created in the
+    workspace are link nodes in the branch"):
+    - *FsCore.* A link node has a kind (=LinkKind=: symbolic link,
+      directory symbolic link, junction); absolute Windows targets are
+      accepted; =expand_branch_links= follows link nodes anywhere in a path
+      (at most 63 per path) before every daemon entry point classifies it,
+      so § 5.2 applies to the target; =create_link= sets a link on an
+      existing node with NTFS's rules (the =FSCTL_SET_REPARSE_POINT= route);
+      an =O_NOFOLLOW= open of a link is served on an empty placeholder and
+      reports the reparse tag.
+    - *Daemon / proto.* =Request::LinkCreate= / =LinkQuery=;
+      =FdOpenWindowsResponse::reparse_tag=; FsCore errors keep their errno on
+      the Windows open path instead of collapsing to =EIO=.
+    - *Shim* (some of what M3 planned, because the junction write-through was
+      in the shim): =FSCTL_SET_REPARSE_POINT= on a workspace object becomes a
+      link node and never reaches NTFS; =CreateSymbolicLinkW= keeps its kind
+      and NTFS's target spelling; =FILE_FLAG_OPEN_REPARSE_POINT= /
+      =FILE_OPEN_REPARSE_POINT= reach the daemon; =FSCTL_GET_REPARSE_POINT=
+      and the path / handle attribute queries report a link as NTFS does.
+
+    Tests: =crates/agentharborfs-core/src/tests/windows_links.rs= (16 FsCore
+    tests) and =windows/links.rs= unit tests in the shim. End-to-end, the probe
+    matrix now matches the host in every workspace cell on all three
+    configurations (a write through a link onto a read-only passthrough
+    directory is denied, =ERROR_ACCESS_DENIED=), and no write reaches the
+    host. =e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host= and
+    =..._behave_as_on_the_host= (now the workspace cells only) are no longer
+    ignored; both failed on the pre-M2 tree (isolation violation on all three
+    configurations; 90 differing cells). The carve-out cells moved to
+    =e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host=, still
+    ignored for M4. =..._behave_as_measured_in_m1= pins the new table.
+    Re-measuring also showed =CARVE_SYMDIR_CREATE= succeeding with the map on
+    (M1 recorded =ERR:1=) on the pre-M2 tree too; the link it leaves still
+    cannot be inspected, which stays in the WinFsp issue.
+
+    Closed: =2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md=,
+    =2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md=.
+    Left for M3: directory enumeration still lists a link as a plain entry,
+    =FSCTL_DELETE_REPARSE_POINT= is not mediated, and a target spelled through
+    an 8.3 short name is compared in that spelling.
 
 ** M3: Links in the branch — interpose shim
    :PROPERTIES:

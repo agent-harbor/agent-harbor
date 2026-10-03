@@ -4733,6 +4733,64 @@ pub fn handle_client_connection_with_options(
                                     }
                                 }
                             }
+                            Request::LinkCreate((_version, link_req)) => {
+                                // Windows-Sandbox-Transparency M2: a Windows link
+                                // created in the workspace (`CreateSymbolicLinkW`,
+                                // or `FSCTL_SET_REPARSE_POINT` on a workspace
+                                // handle) becomes a link node in the branch —
+                                // never a reparse point in the backstore.
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let path = String::from_utf8_lossy(&link_req.path).to_string();
+                                let target = String::from_utf8_lossy(&link_req.target).to_string();
+                                let result = match agentharborfs_core::LinkKind::from_wire_code(
+                                    link_req.kind,
+                                ) {
+                                    Some(kind) => {
+                                        daemon.lock().unwrap().core.lock().unwrap().create_link(
+                                            &pid,
+                                            path.as_ref(),
+                                            &target,
+                                            kind,
+                                            link_req.on_existing,
+                                        )
+                                    }
+                                    None => {
+                                        Err(agentharborfs_core::error::FsError::InvalidArgument)
+                                    }
+                                };
+                                let response = match result {
+                                    Ok(()) => Response::link_create(),
+                                    Err(e) => Response::error(
+                                        format!("link_create failed: {}", e),
+                                        Some(fs_error_to_errno(&e)),
+                                    ),
+                                };
+                                send_response(&mut stream, &response);
+                            }
+                            Request::LinkQuery((_version, query_req)) => {
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let path = String::from_utf8_lossy(&query_req.path).to_string();
+                                let result = daemon
+                                    .lock()
+                                    .unwrap()
+                                    .core
+                                    .lock()
+                                    .unwrap()
+                                    .link_query(&pid, path.as_ref());
+                                let response = match result {
+                                    Ok((target, kind)) => {
+                                        Response::link_query(target, kind.wire_code())
+                                    }
+                                    // `EINVAL` here means "exists, but is not a
+                                    // link" — the shim answers that as
+                                    // `STATUS_NOT_A_REPARSE_POINT`.
+                                    Err(e) => Response::error(
+                                        format!("link_query failed: {}", e),
+                                        Some(fs_error_to_errno(&e)),
+                                    ),
+                                };
+                                send_response(&mut stream, &response);
+                            }
                             Request::Futimens((_version, futimens_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let interpose_path =
@@ -5684,14 +5742,18 @@ pub(crate) fn windows_fd_open(
     // 2. Ask the core to resolve the host path into the absolute backstore
     //    path, enforcing PathPolicyConfig.blacklisted_paths and performing
     //    eager upperization where required.
+    //    Links of the branch along the path are followed first, and the
+    //    path they lead to is what gets classified (Windows-Sandbox-
+    //    Transparency M2); an `O_NOFOLLOW` open of a link itself is served
+    //    on a placeholder and reported with the link's reparse tag.
     let host_path = std::path::PathBuf::from(&path_str);
-    let backstore_path = {
+    let open_target = {
         let daemon_guard = daemon.lock().unwrap();
         let core_guard = daemon_guard.core.lock().unwrap();
-        core_guard.fd_open_windows_resolve(caller_pid, &host_path, flags)
+        core_guard.fd_open_windows_resolve_target(caller_pid, &host_path, flags)
     };
-    let backstore_path = match backstore_path {
-        Ok(p) => p,
+    let (backstore_path, reparse_tag) = match open_target {
+        Ok(target) => (target.path, target.reparse_tag),
         Err(e) => {
             use agentharborfs_core::error::FsError;
             // Translate the structured FsError into the same POSIX errno the
@@ -5740,9 +5802,14 @@ pub(crate) fn windows_fd_open(
                     ),
                     agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO,
                 ),
+                // Every other variant keeps its own errno (`ENOTDIR` for a
+                // file in the middle of a path, `ELOOP` for a link cycle,
+                // …) rather than collapsing to `EIO`, which the shim can
+                // only report as `ERROR_IO_DEVICE` — the M1 symptom of
+                // Windows-Sandbox-Transparency M1 (symbolic links in the workspace).
                 _ => (
                     format!("fd_open(windows): {:?} for '{}'", e, path_str),
-                    posix_errno::EIO,
+                    fs_error_to_errno(&e),
                 ),
             };
             return Response::error(msg, Some(errno));
@@ -5907,7 +5974,10 @@ pub(crate) fn windows_fd_open(
     //    for that one HANDLE.  Most error paths here are programmer
     //    bugs (resolved-but-can't-opendir is essentially "impossible"
     //    once the path passed `fd_open_windows_resolve`).
-    let fd_id: u64 = if is_directory {
+    //    A handle on a link itself (`reparse_tag != 0`) names the link's
+    //    empty placeholder, which is what enumerating it shows; it gets no
+    //    merged stream of the TARGET's entries.
+    let fd_id: u64 = if is_directory && reparse_tag == 0 {
         let mut daemon_guard = daemon.lock().unwrap();
         match daemon_guard.handle_dir_open(path_str.clone(), caller_pid, "windows-fd-open-dir") {
             Ok(handle_id) => handle_id,
@@ -5928,7 +5998,7 @@ pub(crate) fn windows_fd_open(
     // 7. Return the raw HANDLE value as a u64 — the shim casts it back to
     //    HANDLE in its own process — along with the directory-stream
     //    fd_id (zero for non-directory opens).
-    Response::fd_open_windows_with_fd_id(duplicated_handle as usize as u64, fd_id)
+    Response::fd_open_windows_link(duplicated_handle as usize as u64, fd_id, reparse_tag)
 }
 
 // ─── Error-translation tests ────────────────────────────────────────────────

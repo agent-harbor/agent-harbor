@@ -55,8 +55,8 @@ use crate::storage::StorageBackend;
 use crate::{
     AgentHarborFsSnapshotIdentifier, AgentHarborFsSnapshotMetadata, Attributes, BackstoreInfo,
     BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig,
-    FsStats, HandleId, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId, SnapshotInfoData,
-    SpecialNodeKind, StreamSpec,
+    FsStats, HandleId, LinkKind, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId,
+    SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
 };
 
 use crate::{Backstore, LowerFs};
@@ -65,6 +65,16 @@ use crate::{EventKind, EventSink, SubscriptionId};
 
 // Import proto types for interpose operations
 use agentharborfs_proto::messages::{StatData, StatfsData, TimespecData};
+
+/// The most links one path may cross before resolution gives up with
+/// `FsError::TooManySymlinks` — also how a link cycle ends.  Windows allows
+/// "63 reparse points on any given path"
+/// (<https://learn.microsoft.com/windows/win32/fileio/reparse-points>);
+/// elsewhere this is Linux's `MAXSYMLINKS` (40).
+#[cfg(windows)]
+const MAX_LINK_HOPS: u32 = 63;
+#[cfg(not(windows))]
+const MAX_LINK_HOPS: u32 = 40;
 use tracing::{debug, info, warn};
 
 /// Environment override for BumpAllocator backing files created without an
@@ -208,6 +218,9 @@ pub(crate) enum NodeKind {
     },
     Symlink {
         target: String,
+        /// Which Windows link object this is (`LinkKind::Symlink` for every
+        /// POSIX symbolic link).
+        kind: LinkKind,
     },
 }
 
@@ -463,6 +476,11 @@ pub struct FsCore {
     #[cfg(feature = "events")]
     event_subscriptions: Mutex<HashMap<SubscriptionId, Arc<dyn EventSink>>>,
     permissions_tracing_enabled: bool,
+    /// Set once any link node has been created in any branch.  Link
+    /// expansion (`expand_branch_links`) walks the branch on every path
+    /// operation that can cross a link; this flag keeps that walk off the
+    /// hot path of every session that never creates one.
+    link_nodes_exist: std::sync::atomic::AtomicBool,
 }
 
 impl FsCore {
@@ -525,6 +543,7 @@ impl FsCore {
             handles: Mutex::new(HashMap::new()),
             next_node_id: std::sync::atomic::AtomicU64::new(3),
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
+            link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()), // No processes initially bound
@@ -615,6 +634,7 @@ impl FsCore {
             handles: Mutex::new(HashMap::new()),
             next_node_id: std::sync::atomic::AtomicU64::new(3),
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
+            link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()),
@@ -2673,6 +2693,8 @@ impl FsCore {
         let mut parent_name = None;
         // Track parent stack for ".." traversal
         let mut parent_stack: Vec<NodeId> = Vec::new();
+        // Set when the walk reaches a link node with components left after it.
+        let mut crossed_link = false;
 
         let total = components.len();
         for (i, component) in components.iter().enumerate() {
@@ -2734,13 +2756,36 @@ impl FsCore {
                             return Err(FsError::NotADirectory);
                         }
                         NodeKind::Symlink { .. } => {
-                            // current_node_id is a symlink from a previous iteration;
-                            // we cannot traverse into an unresolved symlink.
-                            return Err(FsError::NotADirectory);
+                            // current_node_id is a link from a previous
+                            // iteration, with components left after it.  In
+                            // interpose mode it is followed through the
+                            // branch's own view (§ 1.2) — below, once `nodes`
+                            // is released.  Elsewhere the kernel resolves
+                            // links before FsCore sees a path, so this cannot
+                            // be traversed.
+                            if !self.config.interpose.enabled {
+                                return Err(FsError::NotADirectory);
+                            }
+                            crossed_link = true;
+                            break;
                         }
                     }
                 }
             }
+        }
+
+        if crossed_link {
+            drop(nodes);
+            // Expansion follows every link in the middle of the path, so the
+            // path it returns has none left in the branch and this recursion
+            // ends there: in the branch, or at `PathOutsideWorkspace` when the
+            // link leads out of the workspace (the caller classifies that).
+            let normalized = Self::lexically_normalize_path(path);
+            let expanded = self.expand_branch_links(branch_id, &normalized, false)?;
+            if expanded != normalized {
+                return self.resolve_path_impl(branch_id, &expanded, user_opt);
+            }
+            return Err(FsError::NotADirectory);
         }
 
         Ok((current_node_id, parent_node_id.zip(parent_name)))
@@ -2771,22 +2816,259 @@ impl FsCore {
     }
 
     fn validate_symlink_target(target: &str) -> FsResult<()> {
-        use std::path::Component;
+        // Symlink targets are opaque strings — the kernel resolves them at
+        // access time, not at creation time.  Parent-dir (..) components are
+        // valid (`../../Lib/foo.py` is common), and so are absolute Windows
+        // targets (`C:\dir`, `\\?\C:\dir`, `\\server\share`): `mklink /D
+        // link C:\dir` works outside the sandbox, so per
+        // `Local-Sandboxing-on-Windows.md` § 1.2 it works inside it, and the
+        // target is classified (§ 5.2) when the link is FOLLOWED
+        // (`expand_branch_links`), not refused when it is created.
+        let _ = target;
+        Ok(())
+    }
 
-        // Symlink targets are opaque strings in POSIX — the kernel resolves
-        // them at access time, not at creation time.  Parent-dir (..)
-        // components are perfectly valid in symlink targets (e.g.,
-        // ../../Lib/foo.py is common in many projects).
-        //
-        // We only reject Windows-style drive/UNC prefixes, which have no
-        // meaning inside the VFS.
-        let target_path = Path::new(target);
-        for component in target_path.components() {
-            if matches!(component, Component::Prefix(_)) {
-                return Err(FsError::AccessDenied);
+    /// Respell a link target as a host path FsCore can join and classify.
+    ///
+    /// A reparse buffer's *SubstituteName* is an NT path, and
+    /// `CreateSymbolicLinkW` may be given a Win32 verbatim one:
+    ///
+    /// * `\??\C:\dir` and `\\?\C:\dir` become `C:\dir`;
+    /// * `\??\UNC\srv\share\dir` and `\\?\UNC\…` become `\\srv\share\dir`;
+    /// * any other `\??\…` (e.g. `\??\Volume{guid}\dir`) becomes the
+    ///   verbatim Win32 spelling `\\?\…` of the same object, left to the
+    ///   host to resolve.
+    ///
+    /// On Windows `/` separators become `\`.  Relative targets otherwise keep
+    /// their spelling.  Formats: MS-FSCC 2.1.2.4 / 2.1.2.5
+    /// (<https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/>)
+    /// and "Naming Files, Paths, and Namespaces"
+    /// (<https://learn.microsoft.com/windows/win32/fileio/naming-a-file>).
+    pub(crate) fn link_target_host_spelling(target: &str) -> String {
+        #[cfg(windows)]
+        let target = target.replace('/', "\\");
+        #[cfg(not(windows))]
+        let target = target.to_string();
+        for prefix in [r"\??\", r"\\?\"] {
+            let Some(rest) = target.strip_prefix(prefix) else {
+                continue;
+            };
+            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+                return format!(r"\\{}", &rest[4..]);
+            }
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return rest.to_string();
+            }
+            return format!(r"\\?\{rest}");
+        }
+        target
+    }
+
+    /// The host path a link points to, given the link's own absolute host
+    /// path and its stored target: an absolute target replaces the path; a
+    /// relative one is joined to the link's directory and `..` is collapsed
+    /// lexically — how Windows resolves a relative symbolic link, and how
+    /// FsCore treats `..` everywhere (`lexically_normalize_path`).  On
+    /// Windows a root-relative target (`\dir`) keeps the link's drive,
+    /// exactly as `Path::join` does.
+    pub(crate) fn link_target_path(link_path: &Path, target: &str) -> PathBuf {
+        let spelled = Self::link_target_host_spelling(target);
+        let parent = link_path.parent().unwrap_or(link_path);
+        Self::lexically_normalize_path(&parent.join(spelled))
+    }
+
+    /// `path` respelled under `root` when it names `root` or something below
+    /// it under the volume's case rules — drive letters always compare
+    /// without case, other components per `cs` — so a link target typed as
+    /// `c:\ws\x` reaches the workspace spelled `C:\ws`.  `None` when `path`
+    /// is not under `root`.
+    fn respell_under(
+        root: &Path,
+        path: &Path,
+        cs: crate::config::CaseSensitivity,
+    ) -> Option<PathBuf> {
+        use std::path::Component;
+        let mut rest = path.components();
+        for root_component in root.components() {
+            let candidate = rest.next()?;
+            let same = match (root_component, candidate) {
+                (Component::Prefix(a), Component::Prefix(b)) => a
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+                (Component::Normal(a), Component::Normal(b)) => {
+                    crate::casefold::names_equal(&a.to_string_lossy(), &b.to_string_lossy(), cs)
+                }
+                (a, b) => a == b,
+            };
+            if !same {
+                return None;
             }
         }
-        Ok(())
+        let mut respelled = root.to_path_buf();
+        for component in rest {
+            respelled.push(component);
+        }
+        Some(respelled)
+    }
+
+    /// Follow the link nodes of `branch_id` along an interpose host `path`
+    /// (Windows-Sandbox-Transparency M2).  `Local-Sandboxing-on-Windows.md`
+    /// § 1.2: a link created in the workspace is "a link stored in the
+    /// branch. Following it resolves through the session's own view, and the
+    /// resolved target is classified (§ 5.2) like any other path."
+    ///
+    /// Walks `path` through the branch's own node tree.  At a link node in
+    /// the middle of the path — or at the final component when
+    /// `follow_final` is set — the link's target replaces the components
+    /// walked so far ([`Self::link_target_path`]) and the walk restarts on
+    /// the result.  It stops, returning the path reached, when the path
+    /// leaves the workspace (the host resolves its own links there, and
+    /// classifying the result is the caller's job), at a component that is
+    /// not in the branch (it can only be in the lower layer, whose links the
+    /// host kernel resolves), or when nothing is left to follow.  Crossing
+    /// more than [`MAX_LINK_HOPS`] links is `FsError::TooManySymlinks`.
+    ///
+    /// Returns the path reached and the number of links crossed.  Interpose
+    /// mode only — FUSE, FSKit and WinFsp hand FsCore paths their kernel
+    /// already resolved — and free until some link node exists.
+    fn expand_branch_links_counted(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        follow_final: bool,
+    ) -> FsResult<(PathBuf, u32)> {
+        use std::path::Component;
+        if !self.config.interpose.enabled
+            || !self.link_nodes_exist.load(std::sync::atomic::Ordering::Relaxed)
+            || !path.is_absolute()
+        {
+            return Ok((path.to_path_buf(), 0));
+        }
+        let Some(lower_root) = self.config.overlay.lower_root.as_ref() else {
+            return Ok((path.to_path_buf(), 0));
+        };
+        let lower_root = Self::lexically_normalize_path(lower_root);
+        let root_id = {
+            let branches = self.branches.lock().unwrap();
+            match branches.get(&branch_id) {
+                Some(branch) => branch.root_id,
+                None => return Ok((path.to_path_buf(), 0)),
+            }
+        };
+        let cs = self.case_sensitivity();
+        let mut current = Self::lexically_normalize_path(path);
+        let mut hops = 0u32;
+        loop {
+            let Ok(relative) = current.strip_prefix(&lower_root) else {
+                return Ok((current, hops));
+            };
+            let names: Vec<String> = relative
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            let link = {
+                let nodes = self.nodes.lock().unwrap();
+                let mut node_id = root_id;
+                let mut link = None;
+                for (index, name) in names.iter().enumerate() {
+                    let Some(NodeKind::Directory { children }) =
+                        nodes.get(&node_id).map(|n| &n.kind)
+                    else {
+                        break;
+                    };
+                    let Some(child_id) = crate::casefold::get(children, name, cs) else {
+                        break;
+                    };
+                    let Some(child) = nodes.get(child_id) else {
+                        break;
+                    };
+                    if let NodeKind::Symlink { target, .. } = &child.kind {
+                        if index + 1 < names.len() || follow_final {
+                            link = Some((index, target.clone()));
+                        }
+                        break;
+                    }
+                    node_id = *child_id;
+                }
+                link
+            };
+            let Some((index, target)) = link else {
+                return Ok((current, hops));
+            };
+            hops += 1;
+            if hops > MAX_LINK_HOPS {
+                return Err(FsError::TooManySymlinks);
+            }
+            let mut link_path = lower_root.clone();
+            for name in &names[..=index] {
+                link_path.push(name);
+            }
+            let mut resolved = Self::link_target_path(&link_path, &target);
+            for name in &names[index + 1..] {
+                resolved.push(name);
+            }
+            let resolved = Self::lexically_normalize_path(&resolved);
+            current = Self::respell_under(&lower_root, &resolved, cs).unwrap_or(resolved);
+        }
+    }
+
+    /// [`Self::expand_branch_links_counted`] without the count.
+    fn expand_branch_links(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        follow_final: bool,
+    ) -> FsResult<PathBuf> {
+        Ok(self.expand_branch_links_counted(branch_id, path, follow_final)?.0)
+    }
+
+    /// [`Self::expand_branch_links`] in the branch `pid` is bound to — the
+    /// first step of every path operation that can cross a link, so the
+    /// classification and resolution after it see the link's target.
+    fn expand_links_for(&self, pid: &PID, path: &Path, follow_final: bool) -> FsResult<PathBuf> {
+        self.expand_branch_links(self.branch_for_process(pid), path, follow_final)
+    }
+
+    /// The target and kind of a host link (a lower-layer or out-of-workspace
+    /// one, which FsCore does not own); `InvalidArgument` for an object that
+    /// is not a link.  Rust's `FileType::is_symlink` covers every
+    /// name-surrogate reparse point on Windows, junctions included.
+    fn host_link_info(path: &Path) -> FsResult<(String, LinkKind)> {
+        let metadata = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => FsError::NotFound,
+            io::ErrorKind::PermissionDenied => FsError::AccessDenied,
+            _ => FsError::Io(e),
+        })?;
+        if !metadata.file_type().is_symlink() {
+            return Err(FsError::InvalidArgument);
+        }
+        let target = std::fs::read_link(path).map_err(FsError::Io)?;
+        Ok((
+            target.to_string_lossy().into_owned(),
+            Self::host_link_kind(&metadata),
+        ))
+    }
+
+    /// Which `LinkKind` a host link is.  A host junction is reported as a
+    /// directory symbolic link: both are directories with a reparse point,
+    /// and telling them apart needs the reparse tag, which std does not
+    /// expose.
+    fn host_link_kind(metadata: &std::fs::Metadata) -> LinkKind {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if metadata.file_type().is_symlink_dir() {
+                return LinkKind::DirectorySymlink;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = metadata;
+        LinkKind::Symlink
     }
 
     /// Create a new file node
@@ -3333,7 +3615,7 @@ impl FsCore {
                 (size, false, false)
             }
             NodeKind::Directory { .. } => (0, true, false),
-            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+            NodeKind::Symlink { target, .. } => (target.len() as u64, false, true),
         };
 
         // Extract permission bits from mode (ignore file type bits in high bits)
@@ -3736,7 +4018,7 @@ impl FsCore {
 
                 Ok((hasher.finalize(), size_bytes))
             }
-            NodeKind::Symlink { target } => {
+            NodeKind::Symlink { target, .. } => {
                 Self::hash_node_metadata(&mut hasher, node, b"symlink");
                 Self::hash_string(&mut hasher, target);
                 Ok((hasher.finalize(), target.len() as u64))
@@ -3921,7 +4203,7 @@ impl FsCore {
                         return Err(FsError::NotFound);
                     }
                 }
-                NodeKind::Symlink { target } => {
+                NodeKind::Symlink { target, .. } => {
                     // Follow symlinks during resolution (simplified - assumes absolute target)
                     // For complex symlink resolution, we'd need recursive handling
                     tracing::debug!(
@@ -4038,7 +4320,7 @@ impl FsCore {
                 }
                 Ok(())
             }
-            NodeKind::Symlink { target } => {
+            NodeKind::Symlink { target, .. } => {
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -4102,7 +4384,7 @@ impl FsCore {
                 }
                 Ok(())
             }
-            NodeKind::Symlink { target } => {
+            NodeKind::Symlink { target, .. } => {
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -5135,8 +5417,10 @@ impl FsCore {
                     to_visit.push((dir_node_id, entry_lower_path));
                 } else if entry.is_symlink {
                     if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
-                        let symlink_node_id =
-                            self.create_symlink_node(target.to_string_lossy().to_string())?;
+                        let symlink_node_id = self.create_symlink_node(
+                            target.to_string_lossy().to_string(),
+                            self.lower_link_kind(&entry_lower_path),
+                        )?;
 
                         if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
                             let mut nodes = self.nodes.lock().unwrap();
@@ -6725,7 +7009,7 @@ impl FsCore {
                 {
                     let nodes = self.nodes.lock().unwrap();
                     if let Some(node) = nodes.get(&node_id) {
-                        if let NodeKind::Symlink { target } = &node.kind {
+                        if let NodeKind::Symlink { target, .. } = &node.kind {
                             if nofollow {
                                 return Err("Too many levels of symbolic links".to_string());
                             }
@@ -7868,6 +8152,59 @@ impl FsCore {
         path: &Path,
         flags: u32,
     ) -> Result<PathBuf, FsError> {
+        self.fd_open_windows_resolve_target(pid, path, flags).map(|target| target.path)
+    }
+
+    /// [`Self::fd_open_windows_resolve`], also reporting whether the open
+    /// named a link node itself (Windows-Sandbox-Transparency M2).
+    ///
+    /// Links of the branch along `path` are followed first — the final
+    /// component too, unless `flags` carries `O_NOFOLLOW` (the shim's
+    /// spelling of `FILE_FLAG_OPEN_REPARSE_POINT`) — and the path they lead
+    /// to is what gets classified (§ 5.2) and opened: a workspace target is
+    /// served from the branch, a blacklisted one is denied, a read-only
+    /// passthrough one is read from the host and never written.  An
+    /// `O_NOFOLLOW` open of a link is served on an empty placeholder of the
+    /// link's type in the backstore, and [`WindowsOpenTarget::reparse_tag`]
+    /// tells the shim to report the handle as that link.
+    pub fn fd_open_windows_resolve_target(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+    ) -> Result<WindowsOpenTarget, FsError> {
+        let branch_id = self.branch_for_process(&PID::new(pid));
+        let follow_final = (flags & platform::O_NOFOLLOW) == 0;
+        let (expanded, hops) = self.expand_branch_links_counted(branch_id, path, follow_final)?;
+        let backstore_path = self.fd_open_windows_resolve_expanded(pid, &expanded, flags, hops)?;
+        let reparse_tag = if follow_final {
+            0
+        } else {
+            let user = self.user_for_process(&PID::new(pid));
+            match self.resolve_path_impl(branch_id, &expanded, user) {
+                Ok((node_id, _)) => match self.nodes.lock().unwrap().get(&node_id).map(|n| &n.kind)
+                {
+                    Some(NodeKind::Symlink { kind, .. }) => kind.reparse_tag(),
+                    _ => 0,
+                },
+                Err(_) => 0,
+            }
+        };
+        Ok(WindowsOpenTarget {
+            path: backstore_path,
+            reparse_tag,
+        })
+    }
+
+    /// The body of [`Self::fd_open_windows_resolve_target`], on a path whose
+    /// branch links are already followed; `links_crossed` counts them.
+    fn fd_open_windows_resolve_expanded(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        links_crossed: u32,
+    ) -> Result<PathBuf, FsError> {
         // 1. Blacklist enforcement.  Done first so a blacklisted path never
         //    reaches the lower-FS / backstore code at all.
         let branch_id = self.branch_for_process(&PID::new(pid));
@@ -7956,7 +8293,15 @@ impl FsCore {
             }
             PathCategory::ReadOnlyPassthrough => {
                 if write {
-                    return Err(FsError::ReadOnlyFilesystem);
+                    // Reached through a link, the write is answered as the
+                    // shim answers the same write to the target directly
+                    // (its § 5.2 write-deny: `STATUS_ACCESS_DENIED`) — the
+                    // error the OS returns for a denied operation (§ 1.2).
+                    return Err(if links_crossed > 0 {
+                        FsError::AccessDenied
+                    } else {
+                        FsError::ReadOnlyFilesystem
+                    });
                 }
                 return Ok(path.to_path_buf());
             }
@@ -8009,11 +8354,29 @@ impl FsCore {
                 if create && excl {
                     return Err(FsError::AlreadyExists);
                 }
-                let is_dir = {
+                let (is_dir, link_kind) = {
                     let nodes = self.nodes.lock().unwrap();
                     let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                    matches!(node.kind, NodeKind::Directory { .. })
+                    match &node.kind {
+                        NodeKind::Directory { .. } => (true, None),
+                        NodeKind::Symlink { kind, .. } => (false, Some(*kind)),
+                        NodeKind::File { .. } => (false, None),
+                    }
                 };
+                if let Some(kind) = link_kind {
+                    // The link itself (`O_NOFOLLOW`; a followed link was
+                    // expanded away above).  The handle names an empty
+                    // placeholder of the link's type — never a reparse
+                    // point, so the kernel has nothing to follow — and the
+                    // caller reports it as the link (`reparse_tag`).
+                    ensure_parent(&upper_path)?;
+                    if kind.is_directory() {
+                        std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                    } else if std::fs::symlink_metadata(&upper_path).is_err() {
+                        std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                    }
+                    return Ok(upper_path);
+                }
                 if is_dir {
                     ensure_parent(&upper_path)?;
                     std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
@@ -9121,6 +9484,9 @@ impl FsCore {
 
     // Directory operations
     pub fn mkdir(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let path: &Path = &expanded;
         // Get parent directory and validate name length first
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let dir_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
@@ -9511,6 +9877,9 @@ impl FsCore {
     }
 
     pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let path: &Path = &expanded;
         // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, …) are
         // created on the host by `mkdir`'s carve-out branch, so their
         // removal must also go straight to the host filesystem. Without
@@ -9575,6 +9944,9 @@ impl FsCore {
                             return Err(FsError::DirectoryNotEmpty);
                         }
                     }
+                    // `RemoveDirectoryW` removes a directory symbolic link
+                    // or a junction itself, never its target.
+                    NodeKind::Symlink { kind, .. } if kind.is_directory() => {}
                     _ => return Err(FsError::NotADirectory),
                 }
 
@@ -9699,7 +10071,7 @@ impl FsCore {
                     let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
                     (false, false, size)
                 }
-                NodeKind::Symlink { target } => (false, true, target.len() as u64),
+                NodeKind::Symlink { target, .. } => (false, true, target.len() as u64),
             };
 
             let dir_entry = DirEntry {
@@ -9787,7 +10159,7 @@ impl FsCore {
                         let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
                         (false, false, size)
                     }
-                    NodeKind::Symlink { target } => (false, true, target.len() as u64),
+                    NodeKind::Symlink { target, .. } => (false, true, target.len() as u64),
                 };
 
                 let dir_entry = DirEntry {
@@ -9885,6 +10257,9 @@ impl FsCore {
 
     /// Open a directory handle
     pub fn opendir(&self, pid: &PID, path: &Path) -> FsResult<HandleId> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, true)?;
+        let path: &Path = &expanded;
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
@@ -10324,7 +10699,7 @@ impl FsCore {
                 (size, false, false)
             }
             NodeKind::Directory { .. } => (0, true, false),
-            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+            NodeKind::Symlink { target, .. } => (target.len() as u64, false, true),
         };
 
         let perm_bits = node.mode & 0o777;
@@ -10510,7 +10885,7 @@ impl FsCore {
                                 (size, false, false)
                             }
                             NodeKind::Directory { .. } => (0, true, false),
-                            NodeKind::Symlink { target } => (target.len() as u64, false, true),
+                            NodeKind::Symlink { target, .. } => (target.len() as u64, false, true),
                         };
 
                         let perm_bits = child_node.mode & 0o777;
@@ -10846,6 +11221,9 @@ impl FsCore {
     }
 
     pub fn unlink(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let path: &Path = &expanded;
         // Interpose mode: writable carve-outs (`/tmp`, `~/.cache`, …) live
         // outside the workspace VFS tree, so `resolve_path` below returns
         // `PathOutsideWorkspace` for them and the old `Err(e) => Err(e)`
@@ -11391,6 +11769,9 @@ impl FsCore {
 
     /// Get file status (stat) for a path - follows symlinks
     pub fn stat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, true)?;
+        let path: &Path = &expanded;
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
@@ -11444,7 +11825,7 @@ impl FsCore {
         let symlink_target = {
             let nodes = self.nodes.lock().unwrap();
             if let Some(node) = nodes.get(&node_id) {
-                if let NodeKind::Symlink { target } = &node.kind {
+                if let NodeKind::Symlink { target, .. } = &node.kind {
                     Some(target.clone())
                 } else {
                     None
@@ -11455,8 +11836,7 @@ impl FsCore {
         };
 
         if let Some(target) = symlink_target {
-            let parent = path.parent().unwrap_or(Path::new("/"));
-            let resolved = parent.join(&target);
+            let resolved = Self::link_target_path(path, &target);
             self.resolve_following_symlinks(pid, &resolved, depth + 1)
         } else {
             Ok(node_id)
@@ -11476,7 +11856,7 @@ impl FsCore {
                 let symlink_target = {
                     let nodes = self.nodes.lock().unwrap();
                     if let Some(node) = nodes.get(&node_id) {
-                        if let NodeKind::Symlink { target } = &node.kind {
+                        if let NodeKind::Symlink { target, .. } = &node.kind {
                             Some(target.clone())
                         } else {
                             None
@@ -11488,8 +11868,7 @@ impl FsCore {
 
                 if let Some(target) = symlink_target {
                     // Resolve symlink target relative to parent directory
-                    let parent = path.parent().unwrap_or(Path::new("/"));
-                    let resolved = parent.join(&target);
+                    let resolved = Self::link_target_path(path, &target);
                     self.stat_follow_symlinks(pid, &resolved, depth + 1)
                 } else {
                     let mut attrs = self.get_node_attributes(node_id)?;
@@ -11629,6 +12008,9 @@ impl FsCore {
 
     /// Get file status (lstat) for a path - does not follow symlinks
     pub fn lstat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let path: &Path = &expanded;
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
@@ -11675,7 +12057,7 @@ impl FsCore {
                 let symlink_attrs = {
                     let nodes = self.nodes.lock().unwrap();
                     let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                    if let NodeKind::Symlink { target } = &node.kind {
+                    if let NodeKind::Symlink { target, .. } = &node.kind {
                         // For symlinks, return symlink-specific attributes
                         Some(Attributes {
                             len: target.len() as u64,
@@ -12704,6 +13086,12 @@ impl FsCore {
 
     /// Rename a node from old path to new path. Fails if destination exists.
     pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
+        // Links in the branch are followed before classification (M2).
+        let (old_expanded, new_expanded) = (
+            self.expand_links_for(pid, old, false)?,
+            self.expand_links_for(pid, new, false)?,
+        );
+        let (old, new): (&Path, &Path) = (&old_expanded, &new_expanded);
         if Self::path_ends_with_dot_component(old) || Self::path_ends_with_dot_component(new) {
             return Err(FsError::InvalidArgument);
         }
@@ -12899,7 +13287,144 @@ impl FsCore {
 
     /// Create a symbolic link
     pub fn symlink(&self, pid: &PID, target: &str, linkpath: &Path) -> FsResult<()> {
+        self.create_link_node_at(pid, target, linkpath, LinkKind::Symlink)
+    }
+
+    /// Store a Windows link — symbolic link, directory symbolic link or
+    /// junction — as a link node in the caller's branch
+    /// (Windows-Sandbox-Transparency M2, `Local-Sandboxing-on-Windows.md`
+    /// § 1.2).  Nothing is materialised as a reparse point in the backstore:
+    /// the node is the link, and following it is `expand_branch_links`.
+    ///
+    /// `target` is stored as given — for a reparse buffer that is its
+    /// SubstituteName (`\??\C:\dir` or a relative path) — so that
+    /// [`Self::link_query`] can report it back unchanged.
+    ///
+    /// With `on_existing` the link is set on an object that already exists,
+    /// which is what `FSCTL_SET_REPARSE_POINT` does (`mklink /J` creates an
+    /// empty directory, then sets a mount point on it).  NTFS's rules apply:
+    /// a directory must be empty (`DirectoryNotEmpty`), a junction cannot be
+    /// set on a file (`NotADirectory`), and a link can only be replaced by
+    /// one with the same reparse tag (`InvalidArgument`).  A symbolic link
+    /// set on a directory is a directory symbolic link.
+    pub fn create_link(
+        &self,
+        pid: &PID,
+        linkpath: &Path,
+        target: &str,
+        kind: LinkKind,
+        on_existing: bool,
+    ) -> FsResult<()> {
+        // A Windows link always names something: NTFS rejects an empty
+        // SubstituteName, and `CreateSymbolicLinkW` an empty target.
+        if target.is_empty() {
+            return Err(FsError::InvalidArgument);
+        }
+        if !on_existing {
+            return self.create_link_node_at(pid, target, linkpath, kind);
+        }
+        let linkpath = self.expand_links_for(pid, linkpath, false)?;
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            match self.classify_path(branch_id, &linkpath) {
+                PathCategory::Workspace => {}
+                // A link set on a host object would be a real reparse point
+                // the kernel follows; only the branch can hold one.
+                _ => return Err(FsError::AccessDenied),
+            }
+        }
+        // An object that exists only in the lower layer becomes a node first.
+        self.ensure_overlay_copy_up(pid, &linkpath)?;
+        let (node_id, parent) = self.resolve_path(pid, &linkpath)?;
+        if parent.is_none() {
+            return Err(FsError::Busy); // the branch root cannot become a link
+        }
+        let is_directory = {
+            let nodes = self.nodes.lock().unwrap();
+            matches!(
+                nodes.get(&node_id).map(|n| &n.kind),
+                Some(NodeKind::Directory { .. })
+            )
+        };
+        if is_directory && !self.readdir_plus(pid, &linkpath)?.is_empty() {
+            return Err(FsError::DirectoryNotEmpty);
+        }
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let new_kind = match (&node.kind, kind) {
+            (NodeKind::Directory { children }, requested) => {
+                if !children.is_empty() {
+                    return Err(FsError::DirectoryNotEmpty);
+                }
+                if requested == LinkKind::Junction {
+                    LinkKind::Junction
+                } else {
+                    LinkKind::DirectorySymlink
+                }
+            }
+            (NodeKind::File { .. }, LinkKind::Junction) => return Err(FsError::NotADirectory),
+            (NodeKind::File { .. }, _) => LinkKind::Symlink,
+            (NodeKind::Symlink { kind: existing, .. }, requested) => {
+                if existing.reparse_tag() != requested.reparse_tag() {
+                    return Err(FsError::InvalidArgument);
+                }
+                *existing
+            }
+        };
+        node.kind = NodeKind::Symlink {
+            target: target.to_string(),
+            kind: new_kind,
+        };
+        node.times.ctime = Self::current_timestamp();
+        self.link_nodes_exist.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The stored target and kind of the link at `path`, which is not
+    /// followed (links in the middle of it are): what
+    /// `FSCTL_GET_REPARSE_POINT` and the reparse-point attribute report.
+    /// `InvalidArgument` when `path` exists but is not a link.
+    pub fn link_query(&self, pid: &PID, path: &Path) -> FsResult<(String, LinkKind)> {
+        let path = self.expand_links_for(pid, path, false)?;
+        match self.resolve_path(pid, &path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                match nodes.get(&node_id).map(|n| &n.kind) {
+                    Some(NodeKind::Symlink { target, kind }) => Ok((target.clone(), *kind)),
+                    Some(_) => Err(FsError::InvalidArgument),
+                    None => Err(FsError::NotFound),
+                }
+            }
+            // Not in the branch: a lower-layer object (the host workspace at
+            // the same path) unless whited out, or an out-of-workspace one.
+            Err(FsError::NotFound) if !self.is_whiteout(pid, &path) => Self::host_link_info(&path),
+            Err(FsError::PathOutsideWorkspace) => Self::host_link_info(&path),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Which `LinkKind` the lower-layer link at VFS path `lower_path` is
+    /// (see [`Self::host_link_kind`]).
+    fn lower_link_kind(&self, lower_path: &Path) -> LinkKind {
+        let Some(lower_root) = &self.config.overlay.lower_root else {
+            return LinkKind::Symlink;
+        };
+        let host = lower_root.join(lower_path.strip_prefix("/").unwrap_or(lower_path));
+        std::fs::symlink_metadata(&host)
+            .map(|m| Self::host_link_kind(&m))
+            .unwrap_or_default()
+    }
+
+    /// Create a new link node of `kind` at `linkpath`.
+    fn create_link_node_at(
+        &self,
+        pid: &PID,
+        target: &str,
+        linkpath: &Path,
+        kind: LinkKind,
+    ) -> FsResult<()> {
         Self::validate_symlink_target(target)?;
+        let linkpath = &self.expand_links_for(pid, linkpath, false)?;
 
         // Check if the link path already exists
         if self.path_exists(pid, linkpath)? {
@@ -12937,7 +13462,7 @@ impl FsCore {
         drop(nodes);
 
         // Create symlink node
-        let symlink_node_id = self.create_symlink_node(target.to_string())?;
+        let symlink_node_id = self.create_symlink_node(target.to_string(), kind)?;
 
         self.link_child_into_parent(parent_id, &link_name, symlink_node_id)?;
 
@@ -13163,6 +13688,9 @@ impl FsCore {
 
     /// Read a symbolic link
     pub fn readlink(&self, pid: &PID, path: &Path) -> FsResult<String> {
+        // Links in the branch are followed before classification (M2).
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let path: &Path = &expanded;
         // POSIX readlink demands a strict distinction between
         // "not a symlink" (EINVAL) and "no such file" (ENOENT).
         // Returning the wrong errno breaks consumers like libc
@@ -13216,7 +13744,7 @@ impl FsCore {
                 let nodes = self.nodes.lock().unwrap();
                 let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
                 match &node.kind {
-                    NodeKind::Symlink { target } => Ok(target.clone()),
+                    NodeKind::Symlink { target, .. } => Ok(target.clone()),
                     _ => Err(FsError::InvalidArgument), // Not a symlink
                 }
             }
@@ -13241,13 +13769,14 @@ impl FsCore {
     }
 
     /// Create a symlink node
-    fn create_symlink_node(&self, target: String) -> FsResult<NodeId> {
+    fn create_symlink_node(&self, target: String, kind: LinkKind) -> FsResult<NodeId> {
         let (now_sec, now_nsec) = Self::current_time_components();
         let node_id = self.allocate_node_id();
+        self.link_nodes_exist.store(true, std::sync::atomic::Ordering::Relaxed);
 
         let node = Node {
             id: node_id,
-            kind: NodeKind::Symlink { target },
+            kind: NodeKind::Symlink { target, kind },
             times: FileTimes {
                 atime: now_sec,
                 atime_nsec: now_nsec,
@@ -13455,10 +13984,12 @@ impl FsCore {
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
 
+        self.link_nodes_exist.store(true, std::sync::atomic::Ordering::Relaxed);
         let node = Node {
             id: node_id,
             kind: NodeKind::Symlink {
                 target: target_str.to_string(),
+                kind: LinkKind::Symlink,
             },
             times: FileTimes {
                 atime: now_sec,
@@ -13502,7 +14033,7 @@ impl FsCore {
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
         match &node.kind {
-            NodeKind::Symlink { target } => Ok(target.clone()),
+            NodeKind::Symlink { target, .. } => Ok(target.clone()),
             _ => Err(FsError::InvalidArgument),
         }
     }
@@ -13981,7 +14512,7 @@ impl FsCore {
                         let size = streams.get("").map(|stream| stream.size).unwrap_or(0);
                         (false, false, size)
                     }
-                    NodeKind::Symlink { target } => (false, true, target.len() as u64),
+                    NodeKind::Symlink { target, .. } => (false, true, target.len() as u64),
                 };
                 let dir_entry = DirEntry {
                     name: name.clone(),
@@ -14468,7 +14999,7 @@ mod tests {
 
         // Create a symlink using the internal API
         let target = "/target".to_string();
-        let node_id = fs.create_symlink_node(target).unwrap();
+        let node_id = fs.create_symlink_node(target, LinkKind::Symlink).unwrap();
 
         // For now, just test that we can create a symlink node
         // (The path-based symlink creation might need more work)

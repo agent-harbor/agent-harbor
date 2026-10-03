@@ -85,6 +85,11 @@ const O_CREAT: u32 = 0o100; // 64
 const O_TRUNC: u32 = 0o1000; // 512
 const O_EXCL: u32 = 0o200; // 128
 const O_APPEND: u32 = 0o2000; // 1024
+/// `O_NOFOLLOW` in the daemon's (Linux-valued) flag space —
+/// `agentharborfs_core::platform::O_NOFOLLOW` on Windows.
+const O_NOFOLLOW: u32 = 0o0400000;
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (`CreateFileW` `dwFlagsAndAttributes`).
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 // MSVCRT open flags.  These are the values used by MinGW/MSYS Git when it
 // calls msvcrt.dll's `_open` / `_wopen`; they are not the POSIX values the
@@ -571,8 +576,14 @@ unsafe fn fd_open_via_daemon(
     abs_path: &str,
     desired_access: u32,
     creation_disposition: u32,
+    flags_and_attributes: u32,
 ) -> FdOpenOutcome {
-    let posix_flags = win32_to_posix_flags(desired_access, creation_disposition);
+    let mut posix_flags = win32_to_posix_flags(desired_access, creation_disposition);
+    // `FILE_FLAG_OPEN_REPARSE_POINT`: open a link itself rather than its
+    // target (Windows-Sandbox-Transparency M2).
+    if (flags_and_attributes & FILE_FLAG_OPEN_REPARSE_POINT) != 0 {
+        posix_flags |= O_NOFOLLOW;
+    }
     let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
     match send_daemon_request(request) {
         Some(Ok(Response::FdOpenWindows(resp))) => {
@@ -594,6 +605,9 @@ unsafe fn fd_open_via_daemon(
                 super::handle_map::HandleKind::File,
                 resp.fd_id,
             );
+            if resp.reparse_tag != 0 {
+                super::handle_map::get().set_reparse_tag(handle, resp.reparse_tag);
+            }
             FdOpenOutcome::Handle(handle)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
@@ -1070,6 +1084,7 @@ stackable_hooks::hook! {
 
         match fd_open_via_daemon(
             "CreateFileW", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
+            dwFlagsAndAttributes,
         ) {
             FdOpenOutcome::Handle(h) => h,
             // Declined for this one file, and the §5.8 device map is
@@ -1133,6 +1148,7 @@ stackable_hooks::hook! {
             &abs_path,
             dwDesiredAccess,
             dwCreationDisposition,
+            dwFlagsAndAttributes,
         ) {
             FdOpenOutcome::Handle(h) => h,
             FdOpenOutcome::Declined => stackable_hooks::call_next!(
@@ -1181,8 +1197,16 @@ stackable_hooks::hook! {
             }
         };
 
+        // `CREATEFILE2_EXTENDED_PARAMETERS.dwFileFlags` (offset 8, after
+        // `dwSize` and `dwFileAttributes`) carries the `FILE_FLAG_*` bits.
+        let file_flags = if pCreateExParams.is_null() {
+            0
+        } else {
+            unsafe { *(pCreateExParams as *const u32).add(2) }
+        };
         match fd_open_via_daemon(
             "CreateFile2", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
+            file_flags,
         ) {
             FdOpenOutcome::Handle(h) => h,
             FdOpenOutcome::Declined => stackable_hooks::call_next!(
@@ -1223,21 +1247,24 @@ stackable_hooks::hook! {
 
         let raw_path = path.clone();
         let log_path = abs_path.clone();
-        let request = Request::stat(abs_path);
+        // `lstat`, not `stat`: like NTFS, `GetFileAttributesExW` describes a
+        // link itself, not its target
+        // (<https://learn.microsoft.com/windows/win32/fileio/symbolic-link-effects-on-file-systems-functions>).
+        let request = Request::lstat(abs_path.clone());
         match send_daemon_request(request) {
-            Some(Ok(Response::Stat(stat_resp))) => {
+            Some(Ok(Response::Lstat(stat_resp))) => {
                 if fInfoLevelId != 0 || lpFileInformation.is_null() {
                     log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Error(ERROR_INVALID_PARAMETER));
                     set_last_error(ERROR_INVALID_PARAMETER);
                     return 0;
                 }
 
-                let stat = &stat_resp.stat;
-                let file_attributes = if stat.st_mode & 0o170000 == 0o040000 {
-                    FILE_ATTRIBUTE_DIRECTORY
-                } else {
-                    FILE_ATTRIBUTE_NORMAL
-                };
+                let mut stat = stat_resp.stat;
+                let file_attributes = super::links::file_attributes_for(&stat, &abs_path);
+                if super::links::stat_is_link(&stat) {
+                    stat.st_size = 0; // a link has no data of its own
+                }
+                let stat = &stat;
 
                 let (ft_create_low, ft_create_high) = unix_to_filetime(stat.st_ctime, stat.st_ctime_nsec);
                 let (ft_access_low, ft_access_high) = unix_to_filetime(stat.st_atime, stat.st_atime_nsec);
@@ -1304,16 +1331,12 @@ stackable_hooks::hook! {
 
         let raw_path = path.clone();
         let log_path = abs_path.clone();
-        let request = Request::stat(abs_path);
+        // `lstat`: a link reports its own attributes, as on NTFS.
+        let request = Request::lstat(abs_path.clone());
         match send_daemon_request(request) {
-            Some(Ok(Response::Stat(stat_resp))) => {
-                let stat = &stat_resp.stat;
+            Some(Ok(Response::Lstat(stat_resp))) => {
                 log_hook_str("GetFileAttributesW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Ok);
-                if stat.st_mode & 0o170000 == 0o040000 {
-                    FILE_ATTRIBUTE_DIRECTORY
-                } else {
-                    FILE_ATTRIBUTE_NORMAL
-                }
+                super::links::file_attributes_for(&stat_resp.stat, &abs_path)
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
                 let code = daemon_error_to_win32(resp);
@@ -1829,7 +1852,6 @@ stackable_hooks::hook! {
         lpTargetFileName: *const u16,
         dwFlags: u32
     ) -> u8 => agentharborfs_CreateSymbolicLinkW {
-        let _ = dwFlags;
         let link_path = match wide_to_string(lpSymlinkFileName) {
             Some(p) => p,
             None => return stackable_hooks::call_next!(
@@ -1879,9 +1901,24 @@ stackable_hooks::hook! {
 
         let raw_combined = format!("{} -> {}", link_path, target);
         let resolved_combined = format!("{} -> {}", link_abs, target);
-        let request = Request::symlink(target, link_abs);
+        // A link node in the branch (Windows-Sandbox-Transparency M2): the
+        // kind `dwFlags` asks for, and the target as NTFS stores it (an
+        // absolute one as its `\??\` NT path), so reading it back answers as
+        // outside the sandbox.
+        const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x1;
+        let kind = if (dwFlags & SYMBOLIC_LINK_FLAG_DIRECTORY) != 0 {
+            agentharborfs_proto::messages::LINK_KIND_DIRECTORY_SYMLINK
+        } else {
+            agentharborfs_proto::messages::LINK_KIND_SYMLINK
+        };
+        let request = Request::link_create(
+            link_abs,
+            super::links::symlink_substitute_name(&target),
+            kind,
+            false,
+        );
         match send_daemon_request(request) {
-            Some(Ok(Response::Symlink(_))) => {
+            Some(Ok(Response::LinkCreate(_))) => {
                 log_hook_str("CreateSymbolicLinkW", Some(&raw_combined), Some(&resolved_combined), "Symlink", Outcome::Ok);
                 1
             }

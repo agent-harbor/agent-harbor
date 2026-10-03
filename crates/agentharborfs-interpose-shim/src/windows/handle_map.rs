@@ -194,6 +194,12 @@ pub struct FdState {
     /// `FindFirstFileW`/`FindNextFileW` caller, since `FindFirstFileW`
     /// sets `ReturnSingleEntry`.
     pub pending_dir_entries: Vec<PendingDirEntry>,
+    /// Non-zero when the handle names a **link node itself** (opened with
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`): the reparse tag the daemon reported
+    /// for it (`FdOpenWindowsResponse::reparse_tag`).  The handle's object
+    /// is an empty backstore placeholder, so the handle-query hooks use
+    /// this to report it as the link (see `super::links`).
+    pub reparse_tag: u32,
 }
 
 /// One buffered directory entry (see [`FdState::pending_dir_entries`]).
@@ -234,6 +240,8 @@ pub struct HandleEntry {
     ///     `fd_id` (zero in practice for file opens until the
     ///     daemon's `windows_fd_open` allocates one).
     pub fd_id: u64,
+    /// See [`FdState::reparse_tag`].
+    pub reparse_tag: u32,
 }
 
 /// Result of `unregister(handle)`.  Reports whether this drop was the
@@ -397,8 +405,29 @@ impl HandleMap {
                 refcount: 1,
                 pending_delete: false,
                 pending_dir_entries: Vec::new(),
+                reparse_tag: 0,
             })),
         );
+    }
+
+    /// Record that `handle` names a link node itself, which reports
+    /// `reparse_tag` (Windows-Sandbox-Transparency M2).  A no-op for an
+    /// unregistered handle; returns whether it was registered.
+    pub fn set_reparse_tag(&self, handle: HANDLE, reparse_tag: u32) -> bool {
+        let Some(fd_id) = self.lookup_fd_id(handle) else {
+            return false;
+        };
+        let Some(state_arc) = self.lookup_state(fd_id) else {
+            return false;
+        };
+        state_arc.lock().expect("FdState mutex poisoned").reparse_tag = reparse_tag;
+        true
+    }
+
+    /// The reparse tag recorded for `handle` by [`Self::set_reparse_tag`];
+    /// `0` for any handle that does not name a link itself.
+    pub fn reparse_tag(&self, handle: HANDLE) -> u32 {
+        self.lookup(handle).map(|entry| entry.reparse_tag).unwrap_or(0)
     }
 
     /// Take (and clear) the directory entries buffered for `fd_id` by a
@@ -485,6 +514,7 @@ impl HandleMap {
             original_path: state.original_path.clone(),
             kind: state.kind,
             fd_id: state.fd_id,
+            reparse_tag: state.reparse_tag,
         })
     }
 
@@ -674,6 +704,7 @@ impl HandleMap {
                     refcount: 1,
                     pending_delete,
                     pending_dir_entries: Vec::new(),
+                    reparse_tag: 0,
                 })),
             );
         }

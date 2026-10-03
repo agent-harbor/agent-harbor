@@ -875,15 +875,11 @@ same refuse-plus-resolve shape, and — per § 5.6's precedent (commit
   `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`, the code
   `kernel32!DeviceIoControl` and `mklink /J` lower to) refuse to plant a reparse
   point at an **out-of-workspace** location whose target resolves **into** the
-  workspace or a blacklisted directory (`reparse_creation_escapes`). A symbolic
-  link created inside the workspace with `CreateSymbolicLinkW` is mediated by
-  the daemon (an overlay node) and is not this vector. A reparse point set
-  inside the workspace with `FSCTL_SET_REPARSE_POINT` — a **junction** — is
-  not: measured 2026-10-03, it is passed through to NTFS on the backstore copy
-  of the directory, and writes through it reach the host target — recorded in
-  `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`,
-  to be fixed by M2/M3 of
-  [Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org).
+  workspace or a blacklisted directory (`reparse_creation_escapes`). A link
+  created **inside** the workspace — by `CreateSymbolicLinkW` or by
+  `FSCTL_SET_REPARSE_POINT` — is not this vector: it is a link node in the
+  branch and never a reparse point on the backstore (see "Links created in the
+  workspace" below).
 - **Daemon + adapter, resolve (defence in depth).** `FsCore::classify_path`
   already canonicalised a symlink target for the blacklist in interpose mode;
   it now also reclassifies a resolved target that lands in the **workspace**
@@ -919,6 +915,83 @@ end-to-end
 alias from inside the sandbox and writes / reads through it, asserting nothing
 reached the host workspace and the blacklist stayed denied; proven to fail
 against a pre-fix shim.
+
+**Links created in the workspace are link nodes in the branch (2026-10-03,
+[Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)
+M2).** § 1.2 virtualizes a symbolic link, junction or mount point created in
+the workspace as "a link stored in the branch". Until this change a junction
+was not: `mklink /J` lowers to `CreateDirectoryW` and then
+`FSCTL_SET_REPARSE_POINT` on the opened directory, the handle named the
+backstore copy, and the shim passed the control code to NTFS — so the
+backstore held a real mount point, the daemon's own `CreateFileW` on paths
+below it was followed by the kernel, and writes through it landed on the
+**host** target (a workspace directory, or a read-only passthrough one) on
+every configuration. Symbolic links were link nodes already, but could not be
+followed (`ERROR_IO_DEVICE`), refused absolute targets, and reported as plain
+entries. Now:
+
+- **Creation.** `CreateSymbolicLinkW` sends `Request::LinkCreate` with the
+  link's kind (`SYMBOLIC_LINK_FLAG_DIRECTORY`) and its target spelled as NTFS
+  stores it (an absolute target as its `\??\` NT path). The
+  `NtFsControlFile` hook routes `FSCTL_SET_REPARSE_POINT` on any workspace
+  object — identified by the handle's object name, translated back from its
+  backstore spelling — to `Request::LinkCreate` as well, turning the existing
+  (empty) directory or file node into a junction or symbolic-link node
+  (`FsCore::create_link`, with NTFS's rules: a directory must be empty, a
+  junction cannot be set on a file). The call never reaches NTFS, so nothing is
+  ever materialized as a reparse point in the backstore. Another
+  name-surrogate tag on a workspace object (one the kernel would follow) is
+  refused with `STATUS_ACCESS_DENIED`; a tag that names no other object passes
+  through. Absolute Windows targets are accepted.
+- **Resolution.** `FsCore` follows the branch's link nodes anywhere in a path
+  (`expand_branch_links`: a target replaces the path up to the link; a relative
+  one is joined to the link's directory with `..` collapsed lexically, as
+  Windows does; `\??\` / `\\?\` / `UNC` spellings become host paths; at most
+  63 links per path, the Windows limit, then a too-many-links error). It runs
+  before classification in every daemon entry point a path can cross a link through
+  (`fd_open_windows_resolve_target`, `stat`, `lstat`, `opendir`, `readlink`,
+  `mkdir`, `rmdir`, `unlink`, `rename`, link creation), so the § 5.2 class is
+  the **target's**: a workspace target is served from the branch, a
+  blacklisted one is denied, a read-only passthrough one is read from the host
+  and a write to it is denied with `ERROR_ACCESS_DENIED` — what a direct write
+  gets. It stops where the path leaves the branch; the host resolves its own
+  links there, and the existing `canonicalize` step of `classify_path` sees the
+  result.
+- **Reporting.** An open with `FILE_FLAG_OPEN_REPARSE_POINT` /
+  `FILE_OPEN_REPARSE_POINT` (sent as `O_NOFOLLOW`) of a link is served on an
+  empty placeholder of the link's type in the backstore, and the daemon returns
+  the link's reparse tag with the handle (`FdOpenWindowsResponse::reparse_tag`).
+  The shim answers `FSCTL_GET_REPARSE_POINT` on such a handle from the node
+  (`Request::LinkQuery`, in the reparse-buffer layouts of
+  <https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/>), and adds
+  `FILE_ATTRIBUTE_REPARSE_POINT` and the tag to the handle-attribute queries
+  (`NtQueryInformationFile` basic / all / network-open / attribute-tag / stat
+  classes, `GetFileInformationByHandle{,Ex}`). The path-attribute queries
+  (`GetFileAttributes{,Ex}W`, `NtQuery{,Full}AttributesFile`) now describe the
+  link itself (`lstat`), as NTFS does: `0x410` for a directory link, `0x420` for
+  a file symbolic link. `RemoveDirectoryW` removes a directory link, not its
+  target.
+
+Not yet covered: directory enumeration (`FindFirstFileW`,
+`NtQueryDirectoryFile`) still lists a link as a plain entry (the daemon's
+`DirEntry` carries no link kind), `FSCTL_DELETE_REPARSE_POINT` is not mediated
+(the placeholder answers "not a reparse point"), and a target spelled through an
+8.3 short name is compared in that spelling. Links in a writable carve-out on a
+redirected drive are M4 (the WinFsp adapter).
+
+Regression coverage: `FsCore` unit tests in
+`crates/agentharborfs-core/src/tests/windows_links.rs` (creation, mid-path and
+final-component resolution, relative and absolute targets, junction vs.
+symbolic-link rules, target classification for workspace / read-only
+passthrough / blacklisted targets, the placeholder and its reparse tag, link
+cycles), the shim's `windows/links.rs` unit tests (reparse buffers, attribute
+patching, `FSCTL_SET_REPARSE_POINT` routing), and end-to-end
+`e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host` and
+`e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
+`workspace_link_probe`), which compare every link cell with the host on the
+interpose transport (§ 5.8 map on and off) and the WinFsp transport — all
+proven to fail on the pre-M2 code.
 
 ---
 

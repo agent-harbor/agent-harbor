@@ -1,0 +1,520 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Links in the branch (Windows-Sandbox-Transparency M2).
+//!
+//! `Local-Sandboxing-on-Windows.md` § 1.2: a symbolic link, junction or
+//! mount point created in the workspace is "a link stored in the branch.
+//! Following it resolves through the session's own view, and the resolved
+//! target is classified (§ 5.2) like any other path."  These tests pin that
+//! on `FsCore` directly, through the same entry points the Windows interpose
+//! daemon calls (`fd_open_windows_resolve_target`, `create_link`,
+//! `link_query`, `stat`, `lstat`, `mkdir`, `rmdir`):
+//!
+//! * a link is a node in the branch — never a reparse point in the
+//!   backstore, which the kernel would follow to the HOST target
+//!   (measured in milestone M1, closed by M2);
+//! * it is followed anywhere in a path, relative and absolute targets
+//!   alike (also measured in M1);
+//! * what it leads to is classified: the workspace is served from the
+//!   branch, a blacklisted target is denied, a read-only passthrough target
+//!   is read from the host and never written;
+//! * opened with `O_NOFOLLOW` (`FILE_FLAG_OPEN_REPARSE_POINT`) it is the
+//!   link itself, which reports its reparse tag.
+//!
+//! The tests that need nothing Windows-specific (relative targets) run on
+//! every platform, since the interpose daemons on Linux and macOS resolve
+//! paths through the same code.
+
+use super::*;
+use crate::config::{
+    BackstoreMode, CopyUpMode, FsConfig, InterposeConfig, MaterializationMode,
+    OutsideWorkspacePolicy, OverlayConfig, PathPolicyConfig,
+};
+use crate::error::FsError;
+use crate::platform::{O_CREAT, O_NOFOLLOW, O_RDONLY, O_TRUNC, O_WRONLY};
+use crate::{LinkKind, WindowsOpenTarget};
+use std::path::{Path, PathBuf};
+
+const PID: u32 = 4242;
+
+/// A Windows-interpose-shaped session: workspace `ws` (the lower layer, with
+/// `tdir\inner.txt` = `INNER` and `tfile.txt` = `TFILE`), a HostFs backstore
+/// `bs`, an out-of-workspace read-only passthrough directory `out` (with
+/// `outside.txt`), and a blacklisted directory `secret` (with `key`).
+struct Session {
+    ws: tempfile::TempDir,
+    bs: tempfile::TempDir,
+    out: tempfile::TempDir,
+    secret: tempfile::TempDir,
+    core: FsCore,
+    pid: PID,
+}
+
+impl Session {
+    fn new() -> Self {
+        let ws = tempfile::tempdir().expect("workspace");
+        let bs = tempfile::tempdir().expect("backstore");
+        let out = tempfile::tempdir().expect("outside");
+        let secret = tempfile::tempdir().expect("secret");
+        std::fs::create_dir_all(ws.path().join("tdir")).unwrap();
+        std::fs::write(ws.path().join("tdir").join("inner.txt"), "INNER").unwrap();
+        std::fs::write(ws.path().join("tfile.txt"), "TFILE").unwrap();
+        std::fs::write(out.path().join("outside.txt"), "OUTSIDE").unwrap();
+        std::fs::write(secret.path().join("key"), "SECRET").unwrap();
+        let core = FsCore::new(FsConfig {
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+                safety_net_subst: true,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(ws.path().to_path_buf()),
+                copyup_mode: CopyUpMode::Lazy,
+                visible_subdir: None,
+                materialization: MaterializationMode::Lazy,
+                require_reflink: false,
+                path_policy: PathPolicyConfig {
+                    workspace_roots: vec![ws.path().to_path_buf()],
+                    writable_carveouts: vec![],
+                    overlay_paths: vec![],
+                    blacklisted_paths: vec![secret.path().to_path_buf()],
+                    default_outside_policy: OutsideWorkspacePolicy::ReadOnly,
+                },
+            },
+            backstore: BackstoreMode::HostFs {
+                root: bs.path().to_path_buf(),
+                prefer_native_snapshots: false,
+            },
+            // As the interpose daemon configures it: case-insensitive on
+            // Windows, sensitive elsewhere.
+            case_sensitivity: crate::config::default_case_sensitivity_for_host(),
+            ..Default::default()
+        })
+        .expect("create FsCore");
+        let pid = core.register_process(PID, 0, 0, 0);
+        Session {
+            ws,
+            bs,
+            out,
+            secret,
+            core,
+            pid,
+        }
+    }
+
+    fn ws(&self, rel: &str) -> PathBuf {
+        self.ws.path().join(rel)
+    }
+
+    fn bs(&self, rel: &str) -> PathBuf {
+        self.bs.path().join(rel)
+    }
+
+    fn open(&self, path: &Path, flags: u32) -> Result<WindowsOpenTarget, FsError> {
+        self.core.fd_open_windows_resolve_target(PID, path, flags)
+    }
+
+    /// Open `path` for reading and return the content of the object served.
+    fn read(&self, path: &Path) -> Result<String, FsError> {
+        let target = self.open(path, O_RDONLY)?;
+        Ok(std::fs::read_to_string(&target.path).expect("read the served object"))
+    }
+
+    /// Create (truncate) `path` for writing; return where the bytes land.
+    fn create(&self, path: &Path) -> Result<PathBuf, FsError> {
+        Ok(self.open(path, O_WRONLY | O_CREAT | O_TRUNC)?.path)
+    }
+
+    /// Is the backstore entry at `rel` a reparse point (or symlink)?  It must
+    /// never be: the kernel would follow it.
+    fn backstore_has_link_at(&self, rel: &str) -> bool {
+        std::fs::symlink_metadata(self.bs(rel))
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
+// ── Relative targets: every platform ───────────────────────────────────────
+
+#[test]
+fn a_relative_directory_symlink_is_followed_in_the_middle_of_a_path() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tdir", &s.ws("l_symdir")).expect("create link");
+
+    assert_eq!(
+        s.read(&s.ws("l_symdir").join("inner.txt")).unwrap(),
+        "INNER"
+    );
+    let stat = s.core.stat(&s.pid, &s.ws("l_symdir").join("inner.txt")).expect("stat");
+    assert_eq!(stat.st_size, 5);
+}
+
+#[test]
+fn a_write_through_a_directory_symlink_lands_in_the_branch_copy_of_its_target() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tdir", &s.ws("l_symdir")).expect("create link");
+
+    let landed = s.create(&s.ws("l_symdir").join("new.txt")).expect("create through link");
+    assert_eq!(landed, s.bs("tdir").join("new.txt"));
+    assert!(
+        !s.ws("tdir").join("new.txt").exists(),
+        "the write must stay in the branch, not reach the host workspace"
+    );
+    // The branch sees the file under the target's own name.
+    assert!(s.core.stat(&s.pid, &s.ws("tdir").join("new.txt")).is_ok());
+}
+
+#[test]
+fn a_file_symlink_is_followed_at_the_final_component() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tfile.txt", &s.ws("l_symfile")).expect("create link");
+
+    assert_eq!(s.read(&s.ws("l_symfile")).unwrap(), "TFILE");
+    // `..` in a relative target resolves against the link's directory.
+    s.core.mkdir(&s.pid, &s.ws("sub"), 0o755).expect("mkdir");
+    s.core
+        .symlink(&s.pid, "../tfile.txt", &s.ws("sub").join("up"))
+        .expect("create link");
+    assert_eq!(s.read(&s.ws("sub").join("up")).unwrap(), "TFILE");
+}
+
+#[test]
+fn stat_follows_a_link_and_lstat_reports_it() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tdir", &s.ws("l_symdir")).expect("create link");
+
+    let followed = s.core.stat(&s.pid, &s.ws("l_symdir")).expect("stat");
+    assert_eq!(
+        followed.st_mode & crate::platform::S_IFMT,
+        crate::platform::S_IFDIR
+    );
+    let link = s.core.lstat(&s.pid, &s.ws("l_symdir")).expect("lstat");
+    assert_eq!(
+        link.st_mode & crate::platform::S_IFMT,
+        crate::platform::S_IFLNK
+    );
+}
+
+#[test]
+fn mkdir_through_a_link_creates_the_directory_in_its_target() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tdir", &s.ws("l_symdir")).expect("create link");
+
+    s.core
+        .mkdir(&s.pid, &s.ws("l_symdir").join("made"), 0o755)
+        .expect("mkdir through link");
+    let made = s.core.stat(&s.pid, &s.ws("tdir").join("made")).expect("stat target");
+    assert_eq!(
+        made.st_mode & crate::platform::S_IFMT,
+        crate::platform::S_IFDIR
+    );
+}
+
+#[test]
+fn a_link_cycle_ends_in_too_many_symlinks() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "b", &s.ws("a")).unwrap();
+    s.core.symlink(&s.pid, "a", &s.ws("b")).unwrap();
+
+    match s.open(&s.ws("a").join("x"), O_RDONLY) {
+        Err(FsError::TooManySymlinks) => {}
+        other => panic!("expected TooManySymlinks for a link cycle, got {other:?}"),
+    }
+}
+
+#[test]
+fn opening_a_link_itself_serves_a_placeholder_that_is_not_a_reparse_point() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tfile.txt", &s.ws("l_symfile")).expect("create link");
+
+    let target = s.open(&s.ws("l_symfile"), O_RDONLY | O_NOFOLLOW).expect("open the link");
+    assert_eq!(target.path, s.bs("l_symfile"));
+    assert_eq!(
+        target.reparse_tag,
+        agentharborfs_proto::messages::IO_REPARSE_TAG_SYMLINK
+    );
+    let meta = std::fs::symlink_metadata(&target.path).expect("placeholder exists");
+    assert!(
+        meta.is_file() && meta.len() == 0,
+        "an empty placeholder file"
+    );
+    assert!(!s.backstore_has_link_at("l_symfile"));
+
+    // Following it is an ordinary open with no reparse tag.
+    let followed = s.open(&s.ws("l_symfile"), O_RDONLY).expect("open through the link");
+    assert_eq!(followed.reparse_tag, 0);
+    assert_eq!(followed.path, s.bs("tfile.txt"));
+}
+
+// ── Windows link objects ─────────────────────────────────────────────────
+
+#[test]
+fn a_junction_is_a_link_node_and_never_a_reparse_point_in_the_backstore() {
+    let s = Session::new();
+    // `mklink /J`: an empty directory, then a mount point on it.
+    s.core.mkdir(&s.pid, &s.ws("l_junc"), 0o755).expect("mkdir");
+    // The directory is opened (materialising its backstore copy) before the
+    // reparse point is set, exactly as `mklink /J` does.
+    s.open(&s.ws("l_junc"), O_WRONLY).expect("open the directory");
+    let target = format!(r"\??\{}", s.ws("tdir").display());
+    s.core
+        .create_link(&s.pid, &s.ws("l_junc"), &target, LinkKind::Junction, true)
+        .expect("set the mount point");
+
+    assert_eq!(
+        s.core.link_query(&s.pid, &s.ws("l_junc")).expect("query"),
+        (target.clone(), LinkKind::Junction)
+    );
+    assert!(
+        !s.backstore_has_link_at("l_junc"),
+        "never a reparse point in the backstore"
+    );
+
+    // Through it: reads see the target, writes land in the branch copy.
+    assert_eq!(s.read(&s.ws("l_junc").join("inner.txt")).unwrap(), "INNER");
+    let landed = s.create(&s.ws("l_junc").join("via.txt")).expect("write through junction");
+    assert_eq!(landed, s.bs("tdir").join("via.txt"));
+    assert!(
+        !s.ws("tdir").join("via.txt").exists(),
+        "the host workspace is untouched"
+    );
+
+    // The link itself is a directory-shaped placeholder with the mount-point tag.
+    let link = s.open(&s.ws("l_junc"), O_RDONLY | O_NOFOLLOW).expect("open the junction");
+    assert_eq!(
+        link.reparse_tag,
+        agentharborfs_proto::messages::IO_REPARSE_TAG_MOUNT_POINT
+    );
+    assert!(link.path.is_dir());
+}
+
+#[test]
+fn a_reparse_point_follows_ntfs_rules_on_the_object_it_is_set_on() {
+    let s = Session::new();
+    let target = format!(r"\??\{}", s.ws("tdir").display());
+
+    // A directory must be empty.
+    s.core.mkdir(&s.pid, &s.ws("full"), 0o755).unwrap();
+    s.create(&s.ws("full").join("child.txt")).unwrap();
+    match s.core.create_link(&s.pid, &s.ws("full"), &target, LinkKind::Junction, true) {
+        Err(FsError::DirectoryNotEmpty) => {}
+        other => panic!("expected DirectoryNotEmpty, got {other:?}"),
+    }
+    // A junction cannot be set on a file.
+    match s.core.create_link(
+        &s.pid,
+        &s.ws("tfile.txt"),
+        &target,
+        LinkKind::Junction,
+        true,
+    ) {
+        Err(FsError::NotADirectory) => {}
+        other => panic!("expected NotADirectory, got {other:?}"),
+    }
+    // A symbolic link set on a directory is a directory symbolic link.
+    s.core.mkdir(&s.pid, &s.ws("empty"), 0o755).unwrap();
+    s.core
+        .create_link(&s.pid, &s.ws("empty"), "tdir", LinkKind::Symlink, true)
+        .expect("symlink on an empty directory");
+    assert_eq!(
+        s.core.link_query(&s.pid, &s.ws("empty")).unwrap().1,
+        LinkKind::DirectorySymlink
+    );
+    // Not a link: InvalidArgument (what `FSCTL_GET_REPARSE_POINT` reports
+    // as "not a reparse point").
+    match s.core.link_query(&s.pid, &s.ws("tdir")) {
+        Err(FsError::InvalidArgument) => {}
+        other => panic!("expected InvalidArgument for a plain directory, got {other:?}"),
+    }
+}
+
+#[test]
+fn absolute_windows_targets_are_accepted_and_followed() {
+    let s = Session::new();
+    let abs = s.ws("tdir").display().to_string();
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_abs"),
+            &abs,
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .expect("an absolute target is accepted");
+    assert_eq!(s.read(&s.ws("l_abs").join("inner.txt")).unwrap(), "INNER");
+
+    // The NT spelling `CreateSymbolicLinkW` stores, and the POSIX-API route.
+    let nt = format!(r"\??\{abs}");
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_nt"),
+            &nt,
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        s.create(&s.ws("l_nt").join("w.txt")).unwrap(),
+        s.bs("tdir").join("w.txt")
+    );
+    s.core
+        .symlink(&s.pid, &abs, &s.ws("l_posix"))
+        .expect("symlink(2) with a drive path");
+    assert_eq!(s.read(&s.ws("l_posix").join("inner.txt")).unwrap(), "INNER");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_target_spelled_in_another_case_still_reaches_the_workspace() {
+    let s = Session::new();
+    // NTFS compares names without case: `c:\USERS\…\TDIR` is the workspace's
+    // `tdir`, and the write must land in the branch, not on the host.
+    let shouted = s.ws("tdir").display().to_string().to_uppercase();
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_case"),
+            &shouted,
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+    // The backstore is NTFS too, so the served path may keep the link's
+    // spelling of the remaining components: compare without case.
+    let landed = s.create(&s.ws("l_case").join("w.txt")).unwrap();
+    assert_eq!(
+        landed.display().to_string().to_lowercase(),
+        s.bs("tdir").join("w.txt").display().to_string().to_lowercase()
+    );
+    assert!(!s.ws("tdir").join("w.txt").exists());
+    assert!(s.bs("tdir").join("w.txt").exists());
+}
+
+#[test]
+fn a_link_out_of_the_workspace_is_classified_by_its_target() {
+    let s = Session::new();
+    let target = format!(r"\??\{}", s.out.path().display());
+    s.core.mkdir(&s.pid, &s.ws("l_out"), 0o755).unwrap();
+    s.core
+        .create_link(&s.pid, &s.ws("l_out"), &target, LinkKind::Junction, true)
+        .unwrap();
+
+    // Read-only passthrough: read from the host...
+    let read = s.open(&s.ws("l_out").join("outside.txt"), O_RDONLY).unwrap();
+    assert_eq!(read.path, s.out.path().join("outside.txt"));
+    // ...never written, with the error a direct write to it gets.
+    match s.create(&s.ws("l_out").join("via.txt")) {
+        Err(FsError::AccessDenied) => {}
+        other => {
+            panic!("a write through a link to a read-only directory must be denied, got {other:?}")
+        }
+    }
+    assert!(!s.out.path().join("via.txt").exists());
+}
+
+#[test]
+fn a_link_into_the_blacklist_stays_denied() {
+    let s = Session::new();
+    let abs = s.secret.path().display().to_string();
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_secret"),
+            &abs,
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+
+    match s.open(&s.ws("l_secret").join("key"), O_RDONLY) {
+        Err(FsError::AccessDenied) => {}
+        other => panic!("a blacklisted target must stay denied through a link, got {other:?}"),
+    }
+    match s.core.stat(&s.pid, &s.ws("l_secret").join("key")) {
+        Err(FsError::AccessDenied) => {}
+        other => panic!("stat through a link into the blacklist must be denied, got {other:?}"),
+    }
+}
+
+#[test]
+fn rmdir_removes_a_directory_link_and_not_its_target() {
+    let s = Session::new();
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_dir"),
+            "tdir",
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+
+    s.core
+        .rmdir(&s.pid, &s.ws("l_dir"))
+        .expect("RemoveDirectoryW on a directory link");
+    assert!(matches!(
+        s.core.lstat(&s.pid, &s.ws("l_dir")),
+        Err(FsError::NotFound)
+    ));
+    assert_eq!(s.read(&s.ws("tdir").join("inner.txt")).unwrap(), "INNER");
+}
+
+#[test]
+fn an_empty_target_is_refused_for_a_windows_link() {
+    let s = Session::new();
+    match s.core.create_link(&s.pid, &s.ws("l_empty"), "", LinkKind::Symlink, false) {
+        Err(FsError::InvalidArgument) => {}
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+// ── The target spelling rules ────────────────────────────────────────────
+
+#[cfg(windows)]
+#[test]
+fn reparse_target_spellings_become_host_paths() {
+    assert_eq!(
+        FsCore::link_target_host_spelling(r"\??\C:\ws\tdir"),
+        r"C:\ws\tdir"
+    );
+    assert_eq!(
+        FsCore::link_target_host_spelling(r"\\?\C:\ws\tdir"),
+        r"C:\ws\tdir"
+    );
+    assert_eq!(
+        FsCore::link_target_host_spelling(r"\??\UNC\srv\share\d"),
+        r"\\srv\share\d"
+    );
+    assert_eq!(
+        FsCore::link_target_host_spelling(r"\??\unc\srv\share"),
+        r"\\srv\share"
+    );
+    assert_eq!(
+        FsCore::link_target_host_spelling(r"\??\Volume{0000}\d"),
+        r"\\?\Volume{0000}\d"
+    );
+    assert_eq!(FsCore::link_target_host_spelling("a/b"), r"a\b");
+
+    let link = Path::new(r"C:\ws\sub\link");
+    assert_eq!(
+        FsCore::link_target_path(link, "tdir"),
+        PathBuf::from(r"C:\ws\sub\tdir")
+    );
+    assert_eq!(
+        FsCore::link_target_path(link, r"..\x"),
+        PathBuf::from(r"C:\ws\x")
+    );
+    assert_eq!(
+        FsCore::link_target_path(link, r"\top"),
+        PathBuf::from(r"C:\top")
+    );
+    assert_eq!(
+        FsCore::link_target_path(link, r"\??\D:\d"),
+        PathBuf::from(r"D:\d")
+    );
+}

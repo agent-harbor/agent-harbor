@@ -192,6 +192,11 @@ const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o1000;
 const O_EXCL: u32 = 0o200;
+/// `O_NOFOLLOW` in the daemon's (Linux-valued) flag space.
+const O_NOFOLLOW: u32 = 0o0400000;
+/// `FILE_OPEN_REPARSE_POINT` (`NtCreateFile` `CreateOptions`): open a link
+/// itself, not its target.
+const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Milestone M4 (spec §5.2 row 3, `ReadOnlyPassthrough`): `DesiredAccess`
 /// bits that imply the caller wants to MUTATE the target — data, EA,
@@ -766,7 +771,16 @@ pub(crate) fn nt_to_posix_flags(
         0
     };
 
-    access | creation | directory_flag
+    // FILE_OPEN_REPARSE_POINT: the caller opens a link itself (Windows-
+    // Sandbox-Transparency M2) — the daemon then serves the link node's
+    // placeholder and reports its reparse tag.
+    let nofollow = if (create_options & FILE_OPEN_REPARSE_POINT) != 0 {
+        O_NOFOLLOW
+    } else {
+        0
+    };
+
+    access | creation | directory_flag | nofollow
 }
 
 /// Convert POSIX seconds+nsec → Windows FILETIME (100ns intervals since
@@ -891,6 +905,9 @@ unsafe fn nt_fd_open_via_daemon(
                 kind,
                 resp.fd_id,
             );
+            if resp.reparse_tag != 0 {
+                super::handle_map::get().set_reparse_tag(handle, resp.reparse_tag);
+            }
             // FILE_OPENED / FILE_CREATED / FILE_OVERWRITTEN are signalled
             // via `IoStatusBlock.Information`. We don't currently know
             // from the daemon which one happened, so we report FILE_OPENED
@@ -1337,9 +1354,11 @@ unsafe fn nt_query_attrs_via_daemon(
     raw_path: &str,
     abs_path: &str,
 ) -> (NTSTATUS, Option<agentharborfs_proto::messages::StatData>) {
-    let request = Request::stat(abs_path.to_string());
+    // `lstat`: like NTFS, the attribute queries describe a link itself, not
+    // its target (Windows-Sandbox-Transparency M2).
+    let request = Request::lstat(abs_path.to_string());
     match send_daemon_request(request) {
-        Some(Ok(Response::Stat(stat_resp))) => {
+        Some(Ok(Response::Lstat(stat_resp))) => {
             log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Ok);
             (STATUS_SUCCESS, Some(stat_resp.stat))
         }
@@ -1381,16 +1400,13 @@ unsafe fn nt_query_attrs_via_daemon(
 fn fill_basic_info(
     out: &mut FILE_BASIC_INFORMATION,
     stat: &agentharborfs_proto::messages::StatData,
+    file_attributes: u32,
 ) {
     out.CreationTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
     out.LastAccessTime = unix_to_filetime_64(stat.st_atime, stat.st_atime_nsec);
     out.LastWriteTime = unix_to_filetime_64(stat.st_mtime, stat.st_mtime_nsec);
     out.ChangeTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
-    out.FileAttributes = if stat.st_mode & 0o170000 == 0o040000 {
-        FILE_ATTRIBUTE_DIRECTORY
-    } else {
-        FILE_ATTRIBUTE_NORMAL
-    };
+    out.FileAttributes = file_attributes;
 }
 
 stackable_hooks::hook! {
@@ -1439,7 +1455,8 @@ stackable_hooks::hook! {
 
         let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryAttributesFile", &raw_path, &abs_path);
         if let Some(stat) = maybe_stat {
-            unsafe { fill_basic_info(&mut *FileInformation, &stat); }
+            let file_attributes = super::links::file_attributes_for(&stat, &abs_path);
+            unsafe { fill_basic_info(&mut *FileInformation, &stat, file_attributes); }
             STATUS_SUCCESS
         } else {
             status
@@ -1490,7 +1507,11 @@ stackable_hooks::hook! {
         }
 
         let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryFullAttributesFile", &raw_path, &abs_path);
-        if let Some(stat) = maybe_stat {
+        if let Some(mut stat) = maybe_stat {
+            let file_attributes = super::links::file_attributes_for(&stat, &abs_path);
+            if super::links::stat_is_link(&stat) {
+                stat.st_size = 0; // a link has no data of its own
+            }
             unsafe {
                 let out = &mut *FileInformation;
                 out.CreationTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
@@ -1504,11 +1525,7 @@ stackable_hooks::hook! {
                 let blksize = if stat.st_blksize == 0 { 4096 } else { stat.st_blksize as u64 };
                 let blocks_needed = stat.st_size.div_ceil(blksize);
                 out.AllocationSize = (blocks_needed * blksize) as i64;
-                out.FileAttributes = if stat.st_mode & 0o170000 == 0o040000 {
-                    FILE_ATTRIBUTE_DIRECTORY
-                } else {
-                    FILE_ATTRIBUTE_NORMAL
-                };
+                out.FileAttributes = file_attributes;
             }
             STATUS_SUCCESS
         } else {
@@ -1895,6 +1912,21 @@ stackable_hooks::hook! {
         let status = stackable_hooks::call_next!(
             FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
         );
+        // A handle on a link itself names the link's empty placeholder in the
+        // backstore; report it as the link (Windows-Sandbox-Transparency M2).
+        if was_daemon_handle && status >= 0 && !FileInformation.is_null() {
+            let reparse_tag = super::handle_map::get().reparse_tag(FileHandle);
+            if reparse_tag != 0 {
+                let reply = unsafe {
+                    std::slice::from_raw_parts_mut(FileInformation as *mut u8, Length as usize)
+                };
+                super::links::patch_query_information_reply(
+                    FileInformationClass,
+                    reply,
+                    reparse_tag,
+                );
+            }
+        }
         // A daemon handle IS a backstore object, so the name classes would
         // answer with the backstore's name (`GetFileInformationByHandleEx`
         // `FileNameInfo` / `FileNormalizedNameInfo` land here too). Rewrite
@@ -2953,6 +2985,152 @@ stackable_hooks::hook! {
 /// reparse point (junction, mount point or symlink) onto an open handle.
 /// (`CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 41, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)`.)
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+/// `FSCTL_GET_REPARSE_POINT` (`CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42,
+/// METHOD_BUFFERED, FILE_ANY_ACCESS)`) — reads a handle's reparse point.
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+/// The 8-byte `REPARSE_DATA_BUFFER` header (tag, data length, reserved): the
+/// least `FSCTL_GET_REPARSE_POINT` output buffer that is not
+/// `STATUS_BUFFER_TOO_SMALL`.
+const REPARSE_DATA_BUFFER_HEADER_SIZE: u32 = 8;
+const STATUS_NOT_A_REPARSE_POINT: NTSTATUS = 0xC000_0275_u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC000_0023_u32 as i32;
+
+/// The workspace path of the object an open handle names, if it is one:
+/// the handle's object name translated back from its backstore spelling
+/// (`workspace_absolute` does that for every spelling), or the path the
+/// shim registered it under.  The object name comes first because it is
+/// what the handle actually opened — after the daemon followed any links
+/// on the way, which the registered (requested) path does not reflect.
+fn handle_workspace_path(handle: HANDLE) -> Option<String> {
+    query_handle_nt_name(handle)
+        .and_then(|name| super::workspace_absolute(&name))
+        .or_else(|| {
+            super::handle_map::get()
+                .lookup(handle)
+                .map(|entry| entry.original_path.to_string_lossy().into_owned())
+        })
+}
+
+/// `FSCTL_SET_REPARSE_POINT` on a workspace object
+/// (Windows-Sandbox-Transparency M2): a junction or symbolic link becomes a
+/// link node in the branch (`Request::LinkCreate`), and the call never
+/// reaches NTFS — a reparse point on the backstore copy would be followed
+/// by the kernel to the HOST target (measured in milestone M1; see the M2
+/// notes of `Windows-Sandbox-Transparency.milestones.org`).
+/// Another name-surrogate tag is refused for the same reason.  `None` when
+/// the call is not for this path (not a workspace object, a malformed
+/// buffer, or a tag that redirects nothing).
+unsafe fn set_reparse_point_in_branch(
+    handle: HANDLE,
+    iosb: *mut IO_STATUS_BLOCK,
+    buf: &[u8],
+) -> Option<NTSTATUS> {
+    use super::links::{SetReparseRoute, route_set_reparse};
+    let link_path = handle_workspace_path(handle)?;
+    // Only a workspace object becomes a link node (the registered path is
+    // workspace-absolute already; the object name may not be).
+    super::workspace_absolute(&link_path)?;
+    let tag = super::links::reparse_tag_of(buf)?;
+    let kind = match route_set_reparse(tag) {
+        SetReparseRoute::LinkNode(kind) => kind,
+        SetReparseRoute::PassThrough => return None,
+        SetReparseRoute::Refuse => {
+            log_hook_str(
+                "NtFsControlFile",
+                Some(&link_path),
+                None,
+                "refused-unsupported-name-surrogate",
+                Outcome::Error(STATUS_ACCESS_DENIED as u32),
+            );
+            write_iosb(iosb, STATUS_ACCESS_DENIED, 0);
+            return Some(STATUS_ACCESS_DENIED);
+        }
+    };
+    let Some(target) = super::reparse_substitute_name(buf) else {
+        write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
+        return Some(STATUS_INVALID_PARAMETER);
+    };
+    let status = match send_daemon_request(Request::link_create(
+        link_path.clone(),
+        target.clone(),
+        kind,
+        true,
+    )) {
+        Some(Ok(Response::LinkCreate(_))) => STATUS_SUCCESS,
+        Some(Ok(ref resp @ Response::Error(_))) => daemon_error_to_ntstatus(resp),
+        Some(Ok(_)) => STATUS_UNSUCCESSFUL,
+        Some(Err(_)) | None => STATUS_DAEMON_UNREACHABLE,
+    };
+    let outcome = if status >= 0 {
+        Outcome::Ok
+    } else {
+        Outcome::Error(status as u32)
+    };
+    log_hook_str(
+        "NtFsControlFile",
+        Some(&link_path),
+        Some(&target),
+        "LinkCreate",
+        outcome,
+    );
+    write_iosb(iosb, status, 0);
+    Some(status)
+}
+
+/// `FSCTL_GET_REPARSE_POINT` on a handle that names a link node itself:
+/// the reparse buffer NTFS would return for that link, built from the node
+/// (`Request::LinkQuery`).  `None` for any other handle — its object is a
+/// real one (a placeholder is never a reparse point; a host object answers
+/// for itself), so the file system answers.
+unsafe fn get_reparse_point_from_branch(
+    handle: HANDLE,
+    iosb: *mut IO_STATUS_BLOCK,
+    out: *mut core::ffi::c_void,
+    out_len: u32,
+) -> Option<NTSTATUS> {
+    if super::handle_map::get().reparse_tag(handle) == 0 {
+        return None;
+    }
+    let link_path = handle_workspace_path(handle)?;
+    let (status, written) = match super::links::query_link(&link_path) {
+        super::links::LinkAnswer::Link { target, kind } => {
+            match super::links::reparse_data_buffer(kind, &target) {
+                Some(_) if out.is_null() || out_len < REPARSE_DATA_BUFFER_HEADER_SIZE => {
+                    (STATUS_BUFFER_TOO_SMALL, 0)
+                }
+                Some(buffer) => {
+                    let n = buffer.len().min(out_len as usize);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buffer.as_ptr(), out as *mut u8, n);
+                    }
+                    if n < buffer.len() {
+                        (STATUS_BUFFER_OVERFLOW, n)
+                    } else {
+                        (STATUS_SUCCESS, n)
+                    }
+                }
+                None => (STATUS_NOT_A_REPARSE_POINT, 0),
+            }
+        }
+        super::links::LinkAnswer::NotALink => (STATUS_NOT_A_REPARSE_POINT, 0),
+        super::links::LinkAnswer::Error(errno) => (posix_errno_to_ntstatus(errno), 0),
+        super::links::LinkAnswer::Unreachable => (STATUS_DAEMON_UNREACHABLE, 0),
+    };
+    let outcome = if status >= 0 {
+        Outcome::Ok
+    } else {
+        Outcome::Error(status as u32)
+    };
+    log_hook_str(
+        "NtFsControlFile",
+        Some(&link_path),
+        None,
+        "LinkQuery",
+        outcome,
+    );
+    write_iosb(iosb, status, written);
+    Some(status)
+}
 
 stackable_hooks::hook! {
     unsafe fn NtCreateSymbolicLinkObject(
@@ -2995,6 +3173,14 @@ stackable_hooks::hook! {
         OutputBuffer: *mut core::ffi::c_void,
         OutputBufferLength: u32
     ) -> NTSTATUS => agentharborfs_NtFsControlFile {
+        // Reading a link created in the workspace: answered from its node.
+        if FsControlCode == FSCTL_GET_REPARSE_POINT {
+            if let Some(status) = unsafe {
+                get_reparse_point_from_branch(FileHandle, IoStatusBlock, OutputBuffer, OutputBufferLength)
+            } {
+                return status;
+            }
+        }
         // Only inspect a reparse-point write; everything else passes through.
         if FsControlCode == FSCTL_SET_REPARSE_POINT
             && !InputBuffer.is_null()
@@ -3003,6 +3189,11 @@ stackable_hooks::hook! {
             let buf = unsafe {
                 std::slice::from_raw_parts(InputBuffer as *const u8, InputBufferLength as usize)
             };
+            // In the workspace: a link node in the branch, never a reparse
+            // point in the backstore (Windows-Sandbox-Transparency M2).
+            if let Some(status) = unsafe { set_reparse_point_in_branch(FileHandle, IoStatusBlock, buf) } {
+                return status;
+            }
             if let Some(target) = super::reparse_substitute_name(buf) {
                 // The link object is the file the handle already names.
                 if let Some(link_nt_name) = query_handle_nt_name(FileHandle) {

@@ -68,11 +68,14 @@ by `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`:
 
 ```sh
 just test-rust-package-focused ah-cli --test sandbox_workspace_agentharborfs_windows \
-  --no-capture --run-ignored only e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host
+  --no-capture --run-ignored only e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host
 ```
 
-lists `CARVE_SYMDIR_CREATE` / `CARVE_JUNC_CREATE` among the cells that differ
-from the host for `interpose/net-on` and `winfsp`.
+lists the `CARVE_*` cells that differ from the host for `interpose/net-on`
+and `winfsp` (re-measured for M2 on 2026-10-03: `CARVE_SYMDIR_CREATE` now
+succeeds there, but the link it leaves answers `ERR:5` to
+`GetFileAttributesW` and `FSCTL_GET_REPARSE_POINT`; `CARVE_JUNC_CREATE` still
+fails `ERR:set-reparse:1`).
 `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1` pins
 them (`LINK_PROBE_CARVEOUT_KNOWN_TODAY`) and passes. (On 7c7bae3b4 `ah-cli`
 needed `--no-default-features --features btrfs,embeddings` to compile on
@@ -96,4 +99,6 @@ adapter itself creates.
 - `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2, § 2.1, § 5.8,
   § 5.11; `specs/AgentHarborFS/AgentHarborFS-WinFsp-Adapter.md`.
 - `2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md`,
-  `2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`.
+  `2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`
+  — both closed by M2 (links in the workspace are `FsCore` link nodes); see
+  the milestone's M2 notes.

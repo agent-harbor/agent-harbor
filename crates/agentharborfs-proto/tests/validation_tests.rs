@@ -151,12 +151,15 @@ fn test_fd_open_windows_response_wire_format() {
         Response::fd_open_windows_with_fd_id(0x0000_0000_DEAD_BEEFu64, 0x1122_3344_5566_7788u64);
     let bytes = response.as_ssz_bytes();
 
-    // Structural assertions: 1 selector byte + 8 bytes (handle) + 8 bytes (fd_id).
-    let payload_len = std::mem::size_of::<u64>() * 2;
+    // Structural assertions: 1 selector byte + 8 bytes (handle) + 8 bytes
+    // (fd_id) + 4 bytes (reparse_tag, appended by Windows-Sandbox-
+    // Transparency M2).
+    let payload_len = std::mem::size_of::<u64>() * 2 + std::mem::size_of::<u32>();
     assert_eq!(
         bytes.len(),
         1 + payload_len,
-        "FdOpenWindows wire format should be 1 selector byte + 16 payload bytes (handle u64 + fd_id u64)"
+        "FdOpenWindows wire format should be 1 selector byte + 20 payload bytes \
+         (handle u64 + fd_id u64 + reparse_tag u32)"
     );
 
     // Pin the byte layout: handle is the first 8 bytes (little-endian),
@@ -179,15 +182,74 @@ fn test_fd_open_windows_response_wire_format() {
         "fd_id payload should be the second 8 little-endian bytes after the selector"
     );
 
+    assert_eq!(
+        &bytes[17..21],
+        &[0u8; 4],
+        "no reparse tag for an ordinary open"
+    );
+
     let decoded = Response::from_ssz_bytes(&bytes)
         .expect("Response::FdOpenWindows should round-trip via SSZ");
     match decoded {
         Response::FdOpenWindows(r) => {
             assert_eq!(r.handle, 0x0000_0000_DEAD_BEEFu64);
             assert_eq!(r.fd_id, 0x1122_3344_5566_7788u64);
+            assert_eq!(r.reparse_tag, 0);
         }
         other => panic!("expected FdOpenWindows, got {:?}", other),
     }
+}
+
+/// Windows-Sandbox-Transparency M2: an open of a link itself carries the
+/// link's reparse tag AFTER `handle` and `fd_id`, whose bytes stay where
+/// they were.
+#[test]
+fn test_fd_open_windows_response_carries_a_link_reparse_tag() {
+    use agentharborfs_proto::messages::IO_REPARSE_TAG_MOUNT_POINT;
+    let response = Response::fd_open_windows_link(7, 9, IO_REPARSE_TAG_MOUNT_POINT);
+    let bytes = response.as_ssz_bytes();
+    assert_eq!(bytes.len(), 1 + 20);
+    assert_eq!(u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 7);
+    assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 9);
+    assert_eq!(
+        u32::from_le_bytes(bytes[17..21].try_into().unwrap()),
+        IO_REPARSE_TAG_MOUNT_POINT
+    );
+    match Response::from_ssz_bytes(&bytes).expect("round-trip") {
+        Response::FdOpenWindows(r) => assert_eq!(r.reparse_tag, IO_REPARSE_TAG_MOUNT_POINT),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+/// Windows-Sandbox-Transparency M2: the link verbs round-trip and validate.
+#[test]
+fn test_link_create_and_query_round_trip() {
+    use agentharborfs_proto::messages::{LINK_KIND_JUNCTION, reparse_tag_for_link_kind};
+    let request = Request::link_create(
+        r"C:\ws\l".to_string(),
+        r"\??\C:\ws\tdir".to_string(),
+        LINK_KIND_JUNCTION,
+        true,
+    );
+    validate_request(&request).expect("LinkCreate validates");
+    let decoded = Request::from_ssz_bytes(&request.as_ssz_bytes()).expect("round-trip");
+    assert_eq!(decoded, request);
+
+    let query = Request::link_query(r"C:\ws\l".to_string());
+    validate_request(&query).expect("LinkQuery validates");
+    assert_eq!(
+        Request::from_ssz_bytes(&query.as_ssz_bytes()).unwrap(),
+        query
+    );
+
+    let answer = Response::link_query(r"\??\C:\ws\tdir".to_string(), LINK_KIND_JUNCTION);
+    validate_response(&answer).expect("LinkQuery response validates");
+    assert_eq!(
+        Response::from_ssz_bytes(&answer.as_ssz_bytes()).unwrap(),
+        answer
+    );
+    assert_eq!(reparse_tag_for_link_kind(LINK_KIND_JUNCTION), 0xA000_0003);
+    assert_eq!(reparse_tag_for_link_kind(0), 0);
 }
 
 /// M3.10 wire-stability pin: appending the new cross-process HANDLE
@@ -467,8 +529,9 @@ fn test_fd_open_windows_response_legacy_constructor_zeros_fd_id() {
 
     assert_eq!(
         bytes.len(),
-        1 + 16,
-        "legacy fd_open_windows() should still produce the 17-byte (selector + handle + zero fd_id) form"
+        1 + 20,
+        "legacy fd_open_windows() should produce the 21-byte \
+         (selector + handle + zero fd_id + zero reparse_tag) form"
     );
     // Bytes [9..17] are the fd_id field; legacy constructor MUST zero it.
     assert_eq!(
