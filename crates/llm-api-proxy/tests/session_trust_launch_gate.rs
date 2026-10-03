@@ -359,11 +359,20 @@ fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
     // broker process, so the refusal now names the subcommand that starts it and the flag
     // that points at it. This assertion was updated with the message — a test that pinned
     // the old prose would have been pinning the absence of the thing M20 built.
-    for fragment in [
+    //
+    // The broker is unix-only (`ah-credential-broker` is `#![cfg(unix)]`), so on any
+    // other platform those three are not a remedy the build can offer. There the remedy
+    // is the one TPWI M19 routes Windows to, a VM or container executor, and the
+    // refusal must say job objects are not the boundary.
+    #[cfg(unix)]
+    let remedy = [
         "credential-broker-serve",
         "--credential-broker-dir",
         "dedicated service account",
-    ] {
+    ];
+    #[cfg(not(unix))]
+    let remedy = ["VM or container executor", "not an isolation boundary"];
+    for fragment in remedy {
         assert!(
             stderr.contains(fragment),
             "the refusal must name the remedy ({fragment}): {stderr}"

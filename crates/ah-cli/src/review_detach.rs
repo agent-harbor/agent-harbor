@@ -1080,7 +1080,7 @@ mod tests {
         // parent is used rather than this process, because
         // `owner_marker_names_a_live_process` deliberately answers `false` for
         // its own pid (a run must be able to release its own resources).
-        let live = std::os::unix::process::parent_id();
+        let live = parent_pid();
         let live_start_time = process_start_time(live)
             .expect("this process's parent is alive, so it has a start time");
         write_owner_marker_for(run_dir, live, Some(live_start_time)).expect("write the marker");
@@ -1109,11 +1109,13 @@ mod tests {
             owner_marker_names_a_live_process(run_dir),
             "a start-time-less marker for a live pid falls back to liveness"
         );
-        write_owner_marker_for(run_dir, dead_pid(), None).expect("write the marker");
+        let dead = exited_and_reaped_child();
+        write_owner_marker_for(run_dir, dead.id(), None).expect("write the marker");
         assert!(
             !owner_marker_names_a_live_process(run_dir),
             "and a start-time-less marker for a pid that is gone is not live"
         );
+        drop(dead);
 
         // A marker that does not even start with a number is not a licence to
         // hold resources.
@@ -1121,19 +1123,47 @@ mod tests {
         assert!(!owner_marker_names_a_live_process(run_dir));
     }
 
-    /// A pid that is not running.
+    /// This process's parent: a process that is alive for the whole test (the
+    /// test runner) and is not this process.
     ///
-    /// Reaped rather than guessed: a child that has exited and been waited for
-    /// cannot be reassigned while this process holds no other children, and
-    /// asserting on a number picked out of the air would be a test of this
-    /// machine's pid counter.
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true")
+    /// Read from the same process table `owner_marker_names_a_live_process`
+    /// reads, rather than `std::os::unix::process::parent_id`, because the
+    /// owner marker and its reader are written against `sysinfo` and so hold on
+    /// every host — Windows included — and the case pinning them has to run
+    /// wherever they do.
+    fn parent_pid() -> u32 {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        let this = Pid::from_u32(std::process::id());
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[this]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        system
+            .process(this)
+            .and_then(sysinfo::Process::parent)
+            .expect("the process table names this process's parent")
+            .as_u32()
+    }
+
+    /// A child that has exited and been waited for, so its pid is not running.
+    ///
+    /// Reaped rather than guessed: asserting on a number picked out of the air
+    /// would be a test of this machine's pid counter. The `Child` is returned,
+    /// not just its pid, and must be held for as long as the pid is asserted on:
+    /// on Windows the open process handle is what keeps the pid from being
+    /// handed to another process, and Windows reuses pids quickly.
+    fn exited_and_reaped_child() -> std::process::Child {
+        #[cfg(windows)]
+        let spawned = std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn();
+        #[cfg(not(windows))]
+        let spawned = std::process::Command::new("true")
             .spawn()
-            .or_else(|_| std::process::Command::new("/bin/true").spawn())
-            .expect("spawn a process that exits immediately");
-        let pid = child.id();
+            .or_else(|_| std::process::Command::new("/bin/true").spawn());
+        let mut child = spawned.expect("spawn a process that exits immediately");
         child.wait().expect("reap it");
-        pid
+        child
     }
 }

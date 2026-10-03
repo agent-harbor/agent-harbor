@@ -39,15 +39,23 @@ use ah_config_types::policy_floor::{ConfigScopeTier, PathSourceClass};
 use ah_local_db::connection::Database;
 use ah_local_db::hook_consent::HookConsentStore;
 use llm_api_proxy::secret_shielding::{
-    MAX_SECRET_SOURCE_FILE_BYTES, SECRET_SOURCE_OUTSIDE_WORKSPACE, SECRET_SOURCE_OVER_SIZE_CAP,
-    SECRET_SOURCE_SYMLINK, load_known_values_checked,
+    MAX_SECRET_SOURCE_FILE_BYTES, SECRET_SOURCE_OVER_SIZE_CAP, load_known_values_checked,
 };
+// Unix-only because their one user is: the symlink-swap assertions in
+// `t_secret_sources_are_re_checked_at_open_time`, whose fixture is
+// `std::os::unix::fs::symlink`. Creating a symlink on Windows needs
+// `SeCreateSymbolicLinkPrivilege` or Developer Mode, so that arm is not exercised there
+// (as in `llm_api_proxy::secret_shielding`'s own unit tests). The production check is
+// cross-platform.
+#[cfg(unix)]
+use llm_api_proxy::secret_shielding::{SECRET_SOURCE_OUTSIDE_WORKSPACE, SECRET_SOURCE_SYMLINK};
 
 /// The source text whose contents must never load without consent. Written once
 /// and used for the declaration, the consent record and the assertions, so the
 /// identity the consent store compares cannot drift between them.
 const HOME_ANCHORED_SOURCE: &str = "~/.ssh/id_rsa";
 /// The CHANGED declaration of fixture 3.
+#[cfg(unix)]
 const HOME_ANCHORED_SOURCE_V2: &str = "~/.ssh/id_rsa_rotated";
 /// The sentinel the home-anchored key file contains. Asserting on this rather
 /// than on a count is what makes "not loaded" a statement about the host secret.
@@ -62,6 +70,7 @@ struct Fixture {
     _root: tempfile::TempDir,
     repo: PathBuf,
     ah_home: PathBuf,
+    #[cfg(unix)]
     db_path: PathBuf,
 }
 
@@ -88,6 +97,7 @@ impl Fixture {
             _root: root,
             repo,
             ah_home,
+            #[cfg(unix)]
             db_path,
         }
     }
@@ -109,6 +119,7 @@ impl Fixture {
     fn resolve_and_load(&self) -> Loaded {
         let config = resolve_effective_secret_shielding(None, Some(&self.repo_arg()))
             .expect("resolution must succeed, not refuse the session");
+        #[cfg(unix)]
         let declared_texts: Vec<String> = config
             .iter()
             .flat_map(|config| config.secrets.iter())
@@ -134,6 +145,7 @@ impl Fixture {
             None => Default::default(),
         };
         Loaded {
+            #[cfg(unix)]
             declared_texts,
             values: loaded
                 .values
@@ -146,6 +158,7 @@ impl Fixture {
 
     /// Record consent for one exact `(source text, introducing scope)` pair, the
     /// way an interactive approval would.
+    #[cfg(unix)]
     fn record_consent(&self, source_text: &str, scope: &str) {
         self.runtime().block_on(async {
             let db = self.open_db().await;
@@ -157,6 +170,7 @@ impl Fixture {
     }
 
     /// The read-only consent state of one source, straight from the store.
+    #[cfg(unix)]
     fn recorded_consent_for(&self, source: &DeclaredSecretSource) -> SourceConsent {
         self.runtime().block_on(async {
             let db = self.open_db().await;
@@ -166,6 +180,7 @@ impl Fixture {
         })
     }
 
+    #[cfg(unix)]
     fn runtime(&self) -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -173,6 +188,7 @@ impl Fixture {
             .expect("runtime")
     }
 
+    #[cfg(unix)]
     async fn open_db(&self) -> Database {
         Database::open(
             &format!("sqlite:{}", self.db_path.display()),
@@ -187,6 +203,7 @@ impl Fixture {
 struct Loaded {
     /// Source texts that survived the consent gate, in `$NAME` rendering for env
     /// sources — i.e. exactly what becomes `AH_SHIELD_FROM`/`AH_SHIELD_ENV`.
+    #[cfg(unix)]
     declared_texts: Vec<String>,
     /// `(secret value, introducing scope)` for every value the loader loaded.
     values: Vec<(String, Option<String>)>,
@@ -195,9 +212,11 @@ struct Loaded {
 }
 
 impl Loaded {
+    #[cfg(unix)]
     fn declares(&self, text: &str) -> bool {
         self.declared_texts.iter().any(|t| t == text)
     }
+    #[cfg(unix)]
     fn scope_of_value_containing(&self, needle: &str) -> Option<Option<String>> {
         self.values
             .iter()
@@ -227,6 +246,7 @@ fn write_host_key(ah_home: &Path, name: &str, sentinel: &str) {
 /// scope, in the same table. Two rows differing in exactly one variable — the
 /// shape — so the verdicts below are about the shape and not about the scope, the
 /// mode, or the act of declaring a secret.
+#[cfg(unix)]
 fn user_config(home_anchored: &str) -> String {
     format!(
         r#"
@@ -261,6 +281,15 @@ min-length = 8
 /// to return `Ok(Some(_))` and the workspace-relative sibling to keep loading,
 /// which a refusing implementation cannot do. The reasoning is in
 /// `ah_cli::secret_source_consent`'s module docs.
+///
+/// **Unix-only, because the fixture's isolation is.** It redirects `~` by setting
+/// `HOME`, and the loader expands `~` with `shellexpand::tilde`, i.e.
+/// `dirs::home_dir`. That reads `HOME` on unix. On Windows it reads the
+/// `FOLDERID_Profile` known folder and ignores `HOME`, so there `~/.ssh/id_rsa`
+/// would resolve to the invoking developer's REAL key, and fixture 2 would consent
+/// to it and load it. The other helpers marked `cfg(unix)` here exist only for
+/// this test.
+#[cfg(unix)]
 #[test]
 fn t_a_trusted_scope_secret_source_outside_the_workspace_needs_consent() {
     let fixture = Fixture::new();

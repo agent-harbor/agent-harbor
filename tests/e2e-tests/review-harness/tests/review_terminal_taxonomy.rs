@@ -580,6 +580,42 @@ fn test_a_run_publishes_session_finished_only_after_every_child_is_terminal() ->
     Ok(())
 }
 
+/// Make `link` a link to the directory `target`, of the kind the run-directory
+/// guard refuses on this host.
+///
+/// A symlink on Unix. A directory junction (`mklink /J`) on Windows: a
+/// name-surrogate reparse point, which `symlink_metadata` reports as a symlink,
+/// and which — unlike `std::os::windows::fs::symlink_dir` — needs neither
+/// Developer Mode nor elevation, so the case does not depend on how the host
+/// was set up.
+fn link_directory(target: &Path, link: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+            .with_context(|| format!("symlink {} to {}", link.display(), target.display()))
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .context("run `mklink /J`")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "`mklink /J {} {}` failed: {}{}",
+            link.display(),
+            target.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+}
+
 /// A run whose recording daemon refuses to start still settles the children it
 /// had already registered.
 ///
@@ -624,6 +660,12 @@ fn test_a_run_publishes_session_finished_only_after_every_child_is_terminal() ->
 /// Both are asserted, and the child count is compared against the fan-out the
 /// run was asked for rather than against whatever happened to be in the ledger.
 ///
+/// On Windows `ReviewCleanupRoot::open` has no `O_NOFOLLOW` open and refuses
+/// the same directory through `symlink_metadata` instead: a run directory that
+/// is a symlink or a junction is "not a non-symlink directory". The case runs
+/// there with a junction (see [`link_directory`]), so the premise is the same
+/// property of the run directory reached through the other platform branch.
+///
 /// @tag fanout
 /// @tag e2e
 /// @tag session-lifecycle
@@ -642,7 +684,7 @@ fn a_recording_daemon_that_will_not_start_still_settles_the_registered_children(
     let real = anchor.path().join("real-run-directory");
     std::fs::create_dir_all(&real).context("create the real run directory")?;
     let linked = anchor.path().join(GUARD_FAILURE_RUN_ID);
-    std::os::unix::fs::symlink(&real, &linked).context("symlink the run directory")?;
+    link_directory(&real, &linked).context("link the run directory")?;
 
     let result = run_review_command(&ReviewRunOptions {
         scenario: "review-recording-cleanup-success.yaml",

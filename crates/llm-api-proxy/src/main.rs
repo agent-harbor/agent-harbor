@@ -718,6 +718,9 @@ enum Commands {
         /// Mutually exclusive with `--credential-broker-dir`, which is the form
         /// that reads the endpoint out of the broker's own handshake file rather
         /// than taking the launcher's word for it.
+        ///
+        /// Unix-only. Elsewhere it is refused
+        /// (`credential_broker_unsupported_on_platform`), never ignored.
         #[arg(long = "credential-broker", value_name = "IP:PORT")]
         credential_broker: Option<String>,
 
@@ -729,6 +732,9 @@ enum Commands {
         /// with it, `CredentialIsolationProfile::establish` is handed two uids the
         /// kernel reported rather than two the launcher intended, and the launch
         /// proceeds only if they differ.
+        ///
+        /// Unix-only. Elsewhere it is refused
+        /// (`credential_broker_unsupported_on_platform`), never ignored.
         #[arg(long = "credential-broker-dir", value_name = "DIR")]
         credential_broker_dir: Option<PathBuf>,
 
@@ -1440,6 +1446,37 @@ async fn run_raw_tls_mitm_launch(
     })?;
     #[cfg(not(unix))]
     let credential_broker: Option<llm_api_proxy::mitm::CredentialBrokerRelay> = None;
+    // The broker flags are READ here and REFUSED, not ignored. On unix a broker flag
+    // in a trusted-local session moves the provider credential out of this process
+    // (`resolve_credential_broker`'s second row). This build has no broker, so a
+    // launcher that ignored the flag would keep the credential in-process while the
+    // operator believed it was brokered: a silent downgrade of an explicit request.
+    // Checked before the grant refusal below, so a granted session that names a
+    // broker is told about the broker it asked for, not only about co-location.
+    #[cfg(not(unix))]
+    {
+        let named: Vec<&str> = [
+            data_handling.credential_broker.as_ref().map(|_| "--credential-broker"),
+            data_handling.credential_broker_dir.as_ref().map(|_| "--credential-broker-dir"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !named.is_empty() {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "credential_broker_unsupported_on_platform: {} names a credential broker, \
+                     and this platform has none. The broker's isolation mechanism is unix-only, \
+                     so `credential-broker-serve` does not exist in this build. Refusing rather \
+                     than running with the provider credential in this process. Drop the flag \
+                     to run a trusted-local session unbrokered, or use a VM or container \
+                     executor.",
+                    named.join(" and ")
+                ),
+            )));
+        }
+    }
     #[cfg(not(unix))]
     if session_trust.third_party_no_store().is_some() {
         return Err(Box::new(std::io::Error::new(

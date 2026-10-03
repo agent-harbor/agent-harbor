@@ -25,6 +25,7 @@
 
 use std::path::Path;
 use std::process::{Command, Output};
+#[cfg(unix)]
 use std::time::Instant;
 
 /// The child command the launcher would run. Several cases below never reach it —
@@ -241,6 +242,13 @@ fn t_smoke_capture_preset_refused_under_grant() {
 /// The sweep reports a **file count, a byte count and a wall clock**, and asserts
 /// that it read something. M19's own entry records the same discipline for the same
 /// reason.
+///
+/// Unix-only, as are `SweepBudget` and `sweep`: the instrument is
+/// `ah_credential_broker` (`EscapeStage`, `contains_sentinel`, `fresh_sentinel`),
+/// whose library is `#![cfg(unix)]` and which this crate depends on only under
+/// `cfg(unix)`. The Windows half of the grant refusal is
+/// `t_smoke_capture_preset_refused_under_grant`, which runs everywhere.
+#[cfg(unix)]
 #[test]
 fn t_third_party_sentinel_sweep() {
     use ah_credential_broker::escape::{EscapeStage, contains_sentinel};
@@ -571,6 +579,7 @@ fn t_third_party_sentinel_sweep() {
 /// how many files were opened. Census axis 4 applied to the instrument — a walker
 /// over a tree somebody else controls needs a bound, and "the tree is small" is a
 /// property of today's fixture rather than of the code.
+#[cfg(unix)]
 struct SweepBudget {
     files: usize,
     bytes: u64,
@@ -578,6 +587,7 @@ struct SweepBudget {
     exhausted: bool,
 }
 
+#[cfg(unix)]
 impl Default for SweepBudget {
     fn default() -> Self {
         Self {
@@ -589,6 +599,7 @@ impl Default for SweepBudget {
     }
 }
 
+#[cfg(unix)]
 impl SweepBudget {
     const MAX_FILES: usize = 20_000;
     const MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -612,6 +623,7 @@ impl SweepBudget {
 ///
 /// Returns the **list**, not a count: *"a count is a claim; a list is checkable"*,
 /// and a reader of a failure needs to know which file.
+#[cfg(unix)]
 fn sweep(root: &Path, sentinel: &str, depth: usize, budget: &mut SweepBudget) -> Vec<String> {
     const MAX_DEPTH: usize = 12;
     let mut hits = Vec::new();
@@ -801,4 +813,83 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
          are about a proxy that never writes at all"
     );
     drop(proxy);
+}
+
+/// **The broker flags where there is no broker: refused, never ignored.**
+///
+/// `ah-credential-broker` is unix-only, so on this platform `raw-tls-mitm-launch`
+/// has no broker to route through. A launcher that ignored `--credential-broker`
+/// or `--credential-broker-dir` would run a trusted-local session with the provider
+/// credential in its own process while the operator believed it was brokered.
+///
+/// Every refused invocation supplies `--route`, the last check before
+/// `create_dir_all` + `generate_ca`, so the broker flag is the only thing that
+/// stops it. The positive control drops just that flag and must write the CA key;
+/// without it, the refusals are consistent with a launcher that refuses everything.
+#[cfg(not(unix))]
+#[test]
+fn t_credential_broker_flags_are_refused_where_there_is_no_broker() {
+    const ROUTE: [&str; 2] = ["--route", "api.test.local=https://127.0.0.1:1"];
+    let handshake = tempfile::tempdir().expect("tempdir");
+    let handshake_dir = handshake.path().to_string_lossy().into_owned();
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "--credential-broker-dir",
+            &["--credential-broker-dir", &handshake_dir],
+        ),
+        (
+            "--credential-broker",
+            &["--credential-broker", "127.0.0.1:1"],
+        ),
+        (
+            "--credential-broker and --credential-broker-dir",
+            &[
+                "--credential-broker",
+                "127.0.0.1:1",
+                "--credential-broker-dir",
+                &handshake_dir,
+            ],
+        ),
+    ];
+    for grant in [None, Some("1")] {
+        for (named, flags) in cases {
+            let d = tempfile::tempdir().expect("tempdir");
+            let args: Vec<&str> = flags.iter().chain(ROUTE.iter()).copied().collect();
+            let out = launch(d.path(), grant, &args);
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(
+                !out.status.success(),
+                "grant={grant:?} {named}: a broker flag on a platform without a broker must \
+                 fail the launch; stderr={err}"
+            );
+            assert!(
+                err.contains("credential_broker_unsupported_on_platform"),
+                "grant={grant:?} {named}: the refusal must be the typed one: {err}"
+            );
+            assert!(
+                err.contains(named),
+                "grant={grant:?} {named}: the refusal must name what asked: {err}"
+            );
+            assert!(
+                entries(d.path()).is_empty(),
+                "grant={grant:?} {named}: the refusal must precede every side effect; found {:?}",
+                entries(d.path())
+            );
+        }
+    }
+
+    // THE POSITIVE CONTROL, ONE VARIABLE CHANGED: no broker flag.
+    let d = tempfile::tempdir().expect("tempdir");
+    let out = launch(d.path(), None, &ROUTE);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !err.contains("credential_broker_unsupported_on_platform"),
+        "a launch that names no broker must not be refused for one: {err}"
+    );
+    assert!(
+        entries(d.path()).iter().any(|name| name == "ca-key.pem"),
+        "the control must get far enough to write the CA key, or the refusals above prove \
+         nothing; got {:?} stderr={err}",
+        entries(d.path())
+    );
 }
