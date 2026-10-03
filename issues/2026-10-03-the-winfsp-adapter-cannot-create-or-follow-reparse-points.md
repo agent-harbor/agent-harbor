@@ -6,7 +6,7 @@
 | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
 | Status      | open — fix planned in `milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org` M4                         |
 | Recorded    | 2026-10-03                                                                                                              |
-| Observed in | agent-harbor @ 7c7bae3b4 (`agents`); re-measured at d92ee7e60                                                           |
+| Observed in | agent-harbor @ 7c7bae3b4 (`agents`); re-measured at d92ee7e60 and 4484bfc30                                             |
 | Area        | `crates/agentharborfs-winfsp-host/src/main.rs` (`VolumeParams` setup, `impl FileSystemContext for AgentHarborFsWinFsp`) |
 
 ## Observed
@@ -47,6 +47,40 @@ and identical per-cell results to the interpose runs), so their defects are
 recorded separately. The adapter is reached by everything the shim does not
 mediate: carve-outs and other passthrough paths on a redirected drive, image
 loads, processes the shim cannot inject into, and future hook gaps.
+
+### Re-measured for M4 (2026-10-03, `agents` @ 4484bfc30)
+
+Confirmed on the latest `agents` before the fix, with the same probe and the
+then-ignored
+`e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host` (fixtures on
+`D:`, the drive the § 5.8 map then redirects). With the map off every
+`CARVE_*` cell matches the host (M3). With it on — interpose net-on and
+WinFsp, identical — the adapter still has no reparse-point support:
+
+| Cell (inside `--mount-rw <carveout>`)                         | Host                      | net ON (`interpose`, `winfsp`) |
+| ------------------------------------------------------------- | ------------------------- | ------------------------------ |
+| `CARVE_JUNC*_CREATE` (5 junctions, `FSCTL_SET_REPARSE_POINT`) | `OK`                      | `ERR:set-reparse:1`            |
+| `CARVE_SYMDIR_CREATE`, `CARVE_SYMDIR_WS_CREATE`               | `OK`                      | `OK`                           |
+| `CARVE_SYMDIR_ATTRS`, `CARVE_SYMDIR_WS_ATTRS`                 | `OK reparse=true`         | `ERR:5`                        |
+| `CARVE_SYMDIR_GETREPARSE`, `CARVE_SYMDIR_WS_GETREPARSE`       | `OK symlink`              | `ERR:5`                        |
+| `CARVE_SYMFILE_WS_ATTRS`                                      | `OK reparse=true`         | `OK reparse=false`             |
+| `CARVE_SYMFILE_WS_GETREPARSE`                                 | `OK symlink`              | `ERR:1`                        |
+| `CARVE_READBACK_JUNC_READ` (write through the junction)       | `OK WRITTEN_THROUGH_LINK` | `ERR:2`                        |
+
+Reads and writes through the symbolic links that do get created behave as on
+the host (the shim follows carve-out links itself, M3). Why a directory
+symbolic link is created at all while a junction is not, and why it then
+answers `ERR:5`: the adapter serves the new link as a passthrough object and
+re-opens it on the host with `std::fs`, which follows it — opening a directory
+as a file is `ERROR_ACCESS_DENIED` — and reports it as a plain file, because
+`Metadata::is_dir` is false for a link; the file symbolic link is reported as a
+plain file (`reparse=false`), and `FSCTL_GET_REPARSE_POINT` reaches WinFsp's
+default `STATUS_INVALID_DEVICE_REQUEST` (`ERR:1`). Two further defects on the
+same path, found while reading the adapter: a host junction in a passthrough
+directory is **listed** as a plain file (same `is_dir` cause), and the
+adapter's defence-in-depth classifier resolves a link at the _final_ component
+too, so the attributes of a carve-out junction into the blacklist are denied,
+which NTFS allows.
 
 ## Expected
 
