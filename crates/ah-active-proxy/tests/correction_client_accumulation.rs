@@ -1258,12 +1258,17 @@ impl CorrectionPlugin for TextCorrector {
     }
 }
 
-/// The model turn Gemini CLI (0.50.0, `GeminiChat.processStreamResponse`)
-/// records in its history: a chunk is kept only when its first candidate
-/// has parts, none of them empty, and no non-thought part whose `text` is
-/// `""` (`isValidContent`); the kept non-thought parts are concatenated and
-/// adjacent text parts merged. The function calls it executes are taken
-/// from every chunk, valid or not.
+/// The model turn Gemini CLI records in its history
+/// (`@google/gemini-cli-core` `dist/src/core/geminiChat.js`,
+/// `processStreamResponse`): a chunk is kept only `if
+/// (isValidResponse(chunk))` (line 903 in 0.54.0, 1039 in 0.59.0 and
+/// 0.62.0, the window `nix/agent-versions.nix` pins), that is when its
+/// first candidate has parts, none of them empty, and no non-thought part
+/// whose `text` is `""` (`isValidContent`, as in 0.54.0; 0.59.0 also
+/// exempts a part that carries another key, which a bare `{"text": ""}`
+/// part does not); the kept
+/// non-thought parts are concatenated and adjacent text parts merged. The
+/// function calls it executes are taken from every chunk, valid or not.
 fn gemini_cli_turn(chunks: &[Value]) -> (Vec<Value>, Vec<Value>) {
     let mut history: Vec<Value> = Vec::new();
     let mut executed = Vec::new();
@@ -1374,4 +1379,530 @@ fn corrected_gemini_text_keeps_colocated_parts_in_gemini_cli_history() {
             Ok(())
         },
     );
+}
+
+// ------------------------------------------------- Gemini empty text parts
+
+/// No re-encoded Gemini text part may be `""`, whatever the run's part count
+/// and the correction's length: a run whose correction has fewer characters
+/// than parts rolls back as the typed `TooFewCharacters` failure. Gemini CLI
+/// (every version `nix/agent-versions.nix` pins, `geminiChat.js`
+/// `isValidContent`) drops every chunk with a bare `{"text": ""}` part.
+mod gemini_text_parts {
+    use super::*;
+    use ah_active_proxy::{DecisionKind, Disposition, EncodeError, HostFailure};
+
+    /// Replaces every text item with a fixed text.
+    struct FixedText(String);
+
+    impl CorrectionPlugin for FixedText {
+        fn evaluate(&self, request: EvaluationRequest) -> PluginFuture<'_> {
+            let decision = match &*request.candidate.body {
+                ItemBody::Text(_) => StageDecision::Proposal(Proposal {
+                    rule: rule(),
+                    input_revision: request.candidate.revision,
+                    precondition_digest: request.candidate.digest,
+                    replacement: Replacement::Text {
+                        text: self.0.clone(),
+                    },
+                }),
+                ItemBody::ToolCall(_) => StageDecision::Unchanged,
+            };
+            Box::pin(async move { decision })
+        }
+    }
+
+    pub(super) fn fixed_pipeline(text: &str, policy: FallbackPolicy) -> DecisionPipeline {
+        DecisionPipeline::new(
+            "gemini-text-parts",
+            PipelineMode::Correct,
+            policy,
+            DigestKey::new([0x3c; 32]),
+            AssemblyLimits::default(),
+            vec![PipelineStage {
+                plugin: Arc::new(FixedText(text.to_owned())),
+                rules: vec![rule()],
+                failure_policy: policy,
+            }],
+        )
+    }
+
+    /// The decision of the run's one text item.
+    pub(super) fn text_decision(run: &Run) -> Result<&ItemDecision, Box<dyn Error>> {
+        let mut texts = run.items.iter().filter(|item| item.text().is_some());
+        let (Some(item), None) = (texts.next(), texts.next()) else {
+            return Err(format!("expected one text item in {} items", run.items.len()).into());
+        };
+        Ok(run
+            .decisions
+            .iter()
+            .find(|d| d.item == item.item_ref)
+            .ok_or("text item without a decision")?)
+    }
+
+    const CALL: &str =
+        "{\"functionCall\": {\"name\": \"run_shell_command\",\"args\": {\"command\": \"ls\"}}}";
+
+    /// One `GenerateContentResponse` whose candidate has `parts`.
+    fn chunk(parts: &[&str], finish: bool) -> String {
+        format!(
+            "{{\"candidates\": [{{\"content\": {{\"parts\": [{}],\"role\": \"model\"}},{}\"index\": 0}}],\"responseId\": \"r\"}}",
+            parts.join(","),
+            if finish {
+                "\"finishReason\": \"STOP\","
+            } else {
+                ""
+            }
+        )
+    }
+
+    fn text(fragment: &str) -> String {
+        format!(
+            "{{\"text\": {}}}",
+            serde_json::to_string(fragment).expect("string")
+        )
+    }
+
+    /// A run in every form a Gemini text value is written in: `?alt=sse`
+    /// events, the same with multi-line `data:`, a `streamGenerateContent`
+    /// JSON array, the Code Assist `{"response": …}` envelope, and (for a
+    /// single chunk) a non-streaming `generateContent` body.
+    fn forms(name: &str, chunks: &[String]) -> Vec<Body> {
+        use Transport::{Json, Sse};
+        use WireFormat::GeminiGenerateContent;
+        let sse: String = chunks.iter().map(|c| format!("data: {c}\r\n\r\n")).collect();
+        let sse = body(
+            &format!("{name}.sse"),
+            GeminiGenerateContent,
+            Sse,
+            sse.as_bytes(),
+        );
+        let envelope: String = chunks
+            .iter()
+            .map(|c| format!("data: {{\"response\": {c},\"traceId\": \"t\"}}\r\n\r\n"))
+            .collect();
+        let mut out = vec![
+            multiline_data(&sse),
+            sse,
+            body(
+                &format!("{name}.array.json"),
+                GeminiGenerateContent,
+                Json,
+                format!("[{}]", chunks.join(",\r\n")).as_bytes(),
+            ),
+            body(
+                &format!("{name}.code_assist.sse"),
+                GeminiGenerateContent,
+                Sse,
+                envelope.as_bytes(),
+            ),
+        ];
+        if let [single] = chunks {
+            out.push(body(
+                &format!("{name}.json"),
+                GeminiGenerateContent,
+                Json,
+                single.as_bytes(),
+            ));
+        }
+        out
+    }
+
+    /// Text-run shapes and their part counts: one part beside a call (the
+    /// residual defect), two parts in one chunk before a call, and three
+    /// parts in three chunks with the last beside a call.
+    fn runs() -> Vec<(Vec<Body>, usize)> {
+        vec![
+            (
+                forms(
+                    "one_part_beside_call",
+                    &[chunk(&[&text("Listing."), CALL], true)],
+                ),
+                1,
+            ),
+            (
+                forms(
+                    "two_parts_one_chunk",
+                    &[chunk(&[&text("Run"), &text(" it."), CALL], true)],
+                ),
+                2,
+            ),
+            (
+                forms(
+                    "three_parts",
+                    &[
+                        chunk(&[&text("Run")], false),
+                        chunk(&[&text(" the")], false),
+                        chunk(&[&text(" tests."), CALL], true),
+                    ],
+                ),
+                3,
+            ),
+        ]
+    }
+
+    /// Every non-thought text part in stream order.
+    fn text_parts(chunks: &[Value]) -> Vec<String> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            for part in chunk
+                .pointer("/candidates/0/content/parts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push(text.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// The correction commits, whole and under two partitions, and its parts
+    /// are exactly `want`, in order; Gemini CLI records the call it executes
+    /// and exactly the correction.
+    fn check_parts(body: &Body, correction: &str, want: &[&str], log: &mut File) -> TestResult {
+        let len = body.input.len();
+        let cut_sets: Vec<Vec<usize>> =
+            vec![vec![], (1..len).step_by(7).collect(), (1..len).collect()];
+        for cuts in &cut_sets {
+            let run = drive(
+                body,
+                cuts,
+                &fixed_pipeline(correction, FallbackPolicy::Passthrough),
+            );
+            let decision = text_decision(&run)?;
+            if decision.disposition != Disposition::Corrected || decision.host_failure.is_some() {
+                return Err(format!(
+                    "{} {correction:?}: {:?} {:?}",
+                    body.name, decision.disposition, decision.host_failure
+                )
+                .into());
+            }
+            let chunks = gemini_chunks(body, &run.output)?;
+            let parts = text_parts(&chunks);
+            writeln!(
+                log,
+                "{} {correction:?} cuts={}: {parts:?}",
+                body.name,
+                cuts.len()
+            )?;
+            if parts != want {
+                return Err(format!(
+                    "{} {correction:?}: parts {parts:?}, want {want:?}",
+                    body.name
+                )
+                .into());
+            }
+            let (history, executed) = gemini_cli_turn(&chunks);
+            let calls = history.iter().filter(|p| p.get("functionCall").is_some()).count();
+            let recorded: String =
+                history.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
+            if executed.len() != 1 || calls != 1 || recorded != correction {
+                return Err(format!(
+                    "{} {correction:?}: Gemini CLI executes {} call(s), records {calls} and text {recorded:?}",
+                    body.name,
+                    executed.len()
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The correction rolls back as exactly `TooFewCharacters { fragments:
+    /// parts, chars }`: under `passthrough` the provider bytes go out
+    /// unchanged; under `block` none of the run's frames is released.
+    fn check_rollback(body: &Body, correction: &str, parts: usize, log: &mut File) -> TestResult {
+        let want = HostFailure::Unencodable(EncodeError::TooFewCharacters {
+            fragments: parts,
+            chars: correction.chars().count(),
+        });
+        for policy in [FallbackPolicy::Passthrough, FallbackPolicy::Block] {
+            let run = drive(body, &[], &fixed_pipeline(correction, policy));
+            let decision = text_decision(&run)?;
+            writeln!(
+                log,
+                "{} {correction:?} {policy:?}: {:?} {:?} {:?}",
+                body.name, decision.kind, decision.disposition, decision.host_failure
+            )?;
+            if decision.host_failure.as_ref() != Some(&want)
+                || decision.kind != DecisionKind::EngineError
+                || decision.correction.is_some()
+            {
+                return Err(format!(
+                    "{} {correction:?} {policy:?}: {:?} {:?}, want {want:?}",
+                    body.name, decision.kind, decision.host_failure
+                )
+                .into());
+            }
+            let delivered = if policy == FallbackPolicy::Passthrough {
+                decision.disposition == Disposition::Original
+                    && decision.delivered_digest == Some(decision.original_digest)
+                    && run.output == body.input
+            } else {
+                let first_text =
+                    String::from_utf8_lossy(&body.input).find("\"text\"").ok_or("no text part")?;
+                decision.disposition == Disposition::Blocked
+                    && decision.delivered_digest.is_none()
+                    && body.input.starts_with(&run.output)
+                    && run.output.len() < first_text
+                    && run.held > 0
+            };
+            if !delivered {
+                return Err(format!(
+                    "{} {correction:?} {policy:?}: {:?}, output:\n{}",
+                    body.name,
+                    decision.disposition,
+                    String::from_utf8_lossy(&run.output)
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The defect left by the first fix: a one-part run beside a function
+    /// call, corrected to the empty string, was emitted as `{"text": ""}`, so
+    /// Gemini CLI executed the call but left it out of its history. In every
+    /// form it now rolls back, typed, and the provider bytes keep the call.
+    #[test]
+    fn empty_correction_of_a_one_part_gemini_run_rolls_back() {
+        run_logged(
+            "empty_correction_of_a_one_part_gemini_run_rolls_back",
+            |log| {
+                let (bodies, parts) = runs().swap_remove(0);
+                if parts != 1 || bodies.len() != 5 {
+                    return Err(format!("{} forms of {parts} part(s)", bodies.len()).into());
+                }
+                for body in &bodies {
+                    check_rollback(body, "", 1, log)?;
+                    let (history, executed) = gemini_cli_turn(&gemini_chunks(body, &body.input)?);
+                    let calls = history.iter().filter(|p| p.get("functionCall").is_some()).count();
+                    if executed.len() != 1 || calls != 1 {
+                        return Err(format!("{}: provider bytes lose the call", body.name).into());
+                    }
+                    // Boundary: one character for one part commits.
+                    check_parts(body, "X", &["X"], log)?;
+                    check_parts(body, "😀", &["😀"], log)?;
+                    check_parts(body, "Done.", &["Done."], log)?;
+                }
+                Ok(())
+            },
+        );
+    }
+
+    /// Every run shape and form: a correction one character short of the
+    /// parts, down to the empty correction, rolls back with the exact typed
+    /// payload; exactly one character per part commits one per part; a
+    /// longer correction gives each later part one character in stream
+    /// order and the first part the rest.
+    #[test]
+    fn gemini_text_parts_are_never_empty() {
+        run_logged("gemini_text_parts_are_never_empty", |log| {
+            let alphabet: Vec<String> = "abcdef".chars().map(String::from).collect();
+            let mut checked = 0;
+            for (bodies, parts) in runs() {
+                let one_each: Vec<&str> = alphabet[..parts].iter().map(String::as_str).collect();
+                let longer: Vec<&str> = match parts {
+                    1 => vec!["abcdef"],
+                    2 => vec!["abcde", "f"],
+                    _ => vec!["abcd", "e", "f"],
+                };
+                for body in &bodies {
+                    for short in 0..parts {
+                        check_rollback(body, &alphabet[..short].concat(), parts, log)?;
+                        checked += 1;
+                    }
+                    check_parts(body, &one_each.concat(), &one_each, log)?;
+                    check_parts(body, "abcdef", &longer, log)?;
+                    checked += 2;
+                }
+            }
+            writeln!(log, "{checked} checks")?;
+            Ok(())
+        });
+    }
+
+    /// Multibyte corrections are split by code point, never inside one:
+    /// CJK, astral emoji, a ZWJ sequence, a combining mark and JSON escapes.
+    #[test]
+    fn gemini_text_parts_split_by_code_point() {
+        run_logged("gemini_text_parts_split_by_code_point", |log| {
+            let cases: [(&str, [&str; 3]); 6] = [
+                ("修正済み: 汉字テスト", ["修正済み: 汉字テ", "ス", "ト"]),
+                ("ok 🎉😀", ["ok ", "🎉", "😀"]),
+                (
+                    "family 👩\u{200D}👩\u{200D}👧",
+                    ["family 👩\u{200D}👩", "\u{200D}", "👧"],
+                ),
+                ("cafe\u{301}!", ["cafe", "\u{301}", "!"]),
+                ("𝄞😀🎉", ["𝄞", "😀", "🎉"]),
+                ("\"q\\\n\u{1F600}", ["\"q\\", "\n", "\u{1F600}"]),
+            ];
+            let (bodies, parts) = runs().swap_remove(2);
+            if parts != 3 {
+                return Err(format!("{parts} parts").into());
+            }
+            for body in &bodies {
+                for (correction, want) in &cases {
+                    check_parts(body, correction, want, log)?;
+                }
+                for short in ["汉😀", "👩\u{200D}", "e\u{301}"] {
+                    check_rollback(body, short, 3, log)?;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Streamed text of every other format keeps its own encoding, pinned byte
+/// for byte: the first delta carries the whole correction and every later
+/// delta becomes `""` (their clients concatenate empty deltas correctly, as
+/// `corrected_output_accumulates_to_the_correction_in_provider_clients`
+/// checks through the SDKs), every complete copy carries the correction, and
+/// an empty correction commits. Only Gemini text is spread.
+mod non_gemini_text_bytes {
+    use super::gemini_text_parts::{fixed_pipeline, text_decision};
+    use super::*;
+    use ah_active_proxy::Disposition;
+
+    /// `input` with each `(from, to, count)` edit applied, where `from`
+    /// occurs exactly `count` times.
+    fn edited(input: &str, edits: &[(&str, &str, usize)]) -> Result<String, Box<dyn Error>> {
+        let mut out = input.to_owned();
+        for (from, to, count) in edits {
+            let found = out.matches(from).count();
+            if found != *count {
+                return Err(format!("{from:?} occurs {found} times, not {count}").into());
+            }
+            out = out.replace(from, to);
+        }
+        Ok(out)
+    }
+
+    const CHAT: &str = concat!(
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    const ANTHROPIC: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude\",\"stop_reason\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lo\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    const RESPONSES: &str = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"sequence_number\":2,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":3,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hel\"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":4,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"lo\"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":5,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"!\"}\n\n",
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"sequence_number\":6,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"Hello!\"}\n\n",
+        "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"sequence_number\":7,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"Hello!\",\"annotations\":[]}}\n\n",
+        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"sequence_number\":8,\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello!\",\"annotations\":[]}]}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":9,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello!\",\"annotations\":[]}]}]}}\n\n",
+    );
+
+    /// The exact re-encoded bytes of each stream for `correction` (a JSON
+    /// string literal, quotes included).
+    fn expected(format: WireFormat, correction: &str) -> Result<String, Box<dyn Error>> {
+        match format {
+            WireFormat::OpenAiChatCompletions => edited(
+                CHAT,
+                &[
+                    (
+                        "\"content\":\"Hel\"",
+                        &format!("\"content\":{correction}"),
+                        1,
+                    ),
+                    ("\"content\":\"lo\"", "\"content\":\"\"", 1),
+                    ("\"content\":\"!\"", "\"content\":\"\"", 1),
+                ],
+            ),
+            WireFormat::AnthropicMessages => edited(
+                ANTHROPIC,
+                &[
+                    ("\"text\":\"Hel\"", &format!("\"text\":{correction}"), 1),
+                    ("\"text\":\"lo\"", "\"text\":\"\"", 1),
+                    ("\"text\":\"!\"", "\"text\":\"\"", 1),
+                ],
+            ),
+            WireFormat::OpenAiResponses => edited(
+                RESPONSES,
+                &[
+                    ("\"delta\":\"Hel\"", &format!("\"delta\":{correction}"), 1),
+                    ("\"delta\":\"lo\"", "\"delta\":\"\"", 1),
+                    ("\"delta\":\"!\"", "\"delta\":\"\"", 1),
+                    ("\"text\":\"Hello!\"", &format!("\"text\":{correction}"), 4),
+                ],
+            ),
+            WireFormat::GeminiGenerateContent => Err("not a non-Gemini format".into()),
+        }
+    }
+
+    #[test]
+    fn non_gemini_streamed_text_reencodes_first_delta_whole_and_later_empty() {
+        run_logged(
+            "non_gemini_streamed_text_reencodes_first_delta_whole_and_later_empty",
+            |log| {
+                let streams = [
+                    (WireFormat::OpenAiChatCompletions, "chat_text.sse", CHAT),
+                    (
+                        WireFormat::AnthropicMessages,
+                        "anthropic_text.sse",
+                        ANTHROPIC,
+                    ),
+                    (WireFormat::OpenAiResponses, "responses_text.sse", RESPONSES),
+                ];
+                for (format, name, stream) in streams {
+                    let input = body(name, format, Transport::Sse, stream.as_bytes());
+                    for correction in ["Hi there", "", "汉😀"] {
+                        let literal = serde_json::to_string(correction)?;
+                        let want = expected(format, &literal)?;
+                        for cuts in [vec![], (1..stream.len()).collect::<Vec<_>>()] {
+                            let run = drive(
+                                &input,
+                                &cuts,
+                                &fixed_pipeline(correction, FallbackPolicy::Passthrough),
+                            );
+                            let decision = text_decision(&run)?;
+                            let output = String::from_utf8(run.output.clone())?;
+                            writeln!(
+                                log,
+                                "{name} {correction:?} cuts={}: {:?}\n{output}",
+                                cuts.len(),
+                                decision.disposition
+                            )?;
+                            if decision.disposition != Disposition::Corrected {
+                                return Err(format!(
+                                    "{name} {correction:?}: {:?} {:?}",
+                                    decision.disposition, decision.host_failure
+                                )
+                                .into());
+                            }
+                            if output != want {
+                                return Err(format!(
+                                    "{name} {correction:?}: output\n{output}\nwant\n{want}"
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
 }

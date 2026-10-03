@@ -30,7 +30,12 @@
 //!   non-thought `text` part, together with that chunk's other parts (a
 //!   function call streamed beside the run's tail would vanish from its
 //!   history), so there each later part carries one character and the first
-//!   part the rest;
+//!   part the rest, and a correction with fewer characters than the run has
+//!   parts — an empty correction of a one-part run included — cannot be
+//!   encoded ([`EncodeError::TooFewCharacters`]). Every Gemini text value is
+//!   such a fragment (SSE chunks, `streamGenerateContent` arrays, the Code
+//!   Assist envelope and non-streaming bodies alike), so no Gemini text part
+//!   is ever re-encoded as `""`;
 //! * a **whole** copy (roles `Snapshot`, `Terminal`, `ContentDone` whose
 //!   pointer ends in a content field: Chat JSON `arguments` and `content`,
 //!   Responses `.done` events and `output_item.done` / `content_part.done`
@@ -76,14 +81,17 @@ pub enum EncodeError {
     /// Anthropic `tool_use` that streamed no `input_json_delta`).
     #[error("no representation of the item can carry the corrected content")]
     NoContentCarrier,
-    /// A corrected Gemini text run has fewer characters than streamed
-    /// parts, so some part would be an empty `text` part, which Gemini CLI
-    /// rejects together with the rest of its chunk.
-    #[error("{fragments} streamed text parts cannot each carry part of {chars} characters")]
+    /// A corrected Gemini text run has fewer characters than it has text
+    /// parts (a single part and an empty correction included), so some part
+    /// would be an empty `text` part, which Gemini CLI rejects together with
+    /// the rest of its chunk. Omitting the part instead would not be a
+    /// splice: it removes a JSON array element, and a chunk whose only part
+    /// it is would be left with `parts: []`.
+    #[error("{fragments} Gemini text parts cannot each carry part of {chars} characters")]
     TooFewCharacters {
-        /// Streamed parts of the run.
+        /// Text parts of the run (streamed or in one body).
         fragments: usize,
-        /// Characters of the corrected text.
+        /// Characters (Unicode scalar values) of the corrected text.
         chars: usize,
     },
 }
@@ -196,8 +204,12 @@ impl CorrectionPlan {
 }
 
 /// Assign the content to the present fragments, in stream order: all of it
-/// to the first, or, when `spread`, one character to each later fragment and
-/// the rest to the first, so that no fragment is empty.
+/// to the first, or, when `spread` (a Gemini text run), one character to
+/// each later fragment and the rest to the first. A spread run must give
+/// every one of its parts at least one character, so a content with fewer
+/// characters than parts, including an empty content for a single part, is
+/// [`EncodeError::TooFewCharacters`]: no Gemini text part is ever re-encoded
+/// as `""`.
 fn split_fragments(
     content: &str,
     present: Vec<(FrameId, String)>,
@@ -208,24 +220,22 @@ fn split_fragments(
     let Some(first) = present.next() else {
         return Ok(pieces);
     };
-    let rest: Vec<(FrameId, String)> = present.collect();
-    if !spread || rest.is_empty() {
+    let later: Vec<(FrameId, String)> = present.collect();
+    if !spread {
         pieces.insert(first, content.to_owned());
         return Ok(pieces);
     }
+    let fragments = later.len() + 1;
     let chars = content.chars().count();
-    if chars <= rest.len() {
-        return Err(EncodeError::TooFewCharacters {
-            fragments: rest.len() + 1,
-            chars,
-        });
+    if chars < fragments {
+        return Err(EncodeError::TooFewCharacters { fragments, chars });
     }
     let split = content
         .char_indices()
-        .nth(chars - rest.len())
+        .nth(chars - later.len())
         .map_or(content.len(), |(index, _)| index);
     pieces.insert(first, content[..split].to_owned());
-    for (key, piece) in rest.into_iter().zip(content[split..].chars()) {
+    for (key, piece) in later.into_iter().zip(content[split..].chars()) {
         pieces.insert(key, piece.to_string());
     }
     Ok(pieces)
@@ -296,4 +306,210 @@ pub(crate) fn encode_frame(
         FrameKind::JsonBody => rewritten.into_bytes(),
         _ => sse::replace_data(&frame.raw, frame.span.start == 0, rewritten.as_bytes()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::event::AssemblyEvent;
+    use crate::item::{Representation, TextItem, Transport};
+    use crate::{AssemblyLimits, ItemAssembler, ItemSelection};
+
+    fn keys(count: u64) -> Vec<(FrameId, String)> {
+        (0..count)
+            .map(|frame| {
+                (
+                    FrameId(frame),
+                    format!("/candidates/0/content/parts/{frame}/text"),
+                )
+            })
+            .collect()
+    }
+
+    /// The expected assignment: `pieces[i]` for the `i`-th present fragment.
+    fn assigned(pieces: &[&str]) -> HashMap<(FrameId, String), String> {
+        keys(pieces.len() as u64)
+            .into_iter()
+            .zip(pieces.iter().map(|piece| (*piece).to_owned()))
+            .collect()
+    }
+
+    /// The exact assignment of every split: the first fragment carries all
+    /// but the last `parts - 1` characters, which go one per later fragment
+    /// in stream order; a Gemini run with fewer characters than parts — one
+    /// part and no characters included — is the exact typed failure; any
+    /// other format's first fragment carries the whole content and no later
+    /// fragment is listed (it is re-encoded as `""`).
+    #[test]
+    fn split_fragments_assigns_exact_pieces_in_stream_order() {
+        crate::test_log::run_logged(
+            "split_fragments_assigns_exact_pieces_in_stream_order",
+            |log| {
+                let spread =
+                    |content: &str, parts: u64| split_fragments(content, keys(parts), true);
+                let cases: [(&str, u64, Result<HashMap<_, _>, EncodeError>); 13] = [
+                    ("abcdef", 3, Ok(assigned(&["abcd", "e", "f"]))),
+                    ("abcd", 3, Ok(assigned(&["ab", "c", "d"]))),
+                    // Boundary: exactly one character per part.
+                    ("abc", 3, Ok(assigned(&["a", "b", "c"]))),
+                    ("x", 1, Ok(assigned(&["x"]))),
+                    ("xyz", 1, Ok(assigned(&["xyz"]))),
+                    ("ab", 2, Ok(assigned(&["a", "b"]))),
+                    // Code points, not bytes or graphemes: a combining accent
+                    // and an astral character are one character each.
+                    (
+                        "汉😀字e\u{301}",
+                        3,
+                        Ok(assigned(&["汉😀字", "e", "\u{301}"])),
+                    ),
+                    // One character short of the parts, down to none.
+                    (
+                        "ab",
+                        3,
+                        Err(EncodeError::TooFewCharacters {
+                            fragments: 3,
+                            chars: 2,
+                        }),
+                    ),
+                    (
+                        "a",
+                        2,
+                        Err(EncodeError::TooFewCharacters {
+                            fragments: 2,
+                            chars: 1,
+                        }),
+                    ),
+                    (
+                        "😀",
+                        2,
+                        Err(EncodeError::TooFewCharacters {
+                            fragments: 2,
+                            chars: 1,
+                        }),
+                    ),
+                    (
+                        "",
+                        3,
+                        Err(EncodeError::TooFewCharacters {
+                            fragments: 3,
+                            chars: 0,
+                        }),
+                    ),
+                    (
+                        "",
+                        2,
+                        Err(EncodeError::TooFewCharacters {
+                            fragments: 2,
+                            chars: 0,
+                        }),
+                    ),
+                    // The defect: a one-part run corrected to nothing.
+                    (
+                        "",
+                        1,
+                        Err(EncodeError::TooFewCharacters {
+                            fragments: 1,
+                            chars: 0,
+                        }),
+                    ),
+                ];
+                for (content, parts, want) in cases {
+                    let got = spread(content, parts);
+                    let _ = writeln!(log, "spread {content:?} over {parts}: {got:?}");
+                    assert_eq!(got, want, "spread {content:?} over {parts} parts");
+                    if let Ok(pieces) = &got {
+                        let mut joined = String::new();
+                        for key in keys(parts) {
+                            let piece = &pieces[&key];
+                            assert!(!piece.is_empty(), "{key:?} is empty");
+                            joined.push_str(piece);
+                        }
+                        assert_eq!(joined, content);
+                    }
+                }
+                for (content, parts) in [("Hi there", 3), ("", 3), ("", 1), ("a", 2)] {
+                    let got = split_fragments(content, keys(parts), false);
+                    let _ = writeln!(log, "first-gets-all {content:?} over {parts}: {got:?}");
+                    assert_eq!(got, Ok(assigned(&[content])), "{content:?} over {parts}");
+                }
+                for spread in [false, true] {
+                    assert_eq!(
+                        split_fragments("abc", Vec::new(), spread),
+                        Ok(HashMap::new())
+                    );
+                }
+            },
+        );
+    }
+
+    /// Assemble a Gemini SSE body: every frame by id and the completed items.
+    fn assemble(body: &str) -> (HashMap<FrameId, FrameRecord>, Vec<Arc<LogicalItem>>) {
+        let mut assembler = ItemAssembler::new(
+            WireFormat::GeminiGenerateContent,
+            Transport::Sse,
+            AssemblyLimits::default(),
+            ItemSelection::ALL,
+        );
+        let now = Instant::now();
+        let mut events = assembler.push(body.as_bytes(), now);
+        events.extend(assembler.finish(now));
+        let mut frames = HashMap::new();
+        let mut items = Vec::new();
+        for event in events {
+            match event {
+                AssemblyEvent::Frame(frame) => {
+                    frames.insert(frame.id, frame);
+                }
+                AssemblyEvent::ItemCompleted(item) => items.push(item),
+                _ => {}
+            }
+        }
+        (frames, items)
+    }
+
+    /// A text part recorded twice for one item is still one part: the plan
+    /// lists it once and the corrected run keeps every character.
+    #[test]
+    fn a_repeated_fragment_representation_is_one_part() {
+        crate::test_log::run_logged("a_repeated_fragment_representation_is_one_part", |log| {
+            let (frames, items) = assemble(concat!(
+                "data: {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \"Run\"}],",
+                "\"role\": \"model\"},\"index\": 0}]}\r\n\r\n",
+                "data: {\"candidates\": [{\"content\": {\"parts\": [{\"text\": \" it.\"}],",
+                "\"role\": \"model\"},\"finishReason\": \"STOP\",\"index\": 0}]}\r\n\r\n",
+            ));
+            let [item] = items.as_slice() else {
+                panic!("expected one text item, got {items:?}");
+            };
+            let mut corrected = LogicalItem::clone(item);
+            corrected.body = ItemBody::Text(TextItem {
+                channel: TextChannel::Output,
+                text: "abc".to_owned(),
+            });
+            let deltas: Vec<Representation> = corrected
+                .representations
+                .iter()
+                .filter(|r| r.role == RepresentationRole::Delta)
+                .cloned()
+                .collect();
+            let [first, second] = deltas.as_slice() else {
+                panic!("expected two text parts, got {deltas:?}");
+            };
+            corrected.representations.push(second.clone());
+            corrected.representations.push(first.clone());
+            let plan = CorrectionPlan::new(&corrected, |id| frames.get(&id))
+                .unwrap_or_else(|error| panic!("unencodable: {error}"));
+            let _ = writeln!(log, "plan: {:?}", plan.fragments);
+            let want: HashMap<_, _> = [
+                ((first.frame, first.pointer.clone()), "ab".to_owned()),
+                ((second.frame, second.pointer.clone()), "c".to_owned()),
+            ]
+            .into();
+            assert_eq!(plan.fragments, want);
+        });
+    }
 }

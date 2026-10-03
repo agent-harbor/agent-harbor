@@ -9503,7 +9503,10 @@
       character, the first part the rest, and a run shorter than its parts
       rolls back as =EncodeError::TooFewCharacters=) and its regression test
       are on branch =ap-m2b-gemini-text-fix-20261002= for separate
-      verification; it is not landed here.
+      verification; it is not landed here. Its landing verification found
+      it incomplete (a one-part run corrected to =""= still committed as
+      ={"text": ""}=); the completed fix is "Implementation Details — M2b
+      Gemini empty-text-part fix, 2026-10-03".
     - Lower findings (open, not blocking): =settle= accepts an outcome for
       an item already released by =release_unmodified= (or settled twice),
       and a later commit would then re-encode only its later echo frames;
@@ -9531,6 +9534,127 @@
       whose value is absent from its frame) is now caught by
       =corrected_chat_call_whose_opening_delta_omits_arguments=. Logs:
       =target/test-logs/active-proxy-mutations/m2b-review-*.log=.
+
+*** Implementation Details — M2b Gemini empty-text-part fix, 2026-10-03
+    - Defect (HIGH). Gemini CLI keeps a streamed chunk in its history only
+      =if (isValidResponse(chunk))= (=@google/gemini-cli-core=
+      =dist/src/core/geminiChat.js=, =processStreamResponse=: line 1039 in
+      the pinned default 0.59.0, which is byte-identical in 0.62.0; line 849
+      in 0.52.0 and 903 in 0.54.0). =isValidContent= rejects a part with
+      =!part.thought && part.text === ''= (0.52.0 and 0.54.0 line 79; 0.59.0
+      lines 77-96, which exempt only a part that also carries another key,
+      so a bare ={"text": ""}= part still invalidates its whole chunk). A
+      =functionCall= sharing that chunk is executed but left out of the next
+      request's history. =nix/agent-versions.nix= on this tip pins 0.54.0 to
+      0.62.0 (default 0.59.0); the rule holds in every one of them (0.52.0,
+      0.54.0, 0.59.0 and 0.62.0 read from the npm tarballs).
+    - The first fix (=c1a08c48c=, cherry-picked here uncommitted) spread a
+      corrected Gemini text run over its parts (each later part one code
+      point, the first the rest) and rolled back a run with fewer code
+      points than parts as =EncodeError::TooFewCharacters=. Its
+      =split_fragments= returned the whole content for a run with one
+      present part *before* the character check, so a one-part run
+      corrected to =""= still committed as ={"text": ""}= beside its call
+      (decision =Corrected=; the landing verifier reproduced the dropped
+      call). Now the check covers every spread run: fewer code points than
+      parts, one part with an empty correction included, is
+      =TooFewCharacters { fragments, chars }=; no Gemini text part is ever
+      re-encoded as =""=.
+    - Rollback, not omission. Omitting an emptied part would delete a JSON
+      array element, not replace a value span: the encoder contract (spec
+      "Provider protocol encoder": preserve event ordering and unrelated
+      fields byte-for-byte; the encoder's splice contract replaces only the
+      exact span of a content value and keeps every other byte) forbids
+      it, it shifts the pointer of every later part in the frame, and for
+      a chunk whose only part it is it leaves =parts: []=, which 0.52.0 and 0.54.0 reject outright (line
+      72). The typed rollback is the failure the spec prescribes ("Modes and
+      failure behavior": the rule's =passthrough= policy forwards the
+      provider bytes, =block= withholds the item, never a silent partial
+      correction). Other formats keep first-delta-whole, later-deltas-=""=,
+      and an empty correction still commits there: their clients concatenate
+      empty deltas correctly.
+    - Every Gemini text write site is a =Delta= fragment: the decoder records
+      each non-thought text part of every form (=?alt=sse= events, multi-line
+      =data:=, =streamGenerateContent= arrays at =/{i}/candidates/…=, the
+      Code Assist envelope at =/response/candidates/…=, and non-streaming
+      =generateContent= bodies) through =text= / =append=; the run's =Start=
+      and =Terminal= pointers end in a part index or =finishReason= and carry
+      no content, and Gemini text has no =Snapshot=, =ContentDone= or =Echo=
+      copy. So =split_fragments= is the only place a Gemini text value is
+      written, and the unlisted-fragment default =""= is never reached for
+      Gemini text: every present part is listed, and an absent one has no
+      span to splice.
+    - Tests. =src/encoder.rs= unit tests:
+      =split_fragments_assigns_exact_pieces_in_stream_order= (exact per-key
+      assignment and order, both boundaries, every exact error payload
+      including ={1, 0}=, code points not bytes, first-gets-all for other
+      formats) and =a_repeated_fragment_representation_is_one_part=. In
+      =tests/correction_client_accumulation.rs= (folding in the verifier's
+      probes): =empty_correction_of_a_one_part_gemini_run_rolls_back= (the
+      residual defect, in all five forms, under =passthrough= (exact provider
+      bytes) and =block= (nothing of the run released), plus the 1-part
+      boundary), =gemini_text_parts_are_never_empty= (1-, 2- and 3-part runs
+      in every form: every correction 0..parts-1 characters long rolls back
+      with the exact payload; exactly one character per part and a longer
+      correction commit with the exact parts in order, whole, every 7th byte
+      and byte-at-a-time, and Gemini CLI's history keeps the call and the
+      correction), =gemini_text_parts_split_by_code_point= (CJK, astral, ZWJ,
+      combining mark, JSON escapes) and
+      =non_gemini_streamed_text_reencodes_first_delta_whole_and_later_empty=
+      (Chat, Responses and Anthropic streamed text pinned byte for byte,
+      including an empty correction). The Gemini CLI oracle now cites the
+      pinned versions.
+    - Mutation (cargo-mutants 27.1.0, =--in-place=, =--in-diff= of the
+      encoder change against =agents= =be6dc09dd=, nextest =single=, 300 s
+      deadline; then hand mutants, serially, each restored in the same step
+      and SHA-256-verified): 17 cargo-mutants mutants: 13 caught, 4
+      unviable (=FrameId= has no =Default=), 0 missed, 0 timeout. 22 hand
+      mutants plus a no-change control (which passed, as it must): 21
+      caught, 0 timeout, and one survivor, proven equivalent: H6 (spread Gemini tool calls too). A Gemini call item's
+      representations come only from =function_call= (=Snapshot= at the
+      part and at =args=, =Terminal= at the part; the =unsupported= path
+      fails the item, so it never commits), never =Delta=, so its plan has
+      no present fragment and =split_fragments= returns before it reads
+      =spread=. The verifier's survivors are now caught: =||= to =&&= and
+      the old =+= mutants (re-targeted as CM1-CM3), H1 and H1b (both
+      boundaries), H5 (by the non-Gemini byte pin), H7, H8 and H8b (exact
+      payloads), H9 (order), H12 and H13 (the residual defect, restored as
+      a mutant). H12 is killed only by
+      =a_repeated_fragment_representation_is_one_part=, which injects a
+      duplicated representation: the decoders never produce one (each
+      Gemini text part is visited once per frame at a pointer unique to its
+      array index, candidate and part), so on real streams the
+      de-duplication is defensive. Log:
+      =target/test-logs/active-proxy-mutations/m2b-gemini-fix-mutants-20261003.log=
+      (archived with the cargo-mutants output under
+      =M:/campaign-test-logs-archive/ap-gemini-fix-20261003/=); sources were
+      SHA-256-identical to the pre-run digests after every mutant.
+    - Gates on =agents= =be6dc09dd= plus this change (uncommitted):
+      =just test-rust-package-focused ah-active-proxy --no-fail-fast
+      --retries 0=: 59 run, 59 passed, 0 skipped (53 before; 2 unit and 4
+      integration tests added); crate =cargo fmt --check= and strict
+      =cargo clippy -p ah-active-proxy --tests --all-targets --all-features
+      --no-deps -- -D warnings= pass. The hook-exact workspace clippy fails
+      only on two breaks this change does not touch, both
+      =std::os::unix= used unguarded on Windows by the =agents= tip:
+      =tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs:643=
+      and =crates/ah-cli/src/review_detach.rs:1070= (lib test), both from
+      =b40f6487c=; with =review-harness= and =ah-cli=
+      excluded it passes, as does =ah-cli='s non-test targets. =ah lint=,
+      =--check-tests= and =--status-gate= on this file report no issues.
+    - Landing verification (a separate agent, 2026-10-03): the CLI rule
+      re-read from the pinned 0.54.0 and 0.62.0 tarballs (sha512 equal to
+      the pins); 1771 adversarial cases (1- to 3-part runs, a trailing
+      empty part beside =finishReason=, thought parts, =thoughtSignature=,
+      two candidates; CRLF, CR, LF, multi-line =data:=, the Code Assist
+      envelope, JSON arrays; empty, whitespace-only, astral, ZWJ,
+      combining and control-character corrections; whole, every-5th-byte
+      and byte-wise splits) never emit an empty text part, and a rollback
+      under =passthrough= is byte-identical; the non-Gemini output of nine
+      fixtures under four correctors is byte-identical to =be6dc09dd=; 21
+      own hand mutants, 20 caught and H6 equivalent. The two
+      =std::os::unix= breaks above were fixed and landed in the same push,
+      so the hook-exact workspace clippy passes on the landed tree.
 
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
@@ -9583,9 +9707,6 @@
       re-encoder to WebSocket messages and HTTP/2 DATA re-chunking;
       deliverable 5 can be ticked once both hold. M5 must recompute
       =Content-Length= for a rewritten JSON body.
-    - M2b review finding: verify and land the Gemini text-fragment fix on
-      =ap-m2b-gemini-text-fix-20261002= (see "Implementation Details — M2b
-      independent review").
     - A blocked item: =ResponseRewriter= withholds it and, by in-order
       release, everything after it. Before any block-capable mode reaches
       the proxy, the integrating milestone must turn
