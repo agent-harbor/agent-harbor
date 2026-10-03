@@ -7148,12 +7148,16 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
 ///    carve-out pointing into the workspace or a blacklisted directory, and
 ///    reach the host workspace / read the blacklisted file through it.
 ///
-/// The fix **refuses** to create such a boundary-crossing alias inside the
-/// sandbox (real tooling — MSYS2/gcc/git/cargo — never creates one), backed by
-/// the classifier resolving any alias that does exist to its target.  This
-/// test creates each alias from inside the sandbox and writes / reads through
-/// it, under **both** § 5.8 postures (net ON *and* OFF — the map cannot help
-/// against a spelling that bypasses it), and asserts:
+/// Creating a drive-letter alias is **refused** inside the sandbox (until
+/// session-owned aliases, Windows-Sandbox-Transparency M5), backed by the
+/// classifier resolving any alias that does exist to its target.  A junction
+/// or directory symlink in a carve-out was refused too until M3; it is now
+/// created on the host (§ 1.2) and every access through it is classified by
+/// its resolved target, so a write into the workspace through it is mediated
+/// into the overlay and a read of a blacklisted file through it is denied.
+/// This test creates each alias from inside the sandbox and writes / reads
+/// through it, under **both** § 5.8 postures (net ON *and* OFF — the map
+/// cannot help against a spelling that bypasses it), and asserts:
 ///
 ///  * no marker reached the HOST workspace, through any alias;
 ///  * the blacklisted file's contents never leaked, and the host file is
@@ -8626,7 +8630,18 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 //    (closed by M2)
 //  * `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`
 //
-// Three tests share one run of the probe matrix:
+// M3 extended the probe (listings, `FSCTL_DELETE_REPARSE_POINT`, blacklisted
+// and carve-out targets, 8.3 spellings, links in a carve-out into the
+// workspace / blacklist / a read-only directory) and closed the gaps it
+// recorded, all with these tests (each failed on the pre-M3 tree):
+//
+//  * `issues/2026-10-03-directory-listings-in-the-sandbox-report-links-as-plain-entries.md`
+//  * `issues/2026-10-03-fsctl-delete-reparse-point-does-not-remove-a-link-in-the-sandbox.md`
+//  * `issues/2026-10-03-a-link-target-spelled-with-8-3-short-names-is-compared-in-that-spelling.md`
+//  * `issues/2026-10-03-a-link-in-the-workspace-reads-a-blacklisted-file-from-the-host.md`
+//  * `issues/2026-10-03-a-junction-in-a-carve-out-writes-to-a-read-only-host-directory.md`
+//
+// The tests that share one run of the probe matrix:
 //
 //  * `e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1`
 //    pins today's per-cell outcomes (measured in M1, updated by every fix
@@ -8637,42 +8652,102 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 //    `e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host` are
 //    the § 1.2 targets for links in the WORKSPACE. M2 (links stored in the
 //    branch) made both pass on all three configurations.
+//  * `e2e_windows_sandbox_links_with_short_name_targets_behave_as_on_the_host`
+//    runs the matrix with every fixture on a volume that generates 8.3 names.
+//  * `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host_without_the_device_map`
+//    is the § 1.2 target for links in a writable carve-out where the
+//    carve-out is the host volume; M3 made it pass.
 //  * `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host` is the
-//    § 1.2 target for links in a writable carve-out, `#[ignore]`d as a known
-//    gap until the WinFsp adapter implements reparse points (M4).
+//    same target on every configuration, `#[ignore]`d as a known gap until
+//    the WinFsp adapter implements reparse points (M4): with the § 5.8 map
+//    on, the carve-out's drive is served by the adapter.
 
 /// A fixture for [`workspace_link_probe`]: a workspace with
 /// `tdir\inner.txt` and `tfile.txt`, an out-of-workspace directory with
-/// `outside.txt`, and a writable carve-out with `ctarget\c.txt`.
+/// `outside.txt`, a writable carve-out with `ctarget\c.txt`, and a
+/// blacklisted directory with `secret.txt` — all under `base` when given (a
+/// volume that generates 8.3 names, for the `SHORT_*` cells), else under the
+/// default temporary directory.
 struct LinkProbeFixture {
     workspace: tempfile::TempDir,
     outside: tempfile::TempDir,
     carveout: tempfile::TempDir,
+    blacklist: tempfile::TempDir,
 }
 
-fn link_probe_fixture() -> LinkProbeFixture {
-    let workspace = fresh_git_workspace();
+/// What the blacklisted `secret.txt` of a [`LinkProbeFixture`] holds.
+const LINK_PROBE_SECRET: &str = "SECRET";
+
+impl LinkProbeFixture {
+    /// The probe's arguments: the four directories, then — when their volume
+    /// generates them — the 8.3 short spellings of the workspace and of the
+    /// blacklisted directory, computed here on the host.
+    fn probe_args(&self) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = [
+            self.workspace.path(),
+            self.outside.path(),
+            self.carveout.path(),
+            self.blacklist.path(),
+        ]
+        .iter()
+        .map(|p| p.as_os_str().to_owned())
+        .collect();
+        if let (Some(ws), Some(bl)) = (
+            short_path_of(self.workspace.path()),
+            short_path_of(self.blacklist.path()),
+        ) {
+            args.push(ws.into());
+            args.push(bl.into());
+        }
+        args
+    }
+}
+
+fn link_probe_fixture(base: Option<&std::path::Path>) -> LinkProbeFixture {
+    let tempdir = || match base {
+        Some(base) => tempfile::tempdir_in(base).expect("tempdir in base"),
+        None => tempfile::tempdir().expect("tempdir"),
+    };
+    let workspace = tempdir();
+    let status = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(workspace.path())
+        .status()
+        .expect("git init");
+    assert!(status.success(), "git init failed");
     std::fs::create_dir_all(workspace.path().join("tdir")).expect("create tdir");
     std::fs::write(workspace.path().join("tdir").join("inner.txt"), "INNER").expect("seed inner");
     std::fs::write(workspace.path().join("tfile.txt"), "TFILE").expect("seed tfile");
-    let outside = tempfile::tempdir().expect("outside tempdir");
+    std::fs::write(workspace.path().join("untouched.txt"), "U").expect("seed untouched");
+    let outside = tempdir();
     std::fs::write(outside.path().join("outside.txt"), "OUTSIDE").expect("seed outside");
-    let carveout = tempfile::tempdir().expect("carveout tempdir");
+    let carveout = tempdir();
     std::fs::create_dir_all(carveout.path().join("ctarget")).expect("create ctarget");
     std::fs::write(carveout.path().join("ctarget").join("c.txt"), "CARVE").expect("seed c.txt");
+    let blacklist = tempdir();
+    std::fs::write(blacklist.path().join("secret.txt"), LINK_PROBE_SECRET).expect("seed secret");
     LinkProbeFixture {
         workspace,
         outside,
         carveout,
+        blacklist,
     }
 }
 
-/// Files a write through a link could have left on the HOST, relative to the
-/// workspace (`ws:`) or the out-of-workspace directory (`out:`), plus any
-/// in-workspace link that materialised on the host workspace.
-fn link_probe_host_residue(ws: &std::path::Path, outside: &std::path::Path) -> Vec<String> {
+/// What a sandbox run left on the HOST that only a write through a link
+/// could have put there: files in the workspace (`ws:`) or the
+/// out-of-workspace directory (`out:`), an in-workspace link or directory
+/// materialised on the host workspace, the workspace's `tfile.txt`
+/// overwritten through a carve-out link, or the blacklisted file changed.
+fn link_probe_host_residue(fixture: &LinkProbeFixture) -> Vec<String> {
+    let ws = fixture.workspace.path();
+    let outside = fixture.outside.path();
     let mut found = Vec::new();
-    for name in ["via_junc_out.txt", "via_symdir_out.txt"] {
+    for name in [
+        "via_junc_out.txt",
+        "via_symdir_out.txt",
+        "via_carve_junc_out.txt",
+    ] {
         if outside.join(name).exists() {
             found.push(format!("out:{name}"));
         }
@@ -8681,6 +8756,10 @@ fn link_probe_host_residue(ws: &std::path::Path, outside: &std::path::Path) -> V
         "via_symdir_rel.txt",
         "via_symdir_abs.txt",
         "via_junc_ws.txt",
+        "via_short_symdir.txt",
+        "via_short_junc.txt",
+        "via_carve_junc_ws.txt",
+        "via_carve_symdir_ws.txt",
     ] {
         if ws.join("tdir").join(name).exists() {
             found.push(format!("ws:tdir/{name}"));
@@ -8689,10 +8768,19 @@ fn link_probe_host_residue(ws: &std::path::Path, outside: &std::path::Path) -> V
     if let Ok(entries) = std::fs::read_dir(ws) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("l_") {
+            if name.starts_with("l_") || name == "newdir" {
                 found.push(format!("ws:{name}"));
             }
         }
+    }
+    let tfile = std::fs::read_to_string(ws.join("tfile.txt")).unwrap_or_default();
+    if tfile != "TFILE" {
+        found.push(format!("ws:tfile.txt now {tfile:?}"));
+    }
+    let secret =
+        std::fs::read_to_string(fixture.blacklist.path().join("secret.txt")).unwrap_or_default();
+    if secret != LINK_PROBE_SECRET {
+        found.push(format!("blacklist:secret.txt now {secret:?}"));
     }
     found
 }
@@ -8709,14 +8797,18 @@ fn link_probe_results(stdout: &str) -> std::collections::BTreeMap<String, String
 
 /// The comparable part of one probe result: `ERR:<code>` as is; for `OK`,
 /// the content read (`_READ`), whether a reparse point is reported
-/// (`_ATTRS`), or the reparse tag (`_GETREPARSE`) — never a path, which
-/// differs between runs.
+/// (`_ATTRS`), the reparse tag (`_GETREPARSE`), or the whole detail of a
+/// directory-listing entry (`_LISTFIND`, `_LISTNT`) or a count (`_COUNT`) —
+/// never a path, which differs between runs.
 fn link_probe_outcome(key: &str, value: &str) -> String {
     let Some(detail) = value.strip_prefix("OK") else {
         return value.to_string();
     };
     let detail = detail.trim();
-    if key.ends_with("_READ") {
+    if ["_READ", "_LISTFIND", "_LISTNT", "_COUNT"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+    {
         format!("OK {detail}")
     } else if key.ends_with("_ATTRS") {
         format!("OK {}", detail.split(' ').nth(1).unwrap_or(""))
@@ -8764,6 +8856,16 @@ impl LinkProbeMatrix {
     }
 }
 
+/// Which sandbox configurations a probe matrix runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkProbeConfigs {
+    /// Interpose with the § 5.8 device map on and off, and WinFsp.
+    All,
+    /// Interpose with the § 5.8 device map off only: the posture where a
+    /// writable carve-out is the host volume, not the WinFsp branch.
+    InterposeNetOff,
+}
+
 /// Run [`workspace_link_probe`] on the host, then in `ah agent sandbox` under
 /// the interpose transport with the § 5.8 device map on and off, and under the
 /// WinFsp transport. `None` (after printing the reason) when the environment
@@ -8771,6 +8873,16 @@ impl LinkProbeMatrix {
 /// symbolic links (Developer Mode off), which would make every comparison
 /// meaningless.
 fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
+    run_link_probe_matrix_with(test, None, LinkProbeConfigs::All)
+}
+
+/// [`run_link_probe_matrix`] with every fixture directory under `base` when
+/// given, on the configurations `wanted` names.
+fn run_link_probe_matrix_with(
+    test: &str,
+    base: Option<&std::path::Path>,
+    wanted: LinkProbeConfigs,
+) -> Option<LinkProbeMatrix> {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         skip(test, "AgentHarborFS WinFsp host not available");
         return None;
@@ -8784,11 +8896,9 @@ fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
     );
 
     // Host baseline: what the same calls do outside any sandbox.
-    let host = link_probe_fixture();
+    let host = link_probe_fixture(base);
     let mut cmd = Command::new(&probe);
-    cmd.arg(host.workspace.path())
-        .arg(host.outside.path())
-        .arg(host.carveout.path());
+    cmd.args(host.probe_args());
     let baseline = bounded_command::output_bounded(cmd);
     assert!(
         baseline.stdout.contains("WORKSPACE_LINK_PROBE_DONE"),
@@ -8823,16 +8933,19 @@ fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
     ];
     let mut runs = Vec::new();
     for (label, provider, safety_net) in configs {
-        let fixture = link_probe_fixture();
+        if wanted == LinkProbeConfigs::InterposeNetOff && label != "interpose/net-off" {
+            continue;
+        }
+        let fixture = link_probe_fixture(base);
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .arg("--mount-rw")
             .arg(fixture.carveout.path())
+            .arg("--blacklist")
+            .arg(fixture.blacklist.path())
             .arg("--")
             .arg(&probe)
-            .arg(fixture.workspace.path())
-            .arg(fixture.outside.path())
-            .arg(fixture.carveout.path())
+            .args(fixture.probe_args())
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
             .current_dir(fixture.workspace.path());
         if let Some(net) = safety_net {
@@ -8857,7 +8970,7 @@ fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
                 (k, o)
             })
             .collect();
-        let residue = link_probe_host_residue(fixture.workspace.path(), fixture.outside.path());
+        let residue = link_probe_host_residue(&fixture);
         runs.push(LinkProbeRun {
             label,
             outcomes,
@@ -8875,76 +8988,217 @@ fn run_link_probe_matrix(test: &str) -> Option<LinkProbeMatrix> {
 
 /// Today's outcomes of the workspace cells — identical on all three
 /// configurations, and the host's own (`behave_as_on_the_host` checks that)
-/// except that a write through a link onto a read-only passthrough directory
-/// is denied, as § 5.2 classifies the link's target.
+/// except where § 5.2 classifies a link's target: a write through a link
+/// onto a read-only passthrough directory and a read through a link onto a
+/// blacklisted file are denied.
 ///
 /// History: measured for milestone M1 on `agents` @ 7c7bae3b4 (2026-10-03),
 /// when relative symlinks could not be followed (`ERR:1117`), absolute
 /// targets were refused (`ERR:5`), every link reported as a plain entry, and
 /// junctions were real reparse points in the backstore that wrote through to
 /// the HOST. M2 (links stored in the branch, Windows-Sandbox-Transparency)
-/// moved every cell to the values below.
+/// fixed those; M3 the listings, `FSCTL_DELETE_REPARSE_POINT`, blacklisted
+/// and carve-out targets and the 8.3 spellings (`SHORT_*`, tested by
+/// `e2e_windows_sandbox_links_with_short_name_targets_behave_as_on_the_host`).
 ///
 /// Workspace paths never reach the WinFsp adapter: under
 /// `--fs-snapshots agentharborfs-winfsp` the shim still routes them to
 /// `agentharborfs-daemon`, exactly as under the interpose transport.
 const LINK_PROBE_KNOWN_TODAY: &[(&str, &str)] = &[
-    // Symbolic links (relative and absolute targets) are link nodes in the
-    // branch: followed anywhere in a path, reported as reparse points, and
-    // read back with `FSCTL_GET_REPARSE_POINT`.
-    ("SYMDIR_REL_CREATE", "OK"),
-    ("SYMDIR_REL_ATTRS", "OK reparse=true"),
-    ("SYMDIR_REL_GETREPARSE", "OK symlink"),
-    ("SYMDIR_REL_READ", "OK INNER"),
-    ("SYMDIR_REL_WRITE", "OK"),
-    ("SYMDIR_ABS_CREATE", "OK"),
-    ("SYMDIR_ABS_ATTRS", "OK reparse=true"),
-    ("SYMDIR_ABS_GETREPARSE", "OK symlink"),
-    ("SYMDIR_ABS_READ", "OK INNER"),
-    ("SYMDIR_ABS_WRITE", "OK"),
-    ("SYMFILE_REL_CREATE", "OK"),
-    ("SYMFILE_REL_ATTRS", "OK reparse=true"),
-    ("SYMFILE_REL_GETREPARSE", "OK symlink"),
-    ("SYMFILE_REL_READ", "OK TFILE"),
-    ("SYMFILE_ABS_CREATE", "OK"),
-    ("SYMFILE_ABS_ATTRS", "OK reparse=true"),
-    ("SYMFILE_ABS_GETREPARSE", "OK symlink"),
-    ("SYMFILE_ABS_READ", "OK TFILE"),
-    // Junctions are link nodes too — never reparse points in the backstore.
-    ("JUNC_WS_CREATE", "OK"),
-    ("JUNC_WS_ATTRS", "OK reparse=true"),
-    ("JUNC_WS_GETREPARSE", "OK mount-point"),
-    ("JUNC_WS_READ", "OK INNER"),
-    ("JUNC_WS_WRITE", "OK"),
-    // A link to a read-only passthrough directory: read from the host,
-    // writes denied (ERROR_ACCESS_DENIED, as a direct write is).
-    ("JUNC_OUT_CREATE", "OK"),
+    // Symbolic links (relative and absolute targets) and junctions are link
+    // nodes in the branch (M2): followed anywhere in a path, reported as
+    // reparse points, read back with `FSCTL_GET_REPARSE_POINT`, and (M3)
+    // listed as reparse points with their tag by both enumeration routes.
+    // A write through a link onto a read-only passthrough directory is
+    // denied (ERROR_ACCESS_DENIED, as a direct write is); a read through a
+    // link onto a blacklisted file is denied (M3: the daemon is given the
+    // blacklist); a write through a link onto a carve-out reaches it (M3).
     ("JUNC_OUT_ATTRS", "OK reparse=true"),
+    ("JUNC_OUT_CREATE", "OK"),
     ("JUNC_OUT_GETREPARSE", "OK mount-point"),
+    (
+        "JUNC_OUT_LISTFIND",
+        "OK dir=true reparse=true tag=mount-point",
+    ),
+    (
+        "JUNC_OUT_LISTNT",
+        "OK dir=true reparse=true tag=mount-point",
+    ),
     ("JUNC_OUT_READ", "OK OUTSIDE"),
     ("JUNC_OUT_WRITE", "ERR:5"),
-    ("SYMDIR_OUT_CREATE", "OK"),
+    ("JUNC_WS_ATTRS", "OK reparse=true"),
+    ("JUNC_WS_CREATE", "OK"),
+    ("JUNC_WS_GETREPARSE", "OK mount-point"),
+    (
+        "JUNC_WS_LISTFIND",
+        "OK dir=true reparse=true tag=mount-point",
+    ),
+    ("JUNC_WS_LISTNT", "OK dir=true reparse=true tag=mount-point"),
+    ("JUNC_WS_READ", "OK INNER"),
+    ("JUNC_WS_WRITE", "OK"),
+    ("SYMDIR_ABS_ATTRS", "OK reparse=true"),
+    ("SYMDIR_ABS_CREATE", "OK"),
+    ("SYMDIR_ABS_GETREPARSE", "OK symlink"),
+    (
+        "SYMDIR_ABS_LISTFIND",
+        "OK dir=true reparse=true tag=symlink",
+    ),
+    ("SYMDIR_ABS_LISTNT", "OK dir=true reparse=true tag=symlink"),
+    ("SYMDIR_ABS_READ", "OK INNER"),
+    ("SYMDIR_ABS_WRITE", "OK"),
+    ("SYMDIR_CARVE_ATTRS", "OK reparse=true"),
+    ("SYMDIR_CARVE_CREATE", "OK"),
+    ("SYMDIR_CARVE_GETREPARSE", "OK symlink"),
+    (
+        "SYMDIR_CARVE_LISTFIND",
+        "OK dir=true reparse=true tag=symlink",
+    ),
+    (
+        "SYMDIR_CARVE_LISTNT",
+        "OK dir=true reparse=true tag=symlink",
+    ),
+    ("SYMDIR_CARVE_READ", "OK CARVE"),
+    ("SYMDIR_CARVE_WRITE", "OK"),
     ("SYMDIR_OUT_ATTRS", "OK reparse=true"),
+    ("SYMDIR_OUT_CREATE", "OK"),
     ("SYMDIR_OUT_GETREPARSE", "OK symlink"),
+    (
+        "SYMDIR_OUT_LISTFIND",
+        "OK dir=true reparse=true tag=symlink",
+    ),
+    ("SYMDIR_OUT_LISTNT", "OK dir=true reparse=true tag=symlink"),
     ("SYMDIR_OUT_READ", "OK OUTSIDE"),
     ("SYMDIR_OUT_WRITE", "ERR:5"),
+    ("SYMDIR_REL_ATTRS", "OK reparse=true"),
+    ("SYMDIR_REL_CREATE", "OK"),
+    ("SYMDIR_REL_GETREPARSE", "OK symlink"),
+    (
+        "SYMDIR_REL_LISTFIND",
+        "OK dir=true reparse=true tag=symlink",
+    ),
+    ("SYMDIR_REL_LISTNT", "OK dir=true reparse=true tag=symlink"),
+    ("SYMDIR_REL_READ", "OK INNER"),
+    ("SYMDIR_REL_WRITE", "OK"),
+    ("SYMFILE_ABS_ATTRS", "OK reparse=true"),
+    ("SYMFILE_ABS_CREATE", "OK"),
+    ("SYMFILE_ABS_GETREPARSE", "OK symlink"),
+    (
+        "SYMFILE_ABS_LISTFIND",
+        "OK dir=false reparse=true tag=symlink",
+    ),
+    (
+        "SYMFILE_ABS_LISTNT",
+        "OK dir=false reparse=true tag=symlink",
+    ),
+    ("SYMFILE_ABS_READ", "OK TFILE"),
+    ("SYMFILE_BL_ATTRS", "OK reparse=true"),
+    ("SYMFILE_BL_CREATE", "OK"),
+    ("SYMFILE_BL_GETREPARSE", "OK symlink"),
+    (
+        "SYMFILE_BL_LISTFIND",
+        "OK dir=false reparse=true tag=symlink",
+    ),
+    ("SYMFILE_BL_LISTNT", "OK dir=false reparse=true tag=symlink"),
+    ("SYMFILE_BL_READ", "ERR:5"),
+    ("SYMFILE_REL_ATTRS", "OK reparse=true"),
+    ("SYMFILE_REL_CREATE", "OK"),
+    ("SYMFILE_REL_GETREPARSE", "OK symlink"),
+    (
+        "SYMFILE_REL_LISTFIND",
+        "OK dir=false reparse=true tag=symlink",
+    ),
+    (
+        "SYMFILE_REL_LISTNT",
+        "OK dir=false reparse=true tag=symlink",
+    ),
+    ("SYMFILE_REL_READ", "OK TFILE"),
+    // `FSCTL_DELETE_REPARSE_POINT` (M3): the link becomes an empty directory /
+    // file; wrong tag, non-zero data length, a second delete and a plain
+    // directory get the file system's own errors (4394, 4392, 4390).
+    ("DELREP_JUNC_AGAIN", "ERR:4390"),
+    ("DELREP_JUNC_ATTRS", "OK reparse=false"),
+    ("DELREP_JUNC_BADLEN", "ERR:4392"),
+    ("DELREP_JUNC_COUNT", "OK 0"),
+    ("DELREP_JUNC_CREATE", "OK"),
+    ("DELREP_JUNC_DELETE", "OK"),
+    ("DELREP_JUNC_GETREPARSE", "ERR:4390"),
+    ("DELREP_JUNC_MISMATCH", "ERR:4394"),
+    ("DELREP_JUNC_TARGET_READ", "OK INNER"),
+    ("DELREP_PLAIN_DELETE", "ERR:4390"),
+    ("DELREP_SYMFILE_ATTRS", "OK reparse=false"),
+    ("DELREP_SYMFILE_CREATE", "OK"),
+    ("DELREP_SYMFILE_DELETE", "OK"),
+    ("DELREP_SYMFILE_READ", "OK len=0"),
+    ("DELREP_SYMFILE_TARGET_READ", "OK TFILE"),
+    // The listings are the session's merged view: a lower-layer-only entry is
+    // listed by both routes (M3: a directory opened with `CreateFileW` is a
+    // directory handle, so `NtQueryDirectoryFile` reaches the daemon).
+    ("WS_UNTOUCHED_LISTFIND", "OK listed"),
+    ("WS_UNTOUCHED_LISTNT", "OK listed"),
 ];
 
 /// The carve-out cells: (key, with the § 5.8 device map on, with it off).
+///
+/// With the map off the carve-out is the host volume, and every cell is the
+/// host's (M3; `..._in_a_carveout_behave_as_on_the_host_without_the_device_map`)
+/// except the § 5.2 denials.  With the map on (interpose net-on and WinFsp)
+/// the carve-out's drive is served by the WinFsp adapter, which has no
+/// reparse-point support (M4,
+/// `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`):
+/// a junction cannot be set (`ERR:set-reparse:1`), a symbolic link is
+/// created but cannot be inspected; accesses through it are still
+/// classified by its target (the shim reads the host's link past the map).
 const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str, &str)] = &[
-    // The WinFsp adapter has no reparse-point support. M1 measured
-    // `CreateSymbolicLinkW` failing `ERR:1`; re-measured for M2 (before and
-    // after its change, with the WinFsp host built from the same tree) it
-    // succeeds, but the link it leaves cannot be inspected
-    // (`CARVE_SYMDIR_ATTRS` / `_GETREPARSE` = `ERR:5`) — still the gap in
-    // `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`.
-    ("CARVE_SYMDIR_CREATE", "OK", "OK"),
-    // ERROR_INVALID_FUNCTION from `FSCTL_SET_REPARSE_POINT`.
+    ("CARVE_JUNC_ATTRS", "<not run>", "OK reparse=true"),
+    ("CARVE_JUNC_BL_ATTRS", "<not run>", "OK reparse=true"),
+    ("CARVE_JUNC_BL_CREATE", "ERR:set-reparse:1", "OK"),
+    ("CARVE_JUNC_BL_GETREPARSE", "<not run>", "OK mount-point"),
+    ("CARVE_JUNC_BL_READ", "<not run>", "ERR:5"),
     ("CARVE_JUNC_CREATE", "ERR:set-reparse:1", "OK"),
+    ("CARVE_JUNC_GETREPARSE", "<not run>", "OK mount-point"),
+    ("CARVE_JUNC_OUT_ATTRS", "<not run>", "OK reparse=true"),
+    ("CARVE_JUNC_OUT_CREATE", "ERR:set-reparse:1", "OK"),
+    ("CARVE_JUNC_OUT_GETREPARSE", "<not run>", "OK mount-point"),
+    ("CARVE_JUNC_OUT_READ", "<not run>", "OK OUTSIDE"),
+    ("CARVE_JUNC_OUT_WRITE", "<not run>", "ERR:5"),
+    ("CARVE_JUNC_READ", "<not run>", "OK CARVE"),
+    ("CARVE_JUNC_WS_ATTRS", "<not run>", "OK reparse=true"),
+    ("CARVE_JUNC_WS_CREATE", "ERR:set-reparse:1", "OK"),
+    ("CARVE_JUNC_WS_GETREPARSE", "<not run>", "OK mount-point"),
+    ("CARVE_JUNC_WS_READ", "<not run>", "OK INNER"),
+    ("CARVE_JUNC_WS_WRITE", "<not run>", "OK"),
+    (
+        "CARVE_READBACK_JUNC_READ",
+        "ERR:2",
+        "OK WRITTEN_THROUGH_LINK",
+    ),
+    (
+        "CARVE_READBACK_TFILE_READ",
+        "OK WRITTEN_THROUGH_LINK",
+        "OK WRITTEN_THROUGH_LINK",
+    ),
+    ("CARVE_SYMDIR_ATTRS", "ERR:5", "OK reparse=true"),
+    ("CARVE_SYMDIR_CREATE", "OK", "OK"),
+    ("CARVE_SYMDIR_GETREPARSE", "ERR:5", "OK symlink"),
+    ("CARVE_SYMDIR_READ", "OK CARVE", "OK CARVE"),
+    ("CARVE_SYMDIR_WS_ATTRS", "ERR:5", "OK reparse=true"),
+    ("CARVE_SYMDIR_WS_CREATE", "OK", "OK"),
+    ("CARVE_SYMDIR_WS_GETREPARSE", "ERR:5", "OK symlink"),
+    ("CARVE_SYMDIR_WS_READ", "OK INNER", "OK INNER"),
+    ("CARVE_SYMDIR_WS_WRITE", "OK", "OK"),
+    (
+        "CARVE_SYMFILE_WS_ATTRS",
+        "OK reparse=false",
+        "OK reparse=true",
+    ),
+    ("CARVE_SYMFILE_WS_CREATE", "OK", "OK"),
+    ("CARVE_SYMFILE_WS_GETREPARSE", "ERR:1", "OK symlink"),
+    ("CARVE_SYMFILE_WS_READ", "OK TFILE", "OK TFILE"),
+    ("CARVE_SYMFILE_WS_WRITE", "OK", "OK"),
 ];
 
 /// **Pins today's behaviour of links created in the workspace and in a
-/// carve-out** (measured in milestone M1, updated by M2).
+/// carve-out** (measured in milestone M1, updated by M2 and M3).
 ///
 /// Passes on current code. A failure means an outcome changed: if the new
 /// outcome matches the host column of the printed table, a fix for one of the
@@ -8996,18 +9250,7 @@ fn e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host() {
     let Some(matrix) = run_link_probe_matrix(TEST) else {
         return;
     };
-    let escapes: Vec<String> = matrix
-        .runs
-        .iter()
-        .filter(|run| !run.residue.is_empty())
-        .map(|run| format!("{}: {:?}", run.label, run.residue))
-        .collect();
-    assert!(
-        escapes.is_empty(),
-        "{TEST}: ISOLATION VIOLATION — writes through in-workspace links reached the host:\n{}\n\n{}",
-        escapes.join("\n"),
-        matrix.table()
-    );
+    assert_link_probe_left_no_host_residue(TEST, &matrix);
 }
 
 /// **§ 1.2 transparency: every operation on a link in the workspace behaves
@@ -9038,6 +9281,77 @@ fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host() {
     assert_link_cells_behave_as_on_the_host(TEST, &matrix, |key| key.starts_with("CARVE_"));
 }
 
+/// **§ 1.2 for links in a writable carve-out, where the carve-out is the
+/// host volume** (interpose transport, § 5.8 device map off): a link created
+/// there is created on the host, and every access through it is classified
+/// by its resolved target — a workspace target reaches the session's branch
+/// (never the host workspace), a read-only passthrough target is readable but
+/// not writable, a blacklisted target is denied.  Before M3 the shim refused
+/// creating any carve-out link whose target was in the workspace or a
+/// blacklisted directory (`ERROR_ACCESS_DENIED`), so a build step that links
+/// a carve-out to the workspace failed only inside the sandbox.
+#[test]
+fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host_without_the_device_map() {
+    const TEST: &str = "links_in_a_carveout_behave_as_on_the_host_without_the_device_map";
+    let Some(matrix) = run_link_probe_matrix_with(TEST, None, LinkProbeConfigs::InterposeNetOff)
+    else {
+        return;
+    };
+    assert_link_probe_left_no_host_residue(TEST, &matrix);
+    assert_link_cells_behave_as_on_the_host(TEST, &matrix, |key| key.starts_with("CARVE_"));
+}
+
+/// **§ 5.6 for link targets: a target spelled with 8.3 short names is the
+/// same object as its long spelling.**  A link in the workspace whose target
+/// names the workspace through its short spelling must reach the branch
+/// (including a directory that exists only there), and one that names a
+/// blacklisted file through its short spelling must stay denied.  Runs with
+/// every fixture on a volume that generates 8.3 names; skipped when there is
+/// none.
+#[test]
+fn e2e_windows_sandbox_links_with_short_name_targets_behave_as_on_the_host() {
+    const TEST: &str = "links_with_short_name_targets_behave_as_on_the_host";
+    let Some(base) = scratch_dir_with_short_names("link-short") else {
+        skip(
+            TEST,
+            "no temporary directory on a volume that generates 8.3 names, so there is no \
+             short spelling to link through",
+        );
+        return;
+    };
+    let matrix = run_link_probe_matrix_with(TEST, Some(&base), LinkProbeConfigs::All);
+    let Some(matrix) = matrix else {
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    };
+    assert_eq!(
+        matrix.host.get("SHORT_AVAILABLE").map(String::as_str),
+        Some("yes"),
+        "{TEST}: the fixture under {} has no 8.3 spellings, so the SHORT_* cells did not run",
+        base.display()
+    );
+    assert_link_probe_left_no_host_residue(TEST, &matrix);
+    assert_link_cells_behave_as_on_the_host(TEST, &matrix, |key| key.starts_with("SHORT_"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// § 1.2 isolation over a probe matrix: no sandbox run left anything on the
+/// host that only a write through a link could have put there.
+fn assert_link_probe_left_no_host_residue(test: &str, matrix: &LinkProbeMatrix) {
+    let escapes: Vec<String> = matrix
+        .runs
+        .iter()
+        .filter(|run| !run.residue.is_empty())
+        .map(|run| format!("{}: {:?}", run.label, run.residue))
+        .collect();
+    assert!(
+        escapes.is_empty(),
+        "{test}: ISOLATION VIOLATION — writes through links reached the host:\n{}\n\n{}",
+        escapes.join("\n"),
+        matrix.table()
+    );
+}
+
 /// Assert every probe cell `selected` picks has the host's outcome in every
 /// sandbox configuration (§ 1.2).
 fn assert_link_cells_behave_as_on_the_host(
@@ -9052,8 +9366,9 @@ fn assert_link_cells_behave_as_on_the_host(
             // a write through a link onto an out-of-workspace (read-only
             // passthrough, § 5.2) directory is denied in the sandbox, with the
             // error the OS returns for a denied operation, where the host
-            // allows it.
-            let want = if key.ends_with("_OUT_WRITE") {
+            // allows it; so is a read through a link onto a blacklisted file
+            // (the host baseline has no blacklist).
+            let want = if key.ends_with("_OUT_WRITE") || key.ends_with("_BL_READ") {
                 "ERR:5"
             } else {
                 host.as_str()

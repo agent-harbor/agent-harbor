@@ -397,6 +397,7 @@ name = "agentharborfs-core"
 version = "0.6.1"
 dependencies = [
  "agentharborfs-proto",
+ "ah-win-short-names",
  "ahash",
  "anyhow",
  "blake3",

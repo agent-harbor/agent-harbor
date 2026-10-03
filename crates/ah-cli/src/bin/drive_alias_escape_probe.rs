@@ -430,11 +430,11 @@ mod win {
             Err(e) => println!("SYMLINK_WS_CREATE=ERR:{e}"),
         }
 
-        // ── Control: a junction that stays inside the carve-out must still be
-        // creatable.  Proves the refusals above are specific to targets in the
-        // workspace / blacklist, not a blanket "no reparse points here" (and that
-        // the carve-out really is a writable link location, so the refusals are
-        // not vacuous).
+        // ── Control: a junction that stays inside the carve-out must be
+        // creatable.  Proves the carve-out really is a writable link location,
+        // so the junction cases above are not vacuous (and, before
+        // Windows-Sandbox-Transparency M3 removed the refusal of carve-out
+        // links into the workspace / blacklist, that the refusal was specific).
         let ctrl_target = format!(r"{carveout}\ctrl-target");
         let _ = std::fs::create_dir_all(&ctrl_target);
         let ctrl_link = format!(r"{carveout}\ctrljunc");

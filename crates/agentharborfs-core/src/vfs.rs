@@ -1127,6 +1127,7 @@ impl FsCore {
                 is_dir: attrs.is_dir,
                 is_symlink: attrs.is_symlink,
                 len: attrs.len,
+                link_kind: LinkKind::of_host_file_type(&metadata.file_type()),
             };
             entries.insert(
                 crate::casefold::fold_key(&name, self.case_sensitivity()),
@@ -3013,8 +3014,66 @@ impl FsCore {
                 resolved.push(name);
             }
             let resolved = Self::lexically_normalize_path(&resolved);
+            // A target may name the workspace, or a blacklisted directory,
+            // through 8.3 short names; compare it in the roots' spelling.
+            let resolved = self.long_spelling_of_link_target(branch_id, &resolved);
             current = Self::respell_under(&lower_root, &resolved, cs).unwrap_or(resolved);
         }
+    }
+
+    /// `target` — the absolute host path a link leads to — with every 8.3
+    /// short name that could change how it classifies replaced by the long
+    /// name, so § 5.2 sees the object it names (`Local-Sandboxing-on-Windows.md`
+    /// § 5.6: "8.3 short names where enabled … must canonicalize these
+    /// consistently before policy lookup").  A link target is stored as the
+    /// process spelled it, and a short spelling of the workspace shares no
+    /// prefix with the workspace root: without this the link would leave the
+    /// branch (a directory created only in the session would not be found,
+    /// a write would be denied as read-only passthrough) and a short
+    /// spelling of a blacklisted directory would be compared in that
+    /// spelling (Windows-Sandbox-Transparency M3).
+    ///
+    /// The rule is the one the shim and the WinFsp adapter apply to every
+    /// path (`ah_win_short_names::resolve_short_names`): only a component
+    /// shaped like an 8.3 name, at a position where it could alias a root,
+    /// is looked up, on the host volume — the daemon runs outside the
+    /// sandbox, with no private device map.  Paths with no such component
+    /// are returned unchanged without touching the file system.
+    #[cfg(windows)]
+    fn long_spelling_of_link_target(&self, branch_id: BranchId, target: &Path) -> PathBuf {
+        use ah_win_short_names::{AliasCache, Root, RootKind, resolve_short_names, win32};
+        let Some(spelled) = target.to_str() else {
+            return target.to_path_buf();
+        };
+        let oracle = win32::DirectHostOracle;
+        let host_policy = &self.config.overlay.path_policy;
+        let branch_policy = self.branch_path_policy(branch_id);
+        let policy = branch_policy.as_ref().unwrap_or(host_policy);
+        let mut roots = Vec::new();
+        let mut add = |kind: RootKind, paths: &[PathBuf]| {
+            for root in paths {
+                if let Some(root) = root.to_str().and_then(|r| Root::new(kind, r, &oracle)) {
+                    roots.push(root);
+                }
+            }
+        };
+        if let Some(lower_root) = &self.config.overlay.lower_root {
+            add(RootKind::Workspace, std::slice::from_ref(lower_root));
+        }
+        add(RootKind::Workspace, &policy.workspace_roots);
+        add(RootKind::Blacklist, &policy.blacklisted_paths);
+        add(RootKind::Carveout, &policy.writable_carveouts);
+        add(RootKind::Overlay, &policy.overlay_paths);
+        // Per call, not per process: only a path that crossed a link gets
+        // here, and the roots' aliases are host state that may appear later.
+        let cache = AliasCache::default();
+        PathBuf::from(resolve_short_names(spelled, &roots, &oracle, &cache))
+    }
+
+    /// No 8.3 names outside Windows.
+    #[cfg(not(windows))]
+    fn long_spelling_of_link_target(&self, _branch_id: BranchId, target: &Path) -> PathBuf {
+        target.to_path_buf()
     }
 
     /// [`Self::expand_branch_links_counted`] without the count.
@@ -3059,16 +3118,16 @@ impl FsCore {
     /// and telling them apart needs the reparse tag, which std does not
     /// expose.
     fn host_link_kind(metadata: &std::fs::Metadata) -> LinkKind {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileTypeExt;
-            if metadata.file_type().is_symlink_dir() {
-                return LinkKind::DirectorySymlink;
-            }
+        LinkKind::of_host_file_type(&metadata.file_type()).unwrap_or_default()
+    }
+
+    /// The kind of a link node, `None` for any other node — what a directory
+    /// listing reports for the entry (Windows-Sandbox-Transparency M3).
+    fn node_link_kind(node: &Node) -> Option<LinkKind> {
+        match &node.kind {
+            NodeKind::Symlink { kind, .. } => Some(*kind),
+            _ => None,
         }
-        #[cfg(not(windows))]
-        let _ = metadata;
-        LinkKind::Symlink
     }
 
     /// Create a new file node
@@ -10079,6 +10138,7 @@ impl FsCore {
                 is_dir,
                 is_symlink,
                 len,
+                link_kind: Self::node_link_kind(child_node),
             };
 
             let perm_bits = child_node.mode & 0o777;
@@ -10167,6 +10227,7 @@ impl FsCore {
                     is_dir,
                     is_symlink,
                     len,
+                    link_kind: Self::node_link_kind(child_node),
                 };
 
                 let perm_bits = child_node.mode & 0o777;
@@ -12281,6 +12342,7 @@ impl FsCore {
                 is_dir,
                 is_symlink,
                 len,
+                link_kind: LinkKind::of_host_file_type(&file_type),
             });
         }
 
@@ -13403,6 +13465,88 @@ impl FsCore {
         }
     }
 
+    /// Remove the reparse data of the link at `path`, which is not followed
+    /// (links in the middle of it are): what `FSCTL_DELETE_REPARSE_POINT`
+    /// does on NTFS (Windows-Sandbox-Transparency M3).  The object stays: a
+    /// directory symbolic link or junction becomes an empty directory, a file
+    /// symbolic link an empty file
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-delete-reparse-point>:
+    /// "does not delete the file or directory").  Returns the kind the link
+    /// had.  `InvalidArgument` when `path` is not a link — the shim answers
+    /// that as `STATUS_NOT_A_REPARSE_POINT`.
+    ///
+    /// In interpose mode the backstore object the caller's handle names (the
+    /// empty placeholder an `O_NOFOLLOW` open of the link was served on) is
+    /// created if it is missing, so the node and its backstore copy agree.
+    pub fn delete_link(&self, pid: &PID, path: &Path) -> FsResult<LinkKind> {
+        let path = self.expand_links_for(pid, path, false)?;
+        if self.config.interpose.enabled {
+            let branch_id = self.branch_for_process(pid);
+            if self.classify_path(branch_id, &path) != PathCategory::Workspace {
+                // Only the branch holds link nodes; a host link is the host's.
+                return Err(FsError::AccessDenied);
+            }
+        }
+        // A link that exists only in the lower layer becomes a node first.
+        self.ensure_overlay_copy_up(pid, &path)?;
+        let (node_id, _) = self.resolve_path(pid, &path)?;
+        let kind = {
+            let nodes = self.nodes.lock().unwrap();
+            match nodes.get(&node_id).map(|n| &n.kind) {
+                Some(NodeKind::Symlink { kind, .. }) => *kind,
+                Some(_) => return Err(FsError::InvalidArgument),
+                None => return Err(FsError::NotFound),
+            }
+        };
+        // Allocated before the node lock is taken again: storage has its own.
+        let content_id = if kind.is_directory() {
+            None
+        } else {
+            Some(self.storage.allocate(&[])?)
+        };
+        {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            if !matches!(node.kind, NodeKind::Symlink { .. }) {
+                return Err(FsError::InvalidArgument);
+            }
+            match content_id {
+                None => {
+                    node.kind = NodeKind::Directory {
+                        children: HashMap::new(),
+                    };
+                    node.mode = 0o755;
+                    node.nlink = 2;
+                }
+                Some(content_id) => {
+                    let mut streams = HashMap::new();
+                    streams.insert(String::new(), StreamState::new(content_id, 0));
+                    node.kind = NodeKind::File { streams };
+                    node.mode = 0o644;
+                }
+            }
+            node.times.ctime = Self::current_timestamp();
+        }
+        if self.config.interpose.enabled {
+            if let Some(backstore) = self.backstore.as_ref() {
+                let root = backstore.root_path();
+                if !root.as_os_str().is_empty() {
+                    let vfs_path = self.effective_vfs_path(&path)?;
+                    let upper = root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                    if let Some(parent) = upper.parent() {
+                        std::fs::create_dir_all(parent).map_err(FsError::Io)?;
+                    }
+                    if kind.is_directory() {
+                        std::fs::create_dir_all(&upper).map_err(FsError::Io)?;
+                    } else if std::fs::symlink_metadata(&upper).is_err() {
+                        std::fs::File::create(&upper).map_err(FsError::Io)?;
+                    }
+                }
+            }
+        }
+        Ok(kind)
+    }
+
     /// Which `LinkKind` the lower-layer link at VFS path `lower_path` is
     /// (see [`Self::host_link_kind`]).
     fn lower_link_kind(&self, lower_path: &Path) -> LinkKind {
@@ -13968,6 +14112,21 @@ impl FsCore {
         link: &Path,
     ) -> FsResult<()> {
         let target_str = target.to_str().ok_or(FsError::InvalidName)?;
+        self.create_link_in_branch(branch, pid, target_str, link, LinkKind::Symlink)
+    }
+
+    /// Create a link node of `kind` in a specific branch — what
+    /// [`Self::symlink_in_branch`] does for a POSIX symbolic link, for any
+    /// Windows link kind (an archive import restores each link as the kind
+    /// it was exported as; Windows-Sandbox-Transparency M3).
+    pub fn create_link_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        target_str: &str,
+        link: &Path,
+        kind: LinkKind,
+    ) -> FsResult<()> {
         Self::validate_symlink_target(target_str)?;
 
         let user_opt = self.user_for_process(pid);
@@ -13989,7 +14148,7 @@ impl FsCore {
             id: node_id,
             kind: NodeKind::Symlink {
                 target: target_str.to_string(),
-                kind: LinkKind::Symlink,
+                kind,
             },
             times: FileTimes {
                 atime: now_sec,
@@ -14519,6 +14678,7 @@ impl FsCore {
                     is_dir,
                     is_symlink,
                     len,
+                    link_kind: Self::node_link_kind(child_node),
                 };
                 let perm_bits = child_node.mode & 0o777;
                 let attributes = Attributes {

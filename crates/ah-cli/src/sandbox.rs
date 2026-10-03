@@ -2845,6 +2845,8 @@ impl SandboxRunArgs {
                     &workspace_path,
                     &cleanup_token,
                     &overlay_paths_for_shim,
+                    &effective_config.blacklist_paths,
+                    &effective_config.rw_paths,
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -6253,6 +6255,8 @@ fn spawn_windows_interpose_daemon(
     workspace_path: &std::path::Path,
     cleanup_token: &str,
     overlay_paths: &[String],
+    blacklist_paths: &[String],
+    carveout_paths: &[String],
 ) -> anyhow::Result<WindowsInterposeDaemon> {
     let daemon_path = find_agentharborfs_daemon_binary().ok_or_else(|| {
         anyhow::anyhow!(
@@ -6344,6 +6348,17 @@ fn spawn_windows_interpose_daemon(
     // per spec §5.2 row 2.
     for overlay in overlay_paths {
         cmd.arg("--overlay-path").arg(overlay);
+    }
+    // The blacklist and the `--mount-rw` carve-outs too: the shim classifies
+    // every path it sees against them, but the targets of links stored in
+    // the branch are resolved by the daemon alone, which must classify them
+    // the same way — a link to a blacklisted file denied, a link to a
+    // carve-out writable (Windows-Sandbox-Transparency M3).
+    for blacklisted in blacklist_paths {
+        cmd.arg("--blacklist-path").arg(blacklisted);
+    }
+    for carveout in carveout_paths {
+        cmd.arg("--carveout-path").arg(carveout);
     }
     // When AH_AGENTHARBORFS_DAEMON_DEBUG_LOG is set to a directory path, enable
     // verbose daemon logging into that directory.  This is a diagnostic-only

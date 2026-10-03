@@ -7,16 +7,64 @@
 //! - All files and directories in the branch's upper layer
 //! - Whiteout entries (`.wh.<name>`) for deletions (OCI image layer convention)
 //! - Branch metadata as `__agentharborfs_metadata.json`
+//!
+//! A link is a tar `Symlink` entry preceded by a PAX extended header
+//! carrying what tar itself cannot express (Windows-Sandbox-Transparency
+//! M3): which Windows link it is ([`PAX_LINK_KIND`]) and its target exactly
+//! as stored ([`PAX_LINK_TARGET`]) — tar's link name is a `/`-separated
+//! path, which loses the `\??\` NT spelling of an absolute Windows target.
+//! Vendor keywords are `VENDOR.keyword` per POSIX.1-2008 `pax`
+//! (<https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html#tag_20_92_13_03>);
+//! a reader that does not know them ignores them and sees a symbolic link.
 
 use crate::config::{ArchivalConfig, CompressionAlgorithm, PruningPolicy};
 use crate::error::{FsError, FsResult};
 use crate::types::{BranchId, SnapshotId};
 use crate::vfs::{Branch, FsCore};
 use crate::vfs::{NodeId, NodeKind};
-use crate::{OpenOptions, PID};
+use crate::{LinkKind, OpenOptions, PID};
 use ahash::AHashSet as HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// PAX keyword naming a link's kind: [`link_kind_name`].
+pub const PAX_LINK_KIND: &str = "AGENTHARBORFS.linkkind";
+/// PAX keyword holding a link's target exactly as the branch stores it.
+pub const PAX_LINK_TARGET: &str = "AGENTHARBORFS.linktarget";
+
+/// The [`PAX_LINK_KIND`] value of each link kind.
+fn link_kind_name(kind: LinkKind) -> &'static str {
+    match kind {
+        LinkKind::Symlink => "symlink",
+        LinkKind::DirectorySymlink => "directory-symlink",
+        LinkKind::Junction => "junction",
+    }
+}
+
+/// The link kind a [`PAX_LINK_KIND`] value names.
+fn link_kind_from_name(name: &[u8]) -> Option<LinkKind> {
+    match name {
+        b"symlink" => Some(LinkKind::Symlink),
+        b"directory-symlink" => Some(LinkKind::DirectorySymlink),
+        b"junction" => Some(LinkKind::Junction),
+        _ => None,
+    }
+}
+
+/// One PAX extended-header record: `"<len> <key>=<value>\n"`, where `<len>`
+/// counts the whole record, its own digits included.
+fn pax_record(key: &str, value: &[u8]) -> Vec<u8> {
+    // The space, the `=` and the trailing newline.
+    let body = key.len() + value.len() + 3;
+    let mut len = body + 1;
+    while len != body + len.to_string().len() {
+        len = body + len.to_string().len();
+    }
+    let mut record = format!("{len} {key}=").into_bytes();
+    record.extend_from_slice(value);
+    record.push(b'\n');
+    record
+}
 
 /// Metadata stored in the archive for reconstructing the branch.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -272,7 +320,21 @@ fn walk_and_archive<W: Write>(
                 manifest.files_exported += 1;
             }
         }
-        NodeKind::Symlink { target, .. } => {
+        NodeKind::Symlink { target, kind } => {
+            // The kind and the exact target, in a PAX header that applies to
+            // the entry after it.
+            let mut records = pax_record(PAX_LINK_KIND, link_kind_name(*kind).as_bytes());
+            records.extend(pax_record(PAX_LINK_TARGET, target.as_bytes()));
+            let mut pax = tar::Header::new_ustar();
+            pax.set_entry_type(tar::EntryType::XHeader);
+            pax.set_size(records.len() as u64);
+            pax.set_mode(0o644);
+            pax.set_mtime(node.times.mtime as u64);
+            pax.set_cksum();
+            builder
+                .append_data(&mut pax, "PaxHeaders/link", &records[..])
+                .map_err(FsError::Io)?;
+
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Symlink);
             header.set_size(0);
@@ -561,12 +623,41 @@ fn process_archive_entries<R: Read>(
                 manifest.files_imported += 1;
             }
             tar::EntryType::Symlink => {
-                let target =
-                    entry.link_name().map_err(FsError::Io)?.ok_or(FsError::InvalidArgument)?;
-                let target_str = target.to_string_lossy().to_string();
+                // The kind and exact target from our PAX header, when the
+                // archive has one; a plain tar symlink is a symbolic link to
+                // whatever its link name says.
+                let mut kind = LinkKind::Symlink;
+                let mut exact_target = None;
+                if let Some(extensions) = entry.pax_extensions().map_err(FsError::Io)? {
+                    for extension in extensions {
+                        let extension = extension.map_err(FsError::Io)?;
+                        match extension.key_bytes() {
+                            key if key == PAX_LINK_KIND.as_bytes() => {
+                                kind = link_kind_from_name(extension.value_bytes())
+                                    .ok_or(FsError::InvalidArgument)?;
+                            }
+                            key if key == PAX_LINK_TARGET.as_bytes() => {
+                                exact_target = Some(
+                                    String::from_utf8(extension.value_bytes().to_vec())
+                                        .map_err(|_| FsError::InvalidName)?,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let target_str = match exact_target {
+                    Some(target) => target,
+                    None => entry
+                        .link_name()
+                        .map_err(FsError::Io)?
+                        .ok_or(FsError::InvalidArgument)?
+                        .to_string_lossy()
+                        .into_owned(),
+                };
 
                 ensure_parent_dirs(core, branch_id, pid, &vfs_path)?;
-                core.symlink_in_branch(branch_id, pid, Path::new(&target_str), &vfs_path)?;
+                core.create_link_in_branch(branch_id, pid, &target_str, &vfs_path, kind)?;
                 manifest.symlinks_imported += 1;
             }
             _ => {
@@ -1296,5 +1387,67 @@ mod tests {
             ".log files should be excluded, got {:?}",
             paths
         );
+    }
+
+    /// A PAX record's length field counts the whole record, its own digits
+    /// included (POSIX.1-2008 `pax`, "pax Extended Header").
+    #[test]
+    fn test_pax_records_count_their_own_length() {
+        assert_eq!(pax_record("a", b"b"), b"6 a=b\n".to_vec());
+        // A one-digit length would make it 10 bytes; with two it is 11.
+        assert_eq!(pax_record("k", b"xxxxx"), b"11 k=xxxxx\n".to_vec());
+        let long = pax_record(PAX_LINK_TARGET, &[b'x'; 90]);
+        let digits = long.iter().position(|b| *b == b' ').expect("a length field");
+        let len: usize = std::str::from_utf8(&long[..digits]).unwrap().parse().unwrap();
+        assert_eq!(len, long.len());
+    }
+
+    /// A branch holding each Windows link kind (Windows-Sandbox-Transparency
+    /// M2/M3) survives an export / import round trip with its kind: a file
+    /// symbolic link, a directory symbolic link and a junction come back as
+    /// themselves, with their stored targets — not all as file symbolic
+    /// links, which is what a bare tar `Symlink` entry would make of them.
+    #[test]
+    fn test_archive_round_trip_keeps_each_link_kind() {
+        use crate::LinkKind;
+        let core = test_core();
+        let pid = PID::new(1);
+        let links = [
+            ("/l_symfile", "tfile.txt", LinkKind::Symlink),
+            ("/l_symdir", "tdir", LinkKind::DirectorySymlink),
+            ("/l_junc", r"\??\C:\ws\tdir", LinkKind::Junction),
+        ];
+        for (path, target, kind) in links {
+            core.create_link(&pid, Path::new(path), target, kind, false)
+                .unwrap_or_else(|e| panic!("create {path}: {e:?}"));
+        }
+        let snap_id = core.snapshot_create_for_pid(&pid, Some("links")).unwrap();
+        let branch_id = core.branch_create_from_snapshot(snap_id, Some("links")).unwrap();
+
+        for compression in [CompressionAlgorithm::Zstd, CompressionAlgorithm::None] {
+            let config = ArchivalConfig {
+                compression,
+                ..Default::default()
+            };
+            let mut buf = Vec::new();
+            export_branch_archive(&core, branch_id, &mut buf, &config).unwrap();
+
+            let core2 = test_core();
+            let (imported, _metadata) = import_branch_archive(&core2, &buf[..], None, &config)
+                .expect("import an archive holding links");
+            let pid2 = PID::new(50002);
+            core2.register_process(50002, 0, 0, 0);
+            core2.bind_process_to_branch_for_interpose_with_pid(imported, 50002).unwrap();
+            for (path, target, kind) in links {
+                let (got_target, got_kind) = core2
+                    .link_query(&pid2, Path::new(path))
+                    .unwrap_or_else(|e| panic!("{path} after import: {e:?}"));
+                assert_eq!(
+                    (got_target.as_str(), got_kind),
+                    (target, kind),
+                    "{path} lost its target or kind through the archive"
+                );
+            }
+        }
     }
 }

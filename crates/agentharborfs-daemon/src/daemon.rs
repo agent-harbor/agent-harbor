@@ -153,6 +153,24 @@ use agentharborfs_core::{
     error::FsResult,
 };
 
+/// The session's § 5.2 path classes outside the workspace, as the sandbox
+/// launcher passes them (`--overlay-path`, `--blacklist-path`,
+/// `--carveout-path`; `Local-Sandboxing-on-Windows.md` § 5.2).  The shim
+/// classifies every path it sees against the same lists; the daemon needs
+/// them for the paths only it resolves — the targets of the branch's links
+/// (Windows-Sandbox-Transparency M3): without the blacklist a link in the
+/// workspace to a blacklisted file was served from the host, and without the
+/// carve-outs a link to a writable carve-out was read-only.
+#[derive(Clone, Debug, Default)]
+pub struct SessionPathClasses {
+    /// `OverlayBackedCache` roots.
+    pub overlay_paths: Vec<PathBuf>,
+    /// `Blacklisted` roots.
+    pub blacklisted_paths: Vec<PathBuf>,
+    /// `WritableCarveout` roots.
+    pub writable_carveouts: Vec<PathBuf>,
+}
+
 /// Returns default writable carve-out directories for the daemon.
 ///
 /// These directories are allowed for writes outside the main workspace.
@@ -865,7 +883,7 @@ impl AgentHarborFsDaemon {
             work_dir,
             backstore_mode,
             owner_override,
-            Vec::new(),
+            SessionPathClasses::default(),
         )
     }
 
@@ -884,8 +902,13 @@ impl AgentHarborFsDaemon {
         _work_dir: Option<PathBuf>,
         backstore_mode: agentharborfs_core::config::BackstoreMode,
         owner_override: Option<(u32, u32)>,
-        overlay_paths: Vec<PathBuf>,
+        session_paths: SessionPathClasses,
     ) -> FsResult<Self> {
+        let SessionPathClasses {
+            overlay_paths,
+            blacklisted_paths,
+            writable_carveouts,
+        } = session_paths;
         let (owner_uid, owner_gid) =
             owner_override.unwrap_or_else(|| (Self::effective_uid(), Self::effective_gid()));
 
@@ -920,9 +943,15 @@ impl AgentHarborFsDaemon {
                     require_reflink: false,
                     path_policy: agentharborfs_core::config::PathPolicyConfig {
                         workspace_roots: vec![lower],
-                        // Allow writes to temp directories (needed for tests and general usage)
-                        writable_carveouts: default_writable_carveouts(),
+                        // Allow writes to temp directories (needed for tests
+                        // and general usage), and to the session's own
+                        // `--mount-rw` carve-outs.
+                        writable_carveouts: default_writable_carveouts()
+                            .into_iter()
+                            .chain(writable_carveouts.iter().cloned())
+                            .collect(),
                         overlay_paths: overlay_paths.clone(),
+                        blacklisted_paths: blacklisted_paths.clone(),
                         ..Default::default()
                     },
                 },
@@ -958,6 +987,8 @@ impl AgentHarborFsDaemon {
                     lower_root: None,
                     path_policy: agentharborfs_core::config::PathPolicyConfig {
                         overlay_paths: overlay_paths.clone(),
+                        blacklisted_paths: blacklisted_paths.clone(),
+                        writable_carveouts: writable_carveouts.clone(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -1543,6 +1574,10 @@ impl AgentHarborFsDaemon {
                             0 // file
                         },
                         len: entry.len,
+                        // Which link a link entry is, so a Windows listing
+                        // reports it as NTFS does (Windows-Sandbox-
+                        // Transparency M3).
+                        link_kind: entry.link_kind.map_or(0, |kind| kind.wire_code()),
                     })
                     .collect();
                 Ok(proto_entries)
@@ -4786,6 +4821,30 @@ pub fn handle_client_connection_with_options(
                                     // `STATUS_NOT_A_REPARSE_POINT`.
                                     Err(e) => Response::error(
                                         format!("link_query failed: {}", e),
+                                        Some(fs_error_to_errno(&e)),
+                                    ),
+                                };
+                                send_response(&mut stream, &response);
+                            }
+                            Request::LinkDelete((_version, delete_req)) => {
+                                // Windows-Sandbox-Transparency M3:
+                                // `FSCTL_DELETE_REPARSE_POINT` on a link node
+                                // leaves an empty directory / file behind.
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let path = String::from_utf8_lossy(&delete_req.path).to_string();
+                                let result = daemon
+                                    .lock()
+                                    .unwrap()
+                                    .core
+                                    .lock()
+                                    .unwrap()
+                                    .delete_link(&pid, path.as_ref());
+                                let response = match result {
+                                    Ok(_) => Response::link_delete(),
+                                    // `EINVAL`: not a link — the shim answers
+                                    // `STATUS_NOT_A_REPARSE_POINT`.
+                                    Err(e) => Response::error(
+                                        format!("link_delete failed: {}", e),
                                         Some(fs_error_to_errno(&e)),
                                     ),
                                 };

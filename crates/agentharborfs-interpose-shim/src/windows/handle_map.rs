@@ -156,6 +156,25 @@ pub enum HandleKind {
     FindHandle,
 }
 
+/// The kind to register a daemon-forwarded open under.  A directory is a
+/// directory whether the caller said so (`FILE_DIRECTORY_FILE`) or not: the
+/// daemon allocates a directory stream (`fd_id != 0`) exactly when the
+/// object it opened is a directory, which is what `CreateFileW` with
+/// `FILE_FLAG_BACKUP_SEMANTICS` on a directory produces.  Registering such
+/// a handle as `File` sent `NtQueryDirectoryFile` on it — the route of
+/// `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` and of every
+/// enumerator that opens the directory first — to the kernel, which listed
+/// the backstore copy instead of the session's view: no lower-layer
+/// entries, and links as plain placeholders (Windows-Sandbox-Transparency
+/// M3).
+pub fn kind_for_daemon_open(directory_requested: bool, fd_id: u64) -> HandleKind {
+    if directory_requested || fd_id != 0 {
+        HandleKind::Directory
+    } else {
+        HandleKind::File
+    }
+}
+
 /// Per-fd_id state.  Owned by `HandleMap.by_fd_id`; many HANDLEs may
 /// redirect into the same `FdState` via `by_handle`.
 #[derive(Debug)]
@@ -214,6 +233,8 @@ pub struct PendingDirEntry {
     pub is_dir: bool,
     /// Entry length in bytes.
     pub len: u64,
+    /// A link's `LINK_KIND_*` wire code, `0` for any other entry.
+    pub link_kind: u8,
 }
 
 /// A read-only view of a `HandleEntry` reconstructed from the
@@ -778,6 +799,15 @@ pub fn get() -> &'static HandleMap {
 mod tests {
     use super::*;
     use std::sync::Arc as StdArc;
+
+    #[test]
+    fn a_daemon_directory_stream_makes_a_directory_handle() {
+        assert_eq!(kind_for_daemon_open(false, 0), HandleKind::File);
+        assert_eq!(kind_for_daemon_open(true, 0), HandleKind::Directory);
+        // `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS)` on a directory: no
+        // FILE_DIRECTORY_FILE, but the daemon opened a directory stream.
+        assert_eq!(kind_for_daemon_open(false, 7), HandleKind::Directory);
+    }
     use std::thread;
 
     /// Helper: turn an arbitrary usize into a HANDLE-typed value
@@ -1215,11 +1245,13 @@ mod tests {
                 name_utf16: "b.txt".encode_utf16().collect(),
                 is_dir: false,
                 len: 5,
+                link_kind: 0,
             },
             PendingDirEntry {
                 name_utf16: "sub".encode_utf16().collect(),
                 is_dir: true,
                 len: 0,
+                link_kind: 0,
             },
         ];
         map.set_pending_dir_entries(7, surplus.clone());

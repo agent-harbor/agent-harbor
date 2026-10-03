@@ -96,6 +96,19 @@ struct Cli {
     #[arg(long = "overlay-path", value_name = "PATH")]
     overlay_paths: Vec<PathBuf>,
 
+    /// Spec §5.2 row 5 (`Blacklisted`): host paths the session may not
+    /// read or write.  Repeatable.  Matches the shim's
+    /// `AGENTHARBORFS_INTERPOSE_BLACKLIST`; the daemon needs it for the
+    /// targets of links in the branch, which only it resolves.
+    #[arg(long = "blacklist-path", value_name = "PATH")]
+    blacklist_paths: Vec<PathBuf>,
+
+    /// Spec §5.2 row 4 (`WritableCarveout`): host paths the session may
+    /// write (`--mount-rw`).  Repeatable.  Matches the shim's
+    /// `AGENTHARBORFS_INTERPOSE_CARVEOUT`.
+    #[arg(long = "carveout-path", value_name = "PATH")]
+    carveout_paths: Vec<PathBuf>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
 }
@@ -205,7 +218,11 @@ fn main() {
         cli.work_dir.as_ref().map(PathBuf::from),
         backstore_mode,
         cli.owner_uid.zip(cli.owner_gid),
-        cli.overlay_paths.clone(),
+        agentharborfs_daemon::daemon::SessionPathClasses {
+            overlay_paths: cli.overlay_paths.clone(),
+            blacklisted_paths: cli.blacklist_paths.clone(),
+            writable_carveouts: cli.carveout_paths.clone(),
+        },
     ) {
         Ok(daemon) => Arc::new(Mutex::new(daemon)),
         Err(e) => {

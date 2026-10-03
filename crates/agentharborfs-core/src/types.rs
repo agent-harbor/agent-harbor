@@ -603,6 +603,24 @@ impl LinkKind {
     pub fn reparse_tag(self) -> u32 {
         agentharborfs_proto::messages::reparse_tag_for_link_kind(self.wire_code())
     }
+
+    /// Which kind a host link is, from its (unfollowed) file type; `None`
+    /// when it is no link.  A host junction is reported as a directory
+    /// symbolic link: both are directories with a reparse point, and telling
+    /// them apart needs the reparse tag, which std does not expose.
+    pub fn of_host_file_type(file_type: &std::fs::FileType) -> Option<Self> {
+        if !file_type.is_symlink() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if file_type.is_symlink_dir() {
+                return Some(LinkKind::DirectorySymlink);
+            }
+        }
+        Some(LinkKind::Symlink)
+    }
 }
 
 /// Where a Windows interpose open is served from
@@ -625,6 +643,10 @@ pub struct DirEntry {
     pub is_dir: bool,
     pub is_symlink: bool,
     pub len: u64,
+    /// Which link a link entry (`is_symlink`) is, when known — what a
+    /// Windows directory listing reports for it (Windows-Sandbox-Transparency
+    /// M3).  `None` for every other entry.
+    pub link_kind: Option<LinkKind>,
 }
 
 /// Extended attribute entry

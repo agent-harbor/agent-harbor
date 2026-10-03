@@ -120,7 +120,8 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         | Request::SnapshotInfo((version, _))
         | Request::Fs((version, _))
         | Request::LinkCreate((version, _))
-        | Request::LinkQuery((version, _)) => {
+        | Request::LinkQuery((version, _))
+        | Request::LinkDelete((version, _)) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -252,6 +253,7 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::Fs(_)
         | Response::LinkCreate(_)
         | Response::LinkQuery(_)
+        | Response::LinkDelete(_)
         | Response::Error(_) => Ok(()),
     }
 }

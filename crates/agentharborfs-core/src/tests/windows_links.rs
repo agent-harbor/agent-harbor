@@ -53,10 +53,20 @@ struct Session {
 
 impl Session {
     fn new() -> Self {
-        let ws = tempfile::tempdir().expect("workspace");
-        let bs = tempfile::tempdir().expect("backstore");
-        let out = tempfile::tempdir().expect("outside");
-        let secret = tempfile::tempdir().expect("secret");
+        Self::new_in(None)
+    }
+
+    /// [`Self::new`] with every directory under `base` when given (a volume
+    /// that generates 8.3 names, for the short-name tests).
+    fn new_in(base: Option<&Path>) -> Self {
+        let tempdir = |what: &str| match base {
+            Some(base) => tempfile::tempdir_in(base).expect(what),
+            None => tempfile::tempdir().expect(what),
+        };
+        let ws = tempdir("workspace");
+        let bs = tempdir("backstore");
+        let out = tempdir("outside");
+        let secret = tempdir("secret");
         std::fs::create_dir_all(ws.path().join("tdir")).unwrap();
         std::fs::write(ws.path().join("tdir").join("inner.txt"), "INNER").unwrap();
         std::fs::write(ws.path().join("tfile.txt"), "TFILE").unwrap();
@@ -517,4 +527,211 @@ fn reparse_target_spellings_become_host_paths() {
         FsCore::link_target_path(link, r"\??\D:\d"),
         PathBuf::from(r"D:\d")
     );
+}
+
+// ── Directory listings (Windows-Sandbox-Transparency M3) ──────────────────
+
+#[test]
+fn a_listing_reports_each_link_with_its_kind() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tfile.txt", &s.ws("l_symfile")).unwrap();
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_symdir"),
+            "tdir",
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+    s.core.mkdir(&s.pid, &s.ws("l_junc"), 0o755).unwrap();
+    let target = format!(r"\??\{}", s.ws("tdir").display());
+    s.core
+        .create_link(&s.pid, &s.ws("l_junc"), &target, LinkKind::Junction, true)
+        .unwrap();
+
+    let entries = s.core.readdir_plus(&s.pid, s.ws.path()).expect("list the workspace");
+    let kind_of = |name: &str| {
+        entries
+            .iter()
+            .find(|(entry, _)| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+            .0
+            .link_kind
+    };
+    assert_eq!(kind_of("l_symfile"), Some(LinkKind::Symlink));
+    assert_eq!(kind_of("l_symdir"), Some(LinkKind::DirectorySymlink));
+    assert_eq!(kind_of("l_junc"), Some(LinkKind::Junction));
+    // Not links: from the branch and from the lower layer alike.
+    assert_eq!(kind_of("tdir"), None);
+    assert_eq!(kind_of("tfile.txt"), None);
+}
+
+// ── FSCTL_DELETE_REPARSE_POINT (Windows-Sandbox-Transparency M3) ──────────
+
+#[test]
+fn deleting_the_reparse_data_of_a_junction_leaves_an_empty_directory() {
+    let s = Session::new();
+    s.core.mkdir(&s.pid, &s.ws("l_junc"), 0o755).unwrap();
+    let target = format!(r"\??\{}", s.ws("tdir").display());
+    s.core
+        .create_link(&s.pid, &s.ws("l_junc"), &target, LinkKind::Junction, true)
+        .unwrap();
+    // The caller's handle: the link itself, served on a placeholder.
+    s.open(&s.ws("l_junc"), O_WRONLY | O_NOFOLLOW).expect("open the junction");
+
+    assert_eq!(
+        s.core.delete_link(&s.pid, &s.ws("l_junc")).ok(),
+        Some(LinkKind::Junction)
+    );
+    match s.core.link_query(&s.pid, &s.ws("l_junc")) {
+        Err(FsError::InvalidArgument) => {}
+        other => panic!("no longer a link: {other:?}"),
+    }
+    let stat = s.core.lstat(&s.pid, &s.ws("l_junc")).expect("still there");
+    assert_eq!(
+        stat.st_mode & crate::platform::S_IFMT,
+        crate::platform::S_IFDIR
+    );
+    assert!(
+        s.core.readdir_plus(&s.pid, &s.ws("l_junc")).unwrap().is_empty(),
+        "an empty directory, not a view of the old target"
+    );
+    // The target is untouched, and a second delete finds no link.
+    assert_eq!(s.read(&s.ws("tdir").join("inner.txt")).unwrap(), "INNER");
+    assert!(matches!(
+        s.core.delete_link(&s.pid, &s.ws("l_junc")),
+        Err(FsError::InvalidArgument)
+    ));
+    assert!(s.bs("l_junc").is_dir() && !s.backstore_has_link_at("l_junc"));
+}
+
+#[test]
+fn deleting_the_reparse_data_of_a_file_symlink_leaves_an_empty_file() {
+    let s = Session::new();
+    s.core.symlink(&s.pid, "tfile.txt", &s.ws("l_symfile")).unwrap();
+    assert_eq!(
+        s.core.delete_link(&s.pid, &s.ws("l_symfile")).ok(),
+        Some(LinkKind::Symlink)
+    );
+    let stat = s.core.lstat(&s.pid, &s.ws("l_symfile")).expect("still there");
+    assert_eq!(
+        stat.st_mode & crate::platform::S_IFMT,
+        crate::platform::S_IFREG
+    );
+    assert_eq!(stat.st_size, 0);
+    assert_eq!(s.read(&s.ws("l_symfile")).unwrap(), "", "an empty file");
+    assert_eq!(s.read(&s.ws("tfile.txt")).unwrap(), "TFILE");
+}
+
+#[test]
+fn deleting_reparse_data_from_a_plain_object_is_refused() {
+    let s = Session::new();
+    assert!(matches!(
+        s.core.delete_link(&s.pid, &s.ws("tdir")),
+        Err(FsError::InvalidArgument)
+    ));
+    assert!(matches!(
+        s.core.delete_link(&s.pid, &s.ws("tfile.txt")),
+        Err(FsError::InvalidArgument)
+    ));
+}
+
+// ── 8.3 short spellings of a target (Windows-Sandbox-Transparency M3) ─────
+
+/// The DOS (8.3) alias of the last component of `path`, when its volume
+/// made one.
+#[cfg(windows)]
+fn short_alias_of(path: &Path) -> Option<String> {
+    use ah_win_short_names::{Lookup, win32};
+    match win32::find_entry(&win32::verbatim(&path.to_string_lossy())) {
+        Lookup::Found {
+            short: Some(short), ..
+        } => Some(short),
+        _ => None,
+    }
+}
+
+/// A scratch directory on a volume that generates 8.3 names (this host's
+/// NTFS system drive; a ReFS Dev Drive makes none), or `None`.
+#[cfg(windows)]
+fn base_with_short_names() -> Option<tempfile::TempDir> {
+    let mut candidates = vec![std::env::temp_dir()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Temp"));
+    }
+    candidates.into_iter().find_map(|base| {
+        let dir = tempfile::tempdir_in(base).ok()?;
+        let probe = tempfile::tempdir_in(dir.path()).ok()?;
+        short_alias_of(probe.path()).map(|_| dir)
+    })
+}
+
+/// `path` with its last component spelled by its 8.3 alias.
+#[cfg(windows)]
+fn short_spelling(path: &Path) -> PathBuf {
+    path.with_file_name(short_alias_of(path).expect("an 8.3 alias"))
+}
+
+#[cfg(windows)]
+#[test]
+fn a_target_spelled_with_short_names_reaches_the_workspace() {
+    let Some(base) = base_with_short_names() else {
+        tracing::warn!("skipped: no volume here generates 8.3 names");
+        return;
+    };
+    let s = Session::new_in(Some(base.path()));
+    let ws_short = short_spelling(s.ws.path());
+    assert_ne!(ws_short, s.ws.path(), "the workspace has a short spelling");
+
+    // An existing directory, through the short spelling.
+    let target = format!(r"\??\{}", ws_short.join("tdir").display());
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_short"),
+            &target,
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+    assert_eq!(s.read(&s.ws("l_short").join("inner.txt")).unwrap(), "INNER");
+    let landed = s.create(&s.ws("l_short").join("via.txt")).expect("write through it");
+    assert_eq!(landed, s.bs("tdir").join("via.txt"), "lands in the branch");
+    assert!(!s.ws("tdir").join("via.txt").exists(), "never on the host");
+
+    // A directory that exists only in the branch.
+    s.core.mkdir(&s.pid, &s.ws("newdir"), 0o755).unwrap();
+    let target = format!(r"\??\{}", ws_short.join("newdir").display());
+    s.core
+        .create_link(
+            &s.pid,
+            &s.ws("l_new"),
+            &target,
+            LinkKind::DirectorySymlink,
+            false,
+        )
+        .unwrap();
+    let landed = s.create(&s.ws("l_new").join("n.txt")).expect("create through it");
+    assert_eq!(landed, s.bs("newdir").join("n.txt"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_target_spelled_with_short_names_into_the_blacklist_stays_denied() {
+    let Some(base) = base_with_short_names() else {
+        tracing::warn!("skipped: no volume here generates 8.3 names");
+        return;
+    };
+    let s = Session::new_in(Some(base.path()));
+    let secret_short = short_spelling(s.secret.path());
+    assert_ne!(secret_short, s.secret.path());
+    let target = format!(r"\??\{}", secret_short.join("key").display());
+    s.core
+        .create_link(&s.pid, &s.ws("l_key"), &target, LinkKind::Symlink, false)
+        .unwrap();
+    match s.open(&s.ws("l_key"), O_RDONLY) {
+        Err(FsError::AccessDenied) => {}
+        other => panic!("a blacklisted target spelled short must stay denied, got {other:?}"),
+    }
 }

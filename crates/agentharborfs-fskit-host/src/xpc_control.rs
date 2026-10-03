@@ -223,14 +223,17 @@ impl XpcControlService {
             }
             Request::CloseSession(_) => todo!("CloseSession not implemented for XPC control"),
             Request::SnapshotInfo(_) => todo!("SnapshotInfo not implemented for XPC control"),
-            // Link nodes for Windows links (Windows-Sandbox-Transparency M2)
-            // are a verb of the Windows interpose daemon, never of this host.
-            Request::LinkCreate(_) | Request::LinkQuery(_) => Ok(Response::error(
-                "Windows link requests are not supported by the FSKit host control service"
-                    .into(),
-                Some(libc::ENOTSUP as u32),
-            )
-            .as_ssz_bytes()),
+            // Link nodes for Windows links (Windows-Sandbox-Transparency M2,
+            // M3) are a verb of the Windows interpose daemon, never of this
+            // host.
+            Request::LinkCreate(_) | Request::LinkQuery(_) | Request::LinkDelete(_) => {
+                Ok(Response::error(
+                    "Windows link requests are not supported by the FSKit host control service"
+                        .into(),
+                    Some(libc::ENOTSUP as u32),
+                )
+                .as_ssz_bytes())
+            }
             // Handle-based FS verbs (remote / interpose mode) are served by the
             // AgentHarborFS daemon and the filesystem itself, not the FSKit host's
             // snapshot/branch control service.

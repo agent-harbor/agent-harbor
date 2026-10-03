@@ -246,6 +246,16 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     LinkQuery((Vec<u8>, LinkQueryRequest)),
+    /// Remove the reparse data of the link node at a path, which is not
+    /// followed: the node stays behind as an empty directory (a directory
+    /// symbolic link or junction) or an empty file (a file symbolic link) —
+    /// what `FSCTL_DELETE_REPARSE_POINT` does on NTFS
+    /// (Windows-Sandbox-Transparency M3).  Replies [`Response::LinkDelete`],
+    /// or `Response::Error` with `EINVAL` when the path is not a link.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    LinkDelete((Vec<u8>, LinkDeleteRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -447,6 +457,8 @@ pub enum Response {
     LinkCreate(LinkCreateResponse),
     /// Reply to [`Request::LinkQuery`].
     LinkQuery(LinkQueryResponse),
+    /// Reply to [`Request::LinkDelete`] (empty on success).
+    LinkDelete(LinkDeleteResponse),
 }
 
 /// Error response
@@ -820,6 +832,16 @@ pub struct LinkQueryResponse {
     /// One of the `LINK_KIND_*` codes.
     pub kind: u8,
 }
+
+/// [`Request::LinkDelete`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct LinkDeleteRequest {
+    pub path: Vec<u8>,
+}
+
+/// [`Response::LinkDelete`] payload (empty on success).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct LinkDeleteResponse {}
 
 /// Windows cross-process `DuplicateHandle` announcement payload (M3.10).
 ///
@@ -1768,6 +1790,14 @@ pub struct DirEntry {
     pub name: Vec<u8>,
     pub kind: u8, // 0=file, 1=directory, 2=symlink
     pub len: u64,
+    /// For a link (`kind == 2`), which link it is — one of the
+    /// `LINK_KIND_*` codes — so a Windows directory listing can report the
+    /// entry as NTFS does: a directory or not, with
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` and the link's reparse tag
+    /// (Windows-Sandbox-Transparency M3).  `0` for every other entry, and for
+    /// a link whose kind is unknown.  Appended at the END so the earlier
+    /// fields keep their wire offsets.
+    pub link_kind: u8,
 }
 
 /// Empty struct for queries without parameters
@@ -2763,6 +2793,17 @@ impl Request {
         ))
     }
 
+    /// [`Request::LinkDelete`]: remove the reparse data of the link node at
+    /// `path`.
+    pub fn link_delete(path: String) -> Self {
+        Self::LinkDelete((
+            b"1".to_vec(),
+            LinkDeleteRequest {
+                path: path.into_bytes(),
+            },
+        ))
+    }
+
     pub fn unlink(path: String) -> Self {
         Self::Unlink((
             b"1".to_vec(),
@@ -3027,6 +3068,10 @@ impl Response {
             target: target.into_bytes(),
             kind,
         })
+    }
+
+    pub fn link_delete() -> Self {
+        Self::LinkDelete(LinkDeleteResponse {})
     }
 
     pub fn fd_dup(fd: u32) -> Self {
@@ -3450,6 +3495,7 @@ impl DirEntry {
             name: name.into_bytes(),
             kind,
             len,
+            link_kind: 0,
         }
     }
 

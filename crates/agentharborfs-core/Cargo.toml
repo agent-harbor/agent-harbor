@@ -41,3 +41,9 @@ libc = { workspace = true }
 # Unix-only dev-dependencies (for tests that use raw syscalls)
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }
+
+# Windows-only dependencies: the 8.3 short-name resolver the shim and the
+# WinFsp adapter share, so a link target spelled with short names classifies
+# like its long spelling (Windows-Sandbox-Transparency M3).
+[target.'cfg(windows)'.dependencies]
+ah-win-short-names = { workspace = true }

@@ -85,9 +85,11 @@ Today's refusals that meet this bar: children the shim cannot load into (the arc
 § 5.8, lifted by a shim for that architecture) and processes started on the session's behalf by an
 out-of-process broker (§ 2.1, where AppContainer mode is the boundary).
 
-Some boundary operations are still refused where this section calls for virtualization: see the
-interim note in § 5.11 and the plan in
+One boundary operation is still refused where this section calls for virtualization — creating a
+drive-letter alias: see the interim note in § 5.11 and the plan in
 [Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org).
+Links are no longer refused (M3): in the workspace they are link nodes in the branch, in a writable
+carve-out they are created on the host (§ 5.11).
 
 ### Dual-mode architecture
 
@@ -818,13 +820,15 @@ host — proven to fail against a pre-fix shim.
 > identity of a drive it knows about. Two further aliasing mechanisms onto the
 > same volume were open until 2026-09-30, and are **closed** below.
 >
-> **Interim — conflicts with § 1.2.** The two closures below refuse _creating_ a drive-letter alias
-> and a boundary-crossing link. That keeps the host isolated but breaks transparency: a build step
-> that runs `subst` or `mklink` fails inside the sandbox and works outside it. The refusals stay as
-> the fail-closed behaviour until in-branch links and session-owned aliases replace them
-> ([Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)).
-> The _resolve_ halves are permanent: under § 1.2 they are what keeps a virtualized alias or link
-> classified by its real target.
+> **Interim — conflicts with § 1.2.** The first closure below refuses _creating_ a drive-letter
+> alias. That keeps the host isolated but breaks transparency: a build step that runs `subst` fails
+> inside the sandbox and works outside it. The refusal stays as the fail-closed behaviour until
+> session-owned aliases replace it
+> ([Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)
+> M5). The second closure refused creating a boundary-crossing link until M3 (2026-10-03), which
+> replaced the refusal with resolution: see "Links in a writable carve-out" below. The _resolve_
+> halves are permanent: under § 1.2 they are what keeps a virtualized alias or link classified by
+> its real target.
 
 **A second drive letter aliasing the workspace volume (closed 2026-09-30).** A
 sandboxed process can create a _second_ drive letter that aliases the workspace
@@ -871,11 +875,14 @@ and reach the host workspace / a blacklisted file through it. Closed with the
 same refuse-plus-resolve shape, and — per § 5.6's precedent (commit
 `0b86e605f`) — in both the shim and the adapter:
 
-- **Shim, refuse creation.** The `CreateSymbolicLinkW` hook and the
-  `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`, the code
-  `kernel32!DeviceIoControl` and `mklink /J` lower to) refuse to plant a reparse
-  point at an **out-of-workspace** location whose target resolves **into** the
-  workspace or a blacklisted directory (`reparse_creation_escapes`). A link
+- **Shim, resolve (since M3; until then, refuse creation).** Until
+  2026-10-03 the `CreateSymbolicLinkW` hook and the `NtFsControlFile` hook
+  (`FSCTL_SET_REPARSE_POINT`, the code `kernel32!DeviceIoControl` and
+  `mklink /J` lower to) refused to plant a reparse point at an
+  **out-of-workspace** location whose target resolved **into** the workspace or
+  a blacklisted directory. That refusal is gone: such a link is created on the
+  host, and the classifier follows the host links below a carve-out before it
+  decides a path's class (see "Links in a writable carve-out" below). A link
   created **inside** the workspace — by `CreateSymbolicLinkW` or by
   `FSCTL_SET_REPARSE_POINT` — is not this vector: it is a link node in the
   branch and never a reparse point on the backstore (see "Links created in the
@@ -972,12 +979,8 @@ entries. Now:
   a file symbolic link. `RemoveDirectoryW` removes a directory link, not its
   target.
 
-Not yet covered: directory enumeration (`FindFirstFileW`,
-`NtQueryDirectoryFile`) still lists a link as a plain entry (the daemon's
-`DirEntry` carries no link kind), `FSCTL_DELETE_REPARSE_POINT` is not mediated
-(the placeholder answers "not a reparse point"), and a target spelled through an
-8.3 short name is compared in that spelling. Links in a writable carve-out on a
-redirected drive are M4 (the WinFsp adapter).
+What M2 left — listings, `FSCTL_DELETE_REPARSE_POINT`, 8.3 spellings of a
+target, the link kind in an archive — is covered by M3 below.
 
 Regression coverage: `FsCore` unit tests in
 `crates/agentharborfs-core/src/tests/windows_links.rs` (creation, mid-path and
@@ -992,6 +995,101 @@ patching, `FSCTL_SET_REPARSE_POINT` routing), and end-to-end
 `workspace_link_probe`), which compare every link cell with the host on the
 interpose transport (§ 5.8 map on and off) and the WinFsp transport — all
 proven to fail on the pre-M2 code.
+
+**Links: listings, reparse-data removal, short-name targets, archives
+(2026-10-03,
+[Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)
+M3).** The rest of what § 1.2 asks of a link in the workspace:
+
+- **Listings.** `FindFirstFileW` and `NtQueryDirectoryFile` list a link as NTFS
+  does: `FILE_ATTRIBUTE_REPARSE_POINT` (with `FILE_ATTRIBUTE_DIRECTORY` for a
+  directory link), size 0, and the reparse tag in
+  `WIN32_FIND_DATAW::dwReserved0` / the `EaSize` member of every
+  `FILE_*_DIR_INFORMATION` class that has one
+  (<https://learn.microsoft.com/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataw>).
+  The daemon's `DirEntry` carries the link's kind (`link_kind`, appended to the
+  wire struct), and the shim formats it (`links::listing_attributes`). A
+  directory opened with `CreateFileW(FILE_FLAG_BACKUP_SEMANTICS)` — no
+  `FILE_DIRECTORY_FILE` — is now registered as a directory handle whenever the
+  daemon opened a directory stream for it; before, `NtQueryDirectoryFile` on it
+  (the route of `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`) went
+  to the kernel and listed the backstore copy: no lower-layer entries, links as
+  their empty placeholders.
+- **`FSCTL_DELETE_REPARSE_POINT`** on a handle that names a link node
+  (`FILE_FLAG_OPEN_REPARSE_POINT`) is checked as NTFS checks it — the input is
+  exactly a reparse-buffer header with `ReparseDataLength` 0 and the link's own
+  tag, else `STATUS_IO_REPARSE_DATA_INVALID` / `STATUS_IO_REPARSE_TAG_MISMATCH`
+  (<https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-delete-reparse-point>)
+  — and then `Request::LinkDelete` turns the node into an empty directory (a
+  directory link) or an empty file (a file symbolic link); the handle stops
+  reporting a reparse point. Any other handle goes to the file system, which
+  answers `STATUS_NOT_A_REPARSE_POINT` for a placeholder as for any plain object.
+- **8.3 spellings of a target.** `FsCore::expand_branch_links` respells a link's
+  target with the shared short-name resolver (`ah-win-short-names`, the rule of
+  § 5.6) against the session's roots before it decides whether the target is in
+  the branch, so a target spelled `C:\Users\LONGUS~1\…\ws\x` reaches the branch
+  (including a directory that exists only there) and one that names a
+  blacklisted directory through its short spelling stays denied.
+- **The daemon knows the session's blacklist and carve-outs.** The launcher
+  passes `--blacklist-path` / `--carveout-path` to `agentharborfs-daemon` as it
+  already passed `--overlay-path`. The shim classified every path it saw
+  against them, but the target of a link in the branch is resolved by the
+  daemon alone, which did not have them: a link in the workspace to a
+  blacklisted file was **read from the host** (measured on all three
+  configurations), and a link to a carve-out was read-only.
+- **Archives.** `export_branch_archive` writes a POSIX `pax` extended header
+  before each link entry with `AGENTHARBORFS.linkkind` (`symlink`,
+  `directory-symlink`, `junction`) and `AGENTHARBORFS.linktarget` (the target as
+  stored, which tar's `/`-separated link name cannot hold); import restores the
+  kind and the exact target. A reader that does not know the keywords sees a
+  symbolic link.
+
+**Links in a writable carve-out (2026-10-03, M3).** § 1.2: "Create a link
+inside a writable host carve-out — created on the host … with every access
+through it classified by its resolved target". The shim no longer refuses such
+a link. Instead, the classifier follows the **host** links below a carve-out
+root before it decides a path's class (`resolve_carveout_links`, in the shim's
+`windows/mod.rs`): each component below the root is asked about on the host
+(`GetFileAttributesW`, then `FSCTL_GET_REPARSE_POINT` on the link itself, under
+a hook guard); at a junction or symbolic link the target replaces the path
+walked so far, and the walk goes on while the result is still in a carve-out
+(at most 63 links). Links in the middle of a path are followed for every
+operation (`canonicalize_for_daemon`); the final component only for an open that
+follows links — `NtCreateFile` / `NtOpenFile` without `FILE_OPEN_REPARSE_POINT`
+and the directory a `FindFirstFileW` lists — so deleting, renaming or inspecting
+the link acts on the link. A path that leads out of the carve-out takes the
+class of where it leads: the workspace is served from the branch (a write
+through a junction from a carve-out into the workspace lands in the overlay,
+never in the host workspace), a blacklisted target is denied, a read-only
+passthrough target is readable and its writes are denied. The queries use the
+path's host spelling: a drive the § 5.8 map redirects is read through its
+pre-redirect volume-GUID name (§ 5.10), so a link the WinFsp adapter left on the
+host is followed too. Cost: nothing for a path outside every carve-out (a
+lexical test); one attribute query per component below the carve-out root for a
+path inside one.
+
+With the § 5.8 map on, the carve-out's drive is served by the WinFsp adapter,
+which still has no reparse-point support (M4): a junction cannot be set there
+(`ERROR_INVALID_FUNCTION`), and a symbolic link is created but cannot be
+inspected. Accesses through such a link are classified by its target all the
+same.
+
+Regression coverage: `FsCore` tests in `tests/windows_links.rs` (listing kinds,
+`delete_link`, short-name targets into the workspace and the blacklist) and
+`archive.rs` (`test_archive_round_trip_keeps_each_link_kind`); shim unit tests
+(`listing_attributes`, `check_delete_reparse`, the directory formatters,
+`kind_for_daemon_open`, `resolve_carveout_links_with` over a fake namespace);
+end-to-end, the `workspace_link_probe` matrix in
+`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`:
+`e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host` (now with
+listings, reparse-data removal, blacklisted and carve-out targets),
+`e2e_windows_sandbox_links_with_short_name_targets_behave_as_on_the_host`
+(fixtures on a volume that generates 8.3 names),
+`e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host_without_the_device_map`
+and `e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host` — each
+proven to fail on the pre-M3 tree. The carve-out cells with the map on stay in
+the ignored `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host`
+(M4).
 
 ---
 

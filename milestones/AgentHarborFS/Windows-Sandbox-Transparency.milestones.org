@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-10-03
-  :revision: 3
-  :current_milestone: M2 completed 2026-10-03 — links created in the workspace are link nodes in the branch (never reparse points in the backstore), followed anywhere in a path and classified by their target, and reported as on the host; the junction write-through and the unusable-symlink issues are closed.
-  :next_steps: M3 — the remaining shim work (links in a writable carve-out, the boundary-crossing refusal, directory-listing attributes, =FSCTL_DELETE_REPARSE_POINT=); M4 — reparse points in the WinFsp adapter.
+  :revision: 4
+  :current_milestone: M3 completed 2026-10-03 — links in the workspace are listed, removed (=FSCTL_DELETE_REPARSE_POINT=), resolved through 8.3 spellings and archived as on the host; links in a writable carve-out are created on the host and every access through them is classified by its resolved target; the shim no longer refuses links.
+  :next_steps: M4 — reparse points in the WinFsp adapter (carve-outs on a drive the § 5.8 map redirects); M5 — session-owned drive aliases.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -178,7 +178,8 @@
 
 ** M3: Links in the branch — interpose shim
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-10-03
    :END:
 
 *** Deliverables
@@ -195,6 +196,73 @@
       sandbox with the same results as outside; the host workspace and other
       host paths are unchanged afterwards; blacklisted targets stay denied.
       Proven to fail on the pre-M3 shim.
+
+*** Notes — outcome (2026-10-03)
+    Confirmed on =agents= @ =fd684f836= (the relevant code unchanged at
+    =30ccf95a3=) with the probe extended for M3, filed and pushed as issues
+    before the fix (=c1bf28269=), and closed by the fixing commit:
+    - =2026-10-03-directory-listings-in-the-sandbox-report-links-as-plain-entries.md=
+      — =FindFirstFileW= mapped the daemon's "symlink" entries to plain files;
+      =NtQueryDirectoryFile= on a directory opened with =CreateFileW= never
+      reached the daemon and listed the backstore copy (links as their
+      placeholders, lower-layer entries missing). Fixed: =DirEntry= carries
+      the link kind, the shim lists a link with =FILE_ATTRIBUTE_REPARSE_POINT=
+      and its tag (=dwReserved0= / =EaSize=), and a handle with a daemon
+      directory stream is a directory handle.
+    - =2026-10-03-fsctl-delete-reparse-point-does-not-remove-a-link-in-the-sandbox.md=
+      — fixed: the shim checks the request as NTFS does and sends
+      =Request::LinkDelete=; =FsCore::delete_link= leaves an empty directory
+      or file.
+    - =2026-10-03-a-link-target-spelled-with-8-3-short-names-is-compared-in-that-spelling.md=
+      — fixed: =expand_branch_links= respells a target with
+      =ah-win-short-names= against the session's roots.
+    - =2026-10-03-a-branch-archive-loses-the-kind-of-each-windows-link.md=
+      — fixed: a =pax= header (=AGENTHARBORFS.linkkind=,
+      =AGENTHARBORFS.linktarget=) before each link entry.
+    - Found while measuring, not in the M2 list:
+      =2026-10-03-a-link-in-the-workspace-reads-a-blacklisted-file-from-the-host.md=
+      (security: the daemon, which alone resolves a branch link's target, was
+      never given the blacklist or the carve-outs — now =--blacklist-path= /
+      =--carveout-path=) and
+      =2026-10-03-a-junction-in-a-carve-out-writes-to-a-read-only-host-directory.md=
+      (security, § 5.8 map off: closed by the carve-out resolution below).
+
+    Links in a writable carve-out: the refusal (=reparse_creation_escapes=)
+    is gone from both the =CreateSymbolicLinkW= and the =NtFsControlFile=
+    hooks; the classifier follows the host links below a carve-out root
+    (=resolve_carveout_links=; the final component only for an open that
+    follows links) and classifies the path where it leads. The queries read
+    the host volume through the § 5.10 identity, so a link on a redirected
+    drive is followed too — needed: with the refusal removed and that
+    resolution skipped, a directory symlink created through the WinFsp
+    adapter (net ON) wrote through to the host workspace in
+    =e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape=.
+    The resolve-at-classification code of =b637d718f= (drive aliases,
+    =FsCore::classify_path=, the adapter's =resolve_reparse_target=) stays.
+
+    Tests: the probe gained listing, =DELREP_*=, =SYMFILE_BL=,
+    =SYMDIR_CARVE=, =SHORT_*= and five carve-out cells (into the workspace,
+    the blacklist, a read-only directory, a file link). On the pre-M3 tree
+    (=fd684f836= with only the tests changed) every one of
+    =..._in_the_workspace_behave_as_on_the_host=, =..._never_reach_the_host=,
+    =..._with_short_name_targets_behave_as_on_the_host=,
+    =..._in_a_carveout_behave_as_on_the_host_without_the_device_map= and
+    =..._behave_as_measured_in_m1= failed; all pass now on interpose (map on
+    and off) and WinFsp, with
+    =e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape=.
+    Unit tests: =FsCore= (=tests/windows_links.rs=: listing kinds,
+    =delete_link=, short-name targets; =archive.rs= round trip — the archive
+    and the short-name workspace test fail on the pre-M3 code, the
+    short-name blacklist test passes there because =classify_path= already
+    canonicalised an existing target), shim (=listing_attributes=,
+    =check_delete_reparse=, formatters, =kind_for_daemon_open=,
+    =resolve_carveout_links_with=).
+
+    =e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host= stays
+    ignored: with the map on the carve-out is served by the WinFsp adapter,
+    which cannot set a junction (=ERROR_INVALID_FUNCTION=) and cannot report
+    the symbolic links it creates (M4). Accesses through such links are
+    classified by their target all the same.
 
 ** M4: Links in the branch — WinFsp transport
    :PROPERTIES:

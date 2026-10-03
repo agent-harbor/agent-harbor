@@ -4373,3 +4373,32 @@ subsections.
   the first line and the resolution is defence in depth.
 - Measured on the deterministic probe under both postures on this host; the
   classification unit tests are the exact, host-independent coverage.
+
+### 2026-10-03 — Carve-out links are resolved instead of refused (Windows-Sandbox-Transparency M3)
+
+The 2026-09-30 entry above refused creating a junction or directory symlink at
+an out-of-workspace location whose target was in the workspace or the
+blacklist (`reparse_creation_escapes`). Milestone M3 of
+`milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org` removed
+that refusal (§ 1.2: a link in a writable carve-out is "created on the host …
+with every access through it classified by its resolved target") and replaced
+it with resolution in the shim's classifier, `resolve_carveout_links`:
+
+- **What it costs.** Nothing for a path outside every carve-out root (one
+  lexical prefix test against the roots, already done for `is_carveout`). For
+  a path inside one, one `GetFileAttributesW` per component below the root,
+  plus one `FSCTL_GET_REPARSE_POINT` per link found, on the path's host
+  spelling — a redirected drive is read through its § 5.10 volume-GUID name,
+  so the queries never go through the WinFsp adapter. Not measured as a
+  benchmark: carve-outs are not on the bench-nim path.
+- **Why the refusal was not enough.** Measured on the pre-M3 tree with the
+  § 5.8 map off: a junction from a carve-out onto a _read-only passthrough_
+  directory (neither workspace nor blacklist, so not refused) let a write land
+  in that host directory. And with the refusal simply removed, a directory
+  symlink the WinFsp adapter created on the host (map on) wrote through to the
+  host workspace until the classifier read host links past the map.
+- **Also found.** The daemon resolves the targets of links stored in the
+  branch (M2) but was never given the session's blacklist or carve-outs, so a
+  link in the workspace read a blacklisted file from the host on all three
+  configurations; the launcher now passes `--blacklist-path` /
+  `--carveout-path`. See § 5.11 of `Local-Sandboxing-on-Windows.md`.

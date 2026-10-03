@@ -195,6 +195,7 @@ impl LowerFs for HostLowerFs {
                 is_dir: metadata.is_dir(),
                 is_symlink: metadata.is_symlink(),
                 len: metadata.len(),
+                link_kind: crate::LinkKind::of_host_file_type(&metadata.file_type()),
             });
         }
 

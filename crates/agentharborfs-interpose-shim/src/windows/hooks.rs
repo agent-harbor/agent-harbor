@@ -40,8 +40,10 @@ use super::skiplist::is_path_skipped_normalized;
 
 // ─── Win32 constants ─────────────────────────────────────────────────────────
 
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+// Listing attributes come from `links::listing_attributes`; the tests
+// compare against the same constants.
+#[cfg(test)]
+use super::links::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 /// `ERROR_ACCESS_DENIED` — the M4 write-deny result.
@@ -602,7 +604,7 @@ unsafe fn fd_open_via_daemon(
             super::handle_map::get().register(
                 handle,
                 std::ffi::OsString::from(abs_path),
-                super::handle_map::HandleKind::File,
+                super::handle_map::kind_for_daemon_open(false, resp.fd_id),
                 resp.fd_id,
             );
             if resp.reparse_tag != 0 {
@@ -1875,23 +1877,14 @@ stackable_hooks::hook! {
         let link_abs = match workspace_path(&link_path) {
             Some(p) => p,
             None => {
-                // § 5.11: refuse a symbolic link planted OUTSIDE the workspace
-                // whose target resolves INTO the workspace or a blacklisted
-                // directory — the kernel would follow it and reach the host
-                // workspace / a blacklisted file, bypassing classification.
-                // (A directory symlink is exactly what `mklink /D` creates.)
-                if super::reparse_creation_escapes(&link_path, &target) {
-                    let combined = format!("{} -> {}", link_path, target);
-                    log_hook_str(
-                        "CreateSymbolicLinkW",
-                        Some(&combined),
-                        None,
-                        "refused-boundary-crossing",
-                        Outcome::Error(ERROR_ACCESS_DENIED),
-                    );
-                    set_last_error(ERROR_ACCESS_DENIED);
-                    return 0;
-                }
+                // Outside the workspace the link is the host's to create —
+                // in a writable carve-out it is host state by declaration
+                // (§ 1.2); elsewhere the read-only-passthrough write-deny of
+                // the `NtCreateFile` it lowers to answers.  Whatever it points
+                // at, every access through it is classified by its resolved
+                // target (`super::resolve_carveout_links`), so a target in the
+                // workspace or a blacklisted directory is no reason to refuse
+                // it (Windows-Sandbox-Transparency M3).
                 log_hook_str("CreateSymbolicLinkW", Some(&link_path), None, "passthrough", Outcome::Ok);
                 return stackable_hooks::call_next!(
                     lpSymlinkFileName, lpTargetFileName, dwFlags
@@ -2022,6 +2015,8 @@ struct FindEntry {
     kind: u8,
     /// `DirEntry::len`: byte length of the default data stream.
     len: u64,
+    /// `DirEntry::link_kind`: a link's `LINK_KIND_*` wire code, else `0`.
+    link_kind: u8,
 }
 
 struct DirIterState {
@@ -2064,19 +2059,22 @@ fn write_find_data(data: *mut WIN32_FIND_DATAW, entry: &FindEntry) {
     unsafe {
         let name = entry.name.as_str();
         let is_dir = entry.kind == 1;
-        let attrs = if is_dir {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        };
+        // A link is listed with `FILE_ATTRIBUTE_REPARSE_POINT` and its tag
+        // in `dwReserved0`, as NTFS lists it (Windows-Sandbox-Transparency
+        // M3; see `links::listing_attributes`).
+        let (attrs, reparse_tag) = super::links::listing_attributes(is_dir, entry.link_kind);
         (*data).dwFileAttributes = attrs;
         (*data).ftCreationTime = std::mem::zeroed();
         (*data).ftLastAccessTime = std::mem::zeroed();
         (*data).ftLastWriteTime = std::mem::zeroed();
-        let size = if is_dir { 0 } else { entry.len };
+        let size = if is_dir || entry.link_kind != 0 {
+            0
+        } else {
+            entry.len
+        };
         (*data).nFileSizeHigh = (size >> 32) as u32;
         (*data).nFileSizeLow = (size & 0xFFFF_FFFF) as u32;
-        (*data).dwReserved0 = 0;
+        (*data).dwReserved0 = reparse_tag;
         (*data).dwReserved1 = 0;
         // cFileName is [u16; 260]; cAlternateFileName is [u16; 14].
         for slot in (*data).cFileName.iter_mut() {
@@ -2203,6 +2201,7 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<FindEntry>, u32> {
                     // Dropping it here is what zeroed every
                     // `FindFirstFileW` size.
                     len: e.len,
+                    link_kind: e.link_kind,
                 })
                 .collect();
             Ok(entries)
@@ -2262,7 +2261,13 @@ unsafe fn find_first_via_daemon(
         log_hook_str(api, Some(&path), None, "skip", Outcome::Ok);
         return None;
     }
-    let pattern = split_find_search_pattern(&path);
+    let mut pattern = split_find_search_pattern(&path);
+    // Listing a directory follows a link that names it: a host link below a
+    // writable carve-out lists its target, in the session's view when that
+    // is the workspace (Windows-Sandbox-Transparency M3).
+    if let Some(target) = super::follow_final_carveout_link(&pattern.dir_path) {
+        pattern.dir_path = target;
+    }
     let abs_path = match workspace_path(&pattern.dir_path) {
         Some(p) => p,
         None => {
@@ -2323,11 +2328,13 @@ unsafe fn find_first_via_daemon(
                 name: ".".to_string(),
                 kind: 1,
                 len: 0,
+                link_kind: 0,
             },
             FindEntry {
                 name: "..".to_string(),
                 kind: 1,
                 len: 0,
+                link_kind: 0,
             },
         ];
         with_dot_entries.extend(entries);
@@ -2967,6 +2974,7 @@ mod tests {
             name: "huge.bin".to_string(),
             kind: 0,
             len: SIZE,
+            link_kind: 0,
         };
         let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
@@ -2995,12 +3003,45 @@ mod tests {
             name: "subdir".to_string(),
             kind: 1,
             len: 4096,
+            link_kind: 0,
         };
         let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
         assert_eq!(data.nFileSizeHigh, 0);
         assert_eq!(data.nFileSizeLow, 0);
         assert_eq!(data.dwFileAttributes, FILE_ATTRIBUTE_DIRECTORY);
+    }
+
+    /// Windows-Sandbox-Transparency M3: `FindFirstFileW` lists a link with
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`, its tag in `dwReserved0` and size 0,
+    /// as NTFS does.
+    #[test]
+    fn find_data_reports_a_link_with_its_reparse_tag() {
+        use agentharborfs_proto::messages::{
+            IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, LINK_KIND_JUNCTION,
+            LINK_KIND_SYMLINK,
+        };
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let junction = FindEntry {
+            name: "l_junc".to_string(),
+            kind: 2,
+            len: 40,
+            link_kind: LINK_KIND_JUNCTION,
+        };
+        write_find_data(&mut data as *mut WIN32_FIND_DATAW, &junction);
+        assert_eq!(data.dwFileAttributes, 0x410);
+        assert_eq!(data.dwReserved0, IO_REPARSE_TAG_MOUNT_POINT);
+        assert_eq!((data.nFileSizeHigh, data.nFileSizeLow), (0, 0));
+
+        let symfile = FindEntry {
+            name: "l_symfile".to_string(),
+            kind: 2,
+            len: 9,
+            link_kind: LINK_KIND_SYMLINK,
+        };
+        write_find_data(&mut data as *mut WIN32_FIND_DATAW, &symfile);
+        assert_eq!(data.dwFileAttributes, 0x420);
+        assert_eq!(data.dwReserved0, IO_REPARSE_TAG_SYMLINK);
     }
 
     #[test]
@@ -3010,16 +3051,19 @@ mod tests {
                 name: "system".to_string(),
                 kind: 1,
                 len: 0,
+                link_kind: 0,
             },
             FindEntry {
                 name: "pure".to_string(),
                 kind: 1,
                 len: 0,
+                link_kind: 0,
             },
             FindEntry {
                 name: "stdlib.nimble".to_string(),
                 kind: 0,
                 len: 1234,
+                link_kind: 0,
             },
         ];
         assert_eq!(
@@ -3028,6 +3072,7 @@ mod tests {
                 name: "stdlib.nimble".to_string(),
                 kind: 0,
                 len: 1234,
+                link_kind: 0,
             }]
         );
     }

@@ -64,6 +64,30 @@ pub(crate) fn link_file_attributes(kind: u8) -> u32 {
         }
 }
 
+/// How a directory listing describes an entry the daemon reported
+/// (Windows-Sandbox-Transparency M3): `(FileAttributes, reparse tag)`.
+///
+/// A link (`link_kind`, a `LINK_KIND_*` wire code, non-zero) is listed as
+/// NTFS lists it: [`link_file_attributes`] and its reparse tag, which
+/// `FindFirstFileW` reports in `WIN32_FIND_DATAW::dwReserved0` and
+/// `NtQueryDirectoryFile` in the `EaSize` member of every class that has one
+/// — both hold the tag exactly when `FILE_ATTRIBUTE_REPARSE_POINT` is set
+/// (<https://learn.microsoft.com/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataw>,
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_full_dir_information>).
+/// Anything else is a directory or a normal file with no tag, as before.
+pub(crate) fn listing_attributes(is_dir: bool, link_kind: u8) -> (u32, u32) {
+    let tag = agentharborfs_proto::messages::reparse_tag_for_link_kind(link_kind);
+    if tag != 0 {
+        return (link_file_attributes(link_kind), tag);
+    }
+    let attributes = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    (attributes, 0)
+}
+
 /// Does a daemon `lstat` answer describe a link (`S_IFLNK`)?
 pub(crate) fn stat_is_link(stat: &StatData) -> bool {
     stat.st_mode & S_IFMT == S_IFLNK
@@ -218,6 +242,57 @@ pub(crate) fn route_set_reparse(tag: u32) -> SetReparseRoute {
         t if t & REPARSE_TAG_NAME_SURROGATE_BIT != 0 => SetReparseRoute::Refuse,
         _ => SetReparseRoute::PassThrough,
     }
+}
+
+/// `STATUS_IO_REPARSE_TAG_INVALID`: the caller named a reserved tag.
+pub(crate) const STATUS_IO_REPARSE_TAG_INVALID: i32 = 0xC000_0276_u32 as i32;
+/// `STATUS_IO_REPARSE_TAG_MISMATCH`: the tag is not the link's own.
+pub(crate) const STATUS_IO_REPARSE_TAG_MISMATCH: i32 = 0xC000_0277_u32 as i32;
+/// `STATUS_IO_REPARSE_DATA_INVALID`: a malformed request buffer.
+pub(crate) const STATUS_IO_REPARSE_DATA_INVALID: i32 = 0xC000_0278_u32 as i32;
+
+/// `REPARSE_DATA_BUFFER_HEADER_SIZE`: tag, data length, reserved.
+const REPARSE_DATA_BUFFER_HEADER_SIZE: usize = 8;
+/// `REPARSE_GUID_DATA_BUFFER_HEADER_SIZE`: the header plus the 16-byte GUID
+/// a non-Microsoft tag carries.
+const REPARSE_GUID_DATA_BUFFER_HEADER_SIZE: usize = 24;
+/// Bit 31 of a reparse tag: a Microsoft tag (no GUID in its buffers).
+const REPARSE_TAG_MICROSOFT_BIT: u32 = 0x8000_0000;
+
+/// Check a `FSCTL_DELETE_REPARSE_POINT` request against the link it is
+/// issued on (`link_tag`, the tag the link reports), as NTFS does
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-delete-reparse-point>):
+/// the input is exactly a `REPARSE_DATA_BUFFER` header (a
+/// `REPARSE_GUID_DATA_BUFFER` header for a non-Microsoft tag) whose
+/// `ReparseDataLength` is zero and whose tag is the link's own.  `Err`
+/// carries the NTSTATUS the file system returns for the first rule broken.
+pub(crate) fn check_delete_reparse(buf: &[u8], link_tag: u32) -> Result<(), i32> {
+    if buf.len() < REPARSE_DATA_BUFFER_HEADER_SIZE {
+        return Err(STATUS_IO_REPARSE_DATA_INVALID);
+    }
+    let Some(tag) = reparse_tag_of(buf) else {
+        return Err(STATUS_IO_REPARSE_DATA_INVALID);
+    };
+    // IO_REPARSE_TAG_RESERVED_ZERO / _ONE name no reparse point.
+    if tag <= 1 {
+        return Err(STATUS_IO_REPARSE_TAG_INVALID);
+    }
+    let data_length = buf
+        .get(4..6)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .ok_or(STATUS_IO_REPARSE_DATA_INVALID)?;
+    let header_size = if tag & REPARSE_TAG_MICROSOFT_BIT != 0 {
+        REPARSE_DATA_BUFFER_HEADER_SIZE
+    } else {
+        REPARSE_GUID_DATA_BUFFER_HEADER_SIZE
+    };
+    if data_length != 0 || buf.len() != header_size {
+        return Err(STATUS_IO_REPARSE_DATA_INVALID);
+    }
+    if tag != link_tag {
+        return Err(STATUS_IO_REPARSE_TAG_MISMATCH);
+    }
+    Ok(())
 }
 
 /// `NtQueryInformationFile` information classes whose reply carries the
@@ -415,6 +490,67 @@ mod tests {
         assert_eq!(route_set_reparse(0xA000_001D), SetReparseRoute::Refuse);
         // IO_REPARSE_TAG_DEDUP (0x80000013) names no other object.
         assert_eq!(route_set_reparse(0x8000_0013), SetReparseRoute::PassThrough);
+    }
+
+    #[test]
+    fn listings_report_links_as_ntfs_does() {
+        assert_eq!(
+            listing_attributes(false, LINK_KIND_JUNCTION),
+            (0x410, IO_REPARSE_TAG_MOUNT_POINT)
+        );
+        assert_eq!(
+            listing_attributes(false, LINK_KIND_DIRECTORY_SYMLINK),
+            (0x410, IO_REPARSE_TAG_SYMLINK)
+        );
+        assert_eq!(
+            listing_attributes(false, LINK_KIND_SYMLINK),
+            (0x420, IO_REPARSE_TAG_SYMLINK)
+        );
+        // Not a link: as before, and no tag.
+        assert_eq!(listing_attributes(true, 0), (FILE_ATTRIBUTE_DIRECTORY, 0));
+        assert_eq!(listing_attributes(false, 0), (FILE_ATTRIBUTE_NORMAL, 0));
+    }
+
+    fn delete_request(tag: u32, data_length: u16, total: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; total];
+        buf[..4].copy_from_slice(&tag.to_le_bytes());
+        buf[4..6].copy_from_slice(&data_length.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn delete_reparse_requests_are_checked_as_ntfs_checks_them() {
+        let junction = IO_REPARSE_TAG_MOUNT_POINT;
+        assert_eq!(
+            check_delete_reparse(&delete_request(junction, 0, 8), junction),
+            Ok(())
+        );
+        assert_eq!(
+            check_delete_reparse(&delete_request(IO_REPARSE_TAG_SYMLINK, 0, 8), junction),
+            Err(STATUS_IO_REPARSE_TAG_MISMATCH)
+        );
+        assert_eq!(
+            check_delete_reparse(&delete_request(junction, 4, 8), junction),
+            Err(STATUS_IO_REPARSE_DATA_INVALID)
+        );
+        // A Microsoft tag takes exactly the 8-byte header.
+        assert_eq!(
+            check_delete_reparse(&delete_request(junction, 0, 12), junction),
+            Err(STATUS_IO_REPARSE_DATA_INVALID)
+        );
+        assert_eq!(
+            check_delete_reparse(&[0u8; 4], junction),
+            Err(STATUS_IO_REPARSE_DATA_INVALID)
+        );
+        assert_eq!(
+            check_delete_reparse(&delete_request(0, 0, 8), junction),
+            Err(STATUS_IO_REPARSE_TAG_INVALID)
+        );
+        // A non-Microsoft tag carries a GUID: a 24-byte header.
+        assert_eq!(
+            check_delete_reparse(&delete_request(0x0000_1234, 0, 24), junction),
+            Err(STATUS_IO_REPARSE_TAG_MISMATCH)
+        );
     }
 
     #[test]

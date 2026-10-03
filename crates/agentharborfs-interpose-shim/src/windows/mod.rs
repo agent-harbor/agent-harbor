@@ -710,7 +710,53 @@ pub fn canonicalize_for_daemon(input: &str) -> Option<String> {
     // path's parents through the § 5.8 device map and was ~90–95 % of all
     // adapter operations (research log, 2026-09-23).  See `short_names`
     // for the rule that replaced it and why it is exact.
-    Some(classification_spelling(&normalized))
+    let spelled = classification_spelling(&normalized);
+
+    // A host link below a writable carve-out leads wherever its target is,
+    // and the path is classified there (§ 1.2; `resolve_carveout_links`).
+    // The final component is not followed: an operation on the link itself
+    // (delete, rename, attributes, an open with `FILE_OPEN_REPARSE_POINT`)
+    // acts on the carve-out object; the open hooks follow it themselves
+    // (`follow_final_carveout_link`).
+    Some(carveout_links_followed(&spelled, false).unwrap_or(spelled))
+}
+
+/// [`resolve_carveout_links`] for a classification spelling, after a cheap
+/// lexical test that it is under a carve-out at all — the classifier calls
+/// this for every path it sees.
+fn carveout_links_followed(spelled: &str, follow_final: bool) -> Option<String> {
+    let roots = classifier_roots()?;
+    if !lexically_under_any(spelled, &roots.carveout) {
+        return None;
+    }
+    resolve_carveout_links(spelled, follow_final)
+}
+
+/// For an open that follows links (no `FILE_OPEN_REPARSE_POINT`): where
+/// `input` leads when its final component is a host link below a writable
+/// carve-out — the kernel would follow it, so the open is classified by its
+/// target.  `None` when no such link is crossed.
+pub(crate) fn follow_final_carveout_link(input: &str) -> Option<String> {
+    let canonical = canonicalize_for_daemon(input)?;
+    carveout_links_followed(&canonical, true)
+}
+
+/// Does `input` lead, through a host link below a writable carve-out,
+/// somewhere other than where it is spelled?  Then its spelling says
+/// nothing about its class, and only its resolved path does.
+fn crosses_carveout_link(input: &str) -> bool {
+    let Some(roots) = classifier_roots() else {
+        return false;
+    };
+    let lexically_in_a_carveout = CARVEOUT_ROOTS
+        .get()
+        .is_some_and(|published| lexically_under_any(input, published))
+        || lexically_under_any(input, &roots.carveout);
+    if !lexically_in_a_carveout {
+        return false;
+    }
+    canonicalize_for_daemon(input)
+        .is_some_and(|canonical| !lexically_under_any(&canonical, &roots.carveout))
 }
 
 /// The classification roots — workspace, backstore, overlay caches,
@@ -868,7 +914,12 @@ fn in_root_class(
     long: fn(&ClassifierRoots) -> &[String],
 ) -> bool {
     if published.is_some_and(|roots| lexically_under_any(input, roots)) {
-        return true;
+        // A path spelled under a carve-out that leads out of it through a
+        // host link is in the class of where it leads, not of its spelling
+        // (Windows-Sandbox-Transparency M3).
+        if !crosses_carveout_link(input) {
+            return true;
+        }
     }
     let Some(roots) = classifier_roots() else {
         return false;
@@ -1876,23 +1927,26 @@ pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
     Some(out.to_string_lossy().into_owned())
 }
 
-// ─── Alias-creation refusal (§ 5.11) ──────────────────────────────────────
+// ─── Drive-letter aliases and host links (§ 5.11) ─────────────────────────
 //
 // The classifier resolves an already-existing drive-letter alias
-// (`dealias_drive_letter_path`), but the sandbox should also refuse to *create*
-// a new boundary-crossing alias in the first place — defence in depth, and the
-// only line that keeps such an alias out of the shared private device map at
-// all.  Real developer tooling never creates drive-letter aliases or junctions
-// that cross the workspace boundary: MSYS2/Cygwin, gcc/MinGW, git and cargo
-// build with ordinary files, directories and (occasionally) in-tree symlinks —
-// none of them run `subst`, call `DefineDosDevice`, create object-manager
-// symbolic links, or set reparse points that point from outside the workspace
-// into it.  So the § 5.11 decision "refuse vs. resolve" is **refuse** for
-// creation: a `DefineDosDevice*` that (re)defines or removes a drive letter,
-// an `NtCreateSymbolicLinkObject` that names a drive-letter object, a
-// `CreateSymbolicLink*` / `FSCTL_SET_REPARSE_POINT` that plants a reparse point
-// at an out-of-workspace path whose target resolves into the workspace or a
-// blacklisted directory — each is refused with `ACCESS_DENIED`.
+// (`dealias_drive_letter_path`).  Creating a new drive-letter alias is still
+// refused — a `DefineDosDevice*` that (re)defines or removes a drive letter
+// and an `NtCreateSymbolicLinkObject` that names a drive-letter object get
+// `ACCESS_DENIED` — until session-owned aliases replace the refusal
+// (Windows-Sandbox-Transparency M5); that also keeps such an alias out of the
+// shared private device map.
+//
+// Links are no longer refused (Windows-Sandbox-Transparency M3,
+// `Local-Sandboxing-on-Windows.md` § 1.2).  One created in the workspace is a
+// link node in the branch (M2).  One created in a writable carve-out is
+// created on the host — the carve-out is host state by declaration — and
+// every access through it is classified by its resolved target: the
+// classifier follows the host links below a carve-out root
+// (`resolve_carveout_links`) before it decides a path's class, so a junction
+// from a carve-out into the workspace reaches the session's branch, one into
+// a blacklisted directory stays denied, and one onto a read-only passthrough
+// directory is not writable.
 
 /// Capability marker: this shim confines alias creation (§ 5.11) — the
 /// `DefineDosDevice*` / `NtCreateSymbolicLinkObject` refusals are installed.
@@ -1984,21 +2038,216 @@ pub(crate) fn reparse_substitute_name(buf: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-/// Does creating a reparse point / symlink whose link object is at
-/// `link_path` and whose target is `target` cross the sandbox boundary from
-/// **outside** the workspace **into** the workspace or a blacklisted
-/// directory?  Such a link, placed where the shim does not mediate it, would
-/// let a later access reach the host workspace or a blacklisted file through
-/// the kernel's reparse resolution — so it is refused.  A link created inside
-/// the workspace is mediated by the daemon (overlay node) and is not this
-/// vector.
-pub(crate) fn reparse_creation_escapes(link_path: &str, target: &str) -> bool {
-    // Only an out-of-workspace link location is the escape vector.
-    if workspace_absolute(link_path).is_some() {
-        return false;
+/// The most links one path resolution follows — the limit `FsCore` applies to
+/// the branch's links, and Windows' own (`MAXIMUM_REPARSE_DEPTH`-style
+/// limits of 63 name-surrogate reparses per open).
+const MAX_HOST_LINK_HOPS: u32 = 63;
+
+/// What the host says about one existing-or-not path component.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HostEntry {
+    /// Nothing there: nothing below it exists either.
+    Missing,
+    /// An object that is not a link the kernel would follow.
+    Plain,
+    /// A junction / mount point or symbolic link whose target (its reparse
+    /// buffer's SubstituteName) is this.
+    Link(String),
+}
+
+/// Ask the host about `path` without following a link at its final
+/// component: `GetFileAttributesW`, then — for a reparse point —
+/// `FSCTL_GET_REPARSE_POINT` on the object itself.  Runs the real APIs under
+/// a hook guard (the classifier must not re-enter its own hooks), on the
+/// path's **host** spelling: a drive the § 5.8 map redirects is respelled to
+/// its pre-redirect volume-GUID name (`short_names::HostOracle::host_spelling`,
+/// the § 5.10 identity), so the query reads the host volume's own link
+/// rather than going through the WinFsp branch, and nothing is followed.
+fn host_entry(path: &str) -> HostEntry {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42, METHOD_BUFFERED, FILE_ANY_ACCESS).
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    // MAXIMUM_REPARSE_DATA_BUFFER_SIZE.
+    const MAX_REPARSE_BUFFER: usize = 16 * 1024;
+
+    let _guard = stackable_hooks::HookGuard::new();
+    let oracle = short_names::HostOracle {
+        redirected: redirected_drive_identities(),
+    };
+    let wide: Vec<u16> =
+        oracle.host_spelling(path).encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return HostEntry::Missing;
     }
-    let resolved = link_target_absolute(link_path, target);
-    workspace_absolute(&resolved).is_some() || is_blacklisted(&resolved)
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return HostEntry::Plain;
+    }
+    // SAFETY: as above; every other argument is a constant or null.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // It exists and is a reparse point we cannot read: classify it as
+        // spelled — the kernel's open of it fails the same way.
+        return HostEntry::Plain;
+    }
+    let mut buffer = vec![0u8; MAX_REPARSE_BUFFER];
+    let mut returned = 0u32;
+    // SAFETY: `buffer` is writable for its length; `handle` is live.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: `handle` is owned here and closed exactly once.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return HostEntry::Plain;
+    }
+    buffer.truncate(returned as usize);
+    // Only the two name-surrogate tags that alias another path are followed
+    // here; `reparse_substitute_name` answers `None` for every other tag.
+    match reparse_substitute_name(&buffer) {
+        Some(target) => HostEntry::Link(target),
+        None => HostEntry::Plain,
+    }
+}
+
+/// The host path a host link at `link_path` leads to: a relative target
+/// joined to the link's directory, an absolute drive-letter / UNC target as
+/// is, a volume-GUID target (`\??\Volume{…}\`, a volume mount point) mapped
+/// to its drive letter.  `None` for a target the classifier cannot name.
+fn host_link_target_path(link_path: &str, target: &str) -> Option<String> {
+    let stripped = strip_windows_namespace_prefix(target);
+    if stripped.len() >= 7 && stripped[..7].eq_ignore_ascii_case("Volume{") {
+        return nt_device_path_to_dos_path(target);
+    }
+    Some(link_target_absolute(link_path, target))
+}
+
+/// Follow the host links in `path` that live below a writable carve-out root
+/// (Windows-Sandbox-Transparency M3, `Local-Sandboxing-on-Windows.md` § 1.2):
+/// "Create a link inside a writable host carve-out — created on the host …
+/// with every access through it classified by its resolved target".
+///
+/// A carve-out is the one out-of-workspace place a sandboxed process may
+/// write, so it is where it can create a host link — a junction or symbolic
+/// link the kernel follows and the lexical classifier would not.  Every
+/// component below a carve-out root (the final one too when `follow_final`,
+/// i.e. for an open that follows links) is asked about on the host
+/// ([`host_entry`]); at a link the target replaces the path walked so far and
+/// the walk restarts on the result, which may itself be under a carve-out.
+/// It stops where the path leaves every carve-out: the workspace is the
+/// daemon's (which follows the branch's own links), and everything else is
+/// classified as the host path it is.
+///
+/// Returns the path reached when at least one link was crossed, else `None`
+/// — so a path with no link below a carve-out keeps its spelling.  Free for
+/// paths outside every carve-out (a lexical test against the roots); a
+/// carve-out path costs one attribute query per component below its root.
+/// On a drive the § 5.8 map redirects the queries still read the host
+/// volume ([`host_entry`]): the WinFsp adapter serves such a carve-out, and
+/// a host link in it leads, through the adapter, to the HOST target unless
+/// the classifier sends the access where the target is.
+pub(crate) fn resolve_carveout_links(path: &str, follow_final: bool) -> Option<String> {
+    resolve_carveout_links_with(
+        path,
+        follow_final,
+        &root_long_spellings(short_names::RootKind::Carveout),
+        &host_entry,
+    )
+}
+
+/// [`resolve_carveout_links`] over explicit `carveouts` and a host oracle —
+/// pure, so the walk is unit-tested against a fake namespace.
+pub(crate) fn resolve_carveout_links_with(
+    path: &str,
+    follow_final: bool,
+    carveouts: &[String],
+    host: &dyn Fn(&str) -> HostEntry,
+) -> Option<String> {
+    if carveouts.is_empty() {
+        return None;
+    }
+    let normalized_roots: Vec<String> = carveouts.iter().map(|r| blacklist_normalized(r)).collect();
+    let mut current = path.to_string();
+    let mut crossed = false;
+    for _ in 0..=MAX_HOST_LINK_HOPS {
+        let normalized = blacklist_normalized(&current);
+        // The deepest carve-out root `current` is under.
+        let Some((root_index, _)) = normalized_roots
+            .iter()
+            .enumerate()
+            .filter(|(_, root)| normalized == **root || normalized.starts_with(&format!("{root}/")))
+            .max_by_key(|(_, root)| root.len())
+        else {
+            break;
+        };
+        let root = carveouts[root_index].trim_end_matches(['\\', '/']);
+        let rest = current[root.len().min(current.len())..].trim_start_matches(['\\', '/']);
+        let components: Vec<&str> = rest.split(['\\', '/']).filter(|c| !c.is_empty()).collect();
+        let walk = if follow_final {
+            components.len()
+        } else {
+            components.len().saturating_sub(1)
+        };
+        let mut next = None;
+        let mut prefix = root.to_string();
+        for (index, component) in components.iter().take(walk).enumerate() {
+            prefix.push('\\');
+            prefix.push_str(component);
+            match host(&prefix) {
+                HostEntry::Missing => break,
+                HostEntry::Plain => {}
+                HostEntry::Link(target) => {
+                    let Some(mut resolved) = host_link_target_path(&prefix, &target) else {
+                        break;
+                    };
+                    for tail in &components[index + 1..] {
+                        resolved.push('\\');
+                        resolved.push_str(tail);
+                    }
+                    next = Some(
+                        self::nt_hooks::lexical_normalize_path(std::path::PathBuf::from(resolved))
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                    break;
+                }
+            }
+        }
+        match next {
+            Some(resolved) => {
+                current = resolved;
+                crossed = true;
+            }
+            None => break,
+        }
+    }
+    crossed.then_some(current)
 }
 
 /// Verification probe for the Cygwin-fork DllMain question.
@@ -4165,6 +4414,96 @@ mod tests {
         assert_eq!(
             link_target_absolute(r"C:\out\link", r"\\srv\share\x"),
             r"\\srv\share\x"
+        );
+    }
+
+    /// A fake host namespace for [`resolve_carveout_links_with`]: the paths
+    /// that exist, and the links among them (lower-cased keys).
+    fn fake_host(
+        existing: &'static [&'static str],
+        links: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> HostEntry {
+        move |path: &str| {
+            let key = path.to_ascii_lowercase();
+            if let Some((_, target)) =
+                links.iter().find(|(link, _)| link.to_ascii_lowercase() == key)
+            {
+                return HostEntry::Link(target.to_string());
+            }
+            if existing.iter().any(|p| p.to_ascii_lowercase() == key) {
+                HostEntry::Plain
+            } else {
+                HostEntry::Missing
+            }
+        }
+    }
+
+    #[test]
+    fn carveout_links_lead_where_their_targets_are() {
+        let carveouts = vec![r"C:\carve".to_string()];
+        let host = fake_host(
+            &[r"C:\carve\sub", r"C:\carve\sub\file.txt"],
+            &[
+                (r"C:\carve\wsjunc", r"\??\D:\ws"),
+                (r"C:\carve\rel", r"..\carve\sub"),
+                (r"C:\carve\sub\up", r"\??\C:\carve\wsjunc"),
+                (r"C:\carve\symfile", r"\??\D:\ws\tfile.txt"),
+            ],
+        );
+        let resolve = |path: &str, follow_final: bool| {
+            resolve_carveout_links_with(path, follow_final, &carveouts, &host)
+        };
+        // A junction in the middle of a path into the workspace.
+        assert_eq!(
+            resolve(r"C:\carve\wsjunc\sub\x.txt", false).as_deref(),
+            Some(r"D:\ws\sub\x.txt")
+        );
+        // The final component is followed only for an open that follows.
+        assert_eq!(resolve(r"C:\carve\wsjunc", false), None);
+        assert_eq!(resolve(r"C:\carve\wsjunc", true).as_deref(), Some(r"D:\ws"));
+        assert_eq!(
+            resolve(r"C:\carve\symfile", true).as_deref(),
+            Some(r"D:\ws\tfile.txt")
+        );
+        // A relative target resolves against the link's directory and can
+        // land in the carve-out again; a chain is followed to its end.
+        assert_eq!(
+            resolve(r"C:\carve\rel\file.txt", true).as_deref(),
+            Some(r"C:\carve\sub\file.txt")
+        );
+        assert_eq!(
+            resolve(r"C:\carve\sub\up\y", false).as_deref(),
+            Some(r"D:\ws\y")
+        );
+        // No link crossed: the spelling is kept.
+        assert_eq!(resolve(r"C:\carve\sub\file.txt", true), None);
+        // Below a missing component nothing exists to be a link.
+        assert_eq!(resolve(r"C:\carve\nope\wsjunc\x", true), None);
+        // Outside every carve-out the classifier resolves nothing.
+        assert_eq!(resolve(r"C:\elsewhere\wsjunc\x", true), None);
+        assert_eq!(
+            resolve_carveout_links_with(r"C:\carve\wsjunc\x", true, &[], &host),
+            None
+        );
+    }
+
+    #[test]
+    fn a_carveout_link_cycle_stops() {
+        let carveouts = vec![r"C:\carve".to_string()];
+        let host = fake_host(
+            &[],
+            &[
+                (r"C:\carve\a", r"\??\C:\carve\b"),
+                (r"C:\carve\b", r"\??\C:\carve\a"),
+            ],
+        );
+        // Ends after the hop limit instead of looping forever; where it ends
+        // is still in the carve-out.
+        let reached = resolve_carveout_links_with(r"C:\carve\a\x", false, &carveouts, &host)
+            .expect("links were crossed");
+        assert!(
+            reached.to_ascii_lowercase().starts_with(r"c:\carve\"),
+            "{reached}"
         );
     }
 

@@ -130,10 +130,10 @@ pub struct FILE_NETWORK_OPEN_INFORMATION {
     pub FileAttributes: u32,
 }
 
-// ─── Win32-style attribute flags used in the BASIC_INFORMATION result ──────
-
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+// Directory-listing attributes come from `links::listing_attributes`; the
+// tests compare against the same constants.
+#[cfg(test)]
+use super::links::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 
 // ─── NtCreateFile constants ────────────────────────────────────────────────
 //
@@ -894,11 +894,10 @@ unsafe fn nt_fd_open_via_daemon(
             // HANDLE.  The daemon's `windows_fd_open` allocates the
             // dir stream when it detects the backstore path is a
             // directory; see `daemon.rs::windows_fd_open` step 6.
-            let kind = if (create_options & FILE_DIRECTORY_FILE) != 0 {
-                super::handle_map::HandleKind::Directory
-            } else {
-                super::handle_map::HandleKind::File
-            };
+            let kind = super::handle_map::kind_for_daemon_open(
+                (create_options & FILE_DIRECTORY_FILE) != 0,
+                resp.fd_id,
+            );
             super::handle_map::get().register(
                 handle,
                 std::ffi::OsString::from(abs_path),
@@ -1027,6 +1026,13 @@ stackable_hooks::hook! {
                 CreateOptions, EaBuffer, EaLength
             );
         }
+
+        // An open that follows links, of a host link below a writable
+        // carve-out, reaches the link's target: classify it there
+        // (Windows-Sandbox-Transparency M3).  A pass-through still hands the
+        // kernel the caller's own spelling, which it follows to the same
+        // object.
+        let raw_path = follow_final_link_for_open(raw_path, CreateOptions);
 
         // Milestone M3 (spec §5.2 row 5, `Blacklisted`): deny access to
         // any path under a configured blacklist root BEFORE the
@@ -1230,6 +1236,9 @@ stackable_hooks::hook! {
                 IoStatusBlock, ShareAccess, OpenOptions
             );
         }
+
+        // See `NtCreateFile`: a carve-out link is classified by its target.
+        let raw_path = follow_final_link_for_open(raw_path, OpenOptions);
 
         // Milestone M3: see `NtCreateFile` above for rationale.  Same
         // early deny before workspace_absolute so paths OUTSIDE the
@@ -1951,6 +1960,30 @@ stackable_hooks::hook! {
     }
 }
 
+/// The path an open is classified by: `raw_path`, or — when the open follows
+/// links (`create_options` without `FILE_OPEN_REPARSE_POINT`) and its final
+/// component is a host link below a writable carve-out — where that link
+/// leads (`super::follow_final_carveout_link`).  Links in the middle of a
+/// path are followed by the classifier itself (`canonicalize_for_daemon`).
+fn follow_final_link_for_open(raw_path: String, create_options: u32) -> String {
+    if create_options & FILE_OPEN_REPARSE_POINT != 0 {
+        return raw_path;
+    }
+    match super::follow_final_carveout_link(&raw_path) {
+        Some(target) => {
+            log_hook_str(
+                "shim:carveout-link",
+                Some(&raw_path),
+                Some(&target),
+                "follow-final",
+                Outcome::Ok,
+            );
+            target
+        }
+        None => raw_path,
+    }
+}
+
 // ─── M3.7: daemon-forward NtQueryDirectoryFile{,Ex} ───────────────────────
 //
 // Before M3.7 these hooks passed through to the real ntdll for any
@@ -2100,6 +2133,11 @@ pub(crate) struct DirEntryView {
     /// field from directory-query results when deciding whether a
     /// discovered `.exe` is runnable.
     pub len: u64,
+    /// For a link, its `LINK_KIND_*` wire code (`DirEntry::link_kind`);
+    /// `0` otherwise.  A link is listed as NTFS lists it — with
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` and its reparse tag
+    /// (Windows-Sandbox-Transparency M3).
+    pub link_kind: u8,
 }
 
 impl From<PendingDirEntry> for DirEntryView {
@@ -2108,6 +2146,7 @@ impl From<PendingDirEntry> for DirEntryView {
             name_utf16: e.name_utf16,
             is_dir: e.is_dir,
             len: e.len,
+            link_kind: e.link_kind,
         }
     }
 }
@@ -2118,6 +2157,7 @@ impl From<&DirEntryView> for PendingDirEntry {
             name_utf16: e.name_utf16.clone(),
             is_dir: e.is_dir,
             len: e.len,
+            link_kind: e.link_kind,
         }
     }
 }
@@ -2194,12 +2234,15 @@ pub(crate) unsafe fn write_one_entry(
 
     let entry_ptr = unsafe { buf.add(offset) };
     let next_offset: u32 = if is_last { 0 } else { padded_size as u32 };
-    let attrs: u32 = if entry.is_dir {
-        FILE_ATTRIBUTE_DIRECTORY
+    // `ea_size` is the reparse tag for a link: the `EaSize` member of the
+    // classes that have one holds the tag whenever `FileAttributes` carries
+    // `FILE_ATTRIBUTE_REPARSE_POINT` (see `links::listing_attributes`).
+    let (attrs, ea_size) = super::links::listing_attributes(entry.is_dir, entry.link_kind);
+    let end_of_file = if entry.is_dir || entry.link_kind != 0 {
+        0
     } else {
-        FILE_ATTRIBUTE_NORMAL
+        entry.len as i64
     };
-    let end_of_file = if entry.is_dir { 0 } else { entry.len as i64 };
     let allocation_size = end_of_file;
 
     // Zero the header first so unused fields (timestamps we don't
@@ -2229,7 +2272,7 @@ pub(crate) unsafe fn write_one_entry(
                 (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
-                (*h).EaSize = 0;
+                (*h).EaSize = ea_size;
             }
         }
         FILE_BOTH_DIRECTORY_INFORMATION => {
@@ -2241,7 +2284,7 @@ pub(crate) unsafe fn write_one_entry(
                 (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
-                (*h).EaSize = 0;
+                (*h).EaSize = ea_size;
                 (*h).ShortNameLength = 0;
                 // ShortName left zeroed by the write_bytes above.
             }
@@ -2255,7 +2298,7 @@ pub(crate) unsafe fn write_one_entry(
                 (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
-                (*h).EaSize = 0;
+                (*h).EaSize = ea_size;
                 (*h).ShortNameLength = 0;
                 (*h).FileId = 0;
             }
@@ -2269,7 +2312,7 @@ pub(crate) unsafe fn write_one_entry(
                 (*h).AllocationSize = allocation_size;
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
-                (*h).EaSize = 0;
+                (*h).EaSize = ea_size;
                 (*h).FileId = 0;
             }
         }
@@ -2502,6 +2545,7 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
                         name_utf16,
                         is_dir,
                         len: e.len,
+                        link_kind: e.link_kind,
                     });
                 }
             }
@@ -2971,15 +3015,18 @@ stackable_hooks::hook! {
     }
 }
 
-// ─── Alias-creation refusal at the NT layer (§ 5.11) ──────────────────────
+// ─── Aliases and links at the NT layer (§ 5.11) ───────────────────────────
 //
 // `DefineDosDevice` and `subst` are the Win32 route to a drive-letter alias;
 // a process can reach the same object-manager symlink directly through
-// `NtCreateSymbolicLinkObject`.  A junction / mount point is set with
-// `FSCTL_SET_REPARSE_POINT`, which `kernel32!DeviceIoControl` and `mklink /J`
-// lower to `NtFsControlFile`.  Hooking these two NT entry points refuses the
-// same boundary-crossing aliases the Win32 hooks refuse, so a tool that skips
-// kernel32 (Go, an MSYS2 fork child, a direct-`Nt*` caller) cannot slip past.
+// `NtCreateSymbolicLinkObject`, which refuses the same drive-letter aliases
+// the Win32 hooks refuse, so a tool that skips kernel32 (Go, an MSYS2 fork
+// child, a direct-`Nt*` caller) cannot slip past.  A junction / mount point
+// is set with `FSCTL_SET_REPARSE_POINT`, which `kernel32!DeviceIoControl`
+// and `mklink /J` lower to `NtFsControlFile`: on a workspace object it
+// becomes a link node in the branch (M2); in a writable carve-out it is
+// created on the host and every access through it is classified by its
+// resolved target (M3).
 
 /// `FSCTL_SET_REPARSE_POINT` — the file-system control code that writes a
 /// reparse point (junction, mount point or symlink) onto an open handle.
@@ -2988,6 +3035,11 @@ const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 /// `FSCTL_GET_REPARSE_POINT` (`CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42,
 /// METHOD_BUFFERED, FILE_ANY_ACCESS)`) — reads a handle's reparse point.
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+/// `FSCTL_DELETE_REPARSE_POINT` (`CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 43,
+/// METHOD_BUFFERED, FILE_SPECIAL_ACCESS)`) — removes a handle's reparse
+/// point, leaving the object:
+/// <https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-delete-reparse-point>.
+const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00AC;
 /// The 8-byte `REPARSE_DATA_BUFFER` header (tag, data length, reserved): the
 /// least `FSCTL_GET_REPARSE_POINT` output buffer that is not
 /// `STATUS_BUFFER_TOO_SMALL`.
@@ -3132,6 +3184,55 @@ unsafe fn get_reparse_point_from_branch(
     Some(status)
 }
 
+/// `FSCTL_DELETE_REPARSE_POINT` on a handle that names a link node itself
+/// (Windows-Sandbox-Transparency M3): the request is checked as NTFS checks
+/// it (`links::check_delete_reparse`), then the node loses its reparse data
+/// and stays behind as an empty directory or file (`Request::LinkDelete`),
+/// and the handle stops reporting a reparse point.  `None` for any other
+/// handle: its object is a real one (a placeholder is never a reparse point;
+/// a host object answers for itself), so the file system answers.
+unsafe fn delete_reparse_point_in_branch(
+    handle: HANDLE,
+    iosb: *mut IO_STATUS_BLOCK,
+    buf: &[u8],
+) -> Option<NTSTATUS> {
+    const EINVAL: u32 = 22;
+    let link_tag = super::handle_map::get().reparse_tag(handle);
+    if link_tag == 0 {
+        return None;
+    }
+    let link_path = handle_workspace_path(handle)?;
+    let status = match super::links::check_delete_reparse(buf, link_tag) {
+        Err(status) => status,
+        Ok(()) => match send_daemon_request(Request::link_delete(link_path.clone())) {
+            Some(Ok(Response::LinkDelete(_))) => {
+                super::handle_map::get().set_reparse_tag(handle, 0);
+                STATUS_SUCCESS
+            }
+            Some(Ok(Response::Error(err))) if err.code == Some(EINVAL) => {
+                STATUS_NOT_A_REPARSE_POINT
+            }
+            Some(Ok(ref resp @ Response::Error(_))) => daemon_error_to_ntstatus(resp),
+            Some(Ok(_)) => STATUS_UNSUCCESSFUL,
+            Some(Err(_)) | None => STATUS_DAEMON_UNREACHABLE,
+        },
+    };
+    let outcome = if status >= 0 {
+        Outcome::Ok
+    } else {
+        Outcome::Error(status as u32)
+    };
+    log_hook_str(
+        "NtFsControlFile",
+        Some(&link_path),
+        None,
+        "LinkDelete",
+        outcome,
+    );
+    write_iosb(iosb, status, 0);
+    Some(status)
+}
+
 stackable_hooks::hook! {
     unsafe fn NtCreateSymbolicLinkObject(
         LinkHandle: *mut HANDLE,
@@ -3181,7 +3282,27 @@ stackable_hooks::hook! {
                 return status;
             }
         }
-        // Only inspect a reparse-point write; everything else passes through.
+        // Removing a link's reparse data: the node stays, as an empty
+        // directory or file (Windows-Sandbox-Transparency M3).
+        if FsControlCode == FSCTL_DELETE_REPARSE_POINT {
+            let buf: &[u8] = if InputBuffer.is_null() {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(InputBuffer as *const u8, InputBufferLength as usize)
+                }
+            };
+            if let Some(status) = unsafe { delete_reparse_point_in_branch(FileHandle, IoStatusBlock, buf) } {
+                return status;
+            }
+        }
+        // A reparse-point write on a workspace object becomes a link node in
+        // the branch, never a reparse point in the backstore
+        // (Windows-Sandbox-Transparency M2).  Anywhere else — a writable
+        // carve-out — the link is created on the host, which is host state by
+        // declaration; every later access through it is classified by its
+        // resolved target (`super::resolve_carveout_links`), so it is not
+        // refused (Windows-Sandbox-Transparency M3, § 1.2).
         if FsControlCode == FSCTL_SET_REPARSE_POINT
             && !InputBuffer.is_null()
             && InputBufferLength as usize >= 8
@@ -3189,26 +3310,8 @@ stackable_hooks::hook! {
             let buf = unsafe {
                 std::slice::from_raw_parts(InputBuffer as *const u8, InputBufferLength as usize)
             };
-            // In the workspace: a link node in the branch, never a reparse
-            // point in the backstore (Windows-Sandbox-Transparency M2).
             if let Some(status) = unsafe { set_reparse_point_in_branch(FileHandle, IoStatusBlock, buf) } {
                 return status;
-            }
-            if let Some(target) = super::reparse_substitute_name(buf) {
-                // The link object is the file the handle already names.
-                if let Some(link_nt_name) = query_handle_nt_name(FileHandle) {
-                    if super::reparse_creation_escapes(&link_nt_name, &target) {
-                        log_hook_str(
-                            "NtFsControlFile",
-                            Some(&link_nt_name),
-                            Some(&target),
-                            "refused-boundary-crossing-reparse",
-                            Outcome::Error(STATUS_ACCESS_DENIED as u32),
-                        );
-                        write_iosb(IoStatusBlock, STATUS_ACCESS_DENIED, 0);
-                        return STATUS_ACCESS_DENIED;
-                    }
-                }
             }
         }
         stackable_hooks::call_next!(
@@ -3632,6 +3735,7 @@ mod tests {
             name_utf16: name.encode_utf16().collect(),
             is_dir,
             len,
+            link_kind: 0,
         }
     }
 
@@ -3919,6 +4023,67 @@ mod tests {
         assert_eq!(attrs_at(&buf, 0), FILE_ATTRIBUTE_DIRECTORY);
         let off2 = next_offset_at(&buf, 0) as usize;
         assert_eq!(attrs_at(&buf, off2), FILE_ATTRIBUTE_NORMAL);
+    }
+
+    /// Windows-Sandbox-Transparency M3: a link is listed as NTFS lists it —
+    /// `FILE_ATTRIBUTE_REPARSE_POINT` (with `FILE_ATTRIBUTE_DIRECTORY` for a
+    /// directory link), size 0, and the reparse tag in `EaSize` for every
+    /// class that has one.
+    #[test]
+    fn write_dir_entries_to_buffer_reports_links_with_their_reparse_tag() {
+        use agentharborfs_proto::messages::{
+            IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, LINK_KIND_JUNCTION,
+            LINK_KIND_SYMLINK,
+        };
+        let mut junction = fake_entry_with_len("l_junc", false, 99);
+        junction.link_kind = LINK_KIND_JUNCTION;
+        let mut symfile = fake_entry_with_len("l_symfile", false, 9);
+        symfile.link_kind = LINK_KIND_SYMLINK;
+        let entries = vec![junction, symfile];
+        // (class, offset of EaSize) for the classes that carry it.
+        for (class, ea_size_at) in [
+            (dir_info_class::FILE_FULL_DIRECTORY_INFORMATION, 64usize),
+            (dir_info_class::FILE_BOTH_DIRECTORY_INFORMATION, 64),
+            (dir_info_class::FILE_ID_BOTH_DIRECTORY_INFORMATION, 64),
+            (dir_info_class::FILE_ID_FULL_DIRECTORY_INFORMATION, 64),
+        ] {
+            let mut buf = vec![0u8; 1024];
+            let _ = unsafe {
+                write_dir_entries_to_buffer(buf.as_mut_ptr(), buf.len(), &entries, class, false)
+            }
+            .expect("write should succeed");
+            let ea_size = |at: usize| {
+                u32::from_le_bytes(buf[at + ea_size_at..at + ea_size_at + 4].try_into().unwrap())
+            };
+            assert_eq!(attrs_at(&buf, 0), 0x410, "class {class}: a junction");
+            assert_eq!(ea_size(0), IO_REPARSE_TAG_MOUNT_POINT, "class {class}");
+            assert_eq!(
+                end_of_file_at(&buf, 0),
+                0,
+                "class {class}: a link has no size"
+            );
+            let second = next_offset_at(&buf, 0) as usize;
+            assert_eq!(
+                attrs_at(&buf, second),
+                0x420,
+                "class {class}: a file symlink"
+            );
+            assert_eq!(ea_size(second), IO_REPARSE_TAG_SYMLINK, "class {class}");
+        }
+        // FILE_DIRECTORY_INFORMATION has no EaSize, but the attributes still
+        // say "reparse point".
+        let mut buf = vec![0u8; 1024];
+        let _ = unsafe {
+            write_dir_entries_to_buffer(
+                buf.as_mut_ptr(),
+                buf.len(),
+                &entries,
+                dir_info_class::FILE_DIRECTORY_INFORMATION,
+                false,
+            )
+        }
+        .expect("write should succeed");
+        assert_eq!(attrs_at(&buf, 0), 0x410);
     }
 
     #[test]
