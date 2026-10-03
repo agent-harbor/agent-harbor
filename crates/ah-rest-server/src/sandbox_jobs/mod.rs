@@ -62,6 +62,29 @@ pub struct SpawnSpec {
     pub labels: BTreeMap<String, String>,
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
+    /// Where the launcher records how the job command itself ended
+    /// (`{"exitCode":N}` / `{"signal":S}`), see [`CommandStatus`].
+    pub command_status_path: PathBuf,
+}
+
+/// How the job command itself ended, as recorded by its launcher, as opposed
+/// to the launcher's own status ([`JobExit::exit_code`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandStatus {
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+}
+
+impl CommandStatus {
+    /// Read a launcher's status record. A missing or malformed record means
+    /// the command's status is unknown (it never ran, or the launcher died).
+    pub fn read(path: &std::path::Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
 }
 
 /// How a job's process ended.
@@ -70,6 +93,8 @@ pub struct JobExit {
     /// Exit code; `128 + signal` for signal deaths (shell convention).
     pub exit_code: Option<i32>,
     pub detail: Option<String>,
+    /// The job command's own status, when the launcher recorded it.
+    pub command: Option<CommandStatus>,
 }
 
 impl JobExit {
@@ -79,6 +104,7 @@ impl JobExit {
             return Self {
                 exit_code: Some(code),
                 detail: None,
+                command: None,
             };
         }
         #[cfg(unix)]
@@ -88,12 +114,14 @@ impl JobExit {
                 return Self {
                     exit_code: Some(128 + sig),
                     detail: Some(format!("terminated by signal {sig}")),
+                    command: None,
                 };
             }
         }
         Self {
             exit_code: None,
             detail: Some(format!("unknown exit status {status:?}")),
+            command: None,
         }
     }
 }
@@ -648,6 +676,8 @@ impl SandboxJobManager {
                     state: SandboxJobState::Pending,
                     termination_reason: None,
                     exit_code: None,
+                    command_exit_code: None,
+                    command_signal: None,
                     error: None,
                     labels: req.labels.clone(),
                     command: req.command.clone(),
@@ -717,6 +747,7 @@ impl SandboxJobManager {
                 labels: req.labels.clone(),
                 stdout_path: job_dir.join("stdout.log"),
                 stderr_path: job_dir.join("stderr.log"),
+                command_status_path: job_dir.join("command-status.json"),
             })
         })();
         let spawned = match prepared {
@@ -808,6 +839,7 @@ impl SandboxJobManager {
             let exit = exit.await.unwrap_or(JobExit {
                 exit_code: None,
                 detail: Some("job watcher lost".into()),
+                command: None,
             });
             let Some(manager) = weak.upgrade() else {
                 return;
@@ -836,6 +868,9 @@ impl SandboxJobManager {
                 r.job.state = SandboxJobState::Exited;
                 r.job.termination_reason = Some(SandboxTerminationReason::Completed);
                 r.job.exit_code = exit.exit_code;
+                let command = exit.command.unwrap_or_default();
+                r.job.command_exit_code = command.exit_code;
+                r.job.command_signal = command.signal;
                 r.job.error = exit.detail;
                 r.job.ended_at = Some(Utc::now());
             });

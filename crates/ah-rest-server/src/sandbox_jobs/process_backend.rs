@@ -34,7 +34,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use super::{JobControl, JobExit, SpawnSpec, SpawnedJob, SubstrateBackend};
+use super::{CommandStatus, JobControl, JobExit, SpawnSpec, SpawnedJob, SubstrateBackend};
 
 /// Environment variable carrying the job id (owner tag) into every job.
 pub const JOB_ID_ENV: &str = "AH_SANDBOX_JOB_ID";
@@ -127,16 +127,21 @@ impl SubstrateBackend for ProcessSubstrateBackend {
             }
         }
 
+        let command_status_path = spec.command_status_path.clone();
         let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
         let (reaped_tx, reaped_rx) = tokio::sync::watch::channel(false);
         std::thread::Builder::new()
             .name(format!("sbj-wait-{pid}"))
             .spawn(move || {
                 let exit = match child.wait() {
-                    Ok(status) => JobExit::from_status(status),
+                    Ok(status) => JobExit {
+                        command: CommandStatus::read(&command_status_path),
+                        ..JobExit::from_status(status)
+                    },
                     Err(e) => JobExit {
                         exit_code: None,
                         detail: Some(format!("waiting for job process failed: {e}")),
+                        command: None,
                     },
                 };
                 let _ = reaped_tx.send(true);

@@ -350,6 +350,24 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
     }
 }
 
+/// Record how the sandboxed command ended (see `--command-status-file`).
+/// Written to a temporary sibling and renamed, so a reader never sees a
+/// partial record.
+#[cfg(target_os = "linux")]
+fn write_command_status_file(path: &Path, status: std::process::ExitStatus) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let record = match (status.code(), status.signal()) {
+        (Some(code), _) => serde_json::json!({ "exitCode": code }),
+        (None, Some(signal)) => serde_json::json!({ "signal": signal }),
+        (None, None) => anyhow::bail!("unclassifiable command status {status:?}"),
+    };
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&record)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_systemctl(systemd_run: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -872,6 +890,17 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub labels: Vec<String>,
 
+    /// Write the sandboxed command's own exit status to this file once it
+    /// ends, as JSON: `{"exitCode":N}`, or `{"signal":S}` for a signal death.
+    /// This command's own exit status keeps its 0/1 contract; the file is how
+    /// a supervisor (the daemon's sandbox-job backend, spec
+    /// `REST-Service/Direct-Sandbox-Launch.md` § Exit codes) learns the
+    /// command's status without parsing logs. Absent when the command never
+    /// ran (a setup failure). Linux only for now.
+    #[arg(long = "command-status-file", value_name = "PATH", hide = true)]
+    #[serde(skip)]
+    pub command_status_file: Option<PathBuf>,
+
     /// Command and arguments to run in the sandbox
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     #[serde(skip)]
@@ -1205,8 +1234,11 @@ impl SandboxRunArgs {
             agentharborfs_socket,
             branch_id,
             command,
+            command_status_file,
             ..
         } = self;
+        #[cfg(not(target_os = "linux"))]
+        let _ = command_status_file;
 
         // Auto-detect branch ID from environment (set by `ah agent branch enter`)
         let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
@@ -1722,7 +1754,28 @@ impl SandboxRunArgs {
                 "Executing command in sandbox"
             );
 
-            let exec_result = sandbox.exec_process().await;
+            let exec_result = match command_status_file.as_deref() {
+                None => sandbox.exec_process().await,
+                Some(status_file) => match sandbox.exec_process_status().await {
+                    Ok(status) => {
+                        if let Err(err) = write_command_status_file(status_file, status) {
+                            tracing::warn!(
+                                error = %ErrorChain(&err),
+                                path = %status_file.display(),
+                                "could not record the command's exit status"
+                            );
+                        }
+                        if status.success() {
+                            Ok(())
+                        } else {
+                            Err(sandbox_core::error::Error::Execution(
+                                sandbox_core::process::describe_child_exit(status),
+                            ))
+                        }
+                    }
+                    Err(err) => Err(err),
+                },
+            };
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -7200,6 +7253,7 @@ mod tests {
             ttl: None,
             job_name: None,
             labels: Vec::new(),
+            command_status_file: None,
             command: vec!["true".to_string()],
         }
     }
