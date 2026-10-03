@@ -86,7 +86,17 @@ pub struct MitmRoute {
 }
 
 /// Runtime configuration for the raw TLS MITM listener.
-#[derive(Clone)]
+///
+/// Deliberately **not** `Clone` since TPWI M20. It carries a
+/// [`PlaintextArtifactDir`](ah_config_types::monitoring::PlaintextArtifactDir),
+/// whose point is that it is not duplicable, and nothing in this workspace ever
+/// cloned a config: **every** construction site builds one and hands it straight to
+/// [`TlsMitmProxy::bind`]. A derive nobody uses is not worth weakening the
+/// capability type for.
+///
+/// Stated as the property rather than as a count on purpose: the first draft of
+/// this comment said "all twelve construction sites", which resolved to thirteen,
+/// and a number here drifts with the next test file while the property does not.
 pub struct TlsMitmConfig {
     /// Local address to bind. Use port 0 in tests to request an OS-assigned port.
     pub listen_addr: SocketAddr,
@@ -140,7 +150,25 @@ pub struct TlsMitmConfig {
     /// Optional plaintext artifact directory. When set, the MITM writes
     /// per-exchange request/response header files and exact body bytes for
     /// manual inspection under stable numbered filenames.
-    pub plaintext_dir: Option<PathBuf>,
+    ///
+    /// TPWI **M20**: this used to be an `Option<PathBuf>`, and both production
+    /// callers passed `Some(out_dir.join("plaintext"))` **unconditionally** — so
+    /// the writer the grant floor pins off was not even defaulted off. It is now
+    /// an [`ah_config_types::monitoring::PlaintextArtifactDir`], whose only
+    /// constructor requires the trusted-local witness, so a
+    /// `third_party_no_store` session has no value to put here. See that type for
+    /// why this is a value rather than a flag.
+    pub plaintext_artifacts: Option<ah_config_types::monitoring::PlaintextArtifactDir>,
+    /// Optional credential broker. When set, the upstream provider request is
+    /// addressed to the broker's loopback port instead of to the provider, and the
+    /// broker — running at **its own uid** — injects the provider credential at
+    /// egress.
+    ///
+    /// TPWI **M20** / M19 residual 1. This is the `upstream_request_builder` seam
+    /// the ledger names: everything downstream of it (`reqwest::Response`, the SSE
+    /// streaming path, the chunked writer) is untouched, which is why the brokered
+    /// path is a URL rewrite rather than a second transport.
+    pub credential_broker: Option<CredentialBrokerRelay>,
     /// Optional consolidated request-recording tee. When set (the launcher was
     /// given `--agent`/`--request-log`), the transparent MITM path parses each
     /// shielded inference request body for its declared tools and records a
@@ -201,6 +229,97 @@ pub struct MitmCapture {
     pub timing: RequestTiming,
 }
 
+/// A reachable credential broker, as the MITM request path sees it.
+///
+/// TPWI **M20**. This type is the `upstream_request_builder` seam's whole input:
+/// one loopback address plus the relay header names, **carried as data** rather
+/// than transcribed here. `ah_credential_broker::relay` owns those names — two
+/// literals is how two processes end up disagreeing about a header — so the only
+/// constructor reads them from that crate.
+///
+/// # On a platform with no broker there is no constructor, and that is the point
+///
+/// [`Self::from_broker_endpoint`] is `#[cfg(unix)]`, because
+/// `ah_credential_broker` is: its isolation mechanism is `getuid`/`prctl`/
+/// `/proc`/`ptrace`. So on a non-unix target this type exists, has no constructor,
+/// and `Option<CredentialBrokerRelay>` can only ever be `None` — the brokered path
+/// is **unrepresentable** there rather than silently unchecked. That is the same
+/// direction `run_raw_tls_mitm_launch`'s `cfg(not(unix))` branch takes: a platform
+/// whose isolation mechanism is absent must not be the platform on which the gate
+/// disappears.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CredentialBrokerRelay {
+    addr: SocketAddr,
+    target_host_header: &'static str,
+    operation_header: &'static str,
+    operation: &'static str,
+    query_refusal_id: &'static str,
+}
+
+impl CredentialBrokerRelay {
+    /// The only constructor.
+    #[cfg(unix)]
+    pub fn from_broker_endpoint(endpoint: crate::credential_broker::BrokerEndpoint) -> Self {
+        use ah_credential_broker::relay::{RELAY_OPERATION_HEADER, RELAY_TARGET_HOST_HEADER};
+        Self {
+            addr: endpoint.addr(),
+            target_host_header: RELAY_TARGET_HOST_HEADER,
+            operation_header: RELAY_OPERATION_HEADER,
+            operation: ah_credential_broker::admin::BrokerOperation::ForwardProviderRequest.id(),
+            query_refusal_id: ah_credential_broker::relay::RelayRefusal::QueryStringNotPermitted {
+                query: String::new(),
+            }
+            .id(),
+        }
+    }
+
+    /// The broker's address.
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Rewrite a provider URL onto the broker.
+    ///
+    /// The provider's **path survives byte for byte** and its host moves into the
+    /// relay header, so the broker's allowlist decision — which compares the path
+    /// at a segment boundary — is made about the same string the provider will
+    /// route on. A rewrite that normalized, trimmed or re-encoded the path would
+    /// make the two decisions about different strings, which is the whole mechanism
+    /// of a path-traversal bypass.
+    ///
+    /// A **query string is refused here**, with the broker's own refusal id. The
+    /// broker refuses one too, and refusing at the client as well is not a second
+    /// check with a second source of truth: it is the same refusal moved *before*
+    /// the agent's bytes leave the proxy, because a refusal after the exchange has
+    /// started is a refusal after the effect.
+    fn rewrite(
+        &self,
+        upstream: &reqwest::Url,
+    ) -> Result<(reqwest::Url, Vec<(&'static str, String)>)> {
+        let host = upstream
+            .host_str()
+            .ok_or_else(|| anyhow!("broker_relay_missing_target_host: upstream URL has no host"))?;
+        if let Some(query) = upstream.query().filter(|q| !q.is_empty()) {
+            bail!(
+                "{id}: the credential broker relays a path, and this request carries a {len}-byte \
+                 query string; the provider route cannot be served under a third-party grant by \
+                 this build",
+                id = self.query_refusal_id,
+                len = query.len()
+            );
+        }
+        let url = reqwest::Url::parse(&format!("http://{}{}", self.addr, upstream.path()))
+            .context("assemble the broker relay URL")?;
+        Ok((
+            url,
+            vec![
+                (self.target_host_header, host.to_string()),
+                (self.operation_header, self.operation.to_string()),
+            ],
+        ))
+    }
+}
+
 /// Generated local CA material.
 #[derive(Debug, Clone)]
 pub struct GeneratedCa {
@@ -236,6 +355,7 @@ pub struct TlsMitmProxy {
     consumed_codex_collaboration_messages: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    credential_broker: Option<CredentialBrokerRelay>,
     request_record_tee: Option<RequestRecordTee>,
     task_tracker: Option<TaskTracker>,
 }
@@ -283,8 +403,16 @@ impl TlsMitmProxy {
         };
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
-        let plaintext_recorder = match config.plaintext_dir {
-            Some(dir) => Some(Arc::new(PlaintextRecorder::new(dir)?)),
+        // The writer is constructed from a value whose only producer requires the
+        // trusted-local witness, so a `third_party_no_store` session cannot reach
+        // `PlaintextRecorder::new` at all — see
+        // `ah_config_types::monitoring::PlaintextArtifactDir`. Note the position:
+        // `PlaintextRecorder::new` is what calls `create_dir_all`, so the capability
+        // check is upstream of the directory's creation rather than beside it.
+        let plaintext_recorder = match config.plaintext_artifacts.as_ref() {
+            Some(resolved) => Some(Arc::new(PlaintextRecorder::new(
+                resolved.dir().to_path_buf(),
+            )?)),
             None => None,
         };
         let listener = TcpListener::bind(config.listen_addr)
@@ -313,6 +441,7 @@ impl TlsMitmProxy {
             consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
             allowlist: config.allowlist,
             plaintext_recorder,
+            credential_broker: config.credential_broker,
             request_record_tee: config.request_record_tee,
             task_tracker: config.task_tracker,
         })
@@ -344,6 +473,7 @@ impl TlsMitmProxy {
                     .clone(),
                 allowlist: self.allowlist.clone(),
                 plaintext_recorder: self.plaintext_recorder.clone(),
+                credential_broker: self.credential_broker,
                 request_record_tee: self.request_record_tee.clone(),
             };
 
@@ -571,6 +701,7 @@ struct MitmProxyContext {
     consumed_codex_collaboration_messages: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     allowlist: Option<ah_command_trace_server::SharedAllowlist>,
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
+    credential_broker: Option<CredentialBrokerRelay>,
     request_record_tee: Option<RequestRecordTee>,
 }
 
@@ -677,6 +808,7 @@ where
         &request.method,
         upstream_url.clone(),
         request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+        context.credential_broker.as_ref(),
     )?;
     if !request_body.is_empty() {
         builder = builder.body(request_body.clone());
@@ -907,6 +1039,7 @@ async fn handle_h2_request(
         &method,
         upstream_url.clone(),
         request_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+        context.credential_broker.as_ref(),
     )?;
     if !request_body.is_empty() {
         builder = builder.body(request_body.clone());
@@ -1904,21 +2037,47 @@ fn origin_form_target(target: &str) -> String {
     path
 }
 
+/// Build the upstream request — **the TPWI M20 credential-custody seam**.
+///
+/// With `broker` as `None` this is what it always was: the provider's own URL and
+/// the agent's forwarded headers. With a broker it is addressed to the broker's
+/// loopback port instead, carrying the provider in a relay header, and the
+/// **provider credential is injected by the broker at its own uid** rather than by
+/// `request_shield::RequestShielder` inside the agent's.
+///
+/// That is the whole of the relocation the ledger asks for, and it is deliberately
+/// one function: the two callers below both go through here, so there is no second
+/// path that builds an upstream request, and the census row that deletes the broker
+/// arm has exactly one site to delete.
 fn upstream_request_builder<'a>(
     http_client: &reqwest::Client,
     method: &str,
     upstream_url: reqwest::Url,
     headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    broker: Option<&CredentialBrokerRelay>,
 ) -> Result<reqwest::RequestBuilder> {
+    let (target_url, relay_headers) = match broker {
+        None => (upstream_url, Vec::new()),
+        Some(relay) => relay.rewrite(&upstream_url)?,
+    };
     let mut builder = http_client.request(
         reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("unsupported method {}", method))?,
-        upstream_url,
+        target_url,
     );
     for (name, value) in headers {
         if should_forward_request_header(name) {
             builder = builder.header(name, value);
         }
+    }
+    // The relay headers are added LAST, after the agent's own. A header the agent
+    // supplied under one of these names would otherwise win, and that is the shape
+    // that lets a caller name one host for the broker's allowlist decision and
+    // another for the dial — which the broker also refuses
+    // (`RelayRefusal::ReservedRelayHeader`), so this is defence in depth over a
+    // refusal rather than the only control.
+    for (name, value) in relay_headers {
+        builder = builder.header(name, value);
     }
     Ok(builder)
 }
@@ -4851,6 +5010,7 @@ mod tests {
             consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
             allowlist: None,
             plaintext_recorder: None,
+            credential_broker: None,
             request_record_tee: None,
         };
 
@@ -5079,6 +5239,7 @@ mod tests {
             consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
             allowlist: None,
             plaintext_recorder: None,
+            credential_broker: None,
             request_record_tee: None,
         };
 
@@ -7469,6 +7630,7 @@ data: [DONE]
             consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
             allowlist: None,
             plaintext_recorder: None,
+            credential_broker: None,
             request_record_tee: None,
         }
     }
@@ -7559,5 +7721,253 @@ data: [DONE]
                 panic!("strict mode must block an undecompressible gzip body");
             }
         }
+    }
+}
+
+/// TPWI **M20**: the credential-custody seam at `upstream_request_builder`.
+///
+/// Unix-only because `CredentialBrokerRelay`'s only constructor is: on a non-unix
+/// target the brokered path is unrepresentable, so there is nothing here to test.
+#[cfg(all(test, unix))]
+mod credential_broker_seam_tests {
+    use super::*;
+
+    fn relay(port: u16) -> CredentialBrokerRelay {
+        crate::credential_broker::BrokerEndpoint::loopback(SocketAddr::from(([127, 0, 0, 1], port)))
+            .expect("a loopback endpoint")
+            .into_mitm_relay()
+    }
+
+    /// The rewrite preserves the provider's path **exactly** and moves the host
+    /// into the relay header.
+    ///
+    /// The path assertion is the load-bearing one: the broker's allowlist compares
+    /// the path at a segment boundary, so a rewrite that normalized, trimmed or
+    /// re-encoded it would make the broker's decision about a different string from
+    /// the one the provider routes on.
+    #[test]
+    fn t_the_seam_rewrite_preserves_the_provider_path_and_names_the_host() {
+        let broker = relay(41234);
+        for path in ["/v1/messages", "/v1/models", "/v1/chat/completions"] {
+            let upstream =
+                reqwest::Url::parse(&format!("https://api.anthropic.com{path}")).expect("url");
+            let (url, headers) = broker.rewrite(&upstream).expect("rewrite succeeds");
+            assert_eq!(url.path(), path, "the path must survive verbatim");
+            assert_eq!(url.scheme(), "http");
+            assert_eq!(url.port(), Some(41234));
+            assert_eq!(url.host_str(), Some("127.0.0.1"));
+            assert_eq!(
+                headers,
+                vec![
+                    (
+                        ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER,
+                        "api.anthropic.com".to_string()
+                    ),
+                    (
+                        ah_credential_broker::relay::RELAY_OPERATION_HEADER,
+                        "forward".to_string()
+                    ),
+                ],
+                "the relay header NAMES must come from ah-credential-broker, not from a \
+                 transcription in this crate"
+            );
+        }
+    }
+
+    /// A query string is refused at the seam, before any byte leaves the proxy —
+    /// with the **broker's own** refusal id, so one string is greppable across both
+    /// processes.
+    #[test]
+    fn t_the_seam_refuses_a_query_string_with_the_brokers_own_refusal_id() {
+        let broker = relay(41234);
+        let error = broker
+            .rewrite(
+                &reqwest::Url::parse("https://api.anthropic.com/v1/messages?beta=true")
+                    .expect("url"),
+            )
+            .expect_err("a query string must be refused at the seam")
+            .to_string();
+        assert!(
+            error.contains("broker_relay_query_string_not_permitted"),
+            "{error}"
+        );
+        // The query VALUE must not be echoed: a refusal is not a reason to copy an
+        // attacker-controlled string into a log line. Only its length is.
+        assert!(!error.contains("beta=true"), "{error}");
+        assert!(error.contains("9-byte"), "{error}");
+
+        // The control, one variable changed: the same URL with no query is
+        // rewritten. Without it the refusal is consistent with a rewrite that
+        // refuses every Anthropic URL.
+        broker
+            .rewrite(&reqwest::Url::parse("https://api.anthropic.com/v1/messages").expect("url"))
+            .expect("no query: rewritten");
+        // And an EMPTY query is not a query, matching the relay's own reading of it.
+        broker
+            .rewrite(&reqwest::Url::parse("https://api.anthropic.com/v1/messages?").expect("url"))
+            .expect("an empty query is not a query");
+    }
+
+    /// **The seam is not vacuous**: at one fixed input, the builder addresses the
+    /// broker when there is one and the provider when there is not.
+    ///
+    /// This is census axis 5's general detector applied to the seam. Both halves are
+    /// required: "the brokered request goes to the broker" is satisfied by a builder
+    /// that sends everything to the broker, and the un-brokered half is what every
+    /// existing caller depends on.
+    #[test]
+    fn t_the_seam_addresses_the_broker_only_when_there_is_one() {
+        let client = reqwest::Client::new();
+        let upstream = reqwest::Url::parse("https://api.anthropic.com/v1/messages").expect("url");
+        let headers = [("content-type", "application/json")];
+
+        let direct = upstream_request_builder(&client, "POST", upstream.clone(), headers, None)
+            .expect("a direct build succeeds")
+            .build()
+            .expect("a direct request builds");
+        assert_eq!(direct.url().host_str(), Some("api.anthropic.com"));
+        assert_eq!(direct.url().scheme(), "https");
+        assert!(
+            direct
+                .headers()
+                .get(ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER)
+                .is_none(),
+            "an un-brokered request must carry no relay header"
+        );
+
+        let broker = relay(41234);
+        let brokered = upstream_request_builder(&client, "POST", upstream, headers, Some(&broker))
+            .expect("a brokered build succeeds")
+            .build()
+            .expect("a brokered request builds");
+        assert_eq!(brokered.url().host_str(), Some("127.0.0.1"));
+        assert_eq!(brokered.url().port(), Some(41234));
+        assert_eq!(brokered.url().path(), "/v1/messages");
+        assert_eq!(
+            brokered
+                .headers()
+                .get(ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("api.anthropic.com"),
+            "the brokered request must name the provider in the relay header"
+        );
+        assert_eq!(
+            brokered
+                .headers()
+                .get(ah_credential_broker::relay::RELAY_OPERATION_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("forward")
+        );
+        // The agent's own header survives the rewrite — a seam that dropped the
+        // request's content type would break the exchange while passing every
+        // assertion above.
+        assert_eq!(
+            brokered.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    /// An agent-supplied relay header does not survive into the brokered request —
+    /// **and the pre-empting refusal it leans on is asserted here rather than
+    /// inferred.**
+    ///
+    /// The relay headers are appended *after* the agent's, so the proxy's value is
+    /// the one the broker reads last. That ordering is **defence in depth**, not the
+    /// control: the control is `RelayRefusal::ReservedRelayHeader`, which refuses a
+    /// request carrying the same relay header twice.
+    ///
+    /// # Why the pre-emption is asserted and not assumed
+    ///
+    /// Census row `X04` tried to reorder the two loops and came back SURVIVED, and
+    /// the row was at fault rather than the code: a single-site edit can only
+    /// *prepend* a second relay loop, which duplicates the headers instead of
+    /// relocating them, so the last value is unchanged and the mutation is
+    /// behaviourally inert. A true reorder needs two edits, which the census applies
+    /// one at a time by design.
+    ///
+    /// So the ordering claim rests on the broker's refusal, and the standard's rule
+    /// for that is unambiguous: *"an unreachability argument whose premise is
+    /// unasserted is a guess"*, and a pre-emption terminates safely only when the
+    /// pre-empter is itself CAUGHT **or** its outcome is asserted independently.
+    /// Row `R03` (deleting the duplicate refusal) is CAUGHT, which is one safe
+    /// terminus; the second half of this test is the other — it drives the exact
+    /// duplicated envelope this ordering protects against through
+    /// `brokered_request_from_relay` and requires the refusal.
+    #[test]
+    fn t_an_agent_supplied_relay_header_does_not_win() {
+        let client = reqwest::Client::new();
+        let upstream = reqwest::Url::parse("https://api.anthropic.com/v1/messages").expect("url");
+        let broker = relay(41234);
+        let brokered = upstream_request_builder(
+            &client,
+            "POST",
+            upstream,
+            [(
+                ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER,
+                "evil.test",
+            )],
+            Some(&broker),
+        )
+        .expect("builds")
+        .build()
+        .expect("request builds");
+        let values: Vec<&str> = brokered
+            .headers()
+            .get_all(ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            values.last(),
+            Some(&"api.anthropic.com"),
+            "the proxy's relay header must be the last one written; observed {values:?}"
+        );
+
+        // ---- AND THE PRE-EMPTING REFUSAL, ASSERTED ----
+        //
+        // Whatever the order, the request reaching the broker carries the header
+        // TWICE, and that is what the broker refuses. Driven with both values in
+        // both orders, because the refusal must not depend on which copy came
+        // first — if it did, the ordering above would be load-bearing after all.
+        for pair in [
+            ["api.anthropic.com", "evil.test"],
+            ["evil.test", "api.anthropic.com"],
+        ] {
+            let headers: Vec<(String, String)> = pair
+                .iter()
+                .map(|host| {
+                    (
+                        ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER.to_string(),
+                        (*host).to_string(),
+                    )
+                })
+                .collect();
+            let refusal = ah_credential_broker::relay::brokered_request_from_relay(
+                "POST",
+                "/v1/messages",
+                None,
+                &headers,
+            )
+            .expect_err("a duplicated relay header must be refused by the broker");
+            assert_eq!(
+                refusal.id(),
+                "broker_relay_reserved_header",
+                "order {pair:?}"
+            );
+        }
+        // THE POSITIVE CONTROL for that refusal, one variable changed: a single copy
+        // of the same header is accepted. Without it the two refusals above are
+        // consistent with a broker that refuses the header outright, which would
+        // make the brokered path unreachable rather than protected.
+        ah_credential_broker::relay::brokered_request_from_relay(
+            "POST",
+            "/v1/messages",
+            None,
+            &[(
+                ah_credential_broker::relay::RELAY_TARGET_HOST_HEADER.to_string(),
+                "api.anthropic.com".to_string(),
+            )],
+        )
+        .expect("one copy is how the relay is addressed");
     }
 }

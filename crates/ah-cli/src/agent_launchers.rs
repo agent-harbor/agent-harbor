@@ -879,14 +879,42 @@ pub(crate) fn secret_shielding_env_exports_for_launch(
 /// the config hierarchy merged with the per-invocation CLI override (CLI wins
 /// per scalar; secret sources accumulate). Returns `None` when neither side
 /// requests shielding so callers keep behavior identical when shielding is off.
-pub(crate) fn resolve_effective_secret_shielding(
+///
+/// # The consent gate (TPWI M20, M17 residual 5)
+///
+/// A declared source whose **shape leaves the workspace** (absolute, `~`,
+/// parent-traversal, `from-env`, wide glob) needs *"user, org, or system scope
+/// **plus explicit user consent**"* — `specs/Configuration.md` §"Trust-tiered
+/// secret-shielding sources". The scope half is the policy floor's; the consent
+/// half is [`crate::secret_source_consent`], and **this is where its verdict is
+/// applied**, because this is the single resolution point both
+/// `ah agent start` and the direct launchers go through.
+///
+/// The cut is made on the returned config's declared source lists, which is
+/// upstream of [`secret_shielding_env_exports`] — so an unconsented source
+/// becomes neither an `AH_SHIELD_FROM` nor an `AH_SHIELD_ENV` export, and
+/// therefore neither a `--shield-from` nor a `--shield-env` flag in
+/// [`secret_shielding_launch_args`]. Cutting at the export site instead would
+/// leave the source in the config object every other consumer of this function
+/// reads.
+///
+/// `pub` rather than `pub(crate)` so the milestone's verification test can drive
+/// *this* function instead of a re-implementation of it: M16's census rows `ST12`
+/// and `LP02b` both survived a 135-row sweep *"because every test classified an
+/// already-read value and nothing read the actual source"*.
+pub fn resolve_effective_secret_shielding(
     cli_override: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
     repo_path: Option<&str>,
 ) -> anyhow::Result<Option<ah_config_types::secret_shielding::SecretShieldingConfig>> {
     // Mirror how sibling sections (e.g. `[sandbox]`, `[credentials]`) are
     // consumed: load the merged config via config-core and read the typed view.
-    let layered = match crate::config::load_config(repo_path, None, None) {
-        Ok(result) => result.config.secret_shielding().cloned(),
+    // The provenance comes from the SAME load, so the consent gate below cannot
+    // disagree with the merged document about which scope declared what.
+    let (layered, provenance) = match crate::config::load_config(repo_path, None, None) {
+        Ok(result) => (
+            result.config.secret_shielding().cloned(),
+            Some(result.provenance),
+        ),
         Err(error) => {
             // A malformed/unreadable config must not crash the launcher; fall
             // back to the CLI override alone (matching pre-config behavior).
@@ -894,9 +922,24 @@ pub(crate) fn resolve_effective_secret_shielding(
                 error = %error,
                 "Failed to load layered [secret-shielding] config; using CLI override only"
             );
-            None
+            (None, None)
         }
     };
+
+    // The per-invocation flags' own sources, captured BEFORE the merge: after it
+    // there is no way to tell a CLI-declared source from a config-declared one,
+    // and the two have different consent rules.
+    let cli_declared: std::collections::HashSet<String> = cli_override
+        .iter()
+        .flat_map(|config| config.secrets.iter())
+        .flat_map(|source| {
+            source
+                .from_files
+                .iter()
+                .cloned()
+                .chain(source.from_env.iter().map(|name| format!("${name}")))
+        })
+        .collect();
 
     let mut effective = match (layered, cli_override) {
         (Some(mut base), Some(over)) => {
@@ -912,10 +955,76 @@ pub(crate) fn resolve_effective_secret_shielding(
     // already filters empties from the override side).
     effective.secrets.retain(|source| !source.is_empty());
 
+    if let Some(provenance) = provenance.as_ref() {
+        apply_secret_source_consent(&mut effective, provenance, &cli_declared);
+    }
+
     if effective.is_noop() {
         return Ok(None);
     }
     Ok(Some(effective))
+}
+
+/// Apply [`crate::secret_source_consent`] to the resolved source lists, and log
+/// the **provenance audit field** for every source that survived.
+///
+/// Split out of [`resolve_effective_secret_shielding`] so the consent decision
+/// and the merge are separately readable; it is not a second entry point.
+fn apply_secret_source_consent(
+    effective: &mut ah_config_types::secret_shielding::SecretShieldingConfig,
+    provenance: &config_core::provenance::Provenance,
+    cli_declared: &std::collections::HashSet<String>,
+) {
+    use crate::secret_source_consent::{drop_unconsented_sources, resolve_secret_source_decisions};
+
+    let decisions = resolve_secret_source_decisions(provenance);
+    if decisions.is_empty() {
+        return;
+    }
+    let dropped = drop_unconsented_sources(effective, &decisions, cli_declared);
+    for decision in &dropped {
+        tracing::warn!(
+            target: "ah::shield::consent",
+            verdict = decision.consent.id(),
+            source = %decision.source.text,
+            scope = %decision.source.scope_tag,
+            class = %decision.source.class,
+            "dropping a secret-shielding source that leaves the workspace: this session \
+             proceeds without it"
+        );
+    }
+    // A source the FLOOR forbids is not dropped here — see
+    // `SourceConsent::removed_by_consent_gate` for why, and for the residual that
+    // leaves on the direct-launcher path. It is reported at `warn` so the
+    // diagnostic exists on every path, including the ones with no floor gate.
+    for decision in decisions
+        .iter()
+        .filter(|d| d.consent == crate::secret_source_consent::SourceConsent::ForbiddenByFloor)
+    {
+        tracing::warn!(
+            target: "ah::shield::consent",
+            verdict = decision.consent.id(),
+            source = %decision.source.text,
+            scope = %decision.source.scope_tag,
+            class = %decision.source.class,
+            "an untrusted configuration scope declared a secret-shielding source that leaves \
+             the workspace; the policy floor refuses this configuration"
+        );
+    }
+    // The spec's provenance audit field, as a diagnostic at the resolution site.
+    // The field itself lives on
+    // `llm_api_proxy::secret_shielding::KnownValue::introducing_scope` and is
+    // populated from `secret_source_consent::secret_source_context`.
+    for decision in decisions.iter().filter(|d| d.consent.permits_loading()) {
+        tracing::info!(
+            target: "ah::shield::consent",
+            verdict = decision.consent.id(),
+            source = %decision.source.text,
+            introducing_scope = %decision.source.scope_tag,
+            class = %decision.source.class,
+            "secret-shielding source accepted"
+        );
+    }
 }
 
 fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
@@ -1203,6 +1312,27 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    // TPWI **M20** deliverable 2. The plaintext request/response writer is no
+    // longer on by default in the proxy — `monitoring.plaintext-artifacts`'s
+    // declared default is off, which the launcher had never honoured — so a
+    // transparent-capture session that wants those artifacts has to ask.
+    //
+    // It asks only when there is **no third-party grant**. Under a grant the
+    // proxy refuses the flag with `plaintext_writer_forbidden`, so emitting it
+    // unconditionally would turn every granted capture session into a launch
+    // failure; and the right outcome under a grant is that the session runs and
+    // writes no plaintext bodies, which is precisely what omitting it produces.
+    // `ah_tui::record`'s artifact-based LLM-event recovery therefore finds nothing
+    // for a granted session — the intended data-handling outcome, not a
+    // regression.
+    //
+    // The marker classifier errs toward `Present`, so a marker spelling nobody
+    // anticipated omits the flag rather than requesting the writer.
+    if ah_config_types::session_trust::third_party_grant_presence_from_env()
+        == ah_config_types::session_trust::ThirdPartyGrantPresence::Absent
+    {
+        wrapper_args.push("--plaintext-artifacts".to_string());
+    }
     // Consolidated request-recorder tee (Agent-Request-Fixtures "single
     // request-capture mechanism"): a LIVE transparent-capture session stamps the
     // agent identity + resolved version onto every served inference request and

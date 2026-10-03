@@ -92,7 +92,8 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -425,6 +426,12 @@ async fn run_launcher_child(
         .arg("--shim")
         .arg(shim)
         .arg("--inject-curl-ca")
+        // TPWI M20: the plaintext writer is no longer on by default — it is
+        // `monitoring.plaintext-artifacts`, whose declared default is off and which
+        // this launcher used to enable unconditionally. This test asserts on the
+        // artifacts below, so it asks for them; a third-party-grant session asking
+        // the same thing is REFUSED with `plaintext_writer_forbidden`.
+        .arg("--plaintext-artifacts")
         .arg("--")
         .arg(helper)
         .arg(origin_addr.to_string())

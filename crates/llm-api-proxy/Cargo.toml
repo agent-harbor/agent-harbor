@@ -102,6 +102,9 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 
 [dev-dependencies]
 base64 = "0.22"
+# TPWI M20: a missing multi-UID user namespace is a recorded SKIP, not a silent
+# pass — it has to show up in the skip report rather than vanishing.
+ci-skip-tracker = { workspace = true }
 pretty_assertions = "1.4"
 serial_test = "3.5"
 tempfile = "3.0"
@@ -114,3 +117,7 @@ x509-parser = "0.16"
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
 [target.'cfg(unix)'.dependencies]
 ah-credential-broker = { workspace = true }
+# TPWI M20: `chown` in the brokered-session fixture's orchestrator, which must
+# hand two directories to two different uids inside a user namespace. Unix-only
+# for the same reason the line above is.
+libc = { workspace = true }

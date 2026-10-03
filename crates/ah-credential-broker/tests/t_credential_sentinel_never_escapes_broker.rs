@@ -90,7 +90,7 @@ fn t_credential_sentinel_never_escapes_broker() {
     );
     assert_eq!(report.get("probe.complete"), "true");
     // The sentinel is generated per run, so it exists in no compiled artifact — see
-    // `support::fresh_sentinel` for why a compiled-in constant would make the
+    // `ah_credential_broker::uid_isolation::fresh_sentinel` for why a compiled-in constant would make the
     // filesystem sweeps below report their own reflection.
     let sentinel = report.sentinel.as_str();
     assert!(

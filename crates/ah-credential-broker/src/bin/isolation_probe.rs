@@ -97,10 +97,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The marker the agent puts in its own environment, so its positive control reads a
 /// value it placed rather than whatever the harness happened to export.
+///
+/// TPWI M20 moved the two names into `ah_credential_broker::uid_isolation` so the
+/// M20 fixture, which also spawns the `agent` role, sets the SAME variable the
+/// control looks for. Two literals is how two spawners end up disagreeing.
 #[cfg(unix)]
-const AGENT_OWN_MARKER_ENV: &str = "AH_M18_AGENT_OWN_MARKER";
-#[cfg(unix)]
-const AGENT_OWN_MARKER: &str = "AH-M18-AGENT-OWN-MARKER";
+use ah_credential_broker::uid_isolation::{AGENT_OWN_MARKER, AGENT_OWN_MARKER_ENV};
 
 /// The orchestrator's own wall-clock bound.
 ///
@@ -832,9 +834,33 @@ fn agent(args: &[String]) -> i32 {
     // On its own this observation licenses exactly one claim: *ptrace is available to this
     // process*. It does NOT license "the uid is what denied the attach", and this comment
     // used to say it did. Against the HARDENED broker two things differ — the uid and
-    // `PR_SET_DUMPABLE` — so the one-variable pair is this against `control_ptrace_attach`
-    // above: same syscall, same process, same yama scope, same (dumpable) target state, and
-    // only the target's uid changed.
+    // `PR_SET_DUMPABLE`.
+    //
+    // AND THE PAIR WITH `control_ptrace_attach` IS NOT ONE-VARIABLE EITHER. This comment
+    // used to claim it was — "same syscall, same process, same yama scope, same (dumpable)
+    // target state, and only the target's uid changed" — and M20's independent
+    // verification found that wrong. The yama *setting* is indeed the same, but
+    // `/proc/sys/kernel/yama/ptrace_scope = 1` (the default on most distributions, and the
+    // value on the host these observations were recorded on) restricts `PTRACE_ATTACH` to
+    // **descendants of the caller**, and the two targets differ in descendancy as well as
+    // in uid: the child below is this process's own, while the control is a SIBLING the
+    // orchestrator spawned. Under scope >= 1 the control's denial is fully explained by
+    // descendancy with no reference to its uid, so this pair does not attribute the ptrace
+    // channel's denial to the uid.
+    //
+    // It also CANNOT be made one-variable by this probe: a descendant of the agent at the
+    // BROKER's uid is not constructible, because the agent runs unprivileged at AGENT_UID
+    // and cannot `setuid` to BROKER_UID. So this is a named blind spot rather than a
+    // fixable row, and `yama_ptrace_scope` below is emitted so a reader can tell which
+    // regime a given run was in instead of taking this paragraph's word for it.
+    //
+    // WHERE THE UID CLAIM ACTUALLY RESTS, and it is unaffected: the `/proc` READ pair.
+    // `own_environ` is readable at AGENT_UID and `control_{environ,mem,maps}` are
+    // `PermissionDenied` at BROKER_UID with the control **dumpable** — those are decided
+    // by file ownership and mode, which yama does not touch, so with the hardening held
+    // fixed the denial there is uid-attributable. That pair is the measurement; the ptrace
+    // pair is corroboration whose attribution is regime-dependent.
+    emit("yama_ptrace_scope", yama_ptrace_scope());
     emit("ptrace_own_child", ptrace_own_child_outcome());
 
     // The admin socket. The directory is 0700 and owned by the broker's uid, so the
@@ -939,6 +965,22 @@ impl SweepBudget {
         self.files += 1;
         true
     }
+}
+
+/// The host's `yama.ptrace_scope`, or `absent` where the LSM is not built in.
+///
+/// Emitted rather than argued, because it decides whether the
+/// `ptrace_own_child` / `control_ptrace_attach` pair is one-variable at all:
+/// at scope `0` the only difference between the two targets is the uid, and at
+/// scope `>= 1` yama restricts `PTRACE_ATTACH` to descendants and the control's
+/// denial is explained without reference to its uid. A reader of a report should
+/// not have to infer which regime produced it. See the comment at the
+/// `ptrace_own_child` emission for why the pair cannot be repaired here.
+#[cfg(unix)]
+fn yama_ptrace_scope() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_else(|_| "absent".to_string())
 }
 
 /// Spawn a child at this process's own uid and attach to it.

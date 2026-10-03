@@ -6,6 +6,14 @@ pub mod backends;
 pub mod browser_backend;
 pub mod config;
 pub mod converters;
+/// TPWI M20: the credential broker as a **process**, and the
+/// `upstream_request_builder` seam the proxy reaches it through.
+///
+/// Unix-only because the broker's isolation mechanism is
+/// (`getuid`/`prctl`/`setrlimit`/`/proc`), exactly like
+/// `ah_credential_broker::isolation`.
+#[cfg(unix)]
+pub mod credential_broker;
 pub mod cursor_proto;
 pub mod error;
 pub mod expected_events;

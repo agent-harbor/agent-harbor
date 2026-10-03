@@ -17,7 +17,12 @@
 //! appears in the security-critical set, so they are resolved by the monotonic
 //! lattice rather than by ordinary precedence.
 
+use std::fmt;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
+
+use crate::session_trust::{SessionTrustClass, TrustedLocalWitness};
 
 /// The `[monitoring]` section: the request-capture / artifact-writer profile.
 ///
@@ -83,10 +88,324 @@ pub struct SessionConfig {
     pub trust_class: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// TPWI M20: the plaintext-artifact writer, made UNREPRESENTABLE
+// ---------------------------------------------------------------------------
+
+/// The stable id of the config-validation refusal the ledger names.
+///
+/// TPWI M20 deliverable 2: *"rejected at config-validation time with a typed
+/// `plaintext_writer_forbidden` error"*. One spelling, in one place, because the
+/// proxy and the in-VM capture service both report it.
+pub const PLAINTEXT_WRITER_FORBIDDEN_ID: &str = "plaintext_writer_forbidden";
+
+/// A configuration that asks for the plaintext request/response artifact writer in
+/// a session whose trust class forbids it.
+///
+/// Typed rather than a string so a launch gate can act on the id, and carrying the
+/// trust class so the diagnostic says *why* rather than only *what*.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlaintextWriterForbidden {
+    /// The trust class of the session that asked, by its stable id.
+    pub trust_class: &'static str,
+    /// The configuration scope or flag that asked, when the caller knows it.
+    ///
+    /// `None` is honest rather than lazy: `raw-tls-mitm-launch` is handed a flag
+    /// with no scope attached, and inventing a scope tag for it would be a field
+    /// populated by a constant — a type satisfied without a requirement satisfied.
+    pub requested_by: Option<String>,
+}
+
+impl PlaintextWriterForbidden {
+    /// The stable, greppable identifier.
+    pub const fn id(&self) -> &'static str {
+        PLAINTEXT_WRITER_FORBIDDEN_ID
+    }
+}
+
+impl fmt::Display for PlaintextWriterForbidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{id}: refusing to launch — `monitoring.plaintext-artifacts` was requested",
+            id = PLAINTEXT_WRITER_FORBIDDEN_ID
+        )?;
+        if let Some(by) = &self.requested_by {
+            write!(f, " by {by}")?;
+        }
+        write!(
+            f,
+            ", but this session's trust class is {class:?} and the plaintext \
+             request/response writer does not exist for it. The writer is not disabled by a \
+             flag; a {class:?} session holds no value of the type that constructs it.",
+            class = self.trust_class
+        )
+    }
+}
+
+impl std::error::Error for PlaintextWriterForbidden {}
+
+/// A directory the plaintext request/response artifact writer may write into.
+///
+/// # Why this is a type and not an `Option<PathBuf>`
+///
+/// TPWI M20 deliverable 2 says the writer must be *"**structurally unreachable**
+/// rather than defaulted off"*. An `Option<PathBuf>` is defaulted off: every call
+/// site that passes `Some(dir)` enables it, the compiler cannot tell a considered
+/// `Some` from an inherited one, and both of this writer's production call sites
+/// passed `Some(out_dir.join("plaintext"))` **unconditionally** — which is not even
+/// defaulted off, and which contradicted
+/// [`AbsentFloor::SafeValueIsTheDefault`](crate::policy_floor::AbsentFloor::SafeValueIsTheDefault)
+/// on `monitoring.plaintext-artifacts`, the floor's own declaration that the
+/// writer is off by default.
+///
+/// So the capability is carried by a **value**: private field, no public
+/// constructor other than [`Self::for_trusted_local`], no `Default`, not `Clone`,
+/// not `Copy`. The only way to obtain the witness that constructor needs is to
+/// `match` a [`SessionTrustClass`] and land in its `TrustedLocal` arm. A
+/// `third_party_no_store` session therefore does not have the writer *refused*; it
+/// has no value of the type the writer requires.
+///
+/// # And a production caller exists
+///
+/// A correct mechanism nobody calls has been this campaign's recurring finding, so
+/// name the callers: [`Self::resolve`] is called by
+/// `llm_api_proxy::main::run_raw_tls_mitm_launch` and by
+/// `ah_cli::server::in_vm_local_services`, which are the two sites that used to
+/// create `plaintext/` unconditionally, and `llm_api_proxy::mitm::TlsMitmConfig`
+/// takes an `Option<PlaintextArtifactDir>` so there is no other way to reach
+/// `PlaintextRecorder`.
+#[derive(Debug)]
+pub struct PlaintextArtifactDir {
+    dir: PathBuf,
+    /// Private, unit-valued: blocks struct-literal construction from any other
+    /// module or crate.
+    _sealed: (),
+}
+
+impl PlaintextArtifactDir {
+    /// The only constructor, and it requires the trusted-local witness.
+    ///
+    /// Taking the witness by reference rather than consuming it is deliberate: the
+    /// witness is neither `Clone` nor `Copy`, so consuming it would mean a caller
+    /// could construct exactly one of these per session and the second capability
+    /// that needs the same witness (the response-path un-shield) would be
+    /// unreachable.
+    pub fn for_trusted_local(_witness: &TrustedLocalWitness, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            _sealed: (),
+        }
+    }
+
+    /// Decide whether the plaintext writer runs, from the session trust class and
+    /// the resolved `[monitoring]` configuration.
+    ///
+    /// | trust class | `plaintext-artifacts` | result |
+    /// |---|---|---|
+    /// | `trusted-local` | `Some(true)` | `Ok(Some(dir))` |
+    /// | `trusted-local` | `Some(false)` / absent | `Ok(None)` — the key's declared default |
+    /// | `third-party-no-store` | `Some(true)` | **`Err(PlaintextWriterForbidden)`** |
+    /// | `third-party-no-store` | `Some(false)` / absent | `Ok(None)` — absent at boot |
+    ///
+    /// The two `Ok(None)` rows are different facts and that is why both are
+    /// spelled out. For a trusted-local session the absent case is the key's
+    /// documented default, which the floor already declares and which neither
+    /// production call site honoured. For a third-party session it is the
+    /// fail-closed state the ledger asks to be *"asserted absent at session
+    /// boot"*: there is nothing to refuse, because nothing asked, and the writer
+    /// is simply not there.
+    ///
+    /// The refusal is returned rather than clamped. *"Each item a hard launch gate
+    /// that refuses rather than downgrades"* is the floor's requirement, and a
+    /// silent downgrade is exactly how a reviewer concludes the writer was off when
+    /// it was asked for.
+    pub fn resolve(
+        trust: &SessionTrustClass,
+        monitoring: &MonitoringConfig,
+        dir: impl Into<PathBuf>,
+        requested_by: Option<&str>,
+    ) -> Result<Option<Self>, PlaintextWriterForbidden> {
+        let requested = monitoring.plaintext_artifacts.unwrap_or(false);
+        match trust {
+            SessionTrustClass::TrustedLocal(witness) => {
+                if requested {
+                    Ok(Some(Self::for_trusted_local(witness, dir)))
+                } else {
+                    Ok(None)
+                }
+            }
+            SessionTrustClass::ThirdPartyNoStore(_) => {
+                if requested {
+                    Err(PlaintextWriterForbidden {
+                        trust_class: trust.id(),
+                        requested_by: requested_by.map(ToOwned::to_owned),
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// The directory the writer may use.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TPWI M20: raw LLM body capture — opt-in only AND grant-bound
+// ---------------------------------------------------------------------------
+
+/// The stable id of the raw-body-capture refusal.
+///
+/// The TPWI M20 ledger calls this control `ahr_raw_body_capture`. **That is not
+/// its spelling in this codebase**, and the reconciliation is written here rather
+/// than left for a reader to work out: the key is
+/// [`MonitoringConfig::record_llm_bodies`] (`monitoring.record-llm-bodies`), which
+/// `ah_config_types::policy_floor` has pinned to `false` under a grant since M17,
+/// and its production consumer is `llm_api_proxy`'s `RequestRecordTee` — the
+/// `<out-dir>/requests.jsonl` sink, whose `CapturedRequest::full_body` field is the
+/// **complete request payload**. One key, one consumer, one id.
+pub const RAW_BODY_CAPTURE_FORBIDDEN_ID: &str = "ahr_raw_body_capture_forbidden";
+
+/// A configuration that asks for raw LLM request/response body capture in a
+/// session whose trust class forbids it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawBodyCaptureForbidden {
+    /// The trust class of the session that asked, by its stable id.
+    pub trust_class: &'static str,
+    /// What asked, when the caller knows.
+    pub requested_by: Option<String>,
+}
+
+impl RawBodyCaptureForbidden {
+    /// The stable, greppable identifier.
+    pub const fn id(&self) -> &'static str {
+        RAW_BODY_CAPTURE_FORBIDDEN_ID
+    }
+}
+
+impl fmt::Display for RawBodyCaptureForbidden {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{id}: refusing to launch — raw LLM request-body capture \
+             (`monitoring.record-llm-bodies`) was requested",
+            id = RAW_BODY_CAPTURE_FORBIDDEN_ID
+        )?;
+        if let Some(by) = &self.requested_by {
+            write!(f, " by {by}")?;
+        }
+        write!(
+            f,
+            ", but this session's trust class is {class:?}. The recorded payload is the \
+             COMPLETE request body, so a third-party-grant session recording one would store \
+             exactly the third-party payloads the Mode B no-store claim says it does not.",
+            class = self.trust_class
+        )
+    }
+}
+
+impl std::error::Error for RawBodyCaptureForbidden {}
+
+/// A path the raw-body request recorder may write to.
+///
+/// Same shape as [`PlaintextArtifactDir`] and for the same reason: the capability
+/// is a value whose only constructor requires the trusted-local witness, so a
+/// `third_party_no_store` session holds nothing to put here.
+#[derive(Debug)]
+pub struct RawBodyCaptureSink {
+    path: PathBuf,
+    _sealed: (),
+}
+
+impl RawBodyCaptureSink {
+    /// The only constructor.
+    pub fn for_trusted_local(_witness: &TrustedLocalWitness, path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            _sealed: (),
+        }
+    }
+
+    /// Decide whether the recorder runs.
+    ///
+    /// # The two conjuncts, and why each has its own input
+    ///
+    /// The ledger requires raw body capture to be *"opt-in only **and**
+    /// grant-bound"*. That is a compound condition, and *"each conjunct needs its
+    /// own negative control or one is vacuous"* — so each gets its own input here,
+    /// and neither can stand in for the other:
+    ///
+    /// - **opt-in only** is `opted_in`, which the proxy sets from `--agent`. With
+    ///   it false the recorder does not run **whatever the configuration says** —
+    ///   a config file cannot turn raw body capture on for a session that did not
+    ///   ask for it. Negative control: `record-llm-bodies = true` with
+    ///   `opted_in = false` yields `None`, in both trust classes.
+    /// - **grant-bound** is the trust class. With `opted_in` true and the strict
+    ///   class, this is a typed **refusal** rather than a silent downgrade.
+    ///   Negative control: the same opt-in with no grant is honoured.
+    ///
+    /// Configuration can only ever *disable*: `record-llm-bodies = false`
+    /// overrides the opt-in. That direction is safe by construction.
+    ///
+    /// # But no production caller supplies it, and this doc used to claim otherwise
+    ///
+    /// The sentence that stood here — *"it is what lets an operator turn the sink
+    /// off fleet-wide without touching the flag"* — described a capability the
+    /// call sites deny. **Every production `MonitoringConfig` is synthesised**:
+    /// `llm-api-proxy`'s launcher passes `record_llm_bodies: None` (and
+    /// `profile: None`), and `ah-cli`'s in-VM capture service does the same.
+    /// `config.monitoring()` has no callers anywhere in the workspace, and
+    /// `llm-api-proxy` depends on `ah-config-types` but **not** on `config-core`,
+    /// so the proxy process cannot read the configuration hierarchy at all. There
+    /// is therefore no path by which an operator's `[monitoring]` section reaches
+    /// this parameter today.
+    ///
+    /// So of this function's three inputs, **two are live in production** (the
+    /// `--agent` opt-in and the session trust class) and the third is dead. The
+    /// `2 × 3 × 2` sweep below proves the decision is right over all three; it
+    /// says nothing about which of them a caller varies. That gap is TPWI M20
+    /// residual 2, widened by M20's independent verification from
+    /// "`monitoring.profile` has no consumer" to "no `[monitoring]` key has one",
+    /// and it is the campaign's "correct mechanism nobody calls" shape at the
+    /// config-key level — found by auditing the call sites, which is what no
+    /// census row in M20's table did.
+    pub fn resolve(
+        trust: &SessionTrustClass,
+        monitoring: &MonitoringConfig,
+        opted_in: bool,
+        path: impl Into<PathBuf>,
+        requested_by: Option<&str>,
+    ) -> Result<Option<Self>, RawBodyCaptureForbidden> {
+        let effective = opted_in && monitoring.record_llm_bodies != Some(false);
+        if !effective {
+            return Ok(None);
+        }
+        match trust {
+            SessionTrustClass::TrustedLocal(witness) => {
+                Ok(Some(Self::for_trusted_local(witness, path)))
+            }
+            SessionTrustClass::ThirdPartyNoStore(_) => Err(RawBodyCaptureForbidden {
+                trust_class: trust.id(),
+                requested_by: requested_by.map(ToOwned::to_owned),
+            }),
+        }
+    }
+
+    /// The sink path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::policy_floor::{SecurityCriticalKey, THIRD_PARTY_MONITORING_PROFILE};
+    use crate::session_trust::ThirdPartyGrantPresence;
 
     /// Every key these two sections declare is in the security-critical set, and
     /// the dotted spellings the floor uses are the ones serde actually produces.
@@ -141,6 +460,296 @@ mod tests {
         assert_eq!(
             serde_json::to_value(SessionConfig::default()).expect("serializes"),
             serde_json::json!({})
+        );
+    }
+
+    fn trusted() -> SessionTrustClass {
+        SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent)
+    }
+    fn third_party() -> SessionTrustClass {
+        SessionTrustClass::for_session(ThirdPartyGrantPresence::Present)
+    }
+    fn asking(plaintext_artifacts: Option<bool>) -> MonitoringConfig {
+        MonitoringConfig {
+            profile: None,
+            plaintext_artifacts,
+            record_llm_bodies: None,
+        }
+    }
+
+    /// **The whole decision table, swept** — a closed domain (2 trust classes × 3
+    /// `plaintext-artifacts` states), so it gets an exhaustive sweep against a table
+    /// transcribed from the doc-comment grid rather than hand-picked examples.
+    ///
+    /// The two `Ok(None)` rows per class are kept distinct in the expectation, so a
+    /// row that flipped from "absent" to "refused" (or the reverse) is visible.
+    #[test]
+    fn t_the_plaintext_writer_decision_table_is_swept() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum Expect {
+            Writes,
+            Absent,
+            Forbidden,
+        }
+        use Expect::*;
+
+        let rows: &[(&str, Option<bool>, Expect)] = &[
+            // Trusted local: the writer exists, and only when asked for.
+            ("trusted-local", Some(true), Writes),
+            ("trusted-local", Some(false), Absent),
+            // The key's DECLARED default (`AbsentFloor::SafeValueIsTheDefault`),
+            // which neither production call site honoured before M20.
+            ("trusted-local", None, Absent),
+            // Third party: asking is a typed refusal, not a silent downgrade.
+            ("third-party-no-store", Some(true), Forbidden),
+            ("third-party-no-store", Some(false), Absent),
+            ("third-party-no-store", None, Absent),
+        ];
+
+        for (class_id, requested, expect) in rows {
+            let trust = SessionTrustClass::from_id(class_id).expect("canonical class id");
+            let got = PlaintextArtifactDir::resolve(
+                &trust,
+                &asking(*requested),
+                "/tmp/does-not-have-to-exist/plaintext",
+                Some("command-line"),
+            );
+            let actual = match &got {
+                Ok(Some(resolved)) => {
+                    assert_eq!(
+                        resolved.dir(),
+                        Path::new("/tmp/does-not-have-to-exist/plaintext"),
+                        "the resolved directory must be the one asked for"
+                    );
+                    Writes
+                }
+                Ok(None) => Absent,
+                Err(_) => Forbidden,
+            };
+            assert_eq!(
+                &actual, expect,
+                "class={class_id} plaintext-artifacts={requested:?}"
+            );
+        }
+        // 2 classes × 3 states. Asserted so a dropped row is visible, and asserted
+        // as a product so the sweep is over both dimensions rather than one
+        // repeated.
+        assert_eq!(rows.len(), 2 * 3);
+        assert_eq!(SessionTrustClass::ALL_IDS.len(), 2);
+
+        // `resolve` DOES NOT CREATE the directory. The refusal above is worth
+        // nothing if the artefact it exists to prevent has already been made, which
+        // is M16's CA-private-key defect in another costume — so the check counts
+        // the artefact rather than reading the verdict.
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let dir = scratch.path().join("plaintext");
+        for (class_id, requested) in [
+            ("third-party-no-store", Some(true)),
+            ("third-party-no-store", None),
+            ("trusted-local", Some(true)),
+            ("trusted-local", None),
+        ] {
+            let trust = SessionTrustClass::from_id(class_id).expect("id");
+            let _ = PlaintextArtifactDir::resolve(&trust, &asking(requested), &dir, None);
+            assert!(
+                !dir.exists(),
+                "resolve must not create {} (class={class_id})",
+                dir.display()
+            );
+        }
+    }
+
+    /// The refusal names the trust class, the key and the id — and does **not**
+    /// claim the writer was "disabled", because it was not: it is absent.
+    #[test]
+    fn t_the_plaintext_writer_refusal_diagnoses_itself() {
+        let refusal = PlaintextArtifactDir::resolve(
+            &third_party(),
+            &asking(Some(true)),
+            "/tmp/plaintext",
+            Some("repo scope"),
+        )
+        .expect_err("a third-party session asking for the writer must be refused");
+        assert_eq!(refusal.id(), "plaintext_writer_forbidden");
+        assert_eq!(refusal.trust_class, "third-party-no-store");
+        assert_eq!(refusal.requested_by.as_deref(), Some("repo scope"));
+        let rendered = refusal.to_string();
+        for fragment in [
+            "plaintext_writer_forbidden",
+            "monitoring.plaintext-artifacts",
+            "third-party-no-store",
+            "by repo scope",
+        ] {
+            assert!(
+                rendered.contains(fragment),
+                "{fragment} missing: {rendered}"
+            );
+        }
+
+        // An unknown requester is rendered without inventing one. Asserted as the
+        // DIFFERENCE between the two renderings rather than as the absence of the
+        // substring " by ", which the body of the message legitimately contains
+        // ("not disabled by a flag") — the first draft of this assertion looked for
+        // " by " and failed against correct output, which is the broken-instrument
+        // shape one level down.
+        let anonymous = PlaintextArtifactDir::resolve(
+            &third_party(),
+            &asking(Some(true)),
+            "/tmp/plaintext",
+            None,
+        )
+        .expect_err("still refused");
+        assert_eq!(anonymous.requested_by, None);
+        assert!(!anonymous.to_string().contains("repo scope"), "{anonymous}");
+        assert_eq!(
+            rendered.replace(" by repo scope", ""),
+            anonymous.to_string(),
+            "the two renderings must differ in EXACTLY the requester clause"
+        );
+    }
+
+    /// The decision is **not vacuous**: at one fixed configuration it must refuse
+    /// for the third-party class and accept for the trusted one. A vacuous
+    /// implementation cannot make this pair green, because both calls compute the
+    /// same answer.
+    ///
+    /// This is census axis 5's general detector, and it is the control the table
+    /// sweep above cannot be without: six refusals are equally consistent with a
+    /// function that refuses everything.
+    #[test]
+    fn t_the_plaintext_writer_decision_is_not_vacuous() {
+        let asked = asking(Some(true));
+        assert!(
+            PlaintextArtifactDir::resolve(&trusted(), &asked, "/tmp/p", None)
+                .expect("a trusted-local session may write plaintext artifacts")
+                .is_some()
+        );
+        assert!(
+            PlaintextArtifactDir::resolve(&third_party(), &asked, "/tmp/p", None).is_err(),
+            "the same configuration must be refused for a third-party session"
+        );
+    }
+
+    /// The witness constructor is the only one, and it is reachable exactly from
+    /// the `TrustedLocal` arm — which is the property the whole type rests on, so it
+    /// is asserted rather than left to the reader of the doc comment.
+    #[test]
+    fn t_only_a_trusted_local_witness_constructs_the_writer_directory() {
+        let trusted = trusted();
+        let witness = trusted.trusted_local().expect("a trusted-local class yields the witness");
+        let dir = PlaintextArtifactDir::for_trusted_local(witness, "/tmp/plaintext");
+        assert_eq!(dir.dir(), Path::new("/tmp/plaintext"));
+
+        // And the third-party class yields none, so `for_trusted_local` has no
+        // argument available for such a session.
+        assert!(
+            third_party().trusted_local().is_none(),
+            "a third-party session must hold no trusted-local witness"
+        );
+    }
+
+    /// **The compound condition, with a negative control per conjunct.**
+    ///
+    /// *"Opt-in only AND grant-bound"* is two claims, and the standard's rule is
+    /// that each needs its own negative control or one is vacuous. The sweep below
+    /// is over (opt-in × `record-llm-bodies` × trust class) = 2 × 3 × 2, so each
+    /// conjunct is varied with the other held fixed.
+    #[test]
+    fn t_raw_body_capture_is_opt_in_only_and_grant_bound() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum Expect {
+            Records,
+            Absent,
+            Forbidden,
+        }
+        use Expect::*;
+
+        fn monitoring(record_llm_bodies: Option<bool>) -> MonitoringConfig {
+            MonitoringConfig {
+                profile: None,
+                plaintext_artifacts: None,
+                record_llm_bodies,
+            }
+        }
+
+        let rows: &[(&str, bool, Option<bool>, Expect)] = &[
+            // ---- OPT-IN ONLY: without the flag, nothing records, WHATEVER the
+            // configuration says. These four rows are the conjunct's negative
+            // control, and the two `Some(true)` ones are the load-bearing pair: a
+            // config file must not be able to turn raw capture on.
+            ("trusted-local", false, None, Absent),
+            ("trusted-local", false, Some(true), Absent),
+            ("third-party-no-store", false, None, Absent),
+            ("third-party-no-store", false, Some(true), Absent),
+            // ---- GRANT-BOUND: with the flag, the trust class decides. The first
+            // row is the conjunct's positive control — without it the refusal is
+            // consistent with a sink that never records.
+            ("trusted-local", true, None, Records),
+            ("trusted-local", true, Some(true), Records),
+            ("third-party-no-store", true, None, Forbidden),
+            ("third-party-no-store", true, Some(true), Forbidden),
+            // ---- CONFIGURATION MAY ONLY DISABLE. `Some(false)` overrides the
+            // opt-in in both classes, so the direction is safe by construction and
+            // the refusal above is not reachable by turning it off.
+            ("trusted-local", true, Some(false), Absent),
+            ("third-party-no-store", true, Some(false), Absent),
+            ("trusted-local", false, Some(false), Absent),
+            ("third-party-no-store", false, Some(false), Absent),
+        ];
+
+        for (class_id, opted_in, configured, expect) in rows {
+            let trust = SessionTrustClass::from_id(class_id).expect("canonical class id");
+            let got = RawBodyCaptureSink::resolve(
+                &trust,
+                &monitoring(*configured),
+                *opted_in,
+                "/tmp/requests.jsonl",
+                Some("--agent"),
+            );
+            let actual = match &got {
+                Ok(Some(sink)) => {
+                    assert_eq!(sink.path(), Path::new("/tmp/requests.jsonl"));
+                    Records
+                }
+                Ok(None) => Absent,
+                Err(_) => Forbidden,
+            };
+            assert_eq!(
+                &actual, expect,
+                "class={class_id} opted_in={opted_in} record-llm-bodies={configured:?}"
+            );
+        }
+        // 2 opt-in states × 3 config states × 2 classes.
+        assert_eq!(rows.len(), 2 * 3 * 2);
+
+        // The refusal diagnoses itself, and names the key the floor pins rather
+        // than the ledger's prose spelling.
+        let refusal = RawBodyCaptureSink::resolve(
+            &third_party(),
+            &monitoring(None),
+            true,
+            "/tmp/requests.jsonl",
+            Some("--agent"),
+        )
+        .expect_err("a granted session opting in must be refused");
+        assert_eq!(refusal.id(), "ahr_raw_body_capture_forbidden");
+        let rendered = refusal.to_string();
+        for fragment in [
+            "ahr_raw_body_capture_forbidden",
+            "monitoring.record-llm-bodies",
+            "third-party-no-store",
+            "--agent",
+        ] {
+            assert!(
+                rendered.contains(fragment),
+                "{fragment} missing: {rendered}"
+            );
+        }
+        // And the key the diagnostic names IS the security-critical one the floor
+        // pins, checked against the floor's own table rather than claimed.
+        assert!(
+            SecurityCriticalKey::from_dotted("monitoring.record-llm-bodies").is_some(),
+            "the key this control names must be in the security-critical set"
         );
     }
 }

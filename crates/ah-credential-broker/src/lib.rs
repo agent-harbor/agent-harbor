@@ -42,6 +42,8 @@ pub mod egress;
 pub mod escape;
 pub mod isolation;
 pub mod redirect;
+pub mod relay;
+pub mod uid_isolation;
 pub mod vault;
 
 pub use admin::{BrokerOperation, DEBUG_OPERATION_NAMES};
@@ -55,6 +57,10 @@ pub use isolation::{
     CredentialIsolationProfile, IsolatedBrokerWitness, IsolationRefusal, Pid, Uid,
 };
 pub use redirect::{MAX_REDIRECT_HOPS, RedirectHop, follow_redirects};
+pub use relay::{
+    BROKER_ADMIN_SOCKET_FILE, BROKER_ENDPOINT_FILE, BROKER_PID_FILE, RELAY_HEADER_PREFIX,
+    RELAY_OPERATION_HEADER, RELAY_TARGET_HOST_HEADER, RelayRefusal, brokered_request_from_relay,
+};
 pub use vault::{BrokerCredential, CredentialVault, REDACTED};
 
 /// The environment variable the isolation probe passes the sentinel in.

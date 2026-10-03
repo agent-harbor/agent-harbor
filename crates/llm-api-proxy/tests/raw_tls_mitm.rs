@@ -5,6 +5,7 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
+use ah_config_types::monitoring::PlaintextArtifactDir;
 use ah_config_types::secret_shielding::{SecretShieldMode, SecretShieldingConfig, SecretSource};
 use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
 use bytes::Bytes;
@@ -83,7 +84,8 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -213,7 +215,8 @@ async fn raw_tls_mitm_emits_live_request_timing() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -360,7 +363,8 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -492,7 +496,8 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -588,7 +593,8 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -936,7 +942,8 @@ async fn e2e_secret_shield_round_trip() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -1045,6 +1052,14 @@ async fn test_ahr_persists_shielded_form_only() {
 
     let plaintext_dir = temp.path().join("ahr-plaintext");
     std::fs::create_dir_all(&plaintext_dir).expect("create plaintext dir");
+    // TPWI M20: the plaintext writer now needs the trusted-local witness, so this
+    // test states which trust class it is exercising instead of passing a path. A
+    // `third_party_no_store` session has no value to put here at all.
+    let trust_class = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+    let plaintext_artifacts = Some(PlaintextArtifactDir::for_trusted_local(
+        trust_class.trusted_local().expect("a trusted-local class yields the witness"),
+        plaintext_dir.clone(),
+    ));
 
     let (capture_tx, _capture_rx) = broadcast::channel(8);
     let (event_tx, mut event_rx) = broadcast::channel(16);
@@ -1068,7 +1083,8 @@ async fn test_ahr_persists_shielded_form_only() {
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: Some(plaintext_dir.clone()),
+        plaintext_artifacts,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })
@@ -1264,7 +1280,8 @@ async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() 
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: Some(RequestRecordTee {
             recorder,
             agent: AGENT.to_string(),

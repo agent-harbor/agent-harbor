@@ -806,12 +806,35 @@ pub enum PathSourceClass {
     ParentTraversal,
     /// A recursive (`**`) glob, which can match outside any intended subtree.
     WideGlob,
+    /// An **environment-variable reference** (`$NAME`, `${NAME}`, `%NAME%`).
+    ///
+    /// This is the class `from-env` sources land in: `ah_cli::security_floor`
+    /// renders a declared `from-env = ["AWS_SECRET_ACCESS_KEY"]` entry as
+    /// `$AWS_SECRET_ACCESS_KEY` before handing it to the floor, and
+    /// `specs/Configuration.md` §"Trust-tiered secret-shielding sources" names
+    /// *"environment-variable sources (`from-env`)"* in the same breath as
+    /// absolute paths and `~` expansion as **rejected from repo scope**.
+    ///
+    /// A `from-files` entry that *literally* begins with `$` or `%` is the same
+    /// shape for the same reason: whatever the host's environment holds decides
+    /// what the loader opens, so the text alone cannot show the source stays
+    /// inside the workspace.
+    EnvVarReference,
 }
 
 impl PathSourceClass {
-    /// Every class, in the order [`classify_path_source`] tests them.
+    /// Every class, in **declaration** order.
+    ///
+    /// This used to say "in the order [`classify_path_source`] tests them", which
+    /// it is not and never was: `WorkspaceRelative` is first here and is the
+    /// function's *fallthrough*, i.e. last. Adding `EnvVarReference` at position 2
+    /// while the function tests it **first** made the stale claim one position
+    /// wronger, so it is corrected rather than extended. The order that matters is
+    /// documented on [`classify_path_source`] itself, where the one arm whose
+    /// placement changes a verdict is called out.
     pub const ALL: &'static [Self] = &[
         Self::WorkspaceRelative,
+        Self::EnvVarReference,
         Self::HomeAnchored,
         Self::Absolute,
         Self::ParentTraversal,
@@ -826,6 +849,7 @@ impl PathSourceClass {
             Self::Absolute => "absolute",
             Self::ParentTraversal => "parent-traversal",
             Self::WideGlob => "wide-glob",
+            Self::EnvVarReference => "env-var-reference",
         }
     }
 
@@ -833,7 +857,11 @@ impl PathSourceClass {
     pub const fn permitted_from_untrusted_scope(self) -> bool {
         match self {
             Self::WorkspaceRelative => true,
-            Self::HomeAnchored | Self::Absolute | Self::ParentTraversal | Self::WideGlob => false,
+            Self::HomeAnchored
+            | Self::Absolute
+            | Self::ParentTraversal
+            | Self::WideGlob
+            | Self::EnvVarReference => false,
         }
     }
 }
@@ -856,8 +884,30 @@ impl fmt::Display for PathSourceClass {
 /// Every class is refused from an untrusted scope, so the ordering changes the
 /// *reason*, never the verdict — which is why this is stated as a precedence
 /// claim rather than an ordering one.
+///
+/// **[`PathSourceClass::EnvVarReference`] is tested first, before the `~` test.**
+/// That is the one arm whose placement changes a *verdict* and not just a reason,
+/// so it is the one worth stating: an entry anchored by `$`/`%` has no decidable
+/// path shape at all until the host's environment is read, and every later arm
+/// would therefore answer about the *unexpanded* text. `$HOME/.ssh/id_rsa` is the
+/// fixture that shows it — the `~` arm does not match it (it starts with `$`, not
+/// `~`), `is_absolute_source` does not match it (no root anchor), and
+/// `has_parent_component` does not match it, so with the env arm placed anywhere
+/// after them the entry falls all the way through to
+/// [`PathSourceClass::WorkspaceRelative`] and is **permitted from an untrusted
+/// scope** — which is exactly the defect this arm closes. Anchored first, the
+/// escape is named by the thing that produces it rather than by whatever the
+/// variable happens to expand to on one host.
+///
+/// Note the asymmetry with the other arms: a `$` or `%` that is *not* the anchor
+/// (`cost$.env`, `100%.pem`) is an ordinary filename character and stays
+/// workspace-relative. A classifier that refused anything containing a dollar
+/// sign would be an unrelated, louder bug.
 pub fn classify_path_source(raw: &str) -> PathSourceClass {
     let value = raw.trim();
+    if is_env_var_reference(value) {
+        return PathSourceClass::EnvVarReference;
+    }
     if value.starts_with('~') {
         return PathSourceClass::HomeAnchored;
     }
@@ -871,6 +921,43 @@ pub fn classify_path_source(raw: &str) -> PathSourceClass {
         return PathSourceClass::WideGlob;
     }
     PathSourceClass::WorkspaceRelative
+}
+
+/// Whether a source string is **anchored by** an environment-variable reference.
+///
+/// Three spellings, because a configuration file is portable in exactly the way
+/// the sibling [`is_absolute_source`] already accounts for with its Windows drive
+/// letters: `$NAME` and `${NAME}` are the POSIX shell forms, `%NAME%` is the
+/// `cmd.exe` form, and a repo that wrote `%USERPROFILE%\.ssh\id_rsa` would
+/// otherwise be reading the user's key material through a class that says
+/// "workspace-relative".
+///
+/// *Anchored by*, not *containing*: only the first character decides, so
+/// `cost$.env` and `100%.pem` are ordinary filenames.
+///
+/// Two deliberate edges:
+///
+/// - `$` or `%` alone, `%%`, and `%.pem` are **not** references — there is no
+///   variable name — so they stay workspace-relative.
+/// - `${` with any contents, including `${}`, **is** a reference. The anchor is
+///   unambiguous and the safe direction for an unparseable name is "not
+///   workspace-relative"; a config entry literally named `${}` is not a case
+///   worth a permissive arm.
+fn is_env_var_reference(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    match bytes.first() {
+        // POSIX `$NAME` / `${NAME}`.
+        Some(b'$') => match bytes.get(1) {
+            Some(b'{') => true,
+            Some(c) => c.is_ascii_alphanumeric() || *c == b'_',
+            None => false,
+        },
+        // Windows `%NAME%`: a closing `%` with at least one character of name
+        // between the two. `value[1..]` is a char boundary because byte 0 is the
+        // ASCII `%`.
+        Some(b'%') => value[1..].find('%').is_some_and(|offset| offset > 0),
+        _ => false,
+    }
 }
 
 /// Whether a source string is root-anchored. Covers POSIX roots, Windows drive
@@ -2040,6 +2127,36 @@ mod tests {
             ("a\\..\\b", PathSourceClass::ParentTraversal),
             ("**/*.pem", PathSourceClass::WideGlob),
             ("src/**/id_rsa", PathSourceClass::WideGlob),
+            // Environment-variable references — one row per recognised spelling.
+            // This is the class a `from-env` source lands in: `ah_cli`'s
+            // `secret_sources_from_json` renders `from-env = ["DATABASE_URL"]`
+            // as `$DATABASE_URL`, and before this arm existed that text matched
+            // no arm at all and came out WORKSPACE-RELATIVE — i.e. permitted
+            // from an untrusted scope, against `specs/Configuration.md`
+            // §"Trust-tiered secret-shielding sources", which rejects
+            // `from-env` from repo scope.
+            ("$DATABASE_URL", PathSourceClass::EnvVarReference),
+            ("$AWS_SECRET_ACCESS_KEY", PathSourceClass::EnvVarReference),
+            ("${DATABASE_URL}", PathSourceClass::EnvVarReference),
+            ("${}", PathSourceClass::EnvVarReference),
+            ("%AWS_SECRET_ACCESS_KEY%", PathSourceClass::EnvVarReference),
+            (
+                "%USERPROFILE%\\.ssh\\id_rsa",
+                PathSourceClass::EnvVarReference,
+            ),
+            // POSITIVE CONTROLS for the env arm, each differing from a row above
+            // in exactly one variable: a `$`/`%` that is not the ANCHOR is an
+            // ordinary filename character. Without these the arm could be
+            // `value.contains('$')` and every assertion above would still pass —
+            // a classifier that "refuses anything with a dollar in it".
+            ("cost$.env", PathSourceClass::WorkspaceRelative),
+            ("100%.pem", PathSourceClass::WorkspaceRelative),
+            ("a/cost$/x.env", PathSourceClass::WorkspaceRelative),
+            // …and the anchor WITHOUT a variable name is not a reference either.
+            ("$", PathSourceClass::WorkspaceRelative),
+            ("%", PathSourceClass::WorkspaceRelative),
+            ("%%", PathSourceClass::WorkspaceRelative),
+            ("%.pem", PathSourceClass::WorkspaceRelative),
             // Precedence: each of these matches two classes, and the doc comment
             // says which wins.
             ("~/.ssh/../.ssh/id_rsa", PathSourceClass::HomeAnchored),
@@ -2047,6 +2164,20 @@ mod tests {
             ("/**/*.pem", PathSourceClass::Absolute),
             ("/a/../b", PathSourceClass::Absolute),
             ("../**/x", PathSourceClass::ParentTraversal),
+            // The env arm is tested FIRST, so an entry that is anchored by a
+            // variable reference AND would otherwise match a later arm reports
+            // the reference. `$HOME/.ssh/id_rsa` is the row that makes the
+            // placement load-bearing rather than cosmetic: it matches NO other
+            // arm, so an env arm placed last would classify it
+            // workspace-relative.
+            ("$HOME/.ssh/id_rsa", PathSourceClass::EnvVarReference),
+            ("$HOME/../x", PathSourceClass::EnvVarReference),
+            ("${HOME}/**/*.pem", PathSourceClass::EnvVarReference),
+            ("%USERPROFILE%\\..\\x", PathSourceClass::EnvVarReference),
+            // The converse direction of the same precedence claim: a `~`-anchored
+            // entry that merely CONTAINS a variable reference is still
+            // home-anchored, because the anchor is the `~`.
+            ("~/$SECRET_DIR/id_rsa", PathSourceClass::HomeAnchored),
         ];
         for (raw, expect) in cases {
             assert_eq!(classify_path_source(raw), *expect, "{raw:?}");
@@ -2068,6 +2199,28 @@ mod tests {
                 .count(),
             1
         );
+        // …and it is the workspace-relative one. The count alone would be
+        // satisfied by a set in which some *other* single class was the permitted
+        // one, which is the mutation that matters here.
+        assert_eq!(
+            PathSourceClass::ALL
+                .iter()
+                .copied()
+                .find(|c| c.permitted_from_untrusted_scope()),
+            Some(PathSourceClass::WorkspaceRelative)
+        );
+
+        // The class count is a literal, transcribed independently from the enum
+        // declaration: five escaping shapes — the `~`/absolute/`..`/wide-glob set
+        // `specs/Configuration.md` §"Trust-tiered secret-shielding sources"
+        // enumerates, plus the environment-variable sources named in the same
+        // sentence — and one permitted shape.
+        assert_eq!(PathSourceClass::ALL.len(), 6);
+        // Every id is distinct, so a diagnostic naming a class is unambiguous.
+        let ids: std::collections::HashSet<&str> =
+            PathSourceClass::ALL.iter().map(|c| c.id()).collect();
+        assert_eq!(ids.len(), PathSourceClass::ALL.len());
+        assert!(ids.contains("env-var-reference"));
     }
 
     /// A repo scope may not point the shielding loader at host secrets, **with or
@@ -2122,6 +2275,91 @@ mod tests {
         );
         assert_eq!(trusted.constraint, Constraint::Honoured);
         assert_eq!(trusted.effective, Some(hostile));
+    }
+
+    /// **A lone `from-env` source is decisive on its own.**
+    ///
+    /// The defect this closes, stated as the fixture that finds it: the one existing
+    /// end-to-end test of the flattening
+    /// (`ah_cli::security_floor::t_secret_sources_flatten_files_and_env_but_not_inline_values`)
+    /// declares `from-files = [".env", "~/.ssh/id_rsa"]` **and**
+    /// `from-env = ["DATABASE_URL"]` in the same configuration, so the refusal it
+    /// asserts is produced by the `~` entry and `$DATABASE_URL` is never the
+    /// deciding entry. With no `EnvVarReference` arm in [`classify_path_source`],
+    /// `$DATABASE_URL` classified as workspace-relative — `permitted_from_untrusted_scope()
+    /// == true` — and a repo-scope `from-env = ["AWS_SECRET_ACCESS_KEY"]` **on its
+    /// own** was accepted, against `specs/Configuration.md` §"Trust-tiered
+    /// secret-shielding sources": *"Absolute paths, `~`/home expansion,
+    /// parent-directory traversal (`..`), environment-variable sources
+    /// (`from-env`), and wide globs (`**`, root-anchored globs) are **rejected**
+    /// from repo scope."*
+    ///
+    /// So every fixture here is a **single-entry** list: nothing else in it can
+    /// carry the refusal.
+    #[test]
+    fn t_a_lone_env_var_source_is_refused_from_an_untrusted_scope() {
+        for lone in [
+            "$AWS_SECRET_ACCESS_KEY",
+            "${DATABASE_URL}",
+            "%AWS_SECRET_ACCESS_KEY%",
+        ] {
+            let outcome = evaluate_key(
+                &KeyRequest::single(
+                    SecurityCriticalKey::SecretShieldingSources,
+                    untrusted("repo"),
+                    SecurityValue::list([lone]),
+                ),
+                SessionPolicy::UNRESTRICTED,
+            );
+            let refusal = outcome.refusal().expect("a lone from-env source is refused");
+            assert_eq!(
+                refusal.kind,
+                FloorRefusalKind::UntrustedSecretSourceForbidden
+            );
+            // Asserted by the CLASS NAME in the refusal's `required` column, so the
+            // test pins the arm that fired rather than merely "something refused":
+            // a refusal produced by the `~` or `**` arm would name a different
+            // class here.
+            assert!(
+                refusal
+                    .required
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(PathSourceClass::EnvVarReference.id()),
+                "the refusal must name the env-var-reference class: {refusal:?}"
+            );
+            assert_eq!(outcome.effective, None, "{lone}");
+        }
+
+        // POSITIVE CONTROL on the same axis, one variable changed: the same
+        // single-entry shape with a `$` that is not the ANCHOR is accepted from
+        // the same untrusted scope. Without this row the arm could be
+        // `contains('$')` and every assertion above would still pass.
+        let ok = evaluate_key(
+            &KeyRequest::single(
+                SecurityCriticalKey::SecretShieldingSources,
+                untrusted("repo"),
+                SecurityValue::list(["cost$.env"]),
+            ),
+            SessionPolicy::UNRESTRICTED,
+        );
+        assert_eq!(ok.constraint, Constraint::Honoured);
+        assert_eq!(ok.effective, Some(SecurityValue::list(["cost$.env"])));
+
+        // POSITIVE CONTROL 2 — same value, trusted scope: the refusal is about
+        // the scope tier, not about `from-env` being universally banned. (The
+        // *consent* gate that then applies to this trusted declaration is TPWI
+        // M20's `ah_cli::secret_source_consent`, which lives outside the
+        // configuration engine because it needs a database and a terminal.)
+        let trusted = evaluate_key(
+            &KeyRequest::single(
+                SecurityCriticalKey::SecretShieldingSources,
+                configured("user"),
+                SecurityValue::list(["$AWS_SECRET_ACCESS_KEY"]),
+            ),
+            SessionPolicy::UNRESTRICTED,
+        );
+        assert_eq!(trusted.constraint, Constraint::Honoured);
     }
 
     /// **The CLAMPED value is checked too, not only the request.**

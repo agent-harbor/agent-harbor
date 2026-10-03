@@ -353,10 +353,22 @@ fn t_a_single_uid_launch_is_refused_under_a_third_party_grant() {
     );
     // And the message must say what to do instead, because "refused" without a remedy is
     // how a gate gets bypassed with `--no-verify`-shaped workarounds.
-    assert!(
-        stderr.contains("broker daemon") || stderr.contains("privileged launcher"),
-        "the refusal must name the two supported deployment models: {stderr}"
-    );
+    //
+    // TPWI **M20** made the remedy EXECUTABLE rather than descriptive. M18 could only
+    // name two deployment models in prose, because neither existed; M20 shipped the
+    // broker process, so the refusal now names the subcommand that starts it and the flag
+    // that points at it. This assertion was updated with the message — a test that pinned
+    // the old prose would have been pinning the absence of the thing M20 built.
+    for fragment in [
+        "credential-broker-serve",
+        "--credential-broker-dir",
+        "dedicated service account",
+    ] {
+        assert!(
+            stderr.contains(fragment),
+            "the refusal must name the remedy ({fragment}): {stderr}"
+        );
+    }
 
     // NOTHING WAS CREATED. The refusal sits above `create_dir_all` + `generate_ca` +
     // `write_ca_to_dir`, which is the position M16's census row LP04 was about: a refusal

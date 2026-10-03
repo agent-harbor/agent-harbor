@@ -696,9 +696,94 @@ enum Commands {
         #[arg(long = "request-log", value_name = "PATH")]
         request_log: Option<PathBuf>,
 
+        /// Write **plaintext** per-exchange request/response artifacts under
+        /// `<out-dir>/plaintext/` (TPWI **M20**).
+        ///
+        /// Off by default, which is what `monitoring.plaintext-artifacts`'s
+        /// `AbsentFloor::SafeValueIsTheDefault` has declared since M17 and what
+        /// this launcher did **not** do: it passed `Some(out_dir.join("plaintext"))`
+        /// unconditionally, so the writer the grant floor pins off was not even
+        /// defaulted off.
+        ///
+        /// Under a third-party grant this flag is **refused**, not ignored, with
+        /// the typed `plaintext_writer_forbidden` error — and the refusal is
+        /// structural rather than a check on this boolean: the writer's directory
+        /// type has no constructor a `third_party_no_store` session can call.
+        #[arg(long = "plaintext-artifacts")]
+        plaintext_artifacts: bool,
+
+        /// Route provider requests through a **credential broker process** at
+        /// `ip:port` on loopback (TPWI **M20** / M19 residual 1).
+        ///
+        /// Mutually exclusive with `--credential-broker-dir`, which is the form
+        /// that reads the endpoint out of the broker's own handshake file rather
+        /// than taking the launcher's word for it.
+        #[arg(long = "credential-broker", value_name = "IP:PORT")]
+        credential_broker: Option<String>,
+
+        /// The credential broker's **handshake directory** (TPWI **M20**).
+        ///
+        /// The launcher reads `broker.pid` and `broker.endpoint` from it and then
+        /// reads the broker's **real uid** from that pid's own
+        /// `/proc/<pid>/status`. This is the form a third-party grant requires:
+        /// with it, `CredentialIsolationProfile::establish` is handed two uids the
+        /// kernel reported rather than two the launcher intended, and the launch
+        /// proceeds only if they differ.
+        #[arg(long = "credential-broker-dir", value_name = "DIR")]
+        credential_broker_dir: Option<PathBuf>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Run the **credential broker process** (TPWI **M20** / M19 residual 1).
+    ///
+    /// Intended to be started by a privileged launcher under a **dedicated service
+    /// account**, before the agent session. It hardens itself
+    /// (`setrlimit(RLIMIT_CORE, 0)` + `prctl(PR_SET_DUMPABLE, 0)`) **before** it
+    /// reads the credential, binds one loopback TCP port, publishes its pid and
+    /// endpoint, and serves exactly one operation:
+    /// `BrokerOperation::ForwardProviderRequest`. Every destination decision is
+    /// `ah_credential_broker`'s, unchanged from M18.
+    ///
+    /// Unix-only, because the isolation mechanism is.
+    #[cfg(unix)]
+    CredentialBrokerServe {
+        /// The handshake directory. Must be writable by the broker's uid and
+        /// traversable by the agent's, because the launcher reads `broker.pid`
+        /// from it. The admin socket lives in a `0700` subdirectory of it.
+        #[arg(long = "dir", value_name = "DIR")]
+        dir: PathBuf,
+
+        /// Address to bind. Must be loopback; port 0 asks the kernel for one and
+        /// the bound port is what goes into `broker.endpoint`.
+        #[arg(long = "listen", value_name = "IP:PORT", default_value = "127.0.0.1:0")]
+        listen: String,
+
+        /// The file the provider credential is read from. It is zeroed over and
+        /// unlinked immediately after the read.
+        ///
+        /// A file and not an environment variable: `/proc/<pid>/environ` reports
+        /// the environment block as it was at `exec`, so `remove_var` does not
+        /// remove a secret from it and the scrub would read as defence without
+        /// being any.
+        #[arg(long = "secret-file", value_name = "PATH")]
+        secret_file: PathBuf,
+
+        /// Extra trust root for the provider hop.
+        #[arg(long = "upstream-ca-cert", value_name = "PATH")]
+        upstream_ca_cert: Option<PathBuf>,
+
+        /// A loopback HTTP **CONNECT proxy** for the provider hop.
+        ///
+        /// The mechanism an operator behind a corporate proxy needs, and the only
+        /// reachability knob this daemon has. The TLS session runs end to end
+        /// through the tunnel, so the certificate is still validated for the
+        /// provider's own name under the configured trust root and the proxy
+        /// cannot read the credential. Must be `http://` on a loopback IP with a
+        /// port; anything else is refused.
+        #[arg(long = "upstream-proxy", value_name = "http://IP:PORT")]
+        upstream_proxy: Option<String>,
     },
     /// Run a test server for integration testing
     TestServer {
@@ -852,6 +937,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent,
             agent_version,
             request_log,
+            plaintext_artifacts,
+            credential_broker,
+            credential_broker_dir,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -883,10 +971,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent,
                 agent_version,
                 request_log,
+                DataHandlingCliArgs {
+                    plaintext_artifacts,
+                    credential_broker,
+                    credential_broker_dir,
+                },
                 command,
             )
             .await?;
             std::process::exit(exit_code);
+        }
+        #[cfg(unix)]
+        Commands::CredentialBrokerServe {
+            dir,
+            listen,
+            secret_file,
+            upstream_ca_cert,
+            upstream_proxy,
+        } => {
+            run_credential_broker_serve(dir, listen, secret_file, upstream_ca_cert, upstream_proxy)
+                .await?;
         }
         Commands::TestServer {
             port,
@@ -942,6 +1046,68 @@ fn init_tracing() {
 struct NotificationSocketServerShutdown {
     shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     client_tracker: TaskTracker,
+}
+
+/// The **data-handling** inputs collected from the `raw-tls-mitm-launch` CLI
+/// flags (TPWI **M20**).
+///
+/// Grouped rather than appended as three more positionals, because the three are
+/// one decision: whether this session writes plaintext artifacts, and whether the
+/// provider credential lives in this process or in a broker at another uid.
+#[derive(Debug, Default, Clone)]
+struct DataHandlingCliArgs {
+    /// `--plaintext-artifacts`. An **InvokingUser**-tier request, and refused
+    /// under a grant rather than ignored.
+    plaintext_artifacts: bool,
+    /// `--credential-broker IP:PORT`.
+    credential_broker: Option<String>,
+    /// `--credential-broker-dir DIR` — the form that reads the endpoint and the
+    /// pid out of the broker's own handshake files.
+    credential_broker_dir: Option<PathBuf>,
+}
+
+/// Run the credential broker process (TPWI **M20**).
+#[cfg(unix)]
+async fn run_credential_broker_serve(
+    dir: PathBuf,
+    listen: String,
+    secret_file: PathBuf,
+    upstream_ca_cert: Option<PathBuf>,
+    upstream_proxy: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use llm_api_proxy::credential_broker::{
+        BrokerDaemonConfig, BrokerUpstreamConfig, serve as serve_broker,
+    };
+
+    let listen_addr: std::net::SocketAddr = listen.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid --listen {listen:?}: {e}"),
+        )
+    })?;
+    if !listen_addr.ip().is_loopback() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "broker_endpoint_not_loopback: refusing to bind the credential broker on \
+                 {listen_addr}; it is reachable from this host only"
+            ),
+        )));
+    }
+
+    let mut upstream = BrokerUpstreamConfig::with_ca_cert(upstream_ca_cert);
+    if let Some(url) = &upstream_proxy {
+        upstream.proxy_loopback_only(url)?;
+    }
+
+    serve_broker(BrokerDaemonConfig {
+        dir,
+        listen_addr,
+        secret_file,
+        upstream,
+    })
+    .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1092,6 +1258,7 @@ async fn run_raw_tls_mitm_launch(
     record_agent: Option<String>,
     record_agent_version: Option<String>,
     request_log: Option<PathBuf>,
+    data_handling: DataHandlingCliArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -1125,24 +1292,124 @@ async fn run_raw_tls_mitm_launch(
         ))
     })?;
 
-    // ---- THE CO-LOCATION REFUSAL, SECOND, AND STILL BEFORE ANY SIDE EFFECT ----
+    // ---- THE PLAINTEXT-ARTIFACT WRITER, SECOND, AND BEFORE ANY SIDE EFFECT ----
     //
-    // TPWI **M18**. This launcher spawns the MITM proxy and the agent child in **one
-    // process tree under one UID**, which is precisely the configuration the milestone
-    // exists to forbid: a prompt-injected agent can `ptrace` its parent, read
+    // TPWI **M20** deliverable 2. This line used to be
+    // `plaintext_dir: Some(out_dir.join("plaintext"))`, 140 lines lower, with no
+    // reference to `session_trust` at all — so the writer the grant floor pins off was
+    // enabled **unconditionally**, and `monitoring.plaintext-artifacts`'s own
+    // `AbsentFloor::SafeValueIsTheDefault` ("the plaintext writer is off by default")
+    // was a claim no production code backed.
+    //
+    // `PlaintextArtifactDir::resolve` is a config-validation step and it is placed here,
+    // above the CA generation, for the same reason the trust-class resolution is first:
+    // the refusal exists to prevent an artefact, and a refusal after the artefact is
+    // not a refusal. It creates nothing itself — `PlaintextRecorder::new` is what calls
+    // `create_dir_all`, and it is downstream of the value this returns.
+    //
+    // # It is also placed BEFORE the isolation gate, and that is a precedence claim
+    //
+    // A granted session that asks for the plaintext writer **and** has no broker fails
+    // both this check and the one below. Which refusal an operator sees is decided by
+    // this ordering, and the deliverable settles it: the plaintext writer is *"rejected
+    // at **config-validation time**"*, so a configuration mistake outranks a statement
+    // about this host's process layout. Nothing between the two has a side effect, so
+    // the ordering is observable only through which refusal wins — which is exactly the
+    // shape the standard says to state as a precedence claim and pin with an input
+    // failing both plus a control failing only the other one.
+    // `t_smoke_capture_preset_refused_under_grant` is that pair.
+    let plaintext_artifacts = ah_config_types::monitoring::PlaintextArtifactDir::resolve(
+        &session_trust,
+        &ah_config_types::monitoring::MonitoringConfig {
+            profile: None,
+            // The flag is an InvokingUser-tier request. Under a grant it is REFUSED
+            // rather than ignored, which is the floor's "refuses rather than
+            // downgrades" requirement applied at the one call site that used to
+            // ignore the question entirely.
+            plaintext_artifacts: Some(data_handling.plaintext_artifacts),
+            record_llm_bodies: None,
+        },
+        out_dir.join("plaintext"),
+        Some("--plaintext-artifacts"),
+    )
+    .map_err(|refusal| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            refusal.to_string(),
+        ))
+    })?;
+
+    // ---- RAW REQUEST-BODY CAPTURE, ALSO AT CONFIG-VALIDATION TIME ----
+    //
+    // TPWI **M20** deliverable 1's `ahr_raw_body_capture` clause, which is
+    // `monitoring.record-llm-bodies` in this codebase. `<out-dir>/requests.jsonl`
+    // carries `CapturedRequest::full_body` — the COMPLETE request payload — so it
+    // is the other raw-body sink besides `plaintext/`, and it had no trust-class
+    // gate at all: `--agent` alone enabled it, in any session.
+    //
+    // Resolved here, beside the plaintext decision and above every side effect, for
+    // the same reason: both are configuration refusals and a refusal after the
+    // artefact is not a refusal. `record_agent.is_some()` is the OPT-IN; the trust
+    // class is the GRANT BINDING; and the two are separate inputs so neither
+    // conjunct can stand in for the other.
+    let raw_body_sink = ah_config_types::monitoring::RawBodyCaptureSink::resolve(
+        &session_trust,
+        &ah_config_types::monitoring::MonitoringConfig {
+            profile: None,
+            plaintext_artifacts: None,
+            record_llm_bodies: None,
+        },
+        record_agent.is_some(),
+        request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl")),
+        Some("--agent"),
+    )
+    .map_err(|refusal| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            refusal.to_string(),
+        ))
+    })?;
+
+    // ---- THE ISOLATION GATE, THIRD, AND STILL BEFORE ANY SIDE EFFECT ----
+    //
+    // TPWI **M18** built this as an unconditional refusal, because this launcher
+    // spawns the MITM proxy and the agent child in **one process tree under one UID**:
+    // a prompt-injected agent can `ptrace` its parent, read
     // `/proc/$PPID/{environ,mem,maps}`, open any socket the parent bound, and trigger a
     // core dump. "The agent process cannot read the credential" is a claim about the
     // operating system, and at one UID the OS does not enforce it.
     //
-    // So under a third-party grant this launcher refuses. It does not try to become
-    // isolated — it *cannot*, because a convenience launcher that re-execs itself under a
-    // second account is a privileged launcher and that is a different program. What it can
-    // do is decline, which is what deliverable 3's "single-UID launch forbidden" means for
-    // the one caller that violates it today.
+    // TPWI **M20** (M19 residual 1 / M18 residual 1) is where the *working* path lands.
+    // The refusal above was fail-closed and correct, and it was also the whole of the
+    // crate's production use — so for a third-party grant there was no brokered path at
+    // all, which is not the product. With `--credential-broker-dir` the launcher now has
+    // a second uid to put in the profile: the broker's, read from the **broker's own**
+    // `/proc/<pid>/status`. If the two uids differ (and the rest of the profile holds)
+    // `establish` yields the witness and the launch PROCEEDS, with the provider
+    // credential living in the broker process and injected at egress there.
     //
-    // The refusal is produced by `CredentialIsolationProfile::establish`, from the uid this
-    // process actually runs as — not from a flag, not from a mock. The two uids are equal
-    // by construction here, so the refusal is structural rather than configured.
+    // Three properties of the shape, each of which closes a way this could have been
+    // decorative:
+    //
+    // - **With no broker flag the refusal is exactly M18's.** Nothing about the
+    //   fail-closed default changed; the brokered path is additive.
+    // - **The broker's uid is an observation, not an argument.** There is deliberately
+    //   no `--broker-uid`: `broker_pid_and_real_uid` reads the pid the broker published
+    //   and then asks the kernel what that pid runs as. A launcher that trusted its own
+    //   flag would be restating its intent, which is the shape M18's verification
+    //   rejected.
+    // - **The witness's REFUSAL is load-bearing**, and the mechanism is worth naming
+    //   precisely because this comment used to overstate it. It said the witness "is
+    //   what the brokered relay is built from below", which is not true: in
+    //   `resolve_credential_broker` the witness is bound to `_witness` and the relay is
+    //   built from `endpoint.into_mitm_relay()`. What makes a non-establishing launch
+    //   unable to reach the relay is the `?` on `profile.establish()` — the refusal
+    //   propagates out of the function before the `Ok(Some(relay))` line. That is a
+    //   control-flow property, not a type-level one, and census row `B07` is the row
+    //   that probes it (replacing the binding with `let _ = profile.establish();`, which
+    //   compiles clean and passes `dead_code`). Corrected by M20's independent
+    //   verification; the distinction matters because "the type threads the proof" and
+    //   "the error propagates" fail differently under a later edit.
     //
     // Unix-only because the *mechanism* is: `ah-credential-broker`'s isolation module is
     // `getuid`/`prctl`/`ptrace`, and there is no Windows equivalent that this milestone
@@ -1151,40 +1418,28 @@ async fn run_raw_tls_mitm_launch(
     // be the platform on which the gate silently disappears. (The ledger is explicit that
     // Windows job objects are a resource-control mechanism and MUST NOT be presented as
     // the isolation boundary; the real answer there is a VM or container, which is M19's.)
+    //
+    // THIS IS THE PRODUCTION CALLER of
+    // `llm_api_proxy::credential_broker::resolve_credential_broker`. The decision
+    // lives in the library so it is testable at two real uids; the call is here so
+    // the gate is on the launch path rather than being a correct mechanism nobody
+    // invokes — which has been this campaign's finding in M18, M19 and inside M19's
+    // own census.
     #[cfg(unix)]
-    if let Some(_witness) = session_trust.third_party_no_store() {
-        let uid = ah_credential_broker::isolation::current_uid();
-        let profile = ah_credential_broker::isolation::CredentialIsolationProfile {
-            // The broker (this process, which holds the shielding map and the upstream
-            // connection) and the agent (the child) are the same uid. That is the defect.
-            broker_uid: uid,
-            agent_uid: uid,
-            storage_mode: ah_config_types::credential_storage::CredentialStorageMode::BrokerOnly,
-            core_dumps_disabled: ah_credential_broker::isolation::core_dumps_disabled(),
-            broker_dumpable: ah_credential_broker::isolation::process_is_dumpable(),
-            admin_socket_dir: Some(out_dir.display().to_string()),
-            admin_socket_readers: vec![uid],
-        };
-        match profile.establish() {
-            // Unreachable while the two uids above are the same value, and kept as a
-            // `match` rather than an `expect` so a future privileged launcher that really
-            // does separate them gets the witness instead of a panic.
-            Ok(_) => {}
-            Err(refusal) => {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "{refusal}\n\
-                         `raw-tls-mitm-launch` runs the proxy and the agent in one process \
-                         tree under one uid, so it cannot serve a third-party BYOS grant. \
-                         Use a host-level broker daemon under a dedicated service account, \
-                         or a privileged launcher that starts the proxy under the broker uid \
-                         and drops CAP_SYS_PTRACE before exec."
-                    ),
-                )));
-            }
-        }
-    }
+    let credential_broker = llm_api_proxy::credential_broker::resolve_credential_broker(
+        &session_trust,
+        data_handling.credential_broker.as_deref(),
+        data_handling.credential_broker_dir.as_deref(),
+        &out_dir,
+    )
+    .map_err(|refusal| -> Box<dyn std::error::Error> {
+        Box::new(std::io::Error::new(
+            refusal.io_error_kind(),
+            refusal.to_string(),
+        ))
+    })?;
+    #[cfg(not(unix))]
+    let credential_broker: Option<llm_api_proxy::mitm::CredentialBrokerRelay> = None;
     #[cfg(not(unix))]
     if session_trust.third_party_no_store().is_some() {
         return Err(Box::new(std::io::Error::new(
@@ -1255,7 +1510,6 @@ async fn run_raw_tls_mitm_launch(
     let (capture_tx, capture_rx) = broadcast::channel(64);
     let capture_path = out_dir.join("captures.ndjson");
     let capture_task = tokio::spawn(write_capture_log(capture_rx, capture_path));
-    let plaintext_dir = out_dir.join("plaintext");
     // Track the notification socket's per-client handlers so we can drain
     // them after the MITM handlers have all flushed `event_tx.send(...)`.
     // The handlers loop on `event_rx.recv().await` and write to the unix
@@ -1372,16 +1626,37 @@ async fn run_raw_tls_mitm_launch(
     // `RequestRecorder` the mock path uses, so it can refresh the change-point
     // corpus identically. The log defaults to `<out-dir>/requests.jsonl`. Without
     // `--agent` the tee is `None` and the transparent path records nothing.
-    let request_record_tee = record_agent.as_ref().map(|agent| {
-        let log_path = request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl"));
-        llm_api_proxy::request_recorder::RequestRecordTee {
-            recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
-                log_path.to_string_lossy().to_string(),
-            )),
-            agent: agent.clone(),
-            version: record_agent_version.clone().unwrap_or_default(),
-        }
+    // TPWI **M20**: raw request-body capture is **opt-in only and grant-bound**.
+    //
+    // `CapturedRequest::full_body` is the COMPLETE request payload, so
+    // `<out-dir>/requests.jsonl` is the other raw-body sink besides `plaintext/` —
+    // and it had no trust-class gate at all. `--agent` is the opt-in;
+    // `monitoring.record-llm-bodies` (pinned `false` under a grant by the policy
+    // floor since M17, with no production consumer until now) is the key; and a
+    // granted session that opts in is **refused** rather than silently recording.
+    //
+    // The sink is resolved and then CONSUMED to build the tee, so the decision
+    // cannot be consulted and discarded: `record_agent.is_some()` is no longer what
+    // decides, the resolved `Option<RawBodyCaptureSink>` is.
+    let request_record_tee = raw_body_sink.as_ref().and_then(|sink| {
+        record_agent
+            .as_ref()
+            .map(|agent| llm_api_proxy::request_recorder::RequestRecordTee {
+                recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                    sink.path().to_string_lossy().to_string(),
+                )),
+                agent: agent.clone(),
+                version: record_agent_version.clone().unwrap_or_default(),
+            })
     });
+
+    // Captured before the value moves into the config. `None` is reported as JSON
+    // `null` rather than omitted: an absent key reads as "this build does not know
+    // about plaintext artifacts", and the distinction a reader needs is "the writer
+    // did not run".
+    let plaintext_artifacts_path = plaintext_artifacts
+        .as_ref()
+        .map(|resolved| resolved.dir().display().to_string());
 
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
@@ -1397,7 +1672,8 @@ async fn run_raw_tls_mitm_launch(
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: allowlist_handle,
-        plaintext_dir: Some(plaintext_dir.clone()),
+        plaintext_artifacts,
+        credential_broker,
         request_record_tee,
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
@@ -1433,7 +1709,8 @@ async fn run_raw_tls_mitm_launch(
         "child_stdout": out_dir.join("child.stdout.log"),
         "child_stderr": out_dir.join("child.stderr.log"),
         "captures": out_dir.join("captures.ndjson"),
-        "plaintext": plaintext_dir,
+        "plaintext": plaintext_artifacts_path,
+        "credential_broker": credential_broker.map(|relay| relay.addr().to_string()),
     });
     std::fs::write(
         out_dir.join("launcher.json"),
@@ -1448,10 +1725,16 @@ async fn run_raw_tls_mitm_launch(
                 "[llm-api-proxy] raw TLS MITM launcher artifacts {}",
                 out_dir.display()
             );
-            println!(
-                "[llm-api-proxy] raw TLS MITM plaintext artifacts {}",
-                out_dir.join("plaintext").display()
-            );
+            match &plaintext_artifacts_path {
+                Some(path) => println!("[llm-api-proxy] raw TLS MITM plaintext artifacts {path}"),
+                // Said explicitly rather than left silent. The line used to print a
+                // path unconditionally, which told an operator the writer was
+                // running whether or not it was.
+                None => println!(
+                    "[llm-api-proxy] raw TLS MITM plaintext artifacts DISABLED (pass \
+                     --plaintext-artifacts; refused under a third-party grant)"
+                ),
+            }
         }
     }
 
@@ -2141,7 +2424,8 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: None,
     })

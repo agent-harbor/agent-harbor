@@ -6224,8 +6224,34 @@ pub(crate) async fn spawn_session_mitm_proxy(
     // CLI's drain semantics.
     let tracker = TaskTracker::new();
 
-    let plaintext_dir = ca_dir.join("plaintext");
-    let _ = std::fs::create_dir_all(&plaintext_dir);
+    // TPWI **M20** deliverable 2. This path's whole purpose is to CAPTURE traffic,
+    // so it requests the plaintext writer explicitly — and that request is now
+    // judged against the session's trust class instead of being granted
+    // unconditionally. Under a third-party grant the request is **refused** with the
+    // typed `plaintext_writer_forbidden` error, which is exactly the
+    // "a smoke/test capture preset reused under a grant MUST fail at
+    // config-validation or boot" conformance requirement: this in-VM capture
+    // service IS that preset.
+    //
+    // The trust class comes from the executor-propagated marker, whose classifier
+    // errs toward the STRICTER class for anything it does not recognise — so a
+    // marker whose spelling drifts refuses this service rather than enabling the
+    // writer.
+    //
+    // Note also what is NOT here any more: the `create_dir_all`. The directory is
+    // created by `PlaintextRecorder::new`, downstream of the resolved value, so the
+    // refusal is before the artefact rather than beside it.
+    let plaintext_artifacts = ah_config_types::monitoring::PlaintextArtifactDir::resolve(
+        &ah_config_types::session_trust::SessionTrustClass::from_env(),
+        &ah_config_types::monitoring::MonitoringConfig {
+            profile: None,
+            plaintext_artifacts: Some(true),
+            record_llm_bodies: None,
+        },
+        ca_dir.join("plaintext"),
+        Some("the in-VM local MITM capture service"),
+    )
+    .map_err(|refusal| anyhow::anyhow!("SC21 A1: {refusal}"))?;
 
     let config = TlsMitmConfig {
         listen_addr,
@@ -6241,7 +6267,11 @@ pub(crate) async fn spawn_session_mitm_proxy(
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
-        plaintext_dir: Some(plaintext_dir),
+        plaintext_artifacts,
+        // The in-VM capture service is a *trusted-local* capture path; it does not
+        // broker provider credentials. A grant session cannot reach this line at
+        // all, because the `resolve` above refuses it.
+        credential_broker: None,
         request_record_tee: None,
         task_tracker: Some(tracker.clone()),
     };
