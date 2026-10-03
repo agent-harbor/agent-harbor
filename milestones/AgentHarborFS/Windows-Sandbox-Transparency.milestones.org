@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-10-03
-  :revision: 4
-  :current_milestone: M3 completed 2026-10-03 — links in the workspace are listed, removed (=FSCTL_DELETE_REPARSE_POINT=), resolved through 8.3 spellings and archived as on the host; links in a writable carve-out are created on the host and every access through them is classified by its resolved target; the shim no longer refuses links.
-  :next_steps: M4 — reparse points in the WinFsp adapter (carve-outs on a drive the § 5.8 map redirects); M5 — session-owned drive aliases.
+  :revision: 5
+  :current_milestone: M4 completed 2026-10-03 — the WinFsp adapter implements reparse points: links in a carve-out the § 5.8 map redirects are created on the host, reported, listed and removed as NTFS does, and every access through a link on the volume is resolved by WinFsp and classified by its target; links in the branch are FsCore link nodes.
+  :next_steps: M5 — session-owned drive aliases; M6 — retire the interim note and gate regressions.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -266,7 +266,8 @@
 
 ** M4: Links in the branch — WinFsp transport
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-10-03
    :END:
 
 *** Deliverables
@@ -279,6 +280,63 @@
 *** Verification
     - The M3 e2e scenarios run on both transports; proven to fail on the
       pre-M4 adapter.
+
+*** Notes — outcome (2026-10-03)
+    Confirmed on =agents= @ =4484bfc30= before the fix and recorded in the
+    issue (=3ab54f2f3=): with the § 5.8 map on (interpose net-on and WinFsp)
+    every junction in a carve-out failed =ERR:set-reparse:1=, the directory
+    symbolic links that were created answered =ERR:5= to attributes and
+    =FSCTL_GET_REPARSE_POINT= (the adapter re-opened them on the host
+    following the link), a file symbolic link reported =reparse=false= and
+    =ERR:1=, and the write through the carve-out junction never happened.
+    As M1–M3 found, workspace paths never reach the adapter (the shim routes
+    them to the daemon on both transports), so the real scope was links on
+    the paths the adapter serves: carve-outs and read-only passthrough on a
+    redirected drive, plus whatever the shim does not mediate.
+
+    What changed (=Local-Sandboxing-on-Windows.md= § 5.11, "Links on the
+    WinFsp volume"):
+    - *Adapter* (=agentharborfs-winfsp-host=, new =src/reparse.rs=): the
+      volume is mounted with =ReparsePoints=; =GetReparsePointByName=,
+      =GetReparsePoint=, =SetReparsePoint= and =DeleteReparsePoint= are
+      implemented and =ResolveReparsePoints= is WinFsp's own. A link in a
+      writable carve-out is set and removed on the host object (NTFS's rules);
+      a read-only passthrough object refuses it (=ERROR_ACCESS_DENIED=); in
+      the branch it is a link node. Host symbolic links and mount points —
+      only those two tags; WOF, cloud files and app-exec links stay plain —
+      and link nodes report =FILE_ATTRIBUTE_REPARSE_POINT= and their tag in
+      attributes and listings (a junction used to be listed as a file).
+      =GetSecurityByName= answers =STATUS_REPARSE= for a path through a link
+      (a cheap parent =canonicalize= test first), so WinFsp resolves it and
+      an absolute target re-enters through the caller's device map: every
+      access through a link is classified by its resolved target, as before.
+      The adapter's defence-in-depth classifier now resolves only the links
+      in a path's parent, so the link itself is classified where it is; an
+      open that reaches the adapter on a link opens the link, never the host
+      target.
+    - *FsCore*: =link_query_in_branch=, =set_link_in_branch=,
+      =delete_link_in_branch=, =branch_path_crosses_link= (the node mutation
+      shared with =create_link= / =delete_link=).
+    - *Proto*: =agentharborfs_proto::reparse= — the reparse-buffer layouts
+      and request checks the shim had, now shared by shim and adapter.
+
+    Tests: =e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host=
+    is no longer ignored and passes on interpose net-on / net-off and WinFsp;
+    on the pre-M4 tree (=4484bfc30=) it failed under net-on and WinFsp (the
+    table above). =..._behave_as_measured_in_m1= pins one carve-out column for
+    every configuration, and
+    =e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape= no
+    longer accepts =ERR:1= for its control junction with the map on. All link
+    e2e tests pass. Unit tests: the adapter's =reparse_point_tests= (5) and
+    =reparse::tests= (3) — each of the five fails with the corresponding
+    pre-M4 behaviour restored (no =SetReparsePoint=, final-link
+    classification, no tag in listings) — =FsCore= =tests/windows_links.rs=
+    (3 new) and =agentharborfs-proto= =reparse::tests= (6).
+
+    Closed: =2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md=.
+    Left as is: a link in the *lower layer* of a branch the adapter serves (a
+    host-workspace link seen through WinFsp) is not reported as a link —
+    unreachable today, since workspace paths go to the daemon.
 
 ** M5: Session-owned drive aliases
    :PROPERTIES:

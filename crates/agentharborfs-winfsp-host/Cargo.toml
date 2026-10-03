@@ -43,6 +43,11 @@ windows-sys = { version = "0.59", features = [
   # ntdll owns the NTSTATUS message table, so the module handle is
   # required (FORMAT_MESSAGE_FROM_SYSTEM alone does not cover NTSTATUS).
   "Win32_System_Diagnostics_Debug",
+  # `DeviceIoControl` with `FSCTL_{GET,SET,DELETE}_REPARSE_POINT`: links in a
+  # writable carve-out are host objects, read and written on the host
+  # (Windows-Sandbox-Transparency M4, `src/reparse.rs`).
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_LibraryLoader",
   # `OpenProcess` + `QueryFullProcessImageNameW`: the escape census names
   # the image of every process whose request reached the adapter, because

@@ -8,6 +8,7 @@
 
 pub mod fuse_preflight;
 pub mod messages;
+pub mod reparse;
 pub mod validation;
 
 /// Wire errno that carries a **`FORWARDING_UNAVAILABLE`** decline from

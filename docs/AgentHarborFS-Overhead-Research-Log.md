@@ -4402,3 +4402,29 @@ it with resolution in the shim's classifier, `resolve_carveout_links`:
   link in the workspace read a blacklisted file from the host on all three
   configurations; the launcher now passes `--blacklist-path` /
   `--carveout-path`. See § 5.11 of `Local-Sandboxing-on-Windows.md`.
+
+### 2026-10-03 — Reparse points on the WinFsp volume (Windows-Sandbox-Transparency M4)
+
+The adapter's volume is now mounted with `ReparsePoints` and implements
+WinFsp's reparse-point callbacks, so a link in a carve-out the § 5.8 map
+redirects is created on the host, reported and listed as NTFS does it (until
+now: junctions `ERROR_INVALID_FUNCTION`, symbolic links unreadable as links),
+and every access through a link on the volume is resolved by WinFsp and comes
+back under the target's name. See § 5.11 "Links on the WinFsp volume".
+
+- **What it costs on the passthrough path.** `GetSecurityByName` must answer
+  `STATUS_REPARSE` for a path through a link, so every passthrough lookup now
+  checks its parent: one `std::fs::canonicalize` of the parent (an open, a
+  final-path query, a close — constant in the path's depth), and only when it
+  does not reproduce the lexical spelling (a link, an 8.3 or non-ASCII case
+  spelling, a missing parent) a walk of one attribute query per component.
+  Reporting a link costs one more open + `FileAttributeTagInfo` query, only
+  for an object that has `FILE_ATTRIBUTE_REPARSE_POINT`. Not benchmarked here:
+  the bench-nim toolchain path has no links, so it pays the single
+  `canonicalize` per lookup; a bench-nim re-measure under the WinFsp
+  transport is the check to run if this shows up.
+- **What stays hidden.** Only `IO_REPARSE_TAG_SYMLINK` and
+  `IO_REPARSE_TAG_MOUNT_POINT` are reported. WOF-compressed system files,
+  cloud-files placeholders, dedup and app-exec links need a file-system filter
+  on the host volume, which the I/O manager cannot reach through a WinFsp
+  reparse; they keep being read through the host as before.

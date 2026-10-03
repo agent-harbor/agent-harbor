@@ -28,7 +28,8 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
   - Store in adapter state; core does not persist labels. Update `VolumeInfo`.
 
 - GetSecurityByName(FileSystem, FileName, PFileAttributes/ReparseIdx, SecurityDescriptor, PSecurityDescriptorSize)
-  - Use `FsCore::getattr(path)` to fill attributes. For security descriptor: map simplified ACL from core config (owner SID, DACL based on POSIX bits) or return minimal descriptor. Reparse index unsupported unless symlink/reparse implemented; return default when not applicable.
+  - Use `FsCore::getattr(path)` to fill attributes. For security descriptor: map simplified ACL from core config (owner SID, DACL based on POSIX bits) or return minimal descriptor.
+  - Reparse points (implemented, Windows-Sandbox-Transparency M4): a path that passes through a link — a link node of the branch or a host symbolic link / mount point under passthrough — returns `STATUS_REPARSE` with the index from WinFsp's `FspFileSystemFindReparsePoint`; a link at the final component reports `FILE_ATTRIBUTE_REPARSE_POINT`.
 
 - Create(FileSystem, FileName, CreateOptions, GrantedAccess, FileAttributes, SecurityDescriptor, AllocationSize, PFileContext, FileInfo)
   - Translate CreateOptions (FILE_DIRECTORY_FILE → mkdir path; else create file).
@@ -84,8 +85,11 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
 - ReadDirectory(FileSystem, FileContext, Pattern, Marker, Buffer, Length, PBytesTransferred)
   - Use `FsCore::readdir(path)` or handle with iterator. Serialize entries with `FspFileSystemAddDirInfo` layout into Buffer; honor Marker for continuation.
 
-- ResolveReparsePoints / GetReparsePoint / SetReparsePoint / DeleteReparsePoint
-  - If symlinks are implemented: map to `FsCore::readlink/symlink`; otherwise return `STATUS_NOT_IMPLEMENTED` or appropriate reparse code. Do not hallucinate target formats.
+- ResolveReparsePoints / GetReparsePoint / SetReparsePoint / DeleteReparsePoint (implemented, Windows-Sandbox-Transparency M4; `crates/agentharborfs-winfsp-host/src/reparse.rs`)
+  - The volume is mounted with `ReparsePoints`; `ResolveReparsePoints` is WinFsp's `FspFileSystemResolveReparsePoints` over `GetReparsePointByName`, so a relative symbolic link is followed inside the volume and an absolute one or a junction is handed back to the I/O manager, which re-parses it through the caller's device map — every access through a link is classified by its target.
+  - Branch objects: link nodes (`FsCore::link_query_in_branch` / `set_link_in_branch` / `delete_link_in_branch`), reparse buffers in the documented layouts, shared with the interpose shim (`agentharborfs_proto::reparse`).
+  - Passthrough objects: the host object's own reparse data; set / delete only in a writable carve-out (the link is created on the host), denied on read-only passthrough. Only `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT` are reported; other host tags need a host file-system filter and stay plain.
+  - See `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.11, "Links on the WinFsp volume".
 
 - GetStreamInfo(FileSystem, FileContext, Buffer, Length, PBytesTransferred)
   - `FsCore::streams_list(path)`; serialize as `FILE_STREAM_INFORMATION` records.

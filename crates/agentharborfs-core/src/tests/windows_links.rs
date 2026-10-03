@@ -735,3 +735,138 @@ fn a_target_spelled_with_short_names_into_the_blacklist_stays_denied() {
         other => panic!("a blacklisted target spelled short must stay denied, got {other:?}"),
     }
 }
+
+// ── Links in a branch served by the WinFsp adapter (Windows-Sandbox-Transparency M4) ──
+//
+// WinFsp resolves the links it is told about itself (`ResolveReparsePoints`)
+// and hands its file system already-resolved paths, so the adapter drives the
+// branch-explicit entry points below, with no `expand_branch_links`.
+
+/// A plain (non-interpose) core with one branch, case-insensitive as the
+/// WinFsp host's Windows configuration is.
+fn winfsp_branch() -> (FsCore, BranchId, PID) {
+    let core = FsCore::new(FsConfig {
+        case_sensitivity: crate::config::CaseSensitivity::InsensitivePreserving,
+        ..FsConfig::default()
+    })
+    .expect("FsCore::new");
+    let pid = core.register_process_identity_simple(PID, 0, 0);
+    let snapshot = core.snapshot_create(None).expect("snapshot");
+    let branch = core.branch_create_from_snapshot(snapshot, None).expect("branch");
+    (core, branch, pid)
+}
+
+fn create_empty_file_in_branch(core: &FsCore, branch: BranchId, pid: &PID, path: &str) {
+    let opts = crate::OpenOptions {
+        read: true,
+        write: true,
+        create: true,
+        truncate: false,
+        append: false,
+        share: Vec::new(),
+        stream: None,
+    };
+    let handle = core.create_in_branch(branch, pid, Path::new(path), &opts).expect("create");
+    core.close(pid, handle).expect("close");
+}
+
+#[test]
+fn a_reparse_point_set_in_a_branch_is_a_link_node_with_ntfs_rules() {
+    let (core, branch, pid) = winfsp_branch();
+    let p = Path::new;
+    // `mklink /J`: an empty directory, then a mount point on it.
+    core.mkdir_in_branch(branch, &pid, p("/junc"), 0o755).unwrap();
+    core.set_link_in_branch(branch, &pid, p("/junc"), r"\??\C:\t", LinkKind::Junction)
+        .unwrap();
+    assert_eq!(
+        core.link_query_in_branch(branch, &pid, p("/junc")).unwrap(),
+        (r"\??\C:\t".to_string(), LinkKind::Junction)
+    );
+    // A symbolic link set on a directory is a directory symbolic link; on a
+    // file, a file symbolic link.
+    core.mkdir_in_branch(branch, &pid, p("/symdir"), 0o755).unwrap();
+    core.set_link_in_branch(branch, &pid, p("/symdir"), "t", LinkKind::Symlink)
+        .unwrap();
+    assert_eq!(
+        core.link_query_in_branch(branch, &pid, p("/symdir")).unwrap().1,
+        LinkKind::DirectorySymlink
+    );
+    create_empty_file_in_branch(&core, branch, &pid, "/symfile");
+    core.set_link_in_branch(branch, &pid, p("/symfile"), "f", LinkKind::Symlink)
+        .unwrap();
+    assert_eq!(
+        core.link_query_in_branch(branch, &pid, p("/symfile")).unwrap().1,
+        LinkKind::Symlink
+    );
+    // NTFS's rules: no junction on a file, no link on a non-empty directory,
+    // no replacing a link with one of another tag, never an empty target.
+    create_empty_file_in_branch(&core, branch, &pid, "/file");
+    assert!(matches!(
+        core.set_link_in_branch(branch, &pid, p("/file"), "x", LinkKind::Junction),
+        Err(FsError::NotADirectory)
+    ));
+    core.mkdir_in_branch(branch, &pid, p("/full"), 0o755).unwrap();
+    core.mkdir_in_branch(branch, &pid, p("/full/child"), 0o755).unwrap();
+    assert!(matches!(
+        core.set_link_in_branch(branch, &pid, p("/full"), "x", LinkKind::Junction),
+        Err(FsError::DirectoryNotEmpty)
+    ));
+    assert!(matches!(
+        core.set_link_in_branch(branch, &pid, p("/junc"), "x", LinkKind::Symlink),
+        Err(FsError::InvalidArgument)
+    ));
+    assert!(matches!(
+        core.set_link_in_branch(branch, &pid, p("/symdir"), "", LinkKind::Symlink),
+        Err(FsError::InvalidArgument)
+    ));
+    // A plain object is no link.
+    assert!(matches!(
+        core.link_query_in_branch(branch, &pid, p("/file")),
+        Err(FsError::InvalidArgument)
+    ));
+}
+
+#[test]
+fn deleting_a_branch_links_reparse_data_leaves_the_plain_object() {
+    let (core, branch, pid) = winfsp_branch();
+    let p = Path::new;
+    core.mkdir_in_branch(branch, &pid, p("/junc"), 0o755).unwrap();
+    core.set_link_in_branch(branch, &pid, p("/junc"), r"\??\C:\t", LinkKind::Junction)
+        .unwrap();
+    assert_eq!(
+        core.delete_link_in_branch(branch, &pid, p("/junc")).ok(),
+        Some(LinkKind::Junction)
+    );
+    let attrs = core.getattr_in_branch(branch, &pid, p("/junc")).unwrap();
+    assert!(
+        attrs.is_dir && !attrs.is_symlink,
+        "an empty directory stays behind"
+    );
+    assert!(matches!(
+        core.delete_link_in_branch(branch, &pid, p("/junc")),
+        Err(FsError::InvalidArgument)
+    ));
+}
+
+#[test]
+fn a_branch_path_crosses_a_link_only_through_a_component_before_the_last() {
+    let (core, branch, pid) = winfsp_branch();
+    let p = Path::new;
+    core.mkdir_in_branch(branch, &pid, p("/a"), 0o755).unwrap();
+    core.mkdir_in_branch(branch, &pid, p("/a/l"), 0o755).unwrap();
+    // No link node anywhere yet: free, and false.
+    assert!(!core.branch_path_crosses_link(branch, p("/a/l/x")));
+    core.set_link_in_branch(branch, &pid, p("/a/l"), "t", LinkKind::Symlink)
+        .unwrap();
+    assert!(core.branch_path_crosses_link(branch, p("/a/l/x")));
+    assert!(
+        core.branch_path_crosses_link(branch, p("/A/L/x/y")),
+        "case-insensitive"
+    );
+    assert!(
+        !core.branch_path_crosses_link(branch, p("/a/l")),
+        "the link itself"
+    );
+    assert!(!core.branch_path_crosses_link(branch, p("/a/other/x")));
+    assert!(!core.branch_path_crosses_link(branch, p("/")));
+}

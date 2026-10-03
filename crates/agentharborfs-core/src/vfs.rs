@@ -13411,6 +13411,17 @@ impl FsCore {
         if is_directory && !self.readdir_plus(pid, &linkpath)?.is_empty() {
             return Err(FsError::DirectoryNotEmpty);
         }
+        self.set_link_on_node(node_id, target, kind)
+    }
+
+    /// Turn the existing node `node_id` into a link node of `kind` with
+    /// `target`, with NTFS's rules for `FSCTL_SET_REPARSE_POINT`: a directory
+    /// must be empty (`DirectoryNotEmpty`), a junction cannot be set on a file
+    /// (`NotADirectory`), a link can only be replaced by one with the same
+    /// reparse tag (`InvalidArgument`), and a symbolic link set on a
+    /// directory is a directory symbolic link.  Shared by [`Self::create_link`]
+    /// and [`Self::set_link_in_branch`].
+    fn set_link_on_node(&self, node_id: NodeId, target: &str, kind: LinkKind) -> FsResult<()> {
         let mut nodes = self.nodes.lock().unwrap();
         let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
         let new_kind = match (&node.kind, kind) {
@@ -13490,6 +13501,33 @@ impl FsCore {
         // A link that exists only in the lower layer becomes a node first.
         self.ensure_overlay_copy_up(pid, &path)?;
         let (node_id, _) = self.resolve_path(pid, &path)?;
+        let kind = self.clear_link_on_node(node_id)?;
+        if self.config.interpose.enabled {
+            if let Some(backstore) = self.backstore.as_ref() {
+                let root = backstore.root_path();
+                if !root.as_os_str().is_empty() {
+                    let vfs_path = self.effective_vfs_path(&path)?;
+                    let upper = root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                    if let Some(parent) = upper.parent() {
+                        std::fs::create_dir_all(parent).map_err(FsError::Io)?;
+                    }
+                    if kind.is_directory() {
+                        std::fs::create_dir_all(&upper).map_err(FsError::Io)?;
+                    } else if std::fs::symlink_metadata(&upper).is_err() {
+                        std::fs::File::create(&upper).map_err(FsError::Io)?;
+                    }
+                }
+            }
+        }
+        Ok(kind)
+    }
+
+    /// Remove the link data of the link node `node_id`: a directory link
+    /// becomes an empty directory, a file symbolic link an empty file, as
+    /// `FSCTL_DELETE_REPARSE_POINT` leaves them on NTFS.  Returns the kind
+    /// the link had; `InvalidArgument` when the node is no link.  Shared by
+    /// [`Self::delete_link`] and [`Self::delete_link_in_branch`].
+    fn clear_link_on_node(&self, node_id: NodeId) -> FsResult<LinkKind> {
         let kind = {
             let nodes = self.nodes.lock().unwrap();
             match nodes.get(&node_id).map(|n| &n.kind) {
@@ -13526,23 +13564,6 @@ impl FsCore {
                 }
             }
             node.times.ctime = Self::current_timestamp();
-        }
-        if self.config.interpose.enabled {
-            if let Some(backstore) = self.backstore.as_ref() {
-                let root = backstore.root_path();
-                if !root.as_os_str().is_empty() {
-                    let vfs_path = self.effective_vfs_path(&path)?;
-                    let upper = root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
-                    if let Some(parent) = upper.parent() {
-                        std::fs::create_dir_all(parent).map_err(FsError::Io)?;
-                    }
-                    if kind.is_directory() {
-                        std::fs::create_dir_all(&upper).map_err(FsError::Io)?;
-                    } else if std::fs::symlink_metadata(&upper).is_err() {
-                        std::fs::File::create(&upper).map_err(FsError::Io)?;
-                    }
-                }
-            }
         }
         Ok(kind)
     }
@@ -14195,6 +14216,121 @@ impl FsCore {
             NodeKind::Symlink { target, .. } => Ok(target.clone()),
             _ => Err(FsError::InvalidArgument),
         }
+    }
+
+    /// The stored target and kind of the link node at `path` in `branch`
+    /// (not followed) — what the WinFsp adapter reports for
+    /// `FSCTL_GET_REPARSE_POINT` and the reparse-point attribute of a link in
+    /// the branch (Windows-Sandbox-Transparency M4).  `InvalidArgument` when
+    /// the node is no link, `NotFound` when the branch has no node there.
+    ///
+    /// No link in `path` is followed: WinFsp hands its file system paths
+    /// whose links it has already resolved (`ResolveReparsePoints`), which is
+    /// why the branch-explicit entry points do no `expand_branch_links`.
+    pub fn link_query_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(String, LinkKind)> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let nodes = self.nodes.lock().unwrap();
+        match nodes.get(&node_id).map(|n| &n.kind) {
+            Some(NodeKind::Symlink { target, kind }) => Ok((target.clone(), *kind)),
+            Some(_) => Err(FsError::InvalidArgument),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    /// `FSCTL_SET_REPARSE_POINT` on the existing node at `path` in `branch`:
+    /// the node becomes a link node of `kind` with `target` (its
+    /// SubstituteName, stored as given), with NTFS's rules — see
+    /// [`Self::create_link`], whose `on_existing` form this is for the WinFsp
+    /// adapter (Windows-Sandbox-Transparency M4).  The branch root cannot
+    /// become a link (`Busy`).
+    pub fn set_link_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        target: &str,
+        kind: LinkKind,
+    ) -> FsResult<()> {
+        // A Windows link always names something: NTFS rejects an empty
+        // SubstituteName.
+        if target.is_empty() {
+            return Err(FsError::InvalidArgument);
+        }
+        let user_opt = self.user_for_process(pid);
+        let (node_id, parent) = self.resolve_path_impl(branch, path, user_opt)?;
+        if parent.is_none() {
+            return Err(FsError::Busy);
+        }
+        self.set_link_on_node(node_id, target, kind)
+    }
+
+    /// `FSCTL_DELETE_REPARSE_POINT` on the link node at `path` in `branch`:
+    /// see [`Self::delete_link`].  Returns the kind the link had.
+    pub fn delete_link_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<LinkKind> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        self.clear_link_on_node(node_id)
+    }
+
+    /// Does `path` in `branch` pass THROUGH a link node — a link at any
+    /// component but the last?  Free (no lookup) until some link node exists.
+    ///
+    /// The WinFsp adapter answers `STATUS_REPARSE` for such a path so WinFsp
+    /// resolves the link before the access (`GetSecurityByName`, winfsp.h:
+    /// "STATUS_REPARSE should be returned by file systems that support
+    /// reparse points when they encounter a FileName that contains reparse
+    /// points anywhere but the final path component").
+    pub fn branch_path_crosses_link(&self, branch: BranchId, path: &Path) -> bool {
+        use std::path::Component;
+        if !self.link_nodes_exist.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let names: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let Some((_, intermediate)) = names.split_last() else {
+            return false;
+        };
+        let root_id = {
+            let branches = self.branches.lock().unwrap();
+            match branches.get(&branch) {
+                Some(b) => b.root_id,
+                None => return false,
+            }
+        };
+        let cs = self.case_sensitivity();
+        let nodes = self.nodes.lock().unwrap();
+        let mut node_id = root_id;
+        for name in intermediate {
+            let Some(NodeKind::Directory { children }) = nodes.get(&node_id).map(|n| &n.kind)
+            else {
+                return false;
+            };
+            let Some(child_id) = crate::casefold::get(children, name, cs) else {
+                return false;
+            };
+            match nodes.get(child_id).map(|n| &n.kind) {
+                Some(NodeKind::Symlink { .. }) => return true,
+                Some(_) => node_id = *child_id,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// Set file times in a specific branch

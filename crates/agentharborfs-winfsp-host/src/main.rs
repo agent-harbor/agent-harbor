@@ -25,13 +25,26 @@ use std::path::PathBuf;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod op_counters;
 
+/// Reparse points on the volume: host links and their reparse data
+/// (Windows-Sandbox-Transparency M4).
+#[cfg(target_os = "windows")]
+mod reparse;
+
 #[cfg(target_os = "windows")]
 use {
     agentharborfs_core::{
-        BranchId, FsCore, FsError, HandleId, OpenOptions, PID, PathCategory, PathPolicyConfig,
-        ShareMode,
+        BranchId, FsCore, FsError, HandleId, LinkKind, OpenOptions, PID, PathCategory,
+        PathPolicyConfig, ShareMode,
     },
-    agentharborfs_proto::{BranchInfo, Request, Response, SnapshotInfo, validate_request},
+    agentharborfs_proto::{
+        BranchInfo, Request, Response, SnapshotInfo,
+        reparse::{
+            STATUS_IO_REPARSE_TAG_MISMATCH, STATUS_NOT_A_REPARSE_POINT, SetReparseRoute,
+            check_delete_reparse, reparse_data_buffer, reparse_substitute_name, reparse_tag_of,
+            route_set_reparse,
+        },
+        validate_request,
+    },
     ah_win_short_names::{NameOracle, Root as ShortNameRoot, RootKind, resolve_short_names},
     ssz::{Decode, Encode},
     std::{
@@ -57,12 +70,13 @@ use {
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_END_OF_FILE,
-        STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DIRECTORY_NOT_EMPTY,
+        STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY,
+        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
     },
     Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_DATA,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
     },
 };
@@ -125,6 +139,69 @@ struct Args {
 // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
 // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
 const AGENTHARBORFS_IOCTL_CMD: u32 = 0x8000_2000;
+
+/// The `FILE_ATTRIBUTE_*` set an object reports, as NTFS reports it: a
+/// directory or an archive file, plus `FILE_ATTRIBUTE_REPARSE_POINT` when
+/// it is a link (`reparse_tag != 0`) — `0x410` for a directory link, `0x420`
+/// for a file symbolic link, the values the interpose shim reports for a link
+/// node too (`links::link_file_attributes`).
+#[cfg(target_os = "windows")]
+fn object_attributes(is_dir: bool, reparse_tag: u32) -> u32 {
+    let base = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_ARCHIVE
+    };
+    if reparse_tag != 0 {
+        base | FILE_ATTRIBUTE_REPARSE_POINT
+    } else {
+        base
+    }
+}
+
+/// One entry of a directory listing this adapter serves.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ListEntry {
+    name: String,
+    is_dir: bool,
+    len: u64,
+    /// The entry's reparse tag when it is a link (symbolic link or mount
+    /// point), else 0.  A link is listed as NTFS lists it: with
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`, size 0, and the tag, which WinFsp
+    /// reports in `WIN32_FIND_DATAW::dwReserved0` / the `EaSize` member of the
+    /// `FILE_*_DIR_INFORMATION` classes
+    /// (<https://learn.microsoft.com/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataw>).
+    reparse_tag: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl From<(String, bool, u64)> for ListEntry {
+    fn from((name, is_dir, len): (String, bool, u64)) -> Self {
+        Self {
+            name,
+            is_dir,
+            len,
+            reparse_tag: 0,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl From<agentharborfs_core::DirEntry> for ListEntry {
+    fn from(entry: agentharborfs_core::DirEntry) -> Self {
+        let reparse_tag = entry.link_kind.map_or(0, LinkKind::reparse_tag);
+        Self {
+            is_dir: match entry.link_kind {
+                Some(kind) => kind.is_directory(),
+                None => entry.is_dir,
+            },
+            len: if reparse_tag != 0 { 0 } else { entry.len },
+            name: entry.name,
+            reparse_tag,
+        }
+    }
+}
 
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +268,12 @@ struct FileContext {
     path: String,
     is_dir: bool,
     pending_delete: Mutex<bool>,
+    /// Set when this handle names a **link node of the branch itself**
+    /// (opened with `FILE_OPEN_REPARSE_POINT`): there is no `FsCore` handle
+    /// (`handle_id` is `None`), the object is the link — its data reads as
+    /// empty, deleting it removes the link — and its reparse data is the
+    /// node's (Windows-Sandbox-Transparency M4).
+    link_node: bool,
     /// Set when this handle refers to a
     /// [`ResolvedPath::BranchPassthrough`] target — a real host object
     /// exposed **read-only** through the redirected drive per
@@ -372,6 +455,17 @@ fn resolve_reparse_target(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(resolved)
+}
+
+/// Where the object `path` names actually lives: the links in its parent
+/// resolved ([`resolve_reparse_target`]), its final component — which may be
+/// a link itself — kept as named.  `None` when the parent cannot be resolved.
+#[cfg(target_os = "windows")]
+fn resolve_link_location(path: &Path) -> Option<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Some(resolve_reparse_target(parent)?.join(name)),
+        _ => resolve_reparse_target(path),
+    }
 }
 
 /// `path` as an absolute backslash-separated drive-letter or UNC path with
@@ -815,11 +909,22 @@ impl AgentHarborFsWinFsp {
         // points, or a future hook gap).  Mirrors the 8.3 short-name half
         // (`short_spellings_of_blacklisted_paths_are_denied_without_the_shim`,
         // commit 0b86e605f).
+        //
+        // Only the links IN the path are followed, not a link at its final
+        // component (Windows-Sandbox-Transparency M4): with reparse points
+        // enabled on the volume, every operation that reaches the adapter
+        // with a link as its final component is an operation on the link
+        // itself — its attributes, its reparse data, deleting or renaming it
+        // — because an open that follows the link is answered with
+        // `STATUS_REPARSE` and comes back under the target's own name, which
+        // is classified then.  Classifying the link by its target here would
+        // deny reading the attributes of a carve-out junction that points
+        // into the blacklist, which NTFS allows.
         if matches!(
             lexical,
             PathCategory::ReadOnlyPassthrough | PathCategory::WritableCarveout
         ) {
-            if let Some(resolved) = resolve_reparse_target(&spelled) {
+            if let Some(resolved) = resolve_link_location(&spelled) {
                 if resolved != spelled {
                     let resolved_category =
                         self.core.classify_path_for_branch(branch_id, &resolved);
@@ -981,15 +1086,34 @@ impl AgentHarborFsWinFsp {
             .unwrap_or_else(|| Self::reconstruct_logical_path(branch_relative))
     }
 
-    /// Attributes for a real host object, in WinFsp's `FileInfo` shape.
-    fn passthrough_file_info(meta: &std::fs::Metadata) -> FileInfo {
+    /// The unfollowed metadata of the host object at `host` and its link tag
+    /// (`0` unless it is a symbolic link or mount point — see
+    /// [`reparse::host_link_tag`]).
+    fn host_object(host: &Path) -> std::io::Result<(std::fs::Metadata, u32)> {
+        let meta = std::fs::symlink_metadata(host)?;
+        let tag = reparse::host_link_tag(&meta, host).unwrap_or(0);
+        Ok((meta, tag))
+    }
+
+    /// Is the host object `meta` describes a directory — a directory link
+    /// included, which `Metadata::is_dir` (a symbolic-link file type) is not?
+    fn host_is_dir(meta: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    /// Attributes for a real host object, in WinFsp's `FileInfo` shape; a
+    /// link (`reparse_tag != 0`) is reported as NTFS reports it, size 0.
+    fn passthrough_file_info(meta: &std::fs::Metadata, reparse_tag: u32) -> FileInfo {
         let mut info: FileInfo = unsafe { std::mem::zeroed() };
-        info.file_attributes = if meta.is_dir() {
-            FILE_ATTRIBUTE_DIRECTORY
+        let is_dir = Self::host_is_dir(meta);
+        info.file_attributes = object_attributes(is_dir, reparse_tag);
+        info.reparse_tag = reparse_tag;
+        let size = if is_dir || reparse_tag != 0 {
+            0
         } else {
-            FILE_ATTRIBUTE_ARCHIVE
+            meta.len()
         };
-        let size = if meta.is_dir() { 0 } else { meta.len() };
         info.file_size = size;
         info.allocation_size = size;
         let mtime = meta
@@ -1003,6 +1127,115 @@ impl AgentHarborFsWinFsp {
         info.last_write_time = mtime;
         info.change_time = mtime;
         info
+    }
+
+    /// A host I/O failure as WinFsp reports it: its Win32 code mapped to the
+    /// NTSTATUS NTFS would return (`FspNtStatusFromWin32`), so the caller sees
+    /// the file system's own error for, e.g., a reparse-point request NTFS
+    /// refuses.
+    fn host_io_error(err: &std::io::Error) -> FspError {
+        match err.raw_os_error() {
+            Some(code) => FspError::WIN32(code as u32),
+            None => Self::passthrough_io_error(err),
+        }
+    }
+
+    /// `FileInfo` for a branch object, a link node reported as the link —
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`, its tag, size 0 — as NTFS reports one
+    /// (Windows-Sandbox-Transparency M4).
+    fn branch_file_info(
+        &self,
+        branch_id: BranchId,
+        pid: &PID,
+        branch_path: &Path,
+        attrs: &agentharborfs_core::Attributes,
+    ) -> FileInfo {
+        let mut info = self.convert_file_info(attrs);
+        if attrs.is_symlink {
+            if let Ok((_, kind)) = self.core.link_query_in_branch(branch_id, pid, branch_path) {
+                let tag = kind.reparse_tag();
+                info.file_attributes = object_attributes(kind.is_directory(), tag);
+                info.reparse_tag = tag;
+                info.file_size = 0;
+                info.allocation_size = 0;
+            }
+        }
+        info
+    }
+
+    /// Does the path `resolved` names pass THROUGH a link — a link node of the
+    /// branch, or a host symbolic link / mount point, at any component but the
+    /// last?  `get_security_by_name` then answers `STATUS_REPARSE` so WinFsp
+    /// resolves it.  Virtual containers and ghost directories hold no links.
+    fn path_crosses_link(&self, resolved: &ResolvedPath) -> bool {
+        match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                self.core.branch_path_crosses_link(*branch_id, branch_path)
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => self
+                .branch_drive_root(*branch_id)
+                .is_some_and(|root| reparse::path_crosses_host_link(&root, rel)),
+            _ => false,
+        }
+    }
+
+    /// The reparse data (`REPARSE_DATA_BUFFER`) of the link `resolved` names
+    /// — not followed — or `None` when it names no link: a link node of the
+    /// branch, formatted as the shim formats it
+    /// (`agentharborfs_proto::reparse::reparse_data_buffer`), or a host link's
+    /// own data, passed through unchanged.
+    fn link_reparse_data(&self, resolved: &ResolvedPath) -> WinFspResult<Option<Vec<u8>>> {
+        match resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                match self.core.link_query_in_branch(*branch_id, &pid, branch_path) {
+                    Ok((target, kind)) => Ok(reparse_data_buffer(kind.wire_code(), &target)),
+                    Err(FsError::InvalidArgument) => Ok(None),
+                    Err(err) => Err(Self::map_fs_error(err)),
+                }
+            }
+            ResolvedPath::BranchPassthrough(branch_id, rel) => {
+                let host = self
+                    .passthrough_host_path(*branch_id, rel)
+                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                reparse::host_link_reparse_data(&host).map_err(|e| Self::host_io_error(&e))
+            }
+            ResolvedPath::NotFound => Self::fs_not_found(),
+            ResolvedPath::Root
+            | ResolvedPath::BranchesContainer
+            | ResolvedPath::BranchRoot(_)
+            | ResolvedPath::BranchPrefixGhost(_, _)
+            | ResolvedPath::ControlDir
+            | ResolvedPath::ControlFile
+            | ResolvedPath::WorkspacePath(_) => Ok(None),
+        }
+    }
+
+    /// `GetReparsePoint` / `GetReparsePointByName` for the object `resolved`
+    /// names: its reparse data copied into `buffer`, or
+    /// `STATUS_NOT_A_REPARSE_POINT`.  A link in a blacklisted location is
+    /// denied like any other access to it (§ 5.2 row 5); where the link
+    /// points is not consulted — reading a link is not following it.
+    fn reparse_point_into(&self, resolved: &ResolvedPath, buffer: &mut [u8]) -> WinFspResult<u64> {
+        self.deny_if_blacklisted(resolved)?;
+        let data = self
+            .link_reparse_data(resolved)?
+            .ok_or(FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT))?;
+        let out = buffer
+            .get_mut(..data.len())
+            .ok_or(FspError::NTSTATUS(STATUS_BUFFER_TOO_SMALL))?;
+        out.copy_from_slice(&data);
+        Ok(data.len() as u64)
+    }
+
+    /// The `ResolvedPath` a handle's (or callback's) virtual path names.
+    fn resolve_context_path(&self, context_path: &str) -> ResolvedPath {
+        let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
+            context_path.to_string()
+        } else {
+            format!("\\{}", context_path)
+        });
+        resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id))
     }
 
     /// Turn a byte count into the return value WinFsp's `Read` operation
@@ -1095,15 +1328,31 @@ impl AgentHarborFsWinFsp {
     /// listing emitters consume.  Entries whose metadata cannot be read are
     /// skipped rather than failing the whole enumeration — a single
     /// locked/deleted child must not make the directory unlistable.
-    fn read_host_dir_entries(host_path: &Path) -> std::io::Result<Vec<(String, bool, u64)>> {
-        let mut names: Vec<(String, bool, u64)> = Vec::new();
+    ///
+    /// `DirEntry::metadata` does not follow a link on Windows, so a link is
+    /// listed as itself: a junction or directory symbolic link as a directory
+    /// with its reparse tag (Windows-Sandbox-Transparency M4; it used to be
+    /// listed as a plain file, `Metadata::is_dir` being false for a link).
+    fn read_host_dir_entries(host_path: &Path) -> std::io::Result<Vec<ListEntry>> {
+        let mut names: Vec<ListEntry> = Vec::new();
         for entry in std::fs::read_dir(host_path)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let (is_dir, len) = match entry.metadata() {
-                Ok(m) => (m.is_dir(), if m.is_dir() { 0 } else { m.len() }),
-                Err(_) => continue,
+            let Ok(meta) = entry.metadata() else {
+                continue;
             };
-            names.push((name, is_dir, len));
+            let is_dir = Self::host_is_dir(&meta);
+            let reparse_tag = reparse::host_link_tag(&meta, &entry.path()).unwrap_or(0);
+            let len = if is_dir || reparse_tag != 0 {
+                0
+            } else {
+                meta.len()
+            };
+            names.push(ListEntry {
+                name,
+                is_dir,
+                len,
+                reparse_tag,
+            });
         }
         Ok(names)
     }
@@ -1179,31 +1428,28 @@ impl AgentHarborFsWinFsp {
     /// harmless — the next call starts past the last entry, emits nothing,
     /// and writes the marker then.
     fn emit_dir_entries_after(
-        entries: Vec<(String, bool, u64)>,
+        entries: Vec<ListEntry>,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
         let mut cursor = 0;
         let mut entries = entries;
         // Stable, so `dedup_by` keeps the first occurrence in caller order.
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        entries.dedup_by(|later, earlier| later.0 == earlier.0);
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries.dedup_by(|later, earlier| later.name == earlier.name);
 
         let start = match marker {
-            Some(m) => entries.partition_point(|(name, _, _)| name.as_str() <= m),
+            Some(m) => entries.partition_point(|e| e.name.as_str() <= m),
             None => 0,
         };
-        for (name, is_dir, len) in entries.into_iter().skip(start) {
+        for entry in entries.into_iter().skip(start) {
             let mut dir_info = DirInfo::<255>::new();
-            AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, name.as_str())?;
+            AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, entry.name.as_str())?;
             let f = dir_info.file_info_mut();
-            f.file_attributes = if is_dir {
-                FILE_ATTRIBUTE_DIRECTORY
-            } else {
-                FILE_ATTRIBUTE_ARCHIVE
-            };
-            f.file_size = len;
-            f.allocation_size = len;
+            f.file_attributes = object_attributes(entry.is_dir, entry.reparse_tag);
+            f.reparse_tag = entry.reparse_tag;
+            f.file_size = entry.len;
+            f.allocation_size = entry.len;
             if !dir_info.append_to_buffer(buffer, &mut cursor) {
                 // Buffer full: more entries follow.  No EOF marker — the FSD
                 // asks again with the last name it received as the marker.
@@ -1216,11 +1462,18 @@ impl AgentHarborFsWinFsp {
     }
 
     /// Enumerate a real host directory for a passthrough handle.
+    ///
+    /// A directory link opened as itself is an empty directory, as on NTFS:
+    /// listing its host path would list the link's TARGET without that
+    /// target being classified (Windows-Sandbox-Transparency M4).
     fn list_passthrough_dir(
         host_path: &Path,
         marker: Option<&str>,
         buffer: &mut [u8],
     ) -> WinFspResult<u32> {
+        if Self::host_object(host_path).is_ok_and(|(_, tag)| tag != 0) {
+            return Self::emit_dir_entries_after(Vec::new(), marker, buffer);
+        }
         let entries =
             Self::read_host_dir_entries(host_path).map_err(|e| Self::passthrough_io_error(&e))?;
         Self::emit_dir_entries_after(entries, marker, buffer)
@@ -1902,17 +2155,17 @@ impl AgentHarborFsWinFsp {
 
     /// The virtual root: the two fixed containers plus the entries of the
     /// FsCore root (the legacy "workspace at the mount root" layout).
-    fn virtual_root_entries(&self) -> Vec<(String, bool, u64)> {
+    fn virtual_root_entries(&self) -> Vec<ListEntry> {
         // Fixed virtual entries first, so a workspace entry of the same name
         // is the duplicate `emit_dir_entries_after` drops.
-        let mut entries: Vec<(String, bool, u64)> = [".agentharborfs", "branches"]
+        let mut entries: Vec<ListEntry> = [".agentharborfs", "branches"]
             .iter()
-            .map(|name| (name.to_string(), true, 0))
+            .map(|name| (name.to_string(), true, 0).into())
             .collect();
         let pid = self.get_client_pid();
         if let Ok(dir_handle) = self.core.opendir(&pid, Path::new("/")) {
             if let Ok(ws_entries) = self.core.readdir_snapshot(&pid, dir_handle) {
-                entries.extend(ws_entries.into_iter().map(|e| (e.name, e.is_dir, e.len)));
+                entries.extend(ws_entries.into_iter().map(ListEntry::from));
             }
             let _ = self.core.close(&pid, dir_handle);
         }
@@ -1925,11 +2178,11 @@ impl AgentHarborFsWinFsp {
 
     /// `\branches`: one directory per branch, named by its 16-digit hex id
     /// (fixed width, so the name order is the id order).
-    fn branch_entries(&self) -> Vec<(String, bool, u64)> {
+    fn branch_entries(&self) -> Vec<ListEntry> {
         self.core
             .branch_list()
             .into_iter()
-            .map(|branch| (format!("{:016x}", branch.id.0), true, 0))
+            .map(|branch| (format!("{:016x}", branch.id.0), true, 0).into())
             .collect()
     }
 
@@ -1972,12 +2225,12 @@ impl AgentHarborFsWinFsp {
     ///
     /// Pure function so the merge rule is unit-testable without a mount.
     fn merge_ghost_entries(
-        mut host_entries: Vec<(String, bool, u64)>,
+        mut host_entries: Vec<ListEntry>,
         workspace_component: Option<&str>,
-    ) -> Vec<(String, bool, u64)> {
+    ) -> Vec<ListEntry> {
         if let Some(name) = workspace_component {
-            host_entries.retain(|(existing, _, _)| !existing.eq_ignore_ascii_case(name));
-            host_entries.push((name.to_string(), true, 0));
+            host_entries.retain(|existing| !existing.name.eq_ignore_ascii_case(name));
+            host_entries.push((name.to_string(), true, 0).into());
         }
         host_entries
     }
@@ -2049,7 +2302,11 @@ impl AgentHarborFsWinFsp {
 
     fn list_control_dir(&self, marker: Option<&str>, buffer: &mut [u8]) -> WinFspResult<u32> {
         // One entry: the control file.
-        Self::emit_dir_entries_after(vec![("control".to_string(), false, 0)], marker, buffer)
+        Self::emit_dir_entries_after(
+            vec![("control".to_string(), false, 0).into()],
+            marker,
+            buffer,
+        )
     }
 
     /// A branch or workspace directory, from the listing `opendir` fixed on
@@ -2072,7 +2329,7 @@ impl AgentHarborFsWinFsp {
             .readdir_snapshot(&pid, handle)
             .map_err(Self::map_fs_error)?
             .into_iter()
-            .map(|entry| (entry.name, entry.is_dir, entry.len))
+            .map(ListEntry::from)
             .collect();
         Self::emit_dir_entries_after(entries, marker, buffer)
     }
@@ -2086,7 +2343,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         &self,
         file_name: &U16CStr,
         _security_descriptor: Option<&mut [c_void]>,
-        _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> WinFspResult<FileSecurity> {
         let path = Self::to_virtual_path(file_name);
         let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
@@ -2120,6 +2377,20 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             &path,
             matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
         );
+        // Windows-Sandbox-Transparency M4: a path that passes THROUGH a link
+        // is answered with `STATUS_REPARSE` (winfsp.h, `GetSecurityByName`),
+        // found by WinFsp's own `FspFileSystemFindReparsePoint` walk (the
+        // `reparse_point_resolver`, which asks `get_reparse_point_by_name`
+        // about each component).  WinFsp then resolves the link and the
+        // access comes back under the target's own name — through the
+        // caller's § 5.8 device map for an absolute target — and is
+        // classified there.  The cheap `path_crosses_link` test keeps that
+        // walk off every lookup that crosses no link.
+        if self.path_crosses_link(&resolved) {
+            if let Some(security) = reparse_point_resolver(file_name) {
+                return Ok(security);
+            }
+        }
         // M3: Blacklisted read-time enforcement (spec §5.2 row 5).  Deny
         // before we hand any attributes back — otherwise a probing agent
         // could enumerate the presence + type of a blacklisted target from
@@ -2140,6 +2411,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     attributes: FILE_ATTRIBUTE_DIRECTORY,
                 })
             }
+            // A link as the final component reports
+            // `FILE_ATTRIBUTE_REPARSE_POINT`: WinFsp then resolves it for an
+            // open that follows links and opens the link itself for one with
+            // `FILE_OPEN_REPARSE_POINT` (`FspAccessCheckEx`).
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
                 let attrs = self
@@ -2149,27 +2424,21 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 Ok(FileSecurity {
                     reparse: false,
                     sz_security_descriptor: 0,
-                    attributes: if attrs.is_dir {
-                        FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        FILE_ATTRIBUTE_ARCHIVE
-                    },
+                    attributes: self
+                        .branch_file_info(branch_id, &pid, &branch_path, &attrs)
+                        .file_attributes,
                 })
             }
             ResolvedPath::BranchPassthrough(branch_id, rel) => {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let meta =
-                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let (meta, tag) =
+                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
                 Ok(FileSecurity {
                     reparse: false,
                     sz_security_descriptor: 0,
-                    attributes: if meta.is_dir() {
-                        FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        FILE_ATTRIBUTE_ARCHIVE
-                    },
+                    attributes: object_attributes(Self::host_is_dir(&meta), tag),
                 })
             }
             ResolvedPath::ControlFile => Ok(FileSecurity {
@@ -2264,6 +2533,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: true,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2274,6 +2544,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: true,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2290,6 +2561,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         path: file_name.to_string_lossy(),
                         is_dir: true,
                         pending_delete: Mutex::new(false),
+                        link_node: false,
                         passthrough: None,
                     });
                 }
@@ -2306,6 +2578,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: true,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2315,7 +2588,25 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *file_info.as_mut() = self.convert_file_info(&attrs);
+                let info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
+                if attrs.is_symlink {
+                    // The link node itself (M4): WinFsp resolves a link for an
+                    // open that follows it before `Open` is called, so an open
+                    // reaching here names the link — `FILE_OPEN_REPARSE_POINT`,
+                    // or a kernel-mode open, which WinFsp does not resolve
+                    // either.  No `FsCore` handle: there is no data to serve.
+                    let is_dir = info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                    *file_info.as_mut() = info;
+                    return Ok(FileContext {
+                        handle_id: None,
+                        path: file_name.to_string_lossy(),
+                        is_dir,
+                        pending_delete: Mutex::new(false),
+                        link_node: true,
+                        passthrough: None,
+                    });
+                }
+                *file_info.as_mut() = info;
 
                 let handle_id = if attrs.is_dir {
                     self.core
@@ -2337,6 +2628,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2348,23 +2640,35 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let meta =
-                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
-                let is_dir = meta.is_dir();
-                *file_info.as_mut() = Self::passthrough_file_info(&meta);
+                let (meta, tag) =
+                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let is_dir = Self::host_is_dir(&meta);
+                *file_info.as_mut() = Self::passthrough_file_info(&meta, tag);
                 // Only ask the host for write access when the caller asked
                 // for it AND policy allows it: requesting write
                 // unconditionally would fail every read of a
                 // read-only-on-disk carve-out file.
                 let wants_write = (granted_access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
                 let writable = self.passthrough_is_writable_carveout(branch_id, &rel);
+                // A host link (M4) is opened as itself, never followed: WinFsp
+                // resolves a link before `Open` for an open that follows it,
+                // so one reaching here names the link (see the `BranchPath`
+                // arm).  Following it on the host would reach its target
+                // without that target being classified.
+                let link_flags = if tag != 0 {
+                    FILE_FLAG_OPEN_REPARSE_POINT
+                } else {
+                    0
+                };
                 let file = if is_dir {
                     None
                 } else {
+                    use std::os::windows::fs::OpenOptionsExt;
                     Some(
                         std::fs::OpenOptions::new()
                             .read(true)
                             .write(wants_write && writable)
+                            .custom_flags(link_flags)
                             .open(&host)
                             .map_err(|e| Self::passthrough_io_error(&e))?,
                     )
@@ -2374,6 +2678,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: Some(PassthroughContext {
                         host_path: host,
                         file: Mutex::new(file),
@@ -2389,6 +2694,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: false,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2416,6 +2722,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2493,6 +2800,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2524,6 +2832,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: None,
                 })
             }
@@ -2553,14 +2862,15 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                             .map_err(|e| Self::passthrough_io_error(&e))?,
                     )
                 };
-                let meta =
-                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
-                *file_info.as_mut() = Self::passthrough_file_info(&meta);
+                let (meta, tag) =
+                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *file_info.as_mut() = Self::passthrough_file_info(&meta, tag);
                 Ok(FileContext {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
                     is_dir: is_dir_create,
                     pending_delete: Mutex::new(false),
+                    link_node: false,
                     passthrough: Some(PassthroughContext {
                         host_path: host,
                         file: Mutex::new(file),
@@ -2625,7 +2935,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
-                let result = if context.is_dir {
+                // Deleting a link removes the link, never its target; a link
+                // node is no directory node even when it is a directory link.
+                let is_link = self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok();
+                let result = if context.is_dir && !is_link {
                     self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
                 } else {
                     self.core.unlink_in_branch(branch_id, &pid, &branch_path)
@@ -2748,9 +3061,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let meta =
-                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
-                *file_info = Self::passthrough_file_info(&meta);
+                let (meta, tag) =
+                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *file_info = Self::passthrough_file_info(&meta, tag);
                 Ok(())
             }
             ResolvedPath::BranchPath(branch_id, branch_path) => {
@@ -2759,7 +3072,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *file_info = self.convert_file_info(&attrs);
+                *file_info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
                 Ok(())
             }
             ResolvedPath::WorkspacePath(ws_path) => {
@@ -2825,6 +3138,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 }
             }
             return Self::read_result(total, buffer.len());
+        }
+        // A link opened as itself has no data (NTFS reads it as empty).
+        if context.link_node {
+            self.deny_if_blacklisted_by_context_path(&context.path)?;
+            return Self::read_result(0, buffer.len());
         }
         let handle = context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
         // M3: Blacklisted read-time enforcement.  The `open` above already
@@ -2978,6 +3296,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
                 self.list_branch_path(handle, marker, buffer)
+            }
+            // A directory link node opened as itself lists as empty (M4).
+            ResolvedPath::BranchPath(_, _) if context.link_node => {
+                Self::emit_dir_entries_after(Vec::new(), marker, buffer)
             }
             ResolvedPath::BranchPath(_, _) => {
                 let handle =
@@ -3268,9 +3590,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let meta =
-                    std::fs::symlink_metadata(&host).map_err(|e| Self::passthrough_io_error(&e))?;
-                *out_dir_info.file_info_mut() = Self::passthrough_file_info(&meta);
+                let (meta, tag) =
+                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                *out_dir_info.file_info_mut() = Self::passthrough_file_info(&meta, tag);
                 Ok(())
             }
             ResolvedPath::ControlFile => {
@@ -3283,7 +3605,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)?;
-                *out_dir_info.file_info_mut() = self.convert_file_info(&attrs);
+                *out_dir_info.file_info_mut() =
+                    self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
                 Ok(())
             }
             ResolvedPath::WorkspacePath(ws_path) => {
@@ -3342,7 +3665,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // Route control requests by handle identity instead of path text.
         // For the control pseudo-file we always create a non-directory context
         // with no backing core handle.
-        let is_control_handle = context.handle_id.is_none() && !context.is_dir;
+        let is_control_handle = context.handle_id.is_none()
+            && !context.is_dir
+            && !context.link_node
+            && context.passthrough.is_none();
         info!(
             path = %context.path,
             code = control_code,
@@ -3371,6 +3697,157 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         }
         output[..response.len()].copy_from_slice(&response);
         Ok(response.len() as u32)
+    }
+
+    /// The reparse data of the link at `file_name`, not followed — the
+    /// callback `FspFileSystemFindReparsePoint` and
+    /// `FspFileSystemResolveReparsePoints` ask about each path component
+    /// (<https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>).
+    /// `STATUS_NOT_A_REPARSE_POINT` for anything that is not a link, which
+    /// is how WinFsp's walk moves on to the next component.
+    fn get_reparse_point_by_name(
+        &self,
+        file_name: &U16CStr,
+        _is_directory: bool,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u64> {
+        let path = Self::to_virtual_path(file_name);
+        let resolved = resolve_winfsp_path(&path, |id| self.branch_prefix_components(id));
+        self.reparse_point_into(&resolved, buffer)
+    }
+
+    /// `FSCTL_GET_REPARSE_POINT` on a handle — the link itself, opened with
+    /// `FILE_OPEN_REPARSE_POINT`: a host link's own reparse data, or the
+    /// buffer NTFS would return for a link node of the branch
+    /// (MS-FSCC 2.1.2.4 / 2.1.2.5, built as the shim builds it).
+    fn get_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        buffer: &mut [u8],
+    ) -> WinFspResult<u64> {
+        self.reparse_point_into(&self.resolve_context_path(&context.path), buffer)
+    }
+
+    /// `FSCTL_SET_REPARSE_POINT` — how `mklink /J` (and `CreateSymbolicLinkW`,
+    /// after it creates the empty object) makes a link
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-set-reparse-point>).
+    ///
+    /// A write (§ 5.2), so only a writable carve-out and the branch take one:
+    ///
+    /// * in a `--mount-rw` carve-out the link is **created on the host** —
+    ///   § 1.2: "the carve-out is host state by declaration" — by passing the
+    ///   request to the host object, so NTFS applies its own rules and every
+    ///   later access through the link comes back here by the target's name
+    ///   and is classified there;
+    /// * in the branch it becomes a link node (the M2 representation;
+    ///   `FsCore::set_link_in_branch`), with NTFS's rules.
+    ///
+    /// In both a name surrogate other than a symbolic link or mount point is
+    /// refused (`STATUS_ACCESS_DENIED`), as the shim refuses it for the
+    /// workspace: the kernel would follow it through a file-system filter
+    /// this adapter never sees.  A read-only passthrough object or a virtual
+    /// container is denied like any other write.
+    fn set_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        buffer: &[u8],
+    ) -> WinFspResult<()> {
+        let resolved = self.resolve_context_path(&context.path);
+        self.deny_if_readonly_write(&resolved)?;
+        let tag = reparse_tag_of(buffer).ok_or(FspError::NTSTATUS(
+            agentharborfs_proto::reparse::STATUS_IO_REPARSE_DATA_INVALID,
+        ))?;
+        let route = route_set_reparse(tag);
+        if route == SetReparseRoute::Refuse {
+            return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+        }
+        match resolved {
+            ResolvedPath::BranchPassthrough(_, _) => {
+                let pt = context
+                    .passthrough
+                    .as_ref()
+                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                if !pt.writable {
+                    return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+                }
+                reparse::host_set_reparse(&pt.host_path, buffer)
+                    .map_err(|e| Self::host_io_error(&e))
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let kind = match route {
+                    SetReparseRoute::LinkNode(code) => LinkKind::from_wire_code(code)
+                        .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?,
+                    // The branch stores links, not opaque reparse data.
+                    SetReparseRoute::PassThrough | SetReparseRoute::Refuse => {
+                        return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED));
+                    }
+                };
+                let target = reparse_substitute_name(buffer).ok_or(FspError::NTSTATUS(
+                    agentharborfs_proto::reparse::STATUS_IO_REPARSE_DATA_INVALID,
+                ))?;
+                let pid = self.get_client_pid();
+                self.core
+                    .set_link_in_branch(branch_id, &pid, &branch_path, &target, kind)
+                    .map_err(|err| match err {
+                        FsError::DirectoryNotEmpty => {
+                            FspError::NTSTATUS(STATUS_DIRECTORY_NOT_EMPTY)
+                        }
+                        // A link is only replaced by one with its own tag.
+                        FsError::InvalidArgument => {
+                            FspError::NTSTATUS(STATUS_IO_REPARSE_TAG_MISMATCH)
+                        }
+                        other => Self::map_fs_error(other),
+                    })
+            }
+            _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
+        }
+    }
+
+    /// `FSCTL_DELETE_REPARSE_POINT`: the link loses its reparse data and stays
+    /// behind as an empty directory or file
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-delete-reparse-point>).
+    /// A carve-out link is the host's, so the request goes to the host object;
+    /// a link node is checked as NTFS checks it (the tag must be the link's
+    /// own) and cleared (`FsCore::delete_link_in_branch`).
+    fn delete_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        buffer: &[u8],
+    ) -> WinFspResult<()> {
+        let resolved = self.resolve_context_path(&context.path);
+        self.deny_if_readonly_write(&resolved)?;
+        match resolved {
+            ResolvedPath::BranchPassthrough(_, _) => {
+                let pt = context
+                    .passthrough
+                    .as_ref()
+                    .ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                if !pt.writable {
+                    return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+                }
+                reparse::host_delete_reparse(&pt.host_path, buffer)
+                    .map_err(|e| Self::host_io_error(&e))
+            }
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                let (_, kind) = self
+                    .core
+                    .link_query_in_branch(branch_id, &pid, &branch_path)
+                    .map_err(|err| match err {
+                        FsError::InvalidArgument => FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT),
+                        other => Self::map_fs_error(other),
+                    })?;
+                check_delete_reparse(buffer, kind.reparse_tag()).map_err(FspError::NTSTATUS)?;
+                self.core
+                    .delete_link_in_branch(branch_id, &pid, &branch_path)
+                    .map(|_| ())
+                    .map_err(Self::map_fs_error)
+            }
+            _ => Err(FspError::NTSTATUS(STATUS_NOT_A_REPARSE_POINT)),
+        }
     }
 
     /// Return an object's security descriptor.
@@ -3413,6 +3890,12 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         let Some(ref pt) = context.passthrough else {
             return Ok(0);
         };
+        // `GetFileSecurityW` follows a link; a link is reported with no
+        // descriptor rather than with its target's, whose class it does not
+        // share (M4).
+        if Self::host_object(&pt.host_path).is_ok_and(|(_, tag)| tag != 0) {
+            return Ok(0);
+        }
         Ok(read_host_security_descriptor(
             &pt.host_path,
             security_descriptor,
@@ -4181,7 +4664,19 @@ fn main() -> Result<()> {
             .case_sensitive_search(false)
             .unicode_on_disk(true)
             .persistent_acls(false)
-            .reparse_points(false)
+            // Windows-Sandbox-Transparency M4: links on the volume — host
+            // links in a carve-out or read-only passthrough directory, and
+            // link nodes of the branch — are reported and resolved through
+            // WinFsp's reparse-point interface (`src/reparse.rs`).  Without it
+            // WinFsp's driver refuses `FSCTL_SET_REPARSE_POINT` with
+            // `STATUS_INVALID_DEVICE_REQUEST`, so `mklink /J` failed in every
+            // carve-out the § 5.8 device map redirects here.
+            // `reparse_points_access_check` stays off: NTFS's
+            // `SeCreateSymbolicLinkPrivilege` rule is applied by NTFS itself
+            // for a host link (the adapter sets it on the host), and an
+            // unprivileged symbolic link is allowed outside the sandbox in
+            // Developer Mode, which the branch cannot tell apart.
+            .reparse_points(true)
             .named_streams(true)
             .device_control(true)
             .read_only_volume(false)
@@ -4640,8 +5135,8 @@ mod ghost_listing_tests {
     fn paging_a_large_directory_loses_nothing_and_ends_only_at_the_end() {
         // 2 000 entries of the shape of a MinGW `include` directory.
         let mut expected: Vec<String> = (0..2000).map(|i| format!("header-{i:05}.h")).collect();
-        let entries: Vec<(String, bool, u64)> =
-            expected.iter().rev().map(|n| (n.clone(), false, 42)).collect();
+        let entries: Vec<ListEntry> =
+            expected.iter().rev().map(|n| (n.clone(), false, 42).into()).collect();
         expected.sort();
 
         let mut received = Vec::new();
@@ -4689,7 +5184,7 @@ mod ghost_listing_tests {
     /// marker; the next call must then return the marker alone.
     #[test]
     fn a_reply_filled_exactly_is_followed_by_an_end_marker_alone() {
-        let entries = vec![("only-entry.h".to_string(), false, 1u64)];
+        let entries: Vec<ListEntry> = vec![("only-entry.h".to_string(), false, 1u64).into()];
         let record = (DIR_INFO_HEADER + 2 * "only-entry.h".len() + 7) & !7;
         let mut buf = vec![0u8; record];
         let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries.clone(), None, &mut buf)
@@ -4705,14 +5200,14 @@ mod ghost_listing_tests {
         assert_eq!(decode_reply(&buf, len), (Vec::new(), true));
     }
 
-    fn names(entries: &[(String, bool, u64)]) -> Vec<String> {
-        let mut out: Vec<String> = entries.iter().map(|(n, _, _)| n.clone()).collect();
+    fn names(entries: &[ListEntry]) -> Vec<String> {
+        let mut out: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
         out.sort();
         out
     }
 
-    fn host(entries: &[(&str, bool, u64)]) -> Vec<(String, bool, u64)> {
-        entries.iter().map(|(n, d, l)| (n.to_string(), *d, *l)).collect()
+    fn host(entries: &[(&str, bool, u64)]) -> Vec<ListEntry> {
+        entries.iter().map(|(n, d, l)| (n.to_string(), *d, *l).into()).collect()
     }
 
     /// The regression gate: a ghost directory must surface its host
@@ -4741,15 +5236,15 @@ mod ghost_listing_tests {
             host(&[("ws", false, 99), ("other", true, 0)]),
             Some("ws"),
         );
-        let ws: Vec<_> = merged.iter().filter(|(n, _, _)| n == "ws").collect();
+        let ws: Vec<_> = merged.iter().filter(|e| e.name == "ws").collect();
         assert_eq!(ws.len(), 1, "the workspace component must appear once");
         assert!(
-            ws[0].1,
+            ws[0].is_dir,
             "the path from the branch root to the workspace must always be \
              navigable, so the prefix component is a directory regardless of \
              what the host reports for that name"
         );
-        assert_eq!(ws[0].2, 0, "directories report size 0");
+        assert_eq!(ws[0].len, 0, "directories report size 0");
     }
 
     /// Case-insensitive de-duplication: Windows path lookup is
@@ -5757,6 +6252,417 @@ mod share_access_tests {
             opts.share.is_empty(),
             "an unavailable ShareAccess must not be fabricated from \
              granted_access; it must fall back to core's permissive encoding"
+        );
+    }
+}
+
+/// Reparse points on the volume (Windows-Sandbox-Transparency M4,
+/// `Local-Sandboxing-on-Windows.md` § 1.2 and § 5.11): a link in a writable
+/// carve-out is created on the host, a link node of the branch is set,
+/// reported and removed as NTFS does it, a link is listed and described as
+/// NTFS describes it, and a path THROUGH a link is handed back to WinFsp
+/// (`STATUS_REPARSE`) so the access is classified where the link leads —
+/// while the link itself is classified where it is.
+///
+/// These call the `FileSystemContext` callbacks directly, with no mounted
+/// volume: what WinFsp does with the answers (resolving the link, re-parsing
+/// an absolute target through the caller's device map) is its documented
+/// behaviour, covered end to end by
+/// `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host`.
+#[cfg(all(test, target_os = "windows"))]
+mod reparse_point_tests {
+    use super::*;
+    use agentharborfs_core::FsConfig;
+    use agentharborfs_proto::messages::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, LINK_KIND_JUNCTION,
+    };
+    use winfsp::U16CString;
+
+    /// A workspace, a writable carve-out with `ctarget\c.txt`, a read-only
+    /// passthrough directory and a blacklisted directory with `secret.txt`,
+    /// all on one drive, and a host serving a branch with that policy.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        workspace: PathBuf,
+        carveout: PathBuf,
+        outside: PathBuf,
+        blacklist: PathBuf,
+        host: AgentHarborFsWinFsp,
+        branch: BranchId,
+        branch_dir: String,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The long spelling, so the lexical policy roots match what the
+        // host reports.
+        let root = reparse_long_path(dir.path());
+        let workspace = root.join("ws");
+        let carveout = root.join("carve");
+        let outside = root.join("outside");
+        let blacklist = root.join("blacklisted");
+        for d in [&workspace, &carveout.join("ctarget"), &outside, &blacklist] {
+            std::fs::create_dir_all(d).expect("fixture dir");
+        }
+        std::fs::write(carveout.join("ctarget").join("c.txt"), "CARVE").expect("seed");
+        std::fs::write(blacklist.join("secret.txt"), "SECRET").expect("seed");
+        let core = FsCore::new(FsConfig::default()).expect("FsCore::new");
+        let policy = PathPolicyConfig {
+            workspace_roots: vec![workspace.clone()],
+            writable_carveouts: vec![carveout.clone()],
+            blacklisted_paths: vec![blacklist.clone()],
+            ..PathPolicyConfig::default()
+        };
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let prefix = agentharborfs_core::config::workspace_prefix_for_path(&workspace);
+        let branch = core
+            .branch_create_from_snapshot_with_policy(snapshot, None, Some(prefix), Some(policy))
+            .expect("branch");
+        Fixture {
+            _dir: dir,
+            workspace,
+            carveout,
+            outside,
+            blacklist,
+            host: AgentHarborFsWinFsp::new(Arc::new(core)),
+            branch,
+            branch_dir: format!(r"\branches\{:016x}", branch.0),
+        }
+    }
+
+    fn reparse_long_path(path: &Path) -> PathBuf {
+        resolve_reparse_target(path).unwrap_or_else(|| path.to_path_buf())
+    }
+
+    impl Fixture {
+        /// The name WinFsp hands the adapter for the host path `host`.
+        fn virtual_name(&self, host: &Path) -> String {
+            let s = host.to_string_lossy();
+            let (_, rest) = s.split_once(':').expect("drive-letter path");
+            format!("{}{rest}", self.branch_dir)
+        }
+
+        /// A handle on the host object `host` (a directory), as `open`
+        /// makes one for a passthrough path.
+        fn passthrough_dir_handle(&self, host: &Path, writable: bool) -> FileContext {
+            FileContext {
+                handle_id: None,
+                path: self.virtual_name(host),
+                is_dir: true,
+                pending_delete: Mutex::new(false),
+                link_node: false,
+                passthrough: Some(PassthroughContext {
+                    host_path: host.to_path_buf(),
+                    file: Mutex::new(None),
+                    writable,
+                }),
+            }
+        }
+
+        /// The attributes `GetSecurityByName` reports for `host`, with a
+        /// reparse-point resolver that must not be needed.
+        fn attributes(&self, host: &Path) -> WinFspResult<u32> {
+            let name = wide(&self.virtual_name(host));
+            self.host
+                .get_security_by_name(&name, None, |_| {
+                    panic!("no link is crossed on the way to {}", host.display())
+                })
+                .map(|security| security.attributes)
+        }
+
+        /// Whether `GetSecurityByName` hands `host` back to WinFsp to resolve
+        /// a link in it (the resolver is what `FspFileSystemFindReparsePoint`
+        /// would run), or the error it answers instead.
+        fn reparses(&self, host: &Path) -> WinFspResult<bool> {
+            let name = wide(&self.virtual_name(host));
+            let called = std::cell::Cell::new(false);
+            let security = self.host.get_security_by_name(&name, None, |_| {
+                called.set(true);
+                Some(FileSecurity {
+                    reparse: true,
+                    sz_security_descriptor: 0,
+                    attributes: 0,
+                })
+            })?;
+            Ok(called.get() && security.reparse)
+        }
+    }
+
+    fn wide(s: &str) -> U16CString {
+        U16CString::from_str(s).expect("no interior NUL")
+    }
+
+    fn nt(path: &Path) -> String {
+        format!(r"\??\{}", path.display())
+    }
+
+    /// `REPARSE_DATA_BUFFER` header with `tag` and no data — the input of
+    /// `FSCTL_DELETE_REPARSE_POINT`.
+    fn delete_header(tag: u32) -> Vec<u8> {
+        let mut buf = tag.to_le_bytes().to_vec();
+        buf.extend_from_slice(&[0, 0, 0, 0]);
+        buf
+    }
+
+    fn mklink_junction(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn status_of<T: std::fmt::Debug>(result: WinFspResult<T>) -> i32 {
+        match result {
+            Err(err) => err.to_ntstatus(),
+            Ok(value) => panic!("expected a failure, got {value:?}"),
+        }
+    }
+
+    const DIRECTORY_LINK: u32 = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+
+    /// § 1.2: "Create a link inside a writable host carve-out — created on
+    /// the host".  `mklink /J` in a carve-out the § 5.8 map redirects here
+    /// failed with `ERROR_INVALID_FUNCTION` before M4: the adapter had no
+    /// `SetReparsePoint`.
+    #[test]
+    fn a_junction_set_in_a_writable_carveout_is_created_on_the_host() {
+        let f = fixture();
+        let link = f.carveout.join("l_junc");
+        std::fs::create_dir(&link).expect("mklink /J creates an empty directory first");
+        let handle = f.passthrough_dir_handle(&link, true);
+        let name = wide(&handle.path);
+        let data = reparse_data_buffer(LINK_KIND_JUNCTION, &nt(&f.carveout.join("ctarget")))
+            .expect("buffer");
+        f.host
+            .set_reparse_point(&handle, &name, &data)
+            .expect("FSCTL_SET_REPARSE_POINT");
+
+        // On the host: a real junction, followed by the host's own kernel.
+        assert_eq!(
+            std::fs::read_to_string(link.join("c.txt")).expect("read through on the host"),
+            "CARVE"
+        );
+        // Reported as NTFS reports it: a directory with a reparse point...
+        assert_eq!(f.attributes(&link).expect("attributes"), DIRECTORY_LINK);
+        // ...whose reparse data reads back unchanged...
+        let mut out = vec![0u8; 16 * 1024];
+        let n = f
+            .host
+            .get_reparse_point(&handle, &name, &mut out)
+            .expect("FSCTL_GET_REPARSE_POINT");
+        assert_eq!(&out[..n as usize], &data[..]);
+        // Its handle lists as an empty directory, never as its target.
+        let mut page = vec![0u8; 4096];
+        let n = AgentHarborFsWinFsp::list_passthrough_dir(&link, None, &mut page)
+            .expect("list the link itself") as usize;
+        assert_eq!(
+            ghost_listing_tests::decode_reply(&page, n),
+            (Vec::new(), true),
+            "a junction opened as itself is an empty directory"
+        );
+        // ...and listed with its tag.
+        let listed = AgentHarborFsWinFsp::read_host_dir_entries(&f.carveout).expect("list");
+        let entry = listed.iter().find(|e| e.name == "l_junc").expect("listed");
+        assert!(entry.is_dir, "a junction is listed as a directory");
+        assert_eq!(entry.reparse_tag, IO_REPARSE_TAG_MOUNT_POINT);
+
+        // `FSCTL_DELETE_REPARSE_POINT`: NTFS's own check, then an empty
+        // directory stays behind.
+        assert_eq!(
+            status_of(f.host.delete_reparse_point(
+                &handle,
+                &name,
+                &delete_header(IO_REPARSE_TAG_SYMLINK)
+            )),
+            STATUS_IO_REPARSE_TAG_MISMATCH
+        );
+        f.host
+            .delete_reparse_point(&handle, &name, &delete_header(IO_REPARSE_TAG_MOUNT_POINT))
+            .expect("FSCTL_DELETE_REPARSE_POINT");
+        assert_eq!(
+            f.attributes(&link).expect("attributes"),
+            FILE_ATTRIBUTE_DIRECTORY
+        );
+        assert!(
+            f.carveout.join("ctarget").join("c.txt").exists(),
+            "the target is untouched"
+        );
+    }
+
+    /// A read-only passthrough directory is host state the session may not
+    /// change: a reparse point is a write like any other (§ 5.2 row 3).
+    #[test]
+    fn a_reparse_point_cannot_be_set_outside_a_writable_carveout() {
+        let f = fixture();
+        let target = f.outside.join("d");
+        std::fs::create_dir(&target).expect("dir");
+        let handle = f.passthrough_dir_handle(&target, false);
+        let data = reparse_data_buffer(LINK_KIND_JUNCTION, &nt(&f.workspace)).expect("buffer");
+        assert_eq!(
+            status_of(f.host.set_reparse_point(&handle, &wide(&handle.path), &data)),
+            STATUS_ACCESS_DENIED
+        );
+        let meta = std::fs::symlink_metadata(&target).expect("lstat");
+        assert_eq!(
+            reparse::host_link_tag(&meta, &target),
+            None,
+            "the host is unchanged"
+        );
+    }
+
+    /// A link is classified where it is; a path through it where it leads.
+    /// The link itself — its attributes, its reparse data — is the
+    /// carve-out's, as on NTFS; reaching the blacklisted file through it is
+    /// handed back to WinFsp, which comes back with the target's own name
+    /// (denied there).  Before M4 the adapter classified the link by its
+    /// target (so even its attributes were denied) and never reparsed.
+    #[test]
+    fn a_link_is_classified_where_it_is_and_a_path_through_it_where_it_leads() {
+        let f = fixture();
+        let link = f.carveout.join("l_bl");
+        if !mklink_junction(&link, &f.blacklist) {
+            return; // no junctions on this volume
+        }
+        assert_eq!(
+            f.attributes(&link).expect("the link itself"),
+            DIRECTORY_LINK
+        );
+        let mut out = vec![0u8; 16 * 1024];
+        let n = f
+            .host
+            .get_reparse_point_by_name(&wide(&f.virtual_name(&link)), true, &mut out)
+            .expect("reading a link is not following it");
+        assert_eq!(
+            reparse_substitute_name(&out[..n as usize]),
+            Some(nt(&f.blacklist))
+        );
+        assert!(f.reparses(&link.join("secret.txt")).expect("handed to WinFsp"));
+        assert_eq!(
+            f.host.classify_for_branch(f.branch, &link),
+            PathCategory::WritableCarveout
+        );
+        assert_eq!(
+            f.host.classify_for_branch(f.branch, &link.join("secret.txt")),
+            PathCategory::Blacklisted,
+            "a host path through the link (a kernel-mode open WinFsp does not \
+             resolve) is still classified by its target"
+        );
+        // Non-vacuity: a plain path in the carve-out is neither.
+        assert!(!f.reparses(&f.carveout.join("ctarget").join("c.txt")).expect("plain"));
+    }
+
+    /// A link node of the branch (M2's representation, for a workspace path
+    /// served by this adapter): set with `FSCTL_SET_REPARSE_POINT` on an
+    /// empty directory, reported and listed as a junction, a path through
+    /// it handed to WinFsp, and removed as NTFS removes one.
+    #[test]
+    fn a_link_node_in_the_branch_is_set_reported_and_removed_like_a_junction() {
+        let f = fixture();
+        let pid = f.host.get_client_pid();
+        f.host
+            .core
+            .mkdir_in_branch(f.branch, &pid, Path::new("/l_junc"), 0o755)
+            .expect("mkdir");
+        let link = f.workspace.join("l_junc");
+        let handle = FileContext {
+            handle_id: None,
+            path: f.virtual_name(&link),
+            is_dir: true,
+            pending_delete: Mutex::new(false),
+            link_node: false,
+            passthrough: None,
+        };
+        let name = wide(&handle.path);
+        let target = nt(&f.workspace.join("tdir"));
+        let data = reparse_data_buffer(LINK_KIND_JUNCTION, &target).expect("buffer");
+        f.host.set_reparse_point(&handle, &name, &data).expect("set");
+
+        assert_eq!(f.attributes(&link).expect("attributes"), DIRECTORY_LINK);
+        let mut out = vec![0u8; 16 * 1024];
+        let n = f.host.get_reparse_point(&handle, &name, &mut out).expect("get");
+        assert_eq!(
+            &out[..n as usize],
+            &data[..],
+            "the buffer the shim returns too"
+        );
+        assert!(f.reparses(&link.join("inner.txt")).expect("handed to WinFsp"));
+
+        // A second link may not replace it with another tag; NTFS's rule.
+        let symlink =
+            reparse_data_buffer(agentharborfs_proto::messages::LINK_KIND_SYMLINK, &target)
+                .expect("buffer");
+        assert_eq!(
+            status_of(f.host.set_reparse_point(&handle, &name, &symlink)),
+            STATUS_IO_REPARSE_TAG_MISMATCH
+        );
+        assert_eq!(
+            status_of(f.host.delete_reparse_point(
+                &handle,
+                &name,
+                &delete_header(IO_REPARSE_TAG_SYMLINK)
+            )),
+            STATUS_IO_REPARSE_TAG_MISMATCH
+        );
+        f.host
+            .delete_reparse_point(&handle, &name, &delete_header(IO_REPARSE_TAG_MOUNT_POINT))
+            .expect("delete");
+        assert_eq!(
+            f.attributes(&link).expect("attributes"),
+            FILE_ATTRIBUTE_DIRECTORY
+        );
+        assert_eq!(
+            status_of(f.host.delete_reparse_point(
+                &handle,
+                &name,
+                &delete_header(IO_REPARSE_TAG_MOUNT_POINT)
+            )),
+            STATUS_NOT_A_REPARSE_POINT
+        );
+    }
+
+    /// A link is listed as NTFS lists it — `FILE_ATTRIBUTE_REPARSE_POINT`,
+    /// size 0, and the tag WinFsp reports as `dwReserved0` / `EaSize` — and
+    /// so is a link node of the branch, from `FsCore`'s listing.
+    #[test]
+    fn a_link_is_listed_with_the_reparse_attribute_and_its_tag() {
+        let node = agentharborfs_core::DirEntry {
+            name: "l_symdir".to_string(),
+            is_dir: false,
+            is_symlink: true,
+            len: 7,
+            link_kind: Some(LinkKind::DirectorySymlink),
+        };
+        let entries = vec![
+            ListEntry::from(node),
+            ("plain.txt".to_string(), false, 5).into(),
+        ];
+        let mut buf = vec![0u8; 4096];
+        let len = AgentHarborFsWinFsp::emit_dir_entries_after(entries, None, &mut buf)
+            .expect("emit") as usize;
+        // `FSP_FSCTL_DIR_INFO`: `UINT16 Size`, padding, then
+        // `FSP_FSCTL_FILE_INFO` at 8 — FileAttributes, ReparseTag,
+        // AllocationSize, FileSize.
+        let mut at = 0;
+        let mut seen = Vec::new();
+        while at + 2 <= len {
+            let size = u16::from_le_bytes([buf[at], buf[at + 1]]) as usize;
+            if size < ghost_listing_tests::DIR_INFO_HEADER {
+                break;
+            }
+            let u32_at = |o: usize| u32::from_le_bytes(buf[at + o..at + o + 4].try_into().unwrap());
+            let u64_at = |o: usize| u64::from_le_bytes(buf[at + o..at + o + 8].try_into().unwrap());
+            seen.push((u32_at(8), u32_at(12), u64_at(24)));
+            at += (size + 7) & !7;
+        }
+        assert_eq!(
+            seen,
+            vec![
+                (DIRECTORY_LINK, IO_REPARSE_TAG_SYMLINK, 0),
+                (FILE_ATTRIBUTE_ARCHIVE, 0, 5)
+            ]
         );
     }
 }

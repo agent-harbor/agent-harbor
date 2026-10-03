@@ -27,21 +27,29 @@
 //! without a daemon.
 
 use agentharborfs_proto::messages::{
-    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, LINK_KIND_DIRECTORY_SYMLINK,
-    LINK_KIND_JUNCTION, LINK_KIND_SYMLINK, Request, Response, StatData,
+    LINK_KIND_DIRECTORY_SYMLINK, LINK_KIND_JUNCTION, Request, Response, StatData,
+};
+// The reparse-buffer layouts and request checks are shared with the WinFsp
+// adapter, which answers the same requests for the links its volume serves
+// (Windows-Sandbox-Transparency M4): one implementation, so the two cannot
+// drift apart.
+pub(crate) use agentharborfs_proto::reparse::{
+    SetReparseRoute, check_delete_reparse, reparse_data_buffer, reparse_tag_of, route_set_reparse,
+    symlink_substitute_name,
+};
+#[cfg(test)]
+use agentharborfs_proto::{
+    messages::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK, LINK_KIND_SYMLINK},
+    reparse::{
+        STATUS_IO_REPARSE_DATA_INVALID, STATUS_IO_REPARSE_TAG_INVALID,
+        STATUS_IO_REPARSE_TAG_MISMATCH, SYMLINK_FLAG_RELATIVE, is_relative_target, print_name_for,
+    },
 };
 
 pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub(crate) const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-/// `SYMLINK_FLAG_RELATIVE` in a symbolic-link reparse buffer's `Flags`.
-const SYMLINK_FLAG_RELATIVE: u32 = 0x1;
-/// Bit 29 of a reparse tag: the reparse point names another object (a
-/// "name surrogate") — the kernel follows it.  Microsoft's documented tag
-/// layout: <https://learn.microsoft.com/windows/win32/fileio/reparse-point-tags>.
-const REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -110,189 +118,6 @@ pub(crate) fn file_attributes_for(stat: &StatData, abs_path: &str) -> u32 {
     } else {
         FILE_ATTRIBUTE_NORMAL
     }
-}
-
-/// Is `target` (as given to `CreateSymbolicLinkW`) relative?  Anything that
-/// names a drive, a UNC share, a `\\?\` / `\??\` object or the root of the
-/// current drive is not.
-pub(crate) fn is_relative_target(target: &str) -> bool {
-    let b = target.as_bytes();
-    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    !(drive || target.starts_with('\\') || target.starts_with('/'))
-}
-
-/// The SubstituteName NTFS stores for a `CreateSymbolicLinkW` target: a
-/// relative target as given (with `/` turned into `\`); an absolute one as
-/// the NT path `CreateSymbolicLinkW` converts it to — `C:\dir` →
-/// `\??\C:\dir`, `\\srv\share` → `\??\UNC\srv\share`, `\\?\…` → `\??\…`.
-pub(crate) fn symlink_substitute_name(target: &str) -> String {
-    let target = target.replace('/', "\\");
-    if target.starts_with(r"\??\") {
-        return target;
-    }
-    if let Some(rest) = target.strip_prefix(r"\\?\") {
-        return format!(r"\??\{rest}");
-    }
-    if let Some(rest) = target.strip_prefix(r"\\") {
-        return format!(r"\??\UNC\{rest}");
-    }
-    let b = target.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return format!(r"\??\{target}");
-    }
-    target
-}
-
-/// The PrintName shown for a stored SubstituteName: the Win32 spelling of an
-/// NT path (`\??\C:\dir` → `C:\dir`, `\??\UNC\srv\share` → `\\srv\share`),
-/// a relative target as is.
-pub(crate) fn print_name_for(substitute: &str) -> String {
-    match substitute.strip_prefix(r"\??\") {
-        Some(rest) => match rest.get(..4) {
-            Some(unc) if unc.eq_ignore_ascii_case(r"UNC\") => format!(r"\\{}", &rest[4..]),
-            _ => rest.to_string(),
-        },
-        None => substitute.to_string(),
-    }
-}
-
-fn utf16le(s: &str) -> Vec<u8> {
-    s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
-}
-
-/// The `REPARSE_DATA_BUFFER` `FSCTL_GET_REPARSE_POINT` returns for a link of
-/// wire kind `kind` whose stored target (SubstituteName) is `target`.
-///
-/// A symbolic link (MS-FSCC 2.1.2.4) carries `Flags` and stores PrintName
-/// then SubstituteName, unterminated, as `CreateSymbolicLinkW` does; a mount
-/// point (2.1.2.5) stores SubstituteName then PrintName, each followed by a
-/// NUL, as `mklink /J` does.  `None` for a kind that is no link, or a target
-/// too long for the 16-bit length fields.
-pub(crate) fn reparse_data_buffer(kind: u8, target: &str) -> Option<Vec<u8>> {
-    let substitute = utf16le(target);
-    let print = utf16le(&print_name_for(target));
-    let u16_of = |n: usize| u16::try_from(n).ok();
-    let mut out = Vec::new();
-    match kind {
-        LINK_KIND_SYMLINK | LINK_KIND_DIRECTORY_SYMLINK => {
-            let path_len = print.len() + substitute.len();
-            let data_len = u16_of(12 + path_len)?;
-            out.extend_from_slice(&IO_REPARSE_TAG_SYMLINK.to_le_bytes());
-            out.extend_from_slice(&data_len.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // Reserved
-            out.extend_from_slice(&u16_of(print.len())?.to_le_bytes()); // SubstituteNameOffset
-            out.extend_from_slice(&u16_of(substitute.len())?.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // PrintNameOffset
-            out.extend_from_slice(&u16_of(print.len())?.to_le_bytes());
-            let flags = if is_relative_target(target) {
-                SYMLINK_FLAG_RELATIVE
-            } else {
-                0
-            };
-            out.extend_from_slice(&flags.to_le_bytes());
-            out.extend_from_slice(&print);
-            out.extend_from_slice(&substitute);
-        }
-        LINK_KIND_JUNCTION => {
-            let path_len = substitute.len() + 2 + print.len() + 2;
-            let data_len = u16_of(8 + path_len)?;
-            out.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
-            out.extend_from_slice(&data_len.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // Reserved
-            out.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
-            out.extend_from_slice(&u16_of(substitute.len())?.to_le_bytes());
-            out.extend_from_slice(&u16_of(substitute.len() + 2)?.to_le_bytes()); // PrintNameOffset
-            out.extend_from_slice(&u16_of(print.len())?.to_le_bytes());
-            out.extend_from_slice(&substitute);
-            out.extend_from_slice(&[0, 0]);
-            out.extend_from_slice(&print);
-            out.extend_from_slice(&[0, 0]);
-        }
-        _ => return None,
-    }
-    Some(out)
-}
-
-/// The reparse tag at the head of a `REPARSE_DATA_BUFFER`.
-pub(crate) fn reparse_tag_of(buf: &[u8]) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(..4)?.try_into().ok()?))
-}
-
-/// What a `FSCTL_SET_REPARSE_POINT` with `tag` on a workspace object
-/// becomes.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SetReparseRoute {
-    /// A link node of this wire kind in the branch (`Request::LinkCreate`).
-    LinkNode(u8),
-    /// Refused: a name surrogate the branch cannot store, which the kernel
-    /// would follow if it were set on the backstore object.
-    Refuse,
-    /// Passed to the file system: a tag that names no other object, so it
-    /// cannot redirect an open anywhere.
-    PassThrough,
-}
-
-/// Route a `FSCTL_SET_REPARSE_POINT` on a workspace object by its tag.
-pub(crate) fn route_set_reparse(tag: u32) -> SetReparseRoute {
-    match tag {
-        IO_REPARSE_TAG_MOUNT_POINT => SetReparseRoute::LinkNode(LINK_KIND_JUNCTION),
-        // The daemon turns this into a directory symbolic link when the
-        // object is a directory.
-        IO_REPARSE_TAG_SYMLINK => SetReparseRoute::LinkNode(LINK_KIND_SYMLINK),
-        t if t & REPARSE_TAG_NAME_SURROGATE_BIT != 0 => SetReparseRoute::Refuse,
-        _ => SetReparseRoute::PassThrough,
-    }
-}
-
-/// `STATUS_IO_REPARSE_TAG_INVALID`: the caller named a reserved tag.
-pub(crate) const STATUS_IO_REPARSE_TAG_INVALID: i32 = 0xC000_0276_u32 as i32;
-/// `STATUS_IO_REPARSE_TAG_MISMATCH`: the tag is not the link's own.
-pub(crate) const STATUS_IO_REPARSE_TAG_MISMATCH: i32 = 0xC000_0277_u32 as i32;
-/// `STATUS_IO_REPARSE_DATA_INVALID`: a malformed request buffer.
-pub(crate) const STATUS_IO_REPARSE_DATA_INVALID: i32 = 0xC000_0278_u32 as i32;
-
-/// `REPARSE_DATA_BUFFER_HEADER_SIZE`: tag, data length, reserved.
-const REPARSE_DATA_BUFFER_HEADER_SIZE: usize = 8;
-/// `REPARSE_GUID_DATA_BUFFER_HEADER_SIZE`: the header plus the 16-byte GUID
-/// a non-Microsoft tag carries.
-const REPARSE_GUID_DATA_BUFFER_HEADER_SIZE: usize = 24;
-/// Bit 31 of a reparse tag: a Microsoft tag (no GUID in its buffers).
-const REPARSE_TAG_MICROSOFT_BIT: u32 = 0x8000_0000;
-
-/// Check a `FSCTL_DELETE_REPARSE_POINT` request against the link it is
-/// issued on (`link_tag`, the tag the link reports), as NTFS does
-/// (<https://learn.microsoft.com/windows-hardware/drivers/ifs/fsctl-delete-reparse-point>):
-/// the input is exactly a `REPARSE_DATA_BUFFER` header (a
-/// `REPARSE_GUID_DATA_BUFFER` header for a non-Microsoft tag) whose
-/// `ReparseDataLength` is zero and whose tag is the link's own.  `Err`
-/// carries the NTSTATUS the file system returns for the first rule broken.
-pub(crate) fn check_delete_reparse(buf: &[u8], link_tag: u32) -> Result<(), i32> {
-    if buf.len() < REPARSE_DATA_BUFFER_HEADER_SIZE {
-        return Err(STATUS_IO_REPARSE_DATA_INVALID);
-    }
-    let Some(tag) = reparse_tag_of(buf) else {
-        return Err(STATUS_IO_REPARSE_DATA_INVALID);
-    };
-    // IO_REPARSE_TAG_RESERVED_ZERO / _ONE name no reparse point.
-    if tag <= 1 {
-        return Err(STATUS_IO_REPARSE_TAG_INVALID);
-    }
-    let data_length = buf
-        .get(4..6)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .ok_or(STATUS_IO_REPARSE_DATA_INVALID)?;
-    let header_size = if tag & REPARSE_TAG_MICROSOFT_BIT != 0 {
-        REPARSE_DATA_BUFFER_HEADER_SIZE
-    } else {
-        REPARSE_GUID_DATA_BUFFER_HEADER_SIZE
-    };
-    if data_length != 0 || buf.len() != header_size {
-        return Err(STATUS_IO_REPARSE_DATA_INVALID);
-    }
-    if tag != link_tag {
-        return Err(STATUS_IO_REPARSE_TAG_MISMATCH);
-    }
-    Ok(())
 }
 
 /// `NtQueryInformationFile` information classes whose reply carries the

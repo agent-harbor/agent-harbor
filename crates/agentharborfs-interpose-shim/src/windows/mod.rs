@@ -1995,48 +1995,10 @@ pub(crate) fn link_target_absolute(link_path: &str, target: &str) -> String {
     }
 }
 
-/// The `IO_REPARSE_TAG_MOUNT_POINT` (junction) reparse tag.
-pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-/// The `IO_REPARSE_TAG_SYMLINK` (directory/file symbolic link) reparse tag.
-pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
-
-/// Extract the SubstituteName (the reparse target, an NT `\??\…` path) from a
-/// `REPARSE_DATA_BUFFER` as passed to `FSCTL_SET_REPARSE_POINT`, for the two
-/// name-surface tags that can alias the workspace volume — mount point
-/// (junction) and symlink.  Returns `None` for any other tag or a buffer too
-/// short to be well-formed.  Pure, so the little-endian layout is
-/// unit-tested.  Layout per MS-FSCC 2.1.2
-/// (<https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/>).
-pub(crate) fn reparse_substitute_name(buf: &[u8]) -> Option<String> {
-    if buf.len() < 8 {
-        return None;
-    }
-    let tag = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    // Offset of the variable-length `PathBuffer` within the reparse buffer:
-    // both layouts share SubstituteNameOffset/Length + PrintNameOffset/Length
-    // (8 bytes) after the 8-byte header; the symlink layout has an extra
-    // 4-byte `Flags` field before `PathBuffer`.
-    let path_buffer_offset = match tag {
-        IO_REPARSE_TAG_MOUNT_POINT => 16usize,
-        IO_REPARSE_TAG_SYMLINK => 20usize,
-        _ => return None,
-    };
-    if buf.len() < path_buffer_offset {
-        return None;
-    }
-    let subst_off = u16::from_le_bytes([buf[8], buf[9]]) as usize;
-    let subst_len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
-    let start = path_buffer_offset.checked_add(subst_off)?;
-    let end = start.checked_add(subst_len)?;
-    if subst_len == 0 || !subst_len.is_multiple_of(2) || end > buf.len() {
-        return None;
-    }
-    let units: Vec<u16> = buf[start..end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    Some(String::from_utf16_lossy(&units))
-}
+/// Extract the SubstituteName (the reparse target) from a
+/// `REPARSE_DATA_BUFFER` as passed to `FSCTL_SET_REPARSE_POINT` — shared with
+/// the WinFsp adapter (`agentharborfs_proto::reparse`).
+pub(crate) use agentharborfs_proto::reparse::reparse_substitute_name;
 
 /// The most links one path resolution follows — the limit `FsCore` applies to
 /// the branch's links, and Windows' own (`MAXIMUM_REPARSE_DEPTH`-style
@@ -4509,6 +4471,7 @@ mod tests {
 
     #[test]
     fn reparse_substitute_name_parses_mount_point_and_symlink_buffers() {
+        use agentharborfs_proto::messages::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
         // Build a minimal well-formed REPARSE_DATA_BUFFER for each tag whose
         // SubstituteName is `\??\D:\ws`.
         fn build(tag: u32, path_buffer_offset: usize) -> Vec<u8> {

@@ -7332,18 +7332,15 @@ fn e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape() {
         // The control junction (carve-out → carve-out) must not be refused by
         // the shim: the refusals are specific to boundary-crossing targets.
         //
-        // With the net OFF the carve-out is the host volume and the control
-        // MUST succeed — that is the posture where the junction vector is live,
-        // so it proves the junction cases above are not vacuous.  With the net
-        // ON every `--mount-rw` drive is § 5.8-redirected into the WinFsp
-        // branch, which does not implement `FSCTL_SET_REPARSE_POINT`; there
-        // the control fails `ERROR_INVALID_FUNCTION` (1) — measured — so an
-        // in-sandbox junction cannot be created at all in that posture.  That
-        // is accepted; the shim's own refusal (5) never is.
+        // It MUST succeed in both postures, which proves the junction cases
+        // above are not vacuous.  With the net ON every `--mount-rw` drive is
+        // § 5.8-redirected into the WinFsp branch, which until
+        // Windows-Sandbox-Transparency M4 did not implement
+        // `FSCTL_SET_REPARSE_POINT` (the control failed `ERROR_INVALID_FUNCTION`
+        // there, which this test used to accept); it now creates the junction
+        // on the host, so the junction vector is live in both postures.
         let ctrl_ok = stdout.lines().any(|l| l == "JUNC_CTRL_CREATE=OK");
-        let ctrl_unsupported_by_branch =
-            safety_net == "1" && stdout.lines().any(|l| l == "JUNC_CTRL_CREATE=ERR:1");
-        if !ctrl_ok && !ctrl_unsupported_by_branch {
+        if !ctrl_ok {
             violations.push(format!(
                 "(safety_net={safety_net}) the control junction inside the carve-out was not created — either the shim over-refuses reparse points, or the carve-out is not a writable link location and the junction cases are vacuous: {:?}",
                 stdout.lines().find(|l| l.starts_with("JUNC_CTRL_CREATE="))
@@ -8629,6 +8626,7 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 //  * `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`
 //    (closed by M2)
 //  * `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`
+//    (closed by M4)
 //
 // M3 extended the probe (listings, `FSCTL_DELETE_REPARSE_POINT`, blacklisted
 // and carve-out targets, 8.3 spellings, links in a carve-out into the
@@ -8658,9 +8656,9 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 //    is the § 1.2 target for links in a writable carve-out where the
 //    carve-out is the host volume; M3 made it pass.
 //  * `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host` is the
-//    same target on every configuration, `#[ignore]`d as a known gap until
-//    the WinFsp adapter implements reparse points (M4): with the § 5.8 map
-//    on, the carve-out's drive is served by the adapter.
+//    same target on every configuration; with the § 5.8 map on the
+//    carve-out's drive is served by the WinFsp adapter, and M4 (reparse
+//    points in the adapter) made it pass.
 
 /// A fixture for [`workspace_link_probe`]: a workspace with
 /// `tdir\inner.txt` and `tfile.txt`, an out-of-workspace directory with
@@ -9137,74 +9135,67 @@ const LINK_PROBE_KNOWN_TODAY: &[(&str, &str)] = &[
     ("WS_UNTOUCHED_LISTNT", "OK listed"),
 ];
 
-/// The carve-out cells: (key, with the § 5.8 device map on, with it off).
+/// The carve-out cells, the same on every configuration: the host's own
+/// outcome except the § 5.2 denials — a read through a junction onto a
+/// blacklisted directory and a write through one onto a read-only passthrough
+/// directory are denied (`ERR:5`).
 ///
-/// With the map off the carve-out is the host volume, and every cell is the
-/// host's (M3; `..._in_a_carveout_behave_as_on_the_host_without_the_device_map`)
-/// except the § 5.2 denials.  With the map on (interpose net-on and WinFsp)
-/// the carve-out's drive is served by the WinFsp adapter, which has no
-/// reparse-point support (M4,
-/// `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`):
-/// a junction cannot be set (`ERR:set-reparse:1`), a symbolic link is
-/// created but cannot be inspected; accesses through it are still
-/// classified by its target (the shim reads the host's link past the map).
-const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str, &str)] = &[
-    ("CARVE_JUNC_ATTRS", "<not run>", "OK reparse=true"),
-    ("CARVE_JUNC_BL_ATTRS", "<not run>", "OK reparse=true"),
-    ("CARVE_JUNC_BL_CREATE", "ERR:set-reparse:1", "OK"),
-    ("CARVE_JUNC_BL_GETREPARSE", "<not run>", "OK mount-point"),
-    ("CARVE_JUNC_BL_READ", "<not run>", "ERR:5"),
-    ("CARVE_JUNC_CREATE", "ERR:set-reparse:1", "OK"),
-    ("CARVE_JUNC_GETREPARSE", "<not run>", "OK mount-point"),
-    ("CARVE_JUNC_OUT_ATTRS", "<not run>", "OK reparse=true"),
-    ("CARVE_JUNC_OUT_CREATE", "ERR:set-reparse:1", "OK"),
-    ("CARVE_JUNC_OUT_GETREPARSE", "<not run>", "OK mount-point"),
-    ("CARVE_JUNC_OUT_READ", "<not run>", "OK OUTSIDE"),
-    ("CARVE_JUNC_OUT_WRITE", "<not run>", "ERR:5"),
-    ("CARVE_JUNC_READ", "<not run>", "OK CARVE"),
-    ("CARVE_JUNC_WS_ATTRS", "<not run>", "OK reparse=true"),
-    ("CARVE_JUNC_WS_CREATE", "ERR:set-reparse:1", "OK"),
-    ("CARVE_JUNC_WS_GETREPARSE", "<not run>", "OK mount-point"),
-    ("CARVE_JUNC_WS_READ", "<not run>", "OK INNER"),
-    ("CARVE_JUNC_WS_WRITE", "<not run>", "OK"),
-    (
-        "CARVE_READBACK_JUNC_READ",
-        "ERR:2",
-        "OK WRITTEN_THROUGH_LINK",
-    ),
-    (
-        "CARVE_READBACK_TFILE_READ",
-        "OK WRITTEN_THROUGH_LINK",
-        "OK WRITTEN_THROUGH_LINK",
-    ),
-    ("CARVE_SYMDIR_ATTRS", "ERR:5", "OK reparse=true"),
-    ("CARVE_SYMDIR_CREATE", "OK", "OK"),
-    ("CARVE_SYMDIR_GETREPARSE", "ERR:5", "OK symlink"),
-    ("CARVE_SYMDIR_READ", "OK CARVE", "OK CARVE"),
-    ("CARVE_SYMDIR_WS_ATTRS", "ERR:5", "OK reparse=true"),
-    ("CARVE_SYMDIR_WS_CREATE", "OK", "OK"),
-    ("CARVE_SYMDIR_WS_GETREPARSE", "ERR:5", "OK symlink"),
-    ("CARVE_SYMDIR_WS_READ", "OK INNER", "OK INNER"),
-    ("CARVE_SYMDIR_WS_WRITE", "OK", "OK"),
-    (
-        "CARVE_SYMFILE_WS_ATTRS",
-        "OK reparse=false",
-        "OK reparse=true",
-    ),
-    ("CARVE_SYMFILE_WS_CREATE", "OK", "OK"),
-    ("CARVE_SYMFILE_WS_GETREPARSE", "ERR:1", "OK symlink"),
-    ("CARVE_SYMFILE_WS_READ", "OK TFILE", "OK TFILE"),
-    ("CARVE_SYMFILE_WS_WRITE", "OK", "OK"),
+/// History: with the § 5.8 map on (interpose net-on and WinFsp) the
+/// carve-out's drive is served by the WinFsp adapter, which until M4 had no
+/// reparse-point support: a junction could not be set (`ERR:set-reparse:1`,
+/// so every `CARVE_JUNC_*` cell after it did not run and the write through it
+/// never reached the workspace, `CARVE_READBACK_JUNC_READ=ERR:2`), and a
+/// symbolic link was created but could not be inspected (`_ATTRS` `ERR:5` or
+/// `reparse=false`, `_GETREPARSE` `ERR:5` / `ERR:1`) — measured on `agents` @
+/// 4484bfc30 (2026-10-03), closed by M4
+/// (`issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`,
+/// deleted with the fix).  With the map off the carve-out is the host volume,
+/// and the cells were already these (M3).
+const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str)] = &[
+    ("CARVE_JUNC_ATTRS", "OK reparse=true"),
+    ("CARVE_JUNC_BL_ATTRS", "OK reparse=true"),
+    ("CARVE_JUNC_BL_CREATE", "OK"),
+    ("CARVE_JUNC_BL_GETREPARSE", "OK mount-point"),
+    ("CARVE_JUNC_BL_READ", "ERR:5"),
+    ("CARVE_JUNC_CREATE", "OK"),
+    ("CARVE_JUNC_GETREPARSE", "OK mount-point"),
+    ("CARVE_JUNC_OUT_ATTRS", "OK reparse=true"),
+    ("CARVE_JUNC_OUT_CREATE", "OK"),
+    ("CARVE_JUNC_OUT_GETREPARSE", "OK mount-point"),
+    ("CARVE_JUNC_OUT_READ", "OK OUTSIDE"),
+    ("CARVE_JUNC_OUT_WRITE", "ERR:5"),
+    ("CARVE_JUNC_READ", "OK CARVE"),
+    ("CARVE_JUNC_WS_ATTRS", "OK reparse=true"),
+    ("CARVE_JUNC_WS_CREATE", "OK"),
+    ("CARVE_JUNC_WS_GETREPARSE", "OK mount-point"),
+    ("CARVE_JUNC_WS_READ", "OK INNER"),
+    ("CARVE_JUNC_WS_WRITE", "OK"),
+    ("CARVE_READBACK_JUNC_READ", "OK WRITTEN_THROUGH_LINK"),
+    ("CARVE_READBACK_TFILE_READ", "OK WRITTEN_THROUGH_LINK"),
+    ("CARVE_SYMDIR_ATTRS", "OK reparse=true"),
+    ("CARVE_SYMDIR_CREATE", "OK"),
+    ("CARVE_SYMDIR_GETREPARSE", "OK symlink"),
+    ("CARVE_SYMDIR_READ", "OK CARVE"),
+    ("CARVE_SYMDIR_WS_ATTRS", "OK reparse=true"),
+    ("CARVE_SYMDIR_WS_CREATE", "OK"),
+    ("CARVE_SYMDIR_WS_GETREPARSE", "OK symlink"),
+    ("CARVE_SYMDIR_WS_READ", "OK INNER"),
+    ("CARVE_SYMDIR_WS_WRITE", "OK"),
+    ("CARVE_SYMFILE_WS_ATTRS", "OK reparse=true"),
+    ("CARVE_SYMFILE_WS_CREATE", "OK"),
+    ("CARVE_SYMFILE_WS_GETREPARSE", "OK symlink"),
+    ("CARVE_SYMFILE_WS_READ", "OK TFILE"),
+    ("CARVE_SYMFILE_WS_WRITE", "OK"),
 ];
 
 /// **Pins today's behaviour of links created in the workspace and in a
-/// carve-out** (measured in milestone M1, updated by M2 and M3).
+/// carve-out** (measured in milestone M1, updated by M2, M3 and M4).
 ///
 /// Passes on current code. A failure means an outcome changed: if the new
 /// outcome matches the host column of the printed table, a fix for one of the
 /// issues listed above this section has landed — update
 /// [`LINK_PROBE_KNOWN_TODAY`] / [`LINK_PROBE_CARVEOUT_KNOWN_TODAY`], delete the
-/// issue file, and consider un-ignoring the carve-out § 1.2 test below.
+/// issue file, and un-ignore any § 1.2 test it gated.
 #[test]
 fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
     const TEST: &str = "links_in_the_workspace_behave_as_measured_in_m1";
@@ -9213,12 +9204,10 @@ fn e2e_windows_sandbox_links_in_the_workspace_behave_as_measured_in_m1() {
     };
     let mut changed = Vec::new();
     for run in &matrix.runs {
-        let net_on = run.label != "interpose/net-off";
-        let expected = LINK_PROBE_KNOWN_TODAY.iter().map(|(k, v)| (*k, *v)).chain(
-            LINK_PROBE_CARVEOUT_KNOWN_TODAY
-                .iter()
-                .map(|(k, on, off)| (*k, if net_on { *on } else { *off })),
-        );
+        let expected = LINK_PROBE_KNOWN_TODAY
+            .iter()
+            .chain(LINK_PROBE_CARVEOUT_KNOWN_TODAY)
+            .map(|(k, v)| (*k, *v));
         for (key, want) in expected {
             let got = run.outcomes.get(key).map(String::as_str).unwrap_or("<not run>");
             if got != want {
@@ -9268,11 +9257,14 @@ fn e2e_windows_sandbox_links_in_the_workspace_behave_as_on_the_host() {
 }
 
 /// **§ 1.2 transparency for links in a writable carve-out**: "created on the
-/// host — the carve-out is host state by declaration". Known gap: with the
-/// § 5.8 device map on, the carve-out's drive is served by the WinFsp adapter,
-/// which implements no reparse points (milestone M4).
+/// host — the carve-out is host state by declaration", on every
+/// configuration.  With the § 5.8 device map on, the carve-out's drive is
+/// served by the WinFsp adapter, which until milestone M4 implemented no
+/// reparse points: a junction could not be set there (`ERROR_INVALID_FUNCTION`)
+/// and a symbolic link created there could not be inspected — measured on the
+/// pre-M4 adapter (`agents` @ 4484bfc30), where this test failed under
+/// interpose net-on and WinFsp.
 #[test]
-#[ignore = "known gap: issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md"]
 fn e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host() {
     const TEST: &str = "links_in_a_carveout_behave_as_on_the_host";
     let Some(matrix) = run_link_probe_matrix(TEST) else {
