@@ -3600,10 +3600,35 @@ fn review_recording_daemon_paths(run_dir: &Path) -> ReviewRecordingDaemonPaths {
     }
 }
 
+/// The environment every reviewer this run launches is given.
+///
+/// ## Why the supervisor's queue has to be named here, of all places
+///
+/// The two entries below that repoint `AH_HOME` and `AH_DAEMON_DB_PATH` at the
+/// run's **own** `daemon.sqlite` are deliberate: the run owns a private
+/// recording daemon, and a reviewer must not reconcile against the machine's.
+/// They are also the reason a reviewer could not reach the agent that launched
+/// the run. `Database::default_daemon_path` honours `AH_DAEMON_DB_PATH` first,
+/// so a reviewer's `issue.confirmed` was appended to a file the supervisor's
+/// `ah agent monitor` has never opened — and an event nobody can read is the
+/// same silence as no event
+/// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+///
+/// This process's view of the daemon database is still the supervisor's, and
+/// after these two entries no descendant's is, so this is the only place that
+/// can answer the question.
+/// [`crate::session_progress::supervisor_channel_env_for_children`] captures
+/// the pair — the supervising session and the database holding its queue —
+/// before the redirection goes in.
 fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsString)> {
     let paths = review_recording_daemon_paths(run_dir);
     let daemon_home_path = review_recording_daemon_home_path(&paths.pid_file_path);
     let daemon_db_path = daemon_home_path.join("daemon.sqlite");
+    let supervisor_channel: Vec<(OsString, OsString)> =
+        crate::session_progress::supervisor_channel_env_for_children()
+            .into_iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect();
     let mut env = vec![
         (
             OsString::from(REVIEW_RECORDING_AH_BIN_ENV),
@@ -3633,6 +3658,7 @@ fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsStri
             socket_dir.as_os_str().to_os_string(),
         ));
     }
+    env.extend(supervisor_channel);
     env
 }
 

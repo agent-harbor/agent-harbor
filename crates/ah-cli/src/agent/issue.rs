@@ -40,11 +40,17 @@
 //! `--session` names the session that **confirmed** the issue — the payload's
 //! pointer to who found it. Whose *queue* the event lands in is a separate
 //! question, answered by `crate::session_progress::resolve_recipient_session`
-//! exactly as it is for `session.finished`: an enclosing `AH_SESSION_ID` wins.
+//! exactly as it is for `session.finished`: an enclosing session wins, named by
+//! `AH_SUPERVISOR_SESSION_ID` when a launcher displaced it and by
+//! `AH_SESSION_ID` otherwise.
+//!
 //! In the ordinary single-level case (an agent in its own session files an
 //! issue and its own monitor is attached) the two coincide, which is why
-//! `--session` defaults to `AH_SESSION_ID`. A sub-session whose bootstrap
-//! exported its *supervisor's* id names itself explicitly.
+//! `--session` defaults to `AH_SESSION_ID`. Inside a launched sub-session they
+//! separate exactly as they should: `AH_SESSION_ID` is the recording id of the
+//! sub-session that found the defect, so it is the right **confirming**
+//! session, while `AH_SUPERVISOR_SESSION_ID` is the agent waiting on it, so it
+//! is the right **recipient**. Neither has to be supplied by hand.
 //!
 //! ## What `show` prints, and the label on it
 //!
@@ -70,7 +76,9 @@ use ah_notification_routing::{
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Subcommand};
 
-use crate::session_progress::{ENV_SESSION_ID, ProgressChannel};
+use crate::session_progress::{
+    ENV_SESSION_ID, ENV_SUPERVISOR_DAEMON_DB_PATH, ENV_SUPERVISOR_SESSION_ID, ProgressChannel,
+};
 
 /// `ah agent issue <subcommand>`.
 #[derive(Subcommand, Clone, Debug)]
@@ -251,9 +259,11 @@ impl ConfirmedArgs {
             // it did not — and naming both sources is what keeps the next
             // occurrence a line of output instead of a database query.
             println!(
-                "confirmed {} at {} — but nothing was published: this process registered no \
-                 session of its own and {ENV_SESSION_ID} names no enclosing session, so there \
-                 is no supervising queue to publish to",
+                "confirmed {} at {} — but nothing was published: no notification queue was \
+                 reachable. One needs a recipient session ({ENV_SUPERVISOR_SESSION_ID}, else \
+                 {ENV_SESSION_ID}, else a session this command registered) AND the daemon \
+                 database holding it ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this machine's); \
+                 the session_progress log line names the one that was missing",
                 confirmation.artifact().correlation_id(),
                 confirmation.found_at().display(),
             );
@@ -303,9 +313,11 @@ impl WithdrawnArgs {
 
         let Some(channel) = ProgressChannel::attach(None).await else {
             println!(
-                "nothing to withdraw: this process registered no session of its own and \
-                 {ENV_SESSION_ID} names no enclosing session, so no queue holds the \
-                 confirmation"
+                "nothing to withdraw: no notification queue was reachable, so none holds the \
+                 confirmation. One needs a recipient session ({ENV_SUPERVISOR_SESSION_ID}, \
+                 else {ENV_SESSION_ID}, else a session this command registered) AND the \
+                 daemon database holding it ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this \
+                 machine's); the session_progress log line names the one that was missing"
             );
             return Ok(());
         };

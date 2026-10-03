@@ -1771,3 +1771,21 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # one-variable controls the milestone's invariant rests on.
 filter = 'package(ah-cli) & binary(tpwi_m18_credential_isolation)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "15s" }
+
+[[profile.default.overrides]]
+# M6's two launched-sub-session notification cells
+# (`crates/ah-cli/tests/launched_sub_session_notifications.rs`).
+#
+# Each drives a real launch end to end rather than a function: the direct
+# launcher starts a recorder and a monitoring daemon before the stand-in agent
+# runs (~5s measured), and the reviewer cell is a complete `ah review changes`
+# fan-out — private recording daemon, a copied `ah` executable, workspace
+# preparation, one reviewer launch and the report gate (~17s measured on an idle
+# host). Both then start a real `ah agent monitor` and wait for it to drain.
+#
+# The 30s default would terminate the reviewer cell on any contended host while
+# it was still making progress, and the point of the cell is that the whole
+# production chain runs — shortening it to fit the default would mean mocking
+# the thing under test.
+filter = 'package(ah-cli) & binary(launched_sub_session_notifications)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

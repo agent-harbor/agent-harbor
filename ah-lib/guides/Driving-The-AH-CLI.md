@@ -68,15 +68,15 @@ the defect's own text stays in the file. Whoever is reading that queue may be
 about to duplicate the work or to build on the broken thing, and before this
 existed they found out only if they happened to read `issues/`.
 
-**It reaches the agent above you only if your session's queue is theirs.** The
-recipient is `AH_SESSION_ID`, and if a launcher gave you a session of your own
-then that variable names _you_, so the line waits in your own queue rather than
-your supervisor's — see
-`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`.
-If you were told which session is supervising you, say so explicitly by exporting
-`AH_SESSION_ID=<that session>` for the command. The command prints the queue it
-published to, so you can tell which happened. Either way, **file the issue** —
-the file is the durable record and the notification is only the nudge.
+**It reaches the agent above you, and you do not have to arrange that.** If
+Agent Harbor launched you as a sub-session — a reviewer in an `ah review`
+fan-out, an agent started by `ah claude` and friends — the substrate carries
+your supervisor's coordinates separately from your own, so the line lands in
+_their_ queue while the event still names _you_ as the session that found it.
+The command prints the queue it published to, so you can see where it went. If
+it prints that nothing was published, the line names what was missing; outside a
+session there is simply nobody to tell. Either way, **file the issue** — the file
+is the durable record and the notification is only the nudge.
 
 Three things about it are worth knowing, because they change how you use it:
 

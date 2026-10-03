@@ -234,23 +234,27 @@ show` says so on the line above the content, for the same reason
   would hide a live defect from the one reader that cannot poll for it.
 
 Whose queue it lands in is not a question this kind answers for itself: it is
-§ "Whose queue a producer publishes to", unchanged. `--session` on
+§ "Whose queue a producer publishes to". `--session` on
 `ah agent issue confirmed` names the session that **confirmed** the issue, which
-is the payload's pointer to who found it, and defaults to `AH_SESSION_ID` because
-in the ordinary single-level case the confirming session and the reader are the
-same session.
+is the payload's pointer to who found it, and defaults to `AH_SESSION_ID`
+because that variable answers "which session am I".
 
-That reuse is also this kind's one open gap, and it is the first kind to expose
-it. The other class-2 kinds are published by the process a supervising agent
-launched, which inherits that agent's `AH_SESSION_ID` and its daemon database;
-this one is published from inside the child, mid-run, and a child that a launcher
-gave a session of its own has neither. `issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`
-records what is measured: the launcher exports the child's own recording id in
-that variable, and `ah review` additionally points its reviewers at the run's own
-`daemon.sqlite`, so a reviewer's confirmation is appended to a queue keyed by
-itself in a database nobody is reading. Until that is answered, a confirmation
-reaches a supervisor only from a process that already inherits the supervising
-session's environment.
+This is the first kind for which the two questions come apart, and answering it
+is what §_A launched sub-session and its supervisor_ exists for. Every other
+class-2 kind is published by the process a supervising agent launched directly,
+which inherits that agent's `AH_SESSION_ID` and its daemon database, so the
+confirming session and the recipient coincide; this one is published **from
+inside the child, mid-run**, where a launcher has replaced the first and
+redirected or scrubbed the second. Both are now carried explicitly, so the
+defaults land correctly without the agent being told anything: inside a reviewer
+the confirming session is the reviewer's own recording id — which is who found
+the defect — and the recipient is the agent waiting on the run.
+
+A confirmation therefore reaches a supervisor from a supervising agent's own
+process, from its children, from an `ah exec` loop script, and from a
+sub-session the substrate launched on its behalf. What it still cannot do is
+reach a session that nothing in the process's ancestry names: the channel never
+takes a caller's word for who is supervising it.
 
 ### Two ways a session tells its parent something, and which to use
 
@@ -527,15 +531,20 @@ router fails over, and a replacement monitor may attach later with `--since`.
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and
-there are two sources for it. **An enclosing session wins; the run's own
+there are three sources for it. **An enclosing session wins; the run's own
 registration is the fallback.**
 
-1. `AH_SESSION_ID`, exported by the session bootstrap into every process it
+1. `AH_SUPERVISOR_SESSION_ID`, the enclosing session a **launcher displaced**.
+   Set only by the component that takes the next source away from a child — see
+   §_A launched sub-session and its supervisor_ — and otherwise absent, so for
+   every process a session bootstrap starts directly this source does not exist
+   and source 2 is the first.
+2. `AH_SESSION_ID`, exported by the session bootstrap into every process it
    launches. A child publishes to the agent that is waiting on it: that reader
    cannot poll, it has a turn to finish, and its monitor is attached to **its
    own** session's queue. Nothing carries an event up a parentage chain, so
    addressing it anywhere else is silence as far as that reader is concerned.
-2. The session the command **registered for itself**. Since §_A fan-out run is a
+3. The session the command **registered for itself**. Since §_A fan-out run is a
    parent session (M8)_ a run is a session, and since
    [Auto-Daemonization.md](Auto-Daemonization.md) §_Detached agent launches for
    agent callers_ every one of the twelve launching commands registers one
@@ -549,18 +558,70 @@ round would redirect every detached child's `session.finished` away from the
 supervisor that launched it, because a detached child holds a registration of
 its own.
 
-A blank `AH_SESSION_ID` counts as unset in both directions. An id that names no
-session row is still used — the producer does not resolve it the way
+A blank value in any source counts as unset, in every direction. An id that
+names no session row is still used — the producer does not resolve it the way
 `ah agent monitor` does, which is the asymmetry recorded in §_Implementation
 gap_ — so an exported-but-empty variable must not become a queue key nothing can
 ever open.
 
-Neither source naming a session is ordinary (`ah review` run from a shell by a
+No source naming a session is ordinary (`ah review` run from a shell by a
 person) and is **one `debug` line**, not an absence: the producer says that it
-registered no session of its own and that `AH_SESSION_ID` named none either. The
-absence was measured to cost a database query to explain, after a detached
-three-reviewer run passed its one-hour soft threshold and published no
+registered no session of its own and that neither variable named an enclosing
+one. The absence was measured to cost a database query to explain, after a
+detached three-reviewer run passed its one-hour soft threshold and published no
 `session.slow` at all while its own session row read `running`.
+
+#### A launched sub-session and its supervisor
+
+Source 1 exists because `AH_SESSION_ID` was being asked two different
+questions, and inside a launched sub-session the answers differ:
+
+- _which session am I?_ A recorded sub-session needs its own id. The launcher
+  generates one per launch and exports it, the recording directory and the
+  remote parent alias are keyed by it, and an ambient value deliberately loses
+  to it. `ah agent issue confirmed --session` defaults to it for exactly this
+  reason: the **confirming** session is the one that found the defect.
+- _which session is waiting on me?_ That is the recipient, and the launcher had
+  just overwritten the only place it was recorded. A reviewer's confirmation was
+  therefore keyed by the reviewer — addressed to a queue whose only possible
+  reader was the process that wrote it.
+
+So the displaced value is carried on under its own name. One variable per fact,
+rather than one variable with two meanings. This is a refinement of _which_
+variable names the enclosing session, not a change to the precedence: the
+enclosing session still outranks the run's own registration, and where nothing
+has displaced anything the two sources agree.
+
+**Naming the right session is only half of it.** The event also has to be
+appended to a database the recipient's reader has open, and two production
+paths take that away from a child as well: `ah review` points a reviewer's
+`AH_HOME` and `AH_DAEMON_DB_PATH` at the run's **own** `daemon.sqlite` so the
+run's recording daemon is private, and a direct launcher **scrubs** both
+variables before the third-party agent process starts, so an `ah` the agent
+runs cannot attach to the machine's control plane. Either one alone leaves a
+child resolving a file no supervisor monitor has ever opened, and an event
+nobody can read is the same silence as no event.
+
+So the recipient and its database travel **as a pair** —
+`AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` — exported
+together by whichever component displaces the child's inheritance, with the
+database resolved in that component, whose view of it is still the
+supervisor's. A child cannot resolve it: by the time it runs, the answer has
+been redirected or removed. The database override is honoured **only** when the
+supervising session is the source that named the recipient, so a run publishing
+to its own registration keeps its own ledger.
+
+**Where a chain of launches is concerned, the first exporter wins** and every
+launch below it forwards the pair unchanged, rather than re-deriving it from the
+`AH_SESSION_ID` it is about to replace. The reader this exists for is an agent
+with an `ah agent monitor` attached to its own queue; the id a launcher puts in
+`AH_SESSION_ID` is a recording id with no `sessions` row and no monitor, so
+re-deriving at each hop would point a grandchild at the one reader that cannot
+be reached instead of the one that can.
+
+Neither variable is ever set by a person, and a caller's claim about which
+session supervises it is not something the channel accepts from a command line —
+for the same reason `AH_TENANT_ID` has no flag.
 
 ## Consuming it from a coding agent
 

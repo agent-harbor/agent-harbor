@@ -13,14 +13,18 @@
 //!
 //!   * **whose queue.** The recipient is a *session*, never the work the
 //!     process spawns: the run id is the event's **subject**, carried in the
-//!     summary and in `follow_up`. Two sessions can be the recipient and
+//!     summary and in `follow_up`. Three sources can name the recipient and
 //!     [`resolve_recipient_session`] states the precedence between them, which
 //!     is this module's one interesting decision — see its documentation, and
 //!     `specs/Agent-Notification-Channel.md` § "Whose queue a producer
 //!     publishes to".
-//!   * **which database.** The same file `ah agent monitor` opens — the unified
-//!     daemon database. A producer writing anywhere else is a channel that is
-//!     silently empty.
+//!   * **which database.** The same file the recipient's `ah agent monitor`
+//!     opens. A producer writing anywhere else is a channel that is silently
+//!     empty — and "anywhere else" is not hypothetical: `ah review` gives each
+//!     reviewer a private `daemon.sqlite`, and a direct launcher scrubs
+//!     `AH_HOME` and `AH_DAEMON_DB_PATH` outright before the agent runs. So the
+//!     recipient and its database are resolved **as a pair**; see
+//!     [`ENV_SUPERVISOR_DAEMON_DB_PATH`].
 //!   * **the threshold**, resolved through the standard configuration chain.
 //!
 //! ## Publishing never fails the work — except where publishing *is* the work
@@ -48,7 +52,7 @@
 //! two-hour run's silence take a database query to explain
 //! (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
@@ -68,6 +72,43 @@ use tracing::{debug, warn};
 /// publishes to *that* session when this variable is unset; the precedence,
 /// and why it is this way round, is [`resolve_recipient_session`].
 pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
+
+/// Environment variable naming the **supervising session** whose
+/// [`ENV_SESSION_ID`] a launcher had to displace, and the first choice of
+/// recipient when it is set.
+///
+/// `AH_SESSION_ID` answers *which session am I*: a recorded sub-session needs
+/// its own recording id in it, and twelve launching commands plus
+/// `ah-lib/loops/spawn-parentage.ts` read it that way. The recipient of a
+/// notification is a different fact — *which session is waiting on me* — and
+/// while every process a session bootstrap launches directly has them equal, a
+/// launcher that gives its child a session of its own does not. One variable
+/// cannot carry both, so this is the second one
+/// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+///
+/// It is exported by the component that displaces the child's inheritance —
+/// `agent_launchers::recording_infrastructure_env_vars_for_session` and
+/// `review.rs`'s reviewer environment — through
+/// [`supervisor_channel_env_for_children`], and **never** by a person.
+pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
+
+/// Environment variable naming the daemon database that holds
+/// [`ENV_SUPERVISOR_SESSION_ID`]'s queue.
+///
+/// Naming the right session is not enough. `ah review` points a reviewer's
+/// `AH_HOME` and `AH_DAEMON_DB_PATH` at the **run's own** `daemon.sqlite` so the
+/// run's recording daemon is private, and a direct launcher's final agent
+/// process has those variables scrubbed outright
+/// (`agent::start::INTERNAL_ENV_VARS`) — so a child that resolves its database
+/// the ordinary way opens a file the supervisor's `ah agent monitor` has never
+/// heard of, and an event appended there is as silent as no event at all.
+///
+/// So the recipient and the database it lives in travel **as a pair**: both are
+/// exported together or neither is, and this one is honoured only when
+/// [`ENV_SUPERVISOR_SESSION_ID`] is the source that named the recipient.
+/// Honouring it on its own would redirect a run's own events into somebody
+/// else's ledger.
+pub const ENV_SUPERVISOR_DAEMON_DB_PATH: &str = "AH_SUPERVISOR_DAEMON_DB_PATH";
 
 /// Environment variable carrying the organization the session was bootstrapped
 /// for. There is deliberately no flag: a caller's claim about its own tenancy
@@ -120,30 +161,49 @@ impl ProgressChannel {
     /// misconfigured path look like a quiet channel. Its absence is a `debug`
     /// line, not an error — running `ah review` outside a session is ordinary.
     pub async fn attach(registered_session: Option<&str>) -> Option<Self> {
+        let supervisor = supervisor_channel_from_env();
         let recipient = recipient_or_log(
             registered_session,
             non_empty(std::env::var(ENV_SESSION_ID).ok()).as_deref(),
+            supervisor.as_ref().map(|channel| channel.session_id.as_str()),
         )?;
         let org_id = non_empty(std::env::var(ENV_TENANT_ID).ok())
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        let database = match ah_local_db::Database::default_daemon_path() {
-            Ok(path) => path,
-            Err(error) => {
-                warn!(
-                    component = "ah-cli",
-                    operation = "session_progress",
-                    "could not determine the daemon database path; publishing no \
-                     notifications: {error:#}"
-                );
-                return None;
+        // The recipient and the database are chosen together, which is the
+        // whole of the second half of the filed defect: a supervising session
+        // named in a database this process cannot see is the same silence as no
+        // recipient at all. The override applies **only** when the supervising
+        // session is what named the recipient — a run publishing to its own
+        // registration keeps its own ledger.
+        let supervisor_database = match recipient.source {
+            RecipientSource::SupervisingSession => {
+                supervisor.as_ref().and_then(|channel| channel.database.clone())
             }
+            RecipientSource::EnclosingSession | RecipientSource::OwnRegistration => None,
+        };
+        let database = match supervisor_database {
+            Some(path) => path,
+            None => match ah_local_db::Database::default_daemon_path() {
+                Ok(path) => path,
+                Err(error) => {
+                    warn!(
+                        component = "ah-cli",
+                        operation = "session_progress",
+                        "could not determine the daemon database path; publishing no \
+                         notifications: {error:#}"
+                    );
+                    return None;
+                }
+            },
         };
         if !database.exists() {
             debug!(
                 component = "ah-cli",
                 operation = "session_progress",
                 database = %database.display(),
-                "no session database on this machine; publishing no notifications"
+                recipient_session = %recipient.session_id,
+                recipient_source = recipient.source.as_str(),
+                "no session database at the resolved path; publishing no notifications"
             );
             return None;
         }
@@ -181,6 +241,7 @@ impl ProgressChannel {
             operation = "session_progress",
             recipient_session = %recipient.session_id,
             recipient_source = recipient.source.as_str(),
+            database = %database.display(),
             "publishing notifications to {}",
             recipient.source.describe_queue()
         );
@@ -297,9 +358,13 @@ impl ProgressChannel {
     }
 }
 
-/// Which of the two sources named the recipient.
+/// Which of the three sources named the recipient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecipientSource {
+    /// [`ENV_SUPERVISOR_SESSION_ID`]: the enclosing session a launcher
+    /// displaced, carried explicitly because the child's own
+    /// [`ENV_SESSION_ID`] now names the child.
+    SupervisingSession,
     /// [`ENV_SESSION_ID`]: the session this process was launched *inside*, set
     /// by whoever launched it.
     EnclosingSession,
@@ -313,6 +378,7 @@ impl RecipientSource {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::SupervisingSession => "supervising_session",
             Self::EnclosingSession => "enclosing_session",
             Self::OwnRegistration => "own_registration",
         }
@@ -322,10 +388,96 @@ impl RecipientSource {
     #[must_use]
     pub fn describe_queue(self) -> &'static str {
         match self {
+            Self::SupervisingSession => "the supervising session's queue",
             Self::EnclosingSession => "the enclosing session's queue",
             Self::OwnRegistration => "this run's own session queue",
         }
     }
+}
+
+/// The supervising session a launcher displaced, and the database its monitor
+/// reads — the pair carried by [`ENV_SUPERVISOR_SESSION_ID`] and
+/// [`ENV_SUPERVISOR_DAEMON_DB_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorChannel {
+    /// The session whose `ah agent monitor` is the reader.
+    pub session_id: String,
+    /// The daemon database holding that session's queue, when the exporter
+    /// carried one. `None` falls back to this machine's own daemon database,
+    /// which is the right answer whenever nothing redirected it.
+    pub database: Option<PathBuf>,
+}
+
+/// Read the supervisor channel this process was launched with, if any.
+///
+/// A blank session id counts as absent, for the same reason a blank
+/// [`ENV_SESSION_ID`] does: it would key a queue nothing can open.
+#[must_use]
+pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
+    let session_id = non_empty(std::env::var(ENV_SUPERVISOR_SESSION_ID).ok())?;
+    Some(SupervisorChannel {
+        session_id,
+        database: non_empty(std::env::var(ENV_SUPERVISOR_DAEMON_DB_PATH).ok()).map(PathBuf::from),
+    })
+}
+
+/// The supervisor-channel variables to export into a child whose own
+/// [`ENV_SESSION_ID`] or daemon database this process is about to replace.
+///
+/// Two production sites call this and nothing else should: the direct
+/// launcher's recorded re-exec
+/// (`agent_launchers::recording_infrastructure_env_vars_for_session`, which
+/// overwrites `AH_SESSION_ID` with a recording id of its own) and `ah review`'s
+/// reviewer environment (`review.rs`, which repoints `AH_HOME` and
+/// `AH_DAEMON_DB_PATH` at the run's private `daemon.sqlite`). Either break alone
+/// is enough to lose the supervisor, so each exports the pair.
+///
+/// ## An existing channel is forwarded, not re-derived — and why that way round
+///
+/// When this process already carries a supervisor channel, it is passed on
+/// verbatim rather than replaced by the ambient `AH_SESSION_ID`. The reader this
+/// variable exists for is an agent with an `ah agent monitor` attached to its
+/// own queue, and the id a launcher puts in `AH_SESSION_ID` is a **recording
+/// id**: `uuid::Uuid::new_v4()`, with no `sessions` row and no monitor. Pointing
+/// a grandchild at it would address the one reader that cannot be reached
+/// instead of the one that can, so the channel names the outermost session that
+/// is genuinely being supervised and every further launch forwards it.
+///
+/// The database is resolved **here**, in the process whose view of it is still
+/// the supervisor's, because by the time the child runs it has been redirected
+/// or scrubbed.
+#[must_use]
+pub fn supervisor_channel_env_for_children() -> Vec<(String, String)> {
+    if let Some(channel) = supervisor_channel_from_env() {
+        let mut env = vec![(ENV_SUPERVISOR_SESSION_ID.to_string(), channel.session_id)];
+        if let Some(database) = channel.database {
+            env.push((
+                ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
+                database.to_string_lossy().into_owned(),
+            ));
+        }
+        return env;
+    }
+    let Some(session_id) = non_empty(std::env::var(ENV_SESSION_ID).ok()) else {
+        // Nothing is supervising this process, so there is no channel to hand
+        // on. A child launched from here resolves its recipient the ordinary
+        // way, which since M5 is its own registration.
+        return Vec::new();
+    };
+    let mut env = vec![(ENV_SUPERVISOR_SESSION_ID.to_string(), session_id)];
+    match ah_local_db::Database::default_daemon_path() {
+        Ok(database) => env.push((
+            ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
+            database.to_string_lossy().into_owned(),
+        )),
+        Err(error) => warn!(
+            component = "ah-cli",
+            operation = "session_progress",
+            "could not resolve the supervising session's daemon database; a launched \
+             sub-session will fall back to its own: {error:#}"
+        ),
+    }
+    env
 }
 
 /// The queue every event is addressed to, and where its id came from.
@@ -341,13 +493,21 @@ pub struct Recipient {
 ///
 /// `registered_session` is the session this run registered for itself (`None`
 /// for a command that registers none, or whose registration failed);
-/// `enclosing_session` is [`ENV_SESSION_ID`] as read from the environment.
-/// Blank or whitespace-only values in either source are treated as absent, so
-/// an exported-but-empty variable cannot become a recipient nothing resolves.
+/// `enclosing_session` is [`ENV_SESSION_ID`] as read from the environment; and
+/// `supervising_session` is [`ENV_SUPERVISOR_SESSION_ID`], the enclosing
+/// session a launcher displaced. Blank or whitespace-only values in any source
+/// are treated as absent, so an exported-but-empty variable cannot become a
+/// recipient nothing resolves.
 ///
 /// ## The precedence, and why it is this way round
 ///
 /// **An enclosing session wins; the run's own registration is the fallback.**
+/// M6 refines *which* variable names the enclosing session without touching
+/// that order: an explicitly carried supervising session outranks
+/// [`ENV_SESSION_ID`], because when the two differ it is because a launcher
+/// overwrote `AH_SESSION_ID` with a recording id naming **this** process, and
+/// publishing to that is a child reporting to itself. The run's own
+/// registration remains last of the three.
 ///
 /// Both of these have to stay true at once, and they are different facts:
 ///
@@ -360,6 +520,15 @@ pub struct Recipient {
 ///     detached child's `session.finished` away from the supervisor that
 ///     launched it, because a detached child *does* hold a registration of its
 ///     own (`review_detach::DetachedChildSettlement`).
+///
+///     Which variable carries that agent's id depends on what the launch did to
+///     the environment: [`ENV_SESSION_ID`] for every process a session
+///     bootstrap starts directly, and [`ENV_SUPERVISOR_SESSION_ID`] once a
+///     launcher has given the child a recording id of its own. That is the
+///     whole of
+///     `issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`:
+///     a reviewer's confirmation was keyed by the reviewer, in a database
+///     nobody had open.
 ///   * *a run is its own session.* Since M8 of the notification campaign — and
 ///     for all twelve launching commands since M4 of this one — a run registers
 ///     a session row before it starts work. When nothing launched it inside a
@@ -378,10 +547,17 @@ pub struct Recipient {
 pub fn resolve_recipient_session(
     registered_session: Option<&str>,
     enclosing_session: Option<&str>,
+    supervising_session: Option<&str>,
 ) -> Option<Recipient> {
     let named = |value: Option<&str>| {
         value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
     };
+    if let Some(session_id) = named(supervising_session) {
+        return Some(Recipient {
+            session_id,
+            source: RecipientSource::SupervisingSession,
+        });
+    }
     if let Some(session_id) = named(enclosing_session) {
         return Some(Recipient {
             session_id,
@@ -405,15 +581,19 @@ pub fn resolve_recipient_session(
 fn recipient_or_log(
     registered_session: Option<&str>,
     enclosing_session: Option<&str>,
+    supervising_session: Option<&str>,
 ) -> Option<Recipient> {
-    let resolved = resolve_recipient_session(registered_session, enclosing_session);
+    let resolved =
+        resolve_recipient_session(registered_session, enclosing_session, supervising_session);
     if resolved.is_none() {
         debug!(
             component = "ah-cli",
             operation = "session_progress",
             environment_variable = ENV_SESSION_ID,
-            "publishing no notifications: this command registered no session of its own and \
-             AH_SESSION_ID names no enclosing session, so there is no queue to publish to"
+            supervisor_variable = ENV_SUPERVISOR_SESSION_ID,
+            "publishing no notifications: this command registered no session of its own, and \
+             neither AH_SUPERVISOR_SESSION_ID nor AH_SESSION_ID names an enclosing session, \
+             so there is no queue to publish to"
         );
     }
     resolved
@@ -631,7 +811,7 @@ mod tests {
         assert_eq!(outcome, "done");
     }
 
-    /// The recipient resolver over **both** sources, in all four combinations.
+    /// The recipient resolver over **all three** sources.
     ///
     /// The defect this pins is one line long: the recipient used to come from
     /// the environment and nothing else, so a run that had registered a session
@@ -643,21 +823,27 @@ mod tests {
     /// session still wins, because it is the reader that cannot poll and
     /// nothing carries an event up a parentage chain.
     ///
+    /// M6 adds the third source, and with it the only combination in which the
+    /// *order* of the first two changes: `AH_SUPERVISOR_SESSION_ID` outranks
+    /// `AH_SESSION_ID`. M5's four combinations are unchanged and are asserted
+    /// here with that source absent, which is what every process a session
+    /// bootstrap launches directly sees.
+    ///
     /// @tag notifications
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
     fn test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own() {
-        // 1. Neither source: nobody to tell.
+        // 1. No source: nobody to tell.
         assert_eq!(
-            resolve_recipient_session(None, None),
+            resolve_recipient_session(None, None, None),
             None,
             "with no registration and no enclosing session there is no resolvable queue",
         );
 
         // 2. The registration alone — the case that published nothing at all.
         assert_eq!(
-            resolve_recipient_session(Some("run-1"), None),
+            resolve_recipient_session(Some("run-1"), None, None),
             Some(Recipient {
                 session_id: "run-1".to_string(),
                 source: RecipientSource::OwnRegistration,
@@ -667,7 +853,7 @@ mod tests {
 
         // 3. The environment alone — a child of an agent that registers nothing.
         assert_eq!(
-            resolve_recipient_session(None, Some("ses_parent")),
+            resolve_recipient_session(None, Some("ses_parent"), None),
             Some(Recipient {
                 session_id: "ses_parent".to_string(),
                 source: RecipientSource::EnclosingSession,
@@ -677,7 +863,7 @@ mod tests {
         // 4. Both: the enclosing session wins. Asserted as the id AND the
         //    source, because "run-1" could be right by accident while the
         //    reasoning behind it was not.
-        let both = resolve_recipient_session(Some("run-1"), Some("ses_parent"))
+        let both = resolve_recipient_session(Some("run-1"), Some("ses_parent"), None)
             .expect("two named sources resolve to one of them");
         assert_eq!(
             both,
@@ -694,13 +880,54 @@ mod tests {
         // `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md`
         // is about. Blank in either position falls through to the other source.
         assert_eq!(
-            resolve_recipient_session(Some("run-1"), Some("   ")),
+            resolve_recipient_session(Some("run-1"), Some("   "), None),
             Some(Recipient {
                 session_id: "run-1".to_string(),
                 source: RecipientSource::OwnRegistration,
             }),
         );
-        assert_eq!(resolve_recipient_session(Some("  "), Some("")), None);
+        assert_eq!(resolve_recipient_session(Some("  "), Some(""), None), None);
+
+        // 5. M6: the launched sub-session's shape. `AH_SESSION_ID` names the
+        //    CHILD — a recording id the launcher generated — and the supervisor
+        //    is carried separately, so the supervisor is the recipient. This is
+        //    the combination the filed defect was: with the third source
+        //    ignored, the id below would be `rec-uuid`, which is the child
+        //    publishing to itself.
+        let launched =
+            resolve_recipient_session(Some("run-1"), Some("rec-uuid"), Some("ses_super"))
+                .expect("three named sources resolve to one of them");
+        assert_eq!(
+            launched,
+            Recipient {
+                session_id: "ses_super".to_string(),
+                source: RecipientSource::SupervisingSession,
+            },
+            "a launcher that overwrote AH_SESSION_ID with a recording id carried the \
+             supervisor separately, and the supervisor is the reader",
+        );
+
+        // 6. And it is a *refinement* of the first source, not a fourth
+        //    precedence rule: with no launcher in the way the two agree, and a
+        //    blank supervisor falls through to AH_SESSION_ID rather than
+        //    suppressing it.
+        assert_eq!(
+            resolve_recipient_session(Some("run-1"), Some("ses_parent"), Some("   ")),
+            Some(Recipient {
+                session_id: "ses_parent".to_string(),
+                source: RecipientSource::EnclosingSession,
+            }),
+            "a blank supervisor variable must not cost a child the recipient it had",
+        );
+        assert_eq!(
+            resolve_recipient_session(None, None, Some("ses_super")),
+            Some(Recipient {
+                session_id: "ses_super".to_string(),
+                source: RecipientSource::SupervisingSession,
+            }),
+            "a recorded agent process has neither a registration nor an AH_SESSION_ID \
+             naming anybody else, and the supervisor is the whole of its recipient",
+        );
     }
 
     /// Captures whatever a subscriber writes, so a test can assert on log lines.
@@ -743,7 +970,9 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_ansi(false)
             .finish();
-        tracing::subscriber::with_default(subscriber, || recipient_or_log(registered, enclosing))
+        tracing::subscriber::with_default(subscriber, || {
+            recipient_or_log(registered, enclosing, None)
+        })
     }
 
     /// A command with nothing to publish to says so, once, naming both sources.
@@ -799,9 +1028,272 @@ mod tests {
             "it names the environment variable that was not set: {complaint}",
         );
         assert!(
+            complaint.contains(ENV_SUPERVISOR_SESSION_ID),
+            "and the supervisor variable, which is the source a launched sub-session's \
+             recipient actually comes from: {complaint}",
+        );
+        assert!(
             complaint.contains("registered no session of its own"),
             "and the other source it looked at, so the reason is in the line rather than \
              inferred from its absence: {complaint}",
         );
+    }
+
+    /// Restore one variable on drop, so an environment-reading test does not
+    /// leak into the rest of the binary.
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            #[allow(unused_unsafe)]
+            {
+                std::env::set_var(key, value);
+            }
+            Self { key, old }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let old = std::env::var(key).ok();
+            #[allow(unused_unsafe)]
+            {
+                std::env::remove_var(key);
+            }
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            #[allow(unused_unsafe)]
+            {
+                match &self.old {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    /// An unpaired `AH_SUPERVISOR_DAEMON_DB_PATH` is ignored: the database
+    /// override travels with the recipient or not at all.
+    ///
+    /// [`ENV_SUPERVISOR_DAEMON_DB_PATH`]'s own documentation states the rule —
+    /// "honoured only when [`ENV_SUPERVISOR_SESSION_ID`] is the source that
+    /// named the recipient. Honouring it on its own would redirect a run's own
+    /// events into somebody else's ledger" — and nothing pinned it. Measured
+    /// with `attach` rewritten to read the variable directly, the whole of the
+    /// two notification binaries plus the five unit cells stayed green, so the
+    /// property was true and untested.
+    ///
+    /// Asserted through the `database = …` field on `attach`'s own debug line,
+    /// because that is the one place the chosen file is observable from outside
+    /// and it is the field a reader uses to diagnose a silent channel. The
+    /// premise is asserted first: the same fixture with the pair complete
+    /// *does* use the override, so this cannot pass by `attach` ignoring the
+    /// variable in every case.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn an_unpaired_supervisor_database_is_not_honoured() {
+        let own = tempfile::tempdir().expect("temp AH_HOME");
+        let other = tempfile::tempdir().expect("temp foreign ledger");
+        let own_database = own.path().join("daemon.sqlite");
+        let other_database = other.path().join("daemon.sqlite");
+        // Both files have to exist, or `attach` stops at the existence check
+        // and the cell would pass for the wrong reason.
+        for database in [&own_database, &other_database] {
+            ah_local_db::Database::open(
+                &format!("sqlite:{}", database.display()),
+                &Default::default(),
+            )
+            .await
+            .expect("migrate a fixture database");
+        }
+
+        let attach_capturing = |captured: &CapturedLog| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            async move {
+                let channel = ProgressChannel::attach(None).await;
+                drop(guard);
+                channel
+            }
+        };
+
+        let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
+        let _home = EnvGuard::set("AH_HOME", &own.path().to_string_lossy());
+        let _session = EnvGuard::set(ENV_SESSION_ID, "ses_parent");
+
+        // THE PREMISE: with the pair complete the override is what gets opened.
+        {
+            let _supervisor = EnvGuard::set(ENV_SUPERVISOR_SESSION_ID, "ses_super");
+            let _supervisor_db = EnvGuard::set(
+                ENV_SUPERVISOR_DAEMON_DB_PATH,
+                &other_database.to_string_lossy(),
+            );
+            let captured = CapturedLog::default();
+            let channel = attach_capturing(&captured).await;
+            let logged = captured.text();
+            assert!(
+                channel.is_some(),
+                "a complete pair resolves a channel: {logged}"
+            );
+            assert_eq!(
+                channel.as_ref().map(ProgressChannel::recipient_session),
+                Some("ses_super"),
+                "and the supervisor is the recipient: {logged}",
+            );
+            assert!(
+                logged.contains(&other_database.display().to_string()),
+                "the supervisor's database is the one opened: {logged}",
+            );
+        }
+
+        // THE CONCLUSION: the database alone names nobody, so it is not a
+        // channel and this run keeps its own ledger.
+        {
+            let _supervisor = EnvGuard::unset(ENV_SUPERVISOR_SESSION_ID);
+            let _supervisor_db = EnvGuard::set(
+                ENV_SUPERVISOR_DAEMON_DB_PATH,
+                &other_database.to_string_lossy(),
+            );
+            let captured = CapturedLog::default();
+            let channel = attach_capturing(&captured).await;
+            let logged = captured.text();
+            assert_eq!(
+                channel.as_ref().map(ProgressChannel::recipient_session),
+                Some("ses_parent"),
+                "with no supervising session the enclosing one is the recipient: {logged}",
+            );
+            assert!(
+                logged.contains(&own_database.display().to_string()),
+                "and this process's own database is what it publishes to: {logged}",
+            );
+            assert!(
+                !logged.contains(&other_database.display().to_string()),
+                "a database variable with no recipient beside it must not redirect a run's \
+                 own events into somebody else's ledger: {logged}",
+            );
+        }
+    }
+
+    /// The exporter carries the recipient **and** its database, derives them
+    /// from the ambient session the first time, and forwards them unchanged
+    /// afterwards.
+    ///
+    /// Three properties, and each one is a way the fix can be half-applied:
+    ///
+    ///   1. the pair travels together. A supervisor id with no database is the
+    ///      filed defect's second half left in place — the event is addressed
+    ///      correctly into a file the reader never opens.
+    ///   2. the database is resolved **in this process**, whose view of it is
+    ///      still the supervisor's. A child cannot do it: `ah review` has
+    ///      repointed `AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a
+    ///      direct launcher's agent has had it scrubbed.
+    ///   3. an existing channel is forwarded rather than re-derived from
+    ///      `AH_SESSION_ID`, because by the second launch that variable holds a
+    ///      recording id with no `sessions` row and no monitor.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_supervisor_channel_exporter_carries_the_pair_and_forwards_an_existing_one() {
+        let home = tempfile::tempdir().expect("temp AH_HOME");
+        let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
+        let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
+
+        // Nothing is supervising: no channel to hand on, so a child falls back
+        // to the recipient resolution it always had.
+        {
+            let _session = EnvGuard::unset(ENV_SESSION_ID);
+            let _supervisor = EnvGuard::unset(ENV_SUPERVISOR_SESSION_ID);
+            assert!(
+                supervisor_channel_env_for_children().is_empty(),
+                "a launch from a plain shell must not invent a supervisor",
+            );
+        }
+
+        // The first launch inside a session: the ambient session becomes the
+        // supervisor, WITH the database this process would have published to.
+        {
+            let _session = EnvGuard::set(ENV_SESSION_ID, "ses_super");
+            let _supervisor = EnvGuard::unset(ENV_SUPERVISOR_SESSION_ID);
+            let _supervisor_db = EnvGuard::unset(ENV_SUPERVISOR_DAEMON_DB_PATH);
+            let exported = supervisor_channel_env_for_children();
+            assert_eq!(
+                exported
+                    .iter()
+                    .find(|(key, _)| key == ENV_SUPERVISOR_SESSION_ID)
+                    .map(|(_, value)| value.as_str()),
+                Some("ses_super"),
+                "the session the launcher is about to displace is carried: {exported:?}",
+            );
+            assert_eq!(
+                exported
+                    .iter()
+                    .find(|(key, _)| key == ENV_SUPERVISOR_DAEMON_DB_PATH)
+                    .map(|(_, value)| std::path::PathBuf::from(value)),
+                Some(home.path().join("daemon.sqlite")),
+                "and the database that holds its queue, resolved here rather than in a child \
+                 whose AH_HOME has been replaced: {exported:?}",
+            );
+        }
+
+        // A second launch, inside a recorded child: `AH_SESSION_ID` is now a
+        // recording id, and the channel already names the reader. Forwarded
+        // verbatim, including a database that is not this process's own.
+        {
+            let _session = EnvGuard::set(ENV_SESSION_ID, "0f3b1f4e-recording-id");
+            let _supervisor = EnvGuard::set(ENV_SUPERVISOR_SESSION_ID, "ses_super");
+            let _supervisor_db =
+                EnvGuard::set(ENV_SUPERVISOR_DAEMON_DB_PATH, "/supervisor/daemon.sqlite");
+            let exported = supervisor_channel_env_for_children();
+            assert_eq!(
+                exported,
+                vec![
+                    (
+                        ENV_SUPERVISOR_SESSION_ID.to_string(),
+                        "ses_super".to_string()
+                    ),
+                    (
+                        ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
+                        "/supervisor/daemon.sqlite".to_string()
+                    ),
+                ],
+                "the outermost supervised session is the reader with a monitor; a recording \
+                 id has no sessions row, so re-deriving here would address nobody",
+            );
+        }
+
+        // And a blank supervisor is not a channel: it falls through to the
+        // ambient session rather than being handed on as a queue key nothing
+        // resolves.
+        {
+            let _session = EnvGuard::set(ENV_SESSION_ID, "ses_super");
+            let _supervisor = EnvGuard::set(ENV_SUPERVISOR_SESSION_ID, "   ");
+            let _supervisor_db = EnvGuard::unset(ENV_SUPERVISOR_DAEMON_DB_PATH);
+            let exported = supervisor_channel_env_for_children();
+            assert_eq!(
+                exported
+                    .iter()
+                    .find(|(key, _)| key == ENV_SUPERVISOR_SESSION_ID)
+                    .map(|(_, value)| value.as_str()),
+                Some("ses_super"),
+                "a blank variable must not shadow a real supervisor: {exported:?}",
+            );
+        }
     }
 }

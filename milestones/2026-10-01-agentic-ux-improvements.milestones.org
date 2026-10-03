@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M5 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is four fifths landed and its third deliverable is **un-ticked**: `issue.confirmed` exists, and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so there is no signature anywhere that turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. What does **not** work is the sentence the milestone is named after. A reviewer that `ah review` launched cannot reach its supervisor: the launcher gives a recorded child its *own* recording id in `AH_SESSION_ID` (an existing cell asserts the ambient value must lose to it) and points its `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite`, so a confirmation is appended to a queue keyed by itself inside a database no supervisor monitor has open -- two independent reasons, either sufficient, and the end-to-end cell passes only because it sets `AH_SESSION_ID` to the supervisor the way a bootstrap would. Filed as `issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`, because the fix changes what the launcher exports or how every producer resolves a recipient, which is M5's settled precedence. What works today is a confirmation published from a process that already inherits the supervising session's environment: the supervising agent, its child processes, `ah exec` loop scripts. Three other things the plan did not name are recorded in the milestone: the issue *filename* is agent-chosen, so it is validated as a name over `[A-Za-z0-9._-]` rather than trusted; the `:executive_summary:` deliverable contradicted a sentence of the spec outright, and the spec is amended with the reasoning -- but narrowed by the verification pass, because the gate is the *presence* of a property every milestones file carries, so it cannot tell a recorded finding from a moved percentage, and the per-file coalescing that answers the spam concern also means the second finding in one file is never pushed; and the producer's own blank-confirming-session gate was unpinned and now has a cell. Mutation-measured: removing `register_issue_confirmed_producer` from `ProgressChannel::attach` leaves 2779 of 2780 cells green, and each of the three `main.rs` dispatch arms is killed by that same one cell and nothing else. M6 remains the current milestone until its third deliverable has a path that works unaided.
+  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the leg that keeps the deliverable open: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrives and nothing is published -- measured as an A/B on one fixture, filed as `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`, and not fixable by widening that allowlist alone because static mode default-denies the write. The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 remains the current milestone until a sandboxed sub-session can reach its supervisor too.
   :last_updated: 2026-10-03
   :current_milestone: M6
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), and self-publication with it (M5).
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), and a confirmed defect now reaches the agent that launched the sub-session which found it, outside a sandbox (M6, third deliverable still open).
   :END:
 
 * Introduction
@@ -278,37 +278,50 @@
     pulled, which is the silence this arm was supposed to remove. The arm is
     kept because it is =severity: info= and bounded to one line per file, and
     because =issues/= is the artifact for a finding that must be delivered.
-  - *The mid-run path does not work in production, and that is why the third
-    deliverable is un-ticked.* =resolve_recipient_session= is reused unchanged,
-    so the recipient is =AH_SESSION_ID= when set — the spec's § "Whose queue a
-    producer publishes to" treats that variable as naming *the enclosing session
-    that is waiting*. Two things in the tree defeat that for a recorded child,
-    and the verification pass measured both:
+  - *The mid-run path did not work in production, and the limitation is now
+    closed for an unsandboxed launch and still open for a sandboxed one — kept
+    here because the diagnosis is reusable.* The recipient was
+    =AH_SESSION_ID= when set, and two things in the tree defeated that for a
+    recorded child, either alone sufficient:
     1. =agent_launchers::recording_infrastructure_env_vars_for_session= exports
-       it as the launched session's **own** recording id — the
+       that variable as the launched session's **own** recording id — the
        =uuid::Uuid::new_v4()= generated for that launch — and
        =recording_infrastructure_env_for_session_forwards_recorder_session_id=
-       asserts that the ambient (supervisor's) value must lose to it.
+       asserts the ambient (supervisor's) value must lose to it. Correctly: the
+       variable answers "which session am I". It had simply been made to answer
+       "which session is waiting on me" as well.
     2. =review.rs='s =review_recording_daemon_reviewer_env= sets =AH_HOME= and
-       =AH_DAEMON_DB_PATH= to the review run's own =daemon.sqlite=, both are in
-       the launcher's =PASSTHROUGH_KEYS=, and
-       =Database::default_daemon_path= honours =AH_DAEMON_DB_PATH= first. So
-       =ProgressChannel::attach= inside a reviewer opens a **different
-       database** from the one the supervisor's monitor is reading.
-    Either alone is sufficient: a reviewer's confirmation lands in a queue keyed
-    by itself, in a database nobody has open. The end-to-end cell sets
-    =AH_SESSION_ID= to the supervisor — the spec's semantics, and what a session
-    bootstrap that wanted the parent notified would do — so it proves the
-    mechanism and not the wiring. Filed as
-    =issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md=:
-    changing which id the launcher exports is a change to the recipient of
-    *every* producer, including the twelve launching commands'
-    =session.finished=, and is M5's settled precedence rather than this
-    milestone's to revisit. What works today is a confirmation published from a
-    process that inherits the supervising session's own environment — the
-    supervising agent, its child processes, =ah exec= loop scripts — where
-    =AH_SESSION_ID= and the daemon path are the supervisor's already.
-    =--session= names the confirming session separately for exactly this reason.
+       =AH_DAEMON_DB_PATH= to the review run's own =daemon.sqlite=, and
+       =agent::start::INTERNAL_ENV_VARS= *scrubs* both before the third-party
+       agent starts, so a child resolving =Database::default_daemon_path= opens
+       a **different database** from the one the supervisor's monitor reads —
+       or none at all.
+    The fix gives each fact its own name and exports the two **as a pair**
+    (=AH_SUPERVISOR_SESSION_ID= and =AH_SUPERVISOR_DAEMON_DB_PATH=, via
+    =session_progress::supervisor_channel_env_for_children=), because a child
+    that writes to its own ledger cannot reach the supervisor's queue by
+    renaming a variable alone. =--session= still names the confirming session
+    separately, and inside a sub-session that is now exactly right: the
+    reviewer's recording id is who found the defect, and the supervisor is who
+    has to know.
+
+    **A third displacing component, found by the fix's own verification pass and
+    still unanswered.** The Linux local sandbox builds the untrusted agent's
+    environment from a **closed allowlist**
+    (=agent::start::SANDBOX_RUNTIME_PARENT_ENV_VARS=) that neither new variable
+    is on, and =ah claude=, =ah codex= and =ah review= all sandbox by default —
+    so in the default configuration the pair never reaches the child and nothing
+    is published. Filed as
+    =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=,
+    and it is what keeps the third deliverable un-ticked.
+
+    **What this cost, as a general lesson:** an end-to-end cell that supplies
+    the very coordinate production has to produce proves the mechanism and not
+    the wiring. The original cell exported =AH_SESSION_ID= for the publishing
+    command itself and stayed green for the whole life of the defect. The two
+    cells that replaced it have the same shape one level down: both pass
+    =--no-sandbox=, so both prove the wiring in a configuration that is not the
+    default one.
   - *=ah agent issue confirmed= inherits the producer/consumer asymmetry.*
     =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md=
     stays open and M6 adds a third producer behind the same rule: =attach=
@@ -327,14 +340,25 @@
     confirm something", which is where an agent actually reads it, plus the spec
     section. Adding the group to =specs/CLI/= is a documentation task of its own
     and would be the prerequisite for a parity row.
-  - *No cell drives a confirmation out of a real fan-out's reviewer.* The
-    end-to-end entry runs the real =ah agent issue confirmed= and the real
-    =ah agent monitor= against real session rows, but the confirming session is
-    a row the test wrote rather than a reviewer =ah review= launched — the same
-    boundary =review_detached_launch='s own module documentation already
-    records, and for the same reason: reaching a reviewer needs a mocked agent.
-    What that leaves unpinned is whether a reviewer's *environment* lets it
-    reach its supervisor, which is the limitation two entries above.
+  - *A cell now drives a confirmation out of a real fan-out's reviewer, and the
+    boundary it crossed is worth recording.*
+    =review_detached_launch='s module documentation says no cell there reaches a
+    run's reviewers, "because reaching a reviewer needs a mocked agent" — and
+    that turned out to be the whole cost: a shell script behind the production
+    =AH_CLAUDE_BINARY= override, and a complete =ah review changes= fan-out runs
+    in about seventeen seconds with no LLM, no credentials and no network. Only
+    the agent binary is stood in for; the launcher, the recorder, the home
+    isolation, the private recording daemon, the report gate, the session
+    registration and the reader are real.
+    =crates/ah-cli/tests/launched_sub_session_notifications.rs= holds both cells.
+    What remains unpinned is named in M6's deliverable: the *forwarding* branch
+    of the exporter (a launch inside an already-supervised sub-session) has a
+    unit cell only, because a reviewer process's own environment still carries
+    the pair from the coordinator, so the recorded child inherits it even when
+    the launcher drops it. And both cells pass =--no-sandbox=, which is how the
+    sandbox's environment allowlist stayed invisible to them: a cell that is
+    end-to-end through the production chain is still only end-to-end through the
+    configuration it chose, and =--no-sandbox= is not the default one.
 
 * Milestones
 
@@ -1140,7 +1164,23 @@
       and the monitor cannot resolve, which is the separate open issue below
       and not fixable from this side.) A blank value in either source counts as
       absent, so an exported-but-empty variable cannot become a queue key
-      nothing resolves
+      nothing resolves.
+
+      **Refined by M6, in one respect, and the order is not it.** An enclosing
+      session still wins over the run's own registration. What M6 changed is
+      *which variable names the enclosing session*: =AH_SESSION_ID= also answers
+      "which session am I", and a launcher overwrites it with the launched
+      session's own recording id — so inside a launched sub-session the two
+      questions have different answers and reading the recipient out of that
+      variable made a reviewer publish to itself
+      (=issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md=).
+      The displaced value is now carried as =AH_SUPERVISOR_SESSION_ID= and is the
+      first of three sources, with =AH_SESSION_ID= second and the registration
+      still last. Where nothing has displaced anything the first source is absent
+      and this deliverable's behaviour is unchanged, which is what the four
+      combinations in
+      =test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own=
+      assert with the new source passed as =None=
     - [X] A command that cannot resolve a recipient logs the reason at debug
       level rather than leaving an absence: =recipient_or_log= emits one line
       naming *both* sources it looked at ("registered no session of its own",
@@ -1290,28 +1330,107 @@
       campaign measured two of five advertised coordinates being wrong in a real
       review session.
 
-      **Un-ticked by M6's verification pass, because the three commands work and
-      the sentence they are supposed to deliver does not.** The mechanism is
-      built and pinned end to end — but only when something sets =AH_SESSION_ID=
-      to the *supervisor*, which in production nothing does for a launched
-      sub-session. The launcher gives a recorded child its **own** recording id
-      in that variable, deliberately
-      (=recording_infrastructure_env_for_session_forwards_recorder_session_id=
-      asserts the ambient value must lose), and =ah review= additionally points
-      its reviewers' =AH_HOME= and =AH_DAEMON_DB_PATH= at the run's **own**
-      =daemon.sqlite=, which =Database::default_daemon_path= honours first. So a
-      reviewer's confirmation is appended to a queue keyed by itself inside a
-      database no supervisor monitor has open: two independent reasons, either
-      sufficient. The e2e cell passes because it sets the variable the way a
-      bootstrap *would*; nothing in the tree does. Filed as
-      =issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md=,
-      because the fix is a change to what the launcher exports or to how every
-      producer resolves a recipient, which is M5's settled precedence rather than
-      this deliverable's to revisit. What *does* work today is a confirmation
-      published from a process that inherits the supervising session's own
-      environment — the supervising agent itself, its child processes, and
-      =ah exec= loop scripts, all of which see the supervisor's =AH_SESSION_ID=
-      and the default daemon database
+      **Un-ticked by M6's verification pass and re-ticked by the fix that
+      followed it, which is recorded here because the diagnosis was the valuable
+      part.** As first landed the mechanism worked only when something set
+      =AH_SESSION_ID= to the *supervisor*, and for a launched sub-session nothing
+      in production did. Two independent reasons, either sufficient:
+
+      1. **The id named the child.**
+         =recording_infrastructure_env_vars_for_session= exports the launched
+         session's own =Uuid::new_v4()= recording id, deliberately — a session
+         needs to know which session it is, the recording directory and the
+         remote parent alias are keyed by it, and
+         =recording_infrastructure_env_for_session_forwards_recorder_session_id=
+         asserts the ambient value must lose. The bug was never that overwrite;
+         it was that =AH_SESSION_ID= had been made to carry a *second* fact as
+         well — "the session waiting on me" — and the overwrite destroyed it.
+      2. **The database named the run.** =ah review= points a reviewer's
+         =AH_HOME= and =AH_DAEMON_DB_PATH= at the run's **own** =daemon.sqlite=
+         (so the run's recording daemon is private), which
+         =Database::default_daemon_path= honours first; and a direct launcher
+         *scrubs* both before the third-party agent starts
+         (=agent::start::INTERNAL_ENV_VARS=, so an =ah= the agent runs cannot
+         attach to the machine's control plane). Measured, not inferred: the
+         stand-in agent in the new e2e cells dumps its own environment and both
+         variables read =<unset>=. So even with the right recipient the event
+         went to a file no supervisor monitor has open.
+
+      **The fix is one variable per fact, carried as a pair.** The displaced
+      session travels on as =AH_SUPERVISOR_SESSION_ID= and the database holding
+      its queue as =AH_SUPERVISOR_DAEMON_DB_PATH=, exported together by
+      =session_progress::supervisor_channel_env_for_children= from the two
+      components that break a child's inheritance — the launcher's recorded
+      re-exec and =ah review='s reviewer environment — and the database is
+      resolved *there*, because by the time the child runs the answer has been
+      redirected or removed. =resolve_recipient_session= prefers the supervising
+      session over =AH_SESSION_ID=, and =attach= takes the database override
+      **only** when that source named the recipient, so a run publishing to its
+      own registration keeps its own ledger. In a chain of launches the first
+      exporter wins and every launch below forwards the pair, because a
+      recording id has no =sessions= row and no monitor: re-deriving at each hop
+      would point a grandchild at the one reader that cannot be reached.
+
+      **M5's precedence is refined, not reversed**, and M5's deliverable records
+      the refinement: an enclosing session still wins over the run's own
+      registration, and what changed is *which variable names the enclosing
+      session* once a launcher has displaced it. Where nothing has displaced
+      anything the two agree, and
+      =test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own=
+      asserts M5's four combinations unchanged with the new source absent before
+      asserting the two new ones.
+
+      Three things the verification pass measured and the deliverable did not
+      predict. The producer's "nothing was published" line **asserted a cause it
+      had not established** — it blamed the recipient when =attach= also answers
+      =None= for a database it cannot open, which is precisely the half that was
+      failing, so the two =ah agent issue= messages now name both requirements
+      and point at the log line that says which was missing. =ah --config <path>
+      claude …= cannot be recorded at all: =build_no_record_command_from_args=
+      rebuilds the re-exec's argv and inserts =--no-record= at position 1 on the
+      assumption that position holds the subcommand, so a =--config= in front of
+      it has the flag separated from its value and the re-exec dies with
+      =unexpected argument '--no-record' found= before any agent starts —
+      measured, including that making =--config= =global = true= does *not* fix
+      it on its own — the direct-launcher cell therefore
+      isolates configuration through =HOME=/=AH_HOME= and says so where a reader
+      will look. And the forwarding branch's *database* half is pinned by the
+      unit cell only: in a review the reviewer process's own environment still
+      carries the pair from the coordinator, so the recorded child inherits it
+      even when the launcher drops it — stated as a measurement rather than
+      claimed as coverage
+
+      **Un-ticked again by the verification pass of that fix, for a third
+      component nobody had counted.** The fix handles the two that displace a
+      child's inheritance — the recorded re-exec and =ah review='s reviewer
+      environment — and there is a third: on Linux the local sandbox builds the
+      untrusted agent's environment from a **closed allowlist**
+      (=agent::start::SANDBOX_RUNTIME_PARENT_ENV_VARS= via
+      =build_sandbox_process_environment=), and neither
+      =AH_SUPERVISOR_SESSION_ID= nor =AH_SUPERVISOR_DAEMON_DB_PATH= is on it, so
+      both are dropped. =AH_SESSION_ID= survives only because the Linux arm
+      re-adds it explicitly afterwards; nothing re-adds the pair. Since
+      =ah claude=, =ah codex= and =ah review= all **sandbox by default** — the
+      start command's own diagnostic says so, and =ReviewCommon::no_sandbox= is
+      a plain flag defaulting to =false= — the default configuration is in
+      exactly the pre-fix state. Measured as an A/B on one fixture: with
+      =--no-sandbox= the agent's own environment dump carries
+      =AH_SUPERVISOR_SESSION_ID=ses_super= and the supervisor's database path
+      and the confirmation publishes (=published to session ses_super as event
+      1=); without it both read =<unset>= and =ah agent issue confirmed= prints
+      the fix's own "no notification queue was reachable" line while the
+      supervisor's =agent_session_events= stays empty. Filed as
+      =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=.
+      Both e2e cells here pass =--no-sandbox=, which is why they do not see it,
+      and the fix for it is a design choice rather than a line: allowlisting the
+      pair is enough in the **dynamic** posture (which
+      =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4.1 specifies as
+      keeping the host view writable, so naming the database adds no access —
+      measured by writing to it from inside the sandbox), but not in **static**
+      mode, where the write is default-denied; a socket, the way
+      =AH_NOTIFICATION_SOCKET= and =AH_TASK_MANAGER_SOCKET= already cross that
+      boundary, would also narrow the capability from "read/write the
+      supervisor's ledger" to "append one event"
     - [X] =:executive_summary:= changes in =milestones/*.org= are surfaced the same
       way, since that is the other place a confirmed finding is already written down:
       a milestones file carrying a non-empty =:executive_summary:= is a third
@@ -1469,6 +1588,55 @@
       description: The confirming session is the flag, else AH_SESSION_ID, with a blank value in either source counting as absent and neither being a refusal. Fails if an event can point at an empty session, or if a blank variable becomes the answer
       status: passing
       file: crates/ah-cli/src/agent/issue.rs
+
+    Added by the fix for the third deliverable. The seven entries above and the
+    eight beside them all passed throughout the life of the defect, because
+    every one of them either drives the publisher in-process or exports
+    =AH_SESSION_ID= for the publishing command itself. **What was missing was a
+    layer that lets production choose the recipient**, so the two cells below set
+    nothing: =AH_SESSION_ID= is exported for the top-level command only, the way
+    a session bootstrap does it, and the stand-in agent dumps the environment it
+    was actually given so the premise is read rather than assumed.
+
+    Mutation-measured against the fifteen cells of the two notification binaries
+    plus the five named unit cells, one production site at a time:
+
+    | site set to a no-op                                              | fails                                              |
+    |------------------------------------------------------------------+----------------------------------------------------|
+    | =recording_infrastructure_env_vars_for_session= stops exporting   | the launcher cell + the launcher unit cell         |
+    | =review_recording_daemon_reviewer_env= stops exporting            | the reviewer cell, and **nothing else**            |
+    | =attach= ignores the supervisor's database                        | both e2e cells                                     |
+    | =resolve_recipient_session= ignores the supervising source        | both e2e cells + the resolver unit cell            |
+    | the exporter drops the database when it *derives* the pair        | both e2e cells + two unit cells                    |
+    | the exporter drops the database when it *forwards* the pair       | the exporter unit cell only — see the deliverable  |
+    | =attach= honours an *unpaired* database variable                  | the unpaired-database unit cell only              |
+
+    Neither e2e cell kills the other's launcher site, which is why there are two.
+    The last row was measured by the fix's verification pass: the rule that the
+    database override travels with the recipient or not at all was true and
+    **untested** — with =attach= reading the variable directly, all fifteen cells
+    of the two notification binaries and the five named unit cells stayed green —
+    so it now has a cell of its own.
+
+    - test_name: a_launched_sub_session_reaches_the_supervisor_that_launched_it
+      description: A real `ah claude --non-interactive` launch, inside a supervising session, whose stand-in agent runs the real `ah agent issue confirmed` with no --session and no AH_SESSION_ID of the supervisor's; the real `ah agent monitor` then reads the one issue.confirmed off the supervisor's queue. The premise is asserted first, out of the agent's own environment dump -- AH_SESSION_ID is set and is NOT the supervisor's, and AH_HOME and AH_DAEMON_DB_PATH are absent -- so the delivery can only have used coordinates production supplied. Fails if the launcher stops carrying either half of the pair
+      status: passing
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database
+      description: A real `ah review changes` fan-out whose reviewer confirms an issue mid-run, asserted in both directions: one issue.confirmed in the supervisor's monitor stream, and none in the run's own private daemon.sqlite, whose existence is asserted first so the second database is a fact of the run and not of the fixture. Fails if the reviewer environment stops carrying the pair -- the right recipient named in a ledger no supervisor monitor has open is the same silence, and is what the filed defect satisfied
+      status: passing
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: the_supervisor_channel_exporter_carries_the_pair_and_forwards_an_existing_one
+      description: The exporter derives the pair from the ambient session the first time, resolving the database in the process whose view of it is still the supervisor's, forwards an existing pair verbatim rather than re-deriving it from an AH_SESSION_ID that now holds a recording id, and treats a blank supervisor variable as absent. Fails if a supervisor id travels without its database, which is the half a renamed variable alone would leave broken
+      status: passing
+      file: crates/ah-cli/src/session_progress.rs
+
+    - test_name: an_unpaired_supervisor_database_is_not_honoured
+      description: AH_SUPERVISOR_DAEMON_DB_PATH with no AH_SUPERVISOR_SESSION_ID beside it must not redirect a run's own events into another ledger. Asserted through the `database` field on attach's own debug line, with the premise first -- the same fixture with the pair complete does open the override -- so it cannot pass by attach ignoring the variable always. Added by the fix's verification pass, which measured the property as true and untested
+      status: passing
+      file: crates/ah-cli/src/session_progress.rs
 
 ** M7: A run tells the truth about its own outcome, including its retries
    :PROPERTIES:

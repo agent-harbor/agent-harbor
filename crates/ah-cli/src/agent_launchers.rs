@@ -477,9 +477,32 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
         .collect()
 }
 
+/// The recording infrastructure a recorded child inherits, plus the two
+/// session facts it needs — which are **not** the same fact.
+///
+/// `AH_SESSION_ID` is set to `session_id`, the recorder-owned id of the session
+/// being launched: that is what the child *is*, it is what the recording
+/// directory and the remote parent alias are keyed by, and an ambient value
+/// deliberately loses to it
+/// (`recording_infrastructure_env_for_session_forwards_recorder_session_id`).
+///
+/// That overwrite is also what used to lose the child its supervisor. The
+/// notification channel's recipient is the session **waiting on** this launch,
+/// which until M6 was read out of the same variable — so a recorded
+/// sub-session's confirmation was addressed to itself
+/// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+/// So the value being displaced is carried on under its own name, together with
+/// the database that holds its queue, by
+/// [`crate::session_progress::supervisor_channel_env_for_children`]: one
+/// variable per fact instead of one variable with two meanings.
 fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String> {
     let mut env_vars = recording_infrastructure_env_vars();
     env_vars.push(format!("AH_SESSION_ID={session_id}"));
+    env_vars.extend(
+        crate::session_progress::supervisor_channel_env_for_children()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
     env_vars
 }
 
@@ -2631,6 +2654,26 @@ mod tests {
         );
     }
 
+    /// The recorded child is told **both** session facts, under one name each.
+    ///
+    /// The two assertions about `AH_SESSION_ID` are unchanged and still pin the
+    /// recorder-owned id winning: a session genuinely needs to know which
+    /// session it *is*, the recording directory and the remote parent alias are
+    /// keyed by it, and an ambient value must not displace it.
+    ///
+    /// What is added is the fact that overwrite used to destroy. The
+    /// notification channel's recipient is the session **waiting on** this
+    /// launch, and reading it out of the same variable made a recorded
+    /// sub-session publish to itself, in a database nobody had open
+    /// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+    /// So the displaced value is asserted to survive under
+    /// `AH_SUPERVISOR_SESSION_ID`, with the database that holds its queue
+    /// beside it — "not lost" and "not the session id" are different claims and
+    /// both are made here.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_env_for_session_forwards_recorder_session_id() {
@@ -2638,7 +2681,12 @@ mod tests {
             "recording-infrastructure-session-id",
             "verifies recorded children inherit the recorder-owned session id used as a remote parent alias\n",
         );
+        let home = tempfile::tempdir().expect("temp AH_HOME");
         let _stale = EnvGuard::set("AH_SESSION_ID", "stale-parent-session");
+        let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _supervisor_db = EnvGuard::unset("AH_SUPERVISOR_DAEMON_DB_PATH");
+        let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
+        let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
 
         let env_vars = recording_infrastructure_env_vars_for_session("review-recording-session");
 
@@ -2650,6 +2698,21 @@ mod tests {
         assert!(
             !env_vars.iter().any(|value| value == "AH_SESSION_ID=stale-parent-session"),
             "ambient AH_SESSION_ID must not override the recorder-owned session id; {}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
+            "the session the recorder-owned id displaced is the notification recipient, so it \
+             must survive under its own name rather than being dropped; {}\n{env_vars:#?}",
+            log_failure_hint(&log)
+        );
+        assert!(
+            env_vars.contains(&format!(
+                "AH_SUPERVISOR_DAEMON_DB_PATH={}",
+                home.path().join("daemon.sqlite").display()
+            )),
+            "and the database holding that session's queue travels with it — naming the right \
+             session in a file the reader never opens is the same silence; {}\n{env_vars:#?}",
             log_failure_hint(&log)
         );
     }

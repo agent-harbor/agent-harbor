@@ -1,10 +1,10 @@
 # `the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id` decides two races by timing, and loses one of them about once in ten runs
 
-|             |                                                                                                                                                      |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                                                                 |
-| Recorded    | 2026-10-02                                                                                                                                           |
-| Observed in | agent-harbor @ 0e85a193d7                                                                                                                            |
+|             |                                                                                                                                                                                  |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                                                                                                             |
+| Recorded    | 2026-10-02                                                                                                                                                                       |
+| Observed in | agent-harbor @ 0e85a193d7                                                                                                                                                        |
 | Area        | `crates/ah-cli/tests/review_detached_launch.rs` (`E2eFixture::wait_for_finished_report`, `install_slow_git_shim`); `crates/ah-cli/src/review_detach.rs` (`DETACHED_CHILD_GRACE`) |
 
 ## Observed
@@ -18,10 +18,10 @@ $ AH_TEST_MIN_FREE_DISK_GB=none ./scripts/run-test-suite.sh cargo nextest run \
     -E 'test(the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id)'
 ```
 
-| tree                                        | runs | failures |
-| ------------------------------------------- | ---: | -------: |
-| `0e85a193d7` + the M3 working tree          |   21 |        3 |
-| the same tree with M3's one `review.rs` move reverted | 25 |    1 |
+| tree                                                  | runs | failures |
+| ----------------------------------------------------- | ---: | -------: |
+| `0e85a193d7` + the M3 working tree                    |   21 |        3 |
+| the same tree with M3's one `review.rs` move reverted |   25 |        1 |
 
 4 failures in 46 isolated runs, **every one of them at the same assertion**,
 and the rate is indistinguishable between the two shapes — so this is not
@@ -71,7 +71,7 @@ test and the child's own shutdown order:
 Between (2) and (3) the test can read a log that does not yet contain the
 diagnosis. Nothing orders them: the report is the test's only gate, and the
 report is written before the thing the next assertion reads. Waiting for the
-*report* and then asserting on the *log* needs a second gate — the child's
+_report_ and then asserting on the _log_ needs a second gate — the child's
 exit, which the fixture does not wait for — or the assertion has to retry.
 
 The failure message points at the product ("a detached setup failure is
@@ -159,7 +159,7 @@ same fix touches both and because three cases in this file share the margin.
 2. `crates/ah-cli/src/review_session.rs`, `DETACHED_CHILD_GRACE` — the 250 ms
    the sleep is racing.
 3. `crates/ah-cli/src/review.rs`, `ReviewInvocation::run` — the shutdown order
-   that makes the *fired* race possible: `finish_unreported_run` writes the
+   that makes the _fired_ race possible: `finish_unreported_run` writes the
    terminal report, and the child's stderr reaches `detached-run.log` only
    after `run` returns.
 4. The 46 isolated runs tabulated under "Observed": 4 failures, all at
@@ -172,8 +172,45 @@ same fix touches both and because three cases in this file share the margin.
 
 Two other cases in the same file install the same shim and depend on the same
 margin in the opposite direction — `--no-detach` and the
-outside-an-agent-shell case both rely on the child *not* having finished — so a
+outside-an-agent-shell case both rely on the child _not_ having finished — so a
 fix should consider all three rather than only the one that was seen red.
+
+### A second assertion in the same file has the same shape
+
+Measured 2026-10-03, during M6's fix for the launched-sub-session recipient:
+`a_detached_run_outside_any_session_publishes_to_its_own_queue` fails at
+`crates/ah-cli/tests/review_detached_launch.rs:565`:
+
+```
+assertion `left == right` failed: the run must have registered a session row of
+its own, or there is no fallback recipient for this cell to be about
+  left: "running"
+ right: "failed"
+```
+
+Same cause, different artifact. `publish_terminal_state`
+(`crates/ah-cli/src/review_detach.rs`) writes the run's **report** first, then
+attaches a producer and publishes, and only then calls
+`sessions.finish_run(...)` — which is what moves the session row off `running`.
+`wait_for_finished_report()` gates on the report, so the row is read inside that
+window, and whether it has been written yet is a margin.
+
+Measured at `f33299a420` with six isolated runs each, to establish it is not the
+M6 change:
+
+| tree                                 | runs | failures |
+| ------------------------------------ | ---: | -------: |
+| `f33299a420`                         |    6 |        1 |
+| `f33299a420` + M6's fix working tree |    6 |        2 |
+
+Indistinguishable at that sample size, and the ordering it races against is
+unchanged by that work. It is more likely to be seen when the cell runs
+**isolated**, because an idle host makes the child fast relative to the test's
+250 ms poll; running the whole `review_detached_launch` binary passed 10/10
+twice on the same tree.
+
+The same fix shape applies: gate on the child process having exited, not on its
+report, since the report is written before either the diagnosis or the row.
 
 ## Suggested direction (optional)
 
