@@ -3,9 +3,10 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-10-03
-  :revision: 6
-  :current_milestone: M5 completed 2026-10-03 — a drive-letter alias defined inside the sandbox (subst, DefineDosDevice, a drive-letter NtCreateSymbolicLinkObject) is a session-owned entry in the private device map, held by the launcher's alias broker until it is removed or the session ends; paths through it are classified by where it leads; with the § 5.8 safety net off it is refused (§ 2.1).
-  :next_steps: M6 — retire the interim note and gate regressions.
+  :revision: 7
+  :status: completed
+  :current_milestone: M6 completed 2026-10-03; the initiative is complete — links (workspace, carve-out, both transports) and drive-letter aliases are virtualized, not refused; the spec (§ 1.2, § 5.11) describes the shipped behaviour, and the full Windows AgentHarborFS e2e file passes on both transports.
+  :next_steps: Two defects found during M5 remain open and are tracked as issues, outside this initiative — issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md (a session whose carve-out or blacklist root is on another drive than the workspace cannot start its first process, STATUS_DLL_NOT_FOUND; it also keeps a cross-drive alias chain covered by unit tests only) and issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md (QueryDosDevice of a § 5.8-redirected drive names the branch directory inside the sandbox).
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -452,7 +453,8 @@
 
 ** M6: Retire the interim note and gate regressions
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-10-03
    :END:
 
 *** Deliverables
@@ -462,6 +464,38 @@
 
 *** Verification
     - The full Windows AgentHarborFS e2e file passes on both transports.
+
+*** Notes — outcome (2026-10-03, =agents= @ =7382dd871=)
+    *Spec.* =Local-Sandboxing-on-Windows.md= now describes the shipped
+    behaviour only. § 1.2 keeps its list of the refusals that legitimately
+    remain (foreign-architecture children, broker-started processes, an alias
+    with the § 5.8 safety net off) and no longer carries the paragraph about
+    operations still refused where it calls for virtualization. § 5.11's
+    interim / history note is gone; "A second drive letter aliasing the
+    workspace volume" and "Mount points / directory junctions / directory
+    symlinks onto the workspace volume" describe creation as virtualized (a
+    session-owned alias, a link created on the host) with resolution at
+    classification, and list only the refusals the code still makes; the
+    carve-out and WinFsp subsections no longer describe the pre-M4 adapter as
+    current. Found by searching the spec, =specs/AgentHarborFS/*=, the research
+    log, =issues/= and the milestone files for the old refusals (=refus*=,
+    =interim=, =refuse-on-create=, =reparse_creation_escapes=, =subst=,
+    =DefineDosDevice=, =junction=, =ERROR_INVALID_FUNCTION=); outside this
+    file and § 1.2 / § 5.11, nothing described them as current. The research
+    log's 2026-09-30 entry is history and stays, with a "superseded" note on
+    its refuse bullets and its two forward-looking caveats; a 2026-10-03 entry
+    records M6.
+
+    *Regression gate*, on =origin/agents= @ =7382dd871= (debug build):
+    - =crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs=: *64/64
+      passed*, none ignored, and no test took its =[skip]= early return — the
+      interpose transport (§ 5.8 map on and off) and the WinFsp transport.
+    - Unit suites (=just test-rust-package-focused=): =agentharborfs-proto=
+      32/32, =agentharborfs-core= 277/277, =agentharborfs-daemon= 25/25,
+      =agentharborfs-interpose-shim= 275/275, =agentharborfs-winfsp-host=
+      76/76, =ah-sandbox-windows= 106/106, =ah-win-device-map= 16/16.
+    Nothing failed, so no issue was filed. The two defects M5 filed stay open
+    (Document properties).
 
 * Related work (tracked elsewhere)
   - Foreign-architecture children are refused (§ 5.8 architecture gate)

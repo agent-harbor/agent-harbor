@@ -4227,6 +4227,13 @@ spelling (which was simply readable). But it is reachable, so it is closed.
 
 #### 2. The fix — refuse to create, resolve if it exists
 
+> **Superseded (2026-10-03).** The two _refuse_ bullets below no longer
+> describe the sandbox: Windows-Sandbox-Transparency M3 and M5 replaced them
+> with virtualization (§ 1.2) — a link in a carve-out is created on the host
+> and resolved by the classifier, and a drive-letter alias is a session-owned
+> entry in the private device map. The _resolve_ bullets stand. See the
+> 2026-10-03 entries below.
+
 Real developer tooling never creates a boundary-crossing alias: MSYS2/Cygwin,
 gcc/MinGW, git and cargo build with ordinary files, directories and (rarely)
 in-tree symlinks; none run `subst`, call `DefineDosDevice`, create
@@ -4364,13 +4371,16 @@ subsections.
   in-sandbox alias _creation_ is refused, so the device map is stable for the
   process lifetime after start; a host-placed alias present at start is stable
   too. If a future change allowed in-sandbox alias creation, the cache would
-  need to drop the negative entries.
+  need to drop the negative entries. (It did: M5, 2026-10-03, made every
+  cached answer valid for one generation of the session's alias broker.)
 - The reparse defence in the daemon / adapter calls `std::fs::canonicalize`,
   which follows every reparse point and resolves case. It is confined to the
   lexically-outside classes and reclassifies only into a stricter class, so a
   non-reparse outside path (canonicalised only in case/prefix) is a no-op — but
   the extra host stat is real, and is the reason the shim refuse-on-create is
-  the first line and the resolution is defence in depth.
+  the first line and the resolution is defence in depth. (Since M3 the shim's
+  first line is its own resolution of carve-out links, `resolve_carveout_links`,
+  not a refusal.)
 - Measured on the deterministic probe under both postures on this host; the
   classification unit tests are the exact, host-independent coverage.
 
@@ -4450,3 +4460,26 @@ beside the map until the job drains; with the map off they are still refused
   on a second drive cannot start any process (`STATUS_DLL_NOT_FOUND`), and
   `QueryDosDevice` inside the sandbox names the branch for a redirected drive;
   both filed under `issues/`.
+
+### 2026-10-03 — No boundary operation is refused where § 1.2 asks for virtualization (Windows-Sandbox-Transparency M6)
+
+M2–M5 replaced every refuse-on-create decision of the 2026-09-30 entry: a link
+in the workspace is a link node in the branch, a link in a writable carve-out
+is created on the host and resolved by the classifier (both transports, both
+§ 5.8 postures), and a drive-letter alias is a session-owned entry in the
+private device map. `Local-Sandboxing-on-Windows.md` § 1.2 and § 5.11 now
+describe that as the behaviour, not as a change from an interim one. What is
+still refused is listed in § 1.2 and § 2.1: children the shim cannot load into,
+processes a broker starts, and a drive-letter alias with the safety net off
+(plus, inside § 5.8, aliases of the session's own and redirected letters and
+targets the map cannot express).
+
+- **Regression gate.** On `agents` @ `7382dd871`: the whole
+  `sandbox_workspace_agentharborfs_windows` e2e file 64/64 (interpose with the
+  map on and off, and WinFsp; no skips), and the unit suites of the crates the
+  initiative touched — `agentharborfs-core` 277, `agentharborfs-interpose-shim`
+  275, `ah-sandbox-windows` 106, `agentharborfs-winfsp-host` 76,
+  `agentharborfs-proto` 32, `agentharborfs-daemon` 25, `ah-win-device-map` 16
+  — all passing.
+- **Not measured.** No cost was re-measured for M6; it changes no code. The
+  per-change costs are in the M3–M5 entries above.

@@ -87,14 +87,6 @@ out-of-process broker (§ 2.1, where AppContainer mode is the boundary), and a d
 the measurement-only posture with the § 5.8 safety net off, which has no private device map to hold
 one (§ 2.1; lifted by the map itself, which is that posture's whole difference).
 
-No boundary operation is refused any longer where this section calls for virtualization
-([Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)).
-Links are not refused (M3): in the workspace they are link nodes in the branch, in a writable
-carve-out they are created on the host (§ 5.11) — on both transports and in both § 5.8 postures,
-since the WinFsp adapter implements reparse points (M4). Drive-letter aliases are not refused (M5):
-they are session-owned entries in the private device map (§ 5.8, "Drive-letter aliases defined in
-the session").
-
 ### Dual-mode architecture
 
 The Windows local sandbox supports two operational modes **of the sandbox-isolation axis defined in § 1.1** — every "interpose" in this subsection means `--sandbox-mode interpose`, never `--fs-snapshots agentharborfs-interpose`. Both share the same interpose shim, Job Object lifecycle, and AgentHarborFS overlay; they differ in where the **security boundary** sits.
@@ -830,47 +822,38 @@ and end-to-end
 through every spelling under both § 5.8 postures and asserts nothing reached the
 host — proven to fail against a pre-fix shim.
 
-> **Remaining gaps in this class (tracked, not yet fixed).** The classifier
-> recognises a **volume** by the launcher-published or in-process-resolved
-> identity of a drive it knows about. Two further aliasing mechanisms onto the
-> same volume were open until 2026-09-30, and are **closed** below.
->
-> **History — the refusals that conflicted with § 1.2 are gone.** The first closure below refused
-> _creating_ a drive-letter alias until M5 (2026-10-03) of
-> [Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org),
-> which made an alias a session-owned entry in the private device map (§ 5.8, "Drive-letter
-> aliases defined in the session"). The second closure refused creating a boundary-crossing link
-> until M3 (2026-10-03), which replaced the refusal with resolution: see "Links in a writable
-> carve-out" below. The _resolve_ halves are permanent: under § 1.2 they are what keeps a
-> virtualized alias or link classified by its real target.
+The classifier recognises a **volume** by the launcher-published or
+in-process-resolved identity of a drive it knows about. Two further mechanisms
+can alias the same volume — a second drive letter, and a link — and both are
+**virtualized** (§ 1.2) rather than refused: the alias or link is created where
+§ 1.2 puts it, and the classifier resolves it, so every path through it is
+classified by its real target.
 
-**A second drive letter aliasing the workspace volume (closed 2026-09-30).** A
-sandboxed process can create a _second_ drive letter that aliases the workspace
-volume — `subst X: D:\ws`, `DefineDosDeviceW("X:", …)`, or a direct
+**A second drive letter aliasing the workspace volume.** A sandboxed process can
+create a _second_ drive letter that aliases the workspace volume —
+`subst X: D:\ws`, `DefineDosDeviceW("X:", …)`, or a direct
 `NtCreateSymbolicLinkObject` under its own device-map directory — and then reach
-the workspace as `X:\<ws-relative>\file`. `X:` is a fresh symlink in the
-process's own (shared § 5.8 private) device map that the launcher never
-redirected and no published identity names, so before this change the classifier
-labelled `X:\<ws>\x` as an out-of-workspace drive: a write escaped to the
-**host** workspace under the net-OFF posture, and a blacklisted file spelled
-through the alias skipped the blacklist deny. It is closed two ways, both in the
-shim (`crates/agentharborfs-interpose-shim/src/windows/`):
+the workspace as `X:\<ws-relative>\file`. `X:` names no root the launcher
+published, so a classifier that took the spelling at face value would label
+`X:\<ws>\x` an out-of-workspace drive (before 2026-09-30 a write through it
+escaped to the **host** workspace under the net-OFF posture, and a blacklisted
+file spelled through it skipped the blacklist deny). The shim
+(`crates/agentharborfs-interpose-shim/src/windows/`) handles it in two places:
 
-- **Creation — virtualized since M5, refused until then.** Until 2026-10-03
-  the `DefineDosDeviceW` / `DefineDosDeviceA` hooks refused any drive-letter
-  (re)definition or removal (which also covered `subst.exe`, a
-  same-architecture child the shim injects into), and the
-  `NtCreateSymbolicLinkObject` hook refused a drive-letter object name. § 1.2
-  replaced that: the hooks now have the launcher's alias broker define the
-  alias in the session's private device map, owned by the session (§ 5.8,
-  "Drive-letter aliases defined in the session"). They still refuse — with
-  `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED` — when there is no private map
-  (§ 2.1), for the letters the session depends on, for a raw target that
-  cannot be expressed through the map, and for a drive-letter link in a host
-  DOS-device directory (`\GLOBAL??\X:`, `\Sessions\<n>\DosDevices\<luid>\X:`,
-  or `\??\X:` in a process the shim could not bind) in every posture.
-- **Resolve at classification (the primary line for every alias, since M5).**
-  The general fix the note above named: `canonicalize_for_daemon` keys on the
+- **Creation — a session-owned entry in the private device map.** The
+  `DefineDosDeviceW` / `DefineDosDeviceA` hooks (which also cover `subst.exe`,
+  a same-architecture child the shim injects into) and the
+  `NtCreateSymbolicLinkObject` hook for a drive-letter object name have the
+  launcher's alias broker define the alias in the session's private device
+  map, owned by the session (§ 5.8, "Drive-letter aliases defined in the
+  session"). They refuse — with `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`
+  — only where the alias cannot be virtualized or would break isolation: when
+  there is no private map (the safety net off, § 2.1), for the letters the
+  session depends on, for a raw target that cannot be expressed through the
+  map, and for a drive-letter link in a host DOS-device directory
+  (`\GLOBAL??\X:`, `\Sessions\<n>\DosDevices\<luid>\X:`, or `\??\X:` in a
+  process the shim could not bind) in every posture.
+- **Resolve at classification.** `canonicalize_for_daemon` keys on the
   resolved **(volume identity, volume-relative path)** of every drive letter. An
   unknown letter is resolved through the process's **live** device map with
   `QueryDosDeviceW` (`dealias_drive_letter_path`) — which reads the map and never
@@ -879,70 +862,62 @@ shim (`crates/agentharborfs-interpose-shim/src/windows/`):
   sandbox's own workspace/backstore letters and the § 5.8-redirected letters end
   a chain and are never resolved themselves, since `QueryDosDeviceW` would
   answer with the redirect target — and the path is classified there, on any
-  volume: since M5 (2026-10-03) `subst Y: C:\tools` classifies `Y:\x` as
-  `C:\tools\x`, so a carve-out is writable and a blacklisted directory denied
-  through an alias on any drive. Before, only a chain onto the
-  workspace/backstore volume was resolved, and a redirected letter on the way
-  was asked about — answering with the branch, not with where the alias leads.
-  Results are cached per letter for one generation of the session's
+  volume: `subst Y: C:\tools` classifies `Y:\x` as `C:\tools\x`, so a
+  carve-out is writable and a blacklisted directory denied through an alias on
+  any drive. Results are cached per letter for one generation of the session's
   alias broker (§ 5.8): a letter another process defines or removes is seen by
   the next classification after the change. Only the classification uses the
   resolved spelling; the real call names the alias, which the kernel resolves
   the same way (the window between the two is the residual race of § 2.1).
 
 **Mount points / directory junctions / directory symlinks onto the workspace
-volume (closed 2026-09-30).** A reparse point whose target is inside the
-workspace or a blacklisted directory is followed by the kernel, not the lexical
-classifier (§ 5.6 lists junctions and symlinks as an aliasing mechanism the
-short-name rule does not resolve). A sandboxed process can plant one at a
-writable carve-out with `FSCTL_SET_REPARSE_POINT` (junction / mount point, the
-`mklink /J` primitive) or `CreateSymbolicLinkW` (directory symlink, `mklink /D`),
-and reach the host workspace / a blacklisted file through it. Closed with the
-same refuse-plus-resolve shape, and — per § 5.6's precedent (commit
-`0b86e605f`) — in both the shim and the adapter:
+volume.** A reparse point whose target is inside the workspace or a blacklisted
+directory is followed by the kernel, not the lexical classifier (§ 5.6 lists
+junctions and symlinks as an aliasing mechanism the short-name rule does not
+resolve). A sandboxed process can create one in a writable carve-out with
+`FSCTL_SET_REPARSE_POINT` (junction / mount point, the `mklink /J` primitive)
+or `CreateSymbolicLinkW` (directory symlink, `mklink /D`) — § 1.2 creates such a
+link on the host — and name the workspace or a blacklisted file through it.
+Every access through it is classified by the resolved target, per § 5.6's
+precedent (commit `0b86e605f`) in both the shim and the adapter:
 
-- **Shim, resolve (since M3; until then, refuse creation).** Until
-  2026-10-03 the `CreateSymbolicLinkW` hook and the `NtFsControlFile` hook
-  (`FSCTL_SET_REPARSE_POINT`, the code `kernel32!DeviceIoControl` and
-  `mklink /J` lower to) refused to plant a reparse point at an
-  **out-of-workspace** location whose target resolved **into** the workspace or
-  a blacklisted directory. That refusal is gone: such a link is created on the
-  host, and the classifier follows the host links below a carve-out before it
-  decides a path's class (see "Links in a writable carve-out" below). A link
+- **Shim, first line.** The `CreateSymbolicLinkW` hook and the
+  `NtFsControlFile` hook (`FSCTL_SET_REPARSE_POINT`, the code
+  `kernel32!DeviceIoControl` and `mklink /J` lower to) let a link in a
+  writable carve-out be created on the host, and the classifier follows the
+  host links below a carve-out before it decides a path's class (see "Links in
+  a writable carve-out" below), so a path through the link reaches the branch,
+  the blacklist deny or read-only passthrough as its target does. A link
   created **inside** the workspace — by `CreateSymbolicLinkW` or by
   `FSCTL_SET_REPARSE_POINT` — is not this vector: it is a link node in the
   branch and never a reparse point on the backstore (see "Links created in the
   workspace" below).
-- **Daemon + adapter, resolve (defence in depth).** `FsCore::classify_path`
-  already canonicalised a symlink target for the blacklist in interpose mode;
-  it now also reclassifies a resolved target that lands in the **workspace**
-  (routing the access through the overlay instead of the host). The WinFsp
-  adapter's `classify_for_branch` resolves reparse points
-  (`resolve_reparse_target`, `std::fs::canonicalize`) before its own § 5.2
-  enforcement, for the lexically-outside classes that could hide one — the same
-  first-line-shim / defence-in-depth-adapter split the 8.3 short-name rule uses.
-  This covers a host-placed reparse point and any future hook gap. Since M4 it
+- **Daemon + adapter, defence in depth.** `FsCore::classify_path`
+  canonicalises a symlink target for the blacklist in interpose mode and
+  reclassifies a resolved target that lands in the **workspace** (routing the
+  access through the overlay instead of the host). The WinFsp adapter's
+  `classify_for_branch` resolves reparse points (`resolve_reparse_target`,
+  `std::fs::canonicalize`) before its own § 5.2 enforcement, for the
+  lexically-outside classes that could hide one — the same
+  first-line-shim / defence-in-depth-adapter split the 8.3 short-name rule
+  uses. This covers a host-placed reparse point and any future hook gap. It
   resolves the links in a path's **parent** and classifies a link at the final
   component where the link is: every operation that reaches the adapter on a
-  final link is an operation on the link itself, because an access that follows
-  it is handed back to WinFsp and returns under the target's name (see "Links on
-  the WinFsp volume" below).
+  final link is an operation on the link itself, because an access that
+  follows it is handed back to WinFsp and returns under the target's name (see
+  "Links on the WinFsp volume" below).
 
-The daemon half also fixed a pre-existing Windows defect: the interpose
-"blacklist covers symlink targets" realpath check compared
-`std::fs::canonicalize`'s `\\?\` verbatim result against plain-spelled policy
-roots and so never matched on Windows; the verbatim prefix is now stripped
-before the comparison. Note also that with the net ON a `--mount-rw` drive is
-itself redirected into the WinFsp branch, which until M4 (2026-10-03) did not
-implement `FSCTL_SET_REPARSE_POINT` — an in-sandbox junction could not be
-created there at all, so the junction vector was live only with the net OFF; the
-directory-symlink vector was live in both postures before this change. Since M4
-a junction can be created in a carve-out in both postures, and the resolution
-above (shim) and below ("Links on the WinFsp volume", adapter) applies in both.
+The daemon's realpath check strips the `\\?\` verbatim prefix
+`std::fs::canonicalize` returns before comparing against plain-spelled policy
+roots (until 2026-09-30 it never matched on Windows). With the net ON a
+`--mount-rw` drive is itself redirected into the WinFsp branch, whose adapter
+implements reparse points (see "Links on the WinFsp volume" below), so a link
+can be created in a carve-out in both § 5.8 postures and the resolution above
+(shim) and below (adapter) applies in both.
 
 Regression coverage: unit tests in the shim's `windows/mod.rs`
-(`dealias_*` — and, since M5, `ah_win_device_map::alias::drive_letter_of_device_name` — `link_target_absolute`,
-`reparse_substitute_name`); defence-in-depth unit tests with real `mklink /J`
+(`dealias_*`, `link_target_absolute`, `reparse_substitute_name`) and
+`ah_win_device_map::alias::drive_letter_of_device_name`; defence-in-depth unit tests with real `mklink /J`
 junctions,
 `junctions_into_blacklist_or_workspace_are_reclassified_without_the_shim`
 (adapter) and
@@ -952,7 +927,8 @@ end-to-end
 `e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape`
 (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe
 `drive_alias_escape_probe`), which — under both § 5.8 postures — creates each
-alias from inside the sandbox and writes / reads through it, asserting nothing
+alias and link from inside the sandbox (a drive-letter alias is refused with the
+map off, § 2.1) and writes / reads through it, asserting nothing
 reached the host workspace and the blacklist stayed denied; proven to fail
 against a pre-fix shim.
 
@@ -1079,8 +1055,8 @@ M3).** The rest of what § 1.2 asks of a link in the workspace:
 
 **Links in a writable carve-out (2026-10-03, M3).** § 1.2: "Create a link
 inside a writable host carve-out — created on the host … with every access
-through it classified by its resolved target". The shim no longer refuses such
-a link. Instead, the classifier follows the **host** links below a carve-out
+through it classified by its resolved target". The shim lets such a link be
+created on the host, and the classifier follows the **host** links below a carve-out
 root before it decides a path's class (`resolve_carveout_links`, in the shim's
 `windows/mod.rs`): each component below the root is asked about on the host
 (`GetFileAttributesW`, then `FSCTL_GET_REPARSE_POINT` on the link itself, under
@@ -1102,9 +1078,8 @@ lexical test); one attribute query per component below the carve-out root for a
 path inside one.
 
 With the § 5.8 map on, the carve-out's drive is served by the WinFsp adapter,
-which until M4 had no reparse-point support: a junction could not be set there
-(`ERROR_INVALID_FUNCTION`), and a symbolic link was created but could not be
-inspected. See "Links on the WinFsp volume" below.
+which creates, reports and follows the link itself: see "Links on the WinFsp
+volume" below.
 
 Regression coverage: `FsCore` tests in `tests/windows_links.rs` (listing kinds,
 `delete_link`, short-name targets into the workspace and the blacklist) and
@@ -1119,9 +1094,8 @@ listings, reparse-data removal, blacklisted and carve-out targets),
 (fixtures on a volume that generates 8.3 names),
 `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host_without_the_device_map`
 and `e2e_windows_sandbox_links_in_the_workspace_never_reach_the_host` — each
-proven to fail on the pre-M3 tree. The carve-out cells with the map on were in
-the then-ignored `e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host`
-until M4.
+proven to fail on the pre-M3 tree. The carve-out cells with the map on are in
+`e2e_windows_sandbox_links_in_a_carveout_behave_as_on_the_host` (M4, below).
 
 **Links on the WinFsp volume (2026-10-03,
 [Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)
