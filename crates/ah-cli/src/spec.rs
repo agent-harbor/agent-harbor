@@ -88,16 +88,19 @@ pub enum SpecCommand {
 
 impl SpecArgs {
     /// Execute the `ah spec` command.
-    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib, json: bool) -> Result<()> {
         match self.command {
-            Some(SpecCommand::New(args)) => args.run(config, ah_lib).await,
+            // `json` reaches `new` only: it is the detaching subcommand, and a
+            // detached launch is the one path on which `--json` was being
+            // dropped. The others neither detach nor emit a payload.
+            Some(SpecCommand::New(args)) => args.run(config, ah_lib, json).await,
             Some(SpecCommand::Refine(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Consolidate(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Status(args)) => args.run(config, ah_lib).await,
             Some(SpecCommand::Bundle(args)) => args.run(config),
             Some(SpecCommand::RecordRound(args)) => args.run(),
             Some(SpecCommand::Checkpoint(args)) => args.run(),
-            None => self.bare_new.run(config, ah_lib).await,
+            None => self.bare_new.run(config, ah_lib, json).await,
         }
     }
 }
@@ -1011,7 +1014,7 @@ impl SpecNewArgs {
     /// documents the suite contains, which template each is generated from,
     /// and where they are written are all things an operator should be able to
     /// change without rebuilding `ah`. This side only normalises the flags.
-    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib, json: bool) -> Result<()> {
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE any generation work: a detached
         // launch must cost the caller a liveness grace, not a round. The child
@@ -1027,6 +1030,7 @@ impl SpecNewArgs {
                 .agent
                 .as_deref()
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
+            json,
         };
         crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

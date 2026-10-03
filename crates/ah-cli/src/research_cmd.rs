@@ -602,6 +602,7 @@ impl DiscoverArgs {
             // chat service or a local agent per pass, so the run as a whole
             // names none and the session row records none rather than a guess.
             agent: None,
+            json: self.json,
         };
         crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

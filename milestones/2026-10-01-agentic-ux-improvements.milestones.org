@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M4 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 is small, self-contained and worth taking early for the measurement value it restores -- and it is now the nominal current milestone. Note for whoever takes M5: M4 added `review_detach::run_detachable`, which registers a session for every detached launch and settles it in the child, so a run that is a session and cannot publish to itself is now a shape eleven more commands have. That helper also has one measured gap M4 did not own, recorded under Known testing limitations and filed as an issue: its detached branch prints the human coordinate block without consulting `--json`, so a caller that asked for a payload gets prose. Declaring the coordinate block's JSON form is the blocker, and it sits in the same output path M5 is changing.
+  :next_steps: M1-M4 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 is small, self-contained and worth taking early for the measurement value it restores -- and it is now the nominal current milestone. Note for whoever takes M5: M4 added `review_detach::run_detachable`, which registers a session for every detached launch and settles it in the child, so a run that is a session and cannot publish to itself is now a shape eleven more commands have. That helper's detached branch now honours `--json` as well, against the coordinate payload `specs/Auto-Daemonization.md` § "The same coordinates for a machine caller" declares, so M5 is changing an output path whose machine shape is already stated.
   :last_updated: 2026-10-03
   :current_milestone: M5
   :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4); self-publication (M5) has not.
@@ -140,20 +140,6 @@
     of them costs the caller a liveness grace and nothing else. The e2e arm's
     foreground rows therefore point them at a dead base URL, which is why that
     device is in the fixture at all.
-  - *A detached launch ignores =--json=.* Measured during M4's verification and
-    **not** closed by it: the decision is taken in =run_detachable=, above the
-    command's body, and the detached branch prints =detach_coordinates='s four
-    human-labelled lines without consulting =--json=. An
-    =ah task create --json= inside an =IN_AGENT_SHELL= shell therefore detaches
-    — correctly, that is the campaign's whole point — and hands a caller that
-    asked for a payload some prose, which it cannot tell from a crash. Affects
-    the five workflow commands, whose =auto= is =AgentShell=; the six launchers
-    reach it only on an explicit request. Not a deliverable of M4's and not
-    fixable without a decision M4 did not own: =specs/Auto-Daemonization.md=
-    § "What changes for the caller" prints only the human block and declares no
-    machine shape for a coordinate, so there is nothing to emit yet. Filed as
-    =issues/2026-10-03-a-detached-launch-ignores-json-and-prints-human-coordinates.md=,
-    which names the shape to declare and where =json= is already in scope.
   - *The catalog reads =@tag= only on a test's own doc comment, and it does
     not read =@spec= at all.* Measured in M4 and recorded here rather than
     only there, because every milestone in this campaign states =@spec= in its
@@ -758,7 +744,19 @@
       the shared struct
     - [X] Coordinate output, "one line per follow-up command", in the shape § "What
       changes for the caller" prints: the session id, then =logs=, =prompt= and
-      =stop= as runnable commands. =detach_coordinates= is the one formatter, and
+      =stop= as runnable commands — *and the same facts as a payload when the
+      caller passed =--json=*, because the caller this mechanism exists for is
+      the one that cannot read a terminal. A detached launch that ignored
+      =--json= and printed prose was measured during this milestone's
+      verification, recorded as a limitation, filed as an issue and then fixed
+      here: =specs/Auto-Daemonization.md= § "The same coordinates for a machine
+      caller" now *declares* the shape (=detached=, =session_id=, =follow_up=),
+      following =ah branch create --json='s =branch_id= for the id's name and
+      =specs/CLI/session.md='s =ah session children --json= for naming the
+      fields rather than positioning them, so it is a stated contract rather
+      than an accident of first use. =DetachableWork= carries the flag to the
+      decision point, which is where every command's =json= was already in
+      scope or one argument away. =detach_coordinates= is the one formatter, and
       it diverges from the spec's example in exactly one place, deliberately:
       the prompt line carries =--message=, because =ah session prompt= takes the
       session id as its only positional and answers a second one with
@@ -809,7 +807,11 @@
 
 *** Verification
     Catalog metadata: every entry carries =@tag ah-cli=, =@tag cli= and
-    =@spec specs/Auto-Daemonization.md=; the unit entries add =@tag unit=, the
+    =@spec specs/Auto-Daemonization.md= — except the two =--json= entries added
+    when that defect was fixed, which carry the tags and *no* =@spec=, because
+    the measurement recorded below and under *Known testing limitations* is that
+    the catalog has no =spec= field and an unrecognised directive leaks into
+    =details_markdown=; the unit entries add =@tag unit=, the
     =launcher-commands= entries =@tag e2e=, and the settlement entries
     =@tag fanout= plus =@spec specs/Task-Resource-Management.md=, which is the
     specification whose §6 ordering they are about. The one exception is the
@@ -879,7 +881,12 @@
       file: crates/ah-cli/src/common_agent_flags.rs
 
     - test_name: the_coordinate_block_is_one_runnable_line_per_follow_up
-      description: The block is the session id and then one line per follow-up, each a runnable ah command whose id argument is the printed id with no translation. Fails if a coordinate is decorated into a second id namespace, which is the whole point of the conceptual collapse
+      description: The block is the session id and then one line per follow-up, each a runnable ah command whose id argument is the printed id with no translation, and -- a golden on the four lines whole -- those exact literals. Fails if a coordinate is decorated into a second id namespace, which is the whole point of the conceptual collapse; the golden fails if the ten-character label column shifts, which the structural assertions cannot see because they split on whitespace, and which the --json refactor made reachable by replacing four written-out lines with one {label:<10} in a loop
+      status: passing
+      file: crates/ah-cli/src/common_agent_flags.rs
+
+    - test_name: the_coordinate_payload_carries_the_same_facts_as_the_block
+      description: --json renders the coordinates as the one JSON document specs/Auto-Daemonization.md declares -- detached, session_id and follow_up keyed by the block's own labels -- and every follow-up the human block prints is in the payload under the same label with the same command line. Fails if a detached launch hands a caller that asked for a payload the human block, which is a parse error rather than a payload; and the last assertion fails if the two renderings are allowed to drift, which would tell a person and an agent different things about how to reach the same run
       status: passing
       file: crates/ah-cli/src/common_agent_flags.rs
 
@@ -895,6 +902,11 @@
 
     - test_name: test_a_detached_launch_prints_coordinates_that_work_verbatim
       description: Each printed follow-up command runs successfully against the launched session, executed as the argv the line spells and reaching the server with the printed id in the request path. Fails if a coordinate is a run id needing translation before ah session accepts it
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
+
+    - test_name: test_a_detached_launch_asked_for_json_answers_with_a_payload
+      description: A real detached launch given --json prints one parseable document and no prose, and each follow-up the payload carries runs verbatim and reaches the server with the payload's id in the request path. Fails if the global --json does not reach the detach decision, which is taken above the command body where every if-json emission site lives -- the gap the unit cell cannot see, because the shape being right is not the flag arriving
       status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
 

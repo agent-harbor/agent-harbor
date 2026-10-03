@@ -313,6 +313,7 @@ impl ImplementArgs {
         repo_root: &Path,
         config: &crate::config::Config,
         ah_lib: &ah_lib_loader::AhLib,
+        json: bool,
     ) -> anyhow::Result<()> {
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE the campaign is read or routed: a
@@ -329,6 +330,7 @@ impl ImplementArgs {
                 None => self.file.display().to_string(),
             },
             agent: ah_domain_types::AgentSoftware::from_str_flexible(&self.agent),
+            json,
         };
         crate::review_detach::run_detachable(
             work,

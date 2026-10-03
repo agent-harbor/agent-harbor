@@ -670,8 +670,8 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Threads(args)) => args.run().await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
+        Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
         Some(Commands::Exec(args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
@@ -867,21 +867,23 @@ async fn run() -> Result<()> {
             }
         },
 
-        // Direct agent launchers
-        Some(Commands::Claude(args)) => args.run().await,
-        Some(Commands::Codex(args)) => args.run().await,
-        Some(Commands::Copilot(args)) => args.run().await,
-        Some(Commands::GeminiAgent(args)) => args.run().await,
-        Some(Commands::GooseAgent(args)) => args.run().await,
-        Some(Commands::GrokAgent(args)) => args.run().await,
-        Some(Commands::AmpAgent(args)) => args.run().await,
-        Some(Commands::Cursor(args)) => args.run().await,
-        Some(Commands::CursorAgent(args)) => args.run().await,
-        Some(Commands::CursorGui(args)) => args.run().await,
-        Some(Commands::AntigravityGui(args)) => args.run().await,
-        Some(Commands::OpencodeAgent(args)) => args.run().await,
-        Some(Commands::QwenAgent(args)) => args.run().await,
-        Some(Commands::AgyAgent(args)) => args.run().await,
+        // Direct agent launchers. Each is handed the global `--json` because
+        // each is detachable, and a detached launch has to answer a machine
+        // caller machine-readably rather than with the human coordinate block.
+        Some(Commands::Claude(args)) => args.run(cli.json).await,
+        Some(Commands::Codex(args)) => args.run(cli.json).await,
+        Some(Commands::Copilot(args)) => args.run(cli.json).await,
+        Some(Commands::GeminiAgent(args)) => args.run(cli.json).await,
+        Some(Commands::GooseAgent(args)) => args.run(cli.json).await,
+        Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
+        Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
+        Some(Commands::Cursor(args)) => args.run(cli.json).await,
+        Some(Commands::CursorAgent(args)) => args.run(cli.json).await,
+        Some(Commands::CursorGui(args)) => args.run(cli.json).await,
+        Some(Commands::AntigravityGui(args)) => args.run(cli.json).await,
+        Some(Commands::OpencodeAgent(args)) => args.run(cli.json).await,
+        Some(Commands::QwenAgent(args)) => args.run(cli.json).await,
+        Some(Commands::AgyAgent(args)) => args.run(cli.json).await,
 
         // Workflow commands
         Some(Commands::Code(args)) => args.run().await,
@@ -891,7 +893,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            args.clone().run(&repo_root, &config_result.config, &ah_lib).await
+            args.clone().run(&repo_root, &config_result.config, &ah_lib, cli.json).await
         }
     }
 }

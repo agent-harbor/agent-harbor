@@ -1569,7 +1569,7 @@ macro_rules! define_agent_launcher {
         }
 
         impl $struct_name {
-            pub async fn run(self) -> anyhow::Result<()> {
+            pub async fn run(self, json: bool) -> anyhow::Result<()> {
                 // The detach decision, resolved through the one helper every
                 // launching command uses, before any work is done — so a
                 // detached launch costs the caller a liveness grace and not an
@@ -1595,6 +1595,11 @@ macro_rules! define_agent_launcher {
                         .clone()
                         .unwrap_or_else(|| format!("{} session", $agent.cli_arg())),
                     agent: Some($agent),
+                    // The global `--json`. A per-agent launcher's own output is
+                    // the agent's, so this is consumed by the detach branch
+                    // only — which is the one place the flag was being
+                    // dropped.
+                    json,
                 };
                 crate::review_detach::run_detachable(work, self.run_in_this_process()).await
             }

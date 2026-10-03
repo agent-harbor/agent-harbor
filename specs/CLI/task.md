@@ -15,6 +15,15 @@ All REST-backed commands accept `--remote-server <URL>` or use the configured
 remote server/base URL. `--json` is a global flag and returns the server payload
 with stable field names.
 
+One qualification, for `ah task create` only: when the invocation **detaches**
+there is no server payload yet to return, because the work has been handed to a
+child and this process is about to exit. `--json` then returns the detached
+launch's coordinate payload —
+[Auto-Daemonization.md](../Auto-Daemonization.md) § "The same coordinates for a
+machine caller" declares its shape — whose `session_id` is the id every
+follow-up command takes. It is never prose: a caller that asked for a machine
+payload gets one on both branches.
+
 ### ah task create
 
 ```text

@@ -1046,13 +1046,78 @@ pub fn resolve_detach(inputs: &DetachInputs, auto: DetachAuto) -> bool {
 /// as "the id is wrong".
 #[must_use]
 pub fn detach_coordinates(session_id: &str) -> String {
+    let mut lines = vec![format!("session   {session_id}")];
+    for (label, command) in follow_up_commands(session_id) {
+        // The label column is ten characters wide, which is what the spec's
+        // example prints. `the_coordinate_block_is_one_runnable_line_per_follow_up`
+        // pins the four assembled lines whole against the literals this
+        // replaced, because nothing else here would notice a column shifted by
+        // one.
+        lines.push(format!("{label:<10}{command}"));
+    }
+    lines.join("\n")
+}
+
+/// The same coordinates as a machine payload, for a caller that passed
+/// `--json`.
+///
+/// Declared in `specs/Auto-Daemonization.md` § "What changes for the caller",
+/// under _The same coordinates for a machine caller_, so that it is a stated
+/// contract rather than an accident of this function. Three fields:
+///
+/// * `detached` — always `true` here. It is the fact a `--json` caller could
+///   not otherwise recover: without it a payload that names a session cannot be
+///   told apart from one a foreground run would have printed, and a caller
+///   that got prose could not tell a detached launch from a crash at all. That
+///   confusion is the regression this function closes; the issue that recorded
+///   it is named in the fixing commit.
+/// * `session_id` — the launched session, named after
+///   `ah branch create --json`'s `branch_id` rather than invented: the sibling
+///   convention is `<noun>_id` for the id a creating command hands back, and
+///   `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` already teaches
+///   reading it that way.
+/// * `follow_up` — an object keyed by the human block's own labels (`logs`,
+///   `prompt`, `stop`), each a runnable command line. Keyed rather than an
+///   array because a caller wants *the* stop command, not the third element,
+///   which is the same reason `ah session children --json` names its fields.
+///
+/// The diagnostic line (`detached: pid …, output …`) is deliberately **not** in
+/// the payload. `specs/Auto-Daemonization.md` already says it is not part of
+/// the advertised interface, and the detached log it names is reachable through
+/// `ah session report <id>`, which lists it as an artifact — so a machine
+/// caller loses nothing and gains no field it would later be held to.
+///
+/// Both outputs are built from [`follow_up_commands`], so the human block and
+/// the payload cannot come to disagree about what the follow-ups are.
+#[must_use]
+pub fn detach_coordinates_json(session_id: &str) -> String {
+    let follow_up: serde_json::Map<String, serde_json::Value> = follow_up_commands(session_id)
+        .into_iter()
+        .map(|(label, command)| (label.to_string(), serde_json::Value::String(command)))
+        .collect();
+    serde_json::json!({
+        "detached": true,
+        "session_id": session_id,
+        "follow_up": follow_up,
+    })
+    .to_string()
+}
+
+/// The three follow-up commands a detached launch hands back, each labelled the
+/// way both the human block and the `--json` payload label it.
+///
+/// One source for the two renderings: a follow-up added to one and forgotten in
+/// the other would mean a machine caller and a person reading the same launch
+/// were told different things about how to reach the run.
+fn follow_up_commands(session_id: &str) -> [(&'static str, String); 3] {
     [
-        format!("session   {session_id}"),
-        format!("logs      ah session logs {session_id} --tail 50"),
-        format!("prompt    ah session prompt {session_id} --message \"<your next instruction>\""),
-        format!("stop      ah session stop {session_id}"),
+        ("logs", format!("ah session logs {session_id} --tail 50")),
+        (
+            "prompt",
+            format!("ah session prompt {session_id} --message \"<your next instruction>\""),
+        ),
+        ("stop", format!("ah session stop {session_id}")),
     ]
-    .join("\n")
 }
 
 #[cfg(test)]
@@ -1315,6 +1380,16 @@ mod tests {
     /// changes for the caller" prints: the session id, then one runnable command
     /// per follow-up, each taking the id verbatim.
     ///
+    /// The last assertion is a golden one, on the four lines whole. The
+    /// structural assertions above it split each line on whitespace and trim,
+    /// so they are blind to the width of the label column — and that column is
+    /// now produced by a `{label:<10}` in a loop rather than written out per
+    /// line, which is exactly the kind of edit that shifts every detached
+    /// launch's output by a space without failing anything. The literals are
+    /// the ones the block printed when each line was its own `format!`, so this
+    /// pins the rendering a person reads against drift from a refactor of how
+    /// it is assembled.
+    ///
     /// @tag ah-cli
     /// @tag cli
     /// @tag unit
@@ -1334,6 +1409,100 @@ mod tests {
                 command.starts_with(&format!("ah session {label} ses_01JD8Z")),
                 "{label} is a runnable command whose id argument is the printed id, with no \
              translation: {command}"
+            );
+        }
+
+        // The golden: the block whole, byte for byte.
+        assert_eq!(
+            block,
+            "session   ses_01JD8Z\n\
+             logs      ah session logs ses_01JD8Z --tail 50\n\
+             prompt    ah session prompt ses_01JD8Z --message \"<your next instruction>\"\n\
+             stop      ah session stop ses_01JD8Z",
+            "the label column is ten characters wide and the lines are these; a changed \
+             column is a changed output for every detached launch there has ever been"
+        );
+    }
+
+    /// `--json` gets the same coordinates as a payload a caller can parse,
+    /// in the shape `specs/Auto-Daemonization.md` § "What changes for the
+    /// caller" declares — and the two renderings cannot drift apart.
+    ///
+    /// The regression this pins is recorded in full in the fixing commit: a
+    /// detached launch printed the human block whatever the caller asked for,
+    /// so an agent that passed `--json` got prose and could not tell a detached
+    /// launch from a crash. That is the one caller the detach mechanism exists
+    /// to serve.
+    ///
+    /// The last assertion is the anti-drift one: every follow-up the human
+    /// block prints is in the payload under the same label, with the same
+    /// command line. A follow-up added to one rendering and forgotten in the
+    /// other would mean a person and an agent reading the same launch were told
+    /// different things about how to reach the run.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn the_coordinate_payload_carries_the_same_facts_as_the_block() {
+        let payload: serde_json::Value =
+            serde_json::from_str(&detach_coordinates_json("ses_01JD8Z"))
+                .expect("a `--json` caller parses this, so it has to be one JSON document");
+
+        assert_eq!(
+            payload["detached"],
+            serde_json::Value::Bool(true),
+            "the branch taken is the fact a `--json` caller cannot otherwise \
+             recover: {payload}"
+        );
+        assert_eq!(
+            payload["session_id"].as_str(),
+            Some("ses_01JD8Z"),
+            "the id is carried verbatim, under the `<noun>_id` name \
+             `ah branch create --json` established: {payload}"
+        );
+
+        let follow_up = payload["follow_up"]
+            .as_object()
+            .expect("the follow-ups are an object keyed by label, not an array");
+        let mut labels: Vec<&String> = follow_up.keys().collect();
+        labels.sort();
+        assert_eq!(
+            labels,
+            vec!["logs", "prompt", "stop"],
+            "the three follow-ups the human block prints: {payload}"
+        );
+        for (label, command) in follow_up {
+            let command = command.as_str().expect("a runnable command line");
+            assert!(
+                command.starts_with(&format!("ah session {label} ses_01JD8Z")),
+                "{label} is runnable as printed and takes the printed id with no \
+                 translation: {command}"
+            );
+        }
+
+        // The anti-drift assertion: one source, two renderings.
+        let block = detach_coordinates("ses_01JD8Z");
+        let printed: Vec<(&str, &str)> = block
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let (label, command) =
+                    line.split_once(char::is_whitespace).expect("a label and a command");
+                (label, command.trim())
+            })
+            .collect();
+        assert_eq!(
+            printed.len(),
+            3,
+            "the block prints three follow-ups:\n{block}"
+        );
+        for (label, command) in printed {
+            assert_eq!(
+                follow_up.get(label).and_then(serde_json::Value::as_str),
+                Some(command),
+                "the payload's `{label}` has to be the line the block prints, \
+                 character for character:\n{block}\n{payload}"
             );
         }
     }

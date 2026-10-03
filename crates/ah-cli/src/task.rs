@@ -1239,6 +1239,7 @@ impl TaskCreateArgs {
                 .first()
                 .and_then(|agent| agent.split('@').next())
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
+            json,
         };
         crate::review_detach::run_detachable(
             work,

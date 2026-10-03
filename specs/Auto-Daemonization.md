@@ -532,6 +532,57 @@ interaction surface does not grow. The exit code reports whether the session was
 _started_, not whether the agent succeeded; the outcome is read with
 `ah session show`.
 
+#### The same coordinates for a machine caller
+
+`--json` is a global flag, and the caller this whole mechanism exists for — an
+agent with no terminal to hand the foreground to — is the one that passes it. A
+detached launch under `--json` therefore prints **one JSON document and nothing
+else**, carrying the same advertised facts:
+
+```json
+{
+  "detached": true,
+  "session_id": "ses_01JD8Z…",
+  "follow_up": {
+    "logs": "ah session logs ses_01JD8Z… --tail 50",
+    "prompt": "ah session prompt ses_01JD8Z… --message \"<your next instruction>\"",
+    "stop": "ah session stop ses_01JD8Z…"
+  }
+}
+```
+
+This is a declared contract, not an artefact of the implementation, because a
+shape invented in code becomes a contract on first use and a second shape later
+is worse than a late first one. The three fields:
+
+| Field        | Why it is there                                                                                                                                                                                                                                                                                                                                                    |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `detached`   | Always `true` here, and the one fact a machine caller cannot otherwise recover: without it, a payload naming a session cannot be told apart from a foreground run's, and a caller handed the human block instead could not tell a detached launch from a crash at all.                                                                                             |
+| `session_id` | The launched session, carried verbatim. Named for the sibling convention rather than invented: `ah branch create --json` returns its id as `branch_id`, which is `<noun>_id` for the id a creating command hands back, and [Agentic-Development-With-Agent-Harbor](../ah-lib/skills/Agentic-Development-With-Agent-Harbor.md) already teaches reading it that way. |
+| `follow_up`  | The same three follow-ups the block prints, as runnable command lines, keyed by the block's own labels. Keyed rather than an array because a caller wants _the_ `stop` command and not the third element — the same reason [CLI/session.md](CLI/session.md)'s `ah session children --json` names its fields.                                                       |
+
+Both renderings are built from one list of follow-ups, so a follow-up added to
+the block and forgotten in the payload — a person and an agent told different
+things about how to reach the same run — is not expressible.
+
+The diagnostic line is deliberately **absent** from the payload. It is not part
+of the advertised interface, as above, and the detached log it names is listed as
+an artifact of `ah session report <id>`, which _is_ — so a machine caller loses
+nothing and gains no field it would later be held to.
+
+A launch that fails before it has coordinates to print — a child that dies inside
+the liveness grace — still reports that as an error on stderr with a non-zero
+exit, under `--json` as without it, because that is not a payload a caller
+consumes but a failure a caller distinguishes by exit code.
+
+`ah review` is the one exception, and deliberately: it prints its **own** spawn
+announcement (the run id, the report command, and a conditional monitor line)
+rather than the coordinate block, and it has no `--json` of its own — the global
+flag reaches `ah review`'s help but not its body, as it did before this payload
+existed. Nothing here changes that. `ah review`'s announcement is a different
+output with a different set of facts, and giving it a second machine shape is a
+decision about `ah review`'s surface rather than about the shared mechanism.
+
 ### Choosing foreground or detached
 
 Resolved through the standard chain in

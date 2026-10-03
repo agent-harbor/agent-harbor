@@ -26,7 +26,10 @@
 //! implements (3) and (4) *for itself*". One command had the behaviour and
 //! eleven did not. This module is (3) and (4) for all of them:
 //! [`run_detachable`] is the whole handoff, and
-//! [`crate::common_agent_flags::detach_coordinates`] is the output.
+//! [`crate::common_agent_flags::detach_coordinates`] is the output — or
+//! [`crate::common_agent_flags::detach_coordinates_json`] when the caller
+//! passed `--json`, because the caller this exists for is the one that cannot
+//! read a terminal.
 //!
 //! `IN_AGENT_SHELL` was honoured in exactly two files, both `ah review`'s, so a
 //! supervising agent that ran any other launching command blocked for the whole
@@ -126,7 +129,7 @@ use anyhow::{Context as _, Result};
 
 pub use crate::common_agent_flags::{
     DETACH_CONFIG_KEY, DETACH_ENV, DetachAuto, DetachFlags, DetachInputs, DetachPolicy,
-    LaunchingCommand, detach_coordinates, resolve_detach,
+    LaunchingCommand, detach_coordinates, detach_coordinates_json, resolve_detach,
 };
 pub use crate::review_session::DETACHED_CHILD_GRACE;
 
@@ -586,6 +589,14 @@ pub struct DetachableWork {
     /// The agent the work will use, for the session row's agent configuration,
     /// when the command knows one.
     pub agent: Option<AgentSoftware>,
+    /// This invocation's `--json`.
+    ///
+    /// A field here rather than a thing the detached branch infers, because the
+    /// branch is taken *above* the command's body and the body is where every
+    /// `if json` emission site lives. Without it a caller that asked for a
+    /// machine payload got the human coordinate block — a parse error instead
+    /// of a payload, for precisely the caller that cannot read a terminal.
+    pub json: bool,
 }
 
 /// Run `body` in this process, or hand the whole invocation to a detached child
@@ -608,7 +619,9 @@ pub struct DetachableWork {
 ///    rather than for the first time an hour later;
 /// 3. spawns the child, claims the run directory for it, and waits for it to
 ///    survive the liveness grace;
-/// 4. prints the coordinate block.
+/// 4. prints the coordinate block — or, when the invocation passed `--json`,
+///    the machine payload `specs/Auto-Daemonization.md` § "What changes for the
+///    caller" declares, carrying the same advertised facts.
 ///
 /// In the child — recognised by [`DETACHED_SESSION_ID_ENV`] — it settles that
 /// same session when `body` returns, whichever way it returns, so the printed
@@ -700,8 +713,18 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
             if let Some(sessions) = sessions.as_ref() {
                 sessions.record_owner_pid(launch.child_pid).await;
             }
-            println!("{}", detach_coordinates(&session_id));
-            println!("{}", launch.diagnostic_line());
+            if work.json {
+                // One line, parseable, carrying the same advertised facts. See
+                // `detach_coordinates_json` for the shape and
+                // `specs/Auto-Daemonization.md` § "What changes for the caller"
+                // for its declaration. The diagnostic line is not repeated
+                // here: it is not part of the advertised interface, and its log
+                // is an artifact of `ah session report <id>`.
+                println!("{}", detach_coordinates_json(&session_id));
+            } else {
+                println!("{}", detach_coordinates(&session_id));
+                println!("{}", launch.diagnostic_line());
+            }
             Ok(())
         }
         DetachedRunOutcome::DiedImmediately {

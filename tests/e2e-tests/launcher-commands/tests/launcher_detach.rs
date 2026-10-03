@@ -516,6 +516,154 @@ fn test_a_detached_launch_prints_coordinates_that_work_verbatim() {
     }
 }
 
+/// A detached launch that was asked for `--json` answers with a payload, not
+/// with prose — and the payload's coordinates work verbatim, exactly as the
+/// printed block's do.
+///
+/// ## The regression this closes
+///
+/// Before this, the detach decision was taken above each command's body and
+/// the detached branch printed the human block unconditionally, while every
+/// `if json` emission site lived inside the body a detached launcher never
+/// runs. So `ah task create --json` inside an agent shell detached and printed
+/// four human-labelled lines. A caller piping that into a parser got a parse
+/// error — not a payload, and not an explanation — so it could not tell a
+/// detached launch from a crash. That is precisely the caller the whole detach
+/// mechanism exists to serve: one with no terminal to read.
+///
+/// ## Why this is here and not only in a unit test
+///
+/// `crates/ah-cli/src/common_agent_flags.rs` pins the payload's *shape* and
+/// that it cannot drift from the block. What it cannot see is whether the flag
+/// reaches the decision point at all: `--json` is a global flag parsed at the
+/// root, the detached branch is taken above the command's body, and the gap
+/// between those two is where the regression lived. That gap is a property of
+/// the dispatch, which is this suite's subject.
+///
+/// `ah claude --detach` is the vehicle for the same reason the case above uses
+/// it: it is the one launch here whose child survives the liveness grace, so
+/// there are coordinates to assert at all. The branch under test is shared —
+/// `run_detachable` is the only place any of the twelve prints coordinates — so
+/// driving one command drives the mechanism all twelve reach.
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[test]
+fn test_a_detached_launch_asked_for_json_answers_with_a_payload() {
+    let fixture = Fixture::new();
+    let stub = StubServer::start();
+
+    let observed = fixture.detached_launcher_run_with(&["--json"]);
+    let stdout = String::from_utf8_lossy(&observed.output.stdout).to_string();
+
+    // The premise before the conclusion: a launch that held the foreground
+    // would print no coordinates in either form, and asserting the absence of
+    // prose in that output would pass vacuously.
+    assert!(
+        observed.detached,
+        "the launch had to detach for there to be coordinates:\n{}",
+        indent(&observed.combined())
+    );
+
+    // No prose. This is the half that fails on the regression: the human block
+    // labels its first line `session` in a ten-character column and follows the
+    // four lines with a diagnostic one, and a caller that asked for JSON must
+    // be handed neither.
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.starts_with("session   ") || line.starts_with("detached: pid ")),
+        "`--json` was passed, so the human coordinate block must not be printed:\n{}",
+        indent(&observed.combined())
+    );
+
+    // One JSON document, which is what a caller pipes into a parser.
+    let payload: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+        panic!(
+            "a `--json` launch's stdout has to parse ({error}):\n{}",
+            indent(&observed.combined())
+        )
+    });
+    assert_eq!(
+        payload["detached"],
+        serde_json::Value::Bool(true),
+        "the payload has to say that this launch detached — the one fact a machine caller \
+         cannot otherwise recover: {payload}"
+    );
+    let session_id = payload["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("`session_id` is the id every follow-up takes: {payload}"))
+        .to_string();
+    assert!(
+        !session_id.is_empty(),
+        "`session_id` is the id every follow-up takes: {payload}"
+    );
+
+    // The stored report, which needs no server: written before the launcher
+    // printed anything, so the payload's id answers from the run's first
+    // moment.
+    let report = fixture.ah(&["session", "report", &session_id], &[]);
+    assert!(
+        report.status.success(),
+        "`ah session report {session_id}` must answer immediately: {}{}",
+        String::from_utf8_lossy(&report.stdout),
+        String::from_utf8_lossy(&report.stderr)
+    );
+
+    // And each follow-up the payload carries, run verbatim.
+    let follow_up = payload["follow_up"]
+        .as_object()
+        .unwrap_or_else(|| panic!("`follow_up` is an object keyed by label: {payload}"));
+    let mut labels: Vec<&str> = follow_up.keys().map(String::as_str).collect();
+    labels.sort_unstable();
+    assert_eq!(
+        labels,
+        vec!["logs", "prompt", "stop"],
+        "the payload carries the same three follow-ups the block prints: {payload}"
+    );
+    for (label, command) in follow_up {
+        let printed = command
+            .as_str()
+            .unwrap_or_else(|| panic!("`follow_up.{label}` is a command line: {payload}"));
+        let mut argv: Vec<&str> = printed.split_whitespace().collect();
+        assert_eq!(
+            argv.first().copied(),
+            Some("ah"),
+            "{label} has to be a runnable command: {printed}"
+        );
+        argv.remove(0);
+        // `--message "<your next instruction>"` arrives as three words from the
+        // split above; rejoin the quoted argument so the command receives the
+        // one argument the payload spells.
+        let argv = rejoin_quoted(&argv);
+        assert!(
+            argv.contains(&session_id),
+            "{label} must take the payload's id verbatim, with no translation: {printed}"
+        );
+        let output = fixture.ah_against(&argv, stub.base_url());
+        assert!(
+            output.status.success(),
+            "the payload's `{label}` command has to run: `ah {}` exited {:?}\n{}{}",
+            argv.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // The ids the stub saw, in the request paths, unedited.
+    let requests = stub.requests();
+    for label in ["logs", "prompt", "stop"] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.contains(&format!("/api/v1/sessions/{session_id}/{label}"))),
+            "the payload's `{label}` command has to reach the server as a session id in the \
+             path, exactly as carried; the stub saw {requests:?}"
+        );
+    }
+}
+
 /// The detached child settles the session its launcher registered and printed.
 ///
 /// ## Why this needs its own case
@@ -783,12 +931,24 @@ impl Fixture {
     /// fixture. The slow `git` shim makes "survived the grace" a property of
     /// the fixture rather than of the machine.
     fn detached_launcher_run(&self) -> Observed {
-        let observed = self.detached_launcher_run_without_reaping();
+        self.detached_launcher_run_with(&[])
+    }
+
+    /// The same launch with extra flags, reaped the same way.
+    ///
+    /// `--json` is the one caller of this: under it the launch prints a payload
+    /// instead of the diagnostic line, so the child's pid is read from the run
+    /// directory's owner marker rather than from stdout — which is why the
+    /// reaping here is not simply `detached_pid`.
+    fn detached_launcher_run_with(&self, extra: &[&str]) -> Observed {
+        let observed = self.detached_launcher_run_without_reaping_with(extra);
         // Reaped BEFORE the follow-up commands run, so the child cannot still
         // be working while they are asserted against — and so nothing is left
         // behind if an assertion fails.
         let stdout = String::from_utf8_lossy(&observed.output.stdout).to_string();
-        if let Some(pid) = detached_pid(&stdout) {
+        if let Some(pid) = detached_pid(&stdout)
+            .or_else(|| owner_pid_under(&self.root.path().join("detached-runs-coordinates")))
+        {
             reap(pid);
         }
         observed
@@ -797,6 +957,10 @@ impl Fixture {
     /// The same launch, left running, for the case that waits for the child to
     /// settle the session itself.
     fn detached_launcher_run_without_reaping(&self) -> Observed {
+        self.detached_launcher_run_without_reaping_with(&[])
+    }
+
+    fn detached_launcher_run_without_reaping_with(&self, extra: &[&str]) -> Observed {
         let repo = self.root.path().join("coordinate-repo");
         std::fs::create_dir_all(&repo).expect("create the coordinate repo");
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -819,8 +983,9 @@ impl Fixture {
                 "--no-record",
                 "--no-sandbox",
                 "--non-interactive",
-                "a detached coordinate check",
-            ]);
+            ])
+            .args(extra)
+            .arg("a detached coordinate check");
         let output = run_within_budget(invocation);
         let detached = detached_log_under(&detached_runs);
         Observed { output, detached }
@@ -954,6 +1119,31 @@ fn detached_pid(stdout: &str) -> Option<u32> {
         .find_map(|line| line.strip_prefix("detached: pid "))
         .and_then(|rest| rest.split(',').next())
         .and_then(|pid| pid.trim().parse().ok())
+}
+
+/// The file the launcher writes into a detached run directory naming the
+/// process that owns the run's resources.
+///
+/// Known here as a private detail, the same way [`DETACHED_LOG_NAME`] is: under
+/// `--json` the launch prints no diagnostic line, so this is the only place the
+/// child's pid is recorded and the case has to read it to avoid leaking a
+/// process.
+const OWNER_MARKER_NAME: &str = "ah-review-run.owner";
+
+/// The pid a detached run under `root` records as its owner, if the marker is
+/// still there.
+///
+/// `None` once the child has finished with its resources and removed the
+/// marker, which is the same "nothing to reap" answer a dead pid gives.
+fn owner_pid_under(root: &Path) -> Option<u32> {
+    std::fs::read_dir(root).ok()?.flatten().find_map(|entry| {
+        std::fs::read_to_string(entry.path().join(OWNER_MARKER_NAME))
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
 }
 
 /// Stop a detached child, if it is still running.

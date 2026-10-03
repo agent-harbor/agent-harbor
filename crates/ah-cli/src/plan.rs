@@ -82,12 +82,15 @@ impl PlanArgs {
 
     /// Execute the `ah plan` command, dispatching to the selected subcommand
     /// (or the bare-new generation path when no subcommand is given).
-    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib, json: bool) -> Result<()> {
         match self.command {
-            Some(PlanCommand::New(args)) => args.run(config, ah_lib).await,
+            // `json` reaches `new` only: it is the detaching subcommand, and a
+            // detached launch is the one path on which `--json` was being
+            // dropped. The others neither detach nor emit a payload.
+            Some(PlanCommand::New(args)) => args.run(config, ah_lib, json).await,
             Some(PlanCommand::Refine(args)) => args.run(config, ah_lib).await,
             Some(PlanCommand::Status(args)) => args.run(config, ah_lib).await,
-            None => self.bare_new.run(config, ah_lib).await,
+            None => self.bare_new.run(config, ah_lib, json).await,
         }
     }
 }
@@ -701,7 +704,7 @@ impl PlanNewArgs {
     /// Goal resolution, output-path inference, the build-from-scratch phase
     /// gate, generation, validation and review all live in
     /// `ah-lib/loops/rigid/plan.ts`. This side only normalises the flags.
-    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib, json: bool) -> Result<()> {
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE any generation work: a detached
         // launch must cost the caller a liveness grace, not a round. The child
@@ -717,6 +720,7 @@ impl PlanNewArgs {
             // per pass, so the run as a whole names none and the session row
             // records none rather than a guess.
             agent: None,
+            json,
         };
         crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
