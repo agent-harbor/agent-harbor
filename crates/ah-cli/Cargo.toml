@@ -203,6 +203,16 @@ path = "src/bin/drive_alias_escape_probe.rs"
 name = "workspace_link_probe"
 path = "src/bin/workspace_link_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_drive_aliases_*`. Defines drive-letter aliases inside
+# the sandbox (`DefineDosDeviceW`, the `subst` primitive), queries them, and
+# runs the same operations through an alias and through the real path, per
+# Local-Sandboxing-on-Windows.md § 1.2 (Windows-Sandbox-Transparency M5).
+[[bin]]
+name = "drive_alias_probe"
+path = "src/bin/drive_alias_probe.rs"
+
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from
 # `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —
