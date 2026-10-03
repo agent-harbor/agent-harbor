@@ -850,7 +850,20 @@ async fn publish_terminal_state(
     }) {
         tracing::warn!("could not finish the detached run's report: {error:#}");
     }
-    if let Some(channel) = crate::session_progress::ProgressChannel::attach().await {
+    // `sessions` is `Some` exactly when this launch opened the session database
+    // and ran its registration, so it is the honest answer to "does this run
+    // have a registration to publish to". A launch that could not open the
+    // database at all passes `None` and falls back to the environment, which is
+    // what it had before. (`register_launch` is itself best-effort and reports
+    // rather than propagating, so a handle whose row write failed still names
+    // itself here — an id the producer uses and the monitor cannot resolve,
+    // which is `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md`
+    // and not fixable from this side.)
+    if let Some(channel) = crate::session_progress::ProgressChannel::attach(
+        sessions.map(crate::review_session::ReviewRunSessions::run_id),
+    )
+    .await
+    {
         channel.publish_finished(&finished).await;
     }
     if let Some(sessions) = sessions {

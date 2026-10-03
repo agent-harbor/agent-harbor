@@ -162,8 +162,8 @@ the artifact's identity and the command that reads it; the text stays behind tha
 boundary. A summary composed only of substrate-computed fields (how many issues, in
 which area) is `Trust::Substrate` and may be inlined.
 
-| Kind              | Detected by                                                        | Why it beats silence                                                        |
-| ----------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| Kind              | Detected by                                                           | Why it beats silence                                                         |
+| ----------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `issue.confirmed` | a durable issue artifact appearing, attributable to a spawned session | The parent may be duplicating the work, or building on the defect, right now |
 
 ### Two ways a session tells its parent something, and which to use
@@ -172,14 +172,14 @@ Both mechanisms are wanted, and they are not alternatives:
 
 - **An executive summary field is pulled.** `milestones/*.org` already carries
   `:executive_summary:` — a one-line status a reader fetches when it wants orientation.
-  It describes *continuous state*: what this work is, how far along, what was traded
+  It describes _continuous state_: what this work is, how far along, what was traded
   away. It changes constantly and must never generate an event, because "the summary
   changed" is not news.
 - **A command is pushed.** A session that has just confirmed something discrete invokes
-  the channel at the moment it happens. It describes an *event*: this thing became true.
+  the channel at the moment it happens. It describes an _event_: this thing became true.
 
-The test for which applies: if a reader would want to know *now*, it is an event; if a
-reader would want to know *when they next look*, it is a summary field. Applying that
+The test for which applies: if a reader would want to know _now_, it is an event; if a
+reader would want to know _when they next look_, it is a summary field. Applying that
 test, "I confirmed a defect" is an event and "this milestone is 40% done, having
 switched from Redis" is a summary — and giving either the other treatment produces
 exactly the two failure modes this spec is built around, silence and spam.
@@ -253,7 +253,7 @@ command handed back worked with exactly one of the commands that take an id.
 That mattered most once an agent-launching command stopped holding the foreground.
 Inside an agent session `ah review` spawns the run and returns its coordinates
 (`specs/Auto-Daemonization.md` §"Choosing foreground or detached"), so the id is the
-*only* handle on the run, and every command that takes an id has to accept it.
+_only_ handle on the run, and every command that takes an id has to accept it.
 
 Teardown reaps children before parents (`specs/Task-Resource-Management.md` §6): a
 child that fails to release its resources leaves the parent non-terminal rather than
@@ -399,6 +399,44 @@ to discover a path.
 
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
+
+### Whose queue a producer publishes to
+
+The queue is session-scoped, so a producer has to name a recipient session, and
+there are two sources for it. **An enclosing session wins; the run's own
+registration is the fallback.**
+
+1. `AH_SESSION_ID`, exported by the session bootstrap into every process it
+   launches. A child publishes to the agent that is waiting on it: that reader
+   cannot poll, it has a turn to finish, and its monitor is attached to **its
+   own** session's queue. Nothing carries an event up a parentage chain, so
+   addressing it anywhere else is silence as far as that reader is concerned.
+2. The session the command **registered for itself**. Since §_A fan-out run is a
+   parent session (M8)_ a run is a session, and since
+   [Auto-Daemonization.md](Auto-Daemonization.md) §_Detached agent launches for
+   agent callers_ every one of the twelve launching commands registers one
+   before it starts work. So a run launched from a plain shell still has a
+   resolvable recipient — itself — and its events wait in a queue
+   `ah agent monitor --session <run-id>` can open, because the row exists.
+
+These are different facts and both have to hold: "the agent sets `AH_SESSION_ID`
+for its children" and "a run is its own session". Putting them the other way
+round would redirect every detached child's `session.finished` away from the
+supervisor that launched it, because a detached child holds a registration of
+its own.
+
+A blank `AH_SESSION_ID` counts as unset in both directions. An id that names no
+session row is still used — the producer does not resolve it the way
+`ah agent monitor` does, which is the asymmetry recorded in §_Implementation
+gap_ — so an exported-but-empty variable must not become a queue key nothing can
+ever open.
+
+Neither source naming a session is ordinary (`ah review` run from a shell by a
+person) and is **one `debug` line**, not an absence: the producer says that it
+registered no session of its own and that `AH_SESSION_ID` named none either. The
+absence was measured to cost a database query to explain, after a detached
+three-reviewer run passed its one-hour soft threshold and published no
+`session.slow` at all while its own session row read `running`.
 
 ## Consuming it from a coding agent
 

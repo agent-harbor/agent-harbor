@@ -338,10 +338,18 @@ pub struct ReviewRunOptions<'a> {
     /// session".
     ///
     /// `ah review` publishes its one `session.finished` into the *enclosing*
-    /// session's queue, and `ProgressChannel::attach` returns `None` when
-    /// `AH_SESSION_ID` is unset — so a run with `None` here publishes nothing
-    /// and a test cannot see the event at all. Set it to make the
-    /// notification observable in the ledger's `agent_session_events` table.
+    /// session's queue when there is one, which is what this names. Set it to
+    /// make the notification observable under a recipient the case chose,
+    /// in the ledger's `agent_session_events` table.
+    ///
+    /// `None` no longer means "publishes nothing". Since M5 of
+    /// `milestones/2026-10-01-agentic-ux-improvements.milestones.org` the run's
+    /// **own** registered session is the fallback recipient
+    /// (`session_progress::resolve_recipient_session`), so a run with no
+    /// enclosing session still publishes — to itself, keyed by the run id. A
+    /// case that wants the event addressed to a session it can name has to name
+    /// one here; a case that only counts events for a subject does not care,
+    /// because the subject is the run id either way.
     ///
     /// Always applied, in both directions: unset, the variable is REMOVED from
     /// the child rather than inherited, so whether a case sees events is a

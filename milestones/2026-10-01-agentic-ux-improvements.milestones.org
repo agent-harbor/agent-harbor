@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M4 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 is small, self-contained and worth taking early for the measurement value it restores -- and it is now the nominal current milestone. Note for whoever takes M5: M4 added `review_detach::run_detachable`, which registers a session for every detached launch and settles it in the child, so a run that is a session and cannot publish to itself is now a shape eleven more commands have. That helper's detached branch now honours `--json` as well, against the coordinate payload `specs/Auto-Daemonization.md` § "The same coordinates for a machine caller" declares, so M5 is changing an output path whose machine shape is already stated.
+  :next_steps: M1-M5 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is the nominal current milestone: `issue.confirmed` has a specification and no implementation, which is the campaign's most valuable output reaching a supervisor only if it happens to read a file.
   :last_updated: 2026-10-03
-  :current_milestone: M5
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4); self-publication (M5) has not.
+  :current_milestone: M6
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), and self-publication with it (M5).
   :END:
 
 * Introduction
@@ -182,6 +182,57 @@
     contract's own struct literals or misses the record's. The invariant is held
     by =encode= being the only place the column's spelling exists, and by the
     merge guard's test, which does fail on a regression.
+  - *M5's soft threshold is crossed by waiting 900ms, not by a paused clock.*
+    The plan's Verification promised a paused test clock. It is not available
+    to these cells: =with_slow_detector= measures elapsed time with
+    =std::time::Instant=, which =tokio::time::pause()= does not move, so a
+    paused clock makes the detector's loop fire instantly and *never* reach its
+    threshold rather than crossing it at once. Moving the detector onto a
+    swappable clock is a change to the product's own timekeeping and not a
+    detail of this milestone. The cells therefore use a 200ms threshold and
+    900ms of work — the same device the M3 sibling in the same file
+    (=test_a_stalled_subject_surfaces_as_slow_on_the_monitor_stream=) already
+    used, so it is a known quantity rather than a new one — and what decides is
+    the detector's own loop, not a wall-clock deadline.
+  - *M5's fallback recipient is driven through a real =ah review= for one of
+    the two publishing sites, and only one.* The resolver's own cells are
+    unit-level and the two =session_report= cells publish in-process, so
+    neither pins what a *call site* hands =attach= — a site that passed =None=
+    would restore the defect for its own path with every resolver cell still
+    green, which was measured: mutating all four to =None= left 33 cells across
+    the notification suites passing.
+    =a_detached_run_outside_any_session_publishes_to_its_own_queue= closes that
+    for =ReviewInvocation::finish_unreported_run=, end to end through the real
+    binary with =AH_SESSION_ID= removed; it is the only cell in its suite that
+    fails under that mutation, its sibling
+    (=the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id=)
+    being indifferent because it names an enclosing session.
+    =review_detach::publish_terminal_state= — the site the other eleven
+    launching commands reach — is **not** pinned the same way: a =None= there
+    is caught by nothing, because no cell drives a detached =ah plan= or
+    =ah implement= to a terminal state, which needs a mocked agent rather than
+    the setup failure =review_detached_launch= is built on. Nor does any cell
+    drive a detached fan-out that reaches its *reviewers*, which
+    =review_detached_launch='s own module documentation already records.
+  - *M5's two integration cells mutate the process environment.* The recipient
+    resolution reads =AH_SESSION_ID= through =std::env::var=, which is the
+    production path and the whole of the filed defect, so pinning what an
+    *unset* variable does means unsetting it rather than passing =None= to a
+    seam. Both cells are =#[serial_test::serial(ah_session_environment)]= and
+    an RAII guard restores whatever the runner exported, so they are safe
+    beside each other and under =cargo nextest='s process-per-test model. A
+    future runner that executed this binary's tests as threads of one process
+    *without* honouring the serial key would make them race with any test that
+    reads those variables.
+  - *M5 does not close the producer/consumer asymmetry beside it.*
+    =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md=
+    stays open and is narrowed by nothing here: the producer still uses an
+    =AH_SESSION_ID= it cannot resolve as a session, while =ah agent monitor=
+    requires a row. M5 only guarantees that the *fallback* recipient is
+    resolvable, because a registration is a row. Applying one rule to both ends
+    means resolving the recipient through =AgentSessionRecords= inside
+    =attach=, which changes behaviour for every caller that today publishes to
+    an unresolvable id, and is that issue's own fix rather than this one's.
 
 * Milestones
 
@@ -937,7 +988,7 @@
 
 ** M5: A run that is a session can publish to its own session
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: small
    :END:
 
@@ -951,44 +1002,131 @@
     =let recipient_session = non_empty(std::env::var(ENV_SESSION_ID).ok())?;=
 
     The invocation had not set =AH_SESSION_ID=, and the code did exactly what it says.
-    But the run *is* a session — it registers one — so the environment should be a
-    fallback and not the only source.
+    But the run *is* a session — it registers one — so the environment must stop
+    being the *only* source. (The plan's wording here said the environment should
+    become "a fallback"; it is the other way round, and the deliverable below
+    records why.)
 
 *** Deliverables
-    - [ ] =ProgressChannel::attach= resolves its recipient from the run's *own*
-      registration when it has one, falling back to =AH_SESSION_ID=
-    - [ ] A command that registers a session and then cannot publish to it logs the
-      reason at debug level, so the next occurrence is one log line rather than an
-      absence
-    - [ ] The precedence is documented where =AH_SESSION_ID= is, since "the agent
-      sets it for children" and "a run is its own session" are different facts that
-      both need to be true
+    - [X] =ProgressChannel::attach= resolves its recipient from *both* sources
+      rather than from the environment alone. One function states the
+      precedence — =session_progress::resolve_recipient_session= — and =attach=
+      takes the run's own registered session as an argument, which the four
+      call sites supply as =sessions.map(ReviewRunSessions::run_id)= because
+      only the caller knows whether the registration happened.
+
+      **The precedence is the other way round from the plan's sentence, and
+      deliberately.** An enclosing =AH_SESSION_ID= wins; the run's own
+      registration is the fallback. That is what the issue itself asks for in
+      two places ("=AH_SESSION_ID= naming a *different* recipient (an enclosing
+      supervisor) when set"; "an enclosing supervisor's id should win over a
+      self-registered one, because the supervisor is the reader that cannot
+      poll"), and the measurement that settles it is M4's: a detached child
+      holds a registration of its own
+      (=review_detach::DetachedChildSettlement=), and nothing carries an event
+      up a parentage chain — =ah agent monitor= reads one session's queue and
+      resolves nothing else — so preferring the registration would redirect
+      every detached launch's =session.finished= away from the agent waiting on
+      it and into a queue that agent is not attached to.
+      =test_an_external_ah_session_id_still_wins_for_a_child= is that case, and
+      it fails under the inverted precedence. The fallback is what closes the
+      filed defect: with nothing enclosing the run, the recipient is the run
+      itself, whose row the registrar has just written — so the events wait in
+      a queue =ah agent monitor --session <run-id>= can actually open.
+      (=ReviewRunSessions::register_launch= is best-effort, so a handle whose
+      row write failed still names itself; that leaves an id the producer uses
+      and the monitor cannot resolve, which is the separate open issue below
+      and not fixable from this side.) A blank value in either source counts as
+      absent, so an exported-but-empty variable cannot become a queue key
+      nothing resolves
+    - [X] A command that cannot resolve a recipient logs the reason at debug
+      level rather than leaving an absence: =recipient_or_log= emits one line
+      naming *both* sources it looked at ("registered no session of its own",
+      =AH_SESSION_ID=), and the successful line now carries
+      =recipient_source= so which source won is greppable — asserted by
+      =test_a_registered_run_publishes_to_itself_without_ah_session_id= off the
+      producer's real log output, so the field cannot quietly go away. The
+      absence was measured to cost a database query to explain, which is the
+      whole of the issue's Evidence section
+    - [X] The precedence is documented where =AH_SESSION_ID= is:
+      =specs/Agent-Notification-Channel.md= § Lifecycle gains
+      § "Whose queue a producer publishes to", which states the two sources, the
+      order, why reversing them breaks children, the blank-value rule and the
+      one debug line; and =ENV_SESSION_ID='s own doc comment plus the module
+      header in =crates/ah-cli/src/session_progress.rs= point at
+      =resolve_recipient_session=, whose documentation carries the argument.
+      The =review-harness= =enclosing_session= option's documentation said in so
+      many words that a run with no enclosing session "publishes nothing and a
+      test cannot see the event at all", which this makes false; it and
+      =test_a_run_publishes_session_finished_only_after_every_child_is_terminal='s
+      preamble are corrected rather than left to mislead the next reader
 
 *** Verification
-    Catalog metadata: =@tag notifications=, =@tag agent-notification-channel=
-    and =@spec specs/Agent-Notification-Channel.md=. Determinism: the soft
-    threshold is crossed with a paused test clock rather than by waiting, so
-    neither layer is time-bound.
+    Catalog metadata: =@tag notifications= and =@tag agent-notification-channel=
+    on every entry, plus =@tag unit= for the two in
+    =crates/ah-cli/src/session_progress.rs= and =@tag integration= for the two
+    in =crates/ah-cli/tests/session_report.rs= and the one in
+    =crates/ah-cli/tests/review_detached_launch.rs=, whose module-level block
+    already carries =@tag agent-notification-channel= and the two =@spec= lines.
+    **No =@spec= line** on an entry, unlike
+    this file's other milestones: the catalog has no =spec= field and does not
+    recognise the directive, so the line would survive verbatim inside the
+    entry's =details_markdown= (see *Known testing limitations*). Each tag is on
+    its own test's doc comment, because the module-level =//! @tag= block
+    =session_report.rs= already carries reaches no entry.
 
-    - test_name: test_the_recipient_resolver_prefers_the_runs_own_registration
-      description: The recipient resolver returns the run's own registered session when it has one and AH_SESSION_ID only when it does not, asserted over all four combinations of the two sources. Fails if the environment remains the only source, which is the one-line defect that disabled the slow detector
-      status: pending
+    Determinism, corrected from the plan: there is **no paused test clock**.
+    =with_slow_detector= measures elapsed time with =std::time::Instant=, which
+    =tokio::time::pause()= does not move, so a paused clock makes the detector's
+    loop spin without ever reaching its threshold rather than crossing it
+    instantly. The soft threshold is instead 200ms with work that sleeps 900ms —
+    the device this file's M3 sibling
+    (=test_a_stalled_subject_surfaces_as_slow_on_the_monitor_stream=) already
+    uses — so what decides is the detector's own loop and not a wall-clock
+    deadline, and the whole suite runs in about two seconds. Recorded under
+    *Known testing limitations* as well.
+
+    Layers: two unit entries on the resolver itself; two crate-integration
+    entries that drive the production =attach=, the production registrar and the
+    real =ah agent monitor= binary against a database the case controls; and one
+    end-to-end entry that runs the real =ah review --detach= with
+    =AH_SESSION_ID= removed and reads the run's own queue, because neither of
+    the first two layers pins what a *call site* hands =attach=. What that last
+    one does not reach — =review_detach::publish_terminal_state=, and a detached
+    fan-out that gets as far as its reviewers — is recorded under *Known testing
+    limitations*.
+
+    The two integration entries resolve the recipient through the **real**
+    environment: that one =std::env::var= call is the production path and is the
+    whole of the live defect, so a case that pins what an unset =AH_SESSION_ID=
+    does has to unset it rather than pass =None= to a seam. Both are
+    =#[serial_test::serial(ah_session_environment)]= and restore what the runner
+    exported on drop.
+
+    - test_name: test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own
+      description: The recipient resolver over both sources in all four combinations -- neither, the registration alone, the environment alone, and both, where the enclosing session wins. Asserted as the id AND the source that named it, so "right by accident" cannot pass. Fails if the environment remains the only source, which is the one-line defect that disabled the slow detector, and fails the other way if the precedence is inverted. Renamed from the plan's test_the_recipient_resolver_prefers_the_runs_own_registration, which names the opposite rule to the one the deliverable argues for and the issue asked for
+      status: passing
       file: crates/ah-cli/src/session_progress.rs
 
     - test_name: test_an_unresolvable_recipient_is_logged_rather_than_silent
-      description: A command with no registration and no AH_SESSION_ID emits one debug line naming why it cannot publish. Fails if the next occurrence is again an absence rather than a log line
-      status: pending
+      description: A command with no registration and no AH_SESSION_ID emits exactly one debug line, naming both sources it looked at. The premise is asserted first -- a resolvable recipient emits no such line -- so it cannot pass by complaining always. Fails if the next occurrence is again an absence rather than a log line
+      status: passing
       file: crates/ah-cli/src/session_progress.rs
 
     - test_name: test_a_registered_run_publishes_to_itself_without_ah_session_id
-      description: A run that registers a session and crosses its slow threshold with AH_SESSION_ID unset publishes session.slow to its own queue. Fails if the recipient still comes only from the environment, which silently disabled the slow detector for a two-hour live run
-      status: pending
+      description: A run that registers a session through the production registrar and crosses its slow threshold with AH_SESSION_ID genuinely unset publishes one session.slow, read back off the real ah agent monitor's stdout with the run's own id and nothing else. The premise is the defect's own state -- the run's row exists and reads running -- asserted before the conclusion. Fails if the recipient still comes only from the environment, which silently disabled the slow detector for a two-hour live run
+      status: passing
       file: crates/ah-cli/tests/session_report.rs
 
     - test_name: test_an_external_ah_session_id_still_wins_for_a_child
-      description: A child launched with AH_SESSION_ID publishes to its parent, not to itself. Fails if the fix inverts the precedence and children start reporting to themselves
-      status: pending
+      description: A child that has a registration of its own AND an enclosing AH_SESSION_ID publishes to its parent: the supervisor's queue carries the one session.finished and the child's own queue -- which resolves, so emptiness is a routing fact rather than an unreadable id -- carries nothing. Fails if the fix inverts the precedence and children start reporting to themselves, which is where every detached launch's event would go
+      status: passing
       file: crates/ah-cli/tests/session_report.rs
+
+    - test_name: a_detached_run_outside_any_session_publishes_to_its_own_queue
+      description: The real `ah review --detach` binary, launched with AH_SESSION_ID REMOVED, publishes its one session.finished into its own session's queue and into no other -- the live defect's exact invocation, a detached run started from a plain shell. Added by M5's verification pass, because the resolver cells and the in-process integration cells are all indifferent to what a call site hands `attach`: mutating all four production sites to `None` left 33 cells across the notification suites green, and this is the one cell that fails. Waits for the event rather than reading once, because the child writes its report before it publishes
+      status: passing
+      file: crates/ah-cli/tests/review_detached_launch.rs
 
 ** M6: A confirmed issue reaches the supervising agent
    :PROPERTIES:

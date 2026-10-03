@@ -11,13 +11,13 @@
 //! — live in `ah_notification_routing::agent_session_producers`; what lives here
 //! is the wiring that the CLI process needs and the crate cannot know:
 //!
-//!   * **whose queue.** The recipient is the session this process runs *inside*
-//!     (`AH_SESSION_ID`), not the work it spawns. An `ah review` run is now a
-//!     session of its own (`crate::review_session`), but it is not the session
-//!     a monitor is attached to: keying the queue by the run's own id would put
-//!     every event in a namespace nobody is reading. The run id is the event's
-//!     *subject*, carried in the summary and in `follow_up`; the enclosing
-//!     session is its recipient.
+//!   * **whose queue.** The recipient is a *session*, never the work the
+//!     process spawns: the run id is the event's **subject**, carried in the
+//!     summary and in `follow_up`. Two sessions can be the recipient and
+//!     [`resolve_recipient_session`] states the precedence between them, which
+//!     is this module's one interesting decision — see its documentation, and
+//!     `specs/Agent-Notification-Channel.md` § "Whose queue a producer
+//!     publishes to".
 //!   * **which database.** The same file `ah agent monitor` opens — the unified
 //!     daemon database. A producer writing anywhere else is a channel that is
 //!     silently empty.
@@ -32,11 +32,15 @@
 //! it was meant to replace. The failures are logged at `warn` so they are
 //! diagnosable.
 //!
-//! ## No monitor, no lines
+//! ## No recipient, no lines
 //!
-//! [`ProgressChannel::attach`] answers `None` when this process is not running
-//! inside an agent session. There is then no parent to notify, and writing
-//! events into a queue nobody will ever read would only grow the database.
+//! [`ProgressChannel::attach`] answers `None` when neither source names a
+//! session: nothing launched this process inside one and it registered none of
+//! its own. There is then nobody to notify, and writing events into a queue
+//! whose key nothing resolves would only grow the database. That case is a
+//! `debug` line rather than an absence, because the absence is what made a
+//! two-hour run's silence take a database query to explain
+//! (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -49,8 +53,13 @@ use ah_notification_routing::{
 use tracing::{debug, warn};
 
 /// Environment variable carrying the session this process runs inside — the
-/// **recipient** of every event published here. Exported by the session
-/// bootstrap, and the same variable `ah agent monitor` resolves from.
+/// **first choice of recipient** for every event published here. Exported by
+/// the session bootstrap, and the same variable `ah agent monitor` resolves
+/// from.
+///
+/// It is not the only source. A command that registers a session of its own
+/// publishes to *that* session when this variable is unset; the precedence,
+/// and why it is this way round, is [`resolve_recipient_session`].
 pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 
 /// Environment variable carrying the organization the session was bootstrapped
@@ -91,15 +100,23 @@ impl ProgressChannel {
         }
     }
 
-    /// Attach to the queue of the session this process runs inside, or `None`
-    /// when there is none.
+    /// Attach to the queue of the session this process publishes to, or `None`
+    /// when neither source names one.
+    ///
+    /// `registered_session` is the session **this run registered for itself**,
+    /// when it has one — `ReviewRunSessions::run_id`, threaded in from the
+    /// caller because only the caller knows whether the registration happened.
+    /// [`resolve_recipient_session`] decides between it and [`ENV_SESSION_ID`].
     ///
     /// The database is opened **read/write but never created**: a producer is
     /// not a schema owner, and conjuring an empty database would make a
     /// misconfigured path look like a quiet channel. Its absence is a `debug`
     /// line, not an error — running `ah review` outside a session is ordinary.
-    pub async fn attach() -> Option<Self> {
-        let recipient_session = non_empty(std::env::var(ENV_SESSION_ID).ok())?;
+    pub async fn attach(registered_session: Option<&str>) -> Option<Self> {
+        let recipient = recipient_or_log(
+            registered_session,
+            non_empty(std::env::var(ENV_SESSION_ID).ok()).as_deref(),
+        )?;
         let org_id = non_empty(std::env::var(ENV_TENANT_ID).ok())
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
         let database = match ah_local_db::Database::default_daemon_path() {
@@ -148,10 +165,12 @@ impl ProgressChannel {
         debug!(
             component = "ah-cli",
             operation = "session_progress",
-            recipient_session = %recipient_session,
-            "publishing notifications to the enclosing session's queue"
+            recipient_session = %recipient.session_id,
+            recipient_source = recipient.source.as_str(),
+            "publishing notifications to {}",
+            recipient.source.describe_queue()
         );
-        Some(Self::with_queue(queue, org_id, recipient_session))
+        Some(Self::with_queue(queue, org_id, recipient.session_id))
     }
 
     /// Publish the one `session.finished` for `run`, retracting any standing
@@ -202,6 +221,128 @@ impl ProgressChannel {
             );
         }
     }
+}
+
+/// Which of the two sources named the recipient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipientSource {
+    /// [`ENV_SESSION_ID`]: the session this process was launched *inside*, set
+    /// by whoever launched it.
+    EnclosingSession,
+    /// The session this run registered for itself.
+    OwnRegistration,
+}
+
+impl RecipientSource {
+    /// A stable token for the log line, so an operator can grep which source
+    /// won without parsing prose.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnclosingSession => "enclosing_session",
+            Self::OwnRegistration => "own_registration",
+        }
+    }
+
+    /// How the `debug` line names the queue this source resolved to.
+    #[must_use]
+    pub fn describe_queue(self) -> &'static str {
+        match self {
+            Self::EnclosingSession => "the enclosing session's queue",
+            Self::OwnRegistration => "this run's own session queue",
+        }
+    }
+}
+
+/// The queue every event is addressed to, and where its id came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipient {
+    /// The session whose queue receives the events.
+    pub session_id: String,
+    /// Which source named it.
+    pub source: RecipientSource,
+}
+
+/// Decide whose queue a producer in this process publishes to.
+///
+/// `registered_session` is the session this run registered for itself (`None`
+/// for a command that registers none, or whose registration failed);
+/// `enclosing_session` is [`ENV_SESSION_ID`] as read from the environment.
+/// Blank or whitespace-only values in either source are treated as absent, so
+/// an exported-but-empty variable cannot become a recipient nothing resolves.
+///
+/// ## The precedence, and why it is this way round
+///
+/// **An enclosing session wins; the run's own registration is the fallback.**
+///
+/// Both of these have to stay true at once, and they are different facts:
+///
+///   * *an agent sets [`ENV_SESSION_ID`] for the processes it launches*, so a
+///     child reports to the agent that is waiting on it. That reader cannot
+///     poll — it has a turn to finish — and its `ah agent monitor` is attached
+///     to **its own** session's queue. Nothing propagates an event up a
+///     parentage chain, so addressing it anywhere else is silence as far as
+///     that reader is concerned. Inverting the precedence would redirect every
+///     detached child's `session.finished` away from the supervisor that
+///     launched it, because a detached child *does* hold a registration of its
+///     own (`review_detach::DetachedChildSettlement`).
+///   * *a run is its own session.* Since M8 of the notification campaign — and
+///     for all twelve launching commands since M4 of this one — a run registers
+///     a session row before it starts work. When nothing launched it inside a
+///     session there is still a resolvable recipient, which is the run itself,
+///     and the events wait in a queue `ah agent monitor --session <run-id>` can
+///     open because the row exists.
+///
+/// The fallback is the whole of
+/// `issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`: a
+/// detached three-reviewer run crossed its one-hour soft threshold and
+/// published no `session.slow` at all, because the environment was the only
+/// source and the launching shell had named no session. The case that most
+/// needs the channel — a detached run whose caller has exited — was the case
+/// least likely to have an ambient [`ENV_SESSION_ID`].
+#[must_use]
+pub fn resolve_recipient_session(
+    registered_session: Option<&str>,
+    enclosing_session: Option<&str>,
+) -> Option<Recipient> {
+    let named = |value: Option<&str>| {
+        value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
+    };
+    if let Some(session_id) = named(enclosing_session) {
+        return Some(Recipient {
+            session_id,
+            source: RecipientSource::EnclosingSession,
+        });
+    }
+    Some(Recipient {
+        session_id: named(registered_session)?,
+        source: RecipientSource::OwnRegistration,
+    })
+}
+
+/// [`resolve_recipient_session`], with the unresolvable case logged rather than
+/// left as an absence.
+///
+/// The absence is what cost a two-hour run its slow detector: the producer
+/// never attached, there was no `recipient_session` line at debug level, and
+/// establishing *why* took a query against the daemon database. One line names
+/// both sources it looked at, so the next occurrence is a log line instead of
+/// an investigation.
+fn recipient_or_log(
+    registered_session: Option<&str>,
+    enclosing_session: Option<&str>,
+) -> Option<Recipient> {
+    let resolved = resolve_recipient_session(registered_session, enclosing_session);
+    if resolved.is_none() {
+        debug!(
+            component = "ah-cli",
+            operation = "session_progress",
+            environment_variable = ENV_SESSION_ID,
+            "publishing no notifications: this command registered no session of its own and \
+             AH_SESSION_ID names no enclosing session, so there is no queue to publish to"
+        );
+    }
+    resolved
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -414,5 +555,179 @@ mod tests {
         let outcome =
             with_slow_detector(None, "review", "run_x", MIN_SLOW_POLL, async { "done" }).await;
         assert_eq!(outcome, "done");
+    }
+
+    /// The recipient resolver over **both** sources, in all four combinations.
+    ///
+    /// The defect this pins is one line long: the recipient used to come from
+    /// the environment and nothing else, so a run that had registered a session
+    /// of its own published nothing when no enclosing session was named — which
+    /// is what silently disabled the slow detector for a detached run
+    /// (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
+    /// The fourth combination is the other half of the rule and the one a
+    /// well-meaning fix gets backwards: with both sources present the enclosing
+    /// session still wins, because it is the reader that cannot poll and
+    /// nothing carries an event up a parentage chain.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own() {
+        // 1. Neither source: nobody to tell.
+        assert_eq!(
+            resolve_recipient_session(None, None),
+            None,
+            "with no registration and no enclosing session there is no resolvable queue",
+        );
+
+        // 2. The registration alone — the case that published nothing at all.
+        assert_eq!(
+            resolve_recipient_session(Some("run-1"), None),
+            Some(Recipient {
+                session_id: "run-1".to_string(),
+                source: RecipientSource::OwnRegistration,
+            }),
+            "a run that registered a session publishes to it when nothing encloses it",
+        );
+
+        // 3. The environment alone — a child of an agent that registers nothing.
+        assert_eq!(
+            resolve_recipient_session(None, Some("ses_parent")),
+            Some(Recipient {
+                session_id: "ses_parent".to_string(),
+                source: RecipientSource::EnclosingSession,
+            }),
+        );
+
+        // 4. Both: the enclosing session wins. Asserted as the id AND the
+        //    source, because "run-1" could be right by accident while the
+        //    reasoning behind it was not.
+        let both = resolve_recipient_session(Some("run-1"), Some("ses_parent"))
+            .expect("two named sources resolve to one of them");
+        assert_eq!(
+            both,
+            Recipient {
+                session_id: "ses_parent".to_string(),
+                source: RecipientSource::EnclosingSession,
+            },
+            "an enclosing supervisor outranks the run's own registration; inverting this \
+             makes every detached child report to itself",
+        );
+
+        // And a variable that is exported empty is not a recipient: it would
+        // key a queue nothing resolves, which is the asymmetry
+        // `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md`
+        // is about. Blank in either position falls through to the other source.
+        assert_eq!(
+            resolve_recipient_session(Some("run-1"), Some("   ")),
+            Some(Recipient {
+                session_id: "run-1".to_string(),
+                source: RecipientSource::OwnRegistration,
+            }),
+        );
+        assert_eq!(resolve_recipient_session(Some("  "), Some("")), None);
+    }
+
+    /// Captures whatever a subscriber writes, so a test can assert on log lines.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().expect("captured log").clone()).expect("utf-8 log")
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured log").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Resolve a recipient with everything logged to `captured`.
+    fn resolve_capturing(
+        registered: Option<&str>,
+        enclosing: Option<&str>,
+        captured: &CapturedLog,
+    ) -> Option<Recipient> {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || recipient_or_log(registered, enclosing))
+    }
+
+    /// A command with nothing to publish to says so, once, naming both sources.
+    ///
+    /// The regression is an *absence*: the producer never attached, no
+    /// `recipient_session` was logged even at debug level, and the only way to
+    /// establish why a run had published nothing was to query the daemon
+    /// database. The premise is asserted first — a resolvable recipient emits
+    /// no such line — so this cannot pass by logging the complaint always.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn test_an_unresolvable_recipient_is_logged_rather_than_silent() {
+        // The premise: a resolvable recipient does not complain.
+        let resolvable = CapturedLog::default();
+        assert!(
+            resolve_capturing(Some("run-1"), None, &resolvable).is_some(),
+            "a registered run resolves a recipient",
+        );
+        let resolvable = resolvable.text();
+        assert!(
+            !resolvable.contains("publishing no notifications"),
+            "a run with a recipient must not be told it has none: {resolvable}",
+        );
+
+        // The conclusion: no registration and no AH_SESSION_ID is one line.
+        let unresolvable = CapturedLog::default();
+        assert_eq!(
+            resolve_capturing(None, None, &unresolvable),
+            None,
+            "neither source names a session",
+        );
+        let logged = unresolvable.text();
+        let complaints: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("publishing no notifications"))
+            .collect();
+        assert_eq!(
+            complaints.len(),
+            1,
+            "exactly one line, so the next occurrence is a log line and not an \
+             investigation: {logged}",
+        );
+        let complaint = complaints[0];
+        assert!(
+            complaint.contains("DEBUG"),
+            "at debug level, because running outside a session is ordinary: {complaint}",
+        );
+        assert!(
+            complaint.contains(ENV_SESSION_ID),
+            "it names the environment variable that was not set: {complaint}",
+        );
+        assert!(
+            complaint.contains("registered no session of its own"),
+            "and the other source it looked at, so the reason is in the line rather than \
+             inferred from its absence: {complaint}",
+        );
     }
 }

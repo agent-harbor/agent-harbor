@@ -506,6 +506,97 @@ async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id()
     reap_if_alive(child_pid);
 }
 
+/// A detached run with **no** enclosing session publishes its one
+/// `session.finished` to its own queue, through the real command.
+///
+/// ## The live failure, at the boundary the other cells stop short of
+///
+/// `issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`: a
+/// detached three-reviewer run passed its soft threshold and published nothing
+/// at all, because `ProgressChannel::attach` took its recipient from
+/// `AH_SESSION_ID` and the launching shell had exported none. M5 made the run's
+/// own registration the fallback recipient — but the resolver is only half of
+/// that. The other half is the four production call sites each handing `attach`
+/// the session their run registered, and a call site that passes `None`
+/// reintroduces the defect for its own path while every resolver test stays
+/// green.
+///
+/// `the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id` is
+/// this cell's control: the same run, the same failure, the same publishing
+/// site, with `AH_SESSION_ID` set — so it pins the *winning* source and is
+/// indifferent to what the call site passes. This one is the only cell in the
+/// suite that is not: with nothing enclosing the run, the argument is the whole
+/// of the recipient, and `attach(None)` here is a run that publishes nothing.
+///
+/// The event is waited for rather than read once, because the child writes its
+/// report before it publishes.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[tokio::test]
+async fn a_detached_run_outside_any_session_publishes_to_its_own_queue() {
+    let fixture = E2eFixture::new();
+    // The same slow `git` the control cell uses: without it the child dies
+    // inside the launcher's liveness grace and the launch itself reports a
+    // failure, which is a different cell's subject.
+    fixture.install_slow_git_shim();
+    let output = fixture.review_inside(&["--detach"], true, None);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "a detached launch reports whether the run was STARTED, and it was:\n{combined}"
+    );
+    let run_id = fixture.run_id();
+
+    // THE PREMISE, in the shape the defect was measured in: the run registered
+    // a session of its own, and nothing enclosing it named a recipient.
+    let report = fixture.wait_for_finished_report();
+    assert_eq!(
+        report["state"].as_str(),
+        Some("finished"),
+        "the detached run has to reach a terminal state: {report}"
+    );
+    let (status, _) = fixture.run_session_row().await;
+    assert_eq!(
+        status, "failed",
+        "the run must have registered a session row of its own, or there is no \
+         fallback recipient for this cell to be about"
+    );
+
+    // THE CONCLUSION: the event is in the run's OWN queue.
+    let to_itself = fixture.wait_for_finished_events_in(&run_id).await;
+    assert_eq!(
+        to_itself.len(),
+        1,
+        "a detached run with no enclosing session publishes exactly one \
+         session.finished, to itself — publishing none is the filed defect, and is what \
+         a call site that hands `attach` a `None` restores:\n{combined}"
+    );
+    assert!(
+        to_itself[0].contains(&run_id),
+        "and it names the run: {to_itself:?}"
+    );
+    assert!(
+        to_itself[0].contains("failed"),
+        "with the outcome the run actually reached: {to_itself:?}"
+    );
+
+    // And not in the queue the control cell reads, which nothing named here:
+    // "it published" and "it published to the right session" are different
+    // facts and this cell asserts both.
+    let to_the_control_session = fixture.finished_events_in(PARENT_SESSION).await;
+    assert!(
+        to_the_control_session.is_empty(),
+        "nothing enclosed this run, so no event may be addressed to a session the \
+         invocation never named: {to_the_control_session:?}"
+    );
+}
+
 /// `--no-detach` holds the foreground even inside an agent shell, and the
 /// foreground behaviour is the one it has always had.
 ///
@@ -1075,8 +1166,25 @@ impl E2eFixture {
         command.output().expect("run ah")
     }
 
-    /// `ah review changes`, with or without an agent shell around it.
+    /// `ah review changes`, with or without an agent shell around it, launched
+    /// inside [`PARENT_SESSION`].
     fn review(&self, extra: &[&str], in_agent_shell: bool) -> std::process::Output {
+        self.review_inside(extra, in_agent_shell, Some(PARENT_SESSION))
+    }
+
+    /// [`Self::review`] with the enclosing session named by the caller.
+    ///
+    /// `enclosing` is `None` for the invocation the filed defect was observed
+    /// in: a detached run started from a plain shell, with no supervising agent
+    /// to have exported `AH_SESSION_ID`. The variable is REMOVED rather than
+    /// left to the runner, so whose queue the run publishes to is this cell's
+    /// choice and not an artifact of how the suite was invoked.
+    fn review_inside(
+        &self,
+        extra: &[&str],
+        in_agent_shell: bool,
+        enclosing: Option<&str>,
+    ) -> std::process::Output {
         let mut command = Command::new(ah_bin());
         command
             .current_dir(&self.caller)
@@ -1084,10 +1192,6 @@ impl E2eFixture {
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", &self.database)
             .env("AH_TENANT_ID", ORG)
-            // The recipient of the run's `session.finished`. The child inherits
-            // it, which is what makes a detached run's event reach the agent
-            // that launched it.
-            .env("AH_SESSION_ID", PARENT_SESSION)
             .env("PATH", self.path_env())
             .env_remove("AH_DETACH_AGENTS")
             .arg("--config")
@@ -1101,6 +1205,13 @@ impl E2eFixture {
             ])
             .arg(&self.run_dir)
             .args(extra);
+        // The recipient of the run's `session.finished` when there is one. The
+        // child inherits it, which is what makes a detached run's event reach
+        // the agent that launched it.
+        match enclosing {
+            Some(session) => command.env("AH_SESSION_ID", session),
+            None => command.env_remove("AH_SESSION_ID"),
+        };
         if in_agent_shell {
             command.env("IN_AGENT_SHELL", "review");
         } else {
@@ -1175,6 +1286,11 @@ impl E2eFixture {
 
     /// Every `session.finished` in the launching session's queue.
     async fn finished_events(&self) -> Vec<String> {
+        self.finished_events_in(PARENT_SESSION).await
+    }
+
+    /// Every `session.finished` in `session_id`'s queue.
+    async fn finished_events_in(&self, session_id: &str) -> Vec<String> {
         let url = format!("sqlite:{}", self.database.display());
         let db = ah_local_db::Database::open(&url, &Default::default())
             .await
@@ -1184,13 +1300,34 @@ impl E2eFixture {
              WHERE org_id = ? AND session_id = ? ORDER BY id ASC",
         )
         .bind(ORG)
-        .bind(PARENT_SESSION)
+        .bind(session_id)
         .fetch_all(db.pool())
         .await
-        .expect("read the launching session's queue");
+        .expect("read the session's queue");
         rows.into_iter()
             .filter(|(kind, _)| kind == "session.finished")
             .map(|(_, summary)| summary)
             .collect()
+    }
+
+    /// `session_id`'s `session.finished` events, waited for rather than read
+    /// once.
+    ///
+    /// The child finishes its stored report BEFORE it publishes
+    /// (`ReviewInvocation::finish_unreported_run` writes the report, then
+    /// attaches), so a terminal report is not evidence that the event has
+    /// landed yet. Polling is what keeps this a claim about the event being
+    /// published at all rather than a race against the writer — the same
+    /// mistake as the read-before-write one filed against this file's log
+    /// assertions.
+    async fn wait_for_finished_events_in(&self, session_id: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let events = self.finished_events_in(session_id).await;
+            if !events.is_empty() || Instant::now() >= deadline {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }

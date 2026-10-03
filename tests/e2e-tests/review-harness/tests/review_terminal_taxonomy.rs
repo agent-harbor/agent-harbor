@@ -444,11 +444,13 @@ const ORDERING_RUN_ID: &str = "terminal-taxonomy-ordering-run";
 /// ## What is measured, and what is not
 ///
 /// The event is real here, not inferred: the run is given an enclosing session
-/// (`AH_SESSION_ID`), so `ProgressChannel::attach` succeeds and the one
-/// `session.finished` lands in the ledger's `agent_session_events` table,
-/// where this counts the rows for this run's subject. A run with no enclosing
-/// session publishes nothing at all, which is why the option is set rather
-/// than left to whatever the test runner exported.
+/// (`AH_SESSION_ID`), so `ProgressChannel::attach` resolves that session as the
+/// recipient and the one `session.finished` lands in the ledger's
+/// `agent_session_events` table, where this counts the rows for this run's
+/// subject. The option is set rather than left to whatever the test runner
+/// exported so that the recipient is a session this case named — M5 made the
+/// run's own registration the fallback recipient, so an unset `AH_SESSION_ID`
+/// would still publish, just addressed to the run itself.
 ///
 /// The ordering itself is read off the sampled sequence rather than off the
 /// end state, because the end state is identical whether the ordering held or

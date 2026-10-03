@@ -60,6 +60,7 @@ use crate::review_loop::{
     ReviewConflictResolution, ReviewConflictResolverAgent, ReviewConflictSide,
     resolve_review_conflict, review_loop_resolves_conflicts, validate_review_loop_mode,
 };
+use crate::review_session::ReviewRunSessions;
 use crate::session_progress::{ProgressChannel, slow_threshold_for, with_slow_detector};
 use crate::session_report::{
     finish_report_with_loop, harvest_narrative, reports_dir, start_report,
@@ -991,8 +992,14 @@ impl ReviewInvocation {
         // or on the detach decision, so it cannot clobber the detailed report a
         // fan-out already assembled, and so it is one predicate rather than a
         // list of failure sites to keep in step.
-        self.finish_unreported_run(run_id, &run_dir, run_started, review_result.as_ref().err())
-            .await;
+        self.finish_unreported_run(
+            run_id,
+            &run_dir,
+            run_started,
+            review_result.as_ref().err(),
+            run_sessions.as_ref(),
+        )
+        .await;
 
         // The fan-out path (`run_prepared_reviewers`) decides the parent's
         // terminal state itself, because only it knows whether every child's
@@ -1029,6 +1036,7 @@ impl ReviewInvocation {
         run_dir: &Path,
         started: Instant,
         error: Option<&anyhow::Error>,
+        run_sessions: Option<&crate::review_session::ReviewRunSessions>,
     ) {
         if self.common.dry_run {
             return;
@@ -1069,7 +1077,12 @@ impl ReviewInvocation {
                 "could not finish the report of a run that never reported: {report_error:#}"
             );
         }
-        if let Some(channel) = ProgressChannel::attach().await {
+        // The run's own registration is the recipient when nothing encloses
+        // this process — which is the detached case, where this backstop is the
+        // only thing that will ever report the failure.
+        if let Some(channel) =
+            ProgressChannel::attach(run_sessions.map(ReviewRunSessions::run_id)).await
+        {
             channel.publish_finished(&finished).await;
         }
     }
@@ -1138,7 +1151,9 @@ impl ReviewInvocation {
                 }) {
                     tracing::warn!("could not finish the failed detached run's report: {error:#}");
                 }
-                if let Some(channel) = ProgressChannel::attach().await {
+                if let Some(channel) =
+                    ProgressChannel::attach(run_sessions.map(ReviewRunSessions::run_id)).await
+                {
                     channel.publish_finished(&finished).await;
                 }
                 if let Some(sessions) = run_sessions {
@@ -1429,11 +1444,14 @@ impl ReviewInvocation {
         }
 
         // Attached once, before anything is launched, so the whole run — its
-        // slow detector included — publishes into one queue: the *enclosing*
-        // session's, which is the parent agent's and the one a monitor is
-        // reading. `None` when this process is not inside a session, in which
-        // case there is nobody to notify.
-        let progress_channel = ProgressChannel::attach().await;
+        // slow detector included — publishes into one queue. Which one is
+        // `session_progress::resolve_recipient_session`'s decision: the
+        // *enclosing* session when something launched this run inside one,
+        // because that is the agent a monitor is reading for; otherwise the run
+        // registered its own session and publishes to that. `None` only when
+        // neither holds, in which case there is nobody to notify.
+        let progress_channel =
+            ProgressChannel::attach(run_sessions.map(ReviewRunSessions::run_id)).await;
         let run_id = review_run_id(run_dir).to_string();
         let review_started = Instant::now();
 

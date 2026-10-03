@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use ah_cli::review_session::ReviewRunSessions;
 use ah_cli::session_progress::{ProgressChannel, with_slow_detector};
 use ah_cli::session_report::{finish_report, harvest_narrative, start_report};
 use ah_notification_routing::{
@@ -167,11 +168,22 @@ impl ReportFixture {
 
     /// Record the parent's session row, as the session bootstrap would.
     async fn record_session(&self, session_id: &str, status: &str) {
+        self.record_session_in(session_id, status, ORG).await;
+    }
+
+    /// [`Self::record_session`] in a named organization.
+    ///
+    /// `ReviewRunSessions` registers under `TenantContext::default()`, and
+    /// `ah agent monitor` reads a queue under the organization on the **session
+    /// record**, so a case that mixes a hand-recorded session with a
+    /// product-registered one has to record both in the same organization or
+    /// the monitor will answer "no such session" for one of them.
+    async fn record_session_in(&self, session_id: &str, status: &str, org: &str) {
         sqlx::query("INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, ?, ?, ?)")
             .bind(session_id)
             .bind(status)
             .bind("2026-09-27T00:00:00Z")
-            .bind(ORG)
+            .bind(org)
             .execute(self.store.pool())
             .await
             .expect("record a session");
@@ -206,7 +218,15 @@ impl ReportFixture {
     }
 
     fn monitor(&mut self, args: &[&str]) -> std::process::Output {
+        self.monitor_as(ORG, args)
+    }
+
+    /// [`Self::monitor`] acting inside a named organization, which is what a
+    /// session registered by `ReviewRunSessions` needs: it writes
+    /// `TenantContext::default()` rather than this fixture's `ORG`.
+    fn monitor_as(&mut self, org: &str, args: &[&str]) -> std::process::Output {
         let mut command = self.command();
+        command.env("AH_TENANT_ID", org);
         command.args(["agent", "monitor"]);
         command.args(args);
         let output = command.output().expect("run ah agent monitor");
@@ -720,6 +740,329 @@ async fn test_report_answers_while_the_run_is_still_in_flight() {
     assert!(!missing.status.success());
     let stderr = String::from_utf8_lossy(&missing.stderr);
     assert!(stderr.contains("run_nobody_started"), "stderr: {stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// M5: a run that is a session publishes to its own session
+// ---------------------------------------------------------------------------
+
+/// The organization `ReviewRunSessions` registers a run under
+/// (`TenantContext::default()`), which is therefore the one a monitor reading a
+/// product-registered run has to act inside.
+const REGISTERED_ORG: &str = ah_local_db::DEFAULT_TENANT_ID;
+
+/// `AH_SESSION_ID` / `AH_DAEMON_DB_PATH` / `AH_TENANT_ID`, restored on drop.
+///
+/// The recipient resolution reads the **real** environment — that one `var`
+/// call is the production path and the thing the live defect was about — so a
+/// case that wants to pin what an unset `AH_SESSION_ID` does has to actually
+/// unset it rather than pass `None` to a seam. Both cells that do are
+/// `#[serial_test::serial]` under one key, and this guard puts back whatever
+/// the runner exported so the rest of the binary is unaffected.
+struct EnvironmentUnderTest(Vec<(&'static str, Option<String>)>);
+
+impl EnvironmentUnderTest {
+    /// Point the producer at `database`, in the organization a registration
+    /// writes, with `session` as `AH_SESSION_ID` (`None` to unset it).
+    fn new(database: &Path, session: Option<&str>) -> Self {
+        let saved = ["AH_SESSION_ID", "AH_DAEMON_DB_PATH", "AH_TENANT_ID"]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect();
+        std::env::set_var("AH_DAEMON_DB_PATH", database);
+        // Unset rather than set: the producer then falls back to
+        // `DEFAULT_TENANT_ID`, which is the organization the registration it is
+        // about to publish for was written in.
+        std::env::remove_var("AH_TENANT_ID");
+        match session {
+            Some(session) => std::env::set_var("AH_SESSION_ID", session),
+            None => std::env::remove_var("AH_SESSION_ID"),
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for EnvironmentUnderTest {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+/// Captures whatever a subscriber writes, so a case can assert on the
+/// producer's own log lines.
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("captured log").clone()).expect("utf-8 log")
+    }
+
+    /// A subscriber writing into this buffer, for the duration of the guard.
+    fn as_default(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .finish(),
+        )
+    }
+}
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("captured log").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+    type Writer = Self;
+
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Register `run_id` as a session the way a launching command does, and settle
+/// it so a monitor on its queue drains and exits instead of streaming forever.
+async fn registered_run(database: &Path, run_id: &str, workspace: &Path) -> ReviewRunSessions {
+    let sessions = ReviewRunSessions::with_database_path(database, run_id)
+        .await
+        .expect("open the fixture's session database");
+    sessions
+        .register_run(
+            "Codebase review over all tracked files",
+            workspace,
+            ah_domain_types::AgentSoftware::Claude,
+            &[],
+        )
+        .await;
+    sessions
+}
+
+/// One session's `status` and `org_id`, straight out of the ledger.
+async fn session_row(store: &NotificationStore, session_id: &str) -> Option<(String, String)> {
+    sqlx::query_as("SELECT status, org_id FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .fetch_optional(store.pool())
+        .await
+        .expect("read the session row")
+}
+
+/// A run that registered a session publishes to **itself** when nothing
+/// enclosing named a recipient.
+///
+/// ## The live failure this is the regression for
+///
+/// A detached three-reviewer run passed its one-hour soft threshold and
+/// published no `session.slow` at all, while its own session row existed and
+/// read `running` the whole time
+/// (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
+/// `ProgressChannel::attach` resolved its recipient from `AH_SESSION_ID` and
+/// nothing else, the launching shell had exported none, and the producer
+/// therefore never attached — silently, in exactly the case the channel exists
+/// for, because a detached run's caller has exited and the notification is the
+/// only thing that can tell it anything.
+///
+/// So the premise is asserted in the state the defect was observed in: the
+/// run's row exists and reads `running`, and `AH_SESSION_ID` is genuinely unset
+/// in this process rather than passed as a `None` to a seam.
+///
+/// Determinism: the threshold is 200ms and the work sleeps past it, so the
+/// detector's own loop decides, not the machine's speed.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[serial_test::serial(ah_session_environment)]
+#[tokio::test]
+async fn test_a_registered_run_publishes_to_itself_without_ah_session_id() {
+    let mut fixture = ReportFixture::new("registered-run-publishes-to-itself").await;
+    let run_id = "3f9ac0de-2222-4000-8000-00000000c0de";
+    let _environment = EnvironmentUnderTest::new(&fixture.database, None);
+    let sessions = registered_run(&fixture.database, run_id, &fixture.path("caller-repo")).await;
+
+    // THE PREMISE, in the shape the defect was measured in.
+    assert_eq!(
+        session_row(&fixture.store, run_id).await,
+        Some(("running".to_string(), REGISTERED_ORG.to_string())),
+        "the run must have registered its own session, running, before it publishes",
+    );
+    assert!(
+        std::env::var("AH_SESSION_ID").is_err(),
+        "the case is an invocation with no enclosing session named",
+    );
+
+    // The production resolution: no environment, one registration. Its own log
+    // line is captured, because "which source won" has to be greppable: the
+    // defect was diagnosed by querying the database, for want of one line.
+    let captured = CapturedLog::default();
+    let channel = {
+        let _logging = captured.as_default();
+        ProgressChannel::attach(Some(run_id))
+            .await
+            .expect("a run that registered a session has a queue to publish to")
+    };
+    let attached = captured.text();
+    fixture.log.record(format!("attach logged: {attached}"));
+    assert!(
+        attached.contains("own_registration"),
+        "the attach line must name the source that won, as a token an operator can \
+         grep: {attached}",
+    );
+    assert!(
+        attached.contains(run_id),
+        "and the recipient it resolved: {attached}",
+    );
+    assert!(
+        !attached.contains("enclosing_session"),
+        "nothing enclosed this run, so that source must not be claimed: {attached}",
+    );
+
+    // The real detector loop, as `ah review` wraps its reviewer phase.
+    let threshold = Duration::from_millis(200);
+    with_slow_detector(Some(&channel), "review", run_id, threshold, async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    })
+    .await;
+
+    // Settled so the monitor drains and exits rather than streaming forever —
+    // the same call the run itself makes on its way out.
+    sessions.finish_run(TerminalOutcome::Failed, true).await;
+    let (status, _) = session_row(&fixture.store, run_id)
+        .await
+        .expect("the run's row survives being settled");
+    assert_ne!(status, "running", "the run was settled before it was read");
+
+    // And the events are on the run's OWN queue, read by the real monitor with
+    // the id the run printed and nothing else.
+    let observed = events(&fixture.monitor_as(REGISTERED_ORG, &["--session", run_id]));
+    fixture.log.record(format!("observed: {observed:#?}"));
+    let slow: Vec<&serde_json::Value> = observed
+        .iter()
+        .filter(|event| {
+            event["kind"] == "session.slow"
+                && event["summary"].as_str().is_some_and(|s| s.contains(run_id))
+        })
+        .collect();
+    assert_eq!(
+        slow.len(),
+        1,
+        "a run past its soft threshold publishes one `session.slow` to its own session, \
+         which is what a detached run launched from a shell was publishing nowhere: \
+         {observed:#?}",
+    );
+    assert_eq!(slow[0]["retracted"], serde_json::json!(false));
+    assert_eq!(slow[0]["trust"], serde_json::json!("substrate"));
+    assert_eq!(
+        slow[0]["follow_up"],
+        serde_json::json!(format!("ah session report {run_id}")),
+        "and it names the command that turns the event into detail",
+    );
+}
+
+/// A child launched with `AH_SESSION_ID` publishes to its **parent**, even
+/// though it has a registration of its own.
+///
+/// ## Why this is the other half, and not a formality
+///
+/// The two facts pull in opposite directions. An agent exports `AH_SESSION_ID`
+/// into everything it launches, and that supervisor is the reader that cannot
+/// poll; a run is also its own session, and since M4 *every* detached launch
+/// registers one and settles it from inside the child
+/// (`review_detach::DetachedChildSettlement`). So a fix that preferred the
+/// run's own registration would not merely be a different choice — it would
+/// redirect every detached child's `session.finished` away from the agent
+/// waiting on it, into a queue that agent's monitor is not attached to, and
+/// nothing carries an event up a parentage chain to repair that.
+///
+/// The conclusion is asserted both ways round: the parent's queue has the
+/// event, and the child's own queue — which **resolves**, so emptiness is a
+/// routing fact and not an unreadable id — has nothing.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[serial_test::serial(ah_session_environment)]
+#[tokio::test]
+async fn test_an_external_ah_session_id_still_wins_for_a_child() {
+    let mut fixture = ReportFixture::new("external-session-id-wins-for-a-child").await;
+    let child_run = "4a0bd1ef-3333-4000-8000-00000000beef";
+    let supervisor = "ses_enclosing_supervisor";
+    let _environment = EnvironmentUnderTest::new(&fixture.database, Some(supervisor));
+
+    // The enclosing agent's session, as its bootstrap would have recorded it,
+    // already ended so the monitor on it drains and exits.
+    fixture.record_session_in(supervisor, "completed", REGISTERED_ORG).await;
+    // And the child's own registration, which is what makes this a real
+    // conflict between two resolvable recipients rather than a one-sided case.
+    let sessions = registered_run(&fixture.database, child_run, &fixture.path("caller-repo")).await;
+    sessions.finish_run(TerminalOutcome::Succeeded, true).await;
+
+    assert_eq!(
+        std::env::var("AH_SESSION_ID").ok().as_deref(),
+        Some(supervisor),
+        "the case is a child launched inside an enclosing session",
+    );
+    assert!(
+        session_row(&fixture.store, child_run).await.is_some(),
+        "and the child registered a session of its own, so both sources name one",
+    );
+
+    let channel = ProgressChannel::attach(Some(child_run))
+        .await
+        .expect("both sources name a session, so one of them is the recipient");
+    let finished = FinishedRun::session(
+        child_run,
+        "review",
+        TerminalOutcome::Succeeded,
+        Duration::from_secs(12),
+    );
+    channel.publish_finished(&finished).await;
+
+    // The parent's queue has it.
+    let to_parent = events(&fixture.monitor_as(REGISTERED_ORG, &["--session", supervisor]));
+    fixture.log.record(format!("to the supervisor: {to_parent:#?}"));
+    let announced: Vec<&serde_json::Value> = to_parent
+        .iter()
+        .filter(|event| {
+            event["kind"] == "session.finished"
+                && event["summary"].as_str().is_some_and(|s| s.contains(child_run))
+        })
+        .collect();
+    assert_eq!(
+        announced.len(),
+        1,
+        "the supervisor that launched the child is the recipient: {to_parent:#?}",
+    );
+
+    // The child's own queue does not, and the id resolves, so this is not the
+    // monitor refusing an unknown session.
+    let to_itself = fixture.monitor_as(REGISTERED_ORG, &["--session", child_run]);
+    assert!(
+        to_itself.status.success(),
+        "the child's own session must resolve, or an empty stream would prove nothing: {}",
+        String::from_utf8_lossy(&to_itself.stderr),
+    );
+    let to_itself = events(&to_itself);
+    fixture.log.record(format!("to itself: {to_itself:#?}"));
+    assert!(
+        to_itself.is_empty(),
+        "a child with an enclosing session must not report to itself; inverting the \
+         precedence is how every detached launch stops reaching the agent waiting on \
+         it: {to_itself:#?}",
+    );
 }
 
 // ---------------------------------------------------------------------------
