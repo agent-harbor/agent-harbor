@@ -82,15 +82,18 @@ it.**
 - the work to lift it is tracked.
 
 Today's refusals that meet this bar: children the shim cannot load into (the architecture gate of
-§ 5.8, lifted by a shim for that architecture) and processes started on the session's behalf by an
-out-of-process broker (§ 2.1, where AppContainer mode is the boundary).
+§ 5.8, lifted by a shim for that architecture), processes started on the session's behalf by an
+out-of-process broker (§ 2.1, where AppContainer mode is the boundary), and a drive-letter alias in
+the measurement-only posture with the § 5.8 safety net off, which has no private device map to hold
+one (§ 2.1; lifted by the map itself, which is that posture's whole difference).
 
-One boundary operation is still refused where this section calls for virtualization — creating a
-drive-letter alias: see the interim note in § 5.11 and the plan in
-[Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org).
-Links are no longer refused (M3): in the workspace they are link nodes in the branch, in a writable
+No boundary operation is refused any longer where this section calls for virtualization
+([Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)).
+Links are not refused (M3): in the workspace they are link nodes in the branch, in a writable
 carve-out they are created on the host (§ 5.11) — on both transports and in both § 5.8 postures,
-since the WinFsp adapter implements reparse points (M4).
+since the WinFsp adapter implements reparse points (M4). Drive-letter aliases are not refused (M5):
+they are session-owned entries in the private device map (§ 5.8, "Drive-letter aliases defined in
+the session").
 
 ### Dual-mode architecture
 
@@ -170,6 +173,10 @@ Interpose mode confines a process only if the shim DLL can be **loaded into it**
     - A **job object with `JOB_OBJECT_UILIMIT_HANDLES`** (and the other `UILIMIT_*` restrictions) blocks the USER-handle/shatter and clipboard vectors that some `ShellWindows`/DDE brokering relies on; note that a job object bounds process _lifetime_ for the session cohort (§ 4.3) but does **not** by itself confine a process the broker parents outside the job.
 
   The first two rows' gaps are the direct-`Nt*`/unhooked-code residue already acknowledged in § 1 and § 2's boundary statement; the kernel-enforced answer to all three is AppContainer mode (§ 2, § 18), not the interpose hooks.
+
+- **Drive-letter aliases without the § 5.8 device map (refused, a limitation of that posture).** A `subst`, `DefineDosDevice` or drive-letter `NtCreateSymbolicLinkObject` inside the sandbox is virtualized as a session-owned entry in the private device map (§ 5.8, "Drive-letter aliases defined in the session"). The measurement-only posture with the safety net off (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=0`) has **no** private device map, so there is nowhere private to put one: unhooked, `DefineDosDevice` is serviced by CSRSS in the caller's logon-session map — the host's. There the shim refuses the request with `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`, as it does for a drive-letter link in any host DOS-device directory (`\GLOBAL??`, a logon session's) in every posture, and for the letters the session itself depends on (its workspace and backstore drives and every drive § 5.8 redirects). Pinned by `e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map`.
+
+- **A path through an alias is classified by what the alias names when the path is classified (residual race).** The shim resolves an alias before it classifies a path (§ 5.11) and passes the caller's own spelling to the real call, which the kernel resolves again. A process that redefines the letter between the two — a race between two sandboxed processes, under their own control — makes the open reach the new target under the old class. Under the § 5.8 map the open still resolves through the session's map, so the workspace stays the branch and a redirected drive stays served by the adapter, which enforces the blacklist itself; what the race can reach is an un-redirected drive, as an unhooked access can (§ 1, § 2's boundary statement). The same window exists for a link swapped below a carve-out (§ 5.11, "Links in a writable carve-out"). The kernel-enforced answer is AppContainer mode.
 
 ---
 
@@ -417,6 +424,13 @@ The target used to be an unreachable NT device (`\Device\AgentHarborFsSafetyNet_
 - **The mount follows the map, and is now a property of the mode rather than an accident.** An interpose session installs a WinFsp (KBP) mount **iff** it installs this device map. The mount has exactly two jobs in interpose mode and both are predicated on the map: it is the map's redirect target, and it is where the T8 per-file fallback opens a file whose forward was declined (see below). The decision therefore lives in one place, `ah_fs_snapshots::windows_interpose_safety_net_enabled`, consulted by both the provider (which mounts) and the launcher (which redirects). Before that, the two read the environment independently and the provider mounted unconditionally: with the safety net off, an interpose session still spawned an `agentharborfs-winfsp-host`, created a branch, returned an `exec_path` inside it, and left behind a second `FsCore` with an upper layer disjoint from the one serving the forwarded handles — a host process, a branch and a core that nothing ever resolved through. Pinned by `e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely`, which asserts **zero** adapter operations for a workspace workload with the net off, and non-zero pass-through-dominated traffic for the same workload with it on.
 - **Isolation consequence of the override, stated plainly.** With the safety net off there is no second line of defence: a syscall that escapes the shim's hook coverage reaches the **host workspace** directly rather than landing in the session's overlay. The first paragraph of this section is still true — the hooks are the primary mechanism, and `e2e_windows_sandbox_interpose_no_safety_net_still_isolates` pins that they hold — but the shim has a known, still-open coverage hole: Cygwin's `fork()` overwrites Detours' entry-point stub, so forked children can run entirely unhooked (`crates/agentharborfs-interpose-shim/src/windows/resume_hook.rs`, whose fix is still dead code). That is why the default is ON and the override is an explicit opt-in for measurement, never a production posture. The provider emits a `tracing::warn!` naming the consequence whenever the override is honoured, so a session that ran without the net says so.
 - **Lifecycle:** the device map is per-process. It's installed via `NtSetInformationProcess(ProcessDeviceMap)` on the suspended child handle before `ResumeThread`, and dies with the child — no explicit teardown is required.
+- **Drive-letter aliases defined in the session (Windows-Sandbox-Transparency M5, § 1.2).** A `subst`, a `DefineDosDevice` or a drive-letter `NtCreateSymbolicLinkObject` inside the sandbox becomes an entry in this private directory, owned by the **session**: it stays usable after the process that defined it exits, as a `subst` drive does on a normal system, it is visible to every process of the session (they all bind this directory) and to nothing else, it never reaches the host's device map, and it is removed at teardown.
+  - **Who owns it.** A symbolic link in an object directory is a temporary object (a permanent one needs `SeCreatePermanentPrivilege`), named for as long as some handle to it is open — the rule `DeviceMapHandles` documents for the launcher's own entries. So the launcher owns aliases the same way: `run_in_job_object_with_dlls_and_device_map` starts a small **alias broker** (`crates/ah-sandbox-windows/src/drive_alias_broker.rs`) beside the private directory and keeps it, like `_device_map_guards`, until the job has drained. The broker creates each alias with the primitive the launcher uses for its own entries and holds the handle until the alias is removed or the session ends, when dropping it unlinks every alias. A sandboxed process asks it over a named pipe published in `AGENTHARBORFS_DEVICE_MAP_ALIAS_PIPE` (propagated like the directory, below); the broker serves only processes in the session's job object (`GetNamedPipeClientProcessId` + `IsProcessInJob`). The request and its encoding are `ah_win_device_map::alias`.
+  - **Semantics.** As `DefineDosDevice` documents (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-definedosdevicew>): a definition is pushed on the letter's earlier ones; `DDD_REMOVE_DEFINITION` removes the newest, or the newest one matching the target — by prefix, or exactly with `DDD_EXACT_MATCH_ON_REMOVE`; a DOS target is made absolute against the caller's current directory (in the caller, as `DefineDosDevice` does) and stored as its NT path, `C:\work` → `\??\C:\work`. Stacked definitions are stored as CSRSS stores them — the link target's `Length` covers the active one and its `MaximumLength` all of them, NUL-separated — so `QueryDosDevice` lists them all, newest first. A drive-letter `NtCreateSymbolicLinkObject` of `\??\X:` (or `X:` under a handle to this directory) is an exclusive raw definition (`STATUS_OBJECT_NAME_COLLISION` on a defined letter) and returns a handle opened on the session's link. `DDD_LUID_BROADCAST_DRIVE` has nobody to notify inside the session and does nothing.
+  - **Where it deliberately differs, for isolation.** The letters the session depends on — the workspace and backstore drives and every drive this map redirects — cannot be redefined or removed (`ERROR_ACCESS_DENIED`): an alias there would take the redirect away from the whole session, or make a workspace spelling name something the classifier does not think it names. A **raw** target is kept only in a form that resolves through this map: `\??\X:\…` or `\??\UNC\…`. A device or volume spelling (`\Device\HarddiskVolume3\work`, `\??\Volume{…}\work`, `\GLOBAL??\C:\work`) is rewritten to the drive letter that volume has on the host (`\??\C:\work`, which is what `QueryDosDevice` then reports), and one with no drive letter (a shadow copy, a volume mounted only on a folder, a non-volume device) is refused with `ERROR_ACCESS_DENIED`: a device spelling reaches the volume past this map's redirect of its drive letter, and the classifier could not name what is behind it. An `NtCreateSymbolicLinkObject` alias belongs to the session like any other — closing the caller's handle does not remove it, as it would outside the sandbox; `DefineDosDevice`'s removal does.
+  - **Classification.** A path through an alias is classified by where the alias leads (§ 5.11, "A second drive letter aliasing the workspace volume"). The shim caches what each letter resolves to per process, and the broker bumps a generation counter after every change, in a section named by `AGENTHARBORFS_DEVICE_MAP_ALIAS_GENERATION`; a cached answer is valid for one generation, so a process that looked at a letter before another process defined it sees the alias. With no broker (no private map) nothing in the session can change a letter and the cache never expires.
+  - **Without a private map** (the safety net off) there is no broker, and the shim refuses the request — § 2.1.
+  - Regression coverage: `e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system` (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, probe `drive_alias_probe`) on the interpose transport and the WinFsp transport — `subst` and `DefineDosDevice` work and outlive their processes; reads, writes, mkdir, rename, delete, listing, a relative read with the alias as the current directory and a handle's final path give the same results through the alias as through the real path, in the branch; a blacklisted file stays denied, a carve-out is written on the host and a read-only passthrough directory is not writable through an alias, exactly as through the real path; a process that looked first sees a later alias; stacking, `subst /D`; and, observed from outside the session, the host's device map unchanged during and after the session, the aliases in the private directory while it runs and gone after teardown — proven to fail on the pre-M5 shim. `e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map` pins § 2.1. Unit tests: `crates/ah-sandbox-windows/tests/drive_alias_broker.rs` (ownership, stacking, reserved letters, the job check, teardown, against real NT objects), the broker's and `ah_win_device_map::alias`'s own, and the shim's (`dealias_*`, `drive_letter_links_are_placed_by_the_directory_they_name`, `alias_broker::tests`).
 - **Process-tree coverage — this is the part that is easy to get wrong.** `NtSetInformationProcess(ProcessDeviceMap)` binds the map to **exactly one process and is not inherited by its children**: _"This is only used when the lookup is occurring within the same process, no other process on the system see the new DosDevices map"_ ([Project Zero, "Windows Drivers are True'ly Tricky"](https://projectzero.google/2015/10/windows-drivers-are-truely-tricky.html); reproduced on Windows 11 26200). A sandboxed workload is a process _tree_ — a shell that runs compilers, linkers and git — so binding only the launched child covers the shell and **nothing the shell runs**. Coverage is therefore obtained by having each process bind the map to itself: the launcher publishes the private directory's absolute NT object path in `AGENTHARBORFS_DEVICE_MAP_DIRECTORY`, and the interpose shim — which Detours propagates into every descendant — binds it from its DLL entry point, before any of the new process's own code runs. Re-binding from outside (e.g. on a job-object new-process notification) is not an option: by the time an external watcher learns a process exists, it has already resolved paths. The primitive lives in `crates/ah-win-device-map`, whose module docs carry the measurements; regression coverage is `per_process_device_map_does_not_reach_descendants_without_a_rebind`, `descendants_see_the_redirected_drive_after_rebinding` and `interpose_shim_binds_the_device_map_in_its_dll_entry_point` in `crates/ah-sandbox-windows/tests/device_map_lifetime.rs`.
 - **No shadow directory.** The private directory is created with plain `NtCreateDirectoryObject`. It needs no shadow: the object manager already falls back to `\GLOBAL??` when a name misses a process device map (XP and later), so a child whose map holds a single drive letter still resolves `C:` and launches images out of `C:\Windows\System32`. It also _cannot_ have one — a directory created by `NtCreateDirectoryObjectEx` with a shadow is rejected by `NtSetInformationProcess(ProcessDeviceMap)` with `STATUS_INVALID_PARAMETER`. That global fallback is what makes drive-symlink _deletion_ dangerous (an open of `<private dir>\D:` that misses returns the host's `\GLOBAL??\D:`), which is why the launcher creates before deleting and proves an object's own name with `NtQueryObject` before destroying it.
 - **Scope:** drive-letter level only, and **that is wider than the hook gap it exists for.** An open the shim forwards goes through the AgentHarborFS daemon and uses a real NTFS handle on the backstore returned via `DuplicateHandle`, so the _data_ path for forwarded handles is unaffected — `read`/`write`/`mmap` on such a handle never reach the adapter, which is the property [AgentHarborFS-Core-Testing.md](../AgentHarborFS/AgentHarborFS-Core-Testing.md) **T4** pins. But a DOS device map redirects a drive letter and never a subtree, so the redirect is _not_ limited to resolutions that bypass every hook: it also catches (a) paths the shim deliberately hands back to the real syscall after classifying them § 5.2 row 3 read-only passthrough, (b) the kernel's own image opens, section creations and page-ins inside `NtCreateUserProcess`, which are not path APIs any shim can hook, and (c) — until 2026-09-24 — **the shim's own classifier I/O**: `canonicalize_for_daemon` called `GetLongPathNameW` on every path it classified, which opens and enumerates the parents of the path's components — through the map, and unlogged, because it runs under the hooks' re-entrancy guard. All three land on `agentharborfs-winfsp-host` as `BranchPassthrough`. The escape census (`AGENTHARBORFS_WINFSP_OP_CENSUS` joined with the shim's hook logs by `bench/escape_census.py`; research log, 2026-09-23) measured the split: gating the classifier's `GetLongPathNameW` removed **~90 %** of a `gcc` compile's adapter operations and **~95 %** of a whole Nim bootstrap's, while class (b) is 1.8–4.2 %. Class (c) is now gone: the classifier resolves 8.3 names only where they can alias a classification root, against the host volume rather than through the map (§ 5.6), and a whole Nim bootstrap serves 1.73 M adapter operations instead of 32.1 M (research log, 2026-09-24). What remains from the sandbox tree is loader-mapped images, processes' startup-directory opens and, on the Nim bootstrap, ~0.03 % of operations in which sandboxed `git`/`cc1` named paths inside the interpose backstore; no other unhooked access to an ordinary file or directory was observed. An earlier revision of this bullet said (b) was "the overwhelming majority"; that was an inference from hook logs that could not see (c), and the census refutes it. Per-class counts **and per-callback latencies** are available via `AGENTHARBORFS_WINFSP_OP_COUNTERS` (`crates/agentharborfs-winfsp-host/src/op_counters.rs`), which is the § 21 "forwarded-handle vs hidden-mount fallback rates" metric.
@@ -821,15 +835,14 @@ host — proven to fail against a pre-fix shim.
 > identity of a drive it knows about. Two further aliasing mechanisms onto the
 > same volume were open until 2026-09-30, and are **closed** below.
 >
-> **Interim — conflicts with § 1.2.** The first closure below refuses _creating_ a drive-letter
-> alias. That keeps the host isolated but breaks transparency: a build step that runs `subst` fails
-> inside the sandbox and works outside it. The refusal stays as the fail-closed behaviour until
-> session-owned aliases replace it
-> ([Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org)
-> M5). The second closure refused creating a boundary-crossing link until M3 (2026-10-03), which
-> replaced the refusal with resolution: see "Links in a writable carve-out" below. The _resolve_
-> halves are permanent: under § 1.2 they are what keeps a virtualized alias or link classified by
-> its real target.
+> **History — the refusals that conflicted with § 1.2 are gone.** The first closure below refused
+> _creating_ a drive-letter alias until M5 (2026-10-03) of
+> [Windows-Sandbox-Transparency.milestones.org](../../milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org),
+> which made an alias a session-owned entry in the private device map (§ 5.8, "Drive-letter
+> aliases defined in the session"). The second closure refused creating a boundary-crossing link
+> until M3 (2026-10-03), which replaced the refusal with resolution: see "Links in a writable
+> carve-out" below. The _resolve_ halves are permanent: under § 1.2 they are what keeps a
+> virtualized alias or link classified by its real target.
 
 **A second drive letter aliasing the workspace volume (closed 2026-09-30).** A
 sandboxed process can create a _second_ drive letter that aliases the workspace
@@ -843,27 +856,39 @@ labelled `X:\<ws>\x` as an out-of-workspace drive: a write escaped to the
 through the alias skipped the blacklist deny. It is closed two ways, both in the
 shim (`crates/agentharborfs-interpose-shim/src/windows/`):
 
-- **Refuse creation.** Real developer tooling never creates a drive-letter
-  alias — MSYS2/Cygwin, gcc/MinGW, git and cargo build with ordinary files and
-  directories; none run `subst` or call `DefineDosDevice`. So the § 5.11
-  "refuse vs. resolve" decision is **refuse** for creation: the `DefineDosDeviceW`
-  / `DefineDosDeviceA` hooks refuse any drive-letter (re)definition or removal
-  (which also covers `subst.exe`, a same-architecture child the shim injects
-  into), and the `NtCreateSymbolicLinkObject` hook refuses a drive-letter object
-  name — each with `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED`. This also
-  keeps such an alias out of the shared private device map entirely.
-- **Resolve at classification (defence in depth, and the primary line for a
-  host-placed alias visible through the `\GLOBAL??` fallback).** The general fix
-  the note above named: `canonicalize_for_daemon` now keys on the resolved
-  **(volume identity, volume-relative path)** of every drive letter. An unknown
-  letter is resolved through the process's **live** device map with
+- **Creation — virtualized since M5, refused until then.** Until 2026-10-03
+  the `DefineDosDeviceW` / `DefineDosDeviceA` hooks refused any drive-letter
+  (re)definition or removal (which also covered `subst.exe`, a
+  same-architecture child the shim injects into), and the
+  `NtCreateSymbolicLinkObject` hook refused a drive-letter object name. § 1.2
+  replaced that: the hooks now have the launcher's alias broker define the
+  alias in the session's private device map, owned by the session (§ 5.8,
+  "Drive-letter aliases defined in the session"). They still refuse — with
+  `ERROR_ACCESS_DENIED` / `STATUS_ACCESS_DENIED` — when there is no private map
+  (§ 2.1), for the letters the session depends on, for a raw target that
+  cannot be expressed through the map, and for a drive-letter link in a host
+  DOS-device directory (`\GLOBAL??\X:`, `\Sessions\<n>\DosDevices\<luid>\X:`,
+  or `\??\X:` in a process the shim could not bind) in every posture.
+- **Resolve at classification (the primary line for every alias, since M5).**
+  The general fix the note above named: `canonicalize_for_daemon` keys on the
+  resolved **(volume identity, volume-relative path)** of every drive letter. An
+  unknown letter is resolved through the process's **live** device map with
   `QueryDosDeviceW` (`dealias_drive_letter_path`) — which reads the map and never
-  opens a file, so unlike `CreateFile` / `GetFinalPathNameByHandle` it is safe
-  on the hot path; the sandbox's own workspace/backstore letters are skipped, and
-  results are cached per letter (in-sandbox alias creation being refused, the map
-  is stable for the process lifetime). An alias onto a protected volume then
-  classifies exactly like its real drive-letter spelling; an unrelated alias
-  (`subst Y: C:\tools`) is left untouched.
+  opens a file, so unlike `CreateFile` / `GetFinalPathNameByHandle` it is safe on
+  the hot path. A chain of aliases is followed to the letter it ends on — the
+  sandbox's own workspace/backstore letters and the § 5.8-redirected letters end
+  a chain and are never resolved themselves, since `QueryDosDeviceW` would
+  answer with the redirect target — and the path is classified there, on any
+  volume: since M5 (2026-10-03) `subst Y: C:\tools` classifies `Y:\x` as
+  `C:\tools\x`, so a carve-out is writable and a blacklisted directory denied
+  through an alias on any drive. Before, only a chain onto the
+  workspace/backstore volume was resolved, and a redirected letter on the way
+  was asked about — answering with the branch, not with where the alias leads.
+  Results are cached per letter for one generation of the session's
+  alias broker (§ 5.8): a letter another process defines or removes is seen by
+  the next classification after the change. Only the classification uses the
+  resolved spelling; the real call names the alias, which the kernel resolves
+  the same way (the window between the two is the residual race of § 2.1).
 
 **Mount points / directory junctions / directory symlinks onto the workspace
 volume (closed 2026-09-30).** A reparse point whose target is inside the
@@ -916,7 +941,7 @@ a junction can be created in a carve-out in both postures, and the resolution
 above (shim) and below ("Links on the WinFsp volume", adapter) applies in both.
 
 Regression coverage: unit tests in the shim's `windows/mod.rs`
-(`dealias_*`, `is_drive_letter_device_name`, `link_target_absolute`,
+(`dealias_*` — and, since M5, `ah_win_device_map::alias::drive_letter_of_device_name` — `link_target_absolute`,
 `reparse_substitute_name`); defence-in-depth unit tests with real `mklink /J`
 junctions,
 `junctions_into_blacklist_or_workspace_are_reclassified_without_the_shim`

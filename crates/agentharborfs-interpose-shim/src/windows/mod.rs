@@ -20,6 +20,7 @@
 //!    performs the handshake, and activates hooks.
 
 pub mod activation_hooks;
+pub mod alias_broker;
 pub mod backstore_names;
 pub mod connection;
 pub mod error_map;
@@ -1586,16 +1587,22 @@ pub(crate) fn nt_device_path_to_dos_path(path: &str) -> Option<String> {
 // resolving an unknown letter through the process's **live** device map at
 // classification time.  `QueryDosDeviceW` does exactly that read and never
 // opens a file, so it is safe to call from inside the classifier (no hook
-// re-entrancy, unlike `CreateFileW` / `GetFinalPathNameByHandleW`).  Creation
-// of such an alias inside the sandbox is *also* refused up front (see the
-// `DefineDosDevice*` / `NtCreateSymbolicLinkObject` hooks), so this resolution
-// is defence in depth and, for a host-placed alias visible through the
-// object-manager `\GLOBAL??` fallback, the primary line.
+// re-entrancy, unlike `CreateFileW` / `GetFinalPathNameByHandleW`).
 //
-// The sandbox's own workspace/backstore letters are never de-aliased: they are
-// classified directly, and the workspace letter is § 5.8-redirected, so
-// `QueryDosDeviceW` would return the branch target rather than the host
-// volume.
+// Since Windows-Sandbox-Transparency M5 an alias defined inside the sandbox
+// is a session-owned entry in the private device map (`alias_broker`), so
+// this resolution is what keeps a path through it classified by where it
+// leads (§ 1.2): every alias is followed to the drive letter it ends on, not
+// only one that ends on a protected volume — `subst X: <carve-out>` must be
+// writable through `X:` and `subst X: <blacklisted dir>` denied through it.
+// What a letter resolves to is cached per process for one generation of the
+// session's alias broker (`alias_broker::epoch`), since another process can
+// define or remove an alias at any time.
+//
+// The sandbox's own workspace/backstore letters and every letter the launcher
+// redirects (§ 5.8) are never de-aliased — they are where a chain ends: they
+// are classified directly, and `QueryDosDeviceW` would return the branch
+// target rather than the host volume.
 
 /// The sandbox's own workspace and backstore drive letters (`"D:"`), which
 /// must never be de-aliased.  Latched: the workspace/backstore roots are a
@@ -1624,61 +1631,102 @@ fn own_drive_letters() -> &'static [String] {
         .as_slice()
 }
 
-/// If `dos_path`'s leading drive letter is an **alias** that resolves onto one
-/// of the sandbox's own (workspace/backstore) volumes, return the equivalent
-/// path spelled through that volume's real drive letter; otherwise `None`
-/// (the path keeps its original letter and classifies as before).
+/// The letters a chain of aliases ends on: the sandbox's own
+/// workspace/backstore letters and every letter the launcher redirected
+/// (§ 5.8). Latched: both are launch-time properties of the session.
+static TERMINAL_DRIVE_LETTERS: OnceCell<Vec<String>> = OnceCell::new();
+
+fn terminal_drive_letters() -> &'static [String] {
+    TERMINAL_DRIVE_LETTERS
+        .get_or_init(|| {
+            let mut letters: Vec<String> = own_drive_letters().to_vec();
+            for identity in redirected_drive_identities() {
+                let drive = format!("{}:", identity.drive_letter.to_ascii_uppercase());
+                if !letters.iter().any(|d| d.eq_ignore_ascii_case(&drive)) {
+                    letters.push(drive);
+                }
+            }
+            letters
+        })
+        .as_slice()
+}
+
+/// May a process in the sandbox (re)define or remove `letter`? Not one of
+/// the [`terminal_drive_letters`]: an alias there would replace the § 5.8
+/// redirect for the session, or make a workspace/backstore spelling name
+/// something the classifier does not think it names.
+pub(crate) fn is_reserved_drive_letter(letter: char) -> bool {
+    let drive = format!("{}:", letter.to_ascii_uppercase());
+    terminal_drive_letters().iter().any(|d| d.eq_ignore_ascii_case(&drive))
+}
+
+/// If `dos_path`'s leading drive letter is an **alias** (`subst`,
+/// `DefineDosDevice`, an object-manager symlink), return the path spelled
+/// through the letter the alias chain ends on — the spelling § 5.2 classifies
+/// by; otherwise `None` (the path keeps its letter and classifies as before).
 ///
-/// `own_drives` are the letters that must not be de-aliased.  `resolver(drive)`
-/// yields the drive letter's DOS-device target exactly as `QueryDosDeviceW`
-/// reports it from the calling process's live device map — e.g. `\??\D:\ws`
-/// for a `subst`, `\Device\HarddiskVolumeN` (optionally with a sub-path) for a
-/// raw `DefineDosDevice` / object-manager symlink, or `\??\Volume{…}` — or
-/// `None` when the letter names nothing.  The function is pure in `resolver`
-/// so it is exhaustively unit-tested without creating a real alias (which the
-/// creation hooks refuse anyway).
+/// `terminal_drives` are the letters a chain ends on and that are never
+/// resolved (see [`terminal_drive_letters`]).  `resolver(drive)` yields the
+/// drive letter's DOS-device target exactly as `QueryDosDeviceW` reports it
+/// from the calling process's live device map — e.g. `\??\D:\ws` for a
+/// `subst`, `\Device\HarddiskVolumeN` for a real volume (optionally with a
+/// sub-path, for a raw `DefineDosDevice` / object-manager symlink),
+/// `\??\Volume{…}`, `\??\UNC\server\share` — or `None` when the letter names
+/// nothing.  The function is pure in `resolver`, so it is exhaustively
+/// unit-tested without creating a real alias.
 ///
-/// Chained aliases (a `subst` onto another `subst`) are followed with a small
-/// bound; a path that never reaches an own volume returns `None` and is left
-/// untouched, so an unrelated `subst X: C:\tools` still classifies exactly as
-/// `C:\tools\…` would (which for the real syscall is still opened through `X:`
-/// — only the *classification* consults the resolved spelling).
+/// A chain is followed while each step names another drive letter (bounded,
+/// so a cycle yields `None`).  It ends at a terminal letter, at a letter that
+/// names a volume (a real drive), at a UNC share, or at a device spelling of
+/// a protected volume (mapped back to its letter).  Only the
+/// *classification* uses the result: the real syscall still names the alias,
+/// and the kernel resolves it the same way.
 fn dealias_drive_letter_path<F>(
     dos_path: &str,
-    own_drives: &[String],
+    terminal_drives: &[String],
     resolver: &F,
 ) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
+    let is_terminal = |drive: &str| terminal_drives.iter().any(|d| d.eq_ignore_ascii_case(drive));
     let start = strip_windows_namespace_prefix(dos_path).replace('/', "\\");
     // Only DOS drive-letter paths can carry a drive-letter alias.
     let first_drive = drive_prefix(&start)?;
-    if own_drives.iter().any(|d| d.eq_ignore_ascii_case(&first_drive)) {
+    if is_terminal(&first_drive) {
         return None;
     }
 
     let mut current = start;
+    let mut followed = false;
     for _ in 0..8 {
         let drive = drive_prefix(&current)?;
-        if own_drives.iter().any(|d| d.eq_ignore_ascii_case(&drive)) {
-            // Reached one of our own volumes by following the alias chain —
-            // `current` now names the object through the real drive letter.
+        if is_terminal(&drive) {
+            // Reached one of our own or redirected letters by following the
+            // chain — `current` names the object through that letter.
             return Some(current);
         }
-        let target = resolver(&drive)?;
+        let Some(target) = resolver(&drive) else {
+            // The letter names nothing: the end of the chain, if there was one.
+            return followed.then_some(current);
+        };
         // Everything after the drive letter, separators preserved (`\ws\x`).
         // Owned so it does not borrow `current` across the reassignment below.
         let rest = strip_windows_namespace_prefix(&current)[drive.len()..].to_string();
         let peeled = peel_nt_volume_wrappers(&target);
         let peeled_trimmed = peeled.trim_end_matches('\\');
         if peeled_trimmed.is_empty() {
-            return None;
+            return followed.then_some(current);
         }
         if drive_prefix(peeled_trimmed).is_some() {
             // `subst`-style target: another DOS drive-letter base path.
             current = format!("{peeled_trimmed}{rest}");
+            followed = true;
             continue;
+        }
+        if peeled_trimmed.len() > 4 && peeled_trimmed[..4].eq_ignore_ascii_case(r"UNC\") {
+            // `subst X: \\server\share`.
+            return Some(format!(r"\\{}{rest}", &peeled_trimmed[4..]));
         }
         // A device / volume-GUID target: reassemble and try the existing
         // NT-device → drive-letter mapping (which knows the workspace and
@@ -1688,43 +1736,80 @@ where
         } else {
             format!("{peeled_trimmed}{rest}")
         };
-        // `None`: the alias does not reach a protected volume — leave it alone.
-        return nt_device_path_to_dos_path(&device_path);
+        if let Some(mapped) = nt_device_path_to_dos_path(&device_path) {
+            return Some(mapped);
+        }
+        // A real volume (`C:` → `\Device\HarddiskVolume3`): the chain ends
+        // here, and `current` is already spelled through it.
+        return followed.then_some(current);
     }
     None
 }
 
-/// Live `QueryDosDeviceW` lookups memoised per drive letter.  In-sandbox
-/// alias *creation* is refused, so the device map is stable for the life of
-/// the process after start and caching (including negative results, to keep
-/// the common `C:`/UNC path cheap) cannot go stale within a session.
-static DRIVE_ALIAS_CACHE: once_cell::sync::Lazy<
-    Mutex<std::collections::HashMap<String, Option<String>>>,
-> = once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+/// `QueryDosDeviceW` answers memoised per drive letter, for one
+/// [`alias_broker::AliasEpoch`]: forever when the session has no alias broker
+/// (nothing in it can change a letter), for one generation of the broker
+/// otherwise — any process in the session may define or remove an alias, and
+/// a path must never be classified from what a letter used to name.
+struct DriveAliasCache {
+    epoch: Option<u64>,
+    entries: std::collections::HashMap<String, Option<String>>,
+}
+
+static DRIVE_ALIAS_CACHE: once_cell::sync::Lazy<Mutex<DriveAliasCache>> =
+    once_cell::sync::Lazy::new(|| {
+        Mutex::new(DriveAliasCache {
+            epoch: None,
+            entries: std::collections::HashMap::new(),
+        })
+    });
+
+/// Forget every cached drive-letter answer (after this process changed one).
+pub(crate) fn invalidate_drive_alias_cache() {
+    if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
+        cache.epoch = None;
+        cache.entries.clear();
+    }
+}
 
 /// [`dealias_drive_letter_path`] wired to the live device map, cached.
 fn resolve_aliased_drive_path(dos_path: &str) -> Option<String> {
-    // Fast reject: nothing to do for a non-drive path or one already on an
-    // own volume, without touching the cache lock.
+    // Fast reject: nothing to do for a non-drive path or one on a terminal
+    // letter, without touching the cache lock.
     let drive = drive_prefix(strip_windows_namespace_prefix(dos_path))?;
-    let own = own_drive_letters();
-    if own.iter().any(|d| d.eq_ignore_ascii_case(&drive)) {
+    let terminal = terminal_drive_letters();
+    if terminal.iter().any(|d| d.eq_ignore_ascii_case(&drive)) {
         return None;
     }
+    let tag = match alias_broker::epoch() {
+        alias_broker::AliasEpoch::Stable => Some(0),
+        alias_broker::AliasEpoch::Generation(generation) => Some(generation),
+        alias_broker::AliasEpoch::Uncacheable => None,
+    };
     let resolver = |d: &str| -> Option<String> {
         let key = d.to_ascii_uppercase();
-        if let Ok(cache) = DRIVE_ALIAS_CACHE.lock() {
-            if let Some(hit) = cache.get(&key) {
-                return hit.clone();
+        if let Some(tag) = tag {
+            if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
+                if cache.epoch != Some(tag) {
+                    cache.entries.clear();
+                    cache.epoch = Some(tag);
+                }
+                if let Some(hit) = cache.entries.get(&key) {
+                    return hit.clone();
+                }
             }
         }
         let answer = query_dos_device(&key);
-        if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
-            cache.insert(key, answer.clone());
+        if let Some(tag) = tag {
+            if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
+                if cache.epoch == Some(tag) {
+                    cache.entries.insert(key, answer.clone());
+                }
+            }
         }
         answer
     };
-    dealias_drive_letter_path(dos_path, own, &resolver)
+    dealias_drive_letter_path(dos_path, terminal, &resolver)
 }
 
 // ─── Device-map-independent respelling of read-only passthrough ────────────
@@ -1929,13 +2014,16 @@ pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
 
 // ─── Drive-letter aliases and host links (§ 5.11) ─────────────────────────
 //
-// The classifier resolves an already-existing drive-letter alias
-// (`dealias_drive_letter_path`).  Creating a new drive-letter alias is still
-// refused — a `DefineDosDevice*` that (re)defines or removes a drive letter
-// and an `NtCreateSymbolicLinkObject` that names a drive-letter object get
-// `ACCESS_DENIED` — until session-owned aliases replace the refusal
-// (Windows-Sandbox-Transparency M5); that also keeps such an alias out of the
-// shared private device map.
+// The classifier resolves every drive-letter alias to where it leads
+// (`dealias_drive_letter_path`).  Defining one is virtualized (§ 1.2,
+// Windows-Sandbox-Transparency M5): a `DefineDosDevice*` that (re)defines or
+// removes a drive letter, and an `NtCreateSymbolicLinkObject` that names a
+// drive letter in the session's private device map, are carried out by the
+// launcher's alias broker in that map, owned by the session
+// (`alias_broker`).  Without a private map (§ 5.8 safety net off) there is
+// nowhere private to put an alias, and both are refused with
+// `ACCESS_DENIED` — as is a drive-letter symlink in a host DOS-device
+// directory (`\GLOBAL??`, a logon session's).
 //
 // Links are no longer refused (Windows-Sandbox-Transparency M3,
 // `Local-Sandboxing-on-Windows.md` § 1.2).  One created in the workspace is a
@@ -1949,27 +2037,25 @@ pub(crate) fn backstore_to_workspace_path(path: &str) -> Option<String> {
 // directory is not writable.
 
 /// Capability marker: this shim confines alias creation (§ 5.11) — the
-/// `DefineDosDevice*` / `NtCreateSymbolicLinkObject` refusals are installed.
+/// `DefineDosDevice*` / `NtCreateSymbolicLinkObject` hooks are installed, so
+/// a drive-letter alias never reaches the host's device map.
 ///
 /// Exported so a test probe running inside the sandbox can verify, *before*
 /// calling `DefineDosDeviceW`, that the call will be intercepted.  Without the
 /// hook, `DefineDosDeviceW` is serviced by CSRSS in the caller's logon-session
 /// DOS device map — outside the sandbox's private map — so a probe must never
-/// issue it under a shim that lacks this marker.  Returns the guard version.
+/// issue it under a shim that lacks this marker.  Returns the guard version:
+/// 1 — creation refused; 2 — session-owned aliases in the private map
+/// (Windows-Sandbox-Transparency M5), refused only without one.
 #[no_mangle]
 pub extern "C" fn agentharborfs_alias_guard_version() -> u32 {
-    1
+    2
 }
 
-/// Is `name` a DOS **drive-letter** device name (`"X:"`, case-insensitive,
-/// with any `\??\` / `\\?\` prefix and trailing separator ignored)?  This is
-/// exactly the shape `subst` and a drive-letter `DefineDosDevice` operate on,
-/// and the shape a boundary-crossing object-manager symlink names.  Non-drive
-/// device names (`"COM5"`, a mailslot, …) are left alone.
-pub(crate) fn is_drive_letter_device_name(name: &str) -> bool {
-    let n = strip_windows_namespace_prefix(name).trim_end_matches(['\\', '/']);
-    let b = n.as_bytes();
-    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+/// Is this process bound to the session's private device map (so `\??`
+/// names that map)?
+pub(crate) fn device_map_bound() -> bool {
+    DEVICE_MAP_BIND_STATUS.load(Ordering::Acquire) == DEVICE_MAP_STATUS_BOUND
 }
 
 /// Resolve a reparse/symlink `target` (as named at creation) to an absolute
@@ -4309,21 +4395,78 @@ mod tests {
     }
 
     #[test]
-    fn dealias_leaves_an_unrelated_alias_alone() {
-        // `subst Y: C:\tools` does not reach a protected volume, so the path
-        // keeps its original letter (and is opened through it) — the resolver
-        // returns a target that maps to no own drive.
+    fn dealias_classifies_an_alias_by_where_it_leads_on_any_volume() {
+        // `subst Y: C:\tools`: `Y:\pkg\x` is `C:\tools\pkg\x` — a carve-out
+        // or a blacklisted directory on `C:` must classify as itself through
+        // the alias (§ 1.2, Windows-Sandbox-Transparency M5). Before M5 the
+        // path kept its `Y:` spelling, which no class root names.
         let own = vec!["D:".to_string()];
         let resolver = |d: &str| -> Option<String> {
-            (d.eq_ignore_ascii_case("Y:")).then(|| r"\??\C:\tools".to_string())
+            match d.to_ascii_uppercase().as_str() {
+                "Y:" => Some(r"\??\C:\tools".to_string()),
+                "C:" => Some(r"\Device\HarddiskVolume3".to_string()),
+                _ => None,
+            }
         };
         assert_eq!(
-            dealias_drive_letter_path(r"Y:\pkg\x", &own, &resolver),
-            None
+            dealias_drive_letter_path(r"Y:\pkg\x", &own, &resolver).as_deref(),
+            Some(r"C:\tools\pkg\x")
         );
+        // A real drive letter is not an alias: left alone.
+        assert_eq!(dealias_drive_letter_path(r"C:\x", &own, &resolver), None);
         // A letter that names nothing (no alias) is left alone as well.
         let none = |_: &str| -> Option<String> { None };
         assert_eq!(dealias_drive_letter_path(r"Z:\x", &own, &none), None);
+        // A chain that ends on a letter naming nothing still resolves as far
+        // as it goes: the kernel would fail the open at the same place.
+        let dangling = |d: &str| -> Option<String> {
+            (d.eq_ignore_ascii_case("Y:")).then(|| r"\??\Q:\gone".to_string())
+        };
+        assert_eq!(
+            dealias_drive_letter_path(r"Y:\x", &own, &dangling).as_deref(),
+            Some(r"Q:\gone\x")
+        );
+    }
+
+    #[test]
+    fn dealias_resolves_unc_targets_and_stops_at_redirected_letters() {
+        let terminal = vec!["D:".to_string(), "E:".to_string()];
+        let resolver = |d: &str| -> Option<String> {
+            match d.to_ascii_uppercase().as_str() {
+                "U:" => Some(r"\??\UNC\server\share\dir".to_string()),
+                // `E:` is redirected by the launcher; asking would return the
+                // branch target, which is not where `E:\carve` is.
+                "E:" => panic!("a redirected letter must not be resolved"),
+                "W:" => Some(r"\??\E:\carve".to_string()),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            dealias_drive_letter_path(r"U:\x", &terminal, &resolver).as_deref(),
+            Some(r"\\server\share\dir\x")
+        );
+        assert_eq!(
+            dealias_drive_letter_path(r"W:\f.txt", &terminal, &resolver).as_deref(),
+            Some(r"E:\carve\f.txt")
+        );
+        assert_eq!(
+            dealias_drive_letter_path(r"E:\carve\f.txt", &terminal, &resolver),
+            None
+        );
+    }
+
+    #[test]
+    fn the_alias_cache_is_forgotten_on_invalidation() {
+        // The cache is per process; invalidation must leave it empty and
+        // unbound to any epoch, so the next lookup asks the live map.
+        if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
+            cache.epoch = Some(7);
+            cache.entries.insert("Q:".to_string(), Some(r"\??\C:\old".to_string()));
+        }
+        invalidate_drive_alias_cache();
+        let cache = DRIVE_ALIAS_CACHE.lock().expect("cache lock");
+        assert_eq!(cache.epoch, None);
+        assert!(cache.entries.is_empty());
     }
 
     #[test]
@@ -4350,19 +4493,6 @@ mod tests {
             }
         };
         assert_eq!(dealias_drive_letter_path(r"X:\z", &own, &cycle), None);
-    }
-
-    #[test]
-    fn drive_letter_device_names_are_recognised() {
-        assert!(is_drive_letter_device_name("X:"));
-        assert!(is_drive_letter_device_name("x:"));
-        assert!(is_drive_letter_device_name(r"\??\Z:"));
-        assert!(is_drive_letter_device_name(r"\\?\W:\"));
-        // Not a drive letter — a named device, a path, a bare letter.
-        assert!(!is_drive_letter_device_name("COM5"));
-        assert!(!is_drive_letter_device_name(r"X:\sub"));
-        assert!(!is_drive_letter_device_name("X"));
-        assert!(!is_drive_letter_device_name("MyDevice"));
     }
 
     #[test]

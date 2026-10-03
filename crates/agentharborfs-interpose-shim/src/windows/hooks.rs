@@ -1930,16 +1930,104 @@ stackable_hooks::hook! {
     }
 }
 
-// ─── Drive-letter alias creation (§ 5.11) ─────────────────────────────────
+// ─── Drive-letter aliases (§ 1.2, § 5.8, § 5.11) ───────────────────────────
 //
-// `subst`, and any tool that calls `DefineDosDevice` directly, create a
-// drive-letter symbolic link in the calling process's DOS device map — inside
-// the sandbox that is the shared § 5.8 private map.  A drive letter that
-// aliases the workspace volume defeats the drive-letter-keyed classification,
-// so its creation is refused (see the module note in `mod.rs`).  Refusing
-// covers both the direct API and `subst.exe`, which is a same-architecture
-// child the shim is injected into and whose `DefineDosDeviceW` call lands
-// here.  Non-drive device definitions (COM-port remaps, etc.) pass through.
+// `subst`, and any tool that calls `DefineDosDevice` directly, define a
+// drive-letter alias.  Unhooked, the call is serviced by CSRSS in the caller's
+// logon-session DOS device map — the HOST's — so it never goes there: a
+// drive-letter (re)definition or removal is carried out by the launcher's
+// alias broker in the session's private device map, owned by the session
+// (`super::alias_broker`, Windows-Sandbox-Transparency M5).  This covers both
+// the direct API and `subst.exe`, a same-architecture child the shim is
+// injected into whose `DefineDosDeviceW` call lands here.  Non-drive device
+// definitions (COM-port remaps, etc.) pass through.
+//
+// Refused with `ERROR_ACCESS_DENIED`: any drive letter when the session has no
+// private device map (the § 5.8 safety net is off — § 2.1), and the letters
+// the session itself depends on (`super::is_reserved_drive_letter`).
+
+/// `DefineDosDevice` of a drive letter, inside the session. `None` when
+/// `name` is not a drive letter (the call passes through).
+fn define_dos_device_in_session(
+    api: &'static str,
+    flags: u32,
+    name: &str,
+    target: Option<String>,
+) -> Option<Result<(), u32>> {
+    use super::alias_broker::{ERROR_ACCESS_DENIED as DENIED, ERROR_INVALID_PARAMETER};
+    use ah_win_device_map::alias::{AliasRequest, DDD_RAW_TARGET_PATH};
+    let letter = ah_win_device_map::alias::drive_letter_of_device_name(name)?;
+    let target = target.filter(|t| !t.is_empty());
+    // No private map to put it in (§ 2.1), or a letter the session depends on.
+    let result = if super::alias_broker::broker_pipe().is_none()
+        || super::is_reserved_drive_letter(letter)
+    {
+        Err(DENIED)
+    } else {
+        // A DOS target is made absolute against the caller's current
+        // directory here, in the caller, as `DefineDosDevice` does before it
+        // reaches CSRSS.
+        let target = match target.as_deref() {
+            Some(t) if flags & DDD_RAW_TARGET_PATH == 0 => match full_path_name(t) {
+                Some(full) => Ok(Some(full)),
+                None => Err(ERROR_INVALID_PARAMETER),
+            },
+            _ => Ok(target.clone()),
+        };
+        target.and_then(|target| {
+            match super::alias_broker::send(&AliasRequest {
+                flags,
+                letter,
+                target,
+                exclusive: false,
+            }) {
+                0 => Ok(()),
+                code => Err(code),
+            }
+        })
+    };
+    let outcome = match result {
+        Ok(()) => Outcome::Ok,
+        Err(code) => Outcome::Error(code),
+    };
+    log_hook_str(
+        api,
+        Some(name),
+        target.as_deref(),
+        "session-drive-alias",
+        outcome,
+    );
+    Some(result)
+}
+
+/// `GetFullPathNameW(path)`, outside this shim's own hooks.
+fn full_path_name(path: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+    let _guard = stackable_hooks::HookGuard::new();
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: `wide` is NUL-terminated; the length is in characters.
+        let len = unsafe {
+            GetFullPathNameW(
+                wide.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..len]));
+        }
+        if len > 32 * 1024 {
+            return None;
+        }
+        buf.resize(len + 1, 0);
+    }
+}
 
 stackable_hooks::hook! {
     unsafe fn DefineDosDeviceW(
@@ -1948,16 +2036,15 @@ stackable_hooks::hook! {
         lpTargetPath: *const u16
     ) -> i32 => agentharborfs_DefineDosDeviceW {
         if let Some(name) = wide_to_string(lpDeviceName) {
-            if super::is_drive_letter_device_name(&name) {
-                log_hook_str(
-                    "DefineDosDeviceW",
-                    Some(&name),
-                    None,
-                    "refused-drive-alias",
-                    Outcome::Error(ERROR_ACCESS_DENIED),
-                );
-                set_last_error(ERROR_ACCESS_DENIED);
-                return 0;
+            let target = wide_to_string(lpTargetPath);
+            if let Some(result) = define_dos_device_in_session("DefineDosDeviceW", dwFlags, &name, target) {
+                return match result {
+                    Ok(()) => 1,
+                    Err(code) => {
+                        set_last_error(code);
+                        0
+                    }
+                };
             }
         }
         stackable_hooks::call_next!(dwFlags, lpDeviceName, lpTargetPath)
@@ -1971,16 +2058,15 @@ stackable_hooks::hook! {
         lpTargetPath: *const u8
     ) -> i32 => agentharborfs_DefineDosDeviceA {
         if let Some(name) = ansi_to_string(lpDeviceName) {
-            if super::is_drive_letter_device_name(&name) {
-                log_hook_str(
-                    "DefineDosDeviceA",
-                    Some(&name),
-                    None,
-                    "refused-drive-alias",
-                    Outcome::Error(ERROR_ACCESS_DENIED),
-                );
-                set_last_error(ERROR_ACCESS_DENIED);
-                return 0;
+            let target = ansi_to_string(lpTargetPath);
+            if let Some(result) = define_dos_device_in_session("DefineDosDeviceA", dwFlags, &name, target) {
+                return match result {
+                    Ok(()) => 1,
+                    Err(code) => {
+                        set_last_error(code);
+                        0
+                    }
+                };
             }
         }
         stackable_hooks::call_next!(dwFlags, lpDeviceName, lpTargetPath)

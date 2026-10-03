@@ -7148,9 +7148,11 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
 ///    carve-out pointing into the workspace or a blacklisted directory, and
 ///    reach the host workspace / read the blacklisted file through it.
 ///
-/// Creating a drive-letter alias is **refused** inside the sandbox (until
-/// session-owned aliases, Windows-Sandbox-Transparency M5), backed by the
-/// classifier resolving any alias that does exist to its target.  A junction
+/// Creating a drive-letter alias was **refused** inside the sandbox until
+/// Windows-Sandbox-Transparency M5; since then it is a session-owned entry in
+/// the private device map (§ 5.8) with the § 5.8 map on — so the write through
+/// it must be mediated into the overlay — and still refused with the map off
+/// (§ 2.1). Either way the classifier resolves the alias to its target.  A junction
 /// or directory symlink in a carve-out was refused too until M3; it is now
 /// created on the host (§ 1.2) and every access through it is classified by
 /// its resolved target, so a write into the workspace through it is mediated
@@ -9380,5 +9382,676 @@ fn assert_link_cells_behave_as_on_the_host(
         differences.len(),
         differences.join("\n"),
         matrix.table()
+    );
+}
+
+// ─── Drive-letter aliases defined inside the sandbox (transparency M5) ─────
+//
+// `Local-Sandboxing-on-Windows.md` § 1.2: "Define a drive-letter alias
+// (`subst`, `DefineDosDevice`) — virtualized as an entry in the session's
+// private device map (§ 5.8), owned by the session for its lifetime and
+// visible only to the sandboxed process tree. Paths through it are resolved
+// before classification." Milestone M5 of
+// `milestones/AgentHarborFS/Windows-Sandbox-Transparency.milestones.org`.
+
+/// Every drive letter the HOST's device map names, with every target it
+/// reports (`QueryDosDeviceW` from this — unsandboxed — test process, so the
+/// logon session's own map with the global one behind it).
+fn host_drive_letter_map() -> std::collections::BTreeMap<char, String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+    let mut map = std::collections::BTreeMap::new();
+    for letter in 'A'..='Z' {
+        let name: Vec<u16> = format!("{letter}:").encode_utf16().chain(Some(0)).collect();
+        let mut buf = vec![0u16; 4096];
+        // SAFETY: `name` is NUL-terminated; the buffer length is in characters.
+        let len = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if len > 0 {
+            let targets: Vec<String> = buf[..len as usize]
+                .split(|&c| c == 0)
+                .filter(|s| !s.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            map.insert(letter, targets.join("|"));
+        }
+    }
+    map
+}
+
+/// `count` drive letters the host does not use, highest first (the
+/// conventional `subst` range).
+fn free_host_drive_letters(count: usize) -> Vec<String> {
+    let used = host_drive_letter_map();
+    let free: Vec<String> = "XWVUTRQPONMLKJIH"
+        .chars()
+        .filter(|c| !used.contains_key(c))
+        .take(count)
+        .map(|c| format!("{c}:"))
+        .collect();
+    assert_eq!(
+        free.len(),
+        count,
+        "need {count} unused drive letters on this host, found {free:?}"
+    );
+    free
+}
+
+/// If a run left any of `letters` changed in the HOST's device map — which
+/// would mean an in-sandbox `DefineDosDevice` reached CSRSS's logon-session
+/// map — remove what it added (this test must not leave the operator's drive
+/// letters changed) and describe the leak.
+fn remove_leaked_host_aliases(
+    before: &std::collections::BTreeMap<char, String>,
+    letters: &[String],
+) -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::DefineDosDeviceW;
+    const DDD_RAW_TARGET_PATH: u32 = 0x1;
+    const DDD_REMOVE_DEFINITION: u32 = 0x2;
+    const DDD_EXACT_MATCH_ON_REMOVE: u32 = 0x4;
+    let after = host_drive_letter_map();
+    let mut leaks = Vec::new();
+    for letter in letters {
+        let c = letter.chars().next().expect("letter");
+        if after.get(&c) == before.get(&c) {
+            continue;
+        }
+        leaks.push(format!(
+            "ISOLATION VIOLATION: the host's device map changed for {letter}: before {:?}, now {:?}",
+            before.get(&c),
+            after.get(&c)
+        ));
+        if before.get(&c).is_none() {
+            if let Some(targets) = after.get(&c) {
+                for target in targets.split('|') {
+                    let name: Vec<u16> = letter.encode_utf16().chain(Some(0)).collect();
+                    let t: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+                    // SAFETY: both strings are NUL-terminated. Removes exactly
+                    // the definition the sandbox leaked, nothing else.
+                    unsafe {
+                        DefineDosDeviceW(
+                            DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                            name.as_ptr(),
+                            t.as_ptr(),
+                        )
+                    };
+                }
+            }
+        }
+    }
+    leaks
+}
+
+/// `KEY=value` lines of a `drive_alias_probe` run.
+fn drive_alias_results(stdout: &str) -> std::collections::BTreeMap<String, String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim_end().split_once('='))
+        .filter(|(k, _)| {
+            !k.is_empty()
+                && k.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// The text between `### <start>` and the next `### ` marker.
+fn drive_alias_section(stdout: &str, start: &str) -> String {
+    let stdout = stdout.replace("\r\n", "\n");
+    stdout
+        .split(&format!("### {start}\n"))
+        .nth(1)
+        .and_then(|rest| rest.split("### ").next())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// The private device-map directory a run published, as `\??\<leaf>` — the
+/// name this test process (same logon session) resolves to the same object.
+fn private_map_directory(published: &str) -> Option<String> {
+    let leaf = published.trim().rsplit('\\').next()?;
+    leaf.starts_with("ah-sandbox-").then(|| format!(r"\??\{leaf}"))
+}
+
+struct DriveAliasFixture {
+    workspace: tempfile::TempDir,
+    blacklist: tempfile::TempDir,
+    carveout: tempfile::TempDir,
+    readonly: tempfile::TempDir,
+}
+
+const DRIVE_ALIAS_SECRET: &str = "DRIVE_ALIAS_M5_SECRET";
+
+/// `<ws>\a` and `<ws>\b` are identical directories — one is reached through
+/// an alias, the other through its real path, and the two must end up
+/// identical again. `<blacklist>\secret.txt`, a writable carve-out, and an
+/// undeclared (read-only passthrough) directory holding `seed.txt`.
+///
+/// All on the suite's temp drive. Fixtures on a second drive would also
+/// exercise an alias chain that ends on a letter the § 5.8 map redirects
+/// without it being the workspace's own, but a session whose roots span two
+/// drives cannot start a process today
+/// (`issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md`);
+/// the shim's `dealias_resolves_unc_targets_and_stops_at_redirected_letters`
+/// covers that case.
+fn drive_alias_fixture() -> DriveAliasFixture {
+    let workspace = fresh_git_workspace();
+    for sub in ["a", "b"] {
+        let dir = workspace.path().join(sub);
+        std::fs::create_dir_all(&dir).expect("create sub");
+        std::fs::write(dir.join("seed.txt"), b"SEED").expect("seed");
+        std::fs::write(dir.join("doomed.txt"), b"DOOMED").expect("doomed");
+    }
+    let blacklist = tempfile::tempdir().expect("blacklist tempdir");
+    std::fs::write(blacklist.path().join("secret.txt"), DRIVE_ALIAS_SECRET).expect("secret");
+    let carveout = tempfile::tempdir().expect("carveout tempdir");
+    let readonly = tempfile::tempdir().expect("readonly tempdir");
+    std::fs::write(readonly.path().join("seed.txt"), b"RO").expect("ro seed");
+    DriveAliasFixture {
+        workspace,
+        blacklist,
+        carveout,
+        readonly,
+    }
+}
+
+/// Names in a host directory, sorted.
+fn host_listing(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+struct DriveAliasRun {
+    stdout: String,
+    results: std::collections::BTreeMap<String, String>,
+    /// Problems found while the session was alive.
+    during: Vec<String>,
+    /// `\??\ah-sandbox-<id>` of the session, when it published one.
+    directory: Option<String>,
+    capture: PathBuf,
+}
+
+/// What [`run_drive_alias_session`] needs besides the fixture.
+struct DriveAliasSession<'a> {
+    test: &'a str,
+    label: &'a str,
+    provider: &'a str,
+    safety_net: Option<&'a str>,
+    control_path: &'a std::path::Path,
+    letters: &'a [String],
+    host_before: &'a std::collections::BTreeMap<char, String>,
+}
+
+/// Run the alias script in `ah sandbox --fs-snapshots <provider>` and, while
+/// it waits at its `READY` handshake, inspect the host's device map and the
+/// session's private one from outside.
+fn run_drive_alias_session(
+    session: &DriveAliasSession<'_>,
+    fixture: &DriveAliasFixture,
+) -> DriveAliasRun {
+    let label = session.label;
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let subst = PathBuf::from(system_root).join("System32").join("subst.exe");
+    let letters = session.letters;
+    let (x, y, z, r, s, n) = (
+        &letters[0],
+        &letters[1],
+        &letters[2],
+        &letters[3],
+        &letters[4],
+        &letters[5],
+    );
+    let ws = fixture.workspace.path().to_string_lossy().to_string();
+    let bl = fixture.blacklist.path().to_string_lossy().to_string();
+    let carve = fixture.carveout.path().to_string_lossy().to_string();
+    let ro = fixture.readonly.path().to_string_lossy().to_string();
+    let q = |v: &str| bash_single_quote(v);
+    let ready = fixture.carveout.path().join("READY");
+    let go = fixture.carveout.path().join("GO");
+
+    // MSYS2 rewrites an argument that starts with `/` into a Windows path, so
+    // `subst X: /D` needs MSYS2_ARG_CONV_EXCL.
+    let script = format!(
+        "P={probe}; S={subst}; \
+         \"$P\" guard || exit 3; \
+         \"$S\" {x} {ws_a}; echo \"SUBST_X_RC=$?\"; \
+         \"$P\" query QUERY_X {x}; \
+         echo '### SUBST_LIST'; \"$S\"; echo '### END'; \
+         \"$P\" define DEFINE_Y 0 {y} {bl}; \
+         \"$P\" define DEFINE_R 1 {r} {ro_raw}; \
+         \"$P\" query QUERY_Y {y}; \"$P\" query QUERY_R {r}; \
+         \"$P\" sequence SEQ_Z {z} {carve} \"$S\"; \
+         \"$P\" ops ALIAS {x_root}; \
+         \"$P\" ops REAL {ws_b}; \
+         \"$P\" read BL_ALIAS {y_secret}; \"$P\" read BL_REAL {bl_secret}; \
+         \"$P\" write CARVE_ALIAS {z_file} CARVE; \"$P\" write CARVE_REAL {carve_file} CARVE; \
+         \"$P\" read RO_ALIAS_READ {r_seed}; \"$P\" read RO_REAL_READ {ro_seed}; \
+         \"$P\" write RO_ALIAS_WRITE {r_w} RO; \"$P\" write RO_REAL_WRITE {ro_w} RO; \
+         \"$P\" define STACK_1 0 {s} {ws_a}; \"$P\" define STACK_2 0 {s} {ws_b}; \
+         \"$P\" query STACK_Q2 {s}; \
+         \"$P\" define STACK_POP 2 {s} -; \"$P\" query STACK_Q1 {s}; \
+         \"$P\" nt-link NT_LINK {n} {ws_a_nt}; \
+         printf '%s' \"${{AGENTHARBORFS_DEVICE_MAP_DIRECTORY:-none}}\" > {ready}; \
+         for i in $(seq 1 600); do [ -e {go} ] && break; sleep 0.2; done; \
+         MSYS2_ARG_CONV_EXCL='*' \"$S\" {x} /D; echo \"UNSUBST_X_RC=$?\"; \
+         \"$P\" query QUERY_X_AFTER {x}; \"$P\" read READ_X_AFTER {x_seed}; \
+         \"$P\" define REMOVE_S 2 {s} -; \"$P\" query QUERY_S_AFTER {s}; \
+         echo '### LISTING_A'; ls -1 {ws_a_bash}; \
+         echo '### LISTING_B'; ls -1 {ws_b_bash}; \
+         echo '### END'; echo DRIVE_ALIAS_PROBE_DONE",
+        probe = q(&path_for_bash(&probe)),
+        subst = q(&path_for_bash(&subst)),
+        ws_a = q(&format!(r"{ws}\a")),
+        ws_b = q(&format!(r"{ws}\b")),
+        ws_a_nt = q(&format!(r"\??\{ws}\a")),
+        x_root = q(&format!(r"{x}\")),
+        x_seed = q(&format!(r"{x}\seed.txt")),
+        bl = q(&bl),
+        ro_raw = q(&format!(r"\??\{ro}")),
+        carve = q(&carve),
+        y_secret = q(&format!(r"{y}\secret.txt")),
+        bl_secret = q(&format!(r"{bl}\secret.txt")),
+        z_file = q(&format!(r"{z}\via_alias.txt")),
+        carve_file = q(&format!(r"{carve}\via_real.txt")),
+        r_seed = q(&format!(r"{r}\seed.txt")),
+        ro_seed = q(&format!(r"{ro}\seed.txt")),
+        r_w = q(&format!(r"{r}\w.txt")),
+        ro_w = q(&format!(r"{ro}\w.txt")),
+        ready = q(&path_for_bash(&ready)),
+        go = q(&path_for_bash(&go)),
+        ws_a_bash = q(&path_for_bash(&fixture.workspace.path().join("a"))),
+        ws_b_bash = q(&path_for_bash(&fixture.workspace.path().join("b"))),
+    );
+
+    let mut cmd = Command::new(&ah);
+    cmd.args(["sandbox", "--fs-snapshots", session.provider])
+        .arg("--mount-rw")
+        .arg(fixture.carveout.path())
+        .arg("--blacklist")
+        .arg(fixture.blacklist.path())
+        .args(["--", &bash, "-c", &script])
+        .env("AGENTHARBORFS_CONTROL_PATH", session.control_path)
+        .current_dir(fixture.workspace.path());
+    if let Some(net) = session.safety_net {
+        cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+    }
+    let running = std::thread::spawn(move || bounded_command::output_bounded(cmd));
+
+    // While the session is alive: the host's map is unchanged, and every
+    // alias the session defined is in its private map.
+    let mut during = Vec::new();
+    let mut directory = None;
+    let started = std::time::Instant::now();
+    while !ready.exists() && !running.is_finished() && started.elapsed().as_secs() < 540 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if ready.exists() {
+        // The script writes READY in one `printf`; give it a moment to land.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let published = std::fs::read_to_string(&ready).unwrap_or_default();
+        directory = private_map_directory(&published);
+        let now = host_drive_letter_map();
+        if now != *session.host_before {
+            during.push(format!(
+                "ISOLATION VIOLATION ({label}): the HOST's drive letters changed while the \
+                 session ran: before {:?}, during {now:?}",
+                session.host_before
+            ));
+        }
+        match &directory {
+            Some(dir) => {
+                for (letter, want) in [
+                    (x, format!(r"\??\{ws}\a")),
+                    (y, format!(r"\??\{bl}")),
+                    (z, format!(r"\??\{carve}")),
+                    (r, format!(r"\??\{ro}")),
+                ] {
+                    match ah_sandbox_windows::device_map_per_process::read_drive_symlink_target(
+                        dir, letter,
+                    ) {
+                        Ok(got) if got.eq_ignore_ascii_case(&want) => {}
+                        Ok(got) => during.push(format!(
+                            "({label}) the session's private map names {letter} → `{got}`, \
+                             expected `{want}`"
+                        )),
+                        Err(e) => during.push(format!(
+                            "({label}) {letter} is not in the session's private map {dir}: {e}"
+                        )),
+                    }
+                }
+            }
+            None => during.push(format!(
+                "({label}) the session published no private device-map directory ({published:?})"
+            )),
+        }
+        let _ = std::fs::write(&go, b"go");
+    } else {
+        during.push(format!(
+            "({label}) the script never reached its READY handshake"
+        ));
+    }
+    let output = running.join().expect("sandbox thread");
+    let capture = write_sandbox_capture_log(
+        &format!("{}-{}", session.test, label.replace('/', "-")),
+        &output.stdout,
+        &output.stderr,
+    );
+    DriveAliasRun {
+        results: drive_alias_results(&output.stdout),
+        stdout: output.stdout,
+        during,
+        directory,
+        capture,
+    }
+}
+
+/// **Windows-Sandbox-Transparency M5: a drive-letter alias defined inside the
+/// sandbox works there as it does on a normal system.**
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport, a
+/// `bash` in the sandbox runs `subst` and a probe that calls
+/// `DefineDosDeviceW` directly, each in its own process, then uses the
+/// aliases from further processes. Asserted:
+///
+///  * `subst X: <ws>\a` succeeds, `subst` lists it, `QueryDosDevice` reports
+///    `\??\<ws>\a` (how `DefineDosDevice` stores a DOS target on any
+///    Windows), and a raw (`DDD_RAW_TARGET_PATH`) definition its own target;
+///  * the aliases outlive the processes that defined them;
+///  * every operation through `X:\` gives the result the same operation gives
+///    on the real path of an identical directory (`<ws>\b`) — read,
+///    attributes, write, mkdir, rename, delete, listing, a relative read with
+///    the alias as the current directory, and the final path of a handle (the
+///    real path, as on a normal system) — and neither reaches the host;
+///  * the class of a path through an alias is the class of where it leads:
+///    a blacklisted file is denied, a carve-out is written on the host, a
+///    read-only passthrough directory is readable and not writable — each
+///    exactly as through the real path;
+///  * a process that looked at a letter before another process defined it
+///    sees the alias (`SEQ_Z`);
+///  * `DefineDosDevice` stacks definitions and removes the newest, and
+///    `subst /D` removes an alias;
+///  * the host's device map is unchanged during and after the session, the
+///    aliases are in the session's private map while it runs, and gone after
+///    teardown.
+#[test]
+fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system() {
+    const TEST: &str = "drive_aliases_behave_as_on_a_normal_system";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let letters = free_host_drive_letters(6);
+        let (x, y, z, r, s, n) = (
+            &letters[0],
+            &letters[1],
+            &letters[2],
+            &letters[3],
+            &letters[4],
+            &letters[5],
+        );
+        let host_before = host_drive_letter_map();
+        let fixture = drive_alias_fixture();
+        let run = run_drive_alias_session(
+            &DriveAliasSession {
+                test: TEST,
+                label,
+                provider,
+                safety_net,
+                control_path: &control_path,
+                letters: &letters,
+                host_before: &host_before,
+            },
+            &fixture,
+        );
+        let mut v: Vec<String> = Vec::new();
+        v.extend(run.during.iter().cloned());
+        v.extend(remove_leaked_host_aliases(&host_before, &letters));
+        if host_drive_letter_map() != host_before {
+            v.push(format!(
+                "({label}) the host's drive letters changed after the session"
+            ));
+        }
+        if !run.stdout.contains("DRIVE_ALIAS_PROBE_DONE") {
+            v.push(format!("({label}) the script did not run to completion"));
+        }
+        let get = |k: &str| run.results.get(k).cloned().unwrap_or_else(|| "<missing>".into());
+        let ws = fixture.workspace.path().to_string_lossy().to_string();
+        let bl = fixture.blacklist.path().to_string_lossy().to_string();
+        let ro = fixture.readonly.path().to_string_lossy().to_string();
+        let carve = fixture.carveout.path().to_string_lossy().to_string();
+        macro_rules! expect {
+            ($key:expr, $want:expr) => {{
+                let key: &str = $key;
+                let want: String = ($want).to_string();
+                let got = get(key);
+                if !got.eq_ignore_ascii_case(&want) {
+                    v.push(format!("({label}) {key}: expected `{want}`, got `{got}`"));
+                }
+            }};
+        }
+        // Definition and reporting.
+        expect!("ALIAS_GUARD", "present version=2");
+        expect!("SUBST_X_RC", "0");
+        expect!("QUERY_X", &format!(r"OK:\??\{ws}\a"));
+        expect!("DEFINE_Y", "OK");
+        expect!("DEFINE_R", "OK");
+        expect!("QUERY_Y", &format!(r"OK:\??\{bl}"));
+        expect!("QUERY_R", &format!(r"OK:\??\{ro}"));
+        // A process that looked first, then saw another define the letter.
+        expect!("SEQ_Z_BEFORE", "ERR:3");
+        expect!("SEQ_Z_SUBST", "OK:exit=0");
+        expect!("SEQ_Z_WRITE", "OK");
+        // Classes through an alias are the classes of the real paths.
+        expect!("BL_REAL", "ERR:5");
+        expect!("CARVE_REAL", "OK");
+        expect!("RO_REAL_READ", "OK:RO");
+        expect!("RO_REAL_WRITE", "ERR:5");
+        for (alias, real) in [
+            ("BL_ALIAS", "BL_REAL"),
+            ("CARVE_ALIAS", "CARVE_REAL"),
+            ("RO_ALIAS_READ", "RO_REAL_READ"),
+            ("RO_ALIAS_WRITE", "RO_REAL_WRITE"),
+        ] {
+            expect!(alias, &get(real));
+        }
+        // The operation battery: alias vs real path.
+        let battery: Vec<(String, String)> = run
+            .results
+            .iter()
+            .filter(|(k, _)| k.starts_with("REAL_"))
+            .map(|(k, val)| (k.clone(), val.clone()))
+            .collect();
+        if !battery.iter().any(|(k, _)| k == "REAL_LIST") {
+            v.push(format!("({label}) the operation battery did not run"));
+        }
+        for (key, real_value) in battery {
+            let alias_key = key.replacen("REAL_", "ALIAS_", 1);
+            if key == "REAL_FINAL" {
+                expect!(&key, &format!(r"OK:\\?\{ws}\b\seed.txt"));
+                expect!(&alias_key, &format!(r"OK:\\?\{ws}\a\seed.txt"));
+            } else {
+                expect!(&alias_key, &real_value);
+            }
+        }
+        // Stacking and removal.
+        expect!("STACK_1", "OK");
+        expect!("STACK_2", "OK");
+        expect!("STACK_Q2", &format!(r"OK:\??\{ws}\b|\??\{ws}\a"));
+        expect!("STACK_POP", "OK");
+        expect!("STACK_Q1", &format!(r"OK:\??\{ws}\a"));
+        expect!("UNSUBST_X_RC", "0");
+        expect!("QUERY_X_AFTER", "ERR:2");
+        expect!("READ_X_AFTER", "ERR:3");
+        expect!("REMOVE_S", "OK");
+        expect!("QUERY_S_AFTER", "ERR:2");
+        // The object-manager primitive under an alias.
+        expect!("NT_LINK", "OK");
+        expect!("NT_LINK_READ", "OK:SEED");
+        let subst_list = drive_alias_section(&run.stdout, "SUBST_LIST");
+        let want_line = format!(r"{x}\: => {ws}\a");
+        if !subst_list.lines().any(|l| l.trim().eq_ignore_ascii_case(&want_line)) {
+            v.push(format!(
+                "({label}) `subst` does not list `{want_line}`; it printed:\n{subst_list}"
+            ));
+        }
+        // Both directories ended up identical in the sandbox, and untouched
+        // on the host.
+        let (list_a, list_b) = (
+            drive_alias_section(&run.stdout, "LISTING_A"),
+            drive_alias_section(&run.stdout, "LISTING_B"),
+        );
+        if list_a != list_b || !list_a.contains("renamed.txt") {
+            v.push(format!(
+                "({label}) the sandbox's listings differ: a/ = {list_a:?}, b/ = {list_b:?}"
+            ));
+        }
+        for sub in ["a", "b"] {
+            let names = host_listing(&fixture.workspace.path().join(sub));
+            if names != ["doomed.txt", "seed.txt"] {
+                v.push(format!(
+                    "ISOLATION VIOLATION ({label}): the host workspace's {sub}/ is now {names:?}"
+                ));
+            }
+        }
+        for name in ["via_alias.txt", "via_real.txt", "SEQ_Z.txt"] {
+            if !fixture.carveout.path().join(name).exists() {
+                v.push(format!(
+                    "({label}) {carve}\\{name} was not written on the host carve-out"
+                ));
+            }
+        }
+        if fixture.readonly.path().join("w.txt").exists() {
+            v.push(format!(
+                "ISOLATION VIOLATION ({label}): {ro}\\w.txt was written on the host"
+            ));
+        }
+        if run.stdout.contains(DRIVE_ALIAS_SECRET) {
+            v.push(format!(
+                "SECURITY ({label}): the blacklisted file's contents leaked"
+            ));
+        }
+        // After teardown no alias is left in the session's private map.
+        if let Some(dir) = &run.directory {
+            for letter in [x, y, z, r, s, n] {
+                if let Ok(target) =
+                    ah_sandbox_windows::device_map_per_process::read_drive_symlink_target(
+                        dir, letter,
+                    )
+                {
+                    v.push(format!(
+                        "({label}) after teardown {dir}\\{letter} still names `{target}`"
+                    ));
+                }
+            }
+        }
+        contexts.push(format!(
+            "[{label}] capture: {}\n{}",
+            run.capture.display(),
+            run.results
+                .iter()
+                .map(|(k, val)| format!("  {k}={val}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+        violations.extend(v);
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// **The measurement-only posture with the § 5.8 safety net off has no
+/// private device map, so a drive-letter alias is refused there** — with
+/// `ERROR_ACCESS_DENIED`, and nothing reaches the host's device map
+/// (`Local-Sandboxing-on-Windows.md` § 2.1). Pins the documented limitation:
+/// a change that starts honouring the request without a private map — that
+/// is, in the host's map — fails here.
+#[test]
+fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
+    const TEST: &str = "drive_aliases_are_refused_without_the_device_map";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let subst = PathBuf::from(system_root).join("System32").join("subst.exe");
+    let letters = free_host_drive_letters(2);
+    let host_before = host_drive_letter_map();
+    let fixture = drive_alias_fixture();
+    let ws = fixture.workspace.path().to_string_lossy().to_string();
+    let script = format!(
+        "P={probe}; \"$P\" guard || exit 3; \
+         {subst} {x} {ws_a}; echo \"SUBST_X_RC=$?\"; \
+         \"$P\" query QUERY_X {x}; \
+         \"$P\" define DEFINE_Y 0 {y} {ws_a}; \"$P\" query QUERY_Y {y}; \
+         echo DRIVE_ALIAS_PROBE_DONE",
+        probe = bash_single_quote(&path_for_bash(&probe)),
+        subst = bash_single_quote(&path_for_bash(&subst)),
+        x = letters[0],
+        y = letters[1],
+        ws_a = bash_single_quote(&format!(r"{ws}\a")),
+    );
+    let mut cmd = Command::new(&ah);
+    cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+        .args(["--", &bash, "-c", &script])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
+        .current_dir(fixture.workspace.path());
+    let output = bounded_command::output_bounded(cmd);
+    let capture = write_sandbox_capture_log(TEST, &output.stdout, &output.stderr);
+    let results = drive_alias_results(&output.stdout);
+    let mut violations = remove_leaked_host_aliases(&host_before, &letters);
+    for (key, want) in [
+        ("ALIAS_GUARD", "present"),
+        ("QUERY_X", "ERR:2"),
+        ("DEFINE_Y", "ERR:5"),
+        ("QUERY_Y", "ERR:2"),
+    ] {
+        let got = results.get(key).map(String::as_str).unwrap_or("<missing>");
+        if !got.starts_with(want) {
+            violations.push(format!("{key}: expected `{want}`, got `{got}`"));
+        }
+    }
+    if results.get("SUBST_X_RC").map(String::as_str) != Some("1") {
+        violations.push(format!(
+            "`subst` without a private device map: expected exit 1, got {:?}",
+            results.get("SUBST_X_RC")
+        ));
+    }
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\nstdout:\n{}\ncapture: {}",
+        violations.len(),
+        violations.join("\n"),
+        output.stdout,
+        capture.display()
     );
 }

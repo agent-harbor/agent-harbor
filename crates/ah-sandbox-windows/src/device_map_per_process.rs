@@ -488,8 +488,24 @@ pub fn read_drive_symlink_target(directory: &str, drive: &str) -> Result<String,
     native::query_drive_symlink_target(directory, drive)
 }
 
+/// Every target of `<directory>\<drive>`, newest first — what
+/// `QueryDosDevice` lists for a letter with stacked definitions.
 #[cfg(windows)]
-mod native {
+pub fn read_drive_symlink_targets(
+    directory: &str,
+    drive: &str,
+) -> Result<Vec<String>, DeviceMapError> {
+    if !directory.starts_with(r"\??\") {
+        return Err(DeviceMapError::InvalidInput(format!(
+            "directory '{directory}' must be an NT object path under \\??\\"
+        )));
+    }
+    validate_drive(drive)?;
+    native::query_drive_symlink_targets(directory, drive)
+}
+
+#[cfg(windows)]
+pub(crate) mod native {
     use super::DeviceMapError;
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS};
@@ -723,6 +739,109 @@ mod native {
         }
         nt_result(status, "NtCreateSymbolicLinkObject")?;
         Ok(Handle(handle))
+    }
+
+    /// Create `<directory>\<drive>` as a symbolic link naming `targets`,
+    /// newest first, and **return the open handle** (the link lives as long
+    /// as it). Fails with `STATUS_OBJECT_NAME_COLLISION` if the name exists;
+    /// it never replaces anything.
+    ///
+    /// Several targets are stored the way CSRSS stores a stacked
+    /// `DefineDosDevice` definition: the link target's `Length` covers the
+    /// first (active) one, and its `MaximumLength` covers all of them,
+    /// NUL-separated. The object manager resolves through `Length` only;
+    /// `NtQuerySymbolicLinkObject` returns the whole buffer, which is how
+    /// `QueryDosDevice` lists every definition of a letter. Used by the
+    /// session's drive-alias broker (`crate::drive_alias_broker`).
+    pub fn create_drive_symlink_targets(
+        directory: HANDLE,
+        drive: &str,
+        targets: &[String],
+    ) -> Result<Handle, DeviceMapError> {
+        let first = targets.first().ok_or_else(|| {
+            DeviceMapError::InvalidInput("a drive alias needs at least one target".to_string())
+        })?;
+        let mut units: Vec<u16> = Vec::new();
+        for target in targets {
+            if target.is_empty() || target.contains('\0') {
+                return Err(DeviceMapError::InvalidInput(format!(
+                    "invalid drive-alias target {target:?}"
+                )));
+            }
+            units.extend(target.encode_utf16());
+            units.push(0);
+        }
+        let too_long =
+            || DeviceMapError::InvalidInput("drive-alias targets exceed 32 KiB".to_string());
+        let length = u16::try_from(first.encode_utf16().count() * 2).map_err(|_| too_long())?;
+        let maximum_length = u16::try_from(units.len() * 2).map_err(|_| too_long())?;
+        let mut target = UnicodeString {
+            length,
+            maximum_length,
+            buffer: units.as_mut_ptr(),
+        };
+        let mut name = WideString::new(drive)?;
+        let mut attrs = object_attributes(directory, &mut name, OBJ_CASE_INSENSITIVE);
+        let mut handle = ptr::null_mut();
+        // SAFETY: `attrs` and `target` point at buffers that outlive the call.
+        let status = unsafe {
+            NtCreateSymbolicLinkObject(
+                &mut handle,
+                SYMBOLIC_LINK_ALL_ACCESS,
+                &mut attrs,
+                &mut target,
+            )
+        };
+        nt_result(status, "NtCreateSymbolicLinkObject")?;
+        Ok(Handle(handle))
+    }
+
+    /// Every target of `<directory>\<drive>`, newest first — the whole
+    /// buffer `NtQuerySymbolicLinkObject` returns, split at its NULs (see
+    /// [`create_drive_symlink_targets`]).
+    pub fn query_drive_symlink_targets(
+        directory: &str,
+        drive: &str,
+    ) -> Result<Vec<String>, DeviceMapError> {
+        let mut dir_name = WideString::new(directory)?;
+        let mut dir_attrs = object_attributes(ptr::null_mut(), &mut dir_name, OBJ_CASE_INSENSITIVE);
+        let mut dir_handle = ptr::null_mut();
+        nt_result(
+            unsafe {
+                NtOpenDirectoryObject(
+                    &mut dir_handle,
+                    DIRECTORY_QUERY | DIRECTORY_TRAVERSE,
+                    &mut dir_attrs,
+                )
+            },
+            "NtOpenDirectoryObject",
+        )?;
+        let dir = Handle(dir_handle);
+        let mut name = WideString::new(drive)?;
+        let mut attrs = object_attributes(dir.raw(), &mut name, OBJ_CASE_INSENSITIVE);
+        let mut link_handle = ptr::null_mut();
+        nt_result(
+            unsafe { NtOpenSymbolicLinkObject(&mut link_handle, SYMBOLIC_LINK_QUERY, &mut attrs) },
+            "NtOpenSymbolicLinkObject",
+        )?;
+        let link = Handle(link_handle);
+        let mut buf: Vec<u16> = vec![0; 16 * 1024];
+        let mut out = UnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * 2) as u16,
+            buffer: buf.as_mut_ptr(),
+        };
+        let mut returned: u32 = 0;
+        nt_result(
+            unsafe { NtQuerySymbolicLinkObject(link.raw(), &mut out, &mut returned) },
+            "NtQuerySymbolicLinkObject",
+        )?;
+        let units = (returned as usize / 2).min(buf.len()).max(out.length as usize / 2);
+        Ok(buf[..units]
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect())
     }
 
     /// Open `<directory>\<drive>` and read back its link target.

@@ -3233,6 +3233,52 @@ unsafe fn delete_reparse_point_in_branch(
     Some(status)
 }
 
+/// Where a drive-letter `NtCreateSymbolicLinkObject` would put its link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveLinkPlace {
+    /// The session's private device map: a session-owned alias.
+    SessionMap,
+    /// A DOS-device directory of the host (`\GLOBAL??`, a logon session's
+    /// `\Sessions\<n>\DosDevices\<luid>`, or `\??` in a process the shim
+    /// could not bind) — never.
+    HostMap,
+    /// Some other object directory: not a device map, left to the kernel.
+    Elsewhere,
+}
+
+/// Classify a drive-letter link's fully-qualified name (its root directory's
+/// name joined with the relative name). Pure, so it is unit-tested.
+fn drive_link_place(
+    full_name: &str,
+    bound: bool,
+    session_directory: Option<&str>,
+) -> DriveLinkPlace {
+    if super::alias_broker::names_session_map(full_name, bound, session_directory) {
+        return DriveLinkPlace::SessionMap;
+    }
+    let parent = full_name.rsplit_once('\\').map(|(p, _)| p).unwrap_or("");
+    let lower = parent.to_ascii_lowercase();
+    let components: Vec<&str> = lower.split('\\').filter(|c| !c.is_empty()).collect();
+    let host_dos_devices = matches!(
+        components.as_slice(),
+        ["global??"] | ["??"] | ["dosdevices"]
+    ) || matches!(components.as_slice(), ["sessions", _, "dosdevices", _]);
+    if host_dos_devices {
+        DriveLinkPlace::HostMap
+    } else {
+        DriveLinkPlace::Elsewhere
+    }
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtOpenSymbolicLinkObject(
+        LinkHandle: *mut HANDLE,
+        DesiredAccess: u32,
+        ObjectAttributes: *const OBJECT_ATTRIBUTES,
+    ) -> NTSTATUS;
+}
+
 stackable_hooks::hook! {
     unsafe fn NtCreateSymbolicLinkObject(
         LinkHandle: *mut HANDLE,
@@ -3240,25 +3286,109 @@ stackable_hooks::hook! {
         ObjectAttributes: *const OBJECT_ATTRIBUTES,
         LinkTarget: *const UNICODE_STRING
     ) -> NTSTATUS => agentharborfs_NtCreateSymbolicLinkObject {
-        // The object-manager symlink NAME (e.g. `\??\X:` or a relative `X:`
-        // under a device-map directory handle).  A drive-letter symlink is a
-        // second drive letter aliasing a volume — refused (§ 5.11).
+        // A drive-letter link (`\??\X:`, or `X:` under a directory handle) is
+        // a drive-letter alias (§ 1.2): in the session's private map it is a
+        // session-owned entry the launcher's broker makes; in a host DOS-device
+        // directory it is refused.
         if !ObjectAttributes.is_null() {
-            if let Some(name) = unicode_string_to_string(unsafe { (*ObjectAttributes).ObjectName }) {
-                if super::is_drive_letter_device_name(&name) {
-                    log_hook_str(
-                        "NtCreateSymbolicLinkObject",
-                        Some(&name),
-                        None,
-                        "refused-drive-alias",
-                        Outcome::Error(STATUS_ACCESS_DENIED as u32),
-                    );
-                    return STATUS_ACCESS_DENIED;
+            let oa = unsafe { &*ObjectAttributes };
+            if let Some(name) = unicode_string_to_string(oa.ObjectName) {
+                let leaf = name.rsplit('\\').next().unwrap_or(&name);
+                if let Some(letter) = ah_win_device_map::alias::drive_letter_of_device_name(leaf) {
+                    let full_name = if oa.RootDirectory.is_null() {
+                        Some(name.clone())
+                    } else {
+                        // SAFETY: the caller's root directory handle, live for
+                        // the call.
+                        unsafe { ah_win_device_map::object_name(oa.RootDirectory) }
+                            .ok()
+                            .map(|root| format!(r"{}\{}", root.trim_end_matches('\\'), leaf))
+                    };
+                    let session_directory = std::env::var(ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY).ok();
+                    let place = match &full_name {
+                        Some(full) => drive_link_place(full, super::device_map_bound(), session_directory.as_deref()),
+                        // A root we cannot name: fail closed.
+                        None => DriveLinkPlace::HostMap,
+                    };
+                    match place {
+                        DriveLinkPlace::Elsewhere => {}
+                        DriveLinkPlace::HostMap => {
+                            log_hook_str(
+                                "NtCreateSymbolicLinkObject",
+                                full_name.as_deref().or(Some(&name)),
+                                None,
+                                "refused-host-drive-alias",
+                                Outcome::Error(STATUS_ACCESS_DENIED as u32),
+                            );
+                            return STATUS_ACCESS_DENIED;
+                        }
+                        DriveLinkPlace::SessionMap => {
+                            let target = unicode_string_to_string(LinkTarget);
+                            let status = unsafe {
+                                create_session_drive_link(LinkHandle, DesiredAccess, oa.Attributes, letter, target, session_directory.as_deref())
+                            };
+                            let outcome = if status >= 0 { Outcome::Ok } else { Outcome::Error(status as u32) };
+                            log_hook_str("NtCreateSymbolicLinkObject", Some(&name), None, "session-drive-alias", outcome);
+                            return status;
+                        }
+                    }
                 }
             }
         }
         stackable_hooks::call_next!(LinkHandle, DesiredAccess, ObjectAttributes, LinkTarget)
     }
+}
+
+/// Have the broker create `<letter>:` in the session's map (an exclusive,
+/// raw definition — `NtCreateSymbolicLinkObject` fails on an existing name)
+/// and return the caller a handle to it, opened with the access it asked
+/// for. The link is the session's, like any alias: it outlives the handle.
+unsafe fn create_session_drive_link(
+    link_handle: *mut HANDLE,
+    desired_access: u32,
+    attributes: u32,
+    letter: char,
+    target: Option<String>,
+    session_directory: Option<&str>,
+) -> NTSTATUS {
+    const OBJ_INHERIT: u32 = 0x2;
+    const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    if link_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if super::alias_broker::broker_pipe().is_none() || super::is_reserved_drive_letter(letter) {
+        return STATUS_ACCESS_DENIED;
+    }
+    let Some(directory) = session_directory else {
+        return STATUS_ACCESS_DENIED;
+    };
+    let code = super::alias_broker::send(&ah_win_device_map::alias::AliasRequest {
+        flags: ah_win_device_map::alias::DDD_RAW_TARGET_PATH,
+        letter,
+        target,
+        exclusive: true,
+    });
+    if code != 0 {
+        return super::alias_broker::ntstatus_for(code);
+    }
+    let name: Vec<u16> = format!(r"{}\{letter}:", directory.trim_end_matches('\\'))
+        .encode_utf16()
+        .collect();
+    let us = UNICODE_STRING {
+        Length: (name.len() * 2) as u16,
+        MaximumLength: (name.len() * 2) as u16,
+        Buffer: name.as_ptr(),
+    };
+    let oa = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: std::ptr::null_mut(),
+        ObjectName: &us,
+        Attributes: OBJ_CASE_INSENSITIVE | (attributes & OBJ_INHERIT),
+        SecurityDescriptor: std::ptr::null(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    // SAFETY: every pointer is live for the call; `link_handle` was checked.
+    unsafe { NtOpenSymbolicLinkObject(link_handle, desired_access, &oa) }
 }
 
 stackable_hooks::hook! {
@@ -3326,6 +3456,41 @@ stackable_hooks::hook! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_letter_links_are_placed_by_the_directory_they_name() {
+        let dir = Some(r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7");
+        let place = |full: &str, bound: bool| drive_link_place(full, bound, dir);
+        assert_eq!(place(r"\??\X:", true), DriveLinkPlace::SessionMap);
+        assert_eq!(
+            place(
+                r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7\X:",
+                false
+            ),
+            DriveLinkPlace::SessionMap
+        );
+        // Unbound, `\??` is the logon session's map: the host's.
+        assert_eq!(place(r"\??\X:", false), DriveLinkPlace::HostMap);
+        assert_eq!(place(r"\GLOBAL??\X:", true), DriveLinkPlace::HostMap);
+        assert_eq!(
+            place(r"\Sessions\0\DosDevices\00000000-0001\X:", true),
+            DriveLinkPlace::HostMap
+        );
+        assert_eq!(
+            place(r"\Sessions\2\DosDevices\00000000-00ff\X:", true),
+            DriveLinkPlace::HostMap
+        );
+        // An application's own object directory is not a device map.
+        assert_eq!(
+            place(r"\BaseNamedObjects\MyApp\X:", true),
+            DriveLinkPlace::Elsewhere
+        );
+        // No session map at all (§ 5.8 safety net off): `\??` is the host's.
+        assert_eq!(
+            drive_link_place(r"\??\X:", false, None),
+            DriveLinkPlace::HostMap
+        );
+    }
     use crate::windows::handle_map;
 
     fn make_unicode_string(s: &str) -> (UNICODE_STRING, Vec<u16>) {

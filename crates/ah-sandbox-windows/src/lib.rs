@@ -37,6 +37,8 @@ pub mod child_arch;
 pub mod conpty;
 pub mod device_map_per_process;
 #[cfg(windows)]
+pub mod drive_alias_broker;
+#[cfg(windows)]
 pub mod drive_subst;
 pub mod env_policy;
 #[cfg(windows)]
@@ -717,6 +719,67 @@ fn run_in_job_object_with_dlls_and_device_map(
                 published,
             ));
         }
+
+        // Session-owned drive-letter aliases (`Local-Sandboxing-on-Windows.md`
+        // § 1.2 / § 5.8, Windows-Sandbox-Transparency M5). A `subst` or
+        // `DefineDosDevice` inside the sandbox becomes an entry in the private
+        // directory above, owned by the SESSION — this broker holds it, the
+        // same way `_device_map_guards` below holds the launcher's own
+        // entries, until the job has drained and this scope ends. The shim
+        // reaches the broker through the published pipe name; the letters
+        // redirected here are reserved. Without a private map (net OFF) there
+        // is no broker and the shim refuses aliases (§ 2.1).
+        //
+        // Not fatal: if the broker cannot start, the session runs with
+        // aliases refused, which is the fail-closed outcome.
+        //
+        // REPLACED, never merged, like the directory: an inherited pipe
+        // would hand this session's aliases to another session's broker.
+        sorted_env.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case(ah_win_device_map::alias::ENV_ALIAS_BROKER_PIPE)
+                && !key.eq_ignore_ascii_case(ah_win_device_map::alias::ENV_ALIAS_GENERATION)
+        });
+        let _alias_broker = match device_maps.first() {
+            Some(plan) => {
+                let reserved: Vec<&str> = device_maps.iter().map(|p| p.drive).collect();
+                let started = device_map_per_process::sandbox_device_map_directory(plan.session_id)
+                    .map_err(|e| e.to_string())
+                    .and_then(|directory| {
+                        // SAFETY: `job` is the live job object created above,
+                        // which outlives this call.
+                        unsafe {
+                            drive_alias_broker::DriveAliasBroker::start(
+                                &directory,
+                                &reserved,
+                                job.handle(),
+                            )
+                        }
+                    });
+                match started {
+                    Ok(broker) => {
+                        sorted_env.push((
+                            ah_win_device_map::alias::ENV_ALIAS_BROKER_PIPE.to_string(),
+                            broker.pipe_name().to_string(),
+                        ));
+                        sorted_env.push((
+                            ah_win_device_map::alias::ENV_ALIAS_GENERATION.to_string(),
+                            broker.generation_name().to_string(),
+                        ));
+                        Some(broker)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "ah::sandbox::windows",
+                            error = %e,
+                            "drive-letter aliases (subst / DefineDosDevice) will be refused \
+                             in this session: the alias broker did not start"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
 
         // Publish each redirected drive's PRE-redirect volume identity.
         //

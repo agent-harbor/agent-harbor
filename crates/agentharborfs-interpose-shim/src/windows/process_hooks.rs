@@ -1541,6 +1541,14 @@ const PROPAGATED_ENV_VARS: &[&str] = &[
     // writes there are denied and its reads miss the session's own
     // overlay writes.
     super::ENV_INTERPOSE_OVERLAY,
+    // Session-owned drive-letter aliases (§ 1.2, Windows-Sandbox-
+    // Transparency M5): the launcher's alias broker and its generation
+    // counter.  Same MSYS2 env-strip issue: a `subst.exe` run from `bash`
+    // that lost the pipe name would refuse its alias, and a grandchild that
+    // lost the generation would never cache a drive letter.  Neither grants
+    // anything — the broker serves only processes in the session's job.
+    ah_win_device_map::alias::ENV_ALIAS_BROKER_PIPE,
+    ah_win_device_map::alias::ENV_ALIAS_GENERATION,
 ];
 
 /// Build a UTF-16 environment block (`KEY=VALUE\0KEY=VALUE\0\0`) that

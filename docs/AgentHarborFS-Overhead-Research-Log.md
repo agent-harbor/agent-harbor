@@ -4428,3 +4428,25 @@ back under the target's name. See § 5.11 "Links on the WinFsp volume".
   cloud-files placeholders, dedup and app-exec links need a file-system filter
   on the host volume, which the I/O manager cannot reach through a WinFsp
   reparse; they keep being read through the host as before.
+
+### 2026-10-03 — Drive-letter aliases are session-owned instead of refused (Windows-Sandbox-Transparency M5)
+
+`subst`, `DefineDosDevice` and a drive-letter `NtCreateSymbolicLinkObject`
+inside the sandbox used to fail `ERROR_ACCESS_DENIED` (the interim refusal of
+2026-09-30, above). With the § 5.8 map on they now define an entry in the
+session's private device map, owned by an alias broker the launcher runs
+beside the map until the job drains; with the map off they are still refused
+(§ 2.1). See § 5.8 "Drive-letter aliases defined in the session".
+
+- **What it costs.** Nothing on any path that does not involve a drive
+  letter other than the session's own: a defined alias is one pipe round trip
+  to the launcher per `DefineDosDevice`. The classifier's per-letter
+  `QueryDosDeviceW` cache used to be valid for the life of a process; it is
+  now valid for one generation of the broker, read from a shared section (one
+  atomic load per classification of a path on a foreign letter), so after an
+  alias changes every process re-asks once per letter. Not benchmarked: the
+  bench-nim toolchain path defines no aliases.
+- **Found on the way.** A session whose `--mount-rw` or `--blacklist` root is
+  on a second drive cannot start any process (`STATUS_DLL_NOT_FOUND`), and
+  `QueryDosDevice` inside the sandbox names the branch for a redirected drive;
+  both filed under `issues/`.

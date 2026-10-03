@@ -84,6 +84,8 @@
 
 #![cfg(windows)]
 
+pub mod alias;
+
 use std::ffi::c_void;
 
 /// Environment variable through which the sandbox launcher hands the private

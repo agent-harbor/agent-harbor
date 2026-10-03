@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-10-03
-  :revision: 5
-  :current_milestone: M4 completed 2026-10-03 — the WinFsp adapter implements reparse points: links in a carve-out the § 5.8 map redirects are created on the host, reported, listed and removed as NTFS does, and every access through a link on the volume is resolved by WinFsp and classified by its target; links in the branch are FsCore link nodes.
-  :next_steps: M5 — session-owned drive aliases; M6 — retire the interim note and gate regressions.
+  :revision: 6
+  :current_milestone: M5 completed 2026-10-03 — a drive-letter alias defined inside the sandbox (subst, DefineDosDevice, a drive-letter NtCreateSymbolicLinkObject) is a session-owned entry in the private device map, held by the launcher's alias broker until it is removed or the session ends; paths through it are classified by where it leads; with the § 5.8 safety net off it is refused (§ 2.1).
+  :next_steps: M6 — retire the interim note and gate regressions.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -340,7 +340,8 @@
 
 ** M5: Session-owned drive aliases
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-10-03
    :END:
 
 *** Deliverables
@@ -360,6 +361,94 @@
       through the alias behave like the real path, the host device map is
       unchanged during and after the session, and the alias is gone after
       teardown. Proven to fail on the pre-M5 shim.
+
+*** Notes — outcome (2026-10-03)
+    Confirmed on =agents= @ =8fc2cbcb1= with a new probe,
+    =crates/ah-cli/src/bin/drive_alias_probe.rs=: inside the sandbox
+    =subst= printed "Access denied" and exited 1, =DefineDosDeviceW= failed
+    =ERROR_ACCESS_DENIED= and a drive-letter =NtCreateSymbolicLinkObject=
+    =STATUS_ACCESS_DENIED=, on the interpose transport with the § 5.8 map on
+    and off and on the WinFsp transport. Filed and pushed before the fix
+    (=d7341ff62=):
+    =2026-10-03-a-drive-letter-alias-cannot-be-defined-inside-the-sandbox.md=,
+    closed by the fixing commit.
+
+    Design (=Local-Sandboxing-on-Windows.md= § 5.8, "Drive-letter aliases
+    defined in the session"; § 2.1; § 5.11):
+    - *Ownership.* A symbolic link in an object directory lives as long as a
+      handle to it, so an alias needs a holder that lives as long as the
+      session. The launcher already is that holder for the private directory
+      and its redirect entries (=DeviceMapHandles=, kept by
+      =run_in_job_object_with_dlls_and_device_map= until the job drains); it
+      now also starts an alias broker
+      (=crates/ah-sandbox-windows/src/drive_alias_broker.rs=) beside them,
+      which creates each alias with the same primitive and holds its handle
+      until the alias is removed or the session ends. The shim reaches it
+      over a named pipe published like the directory
+      (=AGENTHARBORFS_DEVICE_MAP_ALIAS_PIPE=); only processes in the session's
+      job are served. Protocol and constants: =ah_win_device_map::alias=.
+    - *Semantics.* =DefineDosDevice='s: stacked definitions (stored the way
+      CSRSS stores them, so =QueryDosDevice= lists all of them), removal of
+      the newest or of a prefix / exact match, DOS targets made absolute in
+      the caller and stored as =\??\X:\…=. A drive-letter
+      =NtCreateSymbolicLinkObject= in the session's map is an exclusive raw
+      definition returning a handle on the session's link (it outlives the
+      handle — a documented difference). Refused: the letters the session
+      depends on (workspace, backstore, every § 5.8-redirected drive), raw
+      targets that cannot be expressed through the map (a volume with no
+      drive letter), drive-letter links in host DOS-device directories in
+      every posture, and — the decision recorded in § 2.1 — every alias when
+      the safety net is off and there is no private map.
+    - *Classification.* =dealias_drive_letter_path= now follows an alias
+      chain to whatever letter it ends on, and stops at the session's own and
+      § 5.8-redirected letters. It used to resolve only chains onto the
+      workspace/backstore volume, and asked the live map about every other
+      letter on the way — a redirected one answers with the branch, not with
+      where the alias leads — so a carve-out or blacklist root on another
+      drive reached through an alias would have been misclassified. Its per-process
+      cache is valid for one generation of the broker, whose counter lives in
+      a section published as =AGENTHARBORFS_DEVICE_MAP_ALIAS_GENERATION=.
+    - The interim refusal is gone from the =DefineDosDevice*= and
+      =NtCreateSymbolicLinkObject= hooks; the alias guard the probes check is
+      now version 2.
+
+    Tests: =e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system=
+    (interpose with the map on, and WinFsp) — =subst= / =DefineDosDevice= /
+    =NtCreateSymbolicLinkObject= aliases work from processes other than the
+    one that defined them; an operation battery through the alias equals the
+    same battery on the real path of an identical directory (read,
+    attributes, write, mkdir, rename, delete, listing, relative read with the
+    alias as current directory, final path), and neither reaches the host; a
+    blacklisted file, a carve-out and a read-only passthrough directory keep
+    their class through an alias; a process that looked at a letter first
+    sees a later alias; stacking and =subst /D=; observed from outside, the
+    host's drive letters unchanged during and after the session, the aliases
+    in the private directory while it runs and gone after teardown. With the
+    pre-M5 shim (=AGENTHARBORFS_INTERPOSE_SHIM_PATH= at the =8fc2cbcb1= build)
+    it fails with 78 violations; with the alias cache made never-expiring
+    again it fails on the cross-process cell (=SEQ_Z_WRITE=).
+    =e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map=
+    pins § 2.1. =e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape=
+    passes unchanged (with the map on, the write through =subst= is now
+    mediated into the overlay instead of refused). Unit tests:
+    =crates/ah-sandbox-windows/tests/drive_alias_broker.rs= (3, real NT
+    objects: ownership and teardown, stacking, reserved letters, exclusive
+    definitions, the job check), the broker's pure rules (6),
+    =ah_win_device_map::alias= (3), the shim's =dealias_*= (updated and new),
+    =alias_broker::tests= and =drive_letter_links_are_placed_by_the_directory_they_name=.
+
+    The e2e fixtures share one drive: an alias chain that ends on a
+    redirected letter other than the workspace's own (a carve-out or
+    blacklist root on a second drive) is covered by the shim's unit tests
+    only, because no session with roots on two drives can start a process
+    today (below).
+
+    Also found, filed, not fixed here:
+    - =2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md=
+      (=QueryDosDevice("C:")= inside the sandbox names the branch directory);
+    - =2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md=
+      (=STATUS_DLL_NOT_FOUND= for the first process whenever a carve-out or
+      blacklist root is on another drive than the workspace).
 
 ** M6: Retire the interim note and gate regressions
    :PROPERTIES:
