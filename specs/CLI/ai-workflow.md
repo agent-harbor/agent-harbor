@@ -225,6 +225,17 @@ OPTIONS (new)
   --include <SERVICES>  Restrict to named services (comma-separated)
   --exclude <SERVICES>  Skip named services (comma-separated)
   --deep-research       Deep-research modality (default for new)
+  --detach / --no-detach     Start the round in a detached child and print its
+                             coordinates, or hold the foreground. The flags, the
+                             layers and the `IN_AGENT_SHELL`-only `auto` are
+                             `ah implement`'s, resolved by the one helper every
+                             launching command shares
+                             ([Auto-Daemonization.md](../Auto-Daemonization.md)
+                             §"Choosing foreground or detached"). Listed here
+                             rather than under SHARED because the `refine` /
+                             `consolidate` lifecycle subcommands do not have
+                             them yet; the bare form takes them, because bare
+                             is `new`.
 
 OPTIONS (refine / consolidate)
   --facets <SPEC>       Independent angles (market,technical,competitive,user
@@ -341,6 +352,17 @@ OPTIONS (new)
   --quick                    Quick mode: 1 iteration, minimal spec (default)
   --deep                     Deep mode: generate then hand off to `ah spec refine`
   --output-dir <DIR>         Output directory (default: specs/<Project>/)
+  --detach / --no-detach     Start the round in a detached child and print its
+                             coordinates, or hold the foreground. The flags, the
+                             layers and the `IN_AGENT_SHELL`-only `auto` are
+                             `ah implement`'s, resolved by the one helper every
+                             launching command shares
+                             ([Auto-Daemonization.md](../Auto-Daemonization.md)
+                             §"Choosing foreground or detached"). Listed here
+                             rather than under SHARED because the `refine` /
+                             `consolidate` lifecycle subcommands do not have
+                             them yet; the bare form takes them, because bare
+                             is `new`.
 
 OPTIONS (refine / consolidate)
   --reviewers <SPEC>         Reviewer set: models (chatgpt,gemini) and/or personas
@@ -454,6 +476,17 @@ OPTIONS (new)
   --from-features <DIR>      Directory containing feature catalog files
   --milestones <N>           Target milestone count (default: auto)
   --output <FILE>            Output file (default: plan.milestones.org)
+  --detach / --no-detach     Start the round in a detached child and print its
+                             coordinates, or hold the foreground. The flags, the
+                             layers and the `IN_AGENT_SHELL`-only `auto` are
+                             `ah implement`'s, resolved by the one helper every
+                             launching command shares
+                             ([Auto-Daemonization.md](../Auto-Daemonization.md)
+                             §"Choosing foreground or detached"). Listed here
+                             rather than under SHARED because the `refine` /
+                             `consolidate` lifecycle subcommands do not have
+                             them yet; the bare form takes them, because bare
+                             is `new`.
 
 OPTIONS (refine)
   --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
@@ -697,6 +730,23 @@ OPTIONS
                         only reported. Whatever runs is printed first; `--dry-run`
                         prints the artifact already present and says whether a real
                         run would reuse or refuse it.
+  --detach              Start the campaign in a detached child, print its
+                        coordinates and return immediately. The printed id is a
+                        session id: `ah session show|report|timeline <id>` and
+                        the `logs` / `prompt` / `stop` commands the launch
+                        prints all take it verbatim. The flags, the environment
+                        variable (`AH_DETACH_AGENTS`) and the configuration key
+                        (`agents.detach = auto | always | never`) are
+                        [Auto-Daemonization.md](../Auto-Daemonization.md)
+                        §"Choosing foreground or detached", resolved by the one
+                        helper every launching command shares.
+  --no-detach           Hold the foreground until the campaign finishes,
+                        whatever the environment and the configured policy say.
+                        `auto` for `ah implement` detaches only when
+                        `IN_AGENT_SHELL` is set, and deliberately NOT merely
+                        because stdout is not a terminal: the exit code is the
+                        campaign's outcome, which `just` recipes and CI read
+                        through a pipe.
 
 OUTPUT FILES
   Code changes per milestone

@@ -32,7 +32,7 @@
 //!
 //! ## Two layers, and why both
 //!
-//! * **The seam.** `launch_detached_review_run` takes the program it re-execs,
+//! * **The seam.** `launch_detached_run` takes the program it re-execs,
 //!   so a cell can hand it `/bin/sh` and exercise the real `setsid` spawn, the
 //!   real owner-marker claim and the real early-death check without an
 //!   hour-long review. Only one line of production behaviour is stood in for:
@@ -57,13 +57,28 @@
 //! detached run that reaches its *reviewers*. Whether a fully successful
 //! detached fan-out publishes the same report as the same fan-out in the
 //! foreground is covered only by the fact that the child runs literally the
-//! same code path with `AH_REVIEW_DETACHED_CHILD` set — the derivation of the
+//! same code path with `AH_DETACHED_CHILD` set — the derivation of the
 //! parent's terminal state from its children is pinned in
 //! `crates/ah-notification-routing/tests/agent_session_producers.rs`, and the
 //! report and notification contracts in
 //! `crates/ah-cli/tests/session_report.rs`.
 //!
+//! ## What M4 added here
+//!
+//! Two cells, both about the shared helper rather than about `ah review`'s own
+//! implementation. `ah review`'s `auto` is now a **parameter** it supplies to a
+//! resolver twelve commands share, so "it did not adopt the pipe clause" is a
+//! claim about a shared decision and needs a cell of its own with a control
+//! (`test_review_auto_does_not_detach_on_a_pipe`); and the owner marker plus
+//! start-time guard moved out of `review.rs` so every command's detached launch
+//! uses one implementation, so "a real detached launch leaves a marker that
+//! identifies its child and refuses a recycled pid" needs asserting at the
+//! launch and not only at the writer
+//! (`test_a_detached_child_survives_its_launcher_and_is_not_orphaned`).
+//!
 //! @tag review
+//! @tag ah-cli
+//! @tag cli
 //! @tag agent-notification-channel
 //! @spec specs/Auto-Daemonization.md
 //! @spec specs/Agent-Notification-Channel.md
@@ -78,7 +93,8 @@ use std::time::{Duration, Instant};
 
 use ah_cli::review::review_run_owner_marker_path;
 use ah_cli::review_detach::{
-    DETACHED_LOG_NAME, DetachedRunOutcome, DetachedRunRequest, launch_detached_review_run,
+    DETACHED_LOG_NAME, DetachedRunOutcome, DetachedRunRequest, launch_detached_run,
+    owner_marker_names_a_live_process, process_start_time, write_owner_marker_for,
 };
 use tempfile::TempDir;
 
@@ -174,10 +190,11 @@ async fn the_launcher_returns_while_the_run_is_still_going() {
     let (program, argv) = shell("exec sleep 30");
 
     let started = Instant::now();
-    let outcome = launch_detached_review_run(DetachedRunRequest {
+    let outcome = launch_detached_run(DetachedRunRequest {
         program,
         argv,
         run_dir: &run_dir,
+        child_env: Vec::new(),
         grace: Duration::from_millis(250),
     })
     .await
@@ -242,10 +259,11 @@ async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
     write_recorder_run_dir(&run_dir, &caller, &workspace, &released_log);
 
     let (program, argv) = shell("exec sleep 30");
-    let outcome = launch_detached_review_run(DetachedRunRequest {
+    let outcome = launch_detached_run(DetachedRunRequest {
         program,
         argv,
         run_dir: &run_dir,
+        child_env: Vec::new(),
         grace: Duration::from_millis(250),
     })
     .await
@@ -332,10 +350,11 @@ async fn a_child_that_cannot_start_is_reported_as_a_failed_run() {
     let run_dir = root.path().join("run");
     let (program, argv) = shell("echo 'the review could not start' >&2; exit 3");
 
-    let outcome = launch_detached_review_run(DetachedRunRequest {
+    let outcome = launch_detached_run(DetachedRunRequest {
         program,
         argv,
         run_dir: &run_dir,
+        child_env: Vec::new(),
         grace: Duration::from_millis(750),
     })
     .await
@@ -561,6 +580,301 @@ async fn a_caller_outside_an_agent_shell_keeps_the_foreground() {
     assert!(
         combined.contains("recording-daemon"),
         "and the review ran here, reporting its own failure:\n{combined}"
+    );
+}
+
+/// With stdout a pipe and `IN_AGENT_SHELL` unset, `ah review` stays in the
+/// foreground and its exit code is still the verdict.
+///
+/// ## Why this is its own cell now
+///
+/// M4 moved the decision onto a resolver shared by twelve commands, and `auto`
+/// became a parameter those commands supply. The clause `ah review` does **not**
+/// adopt is the spec's second one, "stdout is not a terminal": its exit code is
+/// the review verdict — a blocking issue, a branch that failed to collect, a
+/// conflicted coordinator merge — and every scripted caller, CI job and `just`
+/// recipe that pipes it relies on that. A shared helper that silently adopted a
+/// more eager `auto` for everyone would turn that code into "the run was
+/// started", for callers who never asked and with nothing in the output to say
+/// so.
+///
+/// ## And why it is not vacuous
+///
+/// `Command::output()` always gives the child a pipe, so "it did not detach on a
+/// pipe" is a claim that a fixture incapable of detaching at all would also
+/// satisfy. The cell therefore runs the **same invocation twice** — once bare,
+/// once with `--detach` — and asserts the second one does detach. The control is
+/// what makes the negative mean something: one environment, one difference, two
+/// outcomes.
+/// @tag ah-cli
+/// @tag cli
+/// @tag review
+/// @spec specs/Auto-Daemonization.md
+#[tokio::test]
+async fn test_review_auto_does_not_detach_on_a_pipe() {
+    let fixture = E2eFixture::new();
+    // Without this the child of a wrongly-detaching launcher could fail inside
+    // the liveness grace, the launcher would report that immediate death, and
+    // the cell would pass with the eager `auto` in place.
+    fixture.install_slow_git_shim();
+
+    // `Command::output()` pipes stdout and stderr, which is the condition under
+    // test, and `review()` removes `IN_AGENT_SHELL` and `AH_DETACH_AGENTS` and
+    // points `--config` at an empty file — so the only layer with anything to
+    // say is `auto`.
+    let output = fixture.review(&[], false);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !fixture.run_dir.join(DETACHED_LOG_NAME).exists(),
+        "a detached launch writes its child's output to a log in the run directory, and a \
+         foreground run has none:\n{combined}"
+    );
+    assert!(
+        !combined.contains("detached: pid "),
+        "and it prints the line every detached launch prints:\n{combined}"
+    );
+    assert!(
+        combined.contains("recording-daemon"),
+        "the run happened HERE, so its setup failure is on this process's own streams:\n{combined}"
+    );
+    assert!(
+        !output.status.success(),
+        "and the exit code is the run's outcome rather than `the run was started`:\n{combined}"
+    );
+
+    // The control. Same fixture, same pipe, same empty config, same unset
+    // environment — one flag added — and this one detaches. So the assertions
+    // above are about the resolved policy and not about a fixture that could
+    // never detach.
+    let detaching = E2eFixture::new();
+    detaching.install_slow_git_shim();
+    let control = detaching.review(&["--detach"], false);
+    let control_stdout = String::from_utf8_lossy(&control.stdout).to_string();
+    assert!(
+        control.status.success(),
+        "the control's exit code reports that the run was STARTED: {control_stdout}{}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let child_pid = detached_pid(&control_stdout).unwrap_or_else(|| {
+        panic!("the control must detach, or the negative above proves nothing: {control_stdout}")
+    });
+    assert!(
+        detaching.run_dir.join(DETACHED_LOG_NAME).exists(),
+        "and the discriminator the negative uses must be present when it DOES detach: \
+         {control_stdout}"
+    );
+    reap_if_alive(child_pid);
+}
+
+/// The launcher exits, the child continues, and the owner marker plus the
+/// start-time guard identify it.
+///
+/// ## What this protects
+///
+/// `review_run_lifetime` keys on the owner *process* being alive, and a live
+/// run's owner holds every workspace the run allocated — so `ah review cleanup`
+/// and `cleanup-orphans` must refuse to release them. Detaching moves the owner
+/// from the process the caller typed into to the child, so the claim is written
+/// naming the child, before the launcher prints anything.
+///
+/// M4 generalized that claim out of `review.rs` so every launching command's
+/// detached launch uses one implementation. The half a generalization can
+/// quietly lose is the **start time**: pids are reused, and with the pid alone a
+/// marker left by a crashed owner starts reading "live" the moment the operating
+/// system hands its number to an unrelated process — permanently unreclaimable
+/// workspaces, silently, with nothing in any output to suggest it.
+///
+/// So this drives the real launch and then asks the production reader three
+/// questions about its result: is the live child adopted, is the same pid with a
+/// different start time refused, and does the adoption end when the child does.
+/// The unit cell `test_the_orphan_guard_refuses_a_recycled_pid` covers the
+/// reader over hand-written markers; this one covers the marker a real detached
+/// launch leaves.
+/// @tag ah-cli
+/// @tag cli
+/// @spec specs/Auto-Daemonization.md
+/// @spec specs/Task-Resource-Management.md
+#[tokio::test]
+async fn test_a_detached_child_survives_its_launcher_and_is_not_orphaned() {
+    let root = TempDir::new().expect("tempdir");
+    let run_dir = root.path().join("run");
+    // Longer than anything asserted below, so "the child continued" is a fact
+    // about the launcher and not about how fast the work happened to be.
+    let (program, argv) = shell("exec sleep 120");
+
+    let started = Instant::now();
+    let outcome = launch_detached_run(DetachedRunRequest {
+        program,
+        argv,
+        run_dir: &run_dir,
+        child_env: Vec::new(),
+        grace: Duration::from_millis(250),
+    })
+    .await
+    .expect("launch the detached run");
+    let elapsed = started.elapsed();
+    let launch = match outcome {
+        DetachedRunOutcome::Running(launch) => launch,
+        DetachedRunOutcome::DiedImmediately { log_tail, .. } => {
+            panic!("a child that sleeps for 120s must not read as dead: {log_tail}")
+        }
+    };
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the launcher returned rather than waiting for the run: it took {elapsed:?}"
+    );
+    assert!(
+        process_exists(launch.child_pid),
+        "and the child it spawned is still running, which is what detaching means"
+    );
+
+    // The marker records BOTH halves, and the second is the one at risk.
+    let recorded = std::fs::read_to_string(review_run_owner_marker_path(&run_dir))
+        .expect("the run directory must be claimed");
+    let mut fields = recorded.split_whitespace();
+    let pid: u32 = fields
+        .next()
+        .and_then(|field| field.parse().ok())
+        .unwrap_or_else(|| panic!("the owner marker must name a pid, got {recorded:?}"));
+    assert_eq!(
+        pid, launch.child_pid,
+        "the marker names the DETACHED CHILD, not the launcher that has already exited"
+    );
+    let marked_start_time: u64 =
+        fields.next().and_then(|field| field.parse().ok()).unwrap_or_else(|| {
+            panic!(
+                "the marker must record the owner's process start time beside its pid, or a \
+                 recycled pid makes this run look live for ever: got {recorded:?}"
+            )
+        });
+    assert_eq!(
+        Some(marked_start_time),
+        process_start_time(launch.child_pid),
+        "and it must be the child's real start time, not a placeholder"
+    );
+
+    // The production reader adopts it: an external sweeper asking "may I
+    // release this run's workspaces?" is told no.
+    assert!(
+        owner_marker_names_a_live_process(&run_dir),
+        "a detached run whose child is alive is live, so its workspaces are not collectable"
+    );
+
+    // The same pid, with a start time that does not match: this is what a
+    // recycled pid looks like from the outside, and it must be refused even
+    // though the pid is genuinely running.
+    write_owner_marker_for(&run_dir, launch.child_pid, Some(marked_start_time + 1))
+        .expect("rewrite the marker");
+    assert!(
+        !owner_marker_names_a_live_process(&run_dir),
+        "the start-time half is what tells a live owner from a recycled pid, and dropping it \
+         would make a finished run hold its workspaces for ever"
+    );
+
+    // And the adoption ends when the child does, which is the other direction:
+    // a guard that answered "live" for a dead owner is how a workspace becomes
+    // something nothing reclaims.
+    write_owner_marker_for(&run_dir, launch.child_pid, Some(marked_start_time))
+        .expect("restore the marker");
+    kill(launch.child_pid);
+    wait_for_exit(launch.child_pid);
+    assert!(
+        !owner_marker_names_a_live_process(&run_dir),
+        "once the child is gone the run is not live, whatever its marker still says"
+    );
+}
+
+/// A detach handoff that fails settles the children the launcher had already
+/// registered.
+///
+/// ## The residual this closes
+///
+/// `ah review` registers its reviewers before the execution shape is branched
+/// on and before the detach decision, so that no execution path can omit them.
+/// That puts the handoff *between* the registration and the settlement, and M3
+/// recorded in so many words that it had not closed it: the handoff can itself
+/// fail — `current_exe`, the spawn, the early-death check — and on those paths
+/// neither this process nor a child settles what this process registered. The
+/// parent never goes terminal, so it is not the ordering violation
+/// `specs/Task-Resource-Management.md` §6 forbids; it is a run that silently
+/// never ends, with rows nothing will ever change again and a caller polling
+/// them for ever. For a detached caller that is indistinguishable from a run
+/// still working.
+///
+/// ## How the handoff is made to fail, and why that shape
+///
+/// The spawn, before any child exists. `spawn_detached_with_output` opens
+/// `<run-dir>/detached-run.log` for the child's output, so a **directory** at
+/// that path makes the open fail — and it fails before the child is created,
+/// which is what makes this case decisive: there is no child that might settle
+/// the rows instead, and no process to leak. The other two failure sites
+/// (`current_exe`, the liveness check) are not inducible from outside a test
+/// process, and all three now take the same path through
+/// `hand_off_to_a_detached_child`.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag fanout
+/// @spec specs/Auto-Daemonization.md
+/// @spec specs/Task-Resource-Management.md
+#[tokio::test]
+async fn a_handoff_that_fails_settles_the_children_it_had_already_registered() {
+    let fixture = E2eFixture::new();
+    // A directory where the child's output file has to go. Nothing else about
+    // the run changes.
+    std::fs::create_dir_all(fixture.run_dir.join(DETACHED_LOG_NAME))
+        .expect("poison the detached log path");
+
+    let output = fixture.review(&["--detach"], true);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "a handoff that could not spawn its child is a failed launch, not a started run:\n\
+         {combined}"
+    );
+    assert!(
+        !combined.contains("detached: pid "),
+        "and no coordinates may be printed for a child that was never created:\n{combined}"
+    );
+
+    // Non-vacuity: the run really did register its child before the handoff.
+    // Without this, "no child reads running" is a claim about an empty set.
+    let children = fixture.child_session_rows().await;
+    assert_eq!(
+        children.len(),
+        1,
+        "the run registers its reviewer before it decides to detach, so there has to be a row \
+         to settle: {children:?}\n{combined}"
+    );
+
+    // The claim.
+    let live: Vec<&(String, String)> = children
+        .iter()
+        .filter(|(_, status)| status == "running" || status == "queued")
+        .collect();
+    assert!(
+        live.is_empty(),
+        "the handoff failed AFTER these children were registered, and {live:?} were left \
+         non-terminal with nobody to settle them — the residual M3 recorded and M4 \
+         closes:\n{combined}"
+    );
+    let (status, ended_at) = fixture.run_session_row().await;
+    assert_eq!(
+        status, "failed",
+        "and the run itself carries the failure rather than staying `running`:\n{combined}"
+    );
+    assert!(
+        ended_at.is_some(),
+        "with an end time, or nothing tells it apart from a run still going:\n{combined}"
     );
 }
 
@@ -840,6 +1154,23 @@ impl E2eFixture {
             .fetch_one(db.pool())
             .await
             .expect("the run registered a session row")
+    }
+
+    /// Every child row this run registered: its id and its status.
+    ///
+    /// Read out of the table for the same reason `run_session_row` is: this
+    /// fixture has no REST server, and `ah session children`'s own acceptance
+    /// of the id is pinned in `crates/ah-cli/tests/session_children.rs`.
+    async fn child_session_rows(&self) -> Vec<(String, String)> {
+        let url = format!("sqlite:{}", self.database.display());
+        let db = ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("open the fixture database");
+        sqlx::query_as("SELECT id, status FROM sessions WHERE id LIKE ? ORDER BY id ASC")
+            .bind(format!("{}.%", self.run_id()))
+            .fetch_all(db.pool())
+            .await
+            .expect("read the run's child rows")
     }
 
     /// Every `session.finished` in the launching session's queue.

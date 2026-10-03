@@ -120,6 +120,33 @@ pub struct ReviewRunSessions {
     reviewers: std::sync::Mutex<Vec<String>>,
 }
 
+/// What a run's session row records about the work the run is.
+///
+/// A struct rather than seven positional arguments because two of its fields
+/// are free-text and three are `&str`: a caller must not be able to swap
+/// `unit` and `role`, or `worker_noun` and `prompt`, by accident.
+pub struct LaunchRunDescriptor<'a> {
+    /// The kind of work, as the command is spelled: `review`, `implement`,
+    /// `claude`. Read back by the report renderer and by `ah session show`.
+    pub unit: &'a str,
+    /// The session row's `role`.
+    pub role: &'a str,
+    /// What one unit of this run's fan-out is called, singular-ized by the
+    /// report renderer. `reviewers` for a review; `workers` for a run with no
+    /// fan-out of its own.
+    pub worker_noun: &'a str,
+    /// The prompt `ah session show` renders. A row with none shows up as
+    /// "Unknown task".
+    pub prompt: String,
+    /// The workspace the run acts in.
+    pub workspace_path: &'a Path,
+    /// The agent the work will use, when the run knows one. `None` for a run
+    /// whose agent is chosen per sub-session rather than once.
+    pub agent: Option<AgentSoftware>,
+    /// The run's workers, if it has any at registration time.
+    pub workers: &'a [String],
+}
+
 impl ReviewRunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
@@ -211,6 +238,40 @@ impl ReviewRunSessions {
         agent: AgentSoftware,
         reviewers: &[String],
     ) {
+        self.register_launch(&LaunchRunDescriptor {
+            unit: "review",
+            role: "review-run",
+            worker_noun: "reviewers",
+            prompt: review_task_prompt(summary, reviewers),
+            workspace_path: repo_root,
+            agent: Some(agent),
+            workers: reviewers,
+        })
+        .await;
+    }
+
+    /// Register a run as a session whose id is the run id, for a run that is
+    /// not a review.
+    ///
+    /// ## Why one method with a descriptor, rather than a second registrar
+    ///
+    /// M4's shared detach helper registers a session for **every** launching
+    /// command, so that the coordinate it prints resolves in
+    /// `ah session show|report|timeline` from the moment it is printed — "the
+    /// run id *is* the session id for every detached launch". The alternative,
+    /// a registrar of its own next to this one, is exactly the drift M1 removed
+    /// and `specs/Auto-Daemonization.md` item 3 names: two implementations of
+    /// one thing, diverging one commit at a time.
+    ///
+    /// So this is the one writer, and [`Self::register_run`] is `ah review`
+    /// supplying what it knows — the same shape as
+    /// [`Self::register_reviewers`] and [`Self::register_reviewer`], where one
+    /// method writes a reviewer row and two callers supply what they know.
+    pub async fn register_launch(&self, descriptor: &LaunchRunDescriptor<'_>) {
+        let repo_root = descriptor.workspace_path;
+        let reviewers = descriptor.workers;
+        let agent = descriptor.agent;
+        let prompt = descriptor.prompt.clone();
         // The `tasks` row first: `sessions.task_id` references it, and without
         // it `ah session show` renders the run's prompt as "Unknown task".
         let task_id = TaskId::from_string(self.run_id.clone());
@@ -229,7 +290,7 @@ impl ReviewRunSessions {
             match tasks
                 .create(&CreateTaskParams {
                     id: Some(task_id.clone()),
-                    prompt: review_task_prompt(summary, reviewers),
+                    prompt: prompt.clone(),
                     workspace_path: Some(repo_root.to_string_lossy().to_string()),
                     created_by_user_id: None,
                 })
@@ -254,21 +315,14 @@ impl ReviewRunSessions {
         let has_task = task_id.is_some();
         let record = SessionRecord {
             task_id,
-            role: Some("review-run".to_string()),
+            role: Some(descriptor.role.to_string()),
             status: STATUS_RUNNING.to_string(),
             workspace_path: Some(repo_root.to_string_lossy().to_string()),
-            agent_config: agent_config_json(agent),
-            runtime_config: Some(
-                serde_json::json!({
-                    "unit": "review",
-                    "worker_noun": "reviewers",
-                    "reviewers": reviewers,
-                })
-                .to_string(),
-            ),
+            agent_config: agent.and_then(agent_config_json),
+            runtime_config: Some(run_runtime_config(descriptor)),
             ..blank_record(&self.run_id)
         };
-        self.upsert(&record, "the review run's parent session").await;
+        self.upsert(&record, "the run's parent session").await;
 
         // The REST session projection reads a session's prompt out of the
         // *legacy* task-launch-params table, not out of `tasks`
@@ -288,7 +342,7 @@ impl ReviewRunSessions {
             let launch = TaskLaunchParamsRecord {
                 id: 0,
                 session_id: self.run_id.clone(),
-                prompt: review_task_prompt(summary, reviewers),
+                prompt: prompt.clone(),
                 repo_url: None,
                 branch: None,
                 commit: None,
@@ -760,6 +814,36 @@ pub fn session_status_for(outcome: TerminalOutcome) -> &'static str {
         TerminalOutcome::Failed => "failed",
         TerminalOutcome::Cancelled => "cancelled",
     }
+}
+
+/// The run's `runtime_config` column: what kind of work it is, what its
+/// workers are called, and which ones it registered with.
+///
+/// Built as a map rather than written with `json!` so the worker list's key is
+/// the run's own `worker_noun` — `reviewers` for a review, which is byte for
+/// byte what this column has always held, and `workers` for a run with no
+/// fan-out of its own.
+fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "unit".to_string(),
+        serde_json::Value::String(descriptor.unit.to_string()),
+    );
+    map.insert(
+        "worker_noun".to_string(),
+        serde_json::Value::String(descriptor.worker_noun.to_string()),
+    );
+    map.insert(
+        descriptor.worker_noun.to_string(),
+        serde_json::Value::Array(
+            descriptor
+                .workers
+                .iter()
+                .map(|worker| serde_json::Value::String(worker.clone()))
+                .collect(),
+        ),
+    );
+    serde_json::Value::Object(map).to_string()
 }
 
 /// The prompt the run's task row carries: substrate-authored, naming the scope

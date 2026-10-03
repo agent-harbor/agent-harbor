@@ -235,6 +235,18 @@ pub struct ImplementArgs {
     /// printed before it runs either way.
     #[arg(long)]
     pub allow_unverified_program: bool,
+
+    /// `--detach` / `--no-detach`, defined once for every launching command
+    /// (`specs/Auto-Daemonization.md` § "Implementation gap" item 3).
+    ///
+    /// `auto` for `ah implement` is `IN_AGENT_SHELL` only, declared with its
+    /// argument as `crate::common_agent_flags::DETACH_IMPLEMENT`: a campaign
+    /// outlives any caller's turn, so an agent caller should get coordinates —
+    /// and the exit code is the campaign's outcome, which `just` recipes and CI
+    /// read through a pipe, so the spec's "stdout is not a terminal" clause is
+    /// deliberately not adopted.
+    #[command(flatten)]
+    pub detach: crate::common_agent_flags::DetachFlags,
 }
 
 impl ImplementArgs {
@@ -297,6 +309,35 @@ impl ImplementArgs {
     }
 
     pub async fn run(
+        self,
+        repo_root: &Path,
+        config: &crate::config::Config,
+        ah_lib: &ah_lib_loader::AhLib,
+    ) -> anyhow::Result<()> {
+        // The detach decision, resolved through the one helper every launching
+        // command uses, and taken BEFORE the campaign is read or routed: a
+        // detached launch must cost the caller a liveness grace, not a
+        // campaign. The child re-execs this same argv with `AH_DETACHED_CHILD`
+        // set, which is what stops it detaching again, and it settles the
+        // session this launcher registered and printed.
+        let work = crate::review_detach::DetachableWork {
+            command: crate::common_agent_flags::DETACH_IMPLEMENT,
+            flags: self.detach,
+            repo_root: Some(repo_root.to_path_buf()),
+            summary: match self.milestones.as_deref() {
+                Some(selector) => format!("{} {}", self.file.display(), selector),
+                None => self.file.display().to_string(),
+            },
+            agent: ah_domain_types::AgentSoftware::from_str_flexible(&self.agent),
+        };
+        crate::review_detach::run_detachable(
+            work,
+            self.run_in_this_process(repo_root, config, ah_lib),
+        )
+        .await
+    }
+
+    async fn run_in_this_process(
         mut self,
         repo_root: &Path,
         config: &crate::config::Config,
@@ -3162,6 +3203,7 @@ mod tests {
             timeout: None,
             auto_answer: None,
             allow_unverified_program: false,
+            detach: crate::common_agent_flags::DetachFlags::default(),
         };
 
         let (url, child) = args.ensure_server().unwrap();
@@ -4046,6 +4088,7 @@ large = \"heavy\"
             timeout: None,
             auto_answer: None,
             allow_unverified_program: false,
+            detach: crate::common_agent_flags::DetachFlags::default(),
         }
     }
 

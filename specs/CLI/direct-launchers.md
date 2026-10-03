@@ -78,6 +78,26 @@ COMMON OPTIONS
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
+  --detach                Start the agent in a detached child, print its
+                           coordinates and return immediately. The printed id is
+                           a session id, so the `logs` / `prompt` / `stop`
+                           commands the launch prints take it verbatim. The
+                           flags, `AH_DETACH_AGENTS` and
+                           `agents.detach = auto | always | never` are
+                           [Auto-Daemonization.md](../Auto-Daemonization.md)
+                           §"Choosing foreground or detached", resolved by the
+                           one helper every launching command shares.
+  --no-detach             Hold the foreground until the agent exits.
+                           For a direct launcher this is already what `auto`
+                           does: `auto` keeps the foreground and detaching is an
+                           explicit request, because **Agent Harbor launches
+                           agents by invoking these commands** inside a shell it
+                           has marked `IN_AGENT_SHELL` (`ah review` gives every
+                           reviewer's launcher that variable), so that signal
+                           cannot also mean "the caller wants a detached
+                           sub-session". The flag exists so a caller can force
+                           the foreground over an `AH_DETACH_AGENTS` or
+                           `agents.detach` that says otherwise.
 
   Sandbox (enabled by default):
   --no-sandbox            Disable sandbox (agent runs directly on host)

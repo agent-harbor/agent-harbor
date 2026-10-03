@@ -697,9 +697,646 @@ impl CommonAgentFlags {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The one detach decision, shared by every launching command
+// ---------------------------------------------------------------------------
+
+/// Environment layer for the detach decision
+/// (`specs/Auto-Daemonization.md` § "Choosing foreground or detached").
+pub const DETACH_ENV: &str = "AH_DETACH_AGENTS";
+
+/// Configuration key for the default policy, in any scope.
+pub const DETACH_CONFIG_KEY: &str = "agents.detach";
+
+/// `--detach` / `--no-detach`, defined once and flattened into every launching
+/// command's arguments.
+///
+/// `specs/Auto-Daemonization.md` § "Implementation gap" item 3 asks for "**one**
+/// resolution helper plus its flags, *shared by every launching command so
+/// their behaviour cannot drift apart*". These are those flags: one `clap`
+/// struct, so a command cannot acquire a private spelling, a private default,
+/// or a private conflict rule.
+///
+/// Two bare booleans rather than one `Option<bool>`-valued flag, because the
+/// spec writes the pair and because a pair reads better where this is typed: a
+/// supervising agent writes `--no-detach` when it wants to block. Neither
+/// carries a clap `default_value` — per `specs/Configuration.md` ("CLI options
+/// that participate in this precedence chain must not rely on Clap
+/// `default_value`"), a clap-supplied default is indistinguishable from an
+/// explicit override and would stomp on the file layers.
+#[derive(Args, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetachFlags {
+    /// Start the work in a detached child, print its coordinates, and return
+    /// immediately.
+    ///
+    /// The run's id is a session id, so `ah session show|report|timeline`
+    /// resolve the printed coordinate with no translation. See
+    /// `specs/Auto-Daemonization.md` § "Detached agent launches for agent
+    /// callers".
+    #[arg(long = "detach", conflicts_with = "no_detach")]
+    pub detach: bool,
+
+    /// The other half of `--detach`: hold the foreground even where the
+    /// resolved policy would detach.
+    #[arg(long = "no-detach")]
+    pub no_detach: bool,
+}
+
+/// The configured default policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DetachPolicy {
+    /// Decide from the environment, by this command's [`DetachAuto`].
+    #[default]
+    Auto,
+    /// Always detach.
+    Always,
+    /// Never detach.
+    Never,
+}
+
+impl DetachPolicy {
+    /// Parse a configuration or environment value.
+    ///
+    /// Accepts the three policy words from the spec's table and, for the
+    /// environment layer whose documented meaning is "truthy detaches, falsy
+    /// forces foreground", the ordinary booleans as well. An unrecognised value
+    /// is `None`, and the caller treats that as "this layer said nothing" after
+    /// complaining — refusing to run the work over a typo in a detach policy
+    /// would be a worse trade than running it in the foreground.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "always" | "true" | "yes" | "1" | "y" | "on" => Some(Self::Always),
+            "never" | "false" | "no" | "0" | "n" | "off" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+/// What `auto` means **for one command**.
+///
+/// `specs/Auto-Daemonization.md` § "Choosing foreground or detached" defines
+/// `auto` with three clauses — `IN_AGENT_SHELL`, then "stdout is not a
+/// terminal", then foreground. That definition is written for a command whose
+/// exit code reports *that the session was started*. It is wrong for a command
+/// whose exit code reports an outcome, and it is wrong again for a command that
+/// Agent Harbor itself invokes inside an agent shell. So `auto` is a
+/// **parameter** of the shared resolver and every command states its choice in
+/// [`LAUNCHING_COMMANDS`], rather than one command's exit-code semantics
+/// becoming everyone's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachAuto {
+    /// `auto` keeps the foreground; detaching is an explicit request
+    /// (`--detach`, `AH_DETACH_AGENTS`, `agents.detach = always`).
+    ///
+    /// For a command that **Agent Harbor itself invokes** inside an agent
+    /// shell, `IN_AGENT_SHELL` does not distinguish "an agent caller wants a
+    /// detached sub-session" from "Agent Harbor is launching this agent", so it
+    /// cannot be the signal. See [`LAUNCHING_COMMANDS`].
+    Explicit,
+    /// `auto` detaches when `IN_AGENT_SHELL` is set, and not merely because
+    /// stdout is a pipe.
+    ///
+    /// For a command whose exit code carries a verdict a scripted or CI caller
+    /// reads: detaching on a pipe would silently turn that code into "the work
+    /// was started".
+    AgentShell,
+    /// The spec's full `auto`: `IN_AGENT_SHELL`, or stdout not being a
+    /// terminal.
+    ///
+    /// Available for a command whose exit code carries no verdict, which "may
+    /// detach more eagerly". No command in [`LAUNCHING_COMMANDS`] selects it
+    /// today; see that constant's documentation for the measurement.
+    AgentShellOrPipe,
+}
+
+impl DetachAuto {
+    /// Whether `auto` detaches, given what this process can observe.
+    #[must_use]
+    pub fn detaches(self, in_agent_shell: bool, stdout_is_terminal: bool) -> bool {
+        match self {
+            Self::Explicit => false,
+            Self::AgentShell => in_agent_shell,
+            Self::AgentShellOrPipe => in_agent_shell || !stdout_is_terminal,
+        }
+    }
+}
+
+/// One of the commands `specs/Auto-Daemonization.md` § "Detached agent launches
+/// for agent callers" names, and the `auto` policy it supplies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchingCommand {
+    /// How the command is spelled on the command line, as the spec names it.
+    pub name: &'static str,
+    /// What `auto` means for this command.
+    pub auto: DetachAuto,
+    /// Why — stated here rather than left to a reader of the dispatch, because
+    /// "it is not uniform" is only safe if each choice is argued.
+    pub rationale: &'static str,
+}
+
+impl LaunchingCommand {
+    /// The entry for a direct agent launcher, by its subcommand name.
+    ///
+    /// A constructor rather than twelve more table rows, because every launcher
+    /// `define_agent_launcher!` defines gets this policy — including the ones
+    /// the spec's list does not enumerate.
+    #[must_use]
+    pub const fn agent_launcher(name: &'static str) -> Self {
+        Self {
+            name,
+            auto: DetachAuto::Explicit,
+            rationale: AGENT_LAUNCHER_RATIONALE,
+        }
+    }
+
+    /// The entry for `name`, or `None` if `name` is not in the spec's list.
+    #[must_use]
+    pub fn named(name: &str) -> Option<&'static Self> {
+        LAUNCHING_COMMANDS.iter().find(|command| command.name == name)
+    }
+}
+
+/// Why every direct agent launcher's `auto` keeps the foreground.
+///
+/// One string, because the argument is one argument: Agent Harbor launches
+/// agents **by invoking these commands**, inside a shell it has marked
+/// `IN_AGENT_SHELL`.
+pub const AGENT_LAUNCHER_RATIONALE: &str = "Agent Harbor launches agents by invoking this command inside an IN_AGENT_SHELL shell \
+     (`ah review` builds each reviewer's command line with build_launcher_args_with_account and \
+     gives it IN_AGENT_SHELL=review), so that signal cannot also mean `the caller wants a \
+     detached sub-session`; the parent recorder owns the launched child's lifetime, and \
+     detaching is therefore an explicit request";
+
+/// Why a generation or implementation campaign's `auto` is the agent shell and
+/// not the pipe.
+pub const CAMPAIGN_RATIONALE: &str = "a campaign outlives any caller's turn, so an agent caller should get coordinates; its exit \
+     code is the campaign's outcome, which `just` recipes and CI read through a pipe, so the \
+     spec's `stdout is not a terminal` clause is deliberately not adopted";
+
+/// `ah task` (`ah task create`, the launching form).
+pub const DETACH_TASK: LaunchingCommand = LaunchingCommand {
+    name: "task",
+    auto: DetachAuto::AgentShell,
+    rationale: "an agent caller that creates a task wants its coordinates, and nothing inside \
+                Agent Harbor launches `ah task create` on its behalf; its exit code is read by \
+                scripts, so the pipe clause is not adopted",
+};
+
+/// `ah implement`.
+pub const DETACH_IMPLEMENT: LaunchingCommand = LaunchingCommand {
+    name: "implement",
+    auto: DetachAuto::AgentShell,
+    rationale: CAMPAIGN_RATIONALE,
+};
+
+/// `ah spec`.
+pub const DETACH_SPEC: LaunchingCommand = LaunchingCommand {
+    name: "spec",
+    auto: DetachAuto::AgentShell,
+    rationale: CAMPAIGN_RATIONALE,
+};
+
+/// `ah plan`.
+pub const DETACH_PLAN: LaunchingCommand = LaunchingCommand {
+    name: "plan",
+    auto: DetachAuto::AgentShell,
+    rationale: CAMPAIGN_RATIONALE,
+};
+
+/// `ah research`.
+pub const DETACH_RESEARCH: LaunchingCommand = LaunchingCommand {
+    name: "research",
+    auto: DetachAuto::AgentShell,
+    rationale: CAMPAIGN_RATIONALE,
+};
+
+/// `ah review`: `auto` is `IN_AGENT_SHELL` only, and the argument for it is the
+/// one `crates/ah-cli/src/review_detach.rs` carries in full.
+pub const DETACH_REVIEW: LaunchingCommand = LaunchingCommand {
+    name: "review",
+    auto: DetachAuto::AgentShell,
+    rationale: "the exit code IS the review verdict — a blocking issue, a branch that failed to \
+                collect, a conflicted coordinator merge — so detaching on a pipe would turn it \
+                into `the run was started` for every scripted and CI caller",
+};
+
+/// The twelve commands the spec names, each with the `auto` it supplies.
+///
+/// ## What this table is for
+///
+/// Item 3 of the spec's implementation gap asks for one helper "shared by every
+/// launching command so their behaviour cannot drift apart". A shared resolver
+/// is half of that; the other half is that the one cell which legitimately
+/// differs per command — `auto` — is *declared in one place* instead of being
+/// re-derived at each dispatch. A command that wants a different `auto` edits
+/// this table, which is visible, reviewable, and asserted over.
+///
+/// ## Two policies are selected, and the third is not
+///
+/// * `ah review` and the five workflow commands take [`DetachAuto::AgentShell`].
+/// * The six per-agent launchers take [`DetachAuto::Explicit`], for the reason
+///   [`AGENT_LAUNCHER_RATIONALE`] states: an `ah claude` that detached on
+///   `IN_AGENT_SHELL` would detach every reviewer of every review, out from
+///   under the recorder that owns its lifetime.
+/// * [`DetachAuto::AgentShellOrPipe`], the spec's full `auto`, is selected by
+///   **no** command. Measured rather than assumed: each of the twelve exits
+///   with something a scripted caller reads — the review verdict, the agent
+///   CLI's own status, or the campaign's outcome — so adopting the "stdout is
+///   not a terminal" clause would change what that code means for every pipe
+///   and every CI job that already relies on it. The variant exists so that a
+///   command whose exit code genuinely carries no verdict states that choice
+///   here rather than inheriting one.
+///
+/// ## The list is the spec's, and the implementation is wider
+///
+/// These twelve are the ones `specs/Auto-Daemonization.md` enumerates. The
+/// behaviour is not narrower than the implementation: `define_agent_launcher!`
+/// gives *every* direct launcher it defines — `copilot`, `gemini`, `amp`,
+/// `cursor`, `qwen`, `antigravity` and the rest — the same flags and the same
+/// resolution through [`LaunchingCommand::agent_launcher`], because one
+/// implementation is the point.
+pub const LAUNCHING_COMMANDS: &[LaunchingCommand] = &[
+    LaunchingCommand::agent_launcher("claude"),
+    LaunchingCommand::agent_launcher("codex"),
+    LaunchingCommand::agent_launcher("goose"),
+    LaunchingCommand::agent_launcher("grok"),
+    LaunchingCommand::agent_launcher("opencode"),
+    LaunchingCommand::agent_launcher("agy"),
+    DETACH_TASK,
+    DETACH_IMPLEMENT,
+    DETACH_SPEC,
+    DETACH_PLAN,
+    DETACH_RESEARCH,
+    DETACH_REVIEW,
+];
+
+/// Every layer of the detach decision, so the resolution is one pure function.
+#[derive(Debug, Clone, Default)]
+pub struct DetachInputs {
+    /// This process **is** the detached child. Wins over everything: the child
+    /// must do the work, not spawn a third process.
+    pub detached_child: bool,
+    /// `--detach` was passed.
+    pub flag_detach: bool,
+    /// `--no-detach` was passed.
+    pub flag_no_detach: bool,
+    /// `AH_DETACH_AGENTS`.
+    pub environment: Option<String>,
+    /// `agents.detach`, from the merged configuration document.
+    pub config: Option<String>,
+    /// `IN_AGENT_SHELL` is set: Agent Harbor spawned this shell for an agent,
+    /// so there is no human holding the foreground.
+    pub in_agent_shell: bool,
+    /// Whether this process's stdout is a terminal. Only
+    /// [`DetachAuto::AgentShellOrPipe`] consults it.
+    pub stdout_is_terminal: bool,
+}
+
+/// Resolve whether this invocation detaches. **The** resolution — every
+/// launching command reaches the decision through here.
+///
+/// Precedence is `specs/Configuration.md`'s: CLI flags > environment > config
+/// scopes > built-in default. The child marker sits above all of them because
+/// it is not a preference — it is a statement about which process this is.
+#[must_use]
+pub fn resolve_detach(inputs: &DetachInputs, auto: DetachAuto) -> bool {
+    if inputs.detached_child {
+        return false;
+    }
+    if inputs.flag_no_detach {
+        return false;
+    }
+    if inputs.flag_detach {
+        return true;
+    }
+    let policy = inputs
+        .environment
+        .as_deref()
+        .and_then(DetachPolicy::parse)
+        .or_else(|| inputs.config.as_deref().and_then(DetachPolicy::parse))
+        .unwrap_or_default();
+    match policy {
+        DetachPolicy::Always => true,
+        DetachPolicy::Never => false,
+        DetachPolicy::Auto => auto.detaches(inputs.in_agent_shell, inputs.stdout_is_terminal),
+    }
+}
+
+/// The lines a detached launch prints: the session id, then one runnable
+/// command per follow-up.
+///
+/// `specs/Auto-Daemonization.md` § "What changes for the caller" prints exactly
+/// this shape, and item 4 of its implementation gap asks for it by name
+/// ("**Coordinate output**, one line per follow-up command"). Every follow-up is
+/// an existing command backed by an existing endpoint, so the interaction
+/// surface does not grow.
+///
+/// The id is a **session** id, not a second namespace: `ah session logs`,
+/// `prompt` and `stop` take it verbatim, which is the whole reason the launch
+/// registers the session before it prints.
+///
+/// One deliberate difference from the spec's example, which prints
+/// `ah session prompt ses_01JD8Z… "also update the changelog"`: the prompt text
+/// goes in `--message`, because `ah session prompt` takes the session id as its
+/// only positional and refuses a second one ("unexpected argument"). The
+/// spec's line reads well and does not run; a coordinate that does not run is
+/// worse than no coordinate, because a caller pastes it and reads the refusal
+/// as "the id is wrong".
+#[must_use]
+pub fn detach_coordinates(session_id: &str) -> String {
+    [
+        format!("session   {session_id}"),
+        format!("logs      ah session logs {session_id} --tail 50"),
+        format!("prompt    ah session prompt {session_id} --message \"<your next instruction>\""),
+        format!("stop      ah session stop {session_id}"),
+    ]
+    .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // The one detach decision (`specs/Auto-Daemonization.md` item 3)
+    // -----------------------------------------------------------------------
+
+    /// Every layer of `specs/Auto-Daemonization.md` § "Choosing foreground or
+    /// detached" resolves in [`resolve_detach`] and nowhere else, including the
+    /// cases where two layers disagree.
+    ///
+    /// Asserted over the whole chain rather than over one command's behaviour:
+    /// item 3's words are "**one** resolution helper plus its flags, *shared by
+    /// every launching command so their behaviour cannot drift apart*", and a
+    /// command that kept its own copy would pass a per-command test while
+    /// disagreeing with every other command about `AH_DETACH_AGENTS=never`.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    /// @spec specs/Auto-Daemonization.md
+    /// @spec specs/Configuration.md
+    #[test]
+    fn test_the_detach_precedence_chain_is_resolved_in_one_place() {
+        let base = DetachInputs {
+            stdout_is_terminal: true,
+            ..DetachInputs::default()
+        };
+        let review = DetachAuto::AgentShell;
+
+        // The built-in default: a person at a terminal keeps the foreground.
+        assert!(
+            !resolve_detach(&base, review),
+            "nothing asked for detachment"
+        );
+
+        // Flags beat everything below them, in both directions.
+        assert!(resolve_detach(
+            &DetachInputs {
+                flag_detach: true,
+                environment: Some("never".to_string()),
+                config: Some("never".to_string()),
+                ..base.clone()
+            },
+            review
+        ));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                flag_no_detach: true,
+                in_agent_shell: true,
+                environment: Some("always".to_string()),
+                config: Some("always".to_string()),
+                ..base.clone()
+            },
+            review
+        ));
+
+        // The environment beats the configuration, in both directions.
+        assert!(!resolve_detach(
+            &DetachInputs {
+                in_agent_shell: true,
+                environment: Some("never".to_string()),
+                config: Some("always".to_string()),
+                ..base.clone()
+            },
+            review
+        ));
+        assert!(resolve_detach(
+            &DetachInputs {
+                environment: Some("always".to_string()),
+                config: Some("never".to_string()),
+                ..base.clone()
+            },
+            review
+        ));
+
+        // The environment's documented truthiness, and the config's three words.
+        for truthy in ["1", "true", "yes", "y", "on", "always"] {
+            assert!(
+                resolve_detach(
+                    &DetachInputs {
+                        environment: Some(truthy.to_string()),
+                        ..base.clone()
+                    },
+                    review
+                ),
+                "{truthy} is truthy, and truthy detaches"
+            );
+        }
+        for falsy in ["0", "false", "no", "n", "off", "never"] {
+            assert!(
+                !resolve_detach(
+                    &DetachInputs {
+                        in_agent_shell: true,
+                        environment: Some(falsy.to_string()),
+                        ..base.clone()
+                    },
+                    review
+                ),
+                "{falsy} is falsy, and falsy forces the foreground"
+            );
+        }
+        assert!(resolve_detach(
+            &DetachInputs {
+                config: Some("always".to_string()),
+                ..base.clone()
+            },
+            review
+        ));
+
+        // An unusable value is "this layer said nothing", not a refusal and not a
+        // silent `never`: the next layer decides.
+        assert_eq!(DetachPolicy::parse("maybe"), None);
+        assert!(resolve_detach(
+            &DetachInputs {
+                environment: Some("maybe".to_string()),
+                config: Some("always".to_string()),
+                ..base.clone()
+            },
+            review
+        ));
+
+        // And the child marker is above the whole chain, because it is not a
+        // preference: without it the re-exec recurses for ever.
+        assert!(!resolve_detach(
+            &DetachInputs {
+                detached_child: true,
+                flag_detach: true,
+                in_agent_shell: true,
+                environment: Some("always".to_string()),
+                config: Some("always".to_string()),
+                ..base.clone()
+            },
+            DetachAuto::AgentShellOrPipe
+        ));
+
+        // `auto` is the default policy, and it is the word the spec writes.
+        assert_eq!(DetachPolicy::default(), DetachPolicy::Auto);
+        assert_eq!(DetachPolicy::parse("auto"), Some(DetachPolicy::Auto));
+    }
+
+    /// `auto` is an **argument** to the shared resolver, so one identical
+    /// environment resolves differently for two commands that chose differently.
+    ///
+    /// The cell that differs is the only one that may: `ah review`'s `auto` is
+    /// `IN_AGENT_SHELL` only because its exit code is the review verdict, while a
+    /// direct agent launcher's `auto` keeps the foreground because Agent Harbor
+    /// launches agents *by invoking that command* inside an `IN_AGENT_SHELL` shell.
+    /// Hard-coding either inside the helper would make one command's exit-code
+    /// semantics everyone's — which is what this asserts cannot have happened.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    /// @spec specs/Auto-Daemonization.md
+    #[test]
+    fn test_the_auto_policy_is_a_parameter_each_command_supplies() {
+        // ONE environment: an agent shell, with stdout a pipe, and no flag, no
+        // `AH_DETACH_AGENTS` and no `agents.detach` anywhere.
+        let in_an_agent_shell_on_a_pipe = DetachInputs {
+            in_agent_shell: true,
+            stdout_is_terminal: false,
+            ..DetachInputs::default()
+        };
+        let review = LaunchingCommand::named("review").expect("review is in the spec's list");
+        let launcher = LaunchingCommand::named("claude").expect("claude is in the spec's list");
+        assert_eq!(review.auto, DetachAuto::AgentShell);
+        assert_eq!(launcher.auto, DetachAuto::Explicit);
+        assert!(
+            resolve_detach(&in_an_agent_shell_on_a_pipe, review.auto),
+            "`ah review` in an agent shell detaches: {}",
+            review.rationale
+        );
+        assert!(
+            !resolve_detach(&in_an_agent_shell_on_a_pipe, launcher.auto),
+            "`ah claude` in an agent shell does not: {}",
+            launcher.rationale
+        );
+
+        // And the same pipe, with no agent shell, is the case `ah review`'s policy
+        // exists for: the spec's generic `auto` would detach, and review's must
+        // not, because its exit code is the verdict.
+        let on_a_pipe = DetachInputs {
+            stdout_is_terminal: false,
+            ..DetachInputs::default()
+        };
+        assert!(
+            resolve_detach(&on_a_pipe, DetachAuto::AgentShellOrPipe),
+            "the spec's full `auto` detaches on a pipe"
+        );
+        assert!(
+            !resolve_detach(&on_a_pipe, DetachAuto::AgentShell),
+            "a command whose exit code is a verdict does not"
+        );
+        assert!(!resolve_detach(&on_a_pipe, DetachAuto::Explicit));
+
+        // The three policies are genuinely three predicates, over every
+        // observation they can be given, so none of them is an alias of another.
+        for (in_agent_shell, stdout_is_terminal) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            assert!(!DetachAuto::Explicit.detaches(in_agent_shell, stdout_is_terminal));
+            assert_eq!(
+                DetachAuto::AgentShell.detaches(in_agent_shell, stdout_is_terminal),
+                in_agent_shell
+            );
+            assert_eq!(
+                DetachAuto::AgentShellOrPipe.detaches(in_agent_shell, stdout_is_terminal),
+                in_agent_shell || !stdout_is_terminal
+            );
+        }
+
+        // Each of the twelve commands the spec names supplies a policy, and the
+        // table is the declaration: a new command cannot reach the resolver
+        // without stating its choice, and no command may state one without
+        // arguing for it.
+        let named: Vec<&str> = LAUNCHING_COMMANDS.iter().map(|command| command.name).collect();
+        assert_eq!(
+            named,
+            vec![
+                "claude",
+                "codex",
+                "goose",
+                "grok",
+                "opencode",
+                "agy",
+                "task",
+                "implement",
+                "spec",
+                "plan",
+                "research",
+                "review",
+            ],
+            "the list is `specs/Auto-Daemonization.md` § \"Detached agent launches \
+         for agent callers\"'s, in its order"
+        );
+        for command in LAUNCHING_COMMANDS {
+            assert!(
+                command.rationale.len() > 40,
+                "{} states why it chose {:?}",
+                command.name,
+                command.auto
+            );
+        }
+        // The measurement recorded in `LAUNCHING_COMMANDS`: no command adopts the
+        // pipe clause today. Asserted so that adopting it is a deliberate edit
+        // here rather than a quiet change to what a piped exit code means.
+        assert!(
+            LAUNCHING_COMMANDS
+                .iter()
+                .all(|command| command.auto != DetachAuto::AgentShellOrPipe),
+            "adopting the pipe clause changes what a piped exit code means; say so here"
+        );
+    }
+
+    /// The coordinate block is the shape `specs/Auto-Daemonization.md` § "What
+    /// changes for the caller" prints: the session id, then one runnable command
+    /// per follow-up, each taking the id verbatim.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    /// @spec specs/Auto-Daemonization.md
+    #[test]
+    fn the_coordinate_block_is_one_runnable_line_per_follow_up() {
+        let block = detach_coordinates("ses_01JD8Z");
+        let lines: Vec<&str> = block.lines().collect();
+        assert_eq!(lines.len(), 4, "session, logs, prompt, stop:\n{block}");
+        assert_eq!(lines[0], "session   ses_01JD8Z");
+        for (label, line) in [("logs", lines[1]), ("prompt", lines[2]), ("stop", lines[3])] {
+            let (printed_label, command) =
+                line.split_once(char::is_whitespace).expect("a label and a command");
+            assert_eq!(printed_label, label);
+            let command = command.trim();
+            assert!(
+                command.starts_with(&format!("ah session {label} ses_01JD8Z")),
+                "{label} is a runnable command whose id argument is the printed id, with no \
+             translation: {command}"
+            );
+        }
+    }
 
     /// Helper: create default `CommonAgentFlags` for testing.
     fn default_flags() -> CommonAgentFlags {

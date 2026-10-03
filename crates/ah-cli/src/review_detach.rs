@@ -1,61 +1,61 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! **Detached launch for `ah review`**: inside an agent session the command
-//! spawns the run and returns its coordinates instead of holding the foreground
-//! for an hour.
+//! **The shared detach mechanism**: a launching command spawns its work and
+//! returns its coordinates instead of holding the foreground for an hour.
+//!
+//! The module keeps the name it was born with — `ah review` is where this was
+//! first implemented, and the milestone files, the spec and
+//! `crates/ah-cli/tests/review_detached_launch.rs` all point at it by that
+//! name — but nothing in it is review-specific any more. The *decision* lives
+//! in [`crate::common_agent_flags`] (the flags, the precedence chain and each
+//! command's `auto`); the *mechanism* lives here, and both have exactly one
+//! implementation.
 //!
 //! ## What this closes
 //!
 //! `specs/Auto-Daemonization.md` § "Choosing foreground or detached" already
-//! specifies the shape and the flags; its § "Implementation gap" item 3 names
-//! exactly what was missing and calls `ah review` out by name:
+//! specifies the shape and the flags; its § "Implementation gap" names what was
+//! missing:
 //!
-//! > `ah review`'s no-multiplexer mode runs reviewers as direct children and
-//! > waits for them — which keeps the quiet output and the honest exit signal,
-//! > but not the immediate return.
+//! > 3. **One resolution helper plus its flags**, shared by every launching
+//! >    command so their behaviour cannot drift apart.
+//! > 4. **Coordinate output**, one line per follow-up command.
 //!
-//! `IN_AGENT_SHELL` suppressed the multiplexer ([`review_uses_multiplexer`])
-//! and nothing else, so a supervising agent that ran `ah review` blocked for
-//! the whole run. Six real campaign sessions were only usable by wrapping the
-//! command in `nohup`; this is that workaround, made part of the product.
+//! and then records what actually happened: "`ah review` no longer waits: it
+//! implements (3) and (4) *for itself*". One command had the behaviour and
+//! eleven did not. This module is (3) and (4) for all of them:
+//! [`run_detachable`] is the whole handoff, and
+//! [`crate::common_agent_flags::detach_coordinates`] is the output.
 //!
-//! [`review_uses_multiplexer`]: crate::review::review_uses_multiplexer
+//! `IN_AGENT_SHELL` was honoured in exactly two files, both `ah review`'s, so a
+//! supervising agent that ran any other launching command blocked for the whole
+//! run. Six real campaign sessions were only usable by wrapping the command in
+//! `nohup`; this is that workaround, made part of the product.
 //!
-//! ## The flag, and why this spelling
-//!
-//! `--detach` / `--no-detach`, with `AH_DETACH_AGENTS` and
-//! `agents.detach = auto | always | never`. Not invented here: that is the
-//! table at `specs/Auto-Daemonization.md` § "Choosing foreground or detached",
-//! and reusing it is the same argument `--loop` made — one axis, one
-//! vocabulary — rather than giving `ah review` a private spelling that the
-//! other launching commands would then have to differ from.
-//!
-//! Two bare booleans rather than one `Option<bool>` valued flag
-//! (`--detach true|false`, the shape `--allow-network` uses in the same argument
-//! struct), because the spec writes the pair and because a pair reads better in
-//! the place this flag is actually typed: a supervising agent writes
-//! `--no-detach` when it wants to block. They are `conflicts_with` each other,
-//! and neither carries a clap `default_value` — per `specs/Configuration.md`
-//! ("CLI options that participate in this precedence chain must not rely on
-//! Clap `default_value`"), a clap-supplied default is indistinguishable from an
-//! explicit override and would stomp on the file layers.
-//!
-//! ## `auto` is `IN_AGENT_SHELL` only, and not "stdout is not a terminal"
+//! ## `auto` is not uniform, and each command says so
 //!
 //! `specs/Auto-Daemonization.md` defines `auto` with three clauses, the second
-//! being "stdout is not a terminal". This command deliberately implements only
-//! the first, and says so rather than quietly diverging.
+//! being "stdout is not a terminal". Two of the three never apply uniformly:
 //!
-//! `ah review`'s exit code **is** the review verdict — a non-zero exit means a
-//! reviewer found a blocking issue, a branch failed to collect, or the
-//! coordinator merge conflicted — and every scripted caller, CI job and
-//! `just` recipe that pipes it relies on that. Detaching on a pipe would turn
-//! that exit code into "the run was started", silently, for callers who never
-//! asked. `IN_AGENT_SHELL` is the one signal that means the caller is an
-//! Agent-Harbor-spawned agent, which is precisely the caller that *has* the
-//! notification channel and `ah session report` to read the verdict from later.
-//! A person, a pipe and CI all keep today's behaviour unless they opt in.
+//! * `ah review`'s exit code **is** the review verdict — a non-zero exit means
+//!   a reviewer found a blocking issue, a branch failed to collect, or the
+//!   coordinator merge conflicted — and every scripted caller, CI job and
+//!   `just` recipe that pipes it relies on that. Detaching on a pipe would turn
+//!   that exit code into "the run was started", silently, for callers who never
+//!   asked. So its `auto` is the `IN_AGENT_SHELL` clause only.
+//! * A direct agent launcher (`ah claude`, `ah codex`, …) cannot use the
+//!   `IN_AGENT_SHELL` clause at all, because **Agent Harbor launches agents by
+//!   invoking those commands** inside a shell it has marked `IN_AGENT_SHELL`:
+//!   `ah review` builds each reviewer's command line with
+//!   `build_launcher_args_with_account` and hands it
+//!   `IN_AGENT_SHELL=review`. A launcher that detached on that signal would
+//!   detach every reviewer of every review, out from under the recorder that
+//!   owns its lifetime.
+//!
+//! So `auto` is a parameter — [`crate::common_agent_flags::DetachAuto`] — and
+//! every command's choice is declared, with its argument, in
+//! [`crate::common_agent_flags::LAUNCHING_COMMANDS`].
 //!
 //! ## Detachment by re-exec, and what owns the run afterwards
 //!
@@ -79,6 +79,14 @@
 //! larger. The child then rewrites the same marker with its own pid and start
 //! time as it always did, and removes it when it is done with its resources.
 //!
+//! The marker and its reader are [`write_owner_marker_for`] and
+//! [`owner_marker_names_a_live_process`], generalized out of `review.rs` so
+//! that the orphan protection is not re-derived per command. **Both halves
+//! matter**: a pid alone, recycled into an unrelated process, would make a
+//! finished run look live for ever and turn a safety rule into a leak, so the
+//! marker records the owner's process *start time* beside its pid and the
+//! reader refuses a pid whose start time does not match.
+//!
 //! **A detached run must not become an orphan.** The launcher therefore does
 //! not return until it has seen the child survive [`DETACHED_CHILD_GRACE`]:
 //! the one failure that a detached launch turns from an error into indefinite
@@ -86,164 +94,296 @@
 //! exited by then. Past that point the child owns its own terminal state and
 //! reports it the way the foreground run does — the stored report, one
 //! `session.finished`, branch collection, and teardown.
+//!
+//! ## Nothing between registering a run's children and settling them
+//!
+//! A launching command registers its session (and, for `ah review`, its
+//! children) *before* it decides to detach, so that no execution path can omit
+//! them. That puts the handoff between the registration and the settlement,
+//! and the handoff can itself fail: `current_exe` can fail, the spawn can fail,
+//! and the child can die inside the grace period. On those paths neither this
+//! process nor a child would settle what this process registered, leaving a
+//! parent and its children reading `running` for ever — a run that silently
+//! never ends, which for a detached caller is indistinguishable from one still
+//! working. That residual was recorded by M3 and is closed here, structurally:
+//! [`hand_off_to_a_detached_child`] takes the settler and runs it on **every**
+//! failing path of its own, so a caller cannot have an early return between the
+//! two that does not settle.
 
 // A launching command intentionally prints its run's coordinates to stdout.
 #![allow(clippy::disallowed_methods)]
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use ah_domain_types::AgentSoftware;
+use ah_notification_routing::{FinishedRun, RunStep, TerminalOutcome};
 use ah_server::spawn::{DetachedOutput, spawn_detached_with_output};
 use anyhow::{Context as _, Result};
 
+pub use crate::common_agent_flags::{
+    DETACH_CONFIG_KEY, DETACH_ENV, DetachAuto, DetachFlags, DetachInputs, DetachPolicy,
+    LaunchingCommand, detach_coordinates, resolve_detach,
+};
 pub use crate::review_session::DETACHED_CHILD_GRACE;
 
-/// Environment layer for the detach decision
-/// (`specs/Auto-Daemonization.md` § "Choosing foreground or detached").
-pub const DETACH_ENV: &str = "AH_DETACH_AGENTS";
-
-/// Configuration key for the default policy, in any scope.
-pub const DETACH_CONFIG_KEY: &str = "agents.detach";
-
-/// Set on the re-exec'd child so it runs the review in the foreground.
+/// Set on the re-exec'd child so it does the work in the foreground.
 ///
 /// An environment variable rather than an appended `--no-detach`, because the
 /// child is handed the caller's argv verbatim and a caller that already passed
 /// `--detach` would then be passing two conflicting flags. Also hidden from the
 /// CLI surface on purpose: it is not a thing a user sets, it is how a process
 /// tells its own child which half of the launch it is.
-pub const DETACHED_CHILD_ENV: &str = "AH_REVIEW_DETACHED_CHILD";
+///
+/// One marker for every launching command, read in one place
+/// ([`detach_requested`]), because "which process am I" is not a per-command
+/// question.
+pub const DETACHED_CHILD_ENV: &str = "AH_DETACHED_CHILD";
 
-/// Pins the detached child to the run directory the launcher already created,
-/// registered a session for, and printed the id of.
+/// Pins a detached `ah review` child to the run directory the launcher already
+/// created, registered a session for, and printed the id of.
 ///
 /// Without it the child would mint a fresh UUID run directory and the id the
 /// caller was handed would name nothing — the single worst outcome available
 /// here, because a detached run is only reachable by its id.
+///
+/// Review-specific by nature: what gets pinned differs per command, because
+/// what carries a run's identity differs. Every other launching command pins
+/// [`DETACHED_SESSION_ID_ENV`] instead, which is the identity itself.
 pub const DETACHED_RUN_DIR_ENV: &str = "AH_REVIEW_DETACHED_RUN_DIR";
+
+/// Pins a detached child to the session the launcher registered and printed.
+///
+/// The child settles *that* session rather than minting one of its own, which
+/// is what makes the printed coordinate reach a terminal state.
+pub const DETACHED_SESSION_ID_ENV: &str = "AH_DETACHED_SESSION_ID";
+
+/// Where a detached launch keeps its per-run directory, overriding the default
+/// under `AH_HOME`.
+///
+/// A seam, so a test can name the directory a detached launch writes into
+/// instead of inferring it from the machine's state.
+pub const DETACHED_RUNS_DIR_ENV: &str = "AH_DETACHED_RUNS_DIR";
 
 /// Where a detached run's own stdout and stderr go, inside the run directory.
 pub const DETACHED_LOG_NAME: &str = "detached-run.log";
 
-/// The configured default policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DetachPolicy {
-    /// Decide from the environment: detach for an Agent-Harbor-spawned agent
-    /// shell, foreground otherwise.
-    #[default]
-    Auto,
-    /// Always detach.
-    Always,
-    /// Never detach.
-    Never,
+/// The file naming the process that owns a run directory's resources.
+///
+/// A file in the run directory rather than a session row even though a detached
+/// run **is** a session: the question this answers is "is the OS process that
+/// owns these resources still alive", which is not what a session row records.
+/// A row says `running` for as long as nobody updated it, including after the
+/// process holding the resources was killed — and answering "live" for a dead
+/// owner is how a workspace becomes something nothing ever reclaims.
+///
+/// The file holds `<pid>` optionally followed by the owner's process start
+/// time, whitespace-separated. See [`write_owner_marker_for`].
+const OWNER_MARKER_NAME: &str = "ah-review-run.owner";
+
+/// The owner marker's path inside `run_dir`.
+#[must_use]
+pub fn owner_marker_path(run_dir: &Path) -> PathBuf {
+    run_dir.join(OWNER_MARKER_NAME)
 }
 
-impl DetachPolicy {
-    /// Parse a configuration or environment value.
-    ///
-    /// Accepts the three policy words from the spec's table and, for the
-    /// environment layer whose documented meaning is "truthy detaches, falsy
-    /// forces foreground", the ordinary booleans as well. An unrecognised value
-    /// is `None`, and the caller treats that as "this layer said nothing" after
-    /// complaining — refusing to run a review over a typo in a detach policy
-    /// would be a worse trade than running it in the foreground.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Self::Auto),
-            "always" | "true" | "yes" | "1" | "y" | "on" => Some(Self::Always),
-            "never" | "false" | "no" | "0" | "n" | "off" => Some(Self::Never),
-            _ => None,
+/// Record `pid` as the owner of `run_dir` for as long as that process lives.
+///
+/// The process start time is looked up and recorded with the pid so a recycled
+/// pid cannot make a finished run look live for ever — which would turn a
+/// safety rule into a leak.
+///
+/// Taking a pid rather than always meaning "this process" is what makes a
+/// **detached** run safe: the launcher exits immediately, so the owner is its
+/// child, and the launcher claims the run directory for that child before it
+/// prints the run's id.
+pub fn write_owner_marker_for_process(run_dir: &Path, pid: u32) -> Result<()> {
+    write_owner_marker_for(run_dir, pid, process_start_time(pid))
+}
+
+/// The start time the operating system reports for `pid`, or `None` if it is
+/// already gone.
+#[must_use]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    system.process(Pid::from_u32(pid)).map(|process| process.start_time())
+}
+
+/// Write the owner marker for an arbitrary process. Exposed so a test can build
+/// the run directory of a live run, or of one whose pid has been recycled,
+/// through the same writer production uses instead of a hand-rolled format.
+///
+/// A `None` start time still names the pid, and
+/// [`owner_marker_names_a_live_process`] then falls back to a liveness check
+/// alone.
+pub fn write_owner_marker_for(run_dir: &Path, pid: u32, start_time: Option<u64>) -> Result<()> {
+    let contents = match start_time {
+        Some(start_time) => format!("{pid} {start_time}\n"),
+        None => format!("{pid}\n"),
+    };
+    let path = owner_marker_path(run_dir);
+    std::fs::write(&path, contents)
+        .with_context(|| format!("failed to write run owner marker {}", path.display()))
+}
+
+/// Drop the owner marker once the run has finished with its resources. Purely
+/// hygiene: a marker naming a dead process already reads as "not live", so a
+/// run that is killed before it gets here does not strand anything.
+pub fn remove_owner_marker(run_dir: &Path) {
+    let path = owner_marker_path(run_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::debug!(
+                marker = %path.display(),
+                error = %error,
+                "could not remove the run owner marker"
+            );
         }
     }
 }
 
-/// Every layer of the detach decision, so the resolution is one pure function.
-#[derive(Debug, Clone, Default)]
-pub struct DetachInputs {
-    /// This process **is** the detached child. Wins over everything: the child
-    /// must run the review, not spawn a third process.
-    pub detached_child: bool,
-    /// `--detach` was passed.
-    pub flag_detach: bool,
-    /// `--no-detach` was passed.
-    pub flag_no_detach: bool,
-    /// `AH_DETACH_AGENTS`.
-    pub environment: Option<String>,
-    /// `agents.detach`, from the merged configuration document.
-    pub config: Option<String>,
-    /// `IN_AGENT_SHELL` is set: Agent Harbor spawned this shell for an agent,
-    /// so there is no human holding the foreground.
-    pub in_agent_shell: bool,
-}
-
-/// Resolve whether this invocation detaches.
+/// Whether the process that owns `run_dir` is still running.
 ///
-/// Precedence is `specs/Configuration.md`'s: CLI flags > environment > config
-/// scopes > built-in default. The child marker sits above all of them because
-/// it is not a preference — it is a statement about which process this is.
+/// False for a run directory with no marker (every run written before the
+/// lifetime rule, and every run that has finished), and false for a marker
+/// whose pid is gone **or has been recycled into a different process**. Both
+/// defaults are "not live" on purpose: the failure mode of guessing "live" is a
+/// resource nothing ever reclaims.
+///
+/// The start-time half is the half that is easy to drop and expensive to have
+/// dropped. Pids are reused; without it, a marker left behind by a crashed
+/// owner starts reading "live" again as soon as the operating system hands its
+/// number to something else, and the run's workspaces become permanently
+/// unreclaimable. See `test_the_orphan_guard_refuses_a_recycled_pid`.
 #[must_use]
-pub fn resolve_detach(inputs: &DetachInputs) -> bool {
-    if inputs.detached_child {
+pub fn owner_marker_names_a_live_process(run_dir: &Path) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let path = owner_marker_path(run_dir);
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let mut fields = contents.split_whitespace();
+    let Some(pid) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
+        return false;
+    };
+    if pid == std::process::id() {
+        // This process is the owner, so whoever is asking is the run itself and
+        // already knows. Answering "live" here would make a run unable to
+        // release its own resources.
         return false;
     }
-    if inputs.flag_no_detach {
+    let recorded_start_time = fields.next().and_then(|field| field.parse::<u64>().ok());
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    let Some(process) = system.process(pid) else {
         return false;
-    }
-    if inputs.flag_detach {
-        return true;
-    }
-    let policy = inputs
-        .environment
-        .as_deref()
-        .and_then(DetachPolicy::parse)
-        .or_else(|| inputs.config.as_deref().and_then(DetachPolicy::parse))
-        .unwrap_or_default();
-    match policy {
-        DetachPolicy::Always => true,
-        DetachPolicy::Never => false,
-        // See the module docs: only the `IN_AGENT_SHELL` clause of the spec's
-        // `auto`, so a pipe and CI keep `ah review`'s exit-code contract.
-        DetachPolicy::Auto => inputs.in_agent_shell,
+    };
+    match recorded_start_time {
+        Some(recorded) => process.start_time() == recorded,
+        None => true,
     }
 }
 
-/// Read every layer out of this process and resolve the decision.
-pub fn review_detach_requested(
-    flag_detach: bool,
-    flag_no_detach: bool,
+/// Read every layer out of this process and resolve the decision for
+/// `command`.
+///
+/// The one reader of the environment, so a command cannot consult a layer this
+/// one does not — which is the drift `specs/Auto-Daemonization.md` item 3
+/// exists to prevent.
+pub fn detach_requested(
+    command: &LaunchingCommand,
+    flags: DetachFlags,
     repo_root: Option<&Path>,
 ) -> bool {
-    resolve_detach(&DetachInputs {
-        detached_child: std::env::var_os(DETACHED_CHILD_ENV).is_some(),
-        flag_detach,
-        flag_no_detach,
-        environment: non_empty(std::env::var(DETACH_ENV).ok()),
-        config: crate::session_progress::config_string(repo_root, DETACH_CONFIG_KEY),
-        in_agent_shell: std::env::var_os(crate::review::IN_AGENT_SHELL_ENV).is_some(),
-    })
+    resolve_detach(
+        &DetachInputs {
+            detached_child: this_process_is_a_detached_child(),
+            flag_detach: flags.detach,
+            flag_no_detach: flags.no_detach,
+            environment: non_empty(std::env::var(DETACH_ENV).ok()),
+            config: crate::session_progress::config_string(repo_root, DETACH_CONFIG_KEY),
+            in_agent_shell: std::env::var_os(crate::review::IN_AGENT_SHELL_ENV).is_some(),
+            stdout_is_terminal: std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        },
+        command.auto,
+    )
 }
 
-/// The run directory a detached child was pinned to, if this is one.
+/// Whether this process is the detached child of a launch.
+///
+/// One marker, one reader. Note the consequence, which is deliberate: a
+/// detached child's own sub-launches inherit the marker and stay in that
+/// child's foreground, so the detach chain is one level deep and a supervising
+/// agent's `ah session stop <id>` reaches the whole of the work it started. A
+/// grandchild that genuinely wants its own detached run asks for it with
+/// `--detach`, which sits above the marker's layer for exactly that reason.
+#[must_use]
+pub fn this_process_is_a_detached_child() -> bool {
+    std::env::var_os(DETACHED_CHILD_ENV).is_some()
+}
+
+/// The run directory a detached `ah review` child was pinned to, if this is
+/// one.
 #[must_use]
 pub fn detached_child_run_dir() -> Option<PathBuf> {
     let dir = non_empty(std::env::var(DETACHED_RUN_DIR_ENV).ok())?;
     Some(PathBuf::from(dir))
 }
 
+/// The session a detached child was pinned to, if this is one.
+#[must_use]
+pub fn detached_child_session_id() -> Option<String> {
+    non_empty(std::env::var(DETACHED_SESSION_ID_ENV).ok())
+}
+
+/// Where a detached launch of `session_id` keeps its log and its owner marker.
+///
+/// Beside the daemon database — the same directory the run's stored report
+/// lives in — rather than in the repository's `target/`, because a detached run
+/// outlives the working tree it was started from and a `cargo clean` must not
+/// take its log with it. `AH_DETACHED_RUNS_DIR` overrides it.
+pub fn detached_run_dir(session_id: &str) -> Result<PathBuf> {
+    if let Some(root) = non_empty(std::env::var(DETACHED_RUNS_DIR_ENV).ok()) {
+        return Ok(PathBuf::from(root).join(session_id));
+    }
+    let database = ah_local_db::Database::default_daemon_path()
+        .context("could not determine the Agent Harbor daemon database path")?;
+    let base = database.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    Ok(base.join("detached-runs").join(session_id))
+}
+
 /// What the launcher asks for.
 pub struct DetachedRunRequest<'a> {
     /// The program to re-exec. Production passes [`std::env::current_exe`];
     /// a test passes a stand-in so the spawn, the owner marker and the
-    /// early-death check are exercised without an hour-long review.
+    /// early-death check are exercised without an hour-long run.
     pub program: PathBuf,
     /// The arguments after the program. Production passes this process's own,
-    /// verbatim, so the child runs exactly the review the caller asked for.
+    /// verbatim, so the child does exactly the work the caller asked for.
     pub argv: Vec<OsString>,
     /// The run directory the launcher has already created.
     pub run_dir: &'a Path,
+    /// Environment the child needs beyond [`DETACHED_CHILD_ENV`]: whatever
+    /// pins it to the identity the launcher already printed.
+    pub child_env: Vec<(OsString, OsString)>,
     /// How long to wait before believing the child is alive.
     pub grace: Duration,
 }
@@ -255,6 +395,24 @@ pub struct DetachedRunLaunch {
     pub child_pid: u32,
     /// Where the child's stdout and stderr are being appended.
     pub log_path: PathBuf,
+}
+
+impl DetachedRunLaunch {
+    /// The line a detached launch prints beneath its coordinates.
+    ///
+    /// Not part of the advertised interface — `ah session report` and the
+    /// coordinate block are — but a detached run's own output has to be
+    /// findable, because it is where an infrastructure failure says why. One
+    /// implementation, so every command's detached launch is recognisable by
+    /// the same line.
+    #[must_use]
+    pub fn diagnostic_line(&self) -> String {
+        format!(
+            "detached: pid {}, output {}",
+            self.child_pid,
+            self.log_path.display()
+        )
+    }
 }
 
 /// The two ways a detached launch can end.
@@ -279,37 +437,31 @@ pub enum DetachedRunOutcome {
 /// Returns as soon as the child is known to be alive. See the module docs for
 /// why the owner marker is written here, naming the child, before anything is
 /// printed.
-pub async fn launch_detached_review_run(
-    request: DetachedRunRequest<'_>,
-) -> Result<DetachedRunOutcome> {
+pub async fn launch_detached_run(request: DetachedRunRequest<'_>) -> Result<DetachedRunOutcome> {
     let DetachedRunRequest {
         program,
         argv,
         run_dir,
+        child_env,
         grace,
     } = request;
 
     std::fs::create_dir_all(run_dir)
-        .with_context(|| format!("failed to create review run dir {}", run_dir.display()))?;
+        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
     let log_path = run_dir.join(DETACHED_LOG_NAME);
 
     let mut args = Vec::with_capacity(argv.len() + 1);
     args.push(program.clone().into_os_string());
     args.extend(argv);
 
-    let env = vec![
-        (OsString::from(DETACHED_CHILD_ENV), OsString::from("1")),
-        (
-            OsString::from(DETACHED_RUN_DIR_ENV),
-            run_dir.as_os_str().to_os_string(),
-        ),
-    ];
+    let mut env = vec![(OsString::from(DETACHED_CHILD_ENV), OsString::from("1"))];
+    env.extend(child_env);
 
     let mut child =
         spawn_detached_with_output(args, env, DetachedOutput::SharedFile(log_path.clone()))
             .with_context(|| {
                 format!(
-                    "failed to launch the detached review run via {}",
+                    "failed to launch the detached run via {}",
                     program.display()
                 )
             })?;
@@ -322,8 +474,8 @@ pub async fn launch_detached_review_run(
     // Claim the run directory for the child BEFORE returning, so nothing that
     // reads `review_run_lifetime` can see this run as finished while its child
     // is preparing workspaces. The child rewrites the same marker with its own
-    // start time in `run_prepared_reviewers`.
-    crate::review::write_review_run_owner_marker_for_process(run_dir, child_pid)?;
+    // start time once it owns its resources.
+    write_owner_marker_for_process(run_dir, child_pid)?;
 
     tokio::time::sleep(grace).await;
     match child.try_wait() {
@@ -332,7 +484,7 @@ pub async fn launch_detached_review_run(
             // that names a dead pid would read as "finished" anyway, but
             // removing it is the honest state and keeps the next `ah review
             // cleanup` from having to reason about a pid at all.
-            crate::review::remove_review_run_owner_marker(run_dir);
+            remove_owner_marker(run_dir);
             Ok(DetachedRunOutcome::DiedImmediately {
                 launch,
                 status,
@@ -343,15 +495,345 @@ pub async fn launch_detached_review_run(
         Err(error) => {
             // Could not tell. Treat it as alive: the child was spawned, and
             // declaring a live run dead is the failure mode that lets a sweeper
-            // destroy its workspaces.
+            // destroy its resources.
             tracing::warn!(
                 component = "ah-cli",
-                operation = "review_detach",
+                operation = "detach",
                 child_pid,
-                "could not check on the detached review run's child: {error:#}"
+                "could not check on the detached run's child: {error:#}"
             );
             Ok(DetachedRunOutcome::Running(launch))
         }
+    }
+}
+
+/// What a caller hands to [`hand_off_to_a_detached_child`].
+pub struct DetachHandoff<'a> {
+    /// The run directory the launcher has already created.
+    pub run_dir: &'a Path,
+    /// Environment pinning the child to the identity already printed.
+    pub child_env: Vec<(OsString, OsString)>,
+    /// How long to wait before believing the child is alive.
+    pub grace: Duration,
+}
+
+/// Re-exec this process as a detached child, settling the caller's run on
+/// **every** path that fails.
+///
+/// ## Why the settler is an argument
+///
+/// A launching command registers its session, and its children, before it
+/// decides to detach — so that no execution path can omit them. The handoff
+/// therefore sits between the registration and the settlement, and three things
+/// in it can fail: resolving `current_exe`, the spawn itself, and the
+/// early-death check. If the caller did those with `?`, each would be an early
+/// return that leaves a parent and its children reading `running` with nobody
+/// to settle them: not an ordering violation, because the parent never goes
+/// terminal, but a run that silently never ends — which for a detached caller
+/// is indistinguishable from one still working.
+///
+/// Taking the settler and running it here makes that structural rather than
+/// asked of each caller, the same argument
+/// `ReviewRunSessions::finish_run` makes for the children-before-parent sweep:
+/// the list of callers grows with every `?` added above them, so the
+/// enforcement belongs in the one place they all go through.
+pub async fn hand_off_to_a_detached_child<Settle, Settled>(
+    handoff: DetachHandoff<'_>,
+    settle: Settle,
+) -> Result<DetachedRunOutcome>
+where
+    Settle: FnOnce(TerminalOutcome) -> Settled,
+    Settled: Future<Output = ()>,
+{
+    let program = match std::env::current_exe()
+        .context("could not resolve this executable to relaunch the work detached")
+    {
+        Ok(program) => program,
+        Err(error) => {
+            settle(TerminalOutcome::Failed).await;
+            return Err(error);
+        }
+    };
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match launch_detached_run(DetachedRunRequest {
+        program,
+        argv,
+        run_dir: handoff.run_dir,
+        child_env: handoff.child_env,
+        grace: handoff.grace,
+    })
+    .await
+    {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            settle(TerminalOutcome::Failed).await;
+            Err(error)
+        }
+    }
+}
+
+/// What a launching command tells the shared mechanism about itself.
+pub struct DetachableWork {
+    /// The command, and therefore its `auto` policy.
+    pub command: LaunchingCommand,
+    /// This invocation's `--detach` / `--no-detach`.
+    pub flags: DetachFlags,
+    /// Where to look for `agents.detach`, and the workspace the session row
+    /// records.
+    pub repo_root: Option<PathBuf>,
+    /// One line describing the work, for the session row's prompt.
+    pub summary: String,
+    /// The agent the work will use, for the session row's agent configuration,
+    /// when the command knows one.
+    pub agent: Option<AgentSoftware>,
+}
+
+/// Run `body` in this process, or hand the whole invocation to a detached child
+/// and return its coordinates.
+///
+/// This is the entry point every launching command except `ah review` uses.
+/// (`ah review` reaches the same mechanism through its own
+/// `ReviewInvocation::launch_detached`, because it has a run directory, a
+/// fan-out and a report of its own to register first; it resolves the decision
+/// through [`detach_requested`] and hands off through
+/// [`hand_off_to_a_detached_child`], so there is still one of each.)
+///
+/// On the detached path the launcher, before it returns:
+///
+/// 1. registers the work as a **session whose id it prints**, through the same
+///    registrar `ah review` uses, so `ah session show|report|timeline` resolve
+///    the coordinate from the moment it is printed and there is no second id
+///    namespace to translate;
+/// 2. stores the run's report, so `ah session report <id>` answers immediately
+///    rather than for the first time an hour later;
+/// 3. spawns the child, claims the run directory for it, and waits for it to
+///    survive the liveness grace;
+/// 4. prints the coordinate block.
+///
+/// In the child — recognised by [`DETACHED_SESSION_ID_ENV`] — it settles that
+/// same session when `body` returns, whichever way it returns, so the printed
+/// coordinate reaches a terminal state and one `session.finished` is published
+/// to the caller that launched it.
+pub async fn run_detachable<Body>(work: DetachableWork, body: Body) -> Result<()>
+where
+    Body: Future<Output = Result<()>>,
+{
+    if detach_requested(&work.command, work.flags, work.repo_root.as_deref()) {
+        return hand_off(work).await;
+    }
+    let settlement = DetachedChildSettlement::for_this_process(work.command.name).await;
+    let result = body.await;
+    if let Some(settlement) = settlement {
+        settlement.settle(&result).await;
+    }
+    result
+}
+
+/// The detached half of [`run_detachable`].
+async fn hand_off(work: DetachableWork) -> Result<()> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let run_dir = detached_run_dir(&session_id)?;
+    std::fs::create_dir_all(&run_dir)
+        .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
+    let workspace = work
+        .repo_root
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Registered BEFORE the child is spawned, so the id the coordinates name
+    // resolves from the moment they are printed rather than whenever the child
+    // gets round to it.
+    let sessions = crate::review_session::ReviewRunSessions::open(&session_id).await;
+    if let Some(sessions) = sessions.as_ref() {
+        sessions
+            .register_launch(&crate::review_session::LaunchRunDescriptor {
+                unit: work.command.name,
+                role: "detached-launch",
+                worker_noun: "workers",
+                prompt: launch_prompt(work.command.name, &work.summary),
+                workspace_path: &workspace,
+                agent: work.agent,
+                workers: &[],
+            })
+            .await;
+    }
+    if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
+        crate::session_report::start_report(
+            &dir,
+            &session_id,
+            work.command.name,
+            "workers",
+            &[],
+            &std::collections::BTreeMap::new(),
+            &[("detached log", run_dir.join(DETACHED_LOG_NAME))],
+        )
+        .map(|_| ())
+    }) {
+        tracing::warn!("could not start the detached run's session report: {error:#}");
+    }
+
+    let settle = |outcome: TerminalOutcome| {
+        let sessions = sessions.as_ref();
+        let session_id = session_id.clone();
+        let unit = work.command.name;
+        async move {
+            publish_terminal_state(sessions, &session_id, unit, outcome, Duration::ZERO, &[]).await;
+        }
+    };
+
+    let outcome = hand_off_to_a_detached_child(
+        DetachHandoff {
+            run_dir: &run_dir,
+            child_env: vec![(
+                OsString::from(DETACHED_SESSION_ID_ENV),
+                OsString::from(&session_id),
+            )],
+            grace: DETACHED_CHILD_GRACE,
+        },
+        settle,
+    )
+    .await?;
+
+    match outcome {
+        DetachedRunOutcome::Running(launch) => {
+            if let Some(sessions) = sessions.as_ref() {
+                sessions.record_owner_pid(launch.child_pid).await;
+            }
+            println!("{}", detach_coordinates(&session_id));
+            println!("{}", launch.diagnostic_line());
+            Ok(())
+        }
+        DetachedRunOutcome::DiedImmediately {
+            launch,
+            status,
+            log_tail,
+        } => {
+            // The one orphan this launch could otherwise create: a child that
+            // never ran, an id that was printed, and a supervising agent
+            // waiting for a `session.finished` that nothing will publish.
+            // Publish it here instead, and fail.
+            publish_terminal_state(
+                sessions.as_ref(),
+                &session_id,
+                work.command.name,
+                TerminalOutcome::Failed,
+                Duration::ZERO,
+                &[RunStep::failed("detached launch")],
+            )
+            .await;
+            anyhow::bail!(
+                "the detached `ah {}` run exited immediately with status {} before it could \
+                 start; its output is in {}{}",
+                work.command.name,
+                status
+                    .code()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                launch.log_path.display(),
+                if log_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(":\n{log_tail}")
+                }
+            )
+        }
+    }
+}
+
+/// A prompt for the session row, so `ah session show` renders what the work is
+/// rather than "Unknown task".
+fn launch_prompt(unit: &str, summary: &str) -> String {
+    let first = summary.lines().next().unwrap_or(summary).trim();
+    if first.is_empty() {
+        format!("ah {unit}")
+    } else {
+        format!("ah {unit}: {first}")
+    }
+}
+
+/// The session a detached child must settle before it exits.
+pub struct DetachedChildSettlement {
+    session_id: String,
+    unit: &'static str,
+    run_dir: Option<PathBuf>,
+    started: Instant,
+    sessions: Option<crate::review_session::ReviewRunSessions>,
+}
+
+impl DetachedChildSettlement {
+    /// `Some` when this process is the detached child of a [`run_detachable`]
+    /// launch, and `None` in every other process — including the launcher
+    /// itself and a foreground invocation.
+    pub async fn for_this_process(unit: &'static str) -> Option<Self> {
+        let session_id = detached_child_session_id()?;
+        let run_dir = detached_run_dir(&session_id).ok();
+        let sessions = crate::review_session::ReviewRunSessions::open(&session_id).await;
+        Some(Self {
+            session_id,
+            unit,
+            run_dir,
+            started: Instant::now(),
+            sessions,
+        })
+    }
+
+    /// Settle the session the launcher registered, whichever way the work
+    /// ended.
+    pub async fn settle(self, result: &Result<()>) {
+        let outcome = if result.is_ok() {
+            TerminalOutcome::Succeeded
+        } else {
+            TerminalOutcome::Failed
+        };
+        publish_terminal_state(
+            self.sessions.as_ref(),
+            &self.session_id,
+            self.unit,
+            outcome,
+            self.started.elapsed(),
+            &[],
+        )
+        .await;
+        if let Some(run_dir) = self.run_dir.as_deref() {
+            remove_owner_marker(run_dir);
+        }
+    }
+}
+
+/// Write a detached launch's terminal state everywhere a caller reads it: the
+/// session row (children first), the stored report, and the notification
+/// channel.
+async fn publish_terminal_state(
+    sessions: Option<&crate::review_session::ReviewRunSessions>,
+    session_id: &str,
+    unit: &str,
+    outcome: TerminalOutcome,
+    elapsed: Duration,
+    run_steps: &[RunStep],
+) {
+    let finished =
+        FinishedRun::session(session_id, unit, outcome, elapsed).with_run_steps(run_steps.to_vec());
+    if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
+        crate::session_report::finish_report_with_loop(
+            &dir,
+            &finished,
+            &std::collections::BTreeMap::new(),
+            &[],
+            None,
+            None,
+        )
+        .map(|_| ())
+    }) {
+        tracing::warn!("could not finish the detached run's report: {error:#}");
+    }
+    if let Some(channel) = crate::session_progress::ProgressChannel::attach().await {
+        channel.publish_finished(&finished).await;
+    }
+    if let Some(sessions) = sessions {
+        // Children before parents, enforced inside `finish_run`
+        // (`specs/Task-Resource-Management.md` §6).
+        sessions.finish_run(outcome, true).await;
     }
 }
 
@@ -375,85 +857,124 @@ mod tests {
     use super::*;
 
     fn inputs() -> DetachInputs {
-        DetachInputs::default()
+        DetachInputs {
+            stdout_is_terminal: true,
+            ..DetachInputs::default()
+        }
     }
+
+    /// `ah review`'s own `auto`, which is the one this module's docs argue for.
+    const REVIEW: DetachAuto = DetachAuto::AgentShell;
 
     #[test]
     fn a_person_at_a_terminal_keeps_the_foreground() {
-        assert!(!resolve_detach(&inputs()));
+        assert!(!resolve_detach(&inputs(), REVIEW));
     }
 
     #[test]
     fn a_pipe_keeps_the_foreground_so_the_exit_code_still_means_the_verdict() {
         // `specs/Auto-Daemonization.md`'s generic `auto` would detach here.
         // `ah review` does not: see the module docs.
-        assert!(!resolve_detach(&inputs()));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                stdout_is_terminal: false,
+                ..inputs()
+            },
+            REVIEW
+        ));
     }
 
     #[test]
     fn an_agent_shell_detaches() {
-        assert!(resolve_detach(&DetachInputs {
-            in_agent_shell: true,
-            ..inputs()
-        }));
+        assert!(resolve_detach(
+            &DetachInputs {
+                in_agent_shell: true,
+                ..inputs()
+            },
+            REVIEW
+        ));
     }
 
     #[test]
     fn an_agent_that_wants_to_block_passes_no_detach() {
-        assert!(!resolve_detach(&DetachInputs {
-            in_agent_shell: true,
-            flag_no_detach: true,
-            ..inputs()
-        }));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                in_agent_shell: true,
+                flag_no_detach: true,
+                ..inputs()
+            },
+            REVIEW
+        ));
     }
 
     #[test]
     fn a_user_who_wants_detachment_passes_detach() {
-        assert!(resolve_detach(&DetachInputs {
-            flag_detach: true,
-            ..inputs()
-        }));
+        assert!(resolve_detach(
+            &DetachInputs {
+                flag_detach: true,
+                ..inputs()
+            },
+            REVIEW
+        ));
     }
 
     #[test]
     fn the_environment_overrides_the_config_and_the_flags_override_both() {
         // env `never` beats config `always`
-        assert!(!resolve_detach(&DetachInputs {
-            in_agent_shell: true,
-            environment: Some("never".to_string()),
-            config: Some("always".to_string()),
-            ..inputs()
-        }));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                in_agent_shell: true,
+                environment: Some("never".to_string()),
+                config: Some("always".to_string()),
+                ..inputs()
+            },
+            REVIEW
+        ));
         // env `always` detaches even outside an agent shell
-        assert!(resolve_detach(&DetachInputs {
-            environment: Some("1".to_string()),
-            ..inputs()
-        }));
+        assert!(resolve_detach(
+            &DetachInputs {
+                environment: Some("1".to_string()),
+                ..inputs()
+            },
+            REVIEW
+        ));
         // config alone is enough
-        assert!(resolve_detach(&DetachInputs {
-            config: Some("always".to_string()),
-            ..inputs()
-        }));
+        assert!(resolve_detach(
+            &DetachInputs {
+                config: Some("always".to_string()),
+                ..inputs()
+            },
+            REVIEW
+        ));
         // and a flag beats the environment in both directions
-        assert!(resolve_detach(&DetachInputs {
-            environment: Some("never".to_string()),
-            flag_detach: true,
-            ..inputs()
-        }));
-        assert!(!resolve_detach(&DetachInputs {
-            environment: Some("always".to_string()),
-            flag_no_detach: true,
-            ..inputs()
-        }));
+        assert!(resolve_detach(
+            &DetachInputs {
+                environment: Some("never".to_string()),
+                flag_detach: true,
+                ..inputs()
+            },
+            REVIEW
+        ));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                environment: Some("always".to_string()),
+                flag_no_detach: true,
+                ..inputs()
+            },
+            REVIEW
+        ));
     }
 
     #[test]
     fn an_unusable_policy_value_leaves_the_decision_to_the_next_layer() {
-        assert!(resolve_detach(&DetachInputs {
-            environment: Some("maybe".to_string()),
-            config: Some("always".to_string()),
-            ..inputs()
-        }));
+        assert!(resolve_detach(
+            &DetachInputs {
+                environment: Some("maybe".to_string()),
+                config: Some("always".to_string()),
+                ..inputs()
+            },
+            REVIEW
+        ));
         assert_eq!(DetachPolicy::parse("maybe"), None);
     }
 
@@ -461,19 +982,122 @@ mod tests {
     fn the_detached_child_never_detaches_again() {
         // Every other layer says detach; the child marker still wins, because
         // otherwise the re-exec would recurse forever.
-        assert!(!resolve_detach(&DetachInputs {
-            detached_child: true,
-            flag_detach: true,
-            in_agent_shell: true,
-            environment: Some("always".to_string()),
-            config: Some("always".to_string()),
-            flag_no_detach: false,
-        }));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                detached_child: true,
+                flag_detach: true,
+                in_agent_shell: true,
+                environment: Some("always".to_string()),
+                config: Some("always".to_string()),
+                flag_no_detach: false,
+                stdout_is_terminal: false,
+            },
+            REVIEW
+        ));
     }
 
     #[test]
     fn auto_is_the_default_policy() {
         assert_eq!(DetachPolicy::default(), DetachPolicy::Auto);
         assert_eq!(DetachPolicy::parse("auto"), Some(DetachPolicy::Auto));
+    }
+
+    /// The orphan protection is the owner marker **plus** a start-time guard,
+    /// and the second half is the one a generalization can quietly lose.
+    ///
+    /// `review_run_lifetime` keys on the owner process being alive, and a live
+    /// run's owner holds every workspace the run allocated — so
+    /// `ah review cleanup` and `cleanup-orphans` must refuse to release them.
+    /// Pids are reused. With the pid alone, a marker left behind by a crashed
+    /// owner starts reading "live" the moment the operating system hands its
+    /// number to an unrelated process, and the run's workspaces become
+    /// permanently unreclaimable: a safety rule turned into a leak, silently,
+    /// with nothing in any output to suggest it.
+    ///
+    /// Three cells in one, because the claim is about the *pair*: a marker
+    /// naming this process's parent (a genuinely live process, with its real
+    /// start time) is live; the same pid with a start time that does not match
+    /// is refused; and a marker with no start time at all — written for an
+    /// owner the writer could not look up — falls back to liveness alone
+    /// rather than refusing every pre-existing run.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    /// @spec specs/Auto-Daemonization.md
+    /// @spec specs/Task-Resource-Management.md
+    #[test]
+    fn test_the_orphan_guard_refuses_a_recycled_pid() {
+        let run_dir = tempfile::TempDir::new().expect("tempdir");
+        let run_dir = run_dir.path();
+
+        // No marker at all: not live. Every run written before the lifetime
+        // rule, and every run that has finished, lands here — and "not live"
+        // is the safe answer, because guessing "live" is what strands a
+        // workspace for ever.
+        assert!(
+            !owner_marker_names_a_live_process(run_dir),
+            "a run directory with no owner marker is not live"
+        );
+
+        // A live owner, recorded the way production records it. This process's
+        // parent is used rather than this process, because
+        // `owner_marker_names_a_live_process` deliberately answers `false` for
+        // its own pid (a run must be able to release its own resources).
+        let live = std::os::unix::process::parent_id();
+        let live_start_time = process_start_time(live)
+            .expect("this process's parent is alive, so it has a start time");
+        write_owner_marker_for(run_dir, live, Some(live_start_time)).expect("write the marker");
+        assert!(
+            owner_marker_names_a_live_process(run_dir),
+            "a marker naming a live process with its real start time is live"
+        );
+
+        // The same pid, with the start time of a *different* process: this is
+        // what a recycled pid looks like from the outside, and it must be
+        // refused. The mutation this cell exists to catch is a generalization
+        // that writes the pid and drops the start time.
+        write_owner_marker_for(run_dir, live, Some(live_start_time.saturating_add(1)))
+            .expect("write the marker");
+        assert!(
+            !owner_marker_names_a_live_process(run_dir),
+            "a pid whose recorded start time does not match the process now holding it has been \
+             recycled, and adopting it would make a finished run look live for ever"
+        );
+
+        // A marker with no start time names the pid and nothing else, and the
+        // reader falls back to liveness alone. Asserted in both directions, so
+        // the fallback cannot be "always live" or "always dead".
+        write_owner_marker_for(run_dir, live, None).expect("write the marker");
+        assert!(
+            owner_marker_names_a_live_process(run_dir),
+            "a start-time-less marker for a live pid falls back to liveness"
+        );
+        write_owner_marker_for(run_dir, dead_pid(), None).expect("write the marker");
+        assert!(
+            !owner_marker_names_a_live_process(run_dir),
+            "and a start-time-less marker for a pid that is gone is not live"
+        );
+
+        // A marker that does not even start with a number is not a licence to
+        // hold resources.
+        std::fs::write(owner_marker_path(run_dir), "not a pid\n").expect("write the marker");
+        assert!(!owner_marker_names_a_live_process(run_dir));
+    }
+
+    /// A pid that is not running.
+    ///
+    /// Reaped rather than guessed: a child that has exited and been waited for
+    /// cannot be reassigned while this process holds no other children, and
+    /// asserting on a number picked out of the air would be a test of this
+    /// machine's pid counter.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .or_else(|_| std::process::Command::new("/bin/true").spawn())
+            .expect("spawn a process that exits immediately");
+        let pid = child.id();
+        child.wait().expect("reap it");
+        pid
     }
 }

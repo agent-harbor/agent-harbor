@@ -393,6 +393,24 @@ OPTIONS
   --fleet <NAME>                     Fleet configuration name
   --yes                              Skip interactive prompts
   --push-to-remote <BOOL>            Automatically push to remote
+  --detach                           Start the task in a detached child, print
+                                     its coordinates and return immediately.
+                                     The printed id is a session id: the
+                                     `logs` / `prompt` / `stop` commands the
+                                     launch prints take it verbatim. The flags,
+                                     `AH_DETACH_AGENTS` and
+                                     `agents.detach = auto | always | never`
+                                     are
+                                     [Auto-Daemonization.md](../Auto-Daemonization.md)
+                                     §"Choosing foreground or detached",
+                                     resolved by the one helper every launching
+                                     command shares.
+  --no-detach                        Hold the foreground until the task
+                                     finishes. `auto` detaches only when
+                                     `IN_AGENT_SHELL` is set, and deliberately
+                                     not merely because stdout is not a
+                                     terminal, because scripts read this
+                                     command's exit code through a pipe.
   --dev-shell <NAME>                 Development shell name
   --create-task-files <yes|no>       Control creation of local task files (default: yes)
   --create-metadata-commits <yes|no> Control creation of metadata-only commits when task files are disabled (default: yes; implied yes when task files are enabled)

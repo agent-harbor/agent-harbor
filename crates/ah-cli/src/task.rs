@@ -744,6 +744,18 @@ pub struct TaskCreateArgs {
     /// See `specs/SSH-Remote-Sessions.md`.
     #[command(flatten)]
     pub remote: crate::remote::RemoteTaskArgs,
+
+    /// `--detach` / `--no-detach`, defined once for every launching command
+    /// (`specs/Auto-Daemonization.md` § "Implementation gap" item 3).
+    ///
+    /// `auto` is `IN_AGENT_SHELL` only, declared with its argument as
+    /// `crate::common_agent_flags::DETACH_TASK`: an agent caller that creates
+    /// a task wants its coordinates, and nothing inside Agent Harbor launches
+    /// `ah task create` on its behalf, so the signal is unambiguous here. The
+    /// exit code is still read by scripts, so the spec's "stdout is not a
+    /// terminal" clause is deliberately not adopted.
+    #[command(flatten)]
+    pub detach: crate::common_agent_flags::DetachFlags,
 }
 
 impl Default for TaskCreateArgs {
@@ -805,6 +817,7 @@ impl Default for TaskCreateArgs {
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
+            detach: crate::common_agent_flags::DetachFlags::default(),
         }
     }
 }
@@ -1198,6 +1211,43 @@ impl TaskCreateArgs {
 
     /// Execute the task creation
     pub async fn run(
+        self,
+        global_config: Option<&str>,
+        repo_override: Option<String>,
+        fs_snapshots: crate::tui::FsSnapshotsType,
+        json: bool,
+    ) -> Result<()> {
+        // The detach decision, resolved through the one helper every launching
+        // command uses, and taken BEFORE the task is created: a detached
+        // launch must cost the caller a liveness grace, not a session. The
+        // child re-execs this same argv with `AH_DETACHED_CHILD` set, which is
+        // what stops it detaching again, and it settles the session this
+        // launcher registered and printed.
+        let work = crate::review_detach::DetachableWork {
+            command: crate::common_agent_flags::DETACH_TASK,
+            flags: self.detach,
+            // `--repo` when given, else this process's directory, so the
+            // `agents.detach` layer resolves against the same repository every
+            // other launching command reads it from.
+            repo_root: repo_override
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_dir().ok()),
+            summary: self.prompt.clone().or_else(|| self.branch.clone()).unwrap_or_default(),
+            agent: self
+                .agents
+                .first()
+                .and_then(|agent| agent.split('@').next())
+                .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
+        };
+        crate::review_detach::run_detachable(
+            work,
+            self.run_in_this_process(global_config, repo_override.clone(), fs_snapshots, json),
+        )
+        .await
+    }
+
+    async fn run_in_this_process(
         self,
         global_config: Option<&str>,
         repo_override: Option<String>,
@@ -4231,6 +4281,7 @@ fi
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
+            detach: crate::common_agent_flags::DetachFlags::default(),
         }
     }
 
@@ -5880,6 +5931,7 @@ Ensure MFA is enforced
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
+            detach: crate::common_agent_flags::DetachFlags::default(),
         };
 
         // Change to repo directory
@@ -6040,6 +6092,7 @@ Ensure MFA is enforced
             schedule_name: None,
             schedule_rest: crate::rest_cli::RestTargetArgs::default(),
             remote: crate::remote::RemoteTaskArgs::default(),
+            detach: crate::common_agent_flags::DetachFlags::default(),
         };
 
         // Change to repo directory

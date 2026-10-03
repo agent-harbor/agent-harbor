@@ -71,7 +71,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use review_harness::review_run::{
     ReviewCommandResult, ReviewRunOptions, assert_llm_traffic_was_mocked, log_hint,
-    spawn_review_command,
+    run_review_command, spawn_review_command,
 };
 
 /// The reviewers the runs below fan out to.
@@ -85,6 +85,10 @@ const REVIEWERS: &[&str] = &["security", "idioms"];
 
 /// How often the ledger is sampled while the run is going.
 const POLL: Duration = Duration::from_millis(25);
+
+/// The run id — and run directory name — of the case whose recording daemon
+/// refuses to start.
+const GUARD_FAILURE_RUN_ID: &str = "review-terminal-taxonomy-guard-failure";
 
 /// Skip — loudly, through `ci-skip-tracker` — when this host cannot run the
 /// case, and NEVER substitute a stand-in.
@@ -289,6 +293,7 @@ fn test_a_child_reports_work_ended_before_its_resources_are_released() -> Result
         // own is the resource the new state exists to be honest about.
         working_copy: "worktree",
         enclosing_session: None,
+        run_dir: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     let hint = log_hint(&result.log);
@@ -467,6 +472,7 @@ fn test_a_run_publishes_session_finished_only_after_every_child_is_terminal() ->
         working_copy: "worktree",
         // So the run has somewhere to publish its one event.
         enclosing_session: Some("ses_terminal_taxonomy_supervisor"),
+        run_dir: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     let hint = log_hint(&result.log);
@@ -567,6 +573,165 @@ fn test_a_run_publishes_session_finished_only_after_every_child_is_terminal() ->
          non-terminal, because `FanOutParent::finished_run` answers `None` until every child \
          has a verdict. More than one means the fan-out published per reviewer.\n{hint}",
         finished.len()
+    );
+
+    Ok(())
+}
+
+/// A run whose recording daemon refuses to start still settles the children it
+/// had already registered.
+///
+/// ## The gap this closes, and why it needed a seam
+///
+/// M3 moved `ReviewRecordingDaemonGuard::new(..)?` inside the review's `async`
+/// block so that a recording daemon which will not start takes the same tail as
+/// every other setup failure — `finish_unreported_run`, then `finish_run`,
+/// which settles every live child before it writes the parent's terminal
+/// status. It ticked the code change and explicitly did **not** claim coverage,
+/// for a stated reason: proving the settlement needs a run whose recording
+/// daemon refuses to start, and the harness had no way to produce one. A unit
+/// test of `new()` returning `Err` would have pinned the premise and not the
+/// thing that matters.
+///
+/// The failure is reachable rather than theoretical, and it is a property of
+/// the **run directory**: `ReviewCleanupRoot::open` opens it with
+/// `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, so a directory that `create_dir_all`
+/// accepts and that open refuses is a symlink to a directory. In
+/// production that directory is nameable through `AH_REVIEW_DETACHED_RUN_DIR`,
+/// which a detached child is pinned to. `ReviewRunOptions::run_dir` is the
+/// seam that lets a case name one here (M4).
+///
+/// M3 predicted `ELOOP` for that open and the measured errno is `ENOTDIR`:
+/// with `O_DIRECTORY` also set, Linux rejects a symlink for not being a
+/// directory before it reaches the `O_NOFOLLOW` check. Nothing below asserts on
+/// an errno, deliberately — the premise is asserted as "the run failed, and the
+/// message names the run directory it could not open" — so a kernel that
+/// answered the other way would not turn this case green over an unsettled
+/// child.
+///
+/// ## What is asserted, and what would make it vacuous
+///
+/// The point is not that the run fails — it is that the children registered
+/// *before* the guard was constructed do not survive as `running` with nobody
+/// to settle them. `ah review` registers its reviewers before the execution
+/// shape is branched on, which is the right place and which puts the guard's
+/// construction after them. So two things have to hold together: the run must
+/// have registered its children (otherwise "no child is non-terminal" is true
+/// of an empty set), and every registered child must be terminal.
+///
+/// Both are asserted, and the child count is compared against the fan-out the
+/// run was asked for rather than against whatever happened to be in the ledger.
+///
+/// @tag fanout
+/// @tag e2e
+/// @tag session-lifecycle
+/// @tag session-supervision
+/// @spec specs/Auto-Daemonization.md
+/// @spec specs/Task-Resource-Management.md
+#[test]
+fn a_recording_daemon_that_will_not_start_still_settles_the_registered_children() -> Result<()> {
+    require_host!();
+
+    // A real directory, and a symlink to it. `--output-dir` names the symlink:
+    // `create_dir_all` is happy (the target exists), and
+    // `ReviewCleanupRoot::open` refuses it (measured: `ENOTDIR`, not the
+    // `ELOOP` M3 predicted — see the doc comment).
+    let anchor = tempfile::TempDir::new().context("create the run-directory anchor")?;
+    let real = anchor.path().join("real-run-directory");
+    std::fs::create_dir_all(&real).context("create the real run directory")?;
+    let linked = anchor.path().join(GUARD_FAILURE_RUN_ID);
+    std::os::unix::fs::symlink(&real, &linked).context("symlink the run directory")?;
+
+    let result = run_review_command(&ReviewRunOptions {
+        scenario: "review-recording-cleanup-success.yaml",
+        test_name: "review-terminal-taxonomy-guard-failure",
+        run_dir_name: GUARD_FAILURE_RUN_ID,
+        reviewers: REVIEWERS,
+        jobs: 1,
+        working_copy: "worktree",
+        enclosing_session: None,
+        run_dir: Some(&linked),
+    })?;
+    let hint = log_hint(&result.log);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.output.stdout),
+        String::from_utf8_lossy(&result.output.stderr)
+    );
+
+    // The premise: the guard really did refuse. Asserted so that a future
+    // change which makes the symlink acceptable turns this case into a visible
+    // failure instead of a silent pass over a run that succeeded.
+    anyhow::ensure!(
+        !result.output.status.success(),
+        "the run was supposed to fail when its recording daemon's cleanup anchor \
+         refused the symlinked run directory, and it succeeded;\n{combined}\n{hint}"
+    );
+    // And it failed for THIS reason. Without this the case would be satisfied by
+    // any failure that happened to leave the children terminal — a refused
+    // reviewer, a missing scenario, a bad flag — and would stop being about the
+    // recording daemon's cleanup anchor the moment something earlier broke.
+    anyhow::ensure!(
+        combined.contains("opening review run directory"),
+        "the failure has to be the cleanup anchor refusing the run directory, not something \
+         that happened to fail earlier;\n{combined}\n{hint}"
+    );
+
+    let runtime = tokio::runtime::Runtime::new().context("a runtime to read the ledger")?;
+    let (parent, children) = runtime.block_on(async {
+        let database = ah_local_db::Database::open_sqlite_path(
+            &result.ledger,
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await
+        .context("open the run's ledger")?;
+        let tenant = ah_local_db::TenantContext::default();
+        let store = ah_local_db::SessionStore::new(database.pool(), &tenant);
+        let parent = store
+            .get(GUARD_FAILURE_RUN_ID)
+            .await
+            .context("read the run's own row")?
+            .map(|record| record.status);
+        let mut children = BTreeMap::new();
+        for reviewer in REVIEWERS {
+            let id = format!("{GUARD_FAILURE_RUN_ID}.{reviewer}");
+            if let Some(record) = store.get(&id).await.context("read a child row")? {
+                children.insert((*reviewer).to_string(), record.status);
+            }
+        }
+        Ok::<_, anyhow::Error>((parent, children))
+    })?;
+
+    // Non-vacuity, first: the run got far enough to register its children.
+    // Without this, "no child reads running" is a claim about an empty set.
+    anyhow::ensure!(
+        children.len() == REVIEWERS.len(),
+        "the run registered {} of {} children, so the assertion below would be about fewer \
+         rows than the run fanned out to; rows were {children:?}\n{hint}",
+        children.len(),
+        REVIEWERS.len()
+    );
+
+    // The claim. A child left `running` here is a row nothing will ever
+    // change again, and a caller polling it waits for ever.
+    // `lifecycle_of_status` rather than `TerminalOutcome::from_status`: the
+    // latter answers `None` for both of M3's new states, so it would class a
+    // legitimately `finished` child as live. This is the same vocabulary
+    // `ah agent monitor` exits on.
+    let live: Vec<(&String, &String)> = children
+        .iter()
+        .filter(|(_, status)| !ah_notification_routing::lifecycle_of_status(status).has_ended())
+        .collect();
+    anyhow::ensure!(
+        live.is_empty(),
+        "the recording daemon refused to start AFTER these children were registered, and \
+         {live:?} were left non-terminal with nobody to settle them — the residual M3 recorded \
+         and M4 owns. Every row was {children:?}, the parent read {parent:?}\n{hint}"
+    );
+    anyhow::ensure!(
+        parent.as_deref() == Some("failed"),
+        "and the run itself has to carry the failure rather than stay `running`: {parent:?}\
+         \n{hint}"
     );
 
     Ok(())

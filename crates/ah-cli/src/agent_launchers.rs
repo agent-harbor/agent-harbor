@@ -1550,6 +1550,19 @@ macro_rules! define_agent_launcher {
             #[command(flatten)]
             pub common: CommonAgentFlags,
 
+            /// `--detach` / `--no-detach`, defined once for every launching
+            /// command (`specs/Auto-Daemonization.md` § "Implementation gap"
+            /// item 3).
+            ///
+            /// `auto` for a direct agent launcher keeps the foreground, and
+            /// detaching is an explicit request. The reason is in
+            /// `crate::common_agent_flags::AGENT_LAUNCHER_RATIONALE`: Agent
+            /// Harbor launches agents *by invoking this command* inside a shell
+            /// it has marked `IN_AGENT_SHELL`, so that signal cannot also mean
+            /// "the caller wants a detached sub-session".
+            #[command(flatten)]
+            pub detach: crate::common_agent_flags::DetachFlags,
+
             /// Additional arguments passed directly to the agent CLI (after --)
             #[arg(last = true)]
             pub extra_args: Vec<String>,
@@ -1557,6 +1570,36 @@ macro_rules! define_agent_launcher {
 
         impl $struct_name {
             pub async fn run(self) -> anyhow::Result<()> {
+                // The detach decision, resolved through the one helper every
+                // launching command uses, before any work is done — so a
+                // detached launch costs the caller a liveness grace and not an
+                // agent run. The child re-execs this same argv with
+                // `AH_DETACHED_CHILD` set, which is what stops it detaching
+                // again.
+                let work = crate::review_detach::DetachableWork {
+                    command: crate::common_agent_flags::LaunchingCommand::agent_launcher(
+                        $agent.cli_arg(),
+                    ),
+                    flags: self.detach,
+                    // `--cwd` when given, else this process's directory: the
+                    // `agents.detach` layer has to resolve against the same
+                    // repository for every launching command, or the shared
+                    // chain is only shared in name.
+                    repo_root: self
+                        .common
+                        .cwd
+                        .clone()
+                        .or_else(|| std::env::current_dir().ok()),
+                    summary: self
+                        .prompt
+                        .clone()
+                        .unwrap_or_else(|| format!("{} session", $agent.cli_arg())),
+                    agent: Some($agent),
+                };
+                crate::review_detach::run_detachable(work, self.run_in_this_process()).await
+            }
+
+            async fn run_in_this_process(self) -> anyhow::Result<()> {
                 // Check recording flags before consuming self
                 let should_record = !self.common.no_record;
                 let headless = self.common.recording_headless();

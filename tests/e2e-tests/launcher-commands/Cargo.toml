@@ -40,6 +40,11 @@ name = "launcher_acp"
 path = "tests/launcher_acp.rs"
 harness = true
 
+[[test]]
+name = "launcher_detach"
+path = "tests/launcher_detach.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
@@ -54,6 +59,12 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 assert_cmd = "2.0"
 ci-skip-tracker = { workspace = true }
+# `launcher_detach.rs` puts each invocation in its own process group so a
+# command that outstays its budget can be stopped together with anything it
+# started, and signals a detached child it has to reap.
+libc = { workspace = true }
+# `launcher_detach.rs` reads a detached run's stored report, which is JSON.
+serde_json = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 which = { workspace = true }

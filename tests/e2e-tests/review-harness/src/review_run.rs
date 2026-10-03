@@ -366,6 +366,32 @@ pub struct ReviewRunOptions<'a> {
     /// `tests/review_parentage_shape.rs::test_an_in_place_review_registers_its_children_too`
     /// is what keeps that true.
     pub working_copy: &'a str,
+    /// The run directory to pass as `--output-dir`, overriding the one this
+    /// harness would compose under its own output root.
+    ///
+    /// ## Why a seam that names the run directory exists
+    ///
+    /// `ReviewRecordingDaemonGuard::new` can genuinely fail, and M3 recorded
+    /// that it could not prove what happens to the children a run has already
+    /// registered when it does — because there was no way to name the run
+    /// directory from a test, and the failure is a property of that directory.
+    /// `ReviewCleanupRoot::open` opens the run directory with
+    /// `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, so a run directory that
+    /// `create_dir_all` accepts and that open refuses is exactly a **symlink to
+    /// a directory**. Naming one is all this seam is for.
+    ///
+    /// M3 predicted `ELOOP` for that open. The errno is actually `ENOTDIR`,
+    /// measured: with both flags set Linux rejects the symlink for not being a
+    /// directory before it reaches the `O_NOFOLLOW` check, and only
+    /// `O_NOFOLLOW` alone gives `ELOOP`. Nothing here asserts on the errno —
+    /// the case asserts that the *run* failed and that the message names the
+    /// run directory — precisely so that this distinction cannot decide
+    /// whether a settlement is covered.
+    ///
+    /// `None` keeps the harness's own composition, which is what every other
+    /// case uses. When it is `Some`, `run_dir_name` must still be the
+    /// directory's final component, because that component **is** the run id.
+    pub run_dir: Option<&'a Path>,
 }
 
 /// Start `ah review` once, for real, against the mocked provider.
@@ -394,7 +420,18 @@ pub fn spawn_review_command(options: &ReviewRunOptions<'_>) -> Result<RunningRev
         !options.reviewers.is_empty(),
         "a review run needs at least one reviewer"
     );
-    let run_dir = output_root.path().join(options.run_dir_name);
+    let run_dir = match options.run_dir {
+        Some(named) => {
+            anyhow::ensure!(
+                named.file_name().map(|name| name == options.run_dir_name).unwrap_or(false),
+                "run_dir {} must end in run_dir_name {} — that component IS the run id",
+                named.display(),
+                options.run_dir_name
+            );
+            named.to_path_buf()
+        }
+        None => output_root.path().join(options.run_dir_name),
+    };
     let report_file = run_dir.join(format!("ah-review-{}.json", options.reviewers[0]));
     let ledger = caller_home.path().join("daemon.sqlite");
     let reviewers = options.reviewers.join(",");

@@ -295,6 +295,18 @@ pub struct PlanNewArgs {
     /// `ah` on PATH is not the binary whose format the plan targets.
     #[arg(long = "no-gate")]
     pub no_gate: bool,
+
+    /// `--detach` / `--no-detach`, defined once for every launching command
+    /// (`specs/Auto-Daemonization.md` § "Implementation gap" item 3).
+    ///
+    /// `auto` is `IN_AGENT_SHELL` only, declared with its argument as
+    /// `crate::common_agent_flags::DETACH_PLAN`: a generation round outlives
+    /// any caller's turn, so an agent caller should get coordinates — and the
+    /// exit code is the round's outcome (including its own milestone gate),
+    /// which `just` recipes and CI read through a pipe, so the spec's "stdout
+    /// is not a terminal" clause is deliberately not adopted.
+    #[command(flatten)]
+    pub detach: crate::common_agent_flags::DetachFlags,
 }
 
 impl PlanNewArgs {
@@ -690,6 +702,26 @@ impl PlanNewArgs {
     /// gate, generation, validation and review all live in
     /// `ah-lib/loops/rigid/plan.ts`. This side only normalises the flags.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        // The detach decision, resolved through the one helper every launching
+        // command uses, and taken BEFORE any generation work: a detached
+        // launch must cost the caller a liveness grace, not a round. The child
+        // re-execs this same argv with `AH_DETACHED_CHILD` set, which is what
+        // stops it detaching again, and it settles the session this launcher
+        // registered and printed.
+        let work = crate::review_detach::DetachableWork {
+            command: crate::common_agent_flags::DETACH_PLAN,
+            flags: self.detach,
+            repo_root: std::env::current_dir().ok(),
+            summary: self.description.join(" "),
+            // `ah plan new` has no `--agent`: the generation loop resolves one
+            // per pass, so the run as a whole names none and the session row
+            // records none rather than a guess.
+            agent: None,
+        };
+        crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
+    }
+
+    async fn run_in_this_process(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let mut args = Vec::new();
 
         if let Some(spec) = &self.from_spec {
@@ -1856,6 +1888,7 @@ mod tests {
             auto_answer: None,
             skip_gate: false,
             no_gate: false,
+            detach: crate::common_agent_flags::DetachFlags::default(),
         };
 
         let result = plan.prompt_goal_via_editor();
@@ -1917,6 +1950,7 @@ mod tests {
             auto_answer: None,
             skip_gate: false,
             no_gate: false,
+            detach: crate::common_agent_flags::DetachFlags::default(),
         };
 
         let result = plan.prompt_goal_via_editor();

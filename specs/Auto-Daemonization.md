@@ -510,12 +510,22 @@ endpoints, different target:
 A detached launch prints coordinates and exits, leaving the session running:
 
 ```console
-$ ah claude "fix the failing auth test"
+$ ah claude --detach "fix the failing auth test"
 session   ses_01JD8Z…
 logs      ah session logs ses_01JD8Z… --tail 50
-prompt    ah session prompt ses_01JD8Z… "also update the changelog"
+prompt    ah session prompt ses_01JD8Z… --message "also update the changelog"
 stop      ah session stop ses_01JD8Z…
+detached: pid 48213, output …/detached-runs/ses_01JD8Z…/detached-run.log
 ```
+
+The prompt line carries `--message` because `ah session prompt` takes the
+session id as its only positional and refuses a second one. A coordinate that
+does not run is worse than no coordinate: a caller pastes it and reads the
+refusal as "the id is wrong".
+
+The last line is not part of the advertised interface — `ah session report` and
+the three commands above it are — but a detached run's own output has to be
+findable, because it is where an infrastructure failure says why.
 
 Every follow-up is an existing command backed by an existing endpoint, so the
 interaction surface does not grow. The exit code reports whether the session was
@@ -535,19 +545,53 @@ always wins:
 | ENV                | `AH_DETACH_AGENTS`                              | Truthy detaches, falsy forces foreground |
 | Config (any scope) | `agents.detach = "auto" \| "always" \| "never"` | Default policy                           |
 
-`--api-base-url` is always detached: a thin client against a truly remote server
-has no local process to foreground, and no local daemon is involved at all.
+`--api-base-url` **should be** always detached: a thin client against a truly
+remote server has no local process to foreground, and no local daemon is
+involved at all. _This rule is not implemented._ The resolver reads the three
+layers in the table and nothing else, so an `--api-base-url` invocation
+currently resolves exactly as a local one would.
 
-`auto`, the default, resolves the way the reviewer multiplexer decision does and
-for the same reason — see `review_uses_multiplexer` in
-[`crates/ah-cli/src/review.rs`](../crates/ah-cli/src/review.rs):
+`auto`, the default, is **a parameter of each command** rather than one
+predicate, because the clauses below are not uniformly right. The generic
+definition is:
 
 1. `IN_AGENT_SHELL` is set — Agent Harbor spawned this shell for an agent, so
    there is no human to hand the foreground to. Modelled on `IN_NIX_SHELL`.
 2. stdout is not a terminal — a pipe, a file, or CI.
 3. Otherwise foreground, which is what a person invoking the command wants.
 
+Every command's choice is declared, with its argument, in
+`LAUNCHING_COMMANDS` in
+[`crates/ah-cli/src/common_agent_flags.rs`](../crates/ah-cli/src/common_agent_flags.rs).
+Three policies exist and two are selected:
+
+- **`IN_AGENT_SHELL` only** — `ah review` and the five workflow commands. Clause
+  2 is deliberately not adopted: these commands' exit codes carry an outcome a
+  scripted caller, a CI job or a `just` recipe reads, and detaching on a pipe
+  would silently turn that code into "the work was started".
+- **Explicit only** (`auto` keeps the foreground) — the six per-agent launchers.
+  Clause 1 cannot be used for them, because **Agent Harbor launches agents by
+  invoking those commands** inside a shell it has marked `IN_AGENT_SHELL`:
+  `ah review` builds each reviewer's command line with
+  `build_launcher_args_with_account` and gives it `IN_AGENT_SHELL=review`. An
+  `ah claude` that detached on that signal would detach every reviewer of every
+  review, out from under the recorder that owns its lifetime. Detaching one of
+  these is therefore `--detach`, `AH_DETACH_AGENTS`, or
+  `agents.detach = "always"`.
+- **Both clauses**, the generic definition, is implemented and selected by no
+  command, because each of the twelve exits with something a scripted caller
+  reads. It exists so that a command whose exit code genuinely carries no
+  verdict states that choice in that table rather than inheriting one.
+
 A person's experience is therefore unchanged unless they opt in.
+
+A detached child is marked with `AH_DETACHED_CHILD`, which sits above the whole
+chain: the child must do the work rather than spawn a third process. One
+consequence is deliberate — a detached child's own sub-launches inherit the
+marker and stay in that child's foreground, so the detach chain is one level
+deep and a supervisor's `ah session stop <id>` reaches the whole of the work it
+started. A grandchild that genuinely wants its own detached run asks for it with
+`--detach`, which is above the marker's layer for exactly that reason.
 
 ### Why this belongs to the daemon locally
 
@@ -582,24 +626,43 @@ exercises both. What is missing is local:
    caller's cwd, resolved configuration and credential projection passed
    explicitly rather than inherited — a daemon started earlier, or by another
    workspace, has the wrong environment.
-3. **One resolution helper plus its flags**, shared by every launching command so
-   their behaviour cannot drift apart.
-4. **Coordinate output**, one line per follow-up command.
+3. ~~**One resolution helper plus its flags**, shared by every launching command
+   so their behaviour cannot drift apart.~~ **Implemented.**
+4. ~~**Coordinate output**, one line per follow-up command.~~ **Implemented.**
 
 Until (1) lands, an agent caller gets the intended shape from the daemon only
 against a real remote server (`--api-base-url`).
 
-`ah review` no longer waits: it implements (3) and (4) for itself, by re-exec
-rather than through the daemon. `--detach` / `--no-detach`, `AH_DETACH_AGENTS`
-and `agents.detach` resolve exactly as the table above says; the run is handed to
-a `setsid` child pinned to the run directory the launcher already created and
-registered a session for, and the launcher prints the run's id, the report
-command and the child's coordinates. Its `auto` implements only the
-`IN_AGENT_SHELL` clause, deliberately: `ah review`'s exit code is the review
-verdict, so detaching on a pipe would change what that code means for every
-scripted and CI caller. See `crates/ah-cli/src/review_detach.rs`, whose module
-documentation carries the whole argument, including what keeps a detached run
-from becoming an orphan.
+(3) and (4) are now shared rather than `ah review`'s own. The decision — the
+flags, the precedence chain and each command's `auto` — is
+`crates/ah-cli/src/common_agent_flags.rs`; the mechanism — the re-exec, the
+owner marker with its start-time guard, the settlement and the coordinate block
+— is `crates/ah-cli/src/review_detach.rs`, whose module documentation carries
+the whole argument, including what keeps a detached run from becoming an orphan.
+All twelve commands resolve through the one helper, and all twelve carry
+`--detach` / `--no-detach` from the one `clap` struct.
+
+Still by re-exec rather than through the daemon, because (1) has not landed: the
+launcher fixes a run directory, hands the same argv to a `setsid` child with the
+identity it has already registered and printed pinned in the child's
+environment, and returns as soon as it has seen the child survive a liveness
+grace. The run id **is** the session id for every detached launch — the
+launcher registers the session and writes its stored report before it prints, so
+`ah session show|report|timeline` resolve the printed coordinate from the moment
+it is printed — and the child settles that same session when it finishes,
+whichever way it finishes.
+
+What a launching command keeps for itself is only its own identity: `ah review`
+registers a run whose children are its reviewers and prints its own
+announcement, and every other command registers one session with no fan-out of
+its own and prints the coordinate block above.
+
+Two things are _not_ implemented and are recorded rather than implied: the
+"`--api-base-url` is always detached" rule above, and the lifecycle
+subcommands `ah spec|plan|research refine|consolidate`, which reach the shared
+refinement runtime through a wrapper that does not yet carry the flags. The
+bare and `new` forms of those three commands — which are the spellings the list
+above names — do carry them.
 
 ## Remote-mode integration
 

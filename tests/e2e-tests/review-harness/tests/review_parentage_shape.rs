@@ -87,6 +87,7 @@ fn test_review_and_ah_lib_register_through_the_same_path() -> Result<()> {
         jobs: 1,
         enclosing_session: None,
         working_copy: "worktree",
+        run_dir: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
 
@@ -240,6 +241,7 @@ fn test_an_in_place_review_registers_its_children_too() -> Result<()> {
         // THE one parameter that differs from the case above, and the one that
         // decided whether any child was registered at all.
         working_copy: "in-place",
+        run_dir: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
 

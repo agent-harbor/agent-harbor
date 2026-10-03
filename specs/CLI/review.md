@@ -187,7 +187,10 @@ FOREGROUND OR DETACHED
   forces foreground), then `agents.detach = auto | always | never` in any
   configuration scope. The spelling and the layers are
   [Auto-Daemonization.md](../Auto-Daemonization.md) §"Choosing foreground or
-  detached"; `ah review` is that section's implementation-gap item 3.
+  detached". That section's implementation-gap items 3 and 4 are implemented,
+  and the resolver is shared: the flags, the precedence chain and each command's
+  `auto` live in `crates/ah-cli/src/common_agent_flags.rs`, and `ah review`
+  reaches them like every other launching command rather than keeping a copy.
 
   `auto`, the default, detaches when `IN_AGENT_SHELL` is set — Agent Harbor
   spawned this shell for an agent, so nobody is holding the foreground — and

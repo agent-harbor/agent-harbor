@@ -226,6 +226,18 @@ pub struct SpecNewArgs {
     /// worked, which the message mentions second.
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
+
+    /// `--detach` / `--no-detach`, defined once for every launching command
+    /// (`specs/Auto-Daemonization.md` § "Implementation gap" item 3).
+    ///
+    /// `auto` is `IN_AGENT_SHELL` only, declared with its argument as
+    /// `crate::common_agent_flags::DETACH_SPEC`: a generation round outlives
+    /// any caller's turn, so an agent caller should get coordinates — and the
+    /// exit code is the round's outcome, which `just` recipes and CI read
+    /// through a pipe, so the spec's "stdout is not a terminal" clause is
+    /// deliberately not adopted.
+    #[command(flatten)]
+    pub detach: crate::common_agent_flags::DetachFlags,
 }
 
 /// Arguments for `ah spec refine`.
@@ -1000,6 +1012,26 @@ impl SpecNewArgs {
     /// and where they are written are all things an operator should be able to
     /// change without rebuilding `ah`. This side only normalises the flags.
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        // The detach decision, resolved through the one helper every launching
+        // command uses, and taken BEFORE any generation work: a detached
+        // launch must cost the caller a liveness grace, not a round. The child
+        // re-execs this same argv with `AH_DETACHED_CHILD` set, which is what
+        // stops it detaching again, and it settles the session this launcher
+        // registered and printed.
+        let work = crate::review_detach::DetachableWork {
+            command: crate::common_agent_flags::DETACH_SPEC,
+            flags: self.detach,
+            repo_root: std::env::current_dir().ok(),
+            summary: self.description.clone().unwrap_or_default(),
+            agent: self
+                .agent
+                .as_deref()
+                .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
+        };
+        crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
+    }
+
+    async fn run_in_this_process(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let mut args = vec!["new".to_string()];
 
         if self.quick {

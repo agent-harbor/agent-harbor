@@ -612,37 +612,29 @@ pub struct ReviewCommonArgs {
     #[arg(long = "slow-threshold", value_name = "DURATION")]
     pub slow_threshold: Option<String>,
 
-    /// Spawn the run and return its coordinates instead of holding the
-    /// foreground until it finishes.
+    /// `--detach` / `--no-detach`, defined once for every launching command.
     ///
     /// The spelling, the environment variable (`AH_DETACH_AGENTS`) and the
     /// configuration key (`agents.detach = auto | always | never`) are
     /// `specs/Auto-Daemonization.md` § "Choosing foreground or detached"; this
-    /// is that section's implementation-gap item 3 for `ah review`, not a
-    /// review-local invention.
+    /// is that section's implementation-gap item 3, and the flags are
+    /// `crate::common_agent_flags::DetachFlags` rather than two bools of
+    /// `ah review`'s own, because item 3's whole point is that these cannot
+    /// drift apart between commands.
     ///
-    /// Default (`auto`): detached when `IN_AGENT_SHELL` is set — Agent Harbor
-    /// spawned this shell for an agent, so nobody is holding the foreground —
-    /// and foreground otherwise. Unlike the spec's generic `auto` this does
-    /// **not** detach merely because stdout is not a terminal: `ah review`'s
-    /// exit code is the review verdict, and every piped or CI caller relies on
-    /// that. See `crate::review_detach`.
+    /// `auto` for `ah review` is `IN_AGENT_SHELL` only — declared, with its
+    /// argument, as `crate::common_agent_flags::DETACH_REVIEW`. Unlike the
+    /// spec's generic `auto` it does **not** detach merely because stdout is
+    /// not a terminal: `ah review`'s exit code is the review verdict, and every
+    /// piped or CI caller relies on that.
     ///
     /// A detached run's id is a session id: `ah session report`,
     /// `ah session show|timeline|files|logs` all take it.
     ///
     /// This is **not** `--keep-workspaces`: detachment decides who waits for
     /// the run, not what survives it.
-    #[arg(long = "detach", conflicts_with = "no_detach")]
-    pub detach: bool,
-
-    /// Hold the foreground until the run finishes, whatever the environment and
-    /// the configured policy say.
-    ///
-    /// The other half of `--detach`. An agent that wants the review's verdict
-    /// as this command's exit code passes it.
-    #[arg(long = "no-detach")]
-    pub no_detach: bool,
+    #[command(flatten)]
+    pub detach: crate::common_agent_flags::DetachFlags,
 }
 
 impl ReviewArgs {
@@ -743,9 +735,9 @@ impl ReviewInvocation {
         // child owns every resource the run allocates and this process owns
         // none of them.
         if !self.common.dry_run
-            && crate::review_detach::review_detach_requested(
+            && crate::review_detach::detach_requested(
+                &crate::common_agent_flags::DETACH_REVIEW,
                 self.common.detach,
-                self.common.no_detach,
                 Some(&repo_root),
             )
         {
@@ -1117,16 +1109,72 @@ impl ReviewInvocation {
             tracing::warn!("could not start the detached run's session report: {error:#}");
         }
 
-        let program = std::env::current_exe()
-            .context("could not resolve this executable to relaunch the review detached")?;
-        let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-        let outcome = crate::review_detach::launch_detached_review_run(
-            crate::review_detach::DetachedRunRequest {
-                program,
-                argv,
+        // Settling this run, used by every path below that does not hand it to
+        // a live child. ONE implementation, because there are two such paths —
+        // a handoff that fails and a child that dies inside the liveness grace
+        // — and they must leave the same state.
+        //
+        // The children WERE registered, before the detach decision, so that no
+        // execution path could omit them; and on these paths none of them ever
+        // ran, because the process that was to run them never got going.
+        // `finish_run` settles them as `cancelled` before it marks the parent,
+        // which is the only reason this is entitled to assert a terminal
+        // parent at all.
+        let settle_failed_launch = |outcome: TerminalOutcome| {
+            let artifacts = artifacts.clone();
+            async move {
+                let finished = FinishedRun::session(run_id, "review", outcome, Duration::ZERO)
+                    .with_run_steps(vec![RunStep::failed("detached launch")]);
+                if let Err(error) = reports_dir().and_then(|dir| {
+                    finish_report_with_loop(
+                        &dir,
+                        &finished,
+                        &std::collections::BTreeMap::new(),
+                        &artifacts,
+                        None,
+                        None,
+                    )
+                    .map(|_| ())
+                }) {
+                    tracing::warn!("could not finish the failed detached run's report: {error:#}");
+                }
+                if let Some(channel) = ProgressChannel::attach().await {
+                    channel.publish_finished(&finished).await;
+                }
+                if let Some(sessions) = run_sessions {
+                    sessions.finish_run(outcome, true).await;
+                }
+            }
+        };
+
+        // The handoff, and the ONE early return between registering this run's
+        // children and settling them.
+        //
+        // M3 moved `ReviewRecordingDaemonGuard::new` inside the review's
+        // `async` block so that every setup failure fell through to
+        // `finish_unreported_run` and `finish_run`, and recorded what it did
+        // not close: this handoff can itself fail — `current_exe`, the spawn,
+        // the early-death check — and on those paths neither this process nor
+        // a child would settle the children this process has already
+        // registered. The parent never goes terminal, so it is not an ordering
+        // violation; it is a run that silently never ends, which for a
+        // detached caller is indistinguishable from one still working.
+        //
+        // `hand_off_to_a_detached_child` takes the settler and runs it on
+        // every failing path of its own, so the residual is closed where every
+        // launching command's handoff goes through rather than by this call
+        // site remembering to. The `?` below is therefore an early return that
+        // HAS settled.
+        let outcome = crate::review_detach::hand_off_to_a_detached_child(
+            crate::review_detach::DetachHandoff {
                 run_dir,
+                child_env: vec![(
+                    OsString::from(crate::review_detach::DETACHED_RUN_DIR_ENV),
+                    run_dir.as_os_str().to_os_string(),
+                )],
                 grace: crate::review_detach::DETACHED_CHILD_GRACE,
             },
+            &settle_failed_launch,
         )
         .await?;
 
@@ -1147,12 +1195,10 @@ impl ReviewInvocation {
                 );
                 // Not part of the advertised interface — `ah session report` is
                 // — but a detached run's own output has to be findable, because
-                // it is where an infrastructure failure says why.
-                println!(
-                    "detached: pid {}, output {}",
-                    launch.child_pid,
-                    launch.log_path.display()
-                );
+                // it is where an infrastructure failure says why. Printed by
+                // the shared mechanism, so every command's detached launch is
+                // recognisable by the same line.
+                println!("{}", launch.diagnostic_line());
                 Ok(())
             }
             crate::review_detach::DetachedRunOutcome::DiedImmediately {
@@ -1164,34 +1210,7 @@ impl ReviewInvocation {
                 // that never ran, an id that was printed, and a supervising
                 // agent waiting for a `session.finished` that nothing will
                 // publish. Publish it here instead, and fail.
-                let finished =
-                    FinishedRun::session(run_id, "review", TerminalOutcome::Failed, Duration::ZERO)
-                        .with_run_steps(vec![RunStep::failed("detached launch")]);
-                if let Err(error) = reports_dir().and_then(|dir| {
-                    finish_report_with_loop(
-                        &dir,
-                        &finished,
-                        &std::collections::BTreeMap::new(),
-                        &artifacts,
-                        None,
-                        None,
-                    )
-                    .map(|_| ())
-                }) {
-                    tracing::warn!("could not finish the failed detached run's report: {error:#}");
-                }
-                if let Some(channel) = ProgressChannel::attach().await {
-                    channel.publish_finished(&finished).await;
-                }
-                if let Some(sessions) = run_sessions {
-                    // The children WERE registered — before the detach
-                    // decision, so that no execution path can omit them — and
-                    // none of them ever ran, because the process that was to
-                    // run them died. `finish_run` settles them as `cancelled`
-                    // before it marks the parent, which is the only reason
-                    // this call is entitled to assert a terminal parent here.
-                    sessions.finish_run(TerminalOutcome::Failed, true).await;
-                }
+                settle_failed_launch(TerminalOutcome::Failed).await;
                 anyhow::bail!(
                     "the detached review run exited immediately with status {} before it could \
                      start; its output is in {}{}",
@@ -6463,9 +6482,15 @@ fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
 ///
 /// The file holds `<pid>` optionally followed by the owner's process start time,
 /// whitespace-separated. See [`write_review_run_owner_marker_for`].
+///
+/// The marker, its writer and its reader are [`crate::review_detach`]'s since
+/// M4: the orphan protection is one implementation shared by every launching
+/// command's detached launch rather than something each re-derives. These are
+/// the review-side spellings of them, kept because the specification, the
+/// cleanup commands and the workspace-lifetime cells all name them.
 #[must_use]
 pub fn review_run_owner_marker_path(run_dir: &Path) -> PathBuf {
-    run_dir.join("ah-review-run.owner")
+    crate::review_detach::owner_marker_path(run_dir)
 }
 
 /// Record this process as the owner of `run_dir` for as long as it lives.
@@ -6490,16 +6515,7 @@ pub(crate) fn write_review_run_owner_marker_for_process(
     run_dir: &Path,
     pid: u32,
 ) -> anyhow::Result<()> {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let start_time = system.process(Pid::from_u32(pid)).map(|process| process.start_time());
-    write_review_run_owner_marker_for(run_dir, pid, start_time)
+    crate::review_detach::write_owner_marker_for_process(run_dir, pid)
 }
 
 /// Write the owner marker for an arbitrary process. Exposed so a test can build
@@ -6513,31 +6529,14 @@ pub fn write_review_run_owner_marker_for(
     pid: u32,
     start_time: Option<u64>,
 ) -> anyhow::Result<()> {
-    let contents = match start_time {
-        Some(start_time) => format!("{pid} {start_time}\n"),
-        None => format!("{pid}\n"),
-    };
-    let path = review_run_owner_marker_path(run_dir);
-    fs::write(&path, contents)
-        .with_context(|| format!("failed to write review run owner marker {}", path.display()))
+    crate::review_detach::write_owner_marker_for(run_dir, pid, start_time)
 }
 
 /// Drop the owner marker once the run has finished with its resources. Purely
 /// hygiene: a marker naming a dead process already reads as "not live", so a
 /// run that is killed before it gets here does not strand anything.
 pub(crate) fn remove_review_run_owner_marker(run_dir: &Path) {
-    let path = review_run_owner_marker_path(run_dir);
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::debug!(
-                marker = %path.display(),
-                error = %error,
-                "could not remove the review run owner marker"
-            );
-        }
-    }
+    crate::review_detach::remove_owner_marker(run_dir)
 }
 
 /// Whether the process that owns `run_dir` is still running.
@@ -6548,37 +6547,7 @@ pub(crate) fn remove_review_run_owner_marker(run_dir: &Path) {
 /// "not live" on purpose: the failure mode of guessing "live" is a workspace
 /// nothing ever reclaims.
 fn review_run_owner_is_alive(run_dir: &Path) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-    let path = review_run_owner_marker_path(run_dir);
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return false;
-    };
-    let mut fields = contents.split_whitespace();
-    let Some(pid) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
-        return false;
-    };
-    if pid == std::process::id() {
-        // This process is the owner, so whoever is asking is the run itself and
-        // already knows. Answering "live" here would make a run unable to
-        // release its own workspaces.
-        return false;
-    }
-    let recorded_start_time = fields.next().and_then(|field| field.parse::<u64>().ok());
-    let pid = Pid::from_u32(pid);
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let Some(process) = system.process(pid) else {
-        return false;
-    };
-    match recorded_start_time {
-        Some(recorded) => process.start_time() == recorded,
-        None => true,
-    }
+    crate::review_detach::owner_marker_names_a_live_process(run_dir)
 }
 
 /// One reviewer's sub-session, as far as the lifetime rule is concerned.
@@ -11254,8 +11223,7 @@ mod tests {
             dry_run: false,
             verbose: false,
             slow_threshold: None,
-            detach: false,
-            no_detach: false,
+            detach: crate::common_agent_flags::DetachFlags::default(),
         }
     }
 

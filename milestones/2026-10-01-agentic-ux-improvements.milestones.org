@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2 and M3 have landed, so the slice that makes a fan-out visible and truthful is complete: parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace. The batching workaround in `ReviewRunSessions::finish_reviewer` is gone, replaced by per-child transitions plus one sweep that is now the only place the parent's status is written. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M4 is the largest and is independent of M1-M3, so it can proceed in parallel, and it is the nominal current milestone. M5 is a small, self-contained fix worth taking early for the measurement value it restores. Note for whoever takes M4: M3 added `ReviewerExitObserver` in `crates/ah-cli/src/review.rs` and moved `ReviewRecordingDaemonGuard::new` inside the review's `async` block, so `ReviewInvocation::run` now has exactly one `return` between registering a run's children and settling them: the detach handoff. A detach helper shared by every launching command must not reintroduce a second one, and must also close what that one does not -- a handoff that itself fails (`current_exe`, the spawn, the early-death check) leaves the children this process registered reading `running` with nobody to settle them. M3 records that residual site rather than closing it.
-  :last_updated: 2026-10-02
-  :current_milestone: M4
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies and which eleven of the twelve commands lack.
+  :next_steps: M1-M4 have landed. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 is small, self-contained and worth taking early for the measurement value it restores -- and it is now the nominal current milestone. Note for whoever takes M5: M4 added `review_detach::run_detachable`, which registers a session for every detached launch and settles it in the child, so a run that is a session and cannot publish to itself is now a shape eleven more commands have. That helper also has one measured gap M4 did not own, recorded under Known testing limitations and filed as an issue: its detached branch prints the human coordinate block without consulting `--json`, so a caller that asked for a payload gets prose. Declaring the coordinate block's JSON form is the blocker, and it sits in the same output path M5 is changing.
+  :last_updated: 2026-10-03
+  :current_milestone: M5
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4); self-publication (M5) has not.
   :END:
 
 * Introduction
@@ -93,13 +93,83 @@
   and recorded here so the implementing agent meets them as known rather than as
   surprises.
 
-  - *M4's eleven-command parity is asserted at the unit layer only.*
-    =tests/e2e-tests/launcher-commands/= covers the six per-agent launchers, while
-    =ah task=, =implement=, =spec=, =plan= and =research= live in
-    =tests/e2e-tests/loop-modes/=. Closing this needs either an extension of
-    =launcher-commands= to the workflow commands or a second end-to-end arm in
-    =loop-modes=; until one exists, the cross-command claim rests on the shared
-    resolver's unit test.
+  - *M4's eleven-command parity is asserted at the unit layer only.* **Closed by
+    M4**, by the first of the two options this entry named:
+    =tests/e2e-tests/launcher-commands/tests/launcher_detach.rs= extends
+    =launcher-commands= to the workflow commands and drives all twelve over the
+    whole chain (108 (command, row) pairs). =launcher-commands= rather than
+    =loop-modes= because what is under test is the CLI surface and the dispatch,
+    which is that suite's subject, and not a loop's behaviour, which is
+    =loop-modes='.
+  - *The spec's "=--api-base-url= is always detached" rule is not implemented.*
+    =specs/Auto-Daemonization.md= § "Choosing foreground or detached" states it;
+    M4's deliverables name the three layers (flag, =AH_DETACH_AGENTS=,
+    =agents.detach=) and the resolver reads those and nothing else, so an
+    =--api-base-url= invocation resolves exactly as a local one would. Recorded
+    in the spec beside the rule as well as here. Implementing it would also
+    change behaviour for every existing =--api-base-url= caller, which is a
+    decision of its own rather than a detail of this milestone.
+  - *The =refine= / =consolidate= lifecycle subcommands of =ah spec=, =ah plan=
+    and =ah research= do not carry the flags.* The bare and =new= forms do, and
+    those are the spellings the spec's twelve-command list names. The three
+    lifecycle subcommands reach one shared refinement runtime through
+    =into_spec_refine=, so giving them the flags means threading =DetachFlags=
+    through three wrappers; =status= must *not* get them, because it is a
+    read-only query that must never detach. Left as follow-up rather than done
+    badly.
+  - *No command selects the spec's full =auto=.* =DetachAuto::AgentShellOrPipe=
+    — =IN_AGENT_SHELL= or stdout not being a terminal — exists, is resolved
+    correctly and is covered only at the unit layer, because each of the twelve
+    exits with something a scripted caller reads: the review verdict, the agent
+    CLI's own status, or the campaign's outcome. Adopting the pipe clause for
+    any of them would change what that code means for every pipe and every CI
+    job. =test_the_auto_policy_is_a_parameter_each_command_supplies= asserts
+    that no command selects it, so adopting it is a deliberate edit to the
+    declared table rather than a quiet change.
+  - *The six per-agent launchers can only be detached explicitly.* Their =auto=
+    keeps the foreground, because Agent Harbor launches agents *by invoking
+    those commands* inside an =IN_AGENT_SHELL= shell, so the signal cannot
+    distinguish "an agent caller wants a detached sub-session" from "Agent
+    Harbor is launching this agent". A *positive* marker on Agent Harbor's own
+    launches would let them adopt the clause; it is not built, and it would have
+    to survive the inheritance problem (a reviewer's shell passes its whole
+    environment to anything the reviewer runs) to be worth anything.
+  - *=ah spec=, =ah plan= and =ah research= still spawn the local daemon on the
+    foreground path.* Unchanged by M4 and not a regression: the daemon-ensure is
+    inside those commands, *after* the detach decision, so a **detached** launch
+    of them costs the caller a liveness grace and nothing else. The e2e arm's
+    foreground rows therefore point them at a dead base URL, which is why that
+    device is in the fixture at all.
+  - *A detached launch ignores =--json=.* Measured during M4's verification and
+    **not** closed by it: the decision is taken in =run_detachable=, above the
+    command's body, and the detached branch prints =detach_coordinates='s four
+    human-labelled lines without consulting =--json=. An
+    =ah task create --json= inside an =IN_AGENT_SHELL= shell therefore detaches
+    — correctly, that is the campaign's whole point — and hands a caller that
+    asked for a payload some prose, which it cannot tell from a crash. Affects
+    the five workflow commands, whose =auto= is =AgentShell=; the six launchers
+    reach it only on an explicit request. Not a deliverable of M4's and not
+    fixable without a decision M4 did not own: =specs/Auto-Daemonization.md=
+    § "What changes for the caller" prints only the human block and declares no
+    machine shape for a coordinate, so there is nothing to emit yet. Filed as
+    =issues/2026-10-03-a-detached-launch-ignores-json-and-prints-human-coordinates.md=,
+    which names the shape to declare and where =json= is already in scope.
+  - *The catalog reads =@tag= only on a test's own doc comment, and it does
+    not read =@spec= at all.* Measured in M4 and recorded here rather than
+    only there, because every milestone in this campaign states =@spec= in its
+    Verification preamble. =cargo-test-catalog='s =KNOWN_DIRECTIVES= is
+    =["tag", "owner", "ticket", "timeout"]=
+    (=crates/cargo-test-catalog/src/directives.rs:195=), so an exported entry
+    has =tags=, =owner=, =ticket= and =timeout= fields and **no =spec= field**;
+    an =@spec= line is not even recognised as a directive, so it is not
+    stripped and survives verbatim inside the entry's =details_markdown=.
+    Measured by exporting the catalog: the M4 cells' own =@tag= lines reach
+    their entries, while =review_detached_launch.rs='s module-level =//! @tag=
+    reaches none of them — =the_launcher_returns_while_the_run_is_still_going=
+    exports with no =tags= key at all. So a preamble's =@spec= claim is a
+    documentation convention for human readers, not a filterable attribute, and
+    a module-level tag block is decoration. Tag each cell individually, and do
+    not plan a filter over =@spec=.
   - *M10's fourth deliverable is a discovery question, not a known behaviour.*
     Whether an agent's own shell may invoke =ah session branch= is unestablished
     (=crates/ah-cli/src/session_cmd.rs:950= says it holds REST authority rather
@@ -665,7 +735,7 @@
 
 ** M4: One detach helper, shared by every launching command
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :END:
 
@@ -676,65 +746,182 @@
     implementation stops being the only one.
 
 *** Deliverables
-    - [ ] One resolution helper implementing the spec's precedence chain —
+    - [X] One resolution helper implementing the spec's precedence chain —
       =--detach= / =--no-detach=, then =AH_DETACH_AGENTS=, then =agents.detach=
-      =auto|always|never= — used by every command in the spec's list
-    - [ ] Coordinate output, "one line per follow-up command", in the shape § "What
+      =auto|always|never= — used by every command in the spec's list.
+      =crate::common_agent_flags::resolve_detach= is the one resolution and
+      =DetachFlags= the one =clap= struct, so no command can acquire a private
+      spelling, a private default or a private conflict rule. All twelve carry
+      the flags and reach the resolver through
+      =review_detach::detach_requested=, which is also the one reader of the
+      environment. =ah review='s two bare =bool= fields are gone, replaced by
+      the shared struct
+    - [X] Coordinate output, "one line per follow-up command", in the shape § "What
       changes for the caller" prints: the session id, then =logs=, =prompt= and
-      =stop= as runnable commands
-    - [ ] Per-command =auto= policy is explicit, because it is not uniform: =ah review='s
+      =stop= as runnable commands. =detach_coordinates= is the one formatter, and
+      it diverges from the spec's example in exactly one place, deliberately:
+      the prompt line carries =--message=, because =ah session prompt= takes the
+      session id as its only positional and answers a second one with
+      "unexpected argument". The spec's line reads well and does not run, and a
+      coordinate that does not run is worse than none — a caller pastes it and
+      reads the refusal as "the id is wrong". The spec was corrected with the
+      code. *=ah review= keeps its own announcement* (=spawn_announcement=: the
+      run id, the report command, and the conditional monitor line), because
+      this milestone was not to change what =ah review= does; both paths print
+      the shared =detached: pid …, output …= diagnostic line, which is one
+      implementation and the uniform discriminator every detach test uses
+    - [X] Per-command =auto= policy is explicit, because it is not uniform: =ah review='s
       =auto= is =IN_AGENT_SHELL= only and deliberately *not* "stdout is not a
       terminal", since its exit code is the review verdict and detaching on a pipe
       would change what that code means for every scripted and CI caller. A command
       whose exit code carries no verdict may detach more eagerly. The helper takes
-      this as a parameter and each command states its choice
-    - [ ] The run id *is* the session id for every detached launch, so the printed
+      this as a parameter and each command states its choice.
+      =DetachAuto= has three policies and =LAUNCHING_COMMANDS= declares each
+      command's choice *with its argument*. **Two are selected, and the second
+      is a finding this milestone measured rather than assumed**: the six
+      per-agent launchers cannot use the =IN_AGENT_SHELL= clause at all, because
+      *Agent Harbor launches agents by invoking those very commands inside a
+      shell it has marked =IN_AGENT_SHELL== — =ah review= builds each reviewer's
+      command line with =build_launcher_args_with_account= and hands it
+      =IN_AGENT_SHELL=review=. An =ah claude= that detached on that signal would
+      detach every reviewer of every review, out from under the recorder that
+      owns its lifetime. So their =auto= keeps the foreground and detaching one
+      of them is an explicit request. The spec's full =auto= (adding the pipe
+      clause) is implemented and selected by *no* command, for the reason
+      recorded under *Known testing limitations*
+    - [X] The run id *is* the session id for every detached launch, so the printed
       coordinate works in =ah session show=, =report= and =timeline= with no
-      translation — the conceptual collapse already made for =ah review=
-    - [ ] Orphan protection generalized from =review_detach.rs= (owner marker plus a
-      start-time guard), not re-derived per command
+      translation — the conceptual collapse already made for =ah review=.
+      Enforced by construction: the shared launch mints the id, registers the
+      session through =ReviewRunSessions= — the same registrar M1 made the one
+      parentage path, now reached through =register_launch= with a descriptor so
+      there is one writer and two callers supplying what they know — and writes
+      the run's stored report, all *before* it spawns the child or prints
+      anything. The child is pinned to that id with =AH_DETACHED_SESSION_ID= and
+      settles it when it finishes, whichever way it finishes
+    - [X] Orphan protection generalized from =review_detach.rs= (owner marker plus a
+      start-time guard), not re-derived per command. The marker, its writer and
+      its reader moved out of =review.rs= into =review_detach.rs=
+      (=owner_marker_path=, =write_owner_marker_for=,
+      =owner_marker_names_a_live_process=); =review.rs='s four functions are now
+      one-line delegations, kept because the specification, the cleanup commands
+      and the workspace-lifetime cells all name them
 
 *** Verification
-    Catalog metadata: =@tag ah-cli=, =@tag cli= and
-    =@spec specs/Auto-Daemonization.md=; the per-launcher entries add
-    =@tag e2e=. Determinism: the boundary entries extend
-    =tests/e2e-tests/launcher-commands/=, where every agent runs for real
-    against the LLM API Proxy, so no entry depends on a live model.
+    Catalog metadata: every entry carries =@tag ah-cli=, =@tag cli= and
+    =@spec specs/Auto-Daemonization.md=; the unit entries add =@tag unit=, the
+    =launcher-commands= entries =@tag e2e=, and the settlement entries
+    =@tag fanout= plus =@spec specs/Task-Resource-Management.md=, which is the
+    specification whose §6 ordering they are about. The one exception is the
+    =review-harness= entry, which carries that file's existing vocabulary
+    (=@tag fanout=, =@tag e2e=, =@tag session-lifecycle=,
+    =@tag session-supervision=) rather than =@tag ah-cli=/=@tag cli=, matching
+    how its M3 siblings are tagged.
+
+    Two facts about the catalog, measured rather than assumed. =@tag= has to be
+    on a **test's own** doc comment: =cargo-test-catalog= does not read
+    module-level =//!= metadata, so the module tags
+    =review_detached_launch.rs= has always carried reach no entry, and each
+    cell added to that file and to =launcher_detach.rs= carries its own. And
+    =@spec= is a documentation convention the catalog has no field for, so no
+    query can select on it; because it is not a recognised directive it is not
+    stripped either, and the line survives inside the entry's
+    =details_markdown=. Both facts apply to **every** milestone in this
+    campaign, not only this one, so they are recorded under *Known testing
+    limitations* as well.
+
+    Determinism, corrected from the plan: the boundary entries extend
+    =tests/e2e-tests/launcher-commands/= as planned, but **no entry here runs an
+    agent**, and the plan's "every agent runs for real against the LLM API
+    Proxy" describes the suite rather than these cells. Nothing here needs one:
+    what is under test is a *decision* taken before any work starts, and a
+    launch's bookkeeping. So every invocation is made to finish in milliseconds
+    and the discriminator is read from the filesystem —
+
+    - eleven of the twelve are pointed at a dead REST base URL
+      (=AH_API_BASE_URL=http://127.0.0.1:1=), which
+      =specs/Remote-Mode.md= §"Direct API Base URL" makes a thin client against
+      that address with no local daemon spawned, so the foreground path fails on
+      its first request and leaves nothing running;
+    - =ah review= instead gets =review_detached_launch.rs='s fixture, a plain
+      file where its private =recording-daemon= directory has to go, because its
+      decision is deliberately taken *after* its own cheap refusals and so its
+      arguments must be valid up to that point;
+    - the discriminator is the detached run's log, which the shared launch
+      creates for the child's output *before* it spawns anything — the same file
+      whether the child then lived or died inside the liveness grace, so the
+      observation is not a race.
+
+    The one cell that does let a child live
+    (=a_detached_child_settles_the_session_its_launcher_printed=) makes it fail
+    on its own at =git worktree add= in an empty repository, so the settled
+    outcome is a known =failed= rather than whatever an agent would have
+    produced; what it asserts is the transition, not a verdict. Its launch is
+    kept past the liveness grace by the slow-=git= shim
+    =review_detached_launch.rs= already uses, so "the child survived" is a
+    property of the fixture and not of the machine.
+
+    Two entries below are **not** in the plan's list and are the two residuals
+    M3 recorded and handed to M4: the detach handoff's own failure paths, and the
+    settlement of children registered before a recording daemon that will not
+    start. The seam the second needed —
+    =ReviewRunOptions::run_dir=, so a case can name the run directory — is added
+    here, which is what M3 said was missing.
 
     - test_name: test_the_detach_precedence_chain_is_resolved_in_one_place
       description: One helper resolves --detach / --no-detach, then AH_DETACH_AGENTS, then agents.detach auto|always|never, asserted over the whole chain including the cases where two sources disagree. Fails if a command keeps its own copy, which is the drift item 3 names
-      status: pending
+      status: passing
       file: crates/ah-cli/src/common_agent_flags.rs
 
     - test_name: test_the_auto_policy_is_a_parameter_each_command_supplies
       description: The helper takes the auto predicate as an argument, so review's choice (IN_AGENT_SHELL only) and a verdict-free command's choice resolve differently from one identical environment. Fails if auto is hard-coded inside the helper, which would make one command's exit-code semantics everyone's
-      status: pending
+      status: passing
+      file: crates/ah-cli/src/common_agent_flags.rs
+
+    - test_name: the_coordinate_block_is_one_runnable_line_per_follow_up
+      description: The block is the session id and then one line per follow-up, each a runnable ah command whose id argument is the printed id with no translation. Fails if a coordinate is decorated into a second id namespace, which is the whole point of the conceptual collapse
+      status: passing
       file: crates/ah-cli/src/common_agent_flags.rs
 
     - test_name: test_the_orphan_guard_refuses_a_recycled_pid
       description: The owner marker plus start-time guard identifies a live detached child and refuses a pid whose start time does not match the marker. Fails if generalizing the guard out of review_detach.rs loses the start-time half, leaving a recycled pid adoptable
-      status: pending
+      status: passing
       file: crates/ah-cli/src/review_detach.rs
 
     - test_name: test_every_launching_command_resolves_detach_through_one_helper
-      description: Each command in the Auto-Daemonization list resolves the precedence chain identically, asserted against the chain rather than against one command's behaviour. Fails if a command keeps its own copy, which is the drift item 3 names
-      status: pending
+      description: Each command in the Auto-Daemonization list resolves the precedence chain identically, asserted against the chain rather than against one command's behaviour -- 108 (command, chain row) pairs, with the one cell that legitimately differs per command taken from the declared policy table. Fails if a command keeps its own copy, which is the drift item 3 names
+      status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
 
     - test_name: test_a_detached_launch_prints_coordinates_that_work_verbatim
-      description: Each printed follow-up command runs successfully against the launched session. Fails if a coordinate is a run id needing translation before ah session accepts it
-      status: pending
+      description: Each printed follow-up command runs successfully against the launched session, executed as the argv the line spells and reaching the server with the printed id in the request path. Fails if a coordinate is a run id needing translation before ah session accepts it
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
+
+    - test_name: a_detached_child_settles_the_session_its_launcher_printed
+      description: A detached child that outlives its launcher settles the session the launcher registered and printed, with the outcome it actually reached. Fails if a run whose child lived leaves its row reading running for ever -- the launcher has already exited, so nothing it does can settle anything, and the two failure paths the other cells cover are settled by the LAUNCHER rather than by the child
+      status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_detach.rs
 
     - test_name: test_review_auto_does_not_detach_on_a_pipe
-      description: With stdout a pipe and IN_AGENT_SHELL unset, ah review stays in the foreground and its exit code is still the verdict. Fails if generalizing the helper silently adopts a more eager auto for a command whose exit code is a verdict
-      status: pending
+      description: With stdout a pipe and IN_AGENT_SHELL unset, ah review stays in the foreground and its exit code is still the verdict -- with the same invocation plus --detach as a control, so the negative is not a claim a fixture incapable of detaching would also satisfy. Fails if generalizing the helper silently adopts a more eager auto for a command whose exit code is a verdict
+      status: passing
       file: crates/ah-cli/tests/review_detached_launch.rs
 
     - test_name: test_a_detached_child_survives_its_launcher_and_is_not_orphaned
-      description: The launcher exits, the child continues, and the owner marker plus start-time guard identify it. Fails if the orphan protection was review-specific in a way the shared helper lost
-      status: pending
+      description: The launcher exits, the child continues, and the owner marker plus start-time guard identify it -- asserted at the launch, over the marker a real detached launch leaves, in all three directions (a live child is adopted, the same pid with a different start time is refused, and the adoption ends when the child does). Fails if the orphan protection was review-specific in a way the shared helper lost
+      status: passing
       file: crates/ah-cli/tests/review_detached_launch.rs
+
+    - test_name: a_handoff_that_fails_settles_the_children_it_had_already_registered
+      description: A detach handoff that cannot spawn its child settles the children the launcher had already registered, rather than leaving rows nothing will ever change again. Fails if the handoff's own failure paths are early returns between registering a run's children and settling them -- the residual M3 recorded and M4 owns. Made decisive by failing the spawn BEFORE any child exists, so no child could settle the rows instead
+      status: passing
+      file: crates/ah-cli/tests/review_detached_launch.rs
+
+    - test_name: a_recording_daemon_that_will_not_start_still_settles_the_registered_children
+      description: A run whose recording-daemon cleanup anchor refuses its run directory settles every child it had registered and carries the failure itself. Fails if the guard's construction moves back above the review's async block, which is the state M3 fixed and could not prove. The run directory is a symlink to a directory, which ReviewCleanupRoot::open refuses under O_NOFOLLOW, named through the ReviewRunOptions::run_dir seam this milestone adds
+      status: passing
+      file: tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs
 
 ** M5: A run that is a session can publish to its own session
    :PROPERTIES:

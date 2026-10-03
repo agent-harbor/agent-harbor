@@ -242,6 +242,7 @@ fn review_shutdown_removes_projected_credentials_but_keeps_recording_artifacts()
         jobs: 1,
         enclosing_session: None,
         working_copy: "in-place",
+        run_dir: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     anyhow::ensure!(
@@ -302,6 +303,7 @@ fn review_failure_still_removes_projected_credentials_and_keeps_postmortem_state
         jobs: 1,
         enclosing_session: None,
         working_copy: "in-place",
+        run_dir: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     anyhow::ensure!(
