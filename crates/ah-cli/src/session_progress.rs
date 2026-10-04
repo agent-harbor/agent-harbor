@@ -196,13 +196,40 @@ impl ProgressChannel {
                 }
             },
         };
+        let channel = Self::open(&database, &org_id, &recipient.session_id).await?;
+        debug!(
+            component = "ah-cli",
+            operation = "session_progress",
+            recipient_session = %recipient.session_id,
+            recipient_source = recipient.source.as_str(),
+            database = %database.display(),
+            "publishing notifications to {}",
+            recipient.source.describe_queue()
+        );
+        Some(channel)
+    }
+
+    /// Open the publisher for `recipient_session` inside `org_id` against the
+    /// queue in `database`, with the admitted classes armed.
+    ///
+    /// Split out of [`Self::attach`] so the one place the allowlist is armed
+    /// stays one place. [`Self::attach`] is the path for a process publishing
+    /// **its own** events, where the recipient and the database are resolved
+    /// from the environment; this is the path for a process publishing on
+    /// behalf of **another** one it is hosting an endpoint for
+    /// (`crate::supervisor_notify`), where both are already fixed by the scope
+    /// the endpoint was bound with and resolving them again would be the bug.
+    ///
+    /// The database is opened read/write but **never created**: a producer is
+    /// not a schema owner, and conjuring an empty database would make a
+    /// misconfigured path look like a quiet channel.
+    pub async fn open(database: &Path, org_id: &str, recipient_session: &str) -> Option<Self> {
         if !database.exists() {
             debug!(
                 component = "ah-cli",
                 operation = "session_progress",
                 database = %database.display(),
-                recipient_session = %recipient.session_id,
-                recipient_source = recipient.source.as_str(),
+                recipient_session = %recipient_session,
                 "no session database at the resolved path; publishing no notifications"
             );
             return None;
@@ -236,16 +263,7 @@ impl ProgressChannel {
         // as intended and is why the end-to-end cell notices.
         register_issue_confirmed_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
-        debug!(
-            component = "ah-cli",
-            operation = "session_progress",
-            recipient_session = %recipient.session_id,
-            recipient_source = recipient.source.as_str(),
-            database = %database.display(),
-            "publishing notifications to {}",
-            recipient.source.describe_queue()
-        );
-        Some(Self::with_queue(queue, org_id, recipient.session_id))
+        Some(Self::with_queue(queue, org_id, recipient_session))
     }
 
     /// Publish the one `session.finished` for `run`, retracting any standing

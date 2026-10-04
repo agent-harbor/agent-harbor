@@ -73,8 +73,11 @@ Agent Harbor launched you as a sub-session — a reviewer in an `ah review`
 fan-out, an agent started by `ah claude` and friends — the substrate carries
 your supervisor's coordinates separately from your own, so the line lands in
 _their_ queue while the event still names _you_ as the session that found it.
-The command prints the queue it published to, so you can see where it went. If
-it prints that nothing was published, the line names what was missing; outside a
+This holds inside a sandbox too, which is the usual case: there the substrate
+gives you an append-only endpoint instead of anything you could write to
+directly, and the command finds it by itself. The command prints the queue it
+published to **and the route it took**, so you can see where it went. If it
+prints that nothing was published, the line names what was missing; outside a
 session there is simply nobody to tell. Either way, **file the issue** — the file
 is the durable record and the notification is only the nudge.
 

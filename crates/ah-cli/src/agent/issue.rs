@@ -52,6 +52,28 @@
 //! session, while `AH_SUPERVISOR_SESSION_ID` is the agent waiting on it, so it
 //! is the right **recipient**. Neither has to be supplied by hand.
 //!
+//! ## Two routes to the supervisor, and which one is live
+//!
+//! Naming the recipient is one thing; reaching its queue is another, and the
+//! two are answered in different places. Where this process can *open* the
+//! supervisor's daemon database it does, through
+//! `crate::session_progress::ProgressChannel::attach`. Where it cannot — which
+//! is the **default**, because the local sandbox's closed environment allowlist
+//! drops `AH_SUPERVISOR_DAEMON_DB_PATH` along with its partner — the substrate
+//! has given this process an **append-only endpoint** instead, named by
+//! `AH_SUPERVISOR_NOTIFY_SOCKET` (`crate::supervisor_notify`). That endpoint
+//! decides the recipient, the database, the organization and the confirming
+//! session on its own side of the boundary and re-runs
+//! [`verify_confirmation`] there, so this command's request is a claim and the
+//! endpoint's own check is what makes it an event.
+//!
+//! The endpoint is preferred whenever it is present and is **never silently
+//! fallen back from**: a bound endpoint that cannot be reached is a broken
+//! channel, and quietly trying the database instead would hide it in the one
+//! configuration where the database is unreachable anyway. The two are never
+//! both live for one process, and both success lines name the route, because a
+//! reader diagnosing a silent channel otherwise cannot tell which was tried.
+//!
 //! ## What `show` prints, and the label on it
 //!
 //! An issue file is agent-written and quotes the code under review, so it is
@@ -79,6 +101,18 @@ use clap::{ArgGroup, Args, Subcommand};
 use crate::session_progress::{
     ENV_SESSION_ID, ENV_SUPERVISOR_DAEMON_DB_PATH, ENV_SUPERVISOR_SESSION_ID, ProgressChannel,
 };
+use crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET;
+
+/// How the line says the event travelled through the append-only endpoint.
+///
+/// Two routes reach a supervisor and they are reachable in different
+/// configurations, so the line that reports a publish names the one that served
+/// it. Without that, a reader debugging a silent channel cannot tell whether
+/// the endpoint was used and failed to be bound, or was never consulted.
+const ENDPOINT_ROUTE: &str = "via the supervising session's append-only notification endpoint";
+
+/// How the line says the event travelled by opening the supervisor's ledger.
+const DATABASE_ROUTE: &str = "via the supervising session's daemon database";
 
 /// `ah agent issue <subcommand>`.
 #[derive(Subcommand, Clone, Debug)]
@@ -252,6 +286,59 @@ impl ConfirmedArgs {
             )
         })?;
 
+        // The sandboxed route, and the only one a sandboxed sub-session has.
+        //
+        // `AH_SUPERVISOR_DAEMON_DB_PATH` does not cross the local sandbox's
+        // environment allowlist, so inside the default configuration there is
+        // no database to attach to and the branch below would print "nothing
+        // was published" however correct the recipient was. What does cross is
+        // the append-only endpoint `ah agent start` bound for this launch
+        // (`crate::supervisor_notify`). It is preferred whenever it is present
+        // — never silently fallen back from — because a failure to reach a
+        // bound endpoint is a broken channel that has to be said out loud, and
+        // a quiet fall-through to the database would hide it exactly where it
+        // matters.
+        if let Some(socket) = crate::supervisor_notify::endpoint_from_env() {
+            use crate::supervisor_notify::{
+                PROTOCOL_VERSION, SupervisorNotifyOp, SupervisorNotifyRequest,
+                SupervisorNotifyResponse, WireArtifact,
+            };
+
+            let request = SupervisorNotifyRequest {
+                protocol: PROTOCOL_VERSION,
+                op: SupervisorNotifyOp::Confirm,
+                artifact: WireArtifact::of(confirmation.artifact()),
+                confirming_session: Some(claim.confirming_session.clone()),
+                repo_root: Some(repo_root.clone()),
+                reports_dir: reports_dir.clone(),
+            };
+            return match crate::supervisor_notify::request(&socket, &request).await? {
+                SupervisorNotifyResponse::Published {
+                    recipient_session,
+                    event_id,
+                    summary,
+                    follow_up,
+                } => {
+                    println!(
+                        "issue.confirmed published to session {recipient_session} as event \
+                         {event_id} {ENDPOINT_ROUTE}: {summary}"
+                    );
+                    if let Some(follow_up) = follow_up {
+                        println!("the supervisor reads it with: {follow_up}");
+                    }
+                    Ok(())
+                }
+                SupervisorNotifyResponse::Refused { reason } => bail!(
+                    "the supervising session's notification endpoint refused the \
+                     confirmation: {reason}\nnothing was published"
+                ),
+                unexpected => bail!(
+                    "the supervising session's notification endpoint answered a confirmation \
+                     with {unexpected:?}, which is not an answer to one; nothing was published"
+                ),
+            };
+        }
+
         let Some(channel) = ProgressChannel::attach(None).await else {
             // Not an error: a confirmation's durable record is the artifact on
             // disk, which exists. But it is said out loud rather than logged at
@@ -260,10 +347,12 @@ impl ConfirmedArgs {
             // occurrence a line of output instead of a database query.
             println!(
                 "confirmed {} at {} — but nothing was published: no notification queue was \
-                 reachable. One needs a recipient session ({ENV_SUPERVISOR_SESSION_ID}, else \
-                 {ENV_SESSION_ID}, else a session this command registered) AND the daemon \
-                 database holding it ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this machine's); \
-                 the session_progress log line names the one that was missing",
+                 reachable. Either route will do: an append-only endpoint \
+                 ({ENV_SUPERVISOR_NOTIFY_SOCKET}, which is what a sandboxed sub-session gets), \
+                 or a recipient session ({ENV_SUPERVISOR_SESSION_ID}, else {ENV_SESSION_ID}, \
+                 else a session this command registered) AND the daemon database holding it \
+                 ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this machine's); the session_progress \
+                 log line names the one that was missing",
                 confirmation.artifact().correlation_id(),
                 confirmation.found_at().display(),
             );
@@ -271,7 +360,7 @@ impl ConfirmedArgs {
         };
         let event = channel.publish_issue_confirmed(&confirmation).await?;
         println!(
-            "issue.confirmed published to session {} as event {}: {}",
+            "issue.confirmed published to session {} as event {} {DATABASE_ROUTE}: {}",
             channel.recipient_session(),
             event.id,
             event.summary,
@@ -311,19 +400,69 @@ impl WithdrawnArgs {
             )
         })?;
 
+        // The same two routes as `confirmed`, for the same reason: a retraction
+        // that cannot leave a sandbox leaves a finding standing in a
+        // supervisor's queue after it has been closed.
+        if let Some(socket) = crate::supervisor_notify::endpoint_from_env() {
+            use crate::supervisor_notify::{
+                PROTOCOL_VERSION, SupervisorNotifyOp, SupervisorNotifyRequest,
+                SupervisorNotifyResponse, WireArtifact,
+            };
+
+            let request = SupervisorNotifyRequest {
+                protocol: PROTOCOL_VERSION,
+                op: SupervisorNotifyOp::Withdraw,
+                artifact: WireArtifact::of(withdrawal.artifact()),
+                confirming_session: None,
+                repo_root: Some(repo_root.clone()),
+                reports_dir: reports_dir.clone(),
+            };
+            return match crate::supervisor_notify::request(&socket, &request).await? {
+                SupervisorNotifyResponse::Retracted {
+                    recipient_session,
+                    superseded_event_id,
+                    retraction_event_id,
+                } => {
+                    println!(
+                        "retracted event {superseded_event_id} in session {recipient_session} \
+                         as event {retraction_event_id} {ENDPOINT_ROUTE}"
+                    );
+                    Ok(())
+                }
+                SupervisorNotifyResponse::NothingStanding { recipient_session } => {
+                    println!(
+                        "no standing issue.confirmed for {} in session {recipient_session}, so \
+                         nothing was retracted",
+                        artifact.correlation_id(),
+                    );
+                    Ok(())
+                }
+                SupervisorNotifyResponse::Refused { reason } => bail!(
+                    "the supervising session's notification endpoint refused the \
+                     withdrawal: {reason}\nnothing was retracted"
+                ),
+                unexpected => bail!(
+                    "the supervising session's notification endpoint answered a withdrawal \
+                     with {unexpected:?}, which is not an answer to one; nothing was retracted"
+                ),
+            };
+        }
+
         let Some(channel) = ProgressChannel::attach(None).await else {
             println!(
                 "nothing to withdraw: no notification queue was reachable, so none holds the \
-                 confirmation. One needs a recipient session ({ENV_SUPERVISOR_SESSION_ID}, \
-                 else {ENV_SESSION_ID}, else a session this command registered) AND the \
-                 daemon database holding it ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this \
-                 machine's); the session_progress log line names the one that was missing"
+                 confirmation. Either route will do: an append-only endpoint \
+                 ({ENV_SUPERVISOR_NOTIFY_SOCKET}, which is what a sandboxed sub-session gets), \
+                 or a recipient session ({ENV_SUPERVISOR_SESSION_ID}, else {ENV_SESSION_ID}, \
+                 else a session this command registered) AND the daemon database holding it \
+                 ({ENV_SUPERVISOR_DAEMON_DB_PATH}, else this machine's); the session_progress \
+                 log line names the one that was missing"
             );
             return Ok(());
         };
         match channel.withdraw_issue_confirmed(&withdrawal).await? {
             Some(retraction) => println!(
-                "retracted event {} in session {} as event {}",
+                "retracted event {} in session {} as event {} {DATABASE_ROUTE}",
                 retraction.superseded.id,
                 channel.recipient_session(),
                 retraction.retraction.id,

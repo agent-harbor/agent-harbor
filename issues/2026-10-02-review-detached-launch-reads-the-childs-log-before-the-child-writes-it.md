@@ -241,6 +241,43 @@ rather than for `DETACHED_CHILD_GRACE` to pass. That is a product change with
 its own trade-off (a child that never signals must not hang the launcher), and
 it is out of scope for a test-determinism fix.
 
+### The rate is a property of the host, not only of the tree
+
+Measured 2026-10-04, during M6's third-deliverable fix, on a host that had been
+running builds and sandboxed end-to-end suites continuously for some hours.
+Eight isolated runs each, same command as under "Observed", same assertion
+failing every time (now `review_detached_launch.rs:465`, the file having grown),
+and the captured log holding only the `session_progress` debug lines exactly as
+recorded above:
+
+| tree                                                         | runs | failures |
+| ------------------------------------------------------------ | ---: | -------: |
+| M6's third-deliverable working tree                          |    8 |        4 |
+| the same tree with `ProgressChannel::attach` put back inline |    8 |        8 |
+
+Re-measured the same day by that fix's own verification pass, same two arms,
+same command, on the same host under a different load:
+
+| tree                                                         | runs | failures |
+| ------------------------------------------------------------ | ---: | -------: |
+| M6's third-deliverable working tree                          |    8 |        2 |
+| the same tree with `ProgressChannel::attach` put back inline |    8 |        5 |
+
+The second row of each pair is the control: the only thing that fix touches on
+this code path is splitting `attach`'s body into `ProgressChannel::open`, and
+restoring the original inline body made the case fail **more**, not less, in
+both passes. So the elevated rate is the host's and not the change's.
+
+Note that the two passes agree on the **direction** and not on the **rate** —
+4/8 against 8/8, then 2/8 against 5/8. Neither number is a property of the
+defect, which is what one would expect of a race whose window is "has the
+detached child written its first log line yet": the figure tracks how busy the
+machine is and nothing else. The useful conclusion is the ordering, and the
+useful correction to the filed "about once in ten" is that it is an idle-host
+number — under load this case runs between a quarter and a coin flip, which
+makes it the most expensive flake in the suite to work around and raises the
+value of the fix sketched above.
+
 ## Related
 
 - `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` — the
@@ -251,4 +288,6 @@ it is out of scope for a test-determinism fix.
 - `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M3, during
   which this was handed over as a known pre-existing flake and deliberately not
   fixed. M3's verification pass is where the failure above was reproduced and
-  where the with/without measurement in "Observed" was taken.
+  where the with/without measurement in "Observed" was taken; M6's third
+  deliverable and its verification pass are where the two host-load
+  measurements above were taken, again deliberately not fixed.

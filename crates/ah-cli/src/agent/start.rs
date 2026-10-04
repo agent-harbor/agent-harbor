@@ -1916,6 +1916,17 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     "AH_SERVER_PORT",
     "AH_SOCKET_DIR",
     "AH_SESSION_ID",
+    // A supervisor notification endpoint belongs to the launch that bound it
+    // and to the sub-session it was scoped to. An inherited one belongs to
+    // somebody else, and `ah agent issue` prefers an endpoint over the
+    // database route without falling back — so a stale name does not merely go
+    // unused, it makes a nested launch's confirmation be *refused* by an
+    // endpoint scoped to its parent. The Linux sandbox arm re-adds the
+    // endpoint it bound after the allowlist, exactly as it re-adds
+    // `AH_SESSION_ID`; every other arm `exec`s or spawns the agent with this
+    // process's own environment, which is why the name has to be scrubbed
+    // here rather than only there.
+    crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
     // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
@@ -5457,6 +5468,37 @@ impl AgentStartArgs {
                     extended_mount_rw.push(out_dir);
                 }
 
+                // M6: the append-only channel a sandboxed sub-session reaches
+                // its supervisor through.
+                //
+                // `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`
+                // reach a child that inherits an environment and **not** one
+                // this function launches, because
+                // `build_sandbox_process_environment` admits only
+                // `SANDBOX_RUNTIME_PARENT_ENV_VARS`. Widening that list would
+                // hand an untrusted process the supervisor's whole ledger by
+                // name, and in `--mode static` the write to it is
+                // default-denied anyway. So this process — which is outside the
+                // sandbox, still holds the supervisor's coordinates, and lives
+                // exactly as long as the launch — binds an endpoint that can do
+                // one thing, and the socket's private directory is bind-mounted
+                // in the way the task-manager socket's is just above.
+                //
+                // The pair is read from this process's environment rather than
+                // threaded from `run()`'s start because neither name is in
+                // `INTERNAL_ENV_VARS`, which
+                // `the_supervisor_channel_survives_the_internal_env_scrub`
+                // pins.
+                let supervisor_notify_endpoint = self.bind_supervisor_notify_endpoint(&config);
+                if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    tracing::info!(
+                        socket_dir = %endpoint.socket_dir().display(),
+                        "Linux sandbox: adding the supervisor notification endpoint's directory \
+                         to bind mounts"
+                    );
+                    extended_mount_rw.push(endpoint.socket_dir().to_path_buf());
+                }
+
                 let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
                 let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
                     if allow_vms {
@@ -5546,6 +5588,25 @@ impl AgentStartArgs {
                 if let Some(ref session_id) = self.session_id {
                     env_vars.retain(|(key, _)| key != "AH_SESSION_ID");
                     env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
+                }
+                // The endpoint bound for *this* launch, re-added after the
+                // allowlist for the same reason `AH_SESSION_ID` is: a value
+                // inherited from an enclosing launch would name a socket scoped
+                // to a different sub-session, so the allowlist dropping it and
+                // this line replacing it is the behaviour that is wanted.
+                // Without this line the sandboxed agent has no route to its
+                // supervisor at all, because the supervisor pair is dropped too
+                // — which is the defect
+                // `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+                // recorded.
+                env_vars.retain(|(key, _)| {
+                    key != crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET
+                });
+                if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    env_vars.push((
+                        crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET.to_string(),
+                        endpoint.socket_path().to_string_lossy().into_owned(),
+                    ));
                 }
 
                 let allow_network = extras_effective_allow_network;
@@ -9183,6 +9244,77 @@ impl AgentStartArgs {
                 )
             })
             .unwrap_or(false)
+    }
+
+    /// Bind the append-only endpoint this launch's sandboxed agent reaches its
+    /// supervisor through, when there is a supervisor to reach.
+    ///
+    /// `None` is the ordinary answer, not a failure: nothing launched this
+    /// process inside a supervised session, so there is no queue to publish to
+    /// and no endpoint to bind. The two *loud* `None`s are an endpoint that
+    /// could not be bound and a supervised launch with no session id of its
+    /// own, because in both a confirmation will go unreported and the operator
+    /// has to be able to see why. A failure here never fails the launch: the
+    /// agent's work is not the notification.
+    #[cfg(target_os = "linux")]
+    fn bind_supervisor_notify_endpoint(
+        &self,
+        config: &AgentLaunchConfig,
+    ) -> Option<crate::supervisor_notify::SupervisorNotifyEndpoint> {
+        use crate::supervisor_notify::{SupervisorNotifyEndpoint, SupervisorNotifyScope};
+
+        let supervisor = crate::session_progress::supervisor_channel_from_env()?;
+        let database = match supervisor.database {
+            Some(database) => database,
+            None => match ah_local_db::Database::default_daemon_path() {
+                Ok(database) => database,
+                Err(error) => {
+                    tracing::warn!(
+                        "a supervising session was named but its daemon database could not be \
+                         resolved, so a confirmation from this sub-session will not reach it: \
+                         {error:#}"
+                    );
+                    return None;
+                }
+            },
+        };
+        // The confirming session is the substrate's, never the peer's: the
+        // endpoint attributes every confirmation to the session this launch
+        // recorded, so an agent cannot report a finding on another session's
+        // behalf. Without one there is nothing to attribute to, and composing
+        // an event pointing at an empty session is what
+        // `verify_confirmation`'s blank-session gate already refuses.
+        let Some(confirming_session) =
+            self.session_id.as_deref().map(str::trim).filter(|value| !value.is_empty())
+        else {
+            tracing::warn!(
+                supervising_session = %supervisor.session_id,
+                "this launch is supervised but has no session id of its own, so a confirmation \
+                 from it could not be attributed and no notification endpoint was bound"
+            );
+            return None;
+        };
+        let scope = SupervisorNotifyScope {
+            recipient_session: supervisor.session_id,
+            database,
+            org_id: std::env::var(crate::session_progress::ENV_TENANT_ID)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string()),
+            confirming_session: confirming_session.to_string(),
+            workspace_root: crate::supervisor_notify::workspace_root_for(&config.working_dir),
+        };
+        match SupervisorNotifyEndpoint::bind(scope) {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                tracing::warn!(
+                    "could not bind the supervisor notification endpoint, so a confirmation \
+                     from this sub-session will not reach its supervisor: {error:#}"
+                );
+                None
+            }
+        }
     }
 
     async fn prune_agent_home_session_artifacts_after_supervised_run(
@@ -13975,6 +14107,90 @@ mod tests {
             total_bytes < 16 * 1024,
             "bulk parent state must not dominate the child environment; bytes={total_bytes}; log={}",
             log_path.display()
+        );
+    }
+
+    /// The sandbox hands an untrusted agent a capability, not the supervisor's
+    /// ledger — and the substrate's own carrier of that ledger survives the
+    /// internal scrub so an endpoint can be built out of it.
+    ///
+    /// Three claims the M6 socket design rests on, each of which was a measured
+    /// surprise rather than a guess:
+    ///
+    ///   1. `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` are
+    ///      dropped by the allowlist. That is the defect
+    ///      `issues/2026-10-04-...-sandbox-env-allowlist.md` recorded, and it is
+    ///      asserted as *intended* here: the fix narrowed the capability instead
+    ///      of widening this list, so a later widening should fail this cell and
+    ///      be argued rather than slipped in.
+    ///   2. `AH_SUPERVISOR_NOTIFY_SOCKET` is dropped too. An inherited value
+    ///      names an endpoint scoped to a different sub-session, so the Linux
+    ///      arm re-adds the one it bound and nothing else may arrive.
+    ///   3. the pair is **not** in `INTERNAL_ENV_VARS`, which is how
+    ///      `bind_supervisor_notify_endpoint` can read the supervisor's
+    ///      coordinates out of its own environment at the point the sandbox is
+    ///      built. Adding either name there would silently unbind every
+    ///      endpoint.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag security
+    /// @tag unit
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
+        let parent = vec![
+            (
+                crate::session_progress::ENV_SUPERVISOR_SESSION_ID.to_string(),
+                "ses_super".to_string(),
+            ),
+            (
+                crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH.to_string(),
+                "/home/supervisor/.ah/daemon.sqlite".to_string(),
+            ),
+            (
+                crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET.to_string(),
+                "/run/user/1000/ah/sup-stale/events.sock".to_string(),
+            ),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+        ];
+        let environment = build_sandbox_process_environment(parent, std::iter::empty());
+        let as_map: BTreeMap<_, _> = environment.into_iter().collect();
+        for dropped in [
+            crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
+            crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
+        ] {
+            assert!(
+                !as_map.contains_key(dropped),
+                "{dropped} must not reach a sandboxed agent by inheritance: the supervisor's \
+                 ledger is not a capability, and a stale endpoint is somebody else's",
+            );
+        }
+
+        for carried in [
+            crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
+        ] {
+            assert!(
+                !INTERNAL_ENV_VARS.contains(&carried),
+                "{carried} is how `ah agent start` learns which supervisor to bind an endpoint \
+                 for; scrubbing it would unbind every endpoint without failing anything else",
+            );
+        }
+
+        // And the endpoint's own name **is** scrubbed, which the allowlist
+        // cannot do for the arms that have no allowlist. Every non-Linux arm,
+        // and every Linux arm that is not the local sandbox, hands the agent
+        // this process's own environment — so without this an endpoint bound
+        // for an enclosing launch reaches a nested one, where `ah agent issue`
+        // prefers it and the endpoint refuses the confirmation for naming a
+        // session it is not scoped to. That is a loud failure in a
+        // configuration where the database route would have worked.
+        assert!(
+            INTERNAL_ENV_VARS.contains(&crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET),
+            "an inherited endpoint is somebody else's capability and must not survive into a \
+             launch that did not bind one of its own",
         );
     }
 

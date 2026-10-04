@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the leg that keeps the deliverable open: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrives and nothing is published -- measured as an A/B on one fixture, filed as `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`, and not fixable by widening that allowlist alone because static mode default-denies the write. The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 remains the current milestone until a sandboxed sub-session can reach its supervisor too.
-  :last_updated: 2026-10-03
-  :current_milestone: M6
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), and a confirmed defect now reaches the agent that launched the sub-session which found it, outside a sandbox (M6, third deliverable still open).
+  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the last leg, and it is now closed too: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrived and nothing was published -- measured as an A/B on one fixture and filed. The fix is a **socket rather than a path**: `ah agent start`, which built the sandbox, is outside it, still holds the supervisor's coordinates and lives exactly as long as the launch, so it binds an append-only endpoint (`AH_SUPERVISOR_NOTIFY_SOCKET`), bind-mounts the socket's private directory the way the task-manager socket's already is, and re-adds the variable after the allowlist the way `AH_SESSION_ID` already is. The allowlist is deliberately **unchanged**, and a unit cell now asserts it still drops the pair, because a database path is a read-write handle to the supervisor's entire ledger where the channel needs "append one event" -- and in static mode that write is default-denied anyway. The endpoint fixes its recipient, database, organization, confirming session and workspace at bind time, admits no request field that could change any of them, and runs `verify_confirmation` on the substrate's own side of the boundary, so a request is a claim and never an event. A sibling endpoint rather than a verb on `AH_NOTIFICATION_SOCKET` for a measured reason: that socket's *name* is on the allowlist but the recorder allocates it under the OS temp directory and the sandbox mounts a private `/tmp`, so from inside a default launch the name arrives and the socket is not there — re-measured (the private `/tmp` holds the sandbox's own two DNS stubs and nothing else, and nothing bind-mounts the socket's directory), and filed as a defect in that socket rather than left as a fact about this one. `AH_SUPERVISOR_DAEMON_DB_PATH` is narrowed rather than retired -- the endpoint is built out of it, so it stays the carrier inside the substrate's own launch chain, and an untrusted agent sees it only under `--no-sandbox`, where the process that would host an endpoint `exec`s the agent and cannot outlive it. The notification suite is a two-by-two over the two axes that break different things (launch shape, sandbox posture) plus a retraction cell, mutation-measured: dropping the endpoint from the sandbox environment, never binding one, or making `ah agent issue confirmed` ignore it kills both sandboxed publish cells and nothing else; dropping `ah review`'s export kills both reviewer cells and nothing else. The sandbox is asserted to have really engaged rather than assumed — measured from inside the agent: four namespaces different from the host's, `/` a fresh tmpfs, `/tmp` private with four entries against the host's 5267, `/etc/shadow` unreadable, and the endpoint's socket directory its own bind mount in `mountinfo` — because a cell named "sandboxed" that degraded to a pass-through would prove the opposite of what it claims, and there is no fallback to degrade to. That fix's own verification pass then found three things it had claimed rather than measured, and they are the honest residue of this deliverable. **Seven sites were unpinned, not one**: `ah agent issue withdrawn`'s route, the `reports_dir` half of the containment rule, the protocol check, the size bound, the one-request-per-connection rule and `workspace_root_for`'s repository walk all killed nothing — the first because `ah agent issue` has two commands choosing their route separately, the second because `reports_dir` *is* a reviewer report's whole address, so the rule held on one field and left the host-wide probe on the other. Six now have cells, each verified to fail with its site mutated back, and only the bind mount remains unpinned. **The endpoint had a liveness defect no mutation would find**: a peer that connected and sent nothing was inside every size bound there is, and the accept loop read it inline, so one connection wedged the channel for the rest of the launch while `ah agent issue` blocked forever rather than failing — each connection is now read on its own task under a deadline, with the answers still serialized. And **the narrowing of `AH_SUPERVISOR_DAEMON_DB_PATH` was stated two ways that do not hold**: the boundary is the Linux local sandbox's rather than a flag's (several Linux no-sandbox shapes do outlive the agent, and macOS and Windows hand the pair to a *sandboxed* agent because neither arm filters the environment and neither binds an endpoint — filed), and "the two routes are never both live" needed a fix rather than a claim, because a nested unsandboxed launch inherited its parent's endpoint and had its confirmation refused; the endpoint's name is now scrubbed by `INTERNAL_ENV_VARS` on every arm. The general rule the two un-tickings earned: **if a flag changes which code path runs, the default value of that flag needs a cell of its own** — and the rule this pass earned: **a mutation table measures the rows it lists and says nothing about the rows nobody wrote down.** The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 is complete. M7 is next in sequence, while M8 and M9 remain the highest-value entry points for an agent caller.
+  :last_updated: 2026-10-04
+  :current_milestone: M7
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), and a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6, complete).
   :END:
 
 * Introduction
@@ -306,22 +306,27 @@
     has to know.
 
     **A third displacing component, found by the fix's own verification pass and
-    still unanswered.** The Linux local sandbox builds the untrusted agent's
+    since closed.** The Linux local sandbox builds the untrusted agent's
     environment from a **closed allowlist**
     (=agent::start::SANDBOX_RUNTIME_PARENT_ENV_VARS=) that neither new variable
     is on, and =ah claude=, =ah codex= and =ah review= all sandbox by default —
-    so in the default configuration the pair never reaches the child and nothing
-    is published. Filed as
-    =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=,
-    and it is what keeps the third deliverable un-ticked.
+    so in the default configuration the pair never reached the child and nothing
+    was published. Filed as
+    =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=
+    and closed by giving a sandboxed sub-session an **append-only endpoint**
+    instead of a path; the allowlist is unchanged, and a unit cell now asserts
+    that it still drops the pair.
 
-    **What this cost, as a general lesson:** an end-to-end cell that supplies
-    the very coordinate production has to produce proves the mechanism and not
-    the wiring. The original cell exported =AH_SESSION_ID= for the publishing
-    command itself and stayed green for the whole life of the defect. The two
-    cells that replaced it have the same shape one level down: both pass
-    =--no-sandbox=, so both prove the wiring in a configuration that is not the
-    default one.
+    **What this cost, as a general lesson, and it cost it twice:** an end-to-end
+    cell that supplies the very coordinate production has to produce proves the
+    mechanism and not the wiring; and a cell that is end-to-end through the
+    production chain is still only end-to-end through the *configuration it
+    chose*. The original cell exported =AH_SESSION_ID= for the publishing
+    command itself and stayed green for the whole life of the first defect. The
+    two cells that replaced it passed =--no-sandbox= and stayed green for the
+    whole life of the second. The suite is now a two-by-two over both axes, and
+    the general rule it earned is: **if a flag changes which code path runs, the
+    default value of that flag needs a cell of its own.**
   - *=ah agent issue confirmed= inherits the producer/consumer asymmetry.*
     =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md=
     stays open and M6 adds a third producer behind the same rule: =attach=
@@ -350,15 +355,17 @@
     the agent binary is stood in for; the launcher, the recorder, the home
     isolation, the private recording daemon, the report gate, the session
     registration and the reader are real.
-    =crates/ah-cli/tests/launched_sub_session_notifications.rs= holds both cells.
-    What remains unpinned is named in M6's deliverable: the *forwarding* branch
-    of the exporter (a launch inside an already-supervised sub-session) has a
-    unit cell only, because a reviewer process's own environment still carries
-    the pair from the coordinator, so the recorded child inherits it even when
-    the launcher drops it. And both cells pass =--no-sandbox=, which is how the
-    sandbox's environment allowlist stayed invisible to them: a cell that is
-    end-to-end through the production chain is still only end-to-end through the
-    configuration it chose, and =--no-sandbox= is not the default one.
+    =crates/ah-cli/tests/launched_sub_session_notifications.rs= holds all four
+    cells — direct launcher and reviewer, each sandboxed and not — and a
+    complete sandboxed fan-out costs about two seconds more than an unsandboxed
+    one. What remains unpinned is named in M6's deliverable: the *forwarding*
+    branch of the exporter (a launch inside an already-supervised sub-session)
+    has a unit cell only, because a reviewer process's own environment still
+    carries the pair from the coordinator, so the recorded child inherits it even
+    when the launcher drops it. The other unpinned site is the socket
+    directory's bind mount, which fails nothing in the dynamic sandbox posture
+    and cannot be exercised in the static one because =crate::sandbox= does not
+    construct it.
 
 * Milestones
 
@@ -1272,7 +1279,7 @@
 
 ** M6: A confirmed issue reaches the supervising agent
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :complexity: medium
    :END:
 
@@ -1317,7 +1324,7 @@
       =Recording-Issues.md= asks for is deliberately **not** enforced: that is a
       filing convention rather than a safety property, and refusing a
       non-conforming name would drop a real confirmation for nothing
-    - [ ] A sub-session can cause one, by the command the spec's =follow_up= names,
+    - [X] A sub-session can cause one, by the command the spec's =follow_up= names,
       so an agent that has just confirmed something can say so without waiting to
       finish: =ah agent issue confirmed= pushes, =ah agent issue show= reads and is
       what the event names in =follow_up=, and =ah agent issue withdrawn= retracts.
@@ -1421,16 +1428,170 @@
       the fix's own "no notification queue was reachable" line while the
       supervisor's =agent_session_events= stays empty. Filed as
       =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=.
-      Both e2e cells here pass =--no-sandbox=, which is why they do not see it,
-      and the fix for it is a design choice rather than a line: allowlisting the
-      pair is enough in the **dynamic** posture (which
-      =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4.1 specifies as
-      keeping the host view writable, so naming the database adds no access —
-      measured by writing to it from inside the sandbox), but not in **static**
-      mode, where the write is default-denied; a socket, the way
-      =AH_NOTIFICATION_SOCKET= and =AH_TASK_MANAGER_SOCKET= already cross that
-      boundary, would also narrow the capability from "read/write the
-      supervisor's ledger" to "append one event"
+      Both e2e cells there passed =--no-sandbox=, which is why they did not see
+      it.
+
+      **Closed by the socket, and the allowlist is deliberately unchanged.** A
+      sandboxed sub-session is given an **append-only endpoint** —
+      =AH_SUPERVISOR_NOTIFY_SOCKET=, bound by =ah agent start= (the process that
+      *built* the sandbox, which is outside it, still holds the supervisor's
+      coordinates and lives exactly as long as the launch) and served by
+      =crate::supervisor_notify=. The socket's private directory is bind-mounted
+      in the way the task-manager socket's already is, and the variable is
+      re-added after the allowlist the way =AH_SESSION_ID= already is. Widening
+      =SANDBOX_RUNTIME_PARENT_ENV_VARS= was the smaller change and the wrong
+      one: a database path is a read-write handle to the supervisor's *entire*
+      ledger where the channel needs "append one event", and in static mode the
+      write is default-denied anyway. A unit cell now asserts the pair is
+      **still** dropped, so a later widening has to be argued rather than
+      slipped in.
+
+      **A sibling endpoint rather than a verb on =AH_NOTIFICATION_SOCKET=, for
+      three measured reasons.** First, that socket does not in fact survive the
+      sandbox: its *name* is on the allowlist, but the recorder allocates it
+      under the OS temp directory and the sandbox mounts a private =/tmp=, so
+      measured from inside a default =ah claude= launch the name arrives and the
+      socket is not there. Re-measured by the verification pass, which also
+      sharpened it: the private =/tmp= is a fresh =tmpfs= holding the sandbox's
+      own two DNS stub files, and **nothing bind-mounts that socket's
+      directory** either, so the name could not be usable however empty =/tmp=
+      happened to be. Filed as
+      =issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.md=,
+      because it is a defect in that socket rather than only a reason for this
+      one. Second, its
+      lifecycle is transparent request capture's rather than a session's.
+      Third, its reader is the recorder, which has no supervisor channel and no
+      notification store. So an endpoint that works had to be allocated in the
+      socket directory and bind-mounted regardless, which is a new endpoint's
+      work either way.
+
+      **The capability, not the path.** Everything the channel decides is fixed
+      when the endpoint is bound and cannot be named in a request: the
+      recipient, the database, the organization, the confirming session, and
+      the workspace the artifact is looked for in (a request may narrow it to a
+      descendant and no further). The wire request has =deny_unknown_fields=,
+      which is load-bearing rather than tidy. And **the admission gate stays on
+      the substrate's side**: =verify_confirmation= runs in the endpoint, against
+      a filesystem the requester does not choose, so a request is a claim and
+      only the host's own verification makes it an event — a pointer-shaped
+      event whose pointer the substrate never checked would be worth no more
+      than prose.
+
+      =AH_SUPERVISOR_DAEMON_DB_PATH= is **narrowed rather than retired**,
+      because the endpoint is built out of it: it stays the carrier inside the
+      substrate's own launch chain and the allowlist keeps it from the agent.
+
+      **The verification pass had to re-state that narrowing twice, because as
+      written it was wrong in both directions.** It said the agent sees the path
+      "in exactly one configuration, =--no-sandbox=, where =ah agent start=
+      =exec=s the agent and so no process survives to host an endpoint". The
+      boundary is the **Linux local sandbox's**, not a flag's, and neither half
+      of the reason held:
+
+      - *the host-survival reason is false even on Linux.* =--with-desktop=,
+        transparent request capture's wrapper, =cursor-cli='s piped exec,
+        Codex's supervised exec and the ACP direct-socket path all spawn and
+        wait, so =ah agent start= outlives the agent in each. The honest
+        statement is that the agent *there* is unsandboxed and could open the
+        database by name regardless, so the inheritance widens nothing — not
+        that there is nobody to host an endpoint. Binding one on those paths
+        would be an improvement, and is not a correction.
+      - *the exposure is wider than one flag.* On **macOS and Windows** the
+        agent inherits the pair **while sandboxed**: neither arm filters the
+        child's environment (macOS =execv=s with this process's =environ=,
+        Windows hands the job object =std::env::vars()=) and
+        =bind_supervisor_notify_endpoint= is =#[cfg(target_os = "linux")]=, so
+        there is no capability to hand over instead. The channel still *works*
+        there — which is why the functional cells pass — but a sandboxed agent
+        on those platforms holds exactly the handle this deliverable refuses to
+        give one. Filed as
+        =issues/2026-10-04-a-sandboxed-agent-outside-linux-is-handed-the-supervisors-ledger.md=
+        rather than described as intended, and the Linux unit cell that pins the
+        three allowlist facts is itself Linux-only, so none of them is asserted
+        for the other two arms.
+
+      **"The two routes are never both live for one producer" was a claim and
+      is now a fix.** A sandboxed agent holds =AH_SUPERVISOR_NOTIFY_SOCKET= and
+      =AH_SESSION_ID=; if it launches =ah claude --no-sandbox=,
+      =supervisor_channel_env_for_children= synthesizes the pair from that
+      session id while nothing scrubbed the inherited socket name — the sandbox
+      arm's own =retain= covers only the environment it builds. Because
+      =ah agent issue= prefers an endpoint and never falls back from one, the
+      grandchild then sends its confirmation to an endpoint scoped to its
+      *parent*, which **refuses** it for naming a session it is not scoped to:
+      a loud failure in a configuration where the database route would have
+      worked. =ENV_SUPERVISOR_NOTIFY_SOCKET= is therefore now a member of
+      =INTERNAL_ENV_VARS=, so every arm scrubs an inherited endpoint and only
+      the arm that bound one re-adds it. =ah agent issue= names the route that
+      served each event in its own output.
+
+      **The suite is a two-by-two plus a retraction** — direct launcher and
+      reviewer, each sandboxed and not — because the two axes break different
+      things. The sandbox posture decides whether a path can travel at all; the
+      launch shape decides which component displaced the child's inheritance.
+      Measured, one production site at a time: dropping the endpoint from the
+      sandbox environment, never binding one, or making =ah agent issue
+      confirmed= ignore it kills **both sandboxed publish cells and nothing
+      else**; dropping =ah review='s export kills **both reviewer cells and
+      nothing else**.
+
+      **The sandbox is asserted to have actually engaged**, because a cell named
+      "sandboxed" that silently degraded to a pass-through would prove the
+      opposite of what it claims. Measured from inside the agent's own process
+      in both sandboxed cells: a mount, user, net and PID namespace all
+      different from the host's; =/= a fresh =tmpfs=; =/tmp= a private =tmpfs=
+      holding four entries against the host's 5267; =/etc/shadow= unreadable;
+      and the endpoint's socket directory present in =/proc/self/mountinfo= as
+      its own bind mount with =test -S= answering yes. The unsandboxed cells
+      show the host's namespaces on every line, which is the control. There is
+      also no fallback to degrade *to*: the Linux arm returns
+      =sandbox.exec_process()='s result, so a sandbox that could not be built
+      fails the launch and the cell's own =status.success()= assertion.
+
+      One site is **unpinned and said so rather than claimed**: removing the
+      bind mount of the socket's directory fails nothing, because
+      =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.4.1's dynamic posture
+      keeps the host view writable — the same =mountinfo= dump shows
+      =/run/user/1000= mounted whole — and the socket is reachable without it.
+      It is kept because it is what makes the endpoint reachable when the static
+      posture becomes reachable: =create_sandbox_from_args_with_cgroup_root=
+      hard-codes =static_mode: false= and =AgentStartArgs= has no mode selector,
+      so no launch that binds an endpoint can be static today, while
+      =ah agent sandbox --mode static= and the REST =local-sandbox= substrate
+      both reach static mode by other routes.
+
+      **Seven sites were unpinned rather than one, and six of them are now
+      pinned.** The claim above was measured honestly for the rows it listed and
+      the rows it did not list were not looked for, which is the failure mode
+      this campaign keeps shipping. The verification pass mutated six further
+      production sites and each killed nothing: =ah agent issue *withdrawn*=
+      preferring the endpoint, the =reports_dir= half of the containment rule,
+      the protocol-version check, the request size bound, the one-request-per-
+      connection rule, and =workspace_root_for='s walk to the enclosing
+      repository. Two of those are load-bearing rather than defensive. The
+      **retraction route** is the whole of this deliverable's second verb in the
+      configuration it ships in, and its failure is the worse half of the pair:
+      a confirmation that does not arrive costs a supervisor a defect it never
+      heard of, while a retraction that does not arrive costs it a turn spent on
+      a defect that is no longer there, which it cannot poll to discover. And
+      =reports_dir= **is** the existence check's whole address for a reviewer's
+      =blocking_issue=, since =artifact_path= resolves a report under it alone —
+      so the rule holding on =repo_root= and not on =reports_dir= left exactly
+      the host-wide filesystem probe the rule exists to prevent, with the
+      report's own JSON as a three-way oracle. Each of the six now has a cell,
+      and each cell is verified to fail with its site mutated back.
+
+      **One defect in the endpoint itself, found by a peer willing to misbehave
+      rather than by a mutation.** A peer that connected and sent *nothing* was
+      inside every size bound there is, and the accept loop read it inline, so
+      one such connection wedged the endpoint for the rest of the launch — and
+      because =ah agent issue= never falls back from a bound endpoint, every
+      later confirmation blocked forever rather than failing. "It would only be
+      denying itself" is an assumption about the peer and not a bound, and the
+      peer here is the untrusted agent. Each connection is now read on a task of
+      its own under a deadline, while the *answers* stay serialized so the
+      coalescing a re-confirmation relies on is still decided by the store
+      rather than by a race between two handlers
     - [X] =:executive_summary:= changes in =milestones/*.org= are surfaced the same
       way, since that is the other place a confirmed finding is already written down:
       a milestones file carrying a non-empty =:executive_summary:= is a third
@@ -1617,6 +1778,120 @@
     **untested** — with =attach= reading the variable directly, all fifteen cells
     of the two notification binaries and the five named unit cells stayed green —
     so it now has a cell of its own.
+
+    Added by the fix for the sandbox leg. The entries above all run with
+    =--no-sandbox=, which is not the default, so the layer that was missing is
+    one that runs **sandboxed** — and nothing below end-to-end can supply it,
+    because what is under test is an environment a sandbox builds and a socket a
+    bind mount makes reachable.
+
+    - test_name: a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_endpoint
+      description: A default (sandboxed) `ah claude` launch's sub-session confirms an issue and the line arrives in the supervisor's own monitor stream, with the agent's environment dump asserted first to carry NEITHER supervisor variable nor AH_HOME nor AH_DAEMON_DB_PATH -- so the event cannot have travelled by any path in the agent's environment, because there was none. Differs from its unsandboxed sibling by exactly one absent argument. Fails if the endpoint is not bound, not named in the sandbox environment, or not preferred by `ah agent issue`
+      status: passing
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_endpoint
+      description: The same, out of a real `ah review changes` fan-out, which is where the defect was filed because every reviewer is sandboxed by default. Composes three things the direct launch does not have at once: the coordinator's export, AH_DAEMON_DB_PATH already repointed at the run's private daemon.sqlite, and the endpoint bound out of what survived both -- and asserts both directions, one confirmation in the supervisor's stream and NONE in the run's own ledger
+      status: passing
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: a_sandboxed_sub_session_retracts_through_the_append_only_endpoint
+      description: A default (sandboxed) launch's sub-session confirms an issue, closes it by deleting its file, and the retraction reaches the supervisor's own monitor stream superseding the confirmation -- with the confirmation still in the stream, because a reader already past it would otherwise never be told. Added by the verification pass: `ah agent issue` has two commands and each chooses its route separately, and with the WITHDRAWAL arm's endpoint preference removed every other cell in both suites stayed green. Fails if a sandboxed sub-session cannot retract, which leaves a closed finding standing in the one reader's queue that cannot poll
+      status: passing
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: an_endpoint_publishes_only_what_the_substrate_can_see_in_the_launchs_own_workspace
+      description: The endpoint's own gate, driven by a peer willing to exceed the capability -- which the e2e cells cannot be, because there the peer is the honest production command. An artifact in the launch's workspace publishes; the same name with nothing on disk is refused; the same name PLANTED outside the workspace and pointed at by the request's own repo_root is refused although a file is there to be found. Each refusal asserts the queue is unchanged, because "it was refused" and "nothing was appended" are different claims
+      status: passing
+      file: crates/ah-cli/tests/supervisor_notify_endpoint.rs
+
+    - test_name: an_endpoint_cannot_be_made_to_report_for_another_session
+      description: A request naming another session as the confirming one is refused, naming both sessions, and appends nothing; naming its own is served, because that is what `--session` resolves to. Fails if a sub-session can make a sibling look like the source of a finding it never made
+      status: passing
+      file: crates/ah-cli/tests/supervisor_notify_endpoint.rs
+
+    - test_name: an_endpoint_retracts_only_once_the_artifact_is_gone
+      description: A withdrawal is refused while the artifact is still recorded and retracts once the file is deleted, leaving the standing entry plus its retraction. Fails if a sandboxed sub-session can retract a live finding, and equally if it cannot retract at all -- which would leave every closed finding standing in a supervisor's queue for the whole sandboxed class
+      status: passing
+      file: crates/ah-cli/tests/supervisor_notify_endpoint.rs
+
+    - test_name: an_endpoint_reads_reviewer_reports_only_inside_the_launchs_own_workspace
+      description: The containment rule on reports_dir, which is the OTHER field that steers where the substrate looks -- and for a reviewer's blocking_issue it is the existence check's whole address, since artifact_path resolves a report under it alone. A report planted outside the workspace and pointed at by reports_dir is refused; the same report archived inside publishes, so the refusal reads as "not that directory". Added by the verification pass: the rule held on repo_root and nothing measured it here, leaving a host-wide filesystem probe with the report's own JSON as a three-way oracle
+      status: passing
+      file: crates/ah-cli/tests/supervisor_notify_endpoint.rs
+
+    - test_name: an_endpoint_admits_one_bounded_frame_per_connection
+      description: Four frame bounds no honest client can exceed and an untrusted peer can, driven over raw socket bytes rather than through `request`: a wrong protocol version is refused rather than interpreted; a frame past the size bound is refused AS A FRAME, which is the whole arm because a 64 KiB name is a valid name and without the bound the request merely fails one gate later; a second request on one connection is never served and publishes nothing; and a peer that connects and sends nothing does not stop the next one being served. The last was a measured defect -- one silent connection wedged the endpoint for the rest of the launch, and `ah agent issue` never falls back from a bound endpoint, so every later confirmation blocked forever
+      status: passing
+      file: crates/ah-cli/tests/supervisor_notify_endpoint.rs
+
+    - test_name: the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger
+      description: The supervisor pair and a stale endpoint name are all dropped by the sandbox allowlist, asserted as INTENDED rather than as a defect; the pair is not in INTERNAL_ENV_VARS, because that is how `ah agent start` learns which supervisor to bind an endpoint for; and the endpoint's own name IS, because every arm but this one hands the agent this process's environment and an inherited endpoint refuses a nested launch's confirmation rather than merely going unused. Fails if the allowlist is later widened to carry the database path, which is the fix this deliverable deliberately did not take, if the pair is ever scrubbed -- which would unbind every endpoint without failing anything else -- or if the endpoint's name stops being scrubbed, which puts an enclosing launch's capability in a nested launch's hands
+      status: passing
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: the_wire_request_admits_no_field_that_chooses_a_queue
+      description: The documented shape parses and a request carrying recipient_session, database or org_id does not. Fails if the wire grows a field a holder of the endpoint could use to choose its own recipient, database or organization, which is the one thing a capability-shaped channel must not allow
+      status: passing
+      file: crates/ah-cli/src/supervisor_notify.rs
+
+    - test_name: a_wire_artifact_name_is_revalidated_by_the_endpoint
+      description: A path, a `..`, a newline, a hidden name and a wrong extension are all refused by the endpoint's own validation. Fails if the agent-chosen slug -- the one agent-influenced string in a trust: substrate event -- reaches a line because it arrived as a plain string over a socket rather than through the CLI's selector
+      status: passing
+      file: crates/ah-cli/src/supervisor_notify.rs
+
+    - test_name: a_request_may_narrow_the_workspace_and_may_not_leave_it
+      description: The containment rule over the workspace itself, a descendant, a sibling, an absent path and /etc. Fails if a request can point the existence check outside the workspace the launch was given, which would turn an append-only notification channel into a filesystem probe
+      status: passing
+      file: crates/ah-cli/src/supervisor_notify.rs
+
+    - test_name: the_workspace_an_endpoint_is_scoped_to_is_the_enclosing_repository
+      description: workspace_root_for walks to the enclosing repository, resolves a worktree whose `.git` is a file, and falls back to the working directory outside any repository. Added by the verification pass, which found the walk unpinned: `issues/` and `milestones/` are repository-relative, so dropping it would refuse every confirmation from an agent launched with `--cwd <subdirectory>` -- and all five end-to-end cells launch at a repository root, so none of them would notice
+      status: passing
+      file: crates/ah-cli/src/supervisor_notify.rs
+
+    - test_name: a_blank_endpoint_variable_counts_as_absent
+      description: A whitespace-only AH_SUPERVISOR_NOTIFY_SOCKET is absent rather than an empty path. Fails if an exported-but-empty variable makes `ah agent issue` report a connection failure instead of taking the route that is available
+      status: passing
+      file: crates/ah-cli/src/supervisor_notify.rs
+
+    Mutation-measured over the five end-to-end cells, the five endpoint cells
+    and the six unit cells, one production site at a time. The rows below the
+    rule were added by the verification pass, each because the mutation above it
+    in the same group had killed nothing:
+
+    | site set to a no-op                                                   | fails                                             |
+    |-----------------------------------------------------------------------+---------------------------------------------------|
+    | the sandbox arm stops naming the endpoint in =env_vars=                | both sandboxed publish cells, and nothing else    |
+    | =bind_supervisor_notify_endpoint= always answers =None=                | both sandboxed publish cells, and nothing else    |
+    | =ah agent issue confirmed= stops preferring the endpoint               | both sandboxed publish cells, and nothing else    |
+    | =review_recording_daemon_reviewer_env= stops exporting                 | both reviewer cells, and nothing else             |
+    | the endpoint drops the =repo_root= containment rule                    | the workspace endpoint cell                       |
+    | the endpoint drops the confirming-session scope                        | the attribution endpoint cell                     |
+    | the request type drops =deny_unknown_fields=                           | the wire-shape unit cell                          |
+    |-----------------------------------------------------------------------+---------------------------------------------------|
+    | =ah agent issue withdrawn= stops preferring the endpoint               | the sandboxed retraction cell                     |
+    | the endpoint drops the =reports_dir= containment rule                  | the reviewer-report endpoint cell                 |
+    | the endpoint stops checking the protocol version                       | the frame endpoint cell                           |
+    | the endpoint stops bounding the request's size                         | the frame endpoint cell                           |
+    | the endpoint serves every line on a connection rather than one         | the frame endpoint cell                           |
+    | the endpoint reads a peer on its accept loop, with no deadline         | the frame endpoint cell                           |
+    | =ENV_SUPERVISOR_NOTIFY_SOCKET= leaves =INTERNAL_ENV_VARS=              | the sandbox-environment unit cell                 |
+    |-----------------------------------------------------------------------+---------------------------------------------------|
+    | the sandbox arm stops bind-mounting the socket's directory             | **nothing** — see the deliverable                 |
+
+    The last row is recorded as **unpinned rather than proven**, and it is now
+    the only one. In the dynamic posture § 5.4.1 keeps the host view writable —
+    measured from inside the sandbox, =/run/user/1000= is mounted whole, so the
+    socket is reachable without a mount of its own — and the line matters for
+    the static posture, which =crate::sandbox='s
+    =create_sandbox_from_args_with_cgroup_root= hard-codes =static_mode: false=
+    for. Confirmed constructible elsewhere and not here: =ah agent sandbox
+    --mode static= and the REST =local-sandbox= substrate both reach static
+    mode, and =AgentStartArgs= has no mode selector at all, so no launch that
+    binds an endpoint can be static today. Keeping the line is the cheaper side
+    of the trade: the alternative is discovering the gap the day the posture
+    tightens.
 
     - test_name: a_launched_sub_session_reaches_the_supervisor_that_launched_it
       description: A real `ah claude --non-interactive` launch, inside a supervising session, whose stand-in agent runs the real `ah agent issue confirmed` with no --session and no AH_SESSION_ID of the supervisor's; the real `ah agent monitor` then reads the one issue.confirmed off the supervisor's queue. The premise is asserted first, out of the agent's own environment dump -- AH_SESSION_ID is set and is NOT the supervisor's, and AH_HOME and AH_DAEMON_DB_PATH are absent -- so the delivery can only have used coordinates production supplied. Fails if the launcher stops carrying either half of the pair

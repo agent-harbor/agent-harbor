@@ -42,19 +42,35 @@
 //! session registration, the admission allowlist, the queue and the reader are
 //! all real, in real processes, against a real migrated SQLite database.
 //!
-//! ## The two cells, and why one of them is not enough
+//! ## The four cells: two launch shapes times two sandbox postures
 //!
-//! Each kills a different production export site, and neither kills the other's:
+//! The matrix is deliberate, because the two axes break different things and
+//! neither axis alone covers the other.
 //!
-//!   * the direct-launcher cell is the only one that fails if
+//! *The launch shape* decides which component displaces the child's
+//! inheritance:
+//!
+//!   * the direct-launcher cells are the only ones that fail if
 //!     `recording_infrastructure_env_vars_for_session` stops carrying the pair,
 //!     because in a review the coordinator has already exported it and the
 //!     agent would inherit it anyway;
-//!   * the reviewer cell is the only one that fails if `review.rs`'s reviewer
+//!   * the reviewer cells are the only ones that fail if `review.rs`'s reviewer
 //!     environment stops carrying it, because the launcher inside the reviewer
 //!     would then re-derive the database from an `AH_DAEMON_DB_PATH` that has
 //!     already been repointed at the run's own file — the right session, named
 //!     in a ledger no supervisor monitor has open, which is the same silence.
+//!
+//! *The sandbox posture* decides whether a path can be carried at all. The
+//! `--no-sandbox` cells travel by the pair; the sandboxed cells cannot, because
+//! the local sandbox's closed environment allowlist drops both names, and they
+//! travel by the append-only endpoint `ah agent start` binds instead
+//! (`crate::supervisor_notify`). Only the sandboxed cells fail if that endpoint
+//! stops being bound, stops being named in the sandbox environment, or stops
+//! being preferred by `ah agent issue` — and the sandboxed posture is the
+//! **default**, which is how a green suite over three `--no-sandbox` cells
+//! coexisted with a feature that did not work as shipped
+//! (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`,
+//! closed by them).
 //!
 //! @tag notifications
 //! @tag agent-notification-channel
@@ -109,6 +125,9 @@ struct Supervised {
     confirm_stdout: PathBuf,
     confirm_stderr: PathBuf,
     confirm_status: PathBuf,
+    withdraw_stdout: PathBuf,
+    withdraw_stderr: PathBuf,
+    withdraw_status: PathBuf,
     store: NotificationStore,
     log: PathBuf,
 }
@@ -168,6 +187,9 @@ impl Supervised {
             confirm_stdout: root.path().join("confirm.stdout"),
             confirm_stderr: root.path().join("confirm.stderr"),
             confirm_status: root.path().join("confirm.status"),
+            withdraw_stdout: root.path().join("withdraw.stdout"),
+            withdraw_stderr: root.path().join("withdraw.stderr"),
+            withdraw_status: root.path().join("withdraw.status"),
             root,
             ah_home,
             database,
@@ -203,6 +225,7 @@ esac
   printf 'AH_SESSION_ID=%s\n' "${{AH_SESSION_ID-{UNSET}}}"
   printf 'AH_SUPERVISOR_SESSION_ID=%s\n' "${{AH_SUPERVISOR_SESSION_ID-{UNSET}}}"
   printf 'AH_SUPERVISOR_DAEMON_DB_PATH=%s\n' "${{AH_SUPERVISOR_DAEMON_DB_PATH-{UNSET}}}"
+  printf 'AH_SUPERVISOR_NOTIFY_SOCKET=%s\n' "${{AH_SUPERVISOR_NOTIFY_SOCKET-{UNSET}}}"
   printf 'AH_HOME=%s\n' "${{AH_HOME-{UNSET}}}"
   printf 'AH_DAEMON_DB_PATH=%s\n' "${{AH_DAEMON_DB_PATH-{UNSET}}}"
   printf 'AH_TENANT_ID=%s\n' "${{AH_TENANT_ID-{UNSET}}}"
@@ -276,6 +299,7 @@ exit 0
             // production has to construct.
             .env_remove("AH_SUPERVISOR_SESSION_ID")
             .env_remove("AH_SUPERVISOR_DAEMON_DB_PATH")
+            .env_remove("AH_SUPERVISOR_NOTIFY_SOCKET")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("AH_RECORDINGS_DIR")
             .env_remove("AH_RECORD_OUT_FILE")
@@ -298,6 +322,7 @@ exit 0
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
             .env_remove("AH_SUPERVISOR_DAEMON_DB_PATH")
+            .env_remove("AH_SUPERVISOR_NOTIFY_SOCKET")
             .arg("--config")
             .arg(&self.config)
             .stdin(Stdio::null());
@@ -334,6 +359,38 @@ exit 0
             status,
             std::fs::read_to_string(&self.confirm_stdout).unwrap_or_default(),
             std::fs::read_to_string(&self.confirm_stderr).unwrap_or_default(),
+        )
+    }
+
+    /// What `ah agent issue withdrawn` exited with, and what it printed.
+    fn withdrawal(&self) -> (String, String, String) {
+        (
+            std::fs::read_to_string(&self.withdraw_status).unwrap_or_default(),
+            std::fs::read_to_string(&self.withdraw_stdout).unwrap_or_default(),
+            std::fs::read_to_string(&self.withdraw_stderr).unwrap_or_default(),
+        )
+    }
+
+    /// The `extra` fragment that **closes** the issue the agent just confirmed
+    /// and retracts it, as `ah-lib/guides/Recording-Issues.md` has an agent do
+    /// it: deleting the file is closing the issue.
+    ///
+    /// Passed through the same `extra` seam the reviewer cells use to write
+    /// their report, so the agent is still the one real process doing it.
+    fn close_the_issue_and_retract(&self) -> String {
+        format!(
+            r#"
+rm -f {repo}/issues/{issue}
+"${{AH_BIN:-{ah}}}" agent issue withdrawn --issue {issue} --repo {repo} \
+  > {stdout} 2> {stderr}
+printf '%s' "$?" > {status}
+"#,
+            repo = self.repo.display(),
+            issue = ISSUE,
+            ah = ah_bin().display(),
+            stdout = self.withdraw_stdout.display(),
+            stderr = self.withdraw_stderr.display(),
+            status = self.withdraw_status.display(),
         )
     }
 
@@ -626,6 +683,468 @@ async fn a_launched_sub_session_reaches_the_supervisor_that_launched_it() {
     assert!(
         stdout.contains(&format!("published to session {SUPERVISOR}")),
         "and say it published to the SUPERVISOR, not to itself: {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+
+    fixture.end_the_supervisors_session().await;
+    let delivered = fixture.monitor_the_supervisor();
+    assert_one_confirmation(&delivered, own_session, &fixture);
+}
+
+/// A sub-session launched **in the default configuration — sandboxed** reaches
+/// the agent that launched it, through the append-only endpoint and nothing
+/// else.
+///
+/// ## Why this is the cell that decides the deliverable
+///
+/// The two cells around it pass `--no-sandbox`, and that is why neither saw the
+/// defect
+/// `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+/// recorded. `ah claude`, `ah codex` and `ah review` sandbox by **default**
+/// (`ReviewCommon::no_sandbox` is a plain flag defaulting to `false`), and the
+/// Linux local sandbox builds an untrusted agent's environment from a closed
+/// allowlist that neither supervisor variable is on. So a green suite over
+/// `--no-sandbox` said nothing about the configuration every real reviewer runs
+/// in. This cell differs from
+/// `a_launched_sub_session_reaches_the_supervisor_that_launched_it` by exactly
+/// one argument: that flag is **not** passed.
+///
+/// ## The premise, read out of the agent's own process
+///
+/// The claim is stronger than "the confirmation arrived". It is *the
+/// confirmation arrived while the agent had no way to reach the supervisor's
+/// ledger by name*, and that is asserted rather than assumed:
+///
+///   1. `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` are both
+///      **absent** — still dropped by the sandbox allowlist, which the fix
+///      deliberately did not widen;
+///   2. `AH_HOME` and `AH_DAEMON_DB_PATH` are **absent** — scrubbed by
+///      `agent::start::INTERNAL_ENV_VARS`;
+///   3. `AH_SUPERVISOR_NOTIFY_SOCKET` **is** set, and names a socket, so the
+///      one thing the agent has is the capability rather than the ledger;
+///   4. `AH_SESSION_ID` is set and is not the supervisor's, so the confirming
+///      session is the sub-session and the recipient had to come from
+///      somewhere else.
+///
+/// With (1) and (2) true, an event in the supervisor's queue cannot have
+/// travelled by a path in the agent's environment: there was none. Removing
+/// either half of the production wiring fails this cell — the `env_vars` push
+/// in `agent::start`'s Linux arm leaves the agent with no endpoint at all, and
+/// the `extended_mount_rw` push leaves it with a socket name it cannot reach
+/// across the sandbox's private mount tree.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag e2e
+#[tokio::test]
+async fn a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_endpoint() {
+    let fixture = Supervised::new("a-sandboxed-sub-session-reaches-its-supervisor").await;
+    fixture.write_fake_agent("");
+
+    let mut launch = fixture.supervising_command(false);
+    // No `--no-sandbox`. That one absence is the whole cell.
+    launch
+        .args([
+            "claude",
+            "--non-interactive",
+            "--no-viewer",
+            "--working-copy",
+            "in-place",
+        ])
+        .arg("--cwd")
+        .arg(&fixture.repo)
+        .arg("find the defect");
+    let output = run_bounded(launch, "ah claude (sandboxed)");
+    fixture.record(format!(
+        "ah claude (sandboxed): {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    ));
+    assert!(
+        output.status.success(),
+        "the sandboxed launch must succeed against the stand-in agent: {:?}\nstdout: {}\n\
+         stderr: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fixture.diagnostics()
+    );
+
+    // THE PREMISE.
+    let environment = fixture.agent_environment();
+    for dropped in [
+        "AH_SUPERVISOR_SESSION_ID",
+        "AH_SUPERVISOR_DAEMON_DB_PATH",
+        "AH_HOME",
+        "AH_DAEMON_DB_PATH",
+    ] {
+        assert_eq!(
+            environment.get(dropped).map(String::as_str),
+            Some(UNSET),
+            "{dropped} must not reach a sandboxed agent — the allowlist drops the supervisor \
+             pair and INTERNAL_ENV_VARS scrubs the rest, so if any of these arrived the \
+             confirmation could have travelled by opening the supervisor's ledger by name and \
+             this cell would prove nothing about the endpoint\n{}",
+            fixture.diagnostics()
+        );
+    }
+    let endpoint = environment
+        .get("AH_SUPERVISOR_NOTIFY_SOCKET")
+        .unwrap_or_else(|| panic!("the dump must name the variable\n{}", fixture.diagnostics()));
+    assert_ne!(
+        endpoint,
+        UNSET,
+        "the one coordinate a sandboxed sub-session is given is the append-only endpoint; \
+         without it there is no route at all\n{}",
+        fixture.diagnostics()
+    );
+    let own_session = environment
+        .get("AH_SESSION_ID")
+        .unwrap_or_else(|| panic!("the dump must name the variable\n{}", fixture.diagnostics()));
+    assert_ne!(own_session, UNSET, "{}", fixture.diagnostics());
+    assert_ne!(
+        own_session.as_str(),
+        SUPERVISOR,
+        "the launcher gives the child its OWN recording id, so the recipient cannot have been \
+         inherited\n{}",
+        fixture.diagnostics()
+    );
+
+    // THE CONCLUSION.
+    let (status, stdout, stderr) = fixture.confirmation();
+    assert_eq!(
+        status,
+        "0",
+        "`ah agent issue confirmed` must succeed inside a SANDBOXED launched sub-session: \
+         stdout {stdout:?} stderr {stderr:?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        stdout.contains(&format!("published to session {SUPERVISOR}")),
+        "and say it published to the SUPERVISOR: {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        stdout.contains("append-only notification endpoint"),
+        "and name the route that served it, so a reader of this line can tell the capability \
+         apart from a direct write to the supervisor's ledger: {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+
+    fixture.end_the_supervisors_session().await;
+    let delivered = fixture.monitor_the_supervisor();
+    assert_one_confirmation(&delivered, own_session, &fixture);
+}
+
+/// A sandboxed sub-session's **retraction** travels the same endpoint, so a
+/// finding it has closed does not stand in its supervisor's queue forever.
+///
+/// ## Why this is its own cell rather than an arm on the one above
+///
+/// `ah agent issue` has two commands and each chooses its route separately.
+/// Measured: with the withdrawal arm's endpoint preference removed, every other
+/// cell in this file and every endpoint cell stayed green — the retraction's
+/// route was the one half of this feature nothing exercised in the
+/// configuration it ships in. The failure it allows is the worse half of the
+/// pair, too: a confirmation that does not arrive costs a supervisor a defect
+/// it never heard about, while a retraction that does not arrive costs it a
+/// turn spent on a defect that is no longer there, and it cannot poll to find
+/// out.
+///
+/// The arms could not be folded into the confirmation cell because the
+/// supervisor's stream then carries two events rather than one, and
+/// `assert_one_confirmation` is the shape the other three cells share.
+///
+/// The agent closes the issue by **deleting its file**, which is what closing
+/// an issue is (`ah-lib/guides/Recording-Issues.md`), so the retraction is
+/// admitted by `verify_withdrawal` reading a filesystem the agent does not
+/// choose — the same gate as the confirmation, read backwards, on the
+/// substrate's side of the sandbox boundary.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag e2e
+#[tokio::test]
+async fn a_sandboxed_sub_session_retracts_through_the_append_only_endpoint() {
+    let fixture = Supervised::new("a-sandboxed-sub-session-retracts").await;
+    fixture.write_fake_agent(&fixture.close_the_issue_and_retract());
+
+    let mut launch = fixture.supervising_command(false);
+    // No `--no-sandbox`, as in the cell above.
+    launch
+        .args([
+            "claude",
+            "--non-interactive",
+            "--no-viewer",
+            "--working-copy",
+            "in-place",
+        ])
+        .arg("--cwd")
+        .arg(&fixture.repo)
+        .arg("find the defect, then close it");
+    let output = run_bounded(launch, "ah claude (sandboxed, retracting)");
+    fixture.record(format!(
+        "ah claude (sandboxed, retracting): {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    ));
+    assert!(
+        output.status.success(),
+        "the sandboxed launch must succeed: {:?}\nstdout: {}\nstderr: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fixture.diagnostics()
+    );
+
+    // THE PREMISE, as in the confirmation cell: no coordinates for the
+    // supervisor's ledger, and an endpoint.
+    let environment = fixture.agent_environment();
+    for dropped in [
+        "AH_SUPERVISOR_SESSION_ID",
+        "AH_SUPERVISOR_DAEMON_DB_PATH",
+        "AH_HOME",
+        "AH_DAEMON_DB_PATH",
+    ] {
+        assert_eq!(
+            environment.get(dropped).map(String::as_str),
+            Some(UNSET),
+            "{dropped} must not reach a sandboxed agent, or the retraction could have \
+             travelled by opening a ledger by name\n{}",
+            fixture.diagnostics()
+        );
+    }
+    assert_ne!(
+        environment.get("AH_SUPERVISOR_NOTIFY_SOCKET").map(String::as_str),
+        Some(UNSET),
+        "and the endpoint is the one coordinate it does get\n{}",
+        fixture.diagnostics()
+    );
+
+    let (status, stdout, stderr) = fixture.confirmation();
+    assert_eq!(
+        status,
+        "0",
+        "the confirmation this cell retracts must have published first: stdout {stdout:?} \
+         stderr {stderr:?}\n{}",
+        fixture.diagnostics()
+    );
+
+    // THE CONCLUSION.
+    let (status, stdout, stderr) = fixture.withdrawal();
+    fixture.record(format!(
+        "withdrawal: exit {status:?} stdout {stdout:?} stderr {stderr:?}"
+    ));
+    assert_eq!(
+        status,
+        "0",
+        "`ah agent issue withdrawn` must succeed inside a SANDBOXED launched sub-session: \
+         stdout {stdout:?} stderr {stderr:?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        stdout.contains("retracted event"),
+        "and report a retraction rather than 'nothing to withdraw', which is what the \
+         database route answers from inside a sandbox: {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        stdout.contains("append-only notification endpoint"),
+        "through the endpoint, named in the line, rather than by opening a ledger: \
+         {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+
+    fixture.end_the_supervisors_session().await;
+    let delivered = fixture.monitor_the_supervisor();
+    let kinds: Vec<&str> = delivered.iter().filter_map(|event| event["kind"].as_str()).collect();
+    fixture.record(format!("delivered kinds: {kinds:?}"));
+    // A retraction carries the superseded event's *kind*, so the stream holds
+    // two `issue.confirmed` lines and `supersedes` is what tells them apart.
+    let (retractions, confirmations): (Vec<_>, Vec<_>) = delivered
+        .iter()
+        .filter(|event| event["kind"] == serde_json::json!("issue.confirmed"))
+        .partition(|event| event.get("supersedes").is_some());
+    assert_eq!(
+        confirmations.len(),
+        1,
+        "the confirmation is still in the stream — a retraction supersedes it rather than \
+         erasing it, because a reader already past it would otherwise never be told: \
+         {delivered:#?}\n{}",
+        fixture.diagnostics()
+    );
+    let superseded = confirmations[0]["id"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the confirmation must carry an id: {delivered:#?}"));
+    assert_eq!(
+        retractions.len(),
+        1,
+        "and exactly one retraction reached the supervisor's reader: {delivered:#?}\n{}",
+        fixture.diagnostics()
+    );
+    assert_eq!(
+        retractions[0]["supersedes"],
+        serde_json::json!(superseded),
+        "naming the confirmation it withdraws, so a reader already past that line is told \
+         too: {delivered:#?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        retractions[0]["summary"].as_str().is_some_and(|summary| {
+            summary.contains("no longer applies") && !summary.contains(ISSUE)
+        }),
+        "and every byte of the retraction is Agent Harbor's — the superseded summary is not \
+         carried over: {delivered:#?}\n{}",
+        fixture.diagnostics()
+    );
+}
+
+/// A **sandboxed reviewer** that `ah review` launched reaches the agent that
+/// launched the run — the configuration the filed defect was actually about.
+///
+/// ## Why this is not the same cell as the one above it
+///
+/// `a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_endpoint`
+/// drives one launcher. The defect was filed against reviewers, because that is
+/// where an `ah review` fan-out puts every one of its sub-sessions and
+/// `ReviewCommon::no_sandbox` defaults to `false`. Reaching an endpoint from
+/// there composes three things the direct launch does not have at once: the
+/// coordinator's own export of the supervisor channel, `AH_DAEMON_DB_PATH`
+/// already repointed at the run's **private** `daemon.sqlite`, and the sandbox
+/// arm binding an endpoint out of what survived both. So both directions are
+/// asserted, as in the unsandboxed reviewer cell: one confirmation in the
+/// supervisor's stream and **none** in the run's own ledger.
+///
+/// `--jobs 1` with the default working copy keeps the reviewer in-place, so the
+/// workspace the endpoint is scoped to is the repository under review. That is
+/// not a convenience of the fixture: it is what `ReviewExecution::
+/// uses_prepared_workspaces` resolves for a single-reviewer run.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag review
+/// @tag security
+/// @tag e2e
+#[tokio::test]
+async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_endpoint() {
+    let fixture = Supervised::new("a-sandboxed-reviewer-reaches-its-supervisor").await;
+    let run_dir = fixture.repo.join("target").join("ah-review").join("m6-sandboxed");
+    std::fs::create_dir_all(&run_dir).expect("create the run directory");
+    let report = run_dir.join("ah-review-security.json");
+    fixture.write_fake_agent(&format!(
+        "printf '%s' '{{\"reviewer\":\"security\",\"verdict\":\"pass\",\"blocking_issues\":[]}}' > {}",
+        report.display()
+    ));
+
+    let mut review = fixture.supervising_command(true);
+    // No `--no-sandbox`, unlike the cell below. Everything else is identical.
+    review
+        .args([
+            "review",
+            "changes",
+            "--agent",
+            "claude",
+            "--reviewers",
+            "security",
+            "--jobs",
+            "1",
+            "--no-detach",
+            "--output-dir",
+        ])
+        .arg(&run_dir);
+    let output = run_bounded(review, "ah review changes (sandboxed)");
+    fixture.record(format!(
+        "ah review (sandboxed): {:?}\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    ));
+    assert!(
+        output.status.success(),
+        "the sandboxed review must reach and pass its reviewer: {:?}\nstdout: {}\n\
+         stderr: {}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fixture.diagnostics()
+    );
+
+    // THE PREMISE: a reviewer with a session of its own, no coordinates for the
+    // supervisor's ledger, and an endpoint.
+    let environment = fixture.agent_environment();
+    for dropped in [
+        "AH_SUPERVISOR_SESSION_ID",
+        "AH_SUPERVISOR_DAEMON_DB_PATH",
+        "AH_HOME",
+        "AH_DAEMON_DB_PATH",
+    ] {
+        assert_eq!(
+            environment.get(dropped).map(String::as_str),
+            Some(UNSET),
+            "{dropped} must not reach a sandboxed reviewer, or the confirmation could have \
+             travelled by opening a ledger by name\n{}",
+            fixture.diagnostics()
+        );
+    }
+    assert_ne!(
+        environment.get("AH_SUPERVISOR_NOTIFY_SOCKET").map(String::as_str),
+        Some(UNSET),
+        "and the endpoint is the one coordinate it does get\n{}",
+        fixture.diagnostics()
+    );
+    let own_session = environment
+        .get("AH_SESSION_ID")
+        .unwrap_or_else(|| panic!("the dump must name the variable\n{}", fixture.diagnostics()));
+    assert_ne!(
+        own_session.as_str(),
+        SUPERVISOR,
+        "a reviewer is a sub-session with a recording id of its own\n{}",
+        fixture.diagnostics()
+    );
+    let run_database = run_dir
+        .join("recording-daemon")
+        .join("review-recording-daemon")
+        .join("daemon.sqlite");
+    assert!(
+        run_database.exists(),
+        "the run's private daemon database must exist, or there is no second database for \
+         this cell to be about: {}\n{}",
+        run_database.display(),
+        fixture.diagnostics()
+    );
+
+    // THE CONCLUSION, in both directions.
+    let (status, stdout, stderr) = fixture.confirmation();
+    assert_eq!(
+        status,
+        "0",
+        "`ah agent issue confirmed` must succeed inside a SANDBOXED reviewer: stdout \
+         {stdout:?} stderr {stderr:?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        stdout.contains(&format!("published to session {SUPERVISOR}")),
+        "and name the supervisor as the queue it published to: {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+    assert!(
+        stdout.contains("append-only notification endpoint"),
+        "through the endpoint rather than by opening a ledger: {stdout:?}\n{}",
+        fixture.diagnostics()
+    );
+
+    let in_the_runs_own_ledger = confirmations_anywhere_in(&run_database).await;
+    fixture.record(format!(
+        "run-local confirmations: {in_the_runs_own_ledger:?}"
+    ));
+    assert!(
+        in_the_runs_own_ledger.unwrap_or_default().is_empty(),
+        "nothing may be appended to the run's own daemon database: the endpoint is scoped to \
+         the supervisor's ledger and to no other\n{}",
         fixture.diagnostics()
     );
 

@@ -534,6 +534,13 @@ The queue is session-scoped, so a producer has to name a recipient session, and
 there are three sources for it. **An enclosing session wins; the run's own
 registration is the fallback.**
 
+_Which_ queue and _how a producer reaches it_ are two questions, and only the
+first is answered here. Most producers reach the queue by opening the daemon
+database that holds it; a producer inside a sandbox cannot be given a database
+to open and reaches it through an append-only endpoint instead, which decides
+neither the recipient nor the database. See §_A launched sub-session and its
+supervisor_.
+
 1. `AH_SUPERVISOR_SESSION_ID`, the enclosing session a **launcher displaced**.
    Set only by the component that takes the next source away from a child — see
    §_A launched sub-session and its supervisor_ — and otherwise absent, so for
@@ -622,6 +629,71 @@ be reached instead of the one that can.
 Neither variable is ever set by a person, and a caller's claim about which
 session supervises it is not something the channel accepts from a command line —
 for the same reason `AH_TENANT_ID` has no flag.
+
+##### A sandboxed sub-session cannot be handed a path, so it is handed a capability
+
+The pair above reaches a child that **inherits** an environment. It does not
+reach a child the local sandbox launches, and that is the default: `ah claude`,
+`ah codex` and `ah review` all sandbox unless the caller opts out. The Linux
+local sandbox builds an untrusted agent's environment from a **closed
+allowlist** ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)),
+and neither name is on it, so both are dropped and a sandboxed reviewer was in
+exactly the pre-pair state.
+
+Widening that allowlist is the smaller change and is the wrong one. A database
+path is a read-write handle to the supervisor's **entire** ledger — its
+sessions, their parentage, their resource intents — where the channel needs
+"append one event"; and in the static sandbox posture the write to that path is
+default-denied, so the allowlisted name would buy nothing there.
+
+So a sandboxed sub-session is given **`AH_SUPERVISOR_NOTIFY_SOCKET`**: an
+**append-only endpoint**, bound by the process that built the sandbox and closed
+when that launch ends. Everything the channel decides is fixed when the endpoint
+is bound and cannot be named in a request — the recipient session, the database,
+the organization, the session a confirmation is attributed to, and the workspace
+the artifact is looked for in. A request may narrow the workspace to a
+descendant of the launch's own and no further. The holder of such an endpoint
+can append one `issue.confirmed`, or retract one, and can do nothing else: it
+cannot read an event, write another kind, address another session, reach another
+database, or attribute a finding to a sibling.
+
+**The admission gate stays on the substrate's side of the boundary.** The
+endpoint re-validates the artifact's name and runs the same existence check
+§_An issue was confirmed_ describes, against a filesystem the requester does not
+choose. A request is a claim; only the endpoint's own verification turns one
+into an event. A pointer-shaped event whose pointer the substrate never checked
+would be worth no more than prose.
+
+`AH_SUPERVISOR_DAEMON_DB_PATH` is therefore **narrowed rather than retired**:
+the endpoint is built out of it, so it remains the carrier _inside the
+substrate's own launch chain_ — launcher, recorder, the process that builds the
+sandbox — and the allowlist keeps it from the agent.
+
+The boundary is the **Linux local sandbox's**, and it is worth stating that
+precisely rather than by configuration flag. An agent launched through that
+sandbox never receives the path. An agent launched any other way on Linux
+inherits it and is also unsandboxed, so it could open the supervisor's database
+by name regardless and the inheritance widens nothing. An agent launched
+through the macOS or Windows sandbox inherits it **while sandboxed**, because
+neither of those arms filters the child's environment and neither binds an
+endpoint; that is a gap rather than a design, it is recorded as one, and a
+sandboxed agent on those platforms consequently holds a handle this section says
+it should not.
+
+**An endpoint belongs to the launch that bound it.** An inherited one names a
+socket scoped to a different sub-session, and since `ah agent issue` prefers an
+endpoint and never falls back from one, a stale name makes a nested launch's
+confirmation be *refused* rather than merely ignored. The name is therefore
+scrubbed on every launch path, and re-added only by the arm that bound one —
+which is what keeps the two routes from both being live for one producer.
+`ah agent issue` **names the route that served each event** in its own output,
+so a silent channel can be diagnosed without guessing which was tried.
+
+The endpoint's frame is bounded, because the peer holding it is the untrusted
+agent: one request per connection however many are sent, a size limit on the
+request, and a deadline on a peer that connects and says nothing — a connection
+that sends no bytes is inside every size limit there is, and before the deadline
+existed one such peer held the channel for the rest of the launch.
 
 ## Consuming it from a coding agent
 
