@@ -214,6 +214,21 @@ async fn run() -> Result<()> {
     let matches = command.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    // Remote Mode: the canonical `--api-base-url` flag is global on `ah`, but
+    // the per-subcommand `RestTargetArgs` that every REST client builds from
+    // does not see the top-level parser's fields. Re-export the resolved value
+    // (flag OR `AH_API_BASE_URL` env; clap already merged the two into
+    // `cli.api_base_url`) so `rest_cli::resolve_target_endpoint` picks it up
+    // from the ambient environment uniformly, regardless of flag position.
+    // See `specs/Remote-Mode.md` §4.
+    if let Some(api_base_url) = cli.api_base_url.as_deref().filter(|s| !s.is_empty()) {
+        // SAFETY: single-threaded startup, before any subsystem spawns threads
+        // that read the environment.
+        unsafe {
+            std::env::set_var("AH_API_BASE_URL", api_base_url);
+        }
+    }
+
     // Shell completions are self-contained: generate output and exit immediately
     // without loading configuration, setting up logging, or any other subsystem.
     if let Some(Commands::ShellCompletion(ref args)) = cli.command {
@@ -296,6 +311,11 @@ async fn run() -> Result<()> {
         Some(Commands::Plan(_)) => true,
         Some(Commands::Exec(_)) => true,
         Some(Commands::Design(_)) => true,
+        // `ah branch` exec/enter (and `create --exec`) hand the terminal to a
+        // command of the user's choosing. `ah`'s own tracing must not interleave
+        // with that command's stderr, so it goes to a file instead — the same
+        // reason the agent launchers do.
+        Some(Commands::Branch(args)) => args.runs_a_command(),
         // browser-profiles reads cookie databases which produces debug output
         Some(Commands::BrowserProfiles(_)) => true,
         // browser automation lifecycle/doctor checks may launch Electron.
@@ -506,13 +526,16 @@ async fn run() -> Result<()> {
         Some(Commands::ScheduledTask(args)) => args.subcommand.run(&config_result.config).await,
         Some(Commands::Agent { ref subcommand }) => match subcommand.as_ref() {
             AgentCommands::Branch(ref args) => args.clone().run(cli.fs_snapshots).await,
+            AgentCommands::Sandbox(ref args) if ah_cli::sandbox_jobs::wants_daemon(args) => {
+                ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+            }
+            AgentCommands::Sandbox(ref args) => {
+                args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
+            }
             AgentCommands::Fs {
                 subcommand: ref cmd,
             } => cmd.clone().run(cli.fs_snapshots).await,
             AgentCommands::Workspace(ref args) => args.clone().run(cli.fs_snapshots).await,
-            AgentCommands::Sandbox(ref args) => {
-                args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
-            }
             AgentCommands::AccessPoint(ref args) => (**args).clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
@@ -631,6 +654,7 @@ async fn run() -> Result<()> {
                 ah_cli::agent::command::CommandCommands::SwitchOs(args) => args.clone().run().await,
                 ah_cli::agent::command::CommandCommands::Message(args) => args.clone().run().await,
             },
+            AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),
             AgentCommands::StaticHybrid(ref args) => args.clone().run(),
@@ -656,6 +680,12 @@ async fn run() -> Result<()> {
             args.run(&repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
+        Some(Commands::Sandbox(ref args)) if ah_cli::sandbox_jobs::wants_daemon(args) => {
+            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+        }
+        Some(Commands::Sandbox(ref args)) => {
+            args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
+        }
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
             args.run(
@@ -696,6 +726,7 @@ async fn run() -> Result<()> {
             ah_cli::search::run(args, &repo_root).await
         }
         Some(Commands::Server(args)) => args.run(&config_result, cli.json).await,
+        Some(Commands::Servers(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Executor(args)) => args.run().await,
         Some(Commands::Enroll(args)) => args.run(&config_result).await,
         Some(Commands::Editor(args)) => args.run().await,

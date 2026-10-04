@@ -21,6 +21,8 @@ use std::collections::HashMap;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::run_zfs_cleanup_state_machine;
 // The cleanup-token derivation/parsing pair lives in a substrate-free module so
@@ -28,6 +30,196 @@ use crate::run_zfs_cleanup_state_machine;
 // this provider) cannot be built. Re-exported here so `crate::zfs::…` paths and
 // this module's own callers are unchanged.
 pub use crate::zfs_tokens::{zfs_cleanup_targets, zfs_workspace_cleanup_token_from_intent};
+
+/// `component` field value for every cost line this module emits, per
+/// `specs/Logging-Guidelines.md`.
+const LOG_COMPONENT: &str = "ah-fs-snapshots";
+
+/// Per-process running totals for the substrate operations below.
+///
+/// Deliberately not per session: nothing in this crate is session-scoped —
+/// `ZfsProvider` is a stateless `Clone` handle to the daemon socket, and a
+/// provider is constructed wherever one is needed — so introducing real
+/// session bookkeeping would be a new subsystem rather than a log line. For a
+/// session driven by one `ah` process these totals *are* the session's totals,
+/// and carrying them on every line means the last line answers "how many
+/// operations, how much time, how many bytes" without a reader adding up
+/// hundreds of individual lines.
+///
+/// `MEASUREMENTS`/`USED_BYTES` count measurements, not distinct resources: a
+/// caller that asks for the same snapshot's usage twice is counted twice.
+static ZFS_OPERATIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ZFS_DURATION_MS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ZFS_SPACE_MEASUREMENTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ZFS_USED_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Renders an error with its whole cause chain (`{:#}`) for the `error` field,
+/// as `specs/Logging-Guidelines.md` requires: plain `Display` on a wrapped
+/// error drops every cause beneath the outermost layer.
+struct ErrorChain<'a, E: ?Sized>(&'a E);
+
+impl<E: std::fmt::Display + ?Sized> std::fmt::Display for ErrorChain<'_, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+/// Run one substrate operation and report what it cost at `debug`
+/// (`duration_ms`), as observed by the client.
+///
+/// The wall time a session spends in ZFS commands was unrecoverable after the
+/// fact — `zfs get creation` has one-second resolution and nothing recorded a
+/// duration — so each operation is timed here, at the granularity a session
+/// actually performs them: create a snapshot, create a clone, mount, unmount,
+/// destroy.
+///
+/// The closure's result is returned untouched: the error type, its value, and
+/// the ordering of everything inside are unchanged, so enabling or disabling
+/// logs cannot change behaviour. A *failing* operation is reported with its
+/// duration too, because a slow failure is exactly what a reader is hunting.
+/// Every call site is per-operation — none is inside a per-file or per-event
+/// loop — so even the formatting cost of a filtered-out line is bounded by the
+/// number of ZFS commands the session issues.
+fn timed_zfs_operation<T, E>(
+    operation: &'static str,
+    target: &str,
+    run: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E>
+where
+    E: std::fmt::Display,
+{
+    let started = Instant::now();
+    let result = run();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let operations_total = ZFS_OPERATIONS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let duration_ms_total =
+        ZFS_DURATION_MS_TOTAL.fetch_add(elapsed_ms, Ordering::Relaxed) + elapsed_ms;
+    match &result {
+        Ok(_) => tracing::debug!(
+            component = LOG_COMPONENT,
+            operation,
+            target = %target,
+            duration_ms = elapsed_ms,
+            outcome = "ok",
+            operations_total,
+            duration_ms_total,
+            "ZFS substrate operation completed"
+        ),
+        Err(error) => tracing::debug!(
+            component = LOG_COMPONENT,
+            operation,
+            target = %target,
+            duration_ms = elapsed_ms,
+            outcome = "error",
+            operations_total,
+            duration_ms_total,
+            error = %ErrorChain(error),
+            "ZFS substrate operation failed"
+        ),
+    }
+    result
+}
+
+/// Report the space a ZFS target is about to release, at `debug`, before it is
+/// destroyed.
+///
+/// Teardown is the one place where paying for this is worth it. A snapshot's
+/// `used` is the delta unique to it, so at creation it is ~0 and says nothing;
+/// it only becomes the interesting number once the working tree has diverged,
+/// which is also the moment it is about to be lost. Logging it *before* the
+/// destroy is attempted means a target that then fails to be destroyed is
+/// described too.
+///
+/// The measurement costs one extra `zfs list` for the target, so it is skipped
+/// entirely unless a `debug` subscriber is actually listening — at the default
+/// `info` level a teardown issues exactly the commands it did before.
+fn log_zfs_space_before_destroy(client: &DaemonClient, target: &str) {
+    if !zfs_space_logging_enabled() {
+        return;
+    }
+    emit_zfs_space(target, "before_destroy", query_zfs_space(client, target));
+}
+
+/// Whether anything is listening for the space figures at `debug`.
+///
+/// This is the guard that keeps the extra `zfs list` off the default path: at
+/// `info` a teardown of a hundred snapshots issues exactly the commands it did
+/// before, and the measurement is paid for only by the run that asked for it.
+fn zfs_space_logging_enabled() -> bool {
+    tracing::enabled!(tracing::Level::DEBUG)
+}
+
+/// `used`/`referenced` bytes for a snapshot, clone, or dataset, or `None` when
+/// the substrate cannot answer.
+///
+/// Never fails and never propagates: this is diagnostics, and a teardown must
+/// not change its outcome because a property read did not work.
+fn query_zfs_space(client: &DaemonClient, target: &str) -> Option<(u64, u64)> {
+    let direct = std::process::Command::new("zfs")
+        .args(["list", "-H", "-p", "-o", "used,referenced", target])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(output) = &direct {
+        if output.status.success() {
+            if let Some(space) = parse_zfs_space_fields(&String::from_utf8_lossy(&output.stdout)) {
+                return Some(space);
+            }
+        }
+    }
+    // Same fallback `snapshot_usage` uses: an in-sandbox user without ZFS
+    // delegation sees no datasets at all, while the privileged daemon does.
+    // Only snapshots have a daemon selector for this query.
+    if target.contains('@') {
+        return client.zfs_list_snapshot(target).ok();
+    }
+    None
+}
+
+/// Parse the two tab-separated integers `zfs list -H -p -o used,referenced`
+/// prints.
+fn parse_zfs_space_fields(output: &str) -> Option<(u64, u64)> {
+    let mut fields = output.split_whitespace();
+    let used = fields.next()?.parse::<u64>().ok()?;
+    let referenced = fields.next()?.parse::<u64>().ok()?;
+    Some((used, referenced))
+}
+
+/// Emit one space measurement at `debug`, with the per-process totals so a
+/// reader gets "N resources, M bytes" from the last line instead of summing
+/// hundreds of them.
+///
+/// `phase` says what occasioned the measurement, because their costs differ:
+/// `usage_query` is free (the caller was already asking the substrate for these
+/// numbers) while `before_destroy` paid an extra `zfs list` for them.
+fn emit_zfs_space(target: &str, phase: &'static str, space: Option<(u64, u64)>) {
+    match space {
+        Some((used, referenced)) => {
+            let measurements_total =
+                ZFS_SPACE_MEASUREMENTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+            let used_bytes_total = ZFS_USED_BYTES_TOTAL.fetch_add(used, Ordering::Relaxed) + used;
+            tracing::debug!(
+                component = LOG_COMPONENT,
+                operation = "zfs_space",
+                target = %target,
+                phase,
+                used_bytes = used,
+                referenced_bytes = referenced,
+                measurements_total,
+                used_bytes_total,
+                "ZFS resource space measured"
+            );
+        }
+        None => tracing::debug!(
+            component = LOG_COMPONENT,
+            operation = "zfs_space",
+            target = %target,
+            phase,
+            space = "unavailable",
+            "ZFS resource space could not be measured"
+        ),
+    }
+}
 
 /// ZFS snapshot provider implementation.
 #[derive(Clone)]
@@ -234,6 +426,20 @@ impl ZfsProvider {
     /// operation id is embedded in both the ownership root and substrate name,
     /// and is validated against the canonical R3 name alphabet.
     pub fn plan_retained_snapshot(
+        &self,
+        workspace: &PreparedWorkspace,
+        label: Option<&str>,
+        operation_id: &str,
+    ) -> Result<ZfsRetainedSnapshotPlan> {
+        // Planning is not free: it resolves the dataset and mountpoint for the
+        // workspace path (`zfs list`, `zfs get`) and probes the daemon's owned
+        // protocol, so it is part of what a retained snapshot costs.
+        timed_zfs_operation("zfs_plan_retained_snapshot", operation_id, || {
+            self.plan_retained_snapshot_inner(workspace, label, operation_id)
+        })
+    }
+
+    fn plan_retained_snapshot_inner(
         &self,
         workspace: &PreparedWorkspace,
         label: Option<&str>,
@@ -513,17 +719,18 @@ impl ZfsProvider {
         &self,
         plan: &ZfsRetainedSnapshotPlan,
     ) -> Result<SnapshotRef> {
-        self.daemon_client
-            .snapshot_zfs_owned(
+        timed_zfs_operation("zfs_snapshot_create", &plan.snapshot_name, || {
+            self.daemon_client.snapshot_zfs_owned(
                 &plan.source_dataset,
                 &plan.snapshot_name,
                 plan.identity.clone(),
             )
-            .map_err(|error| {
-                ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create or adopt retained ZFS snapshot: {error}"
-                ))
-            })?;
+        })
+        .map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to create or adopt retained ZFS snapshot: {error}"
+            ))
+        })?;
         Ok(SnapshotRef {
             id: plan.snapshot_name.clone(),
             label: plan.label.clone(),
@@ -779,23 +986,34 @@ impl ZfsProvider {
             PartialZfsCleanup::new_exact(&self.daemon_client, branch, lease_id);
         if let Some(snapshot) = &plan.private_snapshot {
             partial_cleanup.track_snapshot(snapshot.clone());
-            self.daemon_client
-                .snapshot_zfs_owned(&plan.source_dataset, snapshot, plan.identity.clone())
-                .map_err(|error| {
-                    ah_fs_snapshots_traits::Error::provider(format!(
-                        "Failed to create or adopt ZFS snapshot: {error}"
-                    ))
-                })?;
-        }
-        partial_cleanup.track_clone(plan.clone.clone());
-        let mountpoint = self
-            .daemon_client
-            .clone_zfs_owned(&plan.origin_snapshot, &plan.clone, plan.identity.clone())
+            timed_zfs_operation("zfs_snapshot_create", snapshot, || {
+                self.daemon_client.snapshot_zfs_owned(
+                    &plan.source_dataset,
+                    snapshot,
+                    plan.identity.clone(),
+                )
+            })
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create or adopt ZFS clone: {error}"
+                    "Failed to create or adopt ZFS snapshot: {error}"
                 ))
             })?;
+        }
+        partial_cleanup.track_clone(plan.clone.clone());
+        // The daemon mounts the clone as part of servicing this request, so the
+        // duration reported here is create-and-mount, not create alone.
+        let mountpoint = timed_zfs_operation("zfs_clone_create", &plan.clone, || {
+            self.daemon_client.clone_zfs_owned(
+                &plan.origin_snapshot,
+                &plan.clone,
+                plan.identity.clone(),
+            )
+        })
+        .map_err(|error| {
+            ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to create or adopt ZFS clone: {error}"
+            ))
+        })?;
         let returned_mountpoint = mountpoint
             .map(|path| path.trim().to_string())
             .filter(|path| {
@@ -1037,6 +1255,17 @@ impl ZfsProvider {
 
     fn temporary_clone_mountpoint_in(root: &Path, clone_dataset: &str) -> PathBuf {
         root.join(Self::sanitize_mount_dir_component(clone_dataset))
+    }
+
+    /// Where a dataset is currently mounted, or `None` when it is not mounted.
+    ///
+    /// Public because a clone's mount state is the difference between a usable
+    /// branch working copy and an empty directory: `ah branch exec` must refuse
+    /// to run in a recorded `exec_path` whose clone is not mounted, or it would
+    /// run the command in a bare directory under `/tmp` while reporting that it
+    /// was running in the branch.
+    pub fn mounted_dataset_mountpoint(dataset: &str) -> Result<Option<PathBuf>> {
+        Self::get_mounted_dataset_mountpoint(dataset)
     }
 
     /// Resolve an already-mounted dataset through the unprivileged ZFS query
@@ -1425,6 +1654,23 @@ impl ZfsProvider {
         cleanup_token: &str,
     ) -> anyhow::Result<ResourceIntent> {
         let intent = resolve_zfs_workspace_cleanup_intent(store, cleanup_token).await?;
+        // Delete retained snapshots taken inside the workspace before its
+        // clone: ZFS cannot destroy a dataset with children, and retained
+        // rows are deliberately invisible to async reconciliation, so
+        // without this cascade the teardown fails and the whole workspace
+        // leaks (there is no other deletion path). Each child is deleted
+        // by exact name — through its durable intent when the row is
+        // visible in this ledger, else through an exact-policy daemon
+        // delete verified against the child's own local properties —
+        // never via recursive destroy.
+        // (The sync `cleanup_workspace_exact` below cannot cascade: it has
+        // no store or daemon-listing access. Its callers only roll back
+        // failed provisions, which never hold snapshots.)
+        let targets = zfs_cleanup_targets(cleanup_token).map_err(anyhow::Error::from)?;
+        let clone = targets
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?;
+        self.cleanup_workspace_retained_children(store, clone).await?;
         let delete_provider = self.clone();
         let delete_token = cleanup_token.to_string();
         let delete_branch = intent.branch_id.clone();
@@ -1466,6 +1712,153 @@ impl ZfsProvider {
             .ok_or_else(|| anyhow::anyhow!("ZFS workspace intent vanished after cleanup"))
     }
 
+    /// Promote the durable intent this cleanup token names from session-owned
+    /// to **persistent**, so the death of the process that allocated the
+    /// workspace stops being authority to destroy it.
+    ///
+    /// The workspace itself is not touched. Only the ledger decides who may
+    /// destroy a ZFS closure: `decide_zfs_intent_lease` reads the intent's kind
+    /// to answer "may the reaper take this when its owner is gone?", and the
+    /// owner-liveness worker reads the same field before it discharges a
+    /// cleanup obligation. Promoting the intent therefore moves the workspace
+    /// into exactly the class `ah branch create` produces for a user-owned
+    /// branch: removable by `ah branch rm`, listed by `ah branch resources`,
+    /// surfaced as abandoned once idle, and destroyed by nothing else.
+    ///
+    /// The R3 substrate markers are left alone **because they are already
+    /// correct**: `ah:owner`, `ah:branch`, `ah:lease-id`, `ah:lease-expires`
+    /// and `ah:lifecycle` are stamped identically for a session workspace and a
+    /// persistent user branch (both are `ah:lifecycle=ephemeral-workspace`
+    /// clones under `…-ah_branch_<branch>`), so a promoted workspace is
+    /// byte-for-byte indistinguishable on the substrate from one that was
+    /// created persistent in the first place. The transport cleanup token is
+    /// unchanged too: [`zfs_workspace_cleanup_token_from_intent`] keys on the
+    /// kind's `workspace-clone`/`workspace-closure` *suffix*, so every later
+    /// token round-trip — including this function's own idempotent replay —
+    /// still resolves to the same intent.
+    ///
+    /// Authorization is the same check a destroy goes through: the token must
+    /// name the exact closure of an existing durable intent. A token that does
+    /// not is refused rather than allowed to pin an unrelated resource forever.
+    pub async fn promote_workspace_intent_to_persistent(
+        &self,
+        store: &ResourceIntentStore,
+        cleanup_token: &str,
+    ) -> anyhow::Result<ResourceIntent> {
+        let intent = resolve_zfs_workspace_cleanup_intent(store, cleanup_token).await?;
+        let promoted = store.promote_intent_to_persistent(&intent.id).await?;
+        // A kind the reconciler does not recognize as persistent would leave the
+        // resource exactly as reapable as before while reporting success, which
+        // is the failure this whole path exists to prevent. Fail loudly instead.
+        if !crate::reconciler::zfs_intent_is_persistent(&promoted.resource_kind) {
+            anyhow::bail!(
+                "promoted ZFS intent {} to resource kind {:?}, which the reconciler does not treat as persistent",
+                promoted.id,
+                promoted.resource_kind
+            );
+        }
+        Ok(promoted)
+    }
+
+    /// Delete retained snapshots living on a workspace clone ahead of its
+    /// teardown.
+    ///
+    /// See the call site in [`Self::cleanup_workspace_after_intent`] for why
+    /// explicit teardown cascades while async reconciliation stays hold-only.
+    ///
+    /// The cascade is substrate-driven: the resource-intent ledger is keyed
+    /// by the *invoking* worktree, so snapshots taken with a different
+    /// working directory (sandbox worktrees, nested checkouts) record their
+    /// intents in a ledger this cleanup cannot see. Listing the clone's
+    /// actual children through the daemon is the only complete inventory.
+    /// Each child is deleted by exact name: through its durable intent when
+    /// the row is visible in this ledger (which also closes the row), else
+    /// through an exact-policy daemon delete whose branch/lease come from
+    /// the child's own local properties and which the daemon re-verifies
+    /// before mutating. Children that are not AH retained snapshots are
+    /// left alone so the clone destroy fails loudly instead of
+    /// force-deleting foreign state.
+    async fn cleanup_workspace_retained_children(
+        &self,
+        store: &ResourceIntentStore,
+        clone: &str,
+    ) -> anyhow::Result<()> {
+        let intents = store.list_active(LedgerProvider::Zfs).await?;
+        let ledger_refs = workspace_retained_snapshot_refs(&intents, clone);
+        let ledger_by_identity: HashMap<&str, &SnapshotRef> =
+            ledger_refs.iter().map(|snapshot| (snapshot.id.as_str(), snapshot)).collect();
+        let list_provider = self.clone();
+        let list_clone = clone.to_string();
+        let children = tokio::task::spawn_blocking(move || {
+            list_provider.daemon_client.list_zfs_snapshots(&list_clone)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("ZFS snapshot-list worker failed: {error}"))?
+        .map_err(|error| {
+            anyhow::anyhow!("failed to list ZFS snapshots of workspace clone: {error}")
+        })?;
+        // The daemon lists recursively; only direct snapshots of the clone
+        // block its destroy. Anything deeper belongs to a descendant
+        // dataset, which the destroy fails loudly on as before.
+        let prefix = format!("{clone}@");
+        for child in children.iter().filter(|name| name.starts_with(&prefix)) {
+            // R3.1: only AH snapshots participate. Anything else (foreign
+            // snapshots, other tooling) is left for the clone destroy to
+            // fail loudly on.
+            let Some(branch) =
+                crate::resource_provider::zfs_identity::zfs_snapshot_owning_branch(child)
+            else {
+                continue;
+            };
+            if let Some(snapshot) = ledger_by_identity.get(child.as_str()) {
+                self.delete_retained_snapshot_after_intent(store, snapshot).await?;
+                continue;
+            }
+            let read_child = child.clone();
+            let (prop_branch, lease_id) =
+                tokio::task::spawn_blocking(move || read_retained_child_identity(&read_child))
+                    .await
+                    .map_err(|error| {
+                        anyhow::anyhow!("ZFS identity-read worker failed: {error}")
+                    })??;
+            if prop_branch != branch {
+                anyhow::bail!(
+                    "refusing cascade delete of {child}: name carries branch {branch:?} but \
+                     local properties carry {prop_branch:?}"
+                );
+            }
+            let delete_provider = self.clone();
+            let delete_child = child.clone();
+            let delete_branch = branch.clone();
+            let delete_lease = lease_id.clone();
+            tokio::task::spawn_blocking(move || {
+                delete_provider.cleanup_retained_snapshot_exact(
+                    &delete_child,
+                    &delete_branch,
+                    &delete_lease,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("retained ZFS delete worker failed: {error}"))?
+            .map_err(anyhow::Error::from)?;
+            let confirm_provider = self.clone();
+            let confirm_child = child.clone();
+            let confirm_branch = branch.clone();
+            let confirm_lease = lease_id.clone();
+            tokio::task::spawn_blocking(move || {
+                confirm_provider.confirm_retained_snapshot_absent_exact(
+                    &confirm_child,
+                    &confirm_branch,
+                    &confirm_lease,
+                )
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("retained ZFS confirmation worker failed: {error}"))?
+            .map_err(anyhow::Error::from)?;
+        }
+        Ok(())
+    }
+
     /// Confirm every member of an ephemeral workspace closure absent through
     /// the privileged daemon. This is deliberately separate from deletion so a
     /// terminal replay can list-back without issuing another mutation.
@@ -1493,9 +1886,13 @@ impl ZfsProvider {
     ) -> Result<()> {
         let policy =
             Self::exact_resource_policy(ZFS_LIFECYCLE_RETAINED_SNAPSHOT, branch_id, lease_id);
-        self.daemon_client
-            .delete_zfs_exact(target, policy)
-            .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))
+        // Retained snapshots do not pass through the cleanup-plan machinery, so
+        // the space they are about to release is measured here instead.
+        log_zfs_space_before_destroy(&self.daemon_client, target);
+        timed_zfs_operation("zfs_delete", target, || {
+            self.daemon_client.delete_zfs_exact(target, policy)
+        })
+        .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))
     }
 
     fn confirm_retained_snapshot_absent_exact(
@@ -1699,6 +2096,132 @@ impl ZfsProvider {
 /// command boundary, then bind the exact returned cleanup identity at R2.
 pub use crate::zfs_write_ahead::allocate_zfs_after_intent;
 
+/// Reconstruct deletable refs for retained snapshots living on `clone`.
+///
+/// Only intents with the retained-snapshot resource kind, a recorded
+/// identity under exactly `{clone}@`, and an active lifecycle row qualify.
+/// Anything else (other datasets, other kinds, identity-less pre-R2 rows)
+/// is left for its own owner: the cascade must never delete by guess.
+fn workspace_retained_snapshot_refs(intents: &[ResourceIntent], clone: &str) -> Vec<SnapshotRef> {
+    let prefix = format!("{clone}@");
+    intents
+        .iter()
+        .filter(|intent| {
+            intent.resource_kind == "persistent-retained-snapshot"
+                && intent
+                    .resource_identity
+                    .as_deref()
+                    .is_some_and(|identity| identity.starts_with(&prefix))
+        })
+        .filter_map(|intent| {
+            let identity = intent.resource_identity.clone()?;
+            Some(SnapshotRef {
+                id: identity,
+                label: None,
+                provider: SnapshotProviderKind::Zfs,
+                meta: HashMap::from([
+                    ("resource_branch_id".to_string(), intent.branch_id.clone()),
+                    (
+                        "resource_intent_token".to_string(),
+                        intent.idempotency_token.clone(),
+                    ),
+                ]),
+            })
+        })
+        .collect()
+}
+
+/// Read the exact-identity branch/lease of a cascade-candidate child
+/// snapshot from its own local ZFS properties.
+///
+/// `zfs get` is an unprivileged read. Every property must be present with
+/// a `local` source and the lifecycle must be `retained-snapshot`;
+/// anything else fails closed so the cascade never deletes foreign or
+/// mis-tagged state. The daemon re-verifies the returned pair against the
+/// same local properties when the exact delete lands.
+fn read_retained_child_identity(child: &str) -> anyhow::Result<(String, String)> {
+    let output = std::process::Command::new("zfs")
+        .args([
+            "get",
+            "-H",
+            "-p",
+            "-o",
+            "property,value,source",
+            "ah:owner,ah:branch,ah:lease-id,ah:lease-expires,ah:lifecycle",
+            child,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| anyhow::anyhow!("failed to read AH identity of {child}: {error}"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "failed to read AH identity of {child}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow::anyhow!("invalid non-UTF-8 AH identity for {child}"))?;
+    parse_retained_child_identity(&stdout, child)
+}
+
+/// Pure parser for [`read_retained_child_identity`]: `(branch, lease-id)`
+/// from `zfs get -H -p -o property,value,source` output. Mirrors the
+/// daemon's canonical parse (tab-separated, exactly three fields, no
+/// duplicate properties).
+fn parse_retained_child_identity(output: &str, child: &str) -> anyhow::Result<(String, String)> {
+    let mut values: HashMap<String, (String, String)> = HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.split('\t');
+        let (Some(property), Some(value), Some(source)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if fields.next().is_some()
+            || values
+                .insert(
+                    property.to_string(),
+                    (value.to_string(), source.to_string()),
+                )
+                .is_some()
+        {
+            anyhow::bail!("malformed AH identity for {child}");
+        }
+    }
+    for required in [
+        "ah:owner",
+        "ah:branch",
+        "ah:lease-id",
+        "ah:lease-expires",
+        "ah:lifecycle",
+    ] {
+        match values.get(required) {
+            Some((_, source)) if source == "local" => {}
+            Some((_, source)) => anyhow::bail!(
+                "refusing cascade delete of {child}: {required} is not locally set \
+                 (source {source})"
+            ),
+            None => anyhow::bail!("refusing cascade delete of {child}: {required} is missing"),
+        }
+    }
+    let lifecycle = values["ah:lifecycle"].0.as_str();
+    if lifecycle != ZFS_LIFECYCLE_RETAINED_SNAPSHOT {
+        anyhow::bail!(
+            "refusing cascade delete of {child}: lifecycle is {lifecycle}, not \
+             {ZFS_LIFECYCLE_RETAINED_SNAPSHOT}"
+        );
+    }
+    let branch = values["ah:branch"].0.clone();
+    let lease_id = values["ah:lease-id"].0.clone();
+    crate::resource_provider::validate_embeddable_branch_id(&branch)
+        .map_err(anyhow::Error::from)?;
+    if lease_id.is_empty() {
+        anyhow::bail!("refusing cascade delete of {child}: ah:lease-id is empty");
+    }
+    Ok((branch, lease_id))
+}
+
 async fn resolve_zfs_workspace_cleanup_intent(
     store: &ResourceIntentStore,
     cleanup_token: &str,
@@ -1778,6 +2301,13 @@ trait ZfsCleanupExecutor {
         lifecycle: &str,
         exact_identity: Option<(&str, &str)>,
     ) -> Result<()>;
+
+    /// Report, at `debug`, the space a target is about to release.
+    ///
+    /// Defaulted to nothing because only the privileged-daemon executor can
+    /// answer, and it pays an extra `zfs list` to do so. Called once per
+    /// destroyed target, never for an unmount, and never in a per-file loop.
+    fn log_space_before_destroy(&self, _target: &str) {}
 }
 
 /// Only legacy cleanup may treat an authoritative daemon response as proof
@@ -1803,6 +2333,10 @@ fn zfs_cleanup_error_is_idempotent_absence(
 }
 
 impl ZfsCleanupExecutor for DaemonClient {
+    fn log_space_before_destroy(&self, target: &str) {
+        log_zfs_space_before_destroy(self, target);
+    }
+
     fn execute_zfs_cleanup_action(
         &self,
         action: &ZfsCleanupAction,
@@ -1933,7 +2467,19 @@ fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
 ) -> Result<()> {
     let mut failures = Vec::new();
     for action in actions {
-        if let Err(error) = executor.execute_zfs_cleanup_action(action, lifecycle, exact_identity) {
+        // Operation names match the daemon's own (`zfs_unmount`, `zfs_delete`)
+        // so a client-side line and a daemon-side line for the same teardown
+        // step can be read side by side.
+        let (operation, target) = match action {
+            ZfsCleanupAction::Unmount(target) => ("zfs_unmount", target),
+            ZfsCleanupAction::Delete(target) => ("zfs_delete", target),
+        };
+        if matches!(action, ZfsCleanupAction::Delete(_)) {
+            executor.log_space_before_destroy(target);
+        }
+        if let Err(error) = timed_zfs_operation(operation, target, || {
+            executor.execute_zfs_cleanup_action(action, lifecycle, exact_identity)
+        }) {
             failures.push(format!("{action:?}: {error}"));
             // The origin snapshot is authorized as part of the closure, but it
             // must never be attempted while its exact clone still exists.
@@ -2137,6 +2683,144 @@ impl FsSnapshotProvider for ZfsProvider {
     }
 
     fn mount_readonly(&self, snap: &SnapshotRef) -> Result<PathBuf> {
+        // The `.zfs/snapshot/<name>` lookup below is what triggers the kernel's
+        // snapshot automount, so this duration is the mount cost.
+        timed_zfs_operation("zfs_mount_readonly", &snap.id, || {
+            self.mount_readonly_inner(snap)
+        })
+    }
+
+    fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
+        let usage = self.snapshot_usage_inner(snap)?;
+        // Free: the caller already asked the substrate for exactly these
+        // numbers, so reporting them costs no extra `zfs` invocation.
+        emit_zfs_space(
+            &snap.id,
+            "usage_query",
+            usage.used_bytes.zip(usage.referenced_bytes),
+        );
+        Ok(usage)
+    }
+
+    fn branch_from_snapshot(
+        &self,
+        snap: &SnapshotRef,
+        _mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        Err(ah_fs_snapshots_traits::Error::provider(format!(
+            "raw ZFS branch allocation from '{}' is disabled; use the ledger-backed plan/allocate API",
+            snap.id
+        )))
+    }
+
+    fn list_snapshots(
+        &self,
+        directory: &Path,
+    ) -> Result<Vec<ah_fs_snapshots_traits::SnapshotInfo>> {
+        use ah_fs_snapshots_traits::SnapshotInfo;
+
+        // Find the dataset for this directory
+        let dataset = self.find_dataset_for_path(directory)?;
+        let snapshots = self.daemon_client.list_zfs_snapshots(&dataset).map_err(|e| {
+            ah_fs_snapshots_traits::Error::provider(format!("Failed to list ZFS snapshots: {}", e))
+        })?;
+
+        let mut result = Vec::new();
+        for snap_name in snapshots {
+            if let Some(snapshot_part) = snap_name.split('@').nth(1) {
+                let created_at =
+                    self.parse_snapshot_timestamp(snapshot_part).unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                    });
+
+                let snapshot_ref = SnapshotRef {
+                    id: snap_name.clone(),
+                    label: Some(snapshot_part.to_string()),
+                    provider: SnapshotProviderKind::Zfs,
+                    meta: HashMap::new(),
+                };
+
+                result.push(SnapshotInfo {
+                    snapshot: snapshot_ref,
+                    created_at,
+                    session_id: None,
+                });
+            }
+        }
+
+        Ok(result)
+    }
+
+    fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
+        if snap.meta.contains_key("resource_intent_token")
+            || snap.meta.contains_key("resource_branch_id")
+        {
+            return Err(ah_fs_snapshots_traits::Error::provider(
+                "durable retained ZFS snapshot deletion requires the ledger-backed async API",
+            ));
+        }
+        // Route the reclaim through the privileged daemon's `zfs destroy`
+        // (Session-Analytics M2). The snapshot id is the fully-qualified
+        // ZFS snapshot name (`dataset@snap`), the same identifier
+        // `snapshot_usage` queries via `zfs list`.
+        validate_zfs_snapshot_client_lifecycle(snap)?;
+        let plan = zfs_snapshot_cleanup_plan(&snap.id)?;
+        execute_zfs_cleanup_plan(
+            &self.daemon_client,
+            &plan,
+            ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+            None,
+        )
+    }
+
+    fn cleanup(&self, token: &str) -> Result<()> {
+        if token.starts_with("zfs:inplace:") {
+            // Nothing to cleanup for in-place mode
+            Ok(())
+        } else if token.starts_with("zfs:cow:") || token.starts_with("zfs:cow-v2:") {
+            let targets = zfs_cleanup_targets(token)?;
+            let plan = zfs_cow_cleanup_plan(&targets[1], &targets[0])?;
+            execute_zfs_cleanup_plan(
+                &self.daemon_client,
+                &plan,
+                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                None,
+            )?;
+            Ok(())
+        } else if token.starts_with("zfs:branch:") {
+            let targets = zfs_cleanup_targets(token)?;
+            let plan = zfs_branch_cleanup_plan(&targets[0])?;
+            execute_zfs_cleanup_plan(
+                &self.daemon_client,
+                &plan,
+                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                None,
+            )?;
+            Ok(())
+        } else if token.starts_with("zfs:reuse:") {
+            // Format: zfs:reuse:branch_id
+            // For reused branches, we don't destroy them - they are meant to persist
+            tracing::debug!(
+                token = %token,
+                "Skipping cleanup for reused ZFS clone (persistence intended)"
+            );
+            Ok(())
+        } else {
+            Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Invalid ZFS cleanup token: {}",
+                token
+            )))
+        }
+    }
+}
+
+/// Bodies of the `FsSnapshotProvider` methods above that are wrapped for cost
+/// logging. They are unchanged; only the timing/space reporting is new.
+impl ZfsProvider {
+    fn mount_readonly_inner(&self, snap: &SnapshotRef) -> Result<PathBuf> {
         // ZFS exposes readonly snapshot views via `<dataset mountpoint>/.zfs/snapshot/<snapname>`.
         // The `SnapshotRef` metadata includes both the dataset name and the workspace path
         // relative to that dataset's mountpoint so we can return the workspace root rather
@@ -2194,59 +2878,10 @@ impl FsSnapshotProvider for ZfsProvider {
         Ok(exec_path)
     }
 
-    fn branch_from_snapshot(
+    fn snapshot_usage_inner(
         &self,
         snap: &SnapshotRef,
-        _mode: WorkingCopyMode,
-    ) -> Result<PreparedWorkspace> {
-        Err(ah_fs_snapshots_traits::Error::provider(format!(
-            "raw ZFS branch allocation from '{}' is disabled; use the ledger-backed plan/allocate API",
-            snap.id
-        )))
-    }
-
-    fn list_snapshots(
-        &self,
-        directory: &Path,
-    ) -> Result<Vec<ah_fs_snapshots_traits::SnapshotInfo>> {
-        use ah_fs_snapshots_traits::SnapshotInfo;
-
-        // Find the dataset for this directory
-        let dataset = self.find_dataset_for_path(directory)?;
-        let snapshots = self.daemon_client.list_zfs_snapshots(&dataset).map_err(|e| {
-            ah_fs_snapshots_traits::Error::provider(format!("Failed to list ZFS snapshots: {}", e))
-        })?;
-
-        let mut result = Vec::new();
-        for snap_name in snapshots {
-            if let Some(snapshot_part) = snap_name.split('@').nth(1) {
-                let created_at =
-                    self.parse_snapshot_timestamp(snapshot_part).unwrap_or_else(|| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    });
-
-                let snapshot_ref = SnapshotRef {
-                    id: snap_name.clone(),
-                    label: Some(snapshot_part.to_string()),
-                    provider: SnapshotProviderKind::Zfs,
-                    meta: HashMap::new(),
-                };
-
-                result.push(SnapshotInfo {
-                    snapshot: snapshot_ref,
-                    created_at,
-                    session_id: None,
-                });
-            }
-        }
-
-        Ok(result)
-    }
-
-    fn snapshot_usage(&self, snap: &SnapshotRef) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
+    ) -> Result<ah_fs_snapshots_traits::SnapshotUsage> {
         // `zfs list -t snapshot <pool>/<ds>@<label> -H -p -o used,referenced`
         // returns two tab-separated integers (bytes when `-p`). `used` is the
         // delta unique to this snapshot — what would be freed if it were
@@ -2319,68 +2954,6 @@ impl FsSnapshotProvider for ZfsProvider {
                     )),
                 })
             }
-        }
-    }
-
-    fn delete_snapshot(&self, snap: &SnapshotRef) -> Result<()> {
-        if snap.meta.contains_key("resource_intent_token")
-            || snap.meta.contains_key("resource_branch_id")
-        {
-            return Err(ah_fs_snapshots_traits::Error::provider(
-                "durable retained ZFS snapshot deletion requires the ledger-backed async API",
-            ));
-        }
-        // Route the reclaim through the privileged daemon's `zfs destroy`
-        // (Session-Analytics M2). The snapshot id is the fully-qualified
-        // ZFS snapshot name (`dataset@snap`), the same identifier
-        // `snapshot_usage` queries via `zfs list`.
-        validate_zfs_snapshot_client_lifecycle(snap)?;
-        let plan = zfs_snapshot_cleanup_plan(&snap.id)?;
-        execute_zfs_cleanup_plan(
-            &self.daemon_client,
-            &plan,
-            ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
-            None,
-        )
-    }
-
-    fn cleanup(&self, token: &str) -> Result<()> {
-        if token.starts_with("zfs:inplace:") {
-            // Nothing to cleanup for in-place mode
-            Ok(())
-        } else if token.starts_with("zfs:cow:") || token.starts_with("zfs:cow-v2:") {
-            let targets = zfs_cleanup_targets(token)?;
-            let plan = zfs_cow_cleanup_plan(&targets[1], &targets[0])?;
-            execute_zfs_cleanup_plan(
-                &self.daemon_client,
-                &plan,
-                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
-                None,
-            )?;
-            Ok(())
-        } else if token.starts_with("zfs:branch:") {
-            let targets = zfs_cleanup_targets(token)?;
-            let plan = zfs_branch_cleanup_plan(&targets[0])?;
-            execute_zfs_cleanup_plan(
-                &self.daemon_client,
-                &plan,
-                ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
-                None,
-            )?;
-            Ok(())
-        } else if token.starts_with("zfs:reuse:") {
-            // Format: zfs:reuse:branch_id
-            // For reused branches, we don't destroy them - they are meant to persist
-            tracing::debug!(
-                token = %token,
-                "Skipping cleanup for reused ZFS clone (persistence intended)"
-            );
-            Ok(())
-        } else {
-            Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Invalid ZFS cleanup token: {}",
-                token
-            )))
         }
     }
 }
@@ -3284,6 +3857,168 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Invalid ZFS cleanup token"));
     }
 
+    /// Verifies the teardown cascade only reconstructs refs for retained
+    /// snapshots living on the workspace clone: same-dataset retained rows
+    /// qualify, while other datasets, other resource kinds, identity-less
+    /// pre-R2 rows, and sibling datasets sharing a name prefix are left
+    /// for their own owners.
+    #[test]
+    fn test_workspace_teardown_cascade_matches_only_clone_retained_children() {
+        let log = write_test_log(
+            "workspace-teardown-cascade-matcher",
+            "cascade must reconstruct refs for retained snapshots on the clone only\n",
+        );
+        let _failure_log = FailureLog(&log);
+        fn intent(
+            branch_id: &str,
+            token: &str,
+            kind: &str,
+            identity: Option<&str>,
+        ) -> ResourceIntent {
+            ResourceIntent {
+                id: format!("intent-{token}"),
+                branch_id: branch_id.to_string(),
+                provider: LedgerProvider::Zfs,
+                resource_kind: kind.to_string(),
+                planned_name: identity.unwrap_or("pool/work@pending").to_string(),
+                idempotency_token: token.to_string(),
+                state: ResourceIntentState::Running,
+                resource_identity: identity.map(str::to_string),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                last_seen: "2026-01-01T00:00:00Z".to_string(),
+            }
+        }
+        let clone = "pool/work-ah_branch_branch";
+        let intents = vec![
+            intent(
+                "retained-snapshot-op1",
+                "zfs-retained-snapshot-op1",
+                "persistent-retained-snapshot",
+                Some("pool/work-ah_branch_branch@ah_snapshot_retained-op1"),
+            ),
+            intent(
+                "retained-snapshot-op2",
+                "zfs-retained-snapshot-op2",
+                "persistent-retained-snapshot",
+                Some("pool/other@ah_snapshot_retained-op2"),
+            ),
+            intent(
+                "workspace-branch",
+                "zfs-workspace:workspace-branch",
+                "clone",
+                Some("pool/work-ah_branch_branch"),
+            ),
+            intent(
+                "retained-snapshot-op3",
+                "zfs-retained-snapshot-op3",
+                "persistent-retained-snapshot",
+                None,
+            ),
+            intent(
+                "retained-snapshot-op4",
+                "zfs-retained-snapshot-op4",
+                "persistent-retained-snapshot",
+                Some("pool/work-ah_branch_branch2@ah_snapshot_retained-op4"),
+            ),
+        ];
+        let refs = workspace_retained_snapshot_refs(&intents, clone);
+        std::fs::write(&log, format!("refs={refs:#?}\n")).expect("write cascade matcher log");
+        assert_eq!(refs.len(), 1, "log={}", log.display());
+        assert_eq!(
+            refs[0].id,
+            "pool/work-ah_branch_branch@ah_snapshot_retained-op1",
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refs[0].provider,
+            SnapshotProviderKind::Zfs,
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refs[0].meta.get("resource_branch_id").map(String::as_str),
+            Some("retained-snapshot-op1"),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            refs[0].meta.get("resource_intent_token").map(String::as_str),
+            Some("zfs-retained-snapshot-op1"),
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[test]
+    fn test_cascade_child_identity_parse_accepts_local_retained() {
+        let log = write_test_log(
+            "cascade-child-identity-parse",
+            "parser must accept local retained props and fail closed otherwise\n",
+        );
+        let _failure_log = FailureLog(&log);
+        let child = "pool/work-ah_branch_b@ah_snapshot_retained-snapshot-op1";
+        let output = [
+            "ah:owner\tdepot\tlocal",
+            "ah:branch\tretained-snapshot-op1\tlocal",
+            "ah:lease-id\tzfs-retained-snapshot-op1\tlocal",
+            "ah:lease-expires\t1790710390\tlocal",
+            "ah:lifecycle\tretained-snapshot\tlocal",
+        ]
+        .join("\n");
+        let (branch, lease) =
+            parse_retained_child_identity(&output, child).expect("valid props must parse");
+        assert_eq!(branch, "retained-snapshot-op1", "log={}", log.display());
+        assert_eq!(lease, "zfs-retained-snapshot-op1", "log={}", log.display());
+
+        // Non-local source fails closed.
+        let inherited = output.replace(
+            "ah:branch\tretained-snapshot-op1\tlocal",
+            "ah:branch\tretained-snapshot-op1\tinherited from pool/work",
+        );
+        let error = parse_retained_child_identity(&inherited, child)
+            .expect_err("inherited source must fail closed");
+        assert!(
+            error.to_string().contains("not locally set"),
+            "log={}",
+            log.display()
+        );
+
+        // Wrong lifecycle fails closed.
+        let wrong_lifecycle = output.replace(
+            "ah:lifecycle\tretained-snapshot\tlocal",
+            "ah:lifecycle\tephemeral-workspace\tlocal",
+        );
+        let error = parse_retained_child_identity(&wrong_lifecycle, child)
+            .expect_err("non-retained lifecycle must fail closed");
+        assert!(
+            error.to_string().contains("not retained-snapshot"),
+            "log={}",
+            log.display()
+        );
+
+        // Missing property fails closed.
+        let missing: String = output
+            .lines()
+            .filter(|line| !line.starts_with("ah:lease-id"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = parse_retained_child_identity(&missing, child)
+            .expect_err("missing property must fail closed");
+        assert!(
+            error.to_string().contains("is missing"),
+            "log={}",
+            log.display()
+        );
+
+        // Malformed row (extra field) fails closed.
+        let malformed = format!("{output}\nah:branch\tretained-snapshot-op1\tlocal\textra");
+        parse_retained_child_identity(&malformed, child)
+            .expect_err("malformed row must fail closed");
+        std::fs::write(&log, "cascade child identity parse cases green\n")
+            .expect("write cascade parser log");
+    }
+
     /// Verifies that cleanup succeeds for inplace tokens (no-op).
     #[test]
     fn test_cleanup_inplace_token() {
@@ -4073,5 +4808,801 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
             "explicit conflicting metadata must add protection; log={}",
             log.display()
         );
+    }
+
+    /// Cost-logging tests: every substrate operation must report `duration_ms` at
+    /// `debug`, on the failure path as much as the success path, and the space
+    /// figures must carry the bytes they claim to.
+    ///
+    /// The capture harness is a minimal `tracing::Subscriber` rather than a text
+    /// formatter so the assertions can name the level and the fields directly
+    /// instead of pattern-matching rendered output.
+    #[cfg(test)]
+    mod cost_logging_tests {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::level_filters::LevelFilter;
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Level, Metadata, Subscriber};
+
+        #[derive(Clone, Debug)]
+        struct CapturedEvent {
+            level: Level,
+            message: String,
+            fields: BTreeMap<String, String>,
+        }
+
+        impl CapturedEvent {
+            fn field(&self, name: &str) -> Option<&str> {
+                self.fields.get(name).map(String::as_str)
+            }
+
+            fn require(&self, name: &str) -> &str {
+                self.field(name)
+                    .unwrap_or_else(|| panic!("event {:?} is missing field {name}", self))
+            }
+
+            fn duration_ms(&self) -> u64 {
+                self.require("duration_ms").parse().unwrap_or_else(|error| {
+                    panic!("duration_ms is not a number: {error}; {self:?}")
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct FieldVisitor(BTreeMap<String, String>);
+
+        impl Visit for FieldVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_string(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+        }
+
+        struct CapturingSubscriber {
+            max_level: Level,
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+
+        impl Subscriber for CapturingSubscriber {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() <= self.max_level
+            }
+
+            fn max_level_hint(&self) -> Option<LevelFilter> {
+                Some(LevelFilter::from_level(self.max_level))
+            }
+
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                if !self.enabled(event.metadata()) {
+                    return;
+                }
+                let mut visitor = FieldVisitor::default();
+                event.record(&mut visitor);
+                let mut fields = visitor.0;
+                let message = fields.remove("message").unwrap_or_default();
+                self.events.lock().expect("captured events mutex").push(CapturedEvent {
+                    level: *event.metadata().level(),
+                    message,
+                    fields,
+                });
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+
+        /// Run `body` with a capturing subscriber installed on this thread and
+        /// return everything it recorded.
+        fn capture_at<T>(max_level: Level, body: impl FnOnce() -> T) -> (T, Vec<CapturedEvent>) {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let subscriber = CapturingSubscriber {
+                max_level,
+                events: Arc::clone(&events),
+            };
+            let value = tracing::subscriber::with_default(subscriber, body);
+            let captured = events.lock().expect("captured events mutex").clone();
+            (value, captured)
+        }
+
+        fn capture_debug<T>(body: impl FnOnce() -> T) -> (T, Vec<CapturedEvent>) {
+            capture_at(Level::DEBUG, body)
+        }
+
+        fn operations<'a>(events: &'a [CapturedEvent], operation: &str) -> Vec<&'a CapturedEvent> {
+            events
+                .iter()
+                .filter(|event| event.field("operation") == Some(operation))
+                .collect()
+        }
+
+        fn cow_plan() -> Vec<ZfsCleanupAction> {
+            zfs_cow_cleanup_plan(
+                "ah_cost_pool/dataset@ah_snapshot_cost",
+                "ah_cost_pool/dataset-ah_branch_cost",
+            )
+            .expect("cow cleanup plan")
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn successful_teardown_actions_each_report_duration_at_debug() {
+            let executor = RecordingZfsCleanupExecutor::default();
+            let plan = cow_plan();
+            let (result, events) = capture_debug(|| {
+                execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, None)
+            });
+            let log = write_test_log(
+                "cost-logging-success",
+                &format!("result={result:?}\nevents={events:#?}\n"),
+            );
+            let _failure_log = FailureLog(&log);
+
+            assert!(
+                result.is_ok(),
+                "teardown must still succeed; log={}",
+                log.display()
+            );
+            assert_eq!(
+                executor.actions(),
+                plan,
+                "timing must not change which actions run; log={}",
+                log.display()
+            );
+
+            let unmounts = operations(&events, "zfs_unmount");
+            let deletes = operations(&events, "zfs_delete");
+            assert_eq!(
+                unmounts.len(),
+                1,
+                "one unmount must be timed; log={}",
+                log.display()
+            );
+            assert_eq!(
+                deletes.len(),
+                2,
+                "clone and origin snapshot deletes must both be timed; log={}",
+                log.display()
+            );
+
+            for event in unmounts.iter().chain(deletes.iter()) {
+                assert_eq!(
+                    event.level,
+                    Level::DEBUG,
+                    "cost lines are debug-level diagnostics; log={}",
+                    log.display()
+                );
+                assert_eq!(
+                    event.field("component"),
+                    Some("ah-fs-snapshots"),
+                    "log={}",
+                    log.display()
+                );
+                assert_eq!(event.field("outcome"), Some("ok"), "log={}", log.display());
+                assert_eq!(
+                    event.message,
+                    "ZFS substrate operation completed",
+                    "log={}",
+                    log.display()
+                );
+                // Presence and plausibility: a fake executor returns immediately, so
+                // the only defensible upper bound is "not absurd".
+                assert!(
+                    event.duration_ms() < 60_000,
+                    "duration_ms must be a plausible millisecond count; log={}",
+                    log.display()
+                );
+                assert!(
+                    event.require("operations_total").parse::<u64>().expect("total") >= 1,
+                    "per-run operation total must accompany each line; log={}",
+                    log.display()
+                );
+                event.require("duration_ms_total");
+            }
+            assert_eq!(
+                unmounts[0].field("target"),
+                Some("ah_cost_pool/dataset-ah_branch_cost"),
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                deletes[1].field("target"),
+                Some("ah_cost_pool/dataset@ah_snapshot_cost"),
+                "the origin snapshot delete must be attributed to the snapshot; log={}",
+                log.display()
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn failing_teardown_actions_still_report_duration() {
+            let plan = cow_plan();
+
+            let unmount_failure = FailingZfsCleanupExecutor::new(true, false);
+            let (unmount_result, unmount_events) = capture_debug(|| {
+                execute_zfs_cleanup_plan(
+                    &unmount_failure,
+                    &plan,
+                    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                    None,
+                )
+            });
+
+            let delete_failure = FailingZfsCleanupExecutor::new(false, true);
+            let (delete_result, delete_events) = capture_debug(|| {
+                execute_zfs_cleanup_plan(
+                    &delete_failure,
+                    &plan,
+                    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                    None,
+                )
+            });
+
+            let log = write_test_log(
+                "cost-logging-failure",
+                &format!(
+                    "unmount_result={unmount_result:?}\nunmount_events={unmount_events:#?}\n\
+                 delete_result={delete_result:?}\ndelete_events={delete_events:#?}\n"
+                ),
+            );
+            let _failure_log = FailureLog(&log);
+
+            assert!(
+                unmount_result.is_err() && delete_result.is_err(),
+                "logging must not rescue a failing teardown; log={}",
+                log.display()
+            );
+
+            let failed_unmount = operations(&unmount_events, "zfs_unmount");
+            assert_eq!(
+                failed_unmount.len(),
+                1,
+                "the failing unmount must still be reported; log={}",
+                log.display()
+            );
+            assert_eq!(
+                failed_unmount[0].level,
+                Level::DEBUG,
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                failed_unmount[0].field("outcome"),
+                Some("error"),
+                "log={}",
+                log.display()
+            );
+            assert!(
+                failed_unmount[0].duration_ms() < 60_000,
+                "a slow failure is exactly what a reader hunts, so it must carry duration_ms; log={}",
+                log.display()
+            );
+            assert!(
+                failed_unmount[0].require("error").contains("simulated unmount failure"),
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                failed_unmount[0].message,
+                "ZFS substrate operation failed",
+                "log={}",
+                log.display()
+            );
+
+            let failed_delete = operations(&delete_events, "zfs_delete");
+            assert!(
+                !failed_delete.is_empty(),
+                "the failing delete must still be reported; log={}",
+                log.display()
+            );
+            assert_eq!(
+                failed_delete[0].field("outcome"),
+                Some("error"),
+                "log={}",
+                log.display()
+            );
+            assert!(
+                failed_delete[0].duration_ms() < 60_000,
+                "log={}",
+                log.display()
+            );
+            assert!(
+                failed_delete[0].require("error").contains("simulated delete failure"),
+                "log={}",
+                log.display()
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn cost_lines_do_not_appear_at_info() {
+            let executor = RecordingZfsCleanupExecutor::default();
+            let plan = cow_plan();
+            let (result, events) = capture_at(Level::INFO, || {
+                let planned = execute_zfs_cleanup_plan(
+                    &executor,
+                    &plan,
+                    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                    None,
+                );
+                // The space figures share the same level budget, and their extra
+                // `zfs list` must not be paid for at info either.
+                log_zfs_space_before_destroy(
+                    &DaemonClient::with_socket_path("/nonexistent/ah-cost-logging.sock"),
+                    "ah_cost_pool/dataset@ah_snapshot_cost",
+                );
+                planned
+            });
+            let log = write_test_log(
+                "cost-logging-not-info",
+                &format!("result={result:?}\nevents={events:#?}\n"),
+            );
+            let _failure_log = FailureLog(&log);
+
+            assert!(result.is_ok(), "log={}", log.display());
+            assert!(
+                events.is_empty(),
+                "per-operation cost diagnostics must stay at debug; log={}",
+                log.display()
+            );
+        }
+
+        #[derive(Default)]
+        struct SpaceProbeRecordingExecutor {
+            probed: Mutex<Vec<String>>,
+        }
+
+        impl ZfsCleanupExecutor for SpaceProbeRecordingExecutor {
+            fn execute_zfs_cleanup_action(
+                &self,
+                _action: &ZfsCleanupAction,
+                _lifecycle: &str,
+                _exact_identity: Option<(&str, &str)>,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn log_space_before_destroy(&self, target: &str) {
+                self.probed.lock().expect("probed targets mutex").push(target.to_string());
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn space_is_measured_for_every_destroyed_target_and_nothing_else() {
+            let executor = SpaceProbeRecordingExecutor::default();
+            let plan = cow_plan();
+            let result =
+                execute_zfs_cleanup_plan(&executor, &plan, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, None);
+            let probed = executor.probed.lock().expect("probed targets mutex").clone();
+            let log = write_test_log(
+                "cost-logging-space-wiring",
+                &format!("result={result:?}\nprobed={probed:#?}\n"),
+            );
+            let _failure_log = FailureLog(&log);
+
+            assert!(result.is_ok(), "log={}", log.display());
+            assert_eq!(
+                probed,
+                vec![
+                    "ah_cost_pool/dataset-ah_branch_cost".to_string(),
+                    "ah_cost_pool/dataset@ah_snapshot_cost".to_string(),
+                ],
+                "space must be measured once per destroyed target, before the destroy, \
+             and never for an unmount; log={}",
+                log.display()
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn space_measurements_report_bytes_and_running_totals() {
+            let ((), events) = capture_debug(|| {
+                emit_zfs_space(
+                    "ah_cost_pool/dataset@ah_snapshot_cost",
+                    "before_destroy",
+                    Some((38_912, 302_055_424)),
+                );
+                emit_zfs_space(
+                    "ah_cost_pool/dataset-ah_branch_cost",
+                    "before_destroy",
+                    Some((1_024, 4_096)),
+                );
+                emit_zfs_space("ah_cost_pool/dataset@absent", "usage_query", None);
+            });
+            let log = write_test_log(
+                "cost-logging-space-values",
+                &format!("events={events:#?}\n"),
+            );
+            let _failure_log = FailureLog(&log);
+
+            let space = operations(&events, "zfs_space");
+            assert_eq!(space.len(), 3, "log={}", log.display());
+            for event in &space {
+                assert_eq!(event.level, Level::DEBUG, "log={}", log.display());
+                assert_eq!(
+                    event.field("component"),
+                    Some("ah-fs-snapshots"),
+                    "log={}",
+                    log.display()
+                );
+            }
+
+            assert_eq!(
+                space[0].field("used_bytes"),
+                Some("38912"),
+                "the unique bytes a destroy would release must be reported; log={}",
+                log.display()
+            );
+            assert_eq!(
+                space[0].field("referenced_bytes"),
+                Some("302055424"),
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                space[0].field("phase"),
+                Some("before_destroy"),
+                "log={}",
+                log.display()
+            );
+
+            let first_total: u64 = space[0].require("used_bytes_total").parse().expect("total");
+            let second_total: u64 = space[1].require("used_bytes_total").parse().expect("total");
+            let first_count: u64 = space[0].require("measurements_total").parse().expect("count");
+            let second_count: u64 = space[1].require("measurements_total").parse().expect("count");
+            assert_eq!(
+                second_total - first_total,
+                1_024,
+                "the per-run byte total must accumulate, so the last line answers \
+             'how many bytes in total'; log={}",
+                log.display()
+            );
+            assert_eq!(
+                second_count - first_count,
+                1,
+                "the per-run measurement count must accumulate; log={}",
+                log.display()
+            );
+
+            assert_eq!(
+                space[2].message,
+                "ZFS resource space could not be measured",
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                space[0].message,
+                "ZFS resource space measured",
+                "log={}",
+                log.display()
+            );
+            assert_eq!(
+                space[2].field("space"),
+                Some("unavailable"),
+                "an unmeasurable target must say so rather than report a wrong figure; log={}",
+                log.display()
+            );
+            assert_eq!(
+                space[2].field("used_bytes"),
+                None,
+                "no byte figure may be invented when the substrate did not answer; log={}",
+                log.display()
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn the_extra_space_query_is_paid_for_only_when_debug_is_listening() {
+            // The measurement costs one `zfs list` per destroyed target, which a
+            // teardown of a hundred snapshots would feel. The gate is what makes
+            // that acceptable, so it is asserted directly rather than inferred
+            // from the absence of a log line.
+            let (at_debug, _) = capture_debug(zfs_space_logging_enabled);
+            let (at_info, _) = capture_at(Level::INFO, zfs_space_logging_enabled);
+            assert!(
+                at_debug,
+                "a debug subscriber must get the space figures it asked for"
+            );
+            assert!(
+                !at_info,
+                "no debug subscriber means no extra zfs invocation at all"
+            );
+        }
+
+        #[test]
+        fn zfs_space_fields_parse_the_substrate_output_shape() {
+            assert_eq!(
+                parse_zfs_space_fields("38912\t302055424\n"),
+                Some((38_912, 302_055_424))
+            );
+            assert_eq!(parse_zfs_space_fields(""), None);
+            assert_eq!(parse_zfs_space_fields("38912\n"), None);
+            assert_eq!(parse_zfs_space_fields("-\t-\n"), None);
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn space_query_never_fails_for_an_unknown_target() {
+            // Diagnostics must not be able to change a teardown's outcome, so the
+            // query has no error path of its own: an absent dataset, an absent
+            // `zfs`, and an absent daemon all mean "no figure".
+            let client = DaemonClient::with_socket_path("/nonexistent/ah-cost-logging.sock");
+            let (measured, _events) =
+                capture_debug(|| query_zfs_space(&client, "ah_cost_pool_absent/dataset_absent"));
+            assert_eq!(measured, None);
+        }
+
+        /// A provider pointed at a daemon socket that does not exist. Every
+        /// substrate call fails at the transport, which is exactly the shape needed
+        /// to prove the *failure* path of each real call site reports its cost —
+        /// without a pool, a daemon, or root.
+        fn unreachable_provider() -> ZfsProvider {
+            ZfsProvider {
+                daemon_client: DaemonClient::with_socket_path(
+                    "/nonexistent/ah-cost-logging-provider.sock",
+                ),
+            }
+        }
+
+        fn cost_test_identity(branch: &str, lease: &str, lifecycle: &str) -> ZfsResourceIdentity {
+            ZfsResourceIdentity {
+                owner: b"ah-cost-logging".to_vec(),
+                branch: branch.as_bytes().to_vec(),
+                lease_id: lease.as_bytes().to_vec(),
+                lease_expires_epoch: 4_000_000_000,
+                lifecycle: lifecycle.as_bytes().to_vec(),
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn every_substrate_call_site_reports_its_cost_even_when_it_fails() {
+            let provider = unreachable_provider();
+            let workspace_root = tempfile::tempdir().expect("create workspace tempdir");
+            let workspace = PreparedWorkspace {
+                exec_path: workspace_root.path().to_path_buf(),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::Zfs,
+                cleanup_token: "zfs:cow-v2:ah_cost_pool/dataset@snap:ah_cost_pool/clone"
+                    .to_string(),
+            };
+            let retained_plan = ZfsRetainedSnapshotPlan {
+                source_dataset: "ah_cost_pool/dataset".to_string(),
+                snapshot_name: "ah_cost_pool/dataset@ah_snapshot_retained-snapshot-cost"
+                    .to_string(),
+                label: Some("cost".to_string()),
+                metadata: HashMap::new(),
+                identity: cost_test_identity(
+                    "retained-snapshot-cost",
+                    "zfs-retained-snapshot-cost",
+                    ZFS_LIFECYCLE_RETAINED_SNAPSHOT,
+                ),
+            };
+            let workspace_plan = ZfsWorkspaceAllocationPlan {
+                source_dataset: "ah_cost_pool/dataset".to_string(),
+                origin_snapshot: "ah_cost_pool/dataset@ah_snapshot_branch-cost".to_string(),
+                private_snapshot: Some("ah_cost_pool/dataset@ah_snapshot_branch-cost".to_string()),
+                clone: "ah_cost_pool/dataset-ah_branch_branch-cost".to_string(),
+                workspace_relpath: PathBuf::new(),
+                identity: cost_test_identity(
+                    "branch-cost",
+                    "zfs-workspace:branch-cost",
+                    ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+                ),
+            };
+            // A branch allocation from an existing snapshot has no private
+            // snapshot to create, so it reaches the clone — the step the plan
+            // above never gets to, because its snapshot creation fails first.
+            let branch_plan = ZfsWorkspaceAllocationPlan {
+                private_snapshot: None,
+                ..workspace_plan.clone()
+            };
+            let retained_ref = SnapshotRef {
+                id: retained_plan.snapshot_name.clone(),
+                label: None,
+                provider: SnapshotProviderKind::Zfs,
+                meta: HashMap::new(),
+            };
+
+            let (outcomes, events) = capture_debug(|| {
+                // (operation, the target the line must be attributed to, result)
+                vec![
+                    (
+                        "zfs_plan_retained_snapshot",
+                        "cost".to_string(),
+                        provider
+                            .plan_retained_snapshot(&workspace, Some("cost"), "cost")
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    ),
+                    (
+                        "zfs_snapshot_create",
+                        retained_plan.snapshot_name.clone(),
+                        provider
+                            .allocate_retained_snapshot_plan(&retained_plan)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    ),
+                    (
+                        "zfs_snapshot_create",
+                        workspace_plan
+                            .private_snapshot
+                            .clone()
+                            .expect("workspace plan has a private snapshot"),
+                        provider
+                            .allocate_workspace_plan(&workspace_plan, WorkingCopyMode::CowOverlay)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    ),
+                    (
+                        "zfs_clone_create",
+                        branch_plan.clone.clone(),
+                        provider
+                            .allocate_workspace_plan(&branch_plan, WorkingCopyMode::CowOverlay)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    ),
+                    (
+                        "zfs_delete",
+                        retained_plan.snapshot_name.clone(),
+                        provider
+                            .cleanup_retained_snapshot_exact(
+                                &retained_plan.snapshot_name,
+                                "retained-snapshot-cost",
+                                "zfs-retained-snapshot-cost",
+                            )
+                            .map_err(|error| error.to_string()),
+                    ),
+                    (
+                        "zfs_mount_readonly",
+                        retained_ref.id.clone(),
+                        provider
+                            .mount_readonly(&retained_ref)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    ),
+                ]
+            });
+            let log = write_test_log(
+                "cost-logging-call-sites",
+                &format!("outcomes={outcomes:#?}\nevents={events:#?}\n"),
+            );
+            let _failure_log = FailureLog(&log);
+
+            for (operation, target, outcome) in &outcomes {
+                assert!(
+                    outcome.is_err(),
+                    "{operation} must still fail without a daemon, unchanged by logging; log={}",
+                    log.display()
+                );
+                let line = operations(&events, operation)
+                    .into_iter()
+                    .find(|line| line.field("target") == Some(target.as_str()))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{operation} on {target} must report its cost; log={}",
+                            log.display()
+                        )
+                    });
+                assert_eq!(
+                    line.level,
+                    Level::DEBUG,
+                    "{operation} must report at debug; log={}",
+                    log.display()
+                );
+                assert_eq!(
+                    line.field("outcome"),
+                    Some("error"),
+                    "{operation} failed, so its line must say so; log={}",
+                    log.display()
+                );
+                assert!(
+                    line.duration_ms() < 60_000,
+                    "{operation} must carry a plausible duration_ms even though it failed; log={}",
+                    log.display()
+                );
+                assert!(
+                    !line.require("error").is_empty(),
+                    "{operation} must carry its cause; log={}",
+                    log.display()
+                );
+            }
+
+            // The retained snapshot's space is measured before its destroy is
+            // attempted, so a snapshot that then fails to be destroyed is still
+            // described.
+            let measured = operations(&events, "zfs_space")
+                .into_iter()
+                .find(|line| line.field("target") == Some(retained_plan.snapshot_name.as_str()))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the retained snapshot's space must be measured before its destroy; log={}",
+                        log.display()
+                    )
+                });
+            assert_eq!(
+                measured.field("phase"),
+                Some("before_destroy"),
+                "log={}",
+                log.display()
+            );
+            // The clone's space comes from the cleanup-plan path instead — the
+            // privileged executor's own measurement, on the rollback the failed
+            // allocation above performs.
+            assert!(
+                operations(&events, "zfs_space")
+                    .iter()
+                    .any(|line| line.field("target") == Some(branch_plan.clone.as_str())),
+                "a destroyed clone's space must be measured by the cleanup-plan \
+                 executor as well; log={}",
+                log.display()
+            );
+        }
+
+        #[test]
+        #[serial_test::serial(zfs_cost_logging)]
+        fn snapshot_usage_reports_a_space_line_even_when_it_cannot_be_answered() {
+            let provider = unreachable_provider();
+            let snapshot = SnapshotRef {
+                id: "ah_cost_pool_absent/dataset@ah_snapshot_absent".to_string(),
+                label: None,
+                provider: SnapshotProviderKind::Zfs,
+                meta: HashMap::new(),
+            };
+            let (usage, events) = capture_debug(|| provider.snapshot_usage(&snapshot));
+            let log = write_test_log(
+                "cost-logging-usage-space",
+                &format!("usage={usage:?}\nevents={events:#?}\n"),
+            );
+            let _failure_log = FailureLog(&log);
+
+            let usage = usage.expect("snapshot_usage degrades rather than failing");
+            assert_eq!(
+                usage.used_bytes,
+                None,
+                "an absent snapshot has no figure to report; log={}",
+                log.display()
+            );
+
+            let space = operations(&events, "zfs_space");
+            assert_eq!(
+                space.len(),
+                1,
+                "a usage query must report what it learned, including nothing; log={}",
+                log.display()
+            );
+            assert_eq!(space[0].level, Level::DEBUG, "log={}", log.display());
+            assert_eq!(
+                space[0].field("phase"),
+                Some("usage_query"),
+                "the free measurement must be distinguishable from the one teardown pays for; log={}",
+                log.display()
+            );
+            assert_eq!(
+                space[0].field("space"),
+                Some("unavailable"),
+                "log={}",
+                log.display()
+            );
+        }
     }
 }

@@ -103,6 +103,10 @@ main() {
   # For SPIFFE tests: the agent socket path
   export SPIFFE_ENDPOINT_SOCKET="unix://$AH_SPIRE_SOCKET"
 
+  # process-compose's own API endpoint — see the note in
+  # dev-postgres-setup.sh. A unix socket needs no port band.
+  export PC_SOCKET_PATH="$AH_IDENTITY_DATA/process-compose.sock"
+
   # Create data directory
   mkdir -p "$AH_IDENTITY_DATA"
 

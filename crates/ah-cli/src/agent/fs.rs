@@ -504,7 +504,29 @@ impl AgentHarborFsCommands {
         };
         let label = opts.label.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-        let mut request = ah_snapshot_service::SnapshotRequest::from_workspace(&repo_path);
+        // Snapshot the path the PROVIDER created the working copy at, not the
+        // path we happen to be standing in.
+        //
+        // Inside a path-preserving branch view those differ: the cwd is the
+        // original repository path, which the branch's CoW clone is bound over.
+        // Provider selection resolves a path against the *host* mount table, so
+        // snapshotting the cwd would resolve the branch's PARENT dataset and
+        // snapshot the source — silently writing the branch's history into the
+        // repository it was branched from. `AH_BRANCH_EXEC_PATH` is where the
+        // clone actually lives, which is the dataset a snapshot of this branch
+        // must name.
+        let snapshot_path = crate::branch_context::branch_provider_path_from_env()
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| repo_path.clone());
+        if snapshot_path != repo_path {
+            debug!(
+                "Snapshotting the branch working copy {} rather than the view at {}",
+                snapshot_path.display(),
+                repo_path.display()
+            );
+        }
+
+        let mut request = ah_snapshot_service::SnapshotRequest::from_workspace(&snapshot_path);
         request.label = Some(label.clone());
 
         // When running inside a sandbox, use the provider and cleanup token
@@ -541,7 +563,7 @@ impl AgentHarborFsCommands {
             request.cleanup_token = std::env::var("AH_SNAPSHOT_CLEANUP_TOKEN")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .or_else(|| Some(format!("test:inplace:{}", repo_path.display())));
+                .or_else(|| Some(format!("test:inplace:{}", snapshot_path.display())));
         }
 
         if let Some(socket) = opts.recorder_socket {

@@ -189,6 +189,36 @@ describe('the authoring workspace', () => {
     expect(fs.existsSync(path.join(ws.root, 'AGENTS.md'))).toBe(true);
   });
 
+  it('checks out workflows when the loop runs with the campaign workspace as its cwd', () => {
+    // `ahLibCandidates` roots the asset tree at `<cwd>/.ah/program-authoring`
+    // once its `workflows/` exists. When the loop's cwd IS the campaign
+    // workspace — as in the `loop_mode_implement_program_*` e2e cases — the
+    // second workflows checkout resolved its source to its own destination,
+    // deleted it, and `cpSync` failed with ENOENT on the path it just removed.
+    // A source that is the destination is already checked out.
+    const previous = process.cwd();
+    const previousAhLibDir = process.env.AH_LIB_DIR;
+    process.chdir(tmp);
+    process.env.AH_LIB_DIR = previous;
+    try {
+      const ws = prepareAuthoringWorkspace(tmp);
+      expect(ws.workflowFiles).toBeGreaterThan(0);
+      expect(
+        fs.existsSync(path.join(ws.root, 'workflows', 'milestone-execution', 'implementation.md')),
+      ).toBe(true);
+      // A re-run over the same workspace — where the destination already
+      // exists before the first checkout — is idempotent rather than ENOENT.
+      const again = prepareAuthoringWorkspace(tmp);
+      expect(again.workflowFiles).toBe(ws.workflowFiles);
+      expect(again.loopFiles).toBe(ws.loopFiles);
+      expect(again.gaps).toEqual(ws.gaps);
+    } finally {
+      process.chdir(previous);
+      if (previousAhLibDir === undefined) delete process.env.AH_LIB_DIR;
+      else process.env.AH_LIB_DIR = previousAhLibDir;
+    }
+  });
+
   it('reports what it could not provide instead of leaving a silent gap', () => {
     // A packaged ah-lib that ships assets but no loop sources still authors a
     // program. What it must not do is present an empty example set as a complete

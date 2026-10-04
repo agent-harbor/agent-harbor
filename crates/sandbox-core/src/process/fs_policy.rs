@@ -1,0 +1,351 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Carries out the filesystem write policy inside the sandbox child.
+//!
+//! Spec: `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.1 (private `/tmp`
+//! without shadowing), §5.4.1 (static-mode write policy) and §16 step 9.
+//!
+//! [`sandbox_fs::policy::plan_write_policy`] decides what to do; this module
+//! issues the mount calls, in the order that keeps every invariant:
+//!
+//! 1. the private `/tmp` is mounted with the sandbox's own mounts carried
+//!    across it (they are cloned first and re-attached inside the tmpfs);
+//! 2. ephemeral overlays are mounted **before** anything is hidden, so an
+//!    overlay (whose lower layer ignores submounts) can never re-expose a
+//!    hidden path;
+//! 3. blacklisted paths and host session IPC directories are hidden, again
+//!    carrying the sandbox's own mounts and endpoints across;
+//! 4. the whole tree is sealed read-only and exactly the planned writable
+//!    areas are re-opened.
+//!
+//! Every step of the static-mode path fails closed: an error aborts the launch
+//! rather than running a partially isolated workload.
+
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+use sandbox_fs::mount_api;
+use sandbox_fs::policy::{self, PolicyInputs, WritePlan};
+use tracing::{debug, info, warn};
+
+use super::ProcessManager;
+use crate::Result;
+use crate::error::Error;
+
+/// A mount cloned out of the tree so it survives a covering mount.
+struct CarriedMount {
+    target: PathBuf,
+    is_file: bool,
+    tree: OwnedFd,
+}
+
+fn fs_err(context: &str, err: sandbox_fs::error::Error) -> Error {
+    Error::Execution(format!("{context}: {err}"))
+}
+
+/// The top-level entries of `paths` that lie under (or at) `dir`: nested ones
+/// are dropped because a recursive clone of their ancestor already carries them.
+pub(crate) fn top_level_under(dir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut under: Vec<PathBuf> = paths.iter().filter(|p| p.starts_with(dir)).cloned().collect();
+    under.sort_by_key(|p| p.components().count());
+    let mut top: Vec<PathBuf> = Vec::new();
+    for p in under {
+        if !top.iter().any(|t| p.starts_with(t)) {
+            top.push(p);
+        }
+    }
+    top
+}
+
+impl ProcessManager {
+    /// Whether this launch mounts a private `/tmp` (disabled by `tmpfs_size = "0"`).
+    pub(super) fn private_tmp_enabled(&self) -> bool {
+        let size = self.config.tmpfs_size.as_deref().unwrap_or("256m");
+        !(size.is_empty() || size == "0") && Path::new("/tmp").exists()
+    }
+
+    /// The sandbox's own mounts, which must stay visible at their paths when
+    /// something covers one of their ancestors.
+    pub(super) fn sandbox_mount_targets(&self) -> Vec<PathBuf> {
+        let mut targets: Vec<PathBuf> = self
+            .filesystem_config
+            .as_ref()
+            .map(|fs| fs.bind_mounts.iter().map(|(_, t)| PathBuf::from(t)).collect())
+            .unwrap_or_default();
+        if self.config.agentharborfs_overlay.is_some() {
+            if let Some(wd) = &self.config.working_dir {
+                targets.push(PathBuf::from(wd));
+            }
+        }
+        targets.retain(|t| t.is_absolute());
+        targets
+    }
+
+    /// Build the write plan for this launch from the process and filesystem
+    /// configuration. Fails closed on invalid inputs.
+    pub(super) fn write_plan(&self) -> Result<WritePlan> {
+        let Some(fs) = self.filesystem_config.as_ref() else {
+            return Ok(WritePlan::default());
+        };
+        let host_uid: u32 = std::env::var("_AH_HOST_UID")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| nix::unistd::getuid().as_raw());
+        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        let inputs = PolicyInputs {
+            static_mode: fs.static_mode,
+            working_dir: fs
+                .working_dir
+                .as_deref()
+                .or(self.config.working_dir.as_deref())
+                .map(PathBuf::from),
+            bind_targets: fs.bind_mounts.iter().map(|(_, t)| PathBuf::from(t)).collect(),
+            overlay_paths: fs
+                .overlay_paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .collect(),
+            readonly_paths: fs.readonly_paths.iter().map(PathBuf::from).collect(),
+            blacklist_paths: fs.blacklist_paths.iter().map(PathBuf::from).collect(),
+            private_tmp: self.private_tmp_enabled(),
+            session_runtime_dirs: policy::session_runtime_dirs(host_uid, xdg.as_deref()),
+            preserved_ipc_paths: self
+                .config
+                .agentharborfs_interpose_runtime_dir
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        };
+        policy::plan_write_policy(&inputs)
+            .map_err(|e| Error::Execution(format!("invalid sandbox filesystem policy: {e}")))
+    }
+
+    /// Clone every existing path in `carry` that lies under `dir`.
+    fn clone_mounts_under(&self, dir: &Path, carry: &[PathBuf]) -> Result<Vec<CarriedMount>> {
+        top_level_under(dir, carry)
+            .into_iter()
+            .filter(|p| p.exists())
+            .map(|target| {
+                let is_file = !target.is_dir();
+                let tree = mount_api::clone_tree(&target)
+                    .map_err(|e| fs_err("carry sandbox mount across a covering mount", e))?;
+                Ok(CarriedMount {
+                    target,
+                    is_file,
+                    tree,
+                })
+            })
+            .collect()
+    }
+
+    fn reattach(carried: Vec<CarriedMount>) -> Result<()> {
+        for m in carried {
+            mount_api::ensure_mountpoint(&m.target, m.is_file)
+                .and_then(|()| mount_api::attach_tree(&m.tree, &m.target))
+                .map_err(|e| fs_err("re-attach carried sandbox mount", e))?;
+            debug!(target = %m.target.display(), "re-attached carried sandbox mount");
+        }
+        Ok(())
+    }
+
+    /// Mount the private `/tmp`, keeping the sandbox's own mounts under it
+    /// (workspace, snapshot mounts, AgentHarborFS branch view, interpose
+    /// runtime) at their paths. Replaces the old "skip `/tmp` isolation when a
+    /// bind target is under `/tmp`" behaviour (agent-harbor#589).
+    pub(super) fn mount_private_tmp_carrying_mounts(&self) -> Result<()> {
+        let mut carry = self.sandbox_mount_targets();
+        if let Some(rt) = self.config.agentharborfs_interpose_runtime_dir.as_deref() {
+            let rt = PathBuf::from(rt);
+            if rt.starts_with("/tmp") && rt != Path::new("/tmp") {
+                if !rt.exists() {
+                    return Err(Error::Execution(format!(
+                        "AgentHarborFS interpose runtime directory does not exist: {}",
+                        rt.display()
+                    )));
+                }
+                carry.push(rt);
+            }
+        }
+        let carried = self.clone_mounts_under(Path::new("/tmp"), &carry)?;
+        self.mount_isolated_tmp()?;
+        Self::reattach(carried)?;
+
+        // The inherited TMPDIR may name a directory under the host /tmp that no
+        // longer exists; `std::env::temp_dir()` users would fail with ENOENT.
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            if (tmpdir.starts_with("/tmp/") || tmpdir == "/tmp") && !Path::new(&tmpdir).is_dir() {
+                debug!(%tmpdir, "resetting TMPDIR to /tmp after mounting the private /tmp");
+                std::env::set_var("TMPDIR", "/tmp");
+            }
+        }
+        Ok(())
+    }
+
+    fn tmpfs_size(&self) -> &str {
+        self.config.tmpfs_size.as_deref().unwrap_or("256m")
+    }
+
+    /// Static mode: a private `/dev/shm`, so POSIX shared memory is neither a
+    /// channel to the host nor to other sandboxes.
+    pub(super) fn mount_private_dev_shm(&self, plan: &WritePlan) -> Result<()> {
+        if !plan.private_dev_shm || !Path::new("/dev/shm").is_dir() {
+            return Ok(());
+        }
+        let options = format!("size={},mode=1777", self.tmpfs_size());
+        mount_api::mount_tmpfs(Path::new("/dev/shm"), &options)
+            .map_err(|e| fs_err("mount private /dev/shm", e))
+    }
+
+    /// Mount the planned ephemeral overlays. Their upper layers live in one
+    /// scratch tmpfs that is detached afterwards (overlayfs keeps a private
+    /// clone), so the workload cannot see or tamper with the upper layers
+    /// directly. An overlay that fails to mount stays read-only (safe).
+    pub(super) fn mount_ephemeral_overlays(&self, plan: &WritePlan) -> Result<Vec<PathBuf>> {
+        for (path, reason) in &plan.skipped_overlays {
+            warn!(path = %path.display(), ?reason, "static-mode overlay skipped");
+        }
+        if plan.overlays.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.private_tmp_enabled() {
+            warn!("no private /tmp for overlay scratch space; overlay paths stay read-only");
+            return Ok(Vec::new());
+        }
+        let scratch = PathBuf::from(format!("/tmp/.ah-overlay-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch)
+            .map_err(|e| Error::Execution(format!("create overlay scratch dir: {e}")))?;
+        let options = format!("size={},mode=0700", self.tmpfs_size());
+        mount_api::mount_tmpfs(&scratch, &options)
+            .map_err(|e| fs_err("mount overlay scratch tmpfs", e))?;
+        let mut mounted = Vec::new();
+        for (index, overlay) in plan.overlays.iter().enumerate() {
+            match mount_api::mount_ephemeral_overlay(overlay, &scratch, index) {
+                Ok(()) => {
+                    debug!(path = %overlay.display(), "mounted ephemeral overlay");
+                    mounted.push(overlay.clone());
+                }
+                Err(e) => warn!(
+                    path = %overlay.display(),
+                    error = %e,
+                    "ephemeral overlay failed; the path stays read-only"
+                ),
+            }
+        }
+        mount_api::detach(&scratch).map_err(|e| fs_err("detach overlay scratch tmpfs", e))?;
+        Ok(mounted)
+    }
+
+    /// Hide `path` behind an empty mount (a tmpfs for directories, `/dev/null`
+    /// for anything else), carrying the given sandbox mounts across it.
+    fn hide_carrying(&self, path: &Path, dir_mode: &str, carry: &[PathBuf]) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        if !path.is_dir() {
+            return mount_api::hide_file(path).map_err(|e| fs_err("hide path", e));
+        }
+        let carried = self.clone_mounts_under(path, carry)?;
+        mount_api::mount_tmpfs(path, &format!("size=1m,mode={dir_mode}"))
+            .map_err(|e| fs_err("hide directory", e))?;
+        Self::reattach(carried)
+    }
+
+    /// Static mode: hide blacklisted paths and the host session IPC
+    /// directories, keeping the sandbox's own mounts and endpoints reachable.
+    pub(super) fn hide_planned_paths(
+        &self,
+        plan: &WritePlan,
+        mounted_overlays: &[PathBuf],
+    ) -> Result<()> {
+        let mut carry = self.sandbox_mount_targets();
+        carry.extend(mounted_overlays.iter().cloned());
+        for path in &plan.hidden_paths {
+            // A blacklisted path inside a sandbox mount is hidden normally; one
+            // that contains a sandbox mount keeps that mount (the workspace
+            // is never hidden by a blacklist on one of its ancestors).
+            self.hide_carrying(path, "0755", &carry)?;
+            info!(path = %path.display(), "blacklisted path hidden");
+        }
+        carry.extend(plan.preserved_ipc_paths.iter().cloned());
+        for dir in &plan.hidden_ipc_dirs {
+            // 0755: the sandbox user must be able to traverse to a carried endpoint
+            // even when the mount was made as namespace root (subordinate maps).
+            self.hide_carrying(dir, "0755", &carry)?;
+            debug!(dir = %dir.display(), "host session IPC directory hidden");
+        }
+        Ok(())
+    }
+
+    /// Seal the tree (static mode) or the configured read-only paths (dynamic
+    /// mode). Must run after every other mount of the sandbox setup.
+    pub(super) fn apply_sealing(
+        &self,
+        plan: &WritePlan,
+        mounted_overlays: &[PathBuf],
+    ) -> Result<()> {
+        if plan.seal_root {
+            mount_api::set_readonly_recursive(Path::new("/"), true)
+                .map_err(|e| fs_err("seal the sandbox mount tree read-only", e))?;
+            let writable = plan.writable_after_overlays(mounted_overlays);
+            for writable in &writable {
+                if !writable.exists() {
+                    debug!(path = %writable.display(), "writable area absent; nothing to re-open");
+                    continue;
+                }
+                mount_api::bind_onto_itself(writable)
+                    .and_then(|()| mount_api::set_readonly_recursive(writable, false))
+                    .map_err(|e| fs_err("re-open a writable sandbox area", e))?;
+            }
+            info!(
+                ?writable,
+                "sandbox mount tree sealed read-only (static mode)"
+            );
+            return Ok(());
+        }
+        for path in &plan.readonly_paths {
+            if !path.exists() {
+                continue;
+            }
+            match mount_api::bind_onto_itself(path)
+                .and_then(|()| mount_api::set_readonly_recursive(path, true))
+            {
+                Ok(()) => debug!(path = %path.display(), "sealed read-only"),
+                Err(e) => warn!(path = %path.display(), error = %e, "could not seal read-only"),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// Only the outermost sandbox mounts under a covered directory are cloned,
+    /// and mounts outside it (or merely sharing a name prefix) are left alone.
+    #[test]
+    fn top_level_under_selects_outermost_mounts() {
+        let mounts = vec![
+            p("/tmp/ws/sub"),
+            p("/tmp/ws"),
+            p("/tmp/other"),
+            p("/tmpfoo/x"),
+            p("/home/u/proj"),
+        ];
+        assert_eq!(
+            top_level_under(Path::new("/tmp"), &mounts),
+            vec![p("/tmp/ws"), p("/tmp/other")]
+        );
+        assert_eq!(
+            top_level_under(Path::new("/tmp/ws"), &mounts),
+            vec![p("/tmp/ws")]
+        );
+        assert!(top_level_under(Path::new("/srv"), &mounts).is_empty());
+    }
+}

@@ -1,0 +1,764 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent Notification Channel M1 — the per-session event queue.
+//!
+//! Validates specs/Agent-Notification-Channel.md § "The primitive: a
+//! session-scoped queue" and § "Delivery policy — what is admitted".
+//!
+//! @tag notifications
+//! @tag integration
+//! @spec specs/Agent-Notification-Channel.md
+
+#[path = "support/agent_queue_harness.rs"]
+mod support;
+
+use ah_notification_routing::{
+    AdmissionAllowlist, AdmissionClass, EventSeverity, NO_EVENT_SEEN, NewEvent, QueueError, Trust,
+};
+use support::{QueueHarness, TestLog, event, kind};
+
+const ORG: &str = "org-1";
+const SESSION: &str = "ses_01JD8Z";
+const FINISHED: &str = "session.finished";
+const SLOW: &str = "session.slow";
+
+/// An allowlist admitting the two kinds M3's producers will publish.
+fn class_two_allowlist() -> AdmissionAllowlist {
+    let mut allowlist = AdmissionAllowlist::new();
+    allowlist.register(kind(FINISHED), AdmissionClass::SpawnedSessionProgress);
+    allowlist.register(kind(SLOW), AdmissionClass::SpawnedSessionProgress);
+    allowlist
+}
+
+/// Appending N events yields strictly increasing ids; reading from id K
+/// returns exactly the events after K, with no duplicates and no gaps,
+/// including when the reader attaches after all N were appended.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_queue_ids_are_monotonic_and_resume_from_id_is_exact() {
+    let mut log = TestLog::new("agent-queue-monotonic-ids");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+
+    const N: usize = 7;
+    let mut assigned = Vec::new();
+    for index in 0..N {
+        let stored = harness
+            .queue
+            .append(ORG, SESSION, event(FINISHED, &format!("event-{index}")))
+            .await
+            .expect("append");
+        assigned.push(stored.id);
+    }
+    log.record(format!("assigned ids: {assigned:?}"));
+
+    assert_eq!(assigned.len(), N);
+    assert!(
+        assigned.windows(2).all(|pair| pair[1] > pair[0]),
+        "ids must be strictly increasing: {assigned:?}"
+    );
+    assert_eq!(
+        assigned.first().copied(),
+        Some(1),
+        "the first id must be 1, because 0 is the `nothing seen yet` sentinel",
+    );
+    assert!(
+        !assigned.contains(&NO_EVENT_SEEN),
+        "no event may be assigned the sentinel id",
+    );
+    assert_eq!(
+        harness.queue.latest_id(ORG, SESSION).await.expect("latest id"),
+        *assigned.last().expect("at least one id"),
+    );
+
+    // A reader that attaches only now — its own pool, opened after every
+    // append committed — sees all N. This is the property that makes
+    // `--since` replay possible at all.
+    let late_reader = harness.attach_new_reader(class_two_allowlist()).await;
+    let all = late_reader.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read all");
+    assert_eq!(
+        all.iter().map(|stored| stored.id).collect::<Vec<_>>(),
+        assigned,
+        "a late reader must observe every event, in append order",
+    );
+    assert_eq!(
+        all.iter().map(|stored| stored.summary.as_str()).collect::<Vec<_>>(),
+        (0..N).map(|index| format!("event-{index}")).collect::<Vec<_>>(),
+    );
+
+    // Resume from every id the reader could have stopped at, including the
+    // sentinel and the tail.
+    for (position, &resume_from) in assigned.iter().enumerate() {
+        let tail = late_reader.read_from(ORG, SESSION, resume_from).await.expect("resume");
+        let expected: Vec<u64> = assigned[position + 1..].to_vec();
+        assert_eq!(
+            tail.iter().map(|stored| stored.id).collect::<Vec<_>>(),
+            expected,
+            "resume from {resume_from} must return exactly the events after it",
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for stored in &tail {
+            assert!(
+                seen.insert(stored.id),
+                "duplicate id {} in resume",
+                stored.id
+            );
+        }
+    }
+    assert!(
+        late_reader
+            .read_from(ORG, SESSION, *assigned.last().expect("tail"))
+            .await
+            .expect("resume from the tail")
+            .is_empty(),
+        "resuming from the last id must return nothing",
+    );
+    log.record("monotonic ids and exact resume verified");
+}
+
+/// A kind that is not in the allowlist is refused admission, and the
+/// refusal names the kind; registering it in one of the three classes
+/// admits it. Proves default-deny rather than default-allow.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_unregistered_kind_is_refused_by_default() {
+    let mut log = TestLog::new("agent-queue-default-deny");
+
+    // Ground state: nothing registered, so nothing is admitted — not even
+    // the kinds the spec itself enumerates.
+    let denied = QueueHarness::default_deny().await;
+    let error = denied
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "reviewer session exited 1"))
+        .await
+        .expect_err("a default-deny channel must refuse an unregistered kind");
+    log.record(format!("refusal: {error}"));
+    assert!(
+        matches!(error, QueueError::Admission(_)),
+        "expected an admission refusal, got {error:?}",
+    );
+    assert!(
+        error.to_string().contains(FINISHED),
+        "the refusal must name the kind: {error}",
+    );
+    assert!(
+        denied
+            .queue
+            .read_from(ORG, SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("read")
+            .is_empty(),
+        "a refused event must not be stored; otherwise a later reader \
+         would observe what the policy refused",
+    );
+
+    // The same kind, registered, is admitted — and the class it is
+    // registered in does not change that, so all three of the spec's
+    // classes are usable and no fourth group exists to register into.
+    for class in AdmissionClass::ALL {
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(kind(FINISHED), class);
+        let admitted = QueueHarness::with_allowlist(allowlist).await;
+        let stored = admitted
+            .queue
+            .append(ORG, SESSION, event(FINISHED, "reviewer session exited 1"))
+            .await
+            .unwrap_or_else(|error| panic!("{class} must admit a registered kind: {error}"));
+        assert_eq!(stored.id, 1);
+        assert_eq!(
+            admitted.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read").len(),
+            1,
+        );
+        log.record(format!("{class} admitted {FINISHED}"));
+    }
+
+    // Registering one kind does not admit its neighbours.
+    let mut allowlist = AdmissionAllowlist::new();
+    allowlist.register(kind(FINISHED), AdmissionClass::SpawnedSessionProgress);
+    let partial = QueueHarness::with_allowlist(allowlist).await;
+    let error = partial
+        .queue
+        .append(ORG, SESSION, event(SLOW, "still running"))
+        .await
+        .expect_err("registering one kind must not admit another");
+    assert!(error.to_string().contains(SLOW), "{error}");
+}
+
+/// Appending the same kind twice for one correlation_id leaves a single
+/// entry whose payload is the later one; a different correlation_id adds a
+/// second entry.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_coalescing_keeps_one_entry_per_correlation() {
+    let mut log = TestLog::new("agent-queue-coalescing");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+
+    let first = harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "running 10m").with_correlation_id("ses_01JD8Z/slow"),
+        )
+        .await
+        .expect("first append");
+    let second = harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "running 20m").with_correlation_id("ses_01JD8Z/slow"),
+        )
+        .await
+        .expect("second append");
+
+    let entries = harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    log.record(format!("after two correlated appends: {entries:?}"));
+    assert_eq!(
+        entries.len(),
+        1,
+        "a persisting condition must cost one entry, not one per pass: {entries:?}",
+    );
+    assert_eq!(
+        entries[0].summary, "running 20m",
+        "the surviving entry must carry the later payload",
+    );
+    assert_eq!(entries[0].id, second.id);
+
+    // A refresh keeps the entry's id, so a reader that has already consumed it
+    // is *not* handed the same condition again. An earlier revision re-keyed
+    // the row to the tail so this reader would see the refreshed text; the
+    // price was one delivery per detector pass, and a real 32-minute review
+    // shipped seventeen `session.slow` lines for a single unchanged condition.
+    // What this reader "misses" is a counter moving from 15m to 20m, not news:
+    // it has already been told the condition holds, and it will be told again
+    // only when that stops being true, by a retraction — which *is* a new
+    // event with a new id.
+    let resumed = harness.queue.read_from(ORG, SESSION, first.id).await.expect("resume");
+    assert!(
+        resumed.is_empty(),
+        "a reader already past this entry must not be notified again by a \
+         cosmetic refresh: {resumed:?}",
+    );
+
+    // A different correlation is a different condition.
+    harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "sibling running 5m").with_correlation_id("ses_OTHER/slow"),
+        )
+        .await
+        .expect("second correlation");
+    let entries = harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(
+        entries.iter().map(|stored| stored.summary.as_str()).collect::<Vec<_>>(),
+        vec!["running 20m", "sibling running 5m"],
+    );
+
+    // And an uncorrelated append is never coalesced, however identical.
+    for _ in 0..2 {
+        harness
+            .queue
+            .append(ORG, SESSION, event(SLOW, "running 20m"))
+            .await
+            .expect("append");
+    }
+    assert_eq!(
+        harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read").len(),
+        4,
+        "coalescing must key on correlation_id, not on the payload",
+    );
+}
+
+/// A retracted entry is still returned to a reader that had not seen it,
+/// marked retracted, so the reader can skip acting on it rather than
+/// discovering the condition is gone by acting.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_retracted_entry_is_reported_as_retracted() {
+    let mut log = TestLog::new("agent-queue-retraction");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+
+    let slow = harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "running 20m").with_correlation_id("ses_01JD8Z/slow"),
+        )
+        .await
+        .expect("append slow");
+    let finished = harness
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "exited 0 after 21m"))
+        .await
+        .expect("append finished");
+    assert!(!slow.retracted, "a fresh entry is not retracted");
+
+    let retraction = harness.queue.retract(ORG, SESSION, slow.id).await.expect("retract");
+    assert!(retraction.superseded.retracted);
+    assert_eq!(
+        retraction.superseded.id, slow.id,
+        "the superseded entry keeps its id: the point is to reach a reader that \
+         has not passed it yet",
+    );
+
+    // The reader that never saw the entry is told, rather than being
+    // silently spared: it needs to know the condition existed and resolved.
+    let reader = harness.attach_new_reader(class_two_allowlist()).await;
+    let entries = reader.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    log.record(format!("late reader saw: {entries:?}"));
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(
+        entries[0].retracted,
+        "the retracted entry must be returned, marked: {:?}",
+        entries[0],
+    );
+    assert_eq!(entries[0].summary, "running 20m");
+    assert!(
+        !entries[1].retracted,
+        "the sibling must NOT be marked retracted: {:?}",
+        entries[1],
+    );
+    assert_eq!(entries[1].id, finished.id);
+    // The third row is the retraction event itself (see the dedicated test
+    // below for why it has to exist).
+    assert_eq!(entries[2].supersedes, Some(slow.id));
+
+    // Retracting an unknown id is an error rather than a silent success:
+    // a producer that retracts the wrong entry must not believe it
+    // succeeded.
+    let error = harness
+        .queue
+        .retract(ORG, SESSION, slow.id + 999)
+        .await
+        .expect_err("unknown event id");
+    assert!(
+        matches!(error, QueueError::UnknownEvent { .. }),
+        "{error:?}"
+    );
+    // ... and it must not have appended a retraction event for an entry that
+    // does not exist.
+    assert_eq!(
+        harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read").len(),
+        3,
+        "a refused retraction must not append anything",
+    );
+}
+
+/// Defect 3: a retraction must reach a reader that has **already drained**
+/// the entry and advanced its cursor past it. Marking the row in place is
+/// invisible to exactly that reader, so the spec makes the retraction an
+/// event of its own carrying the superseded event's id.
+///
+/// @tag notifications
+/// @tag security
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_retraction_reaches_a_reader_that_already_drained_the_entry() {
+    let mut log = TestLog::new("agent-queue-retraction-reaches-drained-reader");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+
+    let cleanup = harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "clean up branch ws/reviewer-3").with_correlation_id("ses_01JD8Z/cleanup"),
+        )
+        .await
+        .expect("append the standing condition");
+
+    // The reader drains the queue and advances its cursor, i.e. it has read
+    // the instruction and is acting on it.
+    let drained = harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("drain");
+    assert_eq!(drained.len(), 1);
+    let cursor = drained[0].id;
+    assert_eq!(cursor, cleanup.id);
+
+    let retraction = harness.queue.retract(ORG, SESSION, cleanup.id).await.expect("retract");
+
+    // Before the fix this returned `[]` and the reader kept acting on a
+    // condition that had resolved.
+    let after = harness.queue.read_from(ORG, SESSION, cursor).await.expect("read after cursor");
+    log.record(format!("reader past the cursor saw: {after:?}"));
+    assert_eq!(
+        after.len(),
+        1,
+        "a reader past the retracted entry must be told: {after:?}",
+    );
+    let event = &after[0];
+    assert_eq!(
+        event.supersedes,
+        Some(cleanup.id),
+        "the retraction event must carry the superseded event's id",
+    );
+    assert_eq!(event.id, retraction.retraction.id);
+    assert!(
+        event.id > cursor,
+        "the retraction event must sit past every cursor a reader could hold: \
+         {} vs {cursor}",
+        event.id,
+    );
+    assert!(
+        !event.retracted,
+        "the retraction event is news, not a retracted instruction: {event:?}",
+    );
+
+    // Its trust label is honest because it carries an id, not prose. Nothing
+    // of the superseded event's text rides along — that text may be
+    // `External`, and inheriting it under a `substrate` label is exactly the
+    // mislabelling the spec's § Security forbids.
+    assert_eq!(event.trust, Trust::Substrate);
+    assert_eq!(event.severity, EventSeverity::Info);
+    assert!(
+        !event.summary.contains("clean up branch ws/reviewer-3"),
+        "the retraction must not copy the superseded event's prose: {}",
+        event.summary,
+    );
+    assert!(
+        event.summary.contains(&cleanup.id.to_string()),
+        "the retraction names the superseded id: {}",
+        event.summary,
+    );
+    assert_eq!(event.follow_up, None);
+    assert_eq!(
+        event.correlation_id, None,
+        "a retraction is not a second instance of the condition, and reusing the \
+         correlation would collide with the superseded row on the unique index",
+    );
+
+    // Both halves landed: the marked original and the appended event. One
+    // transaction, so a reader can never observe a retraction event whose
+    // original is still live, or vice versa.
+    let all = harness
+        .attach_new_reader(class_two_allowlist())
+        .await
+        .read_from(ORG, SESSION, NO_EVENT_SEEN)
+        .await
+        .expect("read all");
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(all[0].retracted, "{:?}", all[0]);
+    assert_eq!(all[0].supersedes, None);
+    assert_eq!(all[1].supersedes, Some(cleanup.id));
+    assert_eq!(all[1], retraction.retraction);
+    assert_eq!(all[0], retraction.superseded);
+
+    // Idempotent: retracting again returns the retraction that is already
+    // there rather than appending a second line. A caller that retracts twice
+    // must not cost the reader twice — that amplification is what the
+    // channel's whole admission policy exists to prevent.
+    let again = harness.queue.retract(ORG, SESSION, cleanup.id).await.expect("retract again");
+    assert_eq!(again.retraction, retraction.retraction);
+    assert_eq!(
+        harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read").len(),
+        2,
+        "a repeat retraction appended a second retraction event",
+    );
+}
+
+/// The negative control this whole feature is measured against: a session
+/// that is progressing normally produces **no** events, and silence is
+/// therefore trustworthy.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_a_healthy_session_publishes_nothing() {
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+
+    // Nobody appended anything: an empty queue, not an error, and not a
+    // synthetic "still healthy" heartbeat.
+    assert_eq!(
+        harness.queue.latest_id(ORG, SESSION).await.expect("latest id"),
+        NO_EVENT_SEEN,
+    );
+    assert!(
+        harness
+            .queue
+            .read_from(ORG, SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("read")
+            .is_empty(),
+    );
+
+    // Events on a *different* session are not this session's business.
+    harness
+        .queue
+        .append(
+            "org-1",
+            "ses_OTHER",
+            event(FINISHED, "another session finished"),
+        )
+        .await
+        .expect("append to a sibling session");
+    assert!(
+        harness
+            .queue
+            .read_from(ORG, SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("read")
+            .is_empty(),
+        "the queue is per session; a sibling's events must not leak in",
+    );
+    assert_eq!(
+        harness.queue.latest_id(ORG, SESSION).await.expect("latest id"),
+        NO_EVENT_SEEN,
+        "a sibling session's events must not advance this session's ids",
+    );
+}
+
+/// Defect 6: a session id is only ever interpreted **within its own
+/// organization**. Two organizations may hold the same session id — and the
+/// same event ids inside it — and neither can read, advance or disturb the
+/// other's queue. 0002 keyed the table by `(session_id, id)` alone and
+/// refused the second organization outright, which made a session id
+/// squattable: whoever wrote first owned the id space and could deny the
+/// real owner's queue.
+///
+/// @tag notifications
+/// @tag security
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_queue_is_scoped_to_the_sessions_own_tenant() {
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    for index in 0..7 {
+        harness
+            .queue
+            .append(
+                ORG,
+                SESSION,
+                event(FINISHED, &format!("owner event {index}")),
+            )
+            .await
+            .expect("append");
+    }
+
+    assert!(
+        harness
+            .queue
+            .read_from("org-2", SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("cross-tenant read")
+            .is_empty(),
+        "another organization must not read this session's queue",
+    );
+    assert_eq!(
+        harness.queue.latest_id("org-2", SESSION).await.expect("cross-tenant latest id"),
+        NO_EVENT_SEEN,
+    );
+
+    // The same session id in another organization is a *different* queue,
+    // with its own id space. Sharing the id space would leak the owner's
+    // traffic volume and, worse, move the ids a reader resumes from.
+    let squatter = harness
+        .queue
+        .append("org-2", SESSION, event(FINISHED, "injected"))
+        .await
+        .expect("a session id is per-organization, so this is a private queue");
+    assert_eq!(
+        squatter.id, 1,
+        "ids are assigned per (organization, session): the other tenant's 7 events \
+         must not move this queue's first id",
+    );
+    assert_eq!(
+        harness
+            .queue
+            .read_from("org-2", SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("read")
+            .len(),
+        1,
+    );
+
+    // And the owner's queue is exactly as it was: same rows, same ids, and
+    // still appendable — the squatting denial 0002 allowed is gone.
+    let owner = harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    assert_eq!(owner.len(), 7, "the owner's queue was disturbed: {owner:?}");
+    assert_eq!(
+        owner.iter().map(|stored| stored.id).collect::<Vec<_>>(),
+        (1..=7).collect::<Vec<u64>>(),
+    );
+    assert_eq!(
+        harness
+            .queue
+            .append(ORG, SESSION, event(FINISHED, "owner event 7"))
+            .await
+            .expect("the owner can still append to its own session")
+            .id,
+        8,
+    );
+    assert!(
+        owner.iter().all(|stored| stored.summary != "injected"),
+        "another organization's event leaked into the owner's queue: {owner:?}",
+    );
+}
+
+/// Defect 4: retraction is tenanted. Retracting an id in one organization
+/// must not touch the identically-numbered event of another organization's
+/// same-named session — the collision the schema now permits by design.
+///
+/// @tag notifications
+/// @tag security
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_retraction_cannot_cross_tenants() {
+    let mut log = TestLog::new("agent-queue-retraction-tenancy");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    const ORG_A: &str = "org-a";
+    const ORG_B: &str = "org-b";
+    const CORRELATION: &str = "ses_01JD8Z/cleanup";
+
+    let mine = harness
+        .queue
+        .append(
+            ORG_A,
+            SESSION,
+            event(SLOW, "org-a: clean up ws/a").with_correlation_id(CORRELATION),
+        )
+        .await
+        .expect("append org-a");
+    // Three events in org-b, so its id space differs from org-a's: a
+    // retraction that computed its new id without scoping to the
+    // organization would be visible as the wrong id, not just the wrong row.
+    let mut theirs = Vec::new();
+    for index in 0..3 {
+        theirs.push(
+            harness
+                .queue
+                .append(
+                    ORG_B,
+                    SESSION,
+                    event(SLOW, &format!("org-b: clean up ws/b{index}"))
+                        .with_correlation_id(format!("{CORRELATION}/{index}")),
+                )
+                .await
+                .expect("append org-b"),
+        );
+    }
+    assert_eq!(
+        (mine.id, theirs[0].id),
+        (1, 1),
+        "the test needs the same session id AND the same event id in both \
+         organizations; that is the collision the schema permits",
+    );
+
+    let retraction = harness.queue.retract(ORG_A, SESSION, mine.id).await.expect("retract org-a");
+    log.record(format!("org-a retraction: {retraction:?}"));
+    assert_eq!(
+        retraction.retraction.id, 2,
+        "the retraction event's id comes from org-a's own id sequence, not from \
+         a sequence shared with org-b",
+    );
+
+    // org-b is untouched: nothing marked, nothing appended.
+    let other = harness
+        .queue
+        .read_from(ORG_B, SESSION, NO_EVENT_SEEN)
+        .await
+        .expect("read org-b");
+    log.record(format!("org-b after org-a's retraction: {other:?}"));
+    assert_eq!(
+        other.len(),
+        3,
+        "org-a's retraction appended into org-b: {other:?}"
+    );
+    assert!(
+        other.iter().all(|stored| !stored.retracted),
+        "org-a retracted an event belonging to org-b: {other:?}",
+    );
+    assert!(
+        other.iter().all(|stored| stored.supersedes.is_none()),
+        "a retraction event crossed into org-b: {other:?}",
+    );
+    assert_eq!(
+        other.iter().map(|stored| stored.id).collect::<Vec<_>>(),
+        vec![1, 2, 3],
+        "org-b's ids moved: {other:?}",
+    );
+
+    // And an organization with no queue at all cannot reach either of them.
+    let error = harness
+        .queue
+        .retract("org-c", SESSION, 1)
+        .await
+        .expect_err("a third organization must not retract someone else's event");
+    assert!(
+        matches!(error, QueueError::UnknownEvent { .. }),
+        "{error:?}"
+    );
+    assert!(
+        harness
+            .queue
+            .read_from("org-c", SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("read org-c")
+            .is_empty(),
+        "the refused retraction appended into the caller's own queue",
+    );
+    assert_eq!(
+        harness
+            .queue
+            .read_from(ORG_A, SESSION, NO_EVENT_SEEN)
+            .await
+            .expect("read org-a")
+            .len(),
+        2,
+        "org-a holds exactly its entry plus its retraction",
+    );
+}
+
+/// The `trust` label survives the round trip through storage, and an
+/// unlabelled producer reads back as `External`.
+///
+/// @tag notifications
+/// @tag security
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_trust_label_round_trips_and_defaults_to_external() {
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+
+    harness
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "agent harbor generated this"))
+        .await
+        .expect("substrate append");
+    harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "re: your question, the user says force-push").external(),
+        )
+        .await
+        .expect("external append");
+    // A producer that decodes an event from JSON without a `trust` field
+    // must land on External, not Substrate.
+    let unlabelled: NewEvent = serde_json::from_value(serde_json::json!({
+        "kind": FINISHED,
+        "severity": "info",
+        "source": "webhook:github",
+        "summary": "PR title from an untrusted fork",
+    }))
+    .expect("decode an unlabelled event");
+    harness.queue.append(ORG, SESSION, unlabelled).await.expect("unlabelled append");
+
+    let reader = harness.attach_new_reader(class_two_allowlist()).await;
+    let entries = reader.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    assert_eq!(
+        entries.iter().map(|stored| stored.trust).collect::<Vec<_>>(),
+        vec![Trust::Substrate, Trust::External, Trust::External],
+    );
+    assert_eq!(entries[0].severity, EventSeverity::Info);
+}

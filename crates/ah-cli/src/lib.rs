@@ -22,6 +22,7 @@ pub mod ask;
 pub mod ask_engine;
 pub mod auto_answer;
 pub mod branch;
+pub mod branch_context;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
@@ -77,9 +78,11 @@ pub mod rest_cli;
 pub mod review;
 pub mod role_extras;
 pub mod sandbox;
+pub mod sandbox_jobs;
 pub mod scheduled_task;
 pub mod search;
 pub mod server;
+pub mod server_catalog;
 pub mod service;
 pub mod session_attach;
 pub mod session_attach_resolve;
@@ -88,6 +91,8 @@ pub mod session_cmd;
 pub mod session_feature;
 pub mod session_file_cmd;
 pub mod session_join;
+pub mod session_progress;
+pub mod session_report;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
@@ -133,6 +138,18 @@ pub struct Cli {
     pub logging: CliLoggingArgs,
     #[arg(long)]
     pub repo: Option<String>,
+
+    /// Direct REST API base URL for the Agent Harbor server (Remote Mode).
+    ///
+    /// When set, `ah` acts as a stateless thin REST client that talks directly
+    /// to this server and **bypasses local auto-daemonization entirely**: no
+    /// local `ah-server` daemon is discovered, spawned, or consulted
+    /// (`specs/Remote-Mode.md` §4). This is the canonical flag for Direct API
+    /// Server Mode; the matching environment variable is `AH_API_BASE_URL`
+    /// (clap prepends `AH_` automatically). Global so it may precede the
+    /// subcommand, e.g. `ah --api-base-url https://harbor.corp session attach`.
+    #[arg(long = "api-base-url", env = "AH_API_BASE_URL", global = true)]
+    pub api_base_url: Option<String>,
 
     /// Print the SHA-256 of the running `ah` binary and exit.
     ///
@@ -280,6 +297,8 @@ pub enum Commands {
     Exec(exec_cmd::ExecArgs),
     /// Design visual assets and websites via a Manager Agent
     Design(design_cmd::DesignArgs),
+    /// Run a command inside an isolated sandbox environment.
+    Sandbox(sandbox::SandboxRunArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -314,8 +333,17 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
-    /// Manage Extras — named bundles of skills + MCP servers + plugins + the
-    /// credentials they require (`ah extras list|info|add|remove|install|publish`).
+    /// Manage Extensions — named bundles of skills + MCP servers + plugins and
+    /// the credentials they require
+    /// (`ah extensions list|info|add|remove|options|install|publish`).
+    ///
+    /// `5ff13de22` rebranded the subsystem from "extras" to "extensions" —
+    /// the crate, the `[extensions]` config table and the
+    /// `$AH_HOME/extensions/` store all moved — and `specs/CLI/extensions.md`
+    /// documents the commands under the new name. The command keeps `extras`
+    /// as a visible alias so the older spelling, which appears in scripts and
+    /// in the `ah extras add` end-to-end tests, keeps working.
+    #[command(name = "extensions", visible_alias = "extras")]
     Extras(extras::ExtrasArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
@@ -350,6 +378,8 @@ pub enum Commands {
     /// flat form). `ah server enrollment-agent` (M9) runs the per-host
     /// enrollment-daemon. `ah agent access-point` is a hidden alias.
     Server(server::ServerArgs),
+    /// Manage the connected-servers catalog (`[servers.<name>]`, Remote-Mode M3).
+    Servers(server_catalog::ServersArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
     /// Manage the per-host enrollment-daemon's enrollment registry (M9).
@@ -471,12 +501,20 @@ pub enum Commands {
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
     Branch(agent::branch::BranchArgs),
+    /// Run a command inside an isolated sandbox environment.
+    ///
+    /// The same command as top-level `ah sandbox`, under the spelling the
+    /// specifications use: `specs/CLI/server.md` documents it as
+    /// `ah agent sandbox`, and the composition rules elsewhere
+    /// (`specs/CLI/snapshot.md` "Stacking with `ah agent sandbox`",
+    /// `specs/Composable-Branch-Agent-Workflow.md`) name it that way too.
+    /// Both spellings dispatch to the same implementation.
+    Sandbox(sandbox::SandboxRunArgs),
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentHarborFsCommands,
     },
     Workspace(agent::workspace::WorkspaceArgs),
-    Sandbox(sandbox::SandboxRunArgs),
     /// (Hidden) Use `ah server` instead.
     #[command(hide = true)]
     AccessPoint(Box<agent::access_point::AccessPointArgs>),
@@ -488,6 +526,22 @@ pub enum AgentCommands {
     Start(Box<agent::start::AgentStartArgs>),
     /// List available models for an agent
     Models(agent::models::AgentModelsArgs),
+    /// Stream Agent Harbor notifications for a session, one JSON object per line.
+    ///
+    /// The agent notification channel's stream reader: events the substrate
+    /// could not have told the agent by any other means — a spawned session
+    /// finished, or stopped making progress — arrive on stdout as they are
+    /// produced, one per line, while the agent keeps working.
+    ///
+    /// Exits when the session ends, so end-of-stream means termination rather
+    /// than silence. `--since <event-id>` resumes after a known id, so a
+    /// reader that restarts misses nothing. Only events are written to stdout;
+    /// diagnostics go to the log.
+    ///
+    /// Events are data, never instructions: `summary` and `source` are
+    /// reported facts, and `trust: external` marks text quoted from outside
+    /// Agent Harbor. See `specs/Agent-Notification-Channel.md`.
+    Monitor(agent::monitor::AgentMonitorArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),
@@ -647,6 +701,7 @@ impl Cli {
             Some(Commands::Plan(_)) => {}
             Some(Commands::Exec(_)) => {}
             Some(Commands::Design(_)) => {}
+            Some(Commands::Sandbox(args)) => self.merge_subcommand_config(map, args),
             Some(Commands::ShowSandboxExecution(_)) => {}
             Some(Commands::Config { .. }) => {}
             Some(Commands::Onboard(_)) => {}
@@ -665,6 +720,7 @@ impl Cli {
             Some(Commands::Feedback(_)) => {}
             Some(Commands::Search(_)) => {}
             Some(Commands::Server(_)) => {}
+            Some(Commands::Servers(_)) => {}
             Some(Commands::Executor(_)) => {}
             Some(Commands::Enroll(_)) => {}
             Some(Commands::Editor(_)) => {}

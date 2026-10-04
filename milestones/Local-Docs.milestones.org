@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Build a comprehensive semantic documentation search tool that indexes all project dependencies from the Nix flake, supports incremental updates, and integrates with Zeal/Dash for CLI-based concept-to-API search
-  :related_specs: [[file:../../flake.nix][flake.nix]], [[file:../Cargo.toml][Cargo.toml]], [[file:../package.json][package.json]]
+  :related_specs: [[file:../flake.nix][flake.nix]], [[file:../Cargo.toml][Cargo.toml]], [[file:../package.json][package.json]]
   :END:
 
   Local-Docs aims to provide semantic search over ALL project documentation, with
@@ -428,7 +428,7 @@
    Add docset generation and querying tools that are already available in nixpkgs
    to the Nix flake devShell. This is a straightforward addition of existing packages.
 
-*** Nixpkgs Availability Summary
+*** Notes: Nixpkgs Availability Summary
 
     | Tool | nixpkgs | Version | Notes |
     |------|---------|---------|-------|
@@ -541,7 +541,7 @@
    documentation to Dash/Zeal docsets. This is required for generating Python package
    docsets.
 
-*** Background
+*** Notes: Background
 
     doc2dash is not available in nixpkgs but is well-maintained on PyPI (v3.1.0).
     It has minimal dependencies that are all available in nixpkgs:

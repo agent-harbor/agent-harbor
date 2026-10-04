@@ -792,6 +792,47 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+### `[notifications]` Section
+
+The soft threshold after which a running command reports itself as `session.slow`
+on the agent notification channel
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "2. Progress
+from sessions this agent spawned").
+
+```toml
+[notifications]
+slow-threshold = "1h"                       # every command
+
+[notifications.slow-threshold-per-command]
+review = "2h"                               # a slow-by-design command raises its own
+```
+
+- `notifications.slow-threshold`: a duration (`45s`, `30m`, `2h`, `1d`; a bare
+  number is seconds) applying to every command.
+- `notifications.slow-threshold-per-command`: a table keyed by command name. More
+  specific than the global key, so it wins against it — this is how a command that
+  is slow by design raises its threshold **without disabling the signal**.
+
+Flag / ENV mapping:
+
+- **Flag**: `--slow-threshold <DURATION>`, a precedence-participating option
+  declared as `Option<String>` with **no clap `default_value`** (a clap-supplied
+  default is indistinguishable from an explicit override and would stomp on the
+  file layers).
+- **ENV**: `AH_SESSION_SLOW_THRESHOLD`.
+
+**Precedence**: the standard chain — CLI flag > `AH_SESSION_SLOW_THRESHOLD` >
+`notifications.slow-threshold-per-command` > `notifications.slow-threshold` >
+built-in default (**1 hour**).
+
+**Zero is refused, not honoured.** A threshold may be raised for a slow-by-design
+command; it may not be zero or disabled. Silence on that channel is what tells a
+supervising agent a session is healthy, and that is only true while the detector
+runs — so turning it off would quietly convert "nothing to report" into "nothing
+is watching". A malformed value is reported against the layer that set it rather
+than silently replaced, so a typo in a repo config cannot restore the default
+while the file says otherwise.
+
 ### `[task]` Section
 
 Task/execution behavior for `ah task`, `ah implement`, `ah plan`, etc. Backed by
@@ -1097,14 +1138,14 @@ api-key = "ah_sec_..."
 name = "default"  # chosen when no other fleet is provided
 
   [[fleet.member]]
-  type = "container"   # refers to a sandbox profile by name (see [[sandbox]] below)
+  type = "container"   # refers to a sandbox profile by name (see [[sandbox-profile]] below)
   profile = "container"
 
   [[fleet.member]]
   type = "remote"      # special value; not a sandbox profile
   url  = "https://ah.office-1.corp/api"  # or `server = "office-1"`
 
-[[sandbox]]
+[[sandbox-profile]]
 name = "container"
 type = "container"      # predefined types with their own options
 ```
@@ -1509,6 +1550,8 @@ value naming another _ordinary_ account on the host is still a redirection, and
   existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
   Unix path is unchanged.
 
+<a id="branch-ensure-privileged-session-prerequisites"></a>
+
 ### `[branch]` Section
 
 Lifecycle hooks for branch/workspace creation. Two optional commands bracket the
@@ -1536,8 +1579,15 @@ post-create = "..."    # runs INSIDE the new branch (cwd = exec_path), AFTER all
 
 Each key accepts either a single string (run via the shell) or an array of
 strings (run as an argv vector without shell interpretation). Hooks receive the
-branch context via environment variables: `AH_BRANCH_ID`, `AH_BRANCH_EXEC_PATH`,
-`AH_BRANCH_PROVIDER`, and `AH_BRANCH_TASK_ID` (when `--task-id` was given).
+same [branch context](Composable-Branch-Agent-Workflow.md#commands) that
+`ah branch exec` exports: `AH_BRANCH_ID`, `AH_BRANCH_PATH` and
+`AH_SNAPSHOT_PROVIDER` are the canonical names, with `AH_BRANCH_EXEC_PATH` and
+`AH_BRANCH_PROVIDER` as legacy aliases of the first two facts, plus
+`AH_BRANCH_TASK_ID` when `--task-id` was given. `pre-create` runs before a
+working copy exists, so both path variables are unset for it; `AH_SNAPSHOT_PROVIDER`
+is likewise unset whenever the branch has no snapshot provider, because the value
+`none` would switch snapshotting off rather than say "unknown". Read the canonical
+names and fall back to the aliases.
 
 Flag / ENV mapping:
 

@@ -549,7 +549,7 @@ an unauthenticated local-only mode.
 - **Executor→Server:** aw‑agent presents `spiffe://<org>/ah/agent/*`; aw‑serve verifies and authorizes. The **SPIFFE ID becomes the executor's canonical ID**.
 - **Server→Executor:** aw‑serve presents `spiffe://<org>/ah/serve`; aw‑agent validates to prevent MITM.
 
-### 3.5 Pluggable Identity Providers (SPIFFE‑first)
+### 3.5 Pluggable Identity Providers (SPIFFE-first)
 
 While SPIFFE via the SPIRE Workload API is the production default, the agent supports a pluggable identity provider interface so operators can bring their own PKI without code changes. SPIFFE remains first‑class and easiest to use; alternatives must still enforce peer verification.
 
@@ -822,6 +822,8 @@ The full design — Stage-A persistent setup, Stage-B per-task
 injection mechanism, Stage-C teardown, server endpoints, per-provider
 templates, and recording-coverage caveats — lives in
 [Managed-Agent-Sandbox-Executor.md](Managed-Agent-Sandbox-Executor.md).
+
+<a id="39-enrollment-agent-daemon-as-per-executor-server-multiplexer"></a>
 
 ### 3.9 Enrollment-agent daemon as per-host multiplexer
 
@@ -1682,6 +1684,7 @@ CREATE TABLE executor_features (
     health          TEXT NOT NULL,
     health_detail   TEXT,
     updated_at      TEXT NOT NULL,
+    org_id          TEXT,                    -- org of the executor's issued SVID
     PRIMARY KEY (executor_id, feature_name)
 );
 CREATE INDEX executor_features_name ON executor_features (feature_name, health);
@@ -1689,6 +1692,23 @@ CREATE INDEX executor_features_name ON executor_features (feature_name, health);
 
 The scheduler reads this table for placement; it is refreshed by the
 `Hello` and `FeaturesReannounce` handlers.
+
+Each row is stamped with `org_id`, the organization authorized by the
+exact SVID the gateway validated at the handshake (never the cleartext
+`Hello` claim). On the hosted backend the column is `uuid NOT NULL`
+(foreign key to `orgs`, cascading on org deletion) and the relation is
+under forced tenant row-level security keyed on it: placement and the
+placement dry run read it only inside the requesting organization's
+signed transaction, the request role may only read it, and the executor
+gateway writes it through one cross-organization policy scoped to its
+dedicated database login, `ah_executor_gateway`
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)).
+The gateway replaces and clears only the rows stamped with the
+organization of the SVID its connection presented: an executor id is not
+unique across organizations (an attested cloud instance id is the
+provider's), so one organization's executor can never erase or overwrite
+another's inventory. A single-user (SQLite) installation leaves the
+column nullable and does not filter on it.
 
 #### Verification points
 

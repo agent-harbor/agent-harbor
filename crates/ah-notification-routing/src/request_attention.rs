@@ -377,6 +377,8 @@ pub fn build_new_notification(
             session_id: opts.session_id.clone(),
             script: opts.script.clone(),
         },
+        // Scripts can quote arbitrary browser or desktop content in the payload.
+        trust: crate::model::Trust::External,
         payload,
         expect_response: opts.expect_response,
         response_schema: opts.response_schema.clone(),
@@ -650,6 +652,8 @@ pub fn build_ampa_new_notification(
             install_id: opts.install_id.clone(),
             adapter: opts.adapter.clone(),
         },
+        // Adapter provenance does not make the relayed message AH-authored.
+        trust: crate::model::Trust::External,
         payload,
         expect_response: opts.expect_response,
         response_schema: opts.response_schema.clone(),
@@ -777,6 +781,8 @@ pub fn build_ampa_rate_limit_notification(
             install_id: opts.install_id.clone(),
             adapter: opts.adapter.clone(),
         },
+        // The adapter supplies the title and body, including carrier responses.
+        trust: crate::model::Trust::External,
         payload,
         expect_response: false,
         response_schema: None,
@@ -862,6 +868,7 @@ mod tests {
                 kind: body.kind,
                 urgency: body.urgency,
                 source: body.source.clone(),
+                trust: body.trust,
                 payload: body.payload.clone(),
                 expect_response: body.expect_response,
                 response_schema: body.response_schema.clone(),

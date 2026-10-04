@@ -6,6 +6,14 @@ last_updated: 2026-06-26
 
 # Configurable Sudo Broker
 
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Core Sudo Broker engine: `✓` ([`crates/ah-sudo-broker`](../../crates/ah-sudo-broker))
+- Privileged execution integration: `✓` ([`crates/ah-fs-snapshots-daemon`](../../crates/ah-fs-snapshots-daemon))
+
+---
+
 ## Overview
 
 The **Sudo Broker** lets an Agent Harbor session grant an agent _scoped,
@@ -634,3 +642,14 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
 - [Prompt Engineering](../Prompt-Engineering.md) — preamble injection point.
 - Prototype: `~/dotfiles/bin/ai-sudo-broker`, `~/dotfiles/bin/ai` (`--sudo-session`).
 - [Sudo for Windows](https://learn.microsoft.com/en-us/windows/advanced-settings/sudo/) — Win11 24H2 sudo modes.
+
+---
+
+## Implementation
+
+- [`crates/ah-sudo-broker`](../../crates/ah-sudo-broker): Privileged command allowlisting, request-sudo interposition, and human approval verification.
+- [`crates/ah-fs-snapshots-daemon`](../../crates/ah-fs-snapshots-daemon): Elevation daemon executing validated and authorized decision tokens.
+
+## Key Integration Tests
+
+- [`crates/ah-sudo-broker/tests`](../../crates/ah-sudo-broker): Evaluates command allowlists, wildcard patterns, dynamic request interception, and token replay prevention.

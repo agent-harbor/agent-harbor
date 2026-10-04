@@ -6,6 +6,7 @@
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use ah_config_types::secret_shielding::{SecretShieldMode, SecretShieldingConfig, SecretSource};
+use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
 use bytes::Bytes;
 use llm_api_proxy::{
     mitm::{
@@ -861,7 +862,17 @@ fn shielding_pair_for(
         .to_string();
     let shielder = Arc::new(RequestShieldRuntime::from_resolved(&resolved));
     // Share the live map (M5): the rehydrator reverses request-minted placeholders.
-    let rehydrator = Arc::new(ResponseRehydrator::from_shared_map(shielder.shared_map()));
+    //
+    // TPWI M16 deliverable 2: constructing one requires a trusted-local witness,
+    // so this end-to-end round trip is by construction a *trusted-local* session's
+    // round trip. The third-party class has no witness to pass and therefore no
+    // rehydrator to build; that half is asserted in `llm-api-proxy`'s
+    // `secret_shielding_activation_gated_on_mode`.
+    let class = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+    let rehydrator = Arc::new(ResponseRehydrator::for_trusted_local(
+        class.trusted_local().expect("trusted-local"),
+        shielder.shared_map(),
+    ));
     (shielder, rehydrator, placeholder)
 }
 

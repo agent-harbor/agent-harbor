@@ -166,11 +166,15 @@ fn test_unsupported_question_is_invalid_not_substituted() {
     );
 
     // ---- Claude CLI: single + multi choice Supported; ACP build INVALID ----
+    // 2.1.142 is a CAPTURED change point; 2.1.272 is the `claude-code-default`
+    // pin, which has no archive of its own and resolves to that change point.
+    // Probe both so the Supported claim covers an archived version AND an
+    // in-window release that only the change-point rule can reach.
     assert!(
         classify(
             &single,
             QuestionAgent::Claude,
-            Some("2.1.77"),
+            Some("2.1.142"),
             AgentMode::Default
         )
         .is_supported()
@@ -179,7 +183,7 @@ fn test_unsupported_question_is_invalid_not_substituted() {
         classify(
             &multi,
             QuestionAgent::Claude,
-            Some("2.1.137"),
+            Some("2.1.272"),
             AgentMode::Default
         )
         .is_supported()
@@ -264,14 +268,26 @@ fn test_unsupported_question_is_invalid_not_substituted() {
 
     // ---- Qwen: `ask_user_question` (Claude-shaped, captured from qwen-code
     // 0.14.5) → single/multi/free Supported; confirmation is NOT (no yes/no type,
-    // unlike Gemini's `ask_user`). ----
+    // unlike Gemini's `ask_user`). Version-pinned because 0.21.4 dropped the
+    // tool, the same way OpenCode's `question` went. ----
     for kind_event in [&single, &multi, &free] {
         assert!(
-            classify(kind_event, QuestionAgent::Qwen, None, AgentMode::Default).is_supported(),
+            classify(
+                kind_event,
+                QuestionAgent::Qwen,
+                Some("0.14.5"),
+                AgentMode::Default
+            )
+            .is_supported(),
             "Qwen ask_user_question supports {kind_event:?}"
         );
     }
-    let v = classify(&confirm, QuestionAgent::Qwen, None, AgentMode::Default);
+    let v = classify(
+        &confirm,
+        QuestionAgent::Qwen,
+        Some("0.14.5"),
+        AgentMode::Default,
+    );
     assert!(
         matches!(
             v.invalid_reason(),
@@ -281,6 +297,19 @@ fn test_unsupported_question_is_invalid_not_substituted() {
             })
         ),
         "Qwen ask_user_question has no yes/no confirmation type; confirmation is invalid, got {v:?}"
+    );
+    let v = classify(
+        &single,
+        QuestionAgent::Qwen,
+        Some("0.21.4"),
+        AgentMode::Default,
+    );
+    assert!(
+        matches!(
+            v.invalid_reason(),
+            Some(InvalidReason::ApprovalGateOnly { .. })
+        ),
+        "Qwen >=0.21.4 dropped `ask_user_question` → approval-gate only, got {v:?}"
     );
 
     // ---- request_permission is NEVER a Supported question mechanism ----
@@ -338,7 +367,7 @@ fn test_too_many_questions_is_invalid_not_truncated() {
         classify(
             &four,
             QuestionAgent::Claude,
-            Some("2.1.77"),
+            Some("2.1.142"),
             AgentMode::Default
         )
         .is_supported()

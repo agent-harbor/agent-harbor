@@ -1335,7 +1335,7 @@ def run_ah_sandbox(
         'exit $__ah_ec\n'
     )
 
-    cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
+    cmd: list[str] = [str(ah_binary), "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     # Mirror run_custom_script: benchmark projects (pip install, cargo fetch,
     # autotools configure, etc.) need network. The sandbox-vs-vanilla
@@ -1589,6 +1589,28 @@ def run_custom_script(
             if show_output:
                 sys.stdout.write(stdout_text)
                 sys.stderr.write(stderr_text)
+            # Show error details and persist logs for failed runs (even
+            # without --show-output), mirroring the AH sandbox branch
+            # below: without this, a failed vanilla cell leaves no
+            # diagnostics behind (its worktree is removed on cleanup).
+            if result.returncode != 0 and not show_output:
+                err_lines = [l for l in stderr_text.splitlines()
+                             if "error" in l.lower() or "fail" in l.lower()]
+                if err_lines:
+                    import re
+                    ansi = re.compile(r'\x1b\[[0-9;]*m')
+                    for line in err_lines[-3:]:
+                        print(f"      {ansi.sub('', line).strip()}", file=sys.stderr)
+                try:
+                    save_failed_run_logs(
+                        repo_dir.name,
+                        "vanilla",
+                        stdout_text,
+                        stderr_text,
+                        snapshot_mode=snapshot_mode,
+                    )
+                except Exception as e:
+                    print(f"    (could not save failed-run logs: {e})", file=sys.stderr)
             t2 = time.time_ns()
             phases["command"] = round((t2 - t1) / 1e6, 2)
 
@@ -1631,7 +1653,7 @@ def run_custom_script(
 
     # AH sandbox.
     assert config.fs_snapshots is not None
-    cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
+    cmd: list[str] = [str(ah_binary), "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     # The bench measures FS overhead, not network isolation. The benchmark
     # scripts pull csources, submodules, depot_tools, cargo deps, etc. — all

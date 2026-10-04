@@ -378,7 +378,6 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     let bash_arg = bash_path.to_string_lossy().to_string();
     let mut child = Command::new(&ah)
         .args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "agentharborfs-fuse",

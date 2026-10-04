@@ -227,7 +227,7 @@ async fn test_executor_selection_filters_by_org_and_team() {
     ServerNodeStore::new(pool).register("node-1", "v", "e").await.unwrap();
     let gateways = ExecutorGatewayStore::new(pool);
     gateways
-        .claim_authorized(CELL, "x-team1", "node-1", 300, org, "sx-t1")
+        .claim_authorized(CELL, "x-team1", "node-1", 300, "sx-t1")
         .await
         .unwrap();
 
@@ -325,5 +325,148 @@ async fn test_executor_selection_filters_by_org_and_team() {
             .map(|gateway| gateway.executor_id)
             .collect::<Vec<_>>(),
         vec!["x-team1"],
+    );
+}
+
+/// Batch 8d: every hosted placement and BYO-selection reader runs inside the
+/// requesting org's signed transaction (`Database::begin_tenant_tx`). On
+/// SQLite that is a plain transaction on one connection, so the connection-
+/// scoped readers must issue every query (the database clock included) on
+/// that connection and never on a side connection from the pool, or a
+/// single-connection pool would wait forever while the transaction holds its
+/// only connection. This runs them on exactly such a pool, under a timeout,
+/// and checks they give the same org- and team-scoped answers as the pool
+/// readers above. It also pins the gateway writer's organization stamp.
+#[tokio::test]
+async fn test_signed_transaction_readers_use_only_the_transaction_connection() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let url = format!("sqlite:{}", dir.path().join("ot5-tx.sqlite").display());
+    let config = ah_local_db::PoolConfig {
+        min_connections: 1,
+        max_connections: 1,
+        connect_timeout: 5,
+        ..Default::default()
+    };
+    let db = Database::open(&url, &config).await.expect("open single-connection database");
+    let pool = db.pool();
+
+    let org = "org-tx";
+    let other_org = "org-other";
+    let (team1, team2) = ("tx-team-1", "tx-team-2");
+    insert_org(pool, org).await;
+    insert_org(pool, other_org).await;
+    insert_team(pool, team1, org).await;
+    insert_team(pool, team2, org).await;
+    // The gateway writer stamps the organization of the executor's SVID.
+    let descriptor = FeatureDescriptor {
+        name: FeatureName::new("browser.automation").unwrap(),
+        version: "1.0.0".to_string(),
+        attributes: Default::default(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    };
+    ExecutorFeaturesStore::new(pool)
+        .replace_features_for_org("tx-team1", org, std::slice::from_ref(&descriptor))
+        .await
+        .unwrap();
+    ExecutorFeaturesStore::new(pool)
+        .replace_features_for_org("other-exec", other_org, std::slice::from_ref(&descriptor))
+        .await
+        .unwrap();
+    let stamps: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT executor_id, org_id FROM executor_features ORDER BY executor_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stamps,
+        vec![
+            ("other-exec".to_string(), Some(other_org.to_string())),
+            ("tx-team1".to_string(), Some(org.to_string())),
+        ],
+        "the gateway writer must stamp each executor's inventory with its SVID's org"
+    );
+    enroll(pool, "tx-team1", org, Some(team1), "stx-t1").await;
+    enroll(pool, "other-exec", other_org, None, "stx-other").await;
+    ExecutorTeamAuthorizationStore::new(pool)
+        .authorize("tx-team1", org, team2)
+        .await
+        .unwrap();
+    ServerNodeStore::new(pool).register("node-tx", "v", "e").await.unwrap();
+    ExecutorGatewayStore::new(pool)
+        .claim_authorized(CELL, "tx-team1", "node-tx", 300, "stx-t1")
+        .await
+        .unwrap();
+
+    let readers = async {
+        let mut tx = db.begin_tenant_tx(org).await.expect("begin the org transaction");
+        let mut observed = Vec::new();
+        for scope in [
+            PlacementScope::team(org, team2),
+            PlacementScope::org(org).for_user("somebody"),
+        ] {
+            let ids: Vec<String> = ExecutorPlacementMatcher::new(pool)
+                .with_scope(scope)
+                .find_candidates_on(&mut tx, &[])
+                .await
+                .expect("scoped placement on the transaction connection")
+                .into_iter()
+                .map(|candidate| candidate.executor_id)
+                .collect();
+            observed.push(format!("placement={ids:?}"));
+        }
+        let owner_scoped: Vec<String> = ExecutorPlacementMatcher::new(pool)
+            .with_owner_scope(PlacementScope::org(org).for_user("somebody"))
+            .find_candidates_on(&mut tx, &[])
+            .await
+            .expect("owner-scoped placement on the transaction connection")
+            .into_iter()
+            .map(|candidate| candidate.executor_id)
+            .collect();
+        // Locally only `issued_svids` scopes the owner-only filter, which keeps
+        // an executor with no enrollment in this org (a single-user deployment
+        // has one org). On hosted PostgreSQL the org-keyed inventory's row
+        // security removes `other-exec` here (see `hosted_boot_pg`).
+        observed.push(format!("owner-scoped placement={owner_scoped:?}"));
+        let selected =
+            ExecutorGatewayStore::active_for_team_on(&mut tx, CELL, org, Some(team2), 1_000, None)
+                .await
+                .expect("gateway selection on the transaction connection")
+                .map(|gateway| gateway.executor_id);
+        let listed: Vec<String> =
+            ExecutorGatewayStore::list_active_for_team_on(&mut tx, CELL, org, Some(team2), 1_000)
+                .await
+                .expect("gateway inventory on the transaction connection")
+                .into_iter()
+                .map(|gateway| gateway.executor_id)
+                .collect();
+        let own_svid = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, org, "stx-t1")
+            .await
+            .unwrap();
+        let foreign_svid = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, org, "stx-other")
+            .await
+            .unwrap();
+        observed.push(format!(
+            "gateway selected={selected:?} listed={listed:?} own svid={:?} foreign svid={:?}",
+            own_svid.map(|row| row.vm_id),
+            foreign_svid.map(|row| row.vm_id),
+        ));
+        tx.commit().await.expect("end the org transaction");
+        observed
+    };
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(30), readers)
+        .await
+        .expect("a connection-scoped reader must not wait for a second pool connection");
+    assert_eq!(
+        observed,
+        vec![
+            "placement=[\"tx-team1\"]".to_string(),
+            "placement=[\"tx-team1\"]".to_string(),
+            "owner-scoped placement=[\"other-exec\", \"tx-team1\"]".to_string(),
+            "gateway selected=Some(\"tx-team1\") listed=[\"tx-team1\"] own svid=Some(\"tx-team1\") \
+             foreign svid=None"
+                .to_string(),
+        ],
+        "the connection-scoped readers must answer exactly like the pool readers"
     );
 }

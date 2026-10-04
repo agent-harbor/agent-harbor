@@ -75,6 +75,7 @@ use utoipa::OpenApi;
         crate::handlers::extras_defaults::set_extra_defaults,
         crate::handlers::config_reload::config_reload,
         crate::handlers::sessions::reconcile_session_delivery,
+        crate::handlers::switch_os::switch_os_session,
     ),
     components(
         schemas(
@@ -106,6 +107,12 @@ use utoipa::OpenApi;
             ah_rest_api_contract::SessionDeliveryReconciliationOutcome,
             ah_rest_api_contract::SessionDeliveryReconciliationRequest,
             ah_rest_api_contract::SessionDeliveryReconciliationResponse,
+            ah_domain_types::OperatingSystem,
+            ah_rest_api_contract::SwitchOsRequest,
+            ah_rest_api_contract::SwitchOsFence,
+            ah_rest_api_contract::SwitchOsFencedFile,
+            ah_rest_api_contract::SwitchOsResponse,
+            ah_rest_api_contract::SwitchOsMaterialization,
             ErrorResponse,
             UnauthorizedError,
             ForbiddenError,

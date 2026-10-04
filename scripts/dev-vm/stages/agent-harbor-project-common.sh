@@ -880,7 +880,13 @@ export AH_DEV_MODE="${AH_DEV_MODE:-1}"
 
 exec "$@"
 EOF
-  if ah_project_can_sudo; then
+  # AH_TEST_NO_SYSTEM_DEVSHELL_INSTALL forces the user install even when
+  # sudo works. The test wrapper exports it for every Rust test: without it,
+  # a stage test on a machine with passwordless sudo installs the wrapper to
+  # /usr/local/bin, and every later starting-point test takes the cached
+  # branch against a fixture that has no default.sh (exit 127). Production
+  # VM provisioning never sets it, so the system install there is unchanged.
+  if ah_project_can_sudo && [[ -z "${AH_TEST_NO_SYSTEM_DEVSHELL_INSTALL:-}" ]]; then
     sudo -n install -d -m 0755 "$out_dir"
     sudo -n install -m 0644 "$env_tmp" "$out_dir/$safe_name.sh"
     sudo -n install -d -m 0755 /usr/local/bin

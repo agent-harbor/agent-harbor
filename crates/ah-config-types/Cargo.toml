@@ -19,6 +19,9 @@ ah-domain-types = { workspace = true }
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
 shellexpand = "3"
+# Parsing the `[servers.<name>]` catalog for `parse_servers_catalog`, shared by
+# the `ah servers` CLI and the daemon's `config/reload` "servers" subsystem.
+toml = { workspace = true }
 utoipa = { version = "5", optional = true }
 
 [dev-dependencies]
@@ -26,4 +29,3 @@ config-core = { path = "../config-core" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-toml = { workspace = true }

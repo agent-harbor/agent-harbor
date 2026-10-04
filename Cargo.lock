@@ -1163,6 +1163,7 @@ dependencies = [
  "ah-manager-agent",
  "ah-mux",
  "ah-mux-core",
+ "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-recorder",
@@ -1281,6 +1282,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "tonic",
  "tonic-prost",
  "tower",
@@ -1618,17 +1620,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cred-test-server"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "axum 0.7.9",
+ "chrono",
+ "clap",
+ "data-encoding",
+ "dirs 5.0.1",
+ "hmac",
+ "p256",
+ "rand_core 0.6.4",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ah-credentials"
 version = "0.6.1"
 dependencies = [
  "aes-gcm",
+ "ah-authenticator",
  "ah-config-types",
+ "ah-cred-test-server",
  "ah-domain-types",
+ "ah-vault-crypto",
  "anyhow",
  "argon2",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "config-core",
+ "data-encoding",
  "dirs 5.0.1",
  "fs2",
  "jsonschema 0.17.1",
@@ -1645,6 +1677,7 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
+ "uuid",
  "wiremock",
  "zeroize",
 ]
@@ -2364,6 +2397,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-mcp-egress"
+version = "0.6.1"
+dependencies = [
+ "ah-config-types",
+ "ah-mcp-egress",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-migrate"
 version = "0.6.1"
 dependencies = [
@@ -2494,6 +2537,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonschema 0.29.1",
+ "proptest",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2892,6 +2936,8 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-cred-test-server",
+ "ah-credentials",
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
  "ah-devcontainer",
@@ -2950,6 +2996,7 @@ dependencies = [
  "dunce",
  "ed25519-dalek",
  "ethereum_ssz",
+ "eventsource-client",
  "fs2",
  "fuser",
  "futures",
@@ -5616,7 +5663,9 @@ name = "browser-credentials-migration"
 version = "0.6.1"
 dependencies = [
  "aes",
+ "ah-credentials",
  "cbc",
+ "chrono",
  "ci-skip-tracker",
  "hmac",
  "libc",
@@ -15794,6 +15843,7 @@ name = "sandbox-fs"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "libc",
  "nix 0.27.1",
  "serde",
  "serde_json",
@@ -15811,6 +15861,7 @@ dependencies = [
  "ah-snapshot-service",
  "anyhow",
  "cgroup-enforcement-tests",
+ "nix 0.27.1",
  "sandbox-core",
  "sandbox-fs",
  "tempfile",

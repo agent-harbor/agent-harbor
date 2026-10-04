@@ -764,7 +764,7 @@
    copilot, qwen, cursor, or amp. M13 realigns the model to the real supported set and
    builds/validates a native-TUI recognizer for every supported agent.
 
-*** First part (LANDED 2026-07-06): screen-size-adaptive recognizer + proxy-driven question content
+*** Notes: First part (LANDED 2026-07-06): screen-size-adaptive recognizer + proxy-driven question content
     This hardens the native-TUI question automation proven in M12, which had to
     HACK the recorder PTY to a fixed 80x24 so the recognizer's emulator geometry
     matched (M12 blocker #5). Two changes remove that constraint and shift the
@@ -818,7 +818,7 @@
       status: passing
       file: crates/ah-tui/src/native_tui_question_pipe.rs
 
-*** Second part (LANDED 2026-07-06): supported-set realignment + per-agent recognizer verdicts
+*** Notes: Second part (LANDED 2026-07-06): supported-set realignment + per-agent recognizer verdicts
 *** Deliverables
     - [X] Realign =QuestionAgent= / =capabilities.rs= to the =AgentSoftware= supported set:
       DROPPED the unsupported =Cline=/=Continue=/=Aider= entries (no launcher, not an
@@ -1144,8 +1144,8 @@
       the tool_use was discarded and Claude received an empty =end_turn=. Added an
       =AskUserQuestion= PASS-THROUGH case (mirroring Codex's =request_user_input=)
       plus =AskUserQuestion= to the claude-code valid-tools profile. Two fast tests
-      lock this: =question_tool_use_for_claude_2_1_123_scripts_ask_user_question=
-      (emission) and =claude_2_1_123_prompt_is_served_ask_user_question_tool_use=
+      lock this: =question_tool_use_for_claude_cli_scripts_ask_user_question=
+      (emission) and =claude_cli_prompt_is_served_ask_user_question_tool_use=
       (the FULL serving path against the real scenario — reproduces the empty
       end_turn without the fix, in 0.01s, no agent needed).
    9. After answering the question Claude proceeded to the post-answer =runCmd= (a
@@ -1164,8 +1164,8 @@
       description: Real Claude renders AskUserQuestion, the recorder pipe detects + answers, and the SAME Claude continues to the post-answer step (rendered=true AND continued=true); LLM-only mocked. A genuine PASS — the recorder's production recognizer confirms the real "Which authentication method…" prompt + JWT/Sessions options on-screen, and notes.md gains the post-answer effect. Reproduced continued=true at low load; contention can still yield an honest startup skip.
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
-    - test_name: claude_2_1_123_prompt_is_served_ask_user_question_tool_use
-      description: The mock proxy, given the real native_tui_ask_user_question.yaml scenario + a Claude 2.1.123 prompt, SERVES an AskUserQuestion tool_use (not empty end_turn) through the full process_request path. Fast (in-process), no agent.
+    - test_name: claude_cli_prompt_is_served_ask_user_question_tool_use
+      description: The mock proxy, given the real native_tui_ask_user_question.yaml scenario + a prompt from the PINNED Claude CLI (claude-code-default, read from nix/agent-versions.nix), SERVES an AskUserQuestion tool_use (not empty end_turn) through the full process_request path. Fast (in-process), no agent.
     - test_name: e2e_claude_question_round_trip
       description: ACP mode. EVIDENCED BLOCKER (honest #[ignore], not a faked pass), verified first-hand by driving real claude-agent-acp 0.32.0 (embedding claude-code 2.1.123) over its ACP server: the proxy serves claude's genuine AskUserQuestion tool_call (the questions payload appears in the ACP stream), but the ADAPTER DISABLES it in the ACP context — session/update tool_call_update status:"failed" rawOutput "<tool_use_error>Error: No such tool available: AskUserQuestion. AskUserQuestion exists but is not enabled in this context…</tool_use_error>". Claude never routes an answerable request to the client (the ONLY session/request_permission in the turn is the Bash marker's approval gate, whose rawInput has NO questions); it then hallucinates the answer and proceeds, so a landed marker (answer=notes.md hardcoded) is NOT proof of a round-trip. Same class as gemini (self-resolves) / codex-acp (adapter drops it) — an agent ACP-surface limitation, NOT an AH/proxy bug (no AH answer-handler added — there is nothing to answer). Reproduced identical 2×. Un-gate only if a future claude-agent-acp build ENABLES AskUserQuestion in the ACP context AND routes it to the client. Claude's genuine AskUserQuestion is covered over its NATIVE TUI (e2e_native_tui_question_real_agent_claude, passing); its ACP approval gate by the ACP matrix; its ACP marker round-trip by remote_agent_matrix_claude_real_agent_over_ssh.
       status: blocked

@@ -1112,6 +1112,7 @@ log-level = "debug"  # overrides system
 
         // Test with all config-relevant options provided
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_level(ah_logging::CliLogLevel::Debug),
             repo: None,
@@ -1155,6 +1156,7 @@ log-level = "debug"  # overrides system
 
         // Test with no config-relevant options provided
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_args(),
             repo: None,
@@ -1194,6 +1196,7 @@ log-level = "debug"  # overrides system
 
         // Test with only some options provided
         let cli = Cli {
+            api_base_url: None,
             config: Some("config.toml".to_string()), // This should be skipped
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: Some("/path/to/repo".to_string()), // This should be skipped
@@ -1235,6 +1238,7 @@ log-level = "debug"  # overrides system
         use crate::{Cli, Commands};
 
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_all_cli_file_options(),
             repo: None,
@@ -1607,6 +1611,7 @@ editor = "vim"
 
         // Create CLI with some overrides
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_level(ah_logging::CliLogLevel::Debug), // Should override env
             repo: Some(repo_dir.to_string_lossy().to_string()),
@@ -1679,6 +1684,7 @@ editor = "vim"
         // When repo commands are implemented, this test can be expanded
 
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: None,
@@ -1744,6 +1750,7 @@ editor = "vim"
         };
 
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_level(ah_logging::CliLogLevel::Debug),
             repo: None,
@@ -1795,6 +1802,7 @@ editor = "vim"
         };
 
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: None,
@@ -1840,6 +1848,7 @@ editor = "vim"
         };
 
         let cli = Cli {
+            api_base_url: None,
             config: None,
             logging: logging_with_level(ah_logging::CliLogLevel::Warn),
             repo: None,

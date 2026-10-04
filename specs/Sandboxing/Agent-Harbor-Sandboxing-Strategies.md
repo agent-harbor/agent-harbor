@@ -1,3 +1,14 @@
+# Agent Harbor Sandboxing Strategies
+
+## Implementation Status
+
+- Status: Implemented (`✓`)
+- Cross-platform sandbox provider abstraction: `✓` ([`crates/ah-sandbox`](../../crates/ah-sandbox))
+- Platform implementations (Linux, macOS, Windows): `✓` ([`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux), [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
+- CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+
+---
+
 > **Scope:** Blocksense **agent-harbor** project. The primary "developer" is an **AI agent**, with humans able to enter sessions for manual testing. This document captures the **cross‑strategy, platform‑agnostic requirements** for sandboxed development. Strategy‑specific designs live in separate documents (e.g., _Local Sandboxing on Linux_).
 
 ## Strategies in scope
@@ -70,3 +81,19 @@
 - Enabling internet egress or container/VM support is a **conscious, explicit action** documented by the tooling.
 - Clear test matrix validating isolation (process, filesystem, network) and resource limits.
 - All sandbox behaviors are configurable via user/project/org configuration files, with CLI flags providing per-session overrides (see Configuration.md for details).
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux): Linux sandboxing implementation.
+- [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos): macOS Seatbelt sandboxing implementation.
+- [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows): Windows AppContainer, Job Object, and token sandboxing implementation.
+- [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): `ah sandbox` command implementation.
+
+## Key Integration Tests
+
+- [`crates/ah-cli/tests/sandbox_path_classes.rs`](../../crates/ah-cli/tests/sandbox_path_classes.rs): Validates path policy classification invariants across platforms.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs`](../../crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs): Validates Windows sandboxing execution.
+- [`crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs): Validates Linux/macOS workspace isolation.

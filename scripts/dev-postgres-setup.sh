@@ -87,6 +87,13 @@ main() {
   export AH_DEV_PGHOST="127.0.0.1"
   export AH_DEV_DATABASE_URL="postgres://$AH_DEV_PGHOST:$AH_DEV_PGPORT/agent_harbor"
 
+  # process-compose's own API endpoint. A TCP port would need a fourth
+  # hand-tuned band next to PostgreSQL's, Vault's and SPIRE's, and would
+  # still collide with anything else on a shared machine — the default
+  # 8080 reliably does. A unix socket under this worktree's state
+  # directory is isolated by construction.
+  export PC_SOCKET_PATH="$base_dir/process-compose.sock"
+
   # Create data directory
   mkdir -p "$AH_DEV_PGDATA"
 

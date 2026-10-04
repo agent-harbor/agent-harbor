@@ -194,7 +194,15 @@ pub fn decide_zfs_owner_lease(
     }
 }
 
-fn zfs_intent_is_persistent(resource_kind: &str) -> bool {
+/// Whether this durable resource kind outlives the process that allocated it.
+///
+/// Public because it is the *definition* of the distinction two other places
+/// depend on: `ah branch create` chooses between a session-owned and a
+/// persistent kind when it plans, and the owner-liveness worker in `ah-cli` has
+/// to know whether the death of its owner is authority to destroy anything. A
+/// promotion that produced a kind this function did not recognize would be a
+/// silent no-op, so promoters assert against it.
+pub fn zfs_intent_is_persistent(resource_kind: &str) -> bool {
     matches!(
         resource_kind,
         "persistent-workspace-closure"

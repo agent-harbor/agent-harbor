@@ -313,7 +313,7 @@ mount paths to the standard ah-agents source paths.
 5. **Mount manifest + bootstrap script** —
    `ensure_credential_mounts` in `run_vm_task` + the in-VM
    `ah-vm-cred-bootstrap` shipped in the base image.
-6. **Smoke test** —
+6. <a id="m6--smoke-test"></a>**Smoke test** —
    `ah agent start --sandbox --sandbox-type vm --vm-orchestrator tart
 --vm-name ah-test-runner-macos --agent claude-code --prompt
 "echo hello > /tmp/hello"`. Verify the AHR file appears at

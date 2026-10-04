@@ -17,13 +17,6 @@
     "2.1.147"
     "2.1.148"
     "2.1.149"
-    "2.1.214"
-    "2.1.215"
-    "2.1.216"
-    "2.1.217"
-    "2.1.218"
-    "2.1.219"
-    "2.1.220"
     "2.1.221"
     "2.1.222"
     "2.1.223"
@@ -65,6 +58,19 @@
     "2.1.270"
     "2.1.271"
     "2.1.272"
+    "2.1.273"
+    "2.1.274"
+    "2.1.275"
+    "2.1.276"
+    "2.1.277"
+    "2.1.278"
+    "2.1.280"
+    "2.1.281"
+    "2.1.282"
+    "2.1.283"
+    "2.1.284"
+    "2.1.285"
+    "2.1.286"
   ];
 
   claude-code-sha256 = {
@@ -127,48 +133,6 @@
       "darwin-x64" = "666a20a19d0119ced88dd386c3503700ee14f508c7ce3b0047277256a420226d";
       "linux-arm64" = "ab11cb6a2c43ef2dd1e68244b2dd470af07de163419a8b073a9b0e157ef64fc3";
       "linux-x64" = "2959c02a605a616fb39cfa23e2f76356b254699dfdd5e5e838fcfb0414e48984";
-    };
-    "2.1.214" = {
-      "darwin-arm64" = "59796dd18e9d77f1256f367db6d28ce4bd9cd5968e402ad3a327aac36abc6dec";
-      "darwin-x64" = "d979ba15662828969e5d0f39f1367798a07ef6e031b524efdad37fe7caf84010";
-      "linux-arm64" = "4c38f26a57a42619ee813f15dc39fc1fa4fe0bb403215c3cdc342b58fa689c3c";
-      "linux-x64" = "3c029136f7c81f54ed4a38e9d52e655aad536433dbbde50519c8c31bb646ad14";
-    };
-    "2.1.215" = {
-      "darwin-arm64" = "90608b5c5ab504e96e77365cea6203d046e291d59b2bb42cf28dcb2ccdf9dd58";
-      "darwin-x64" = "1ef5f5e56ede9f7765a9bef654ece6045dba58f48b7f5b699765375953d52b6b";
-      "linux-arm64" = "2b43a3d5b0787217e5d7381fad42c7314292546fe9db9eb8b9b379de90509b30";
-      "linux-x64" = "c1efffaaf370aa187cb6a09dd93d4e511c646899b0078476f83791b664bde7fe";
-    };
-    "2.1.216" = {
-      "darwin-arm64" = "d01b49210d72ecbe277a2665d104bacccddf2d22185be99446d2929e0edfc48d";
-      "darwin-x64" = "e17cdc51437bd7a80ce0244d25045f568d67b212eea4ff81b83ee90f8666e42f";
-      "linux-arm64" = "9e3a6aecc5164f607e1183aea2092c7d7705d146e504a6207df291776996a8ea";
-      "linux-x64" = "74deca45220b8080ec75ab099bd5a5980e41a2b5879846a008fb115d436de085";
-    };
-    "2.1.217" = {
-      "darwin-arm64" = "5840c777fd47115e9ca276e165563c6e121e7c7e2b4d86598e0025f8cc37de56";
-      "darwin-x64" = "8387a6fd44edfd40d7e74c5fdc3270a15f5e6b1b58c7c6fee560e70d3d1943da";
-      "linux-arm64" = "40c53507ac669c1d438366c19760c22f52748a06e50e0fc0e353d2cb73425597";
-      "linux-x64" = "2630fc5dc6db61bc03f86b95daf47766e5ed5b61873f7bb7cfea764c5ac5a9ba";
-    };
-    "2.1.218" = {
-      "darwin-arm64" = "71abaff59312c9a9b6a1d818365048b42e4e95cc521a823660eded3e0880d9b7";
-      "darwin-x64" = "9862b74a083e8a4ed572f99cbd4895185e0dd5a0a601affb0fb8e43d8d1f40e6";
-      "linux-arm64" = "295fd30481bd03b38450fdec2a6e25bb6472c2074f04b0c4a566cd5988f230bf";
-      "linux-x64" = "e12071751a9336b8af1012c103358ff04ac18f9aaff4a738cff7ba5cdfaf63f2";
-    };
-    "2.1.219" = {
-      "darwin-arm64" = "a8e806faaefac53c7a0f26523d8a45c60dbef3407b14ef990c75765d08febc82";
-      "darwin-x64" = "03be9f988ed88391b4a5f08e4c5dc317ce2fffa4a9dc66c01106326e7698ee76";
-      "linux-arm64" = "1f834b322ba9d1291cc7ffeff16a6795a59145bda279dbd59cd7ecebc7b7f15a";
-      "linux-x64" = "22cfd6f5b3061c0391ba84e9cf8c9deaa37783aac18b004d42ec061e98f00691";
-    };
-    "2.1.220" = {
-      "darwin-arm64" = "8addc857f3fe64d5a0368af9ee50321b50afb4a6918ba3ef018ab84f5dbbe081";
-      "darwin-x64" = "dca7be0aa7d3d924836d440e0c6d8e3d47ef3c8e61fa5809b54b9017170ce2f3";
-      "linux-arm64" = "159e4a51d796f3bf14677577100f7efb845611b1ceaf0c30cbd8d4650d942185";
-      "linux-x64" = "674f61f20ff306f3100cf9200e4c36c4b70278b5bef2884549819b942a89c863";
     };
     "2.1.221" = {
       "darwin-arm64" = "7a181f36ed0fc4fbac6cee4ecf2b615eff93d8b434221fff5d7c878dc5ebf380";
@@ -416,6 +380,84 @@
       "linux-arm64" = "214a90efdd16ee0ea81132ffecced588dba394d178cc494f285ba04b5288c8de";
       "linux-x64" = "d81396a668eb76fbddb49a2a5841f1b5d7af96b4c1f6500ced92f2c988f5bcd4";
     };
+    "2.1.273" = {
+      "darwin-arm64" = "953e9880dbcb0b70f31c1f508de6a3fd389753d131688557fd992da9184693fb";
+      "darwin-x64" = "2030ecf911e301e778b3c5a49068d6751384c830e48ea14f11eb61dd23622cee";
+      "linux-arm64" = "103cfab4d6ae898b6af692336fb662ffcc607075cc6408892bd350b3f549ebee";
+      "linux-x64" = "6c752e2cc7c110c9df15f26d8d134d438c5ae95dbd610efc1a308bf7f9c5f6c1";
+    };
+    "2.1.274" = {
+      "darwin-arm64" = "3509913f9d1576316c8845b88837f8fd3bbbcf26625833ac82cfb6b8985da94a";
+      "darwin-x64" = "b18e8c9d7666d8987a174ac65e0019f4ba6befa73d2f75c05cbe92e5093431eb";
+      "linux-arm64" = "2db904daea17addff9de557ba26a725916888aa7b546e2c5dd989c20d9d49ab3";
+      "linux-x64" = "15e2d05148f801b5774032faad87e624ecd172e9903288bda448b892eb58fa07";
+    };
+    "2.1.275" = {
+      "darwin-arm64" = "1b8177fe49f2be5bacc75e89b5f88fa7454791283113ace16a453fe9171d179b";
+      "darwin-x64" = "c8cd8e64eac92066e009b2d6189ecac20be0459f9b9d11f0c71e42e9cffd8127";
+      "linux-arm64" = "efcefb7448c3d12a045b5c53e0fb4e8859ff99abe90d67f83900c4f0ffd517ed";
+      "linux-x64" = "13586f3150a7ca1655f36e1dba759fb404e0f7cf7021d4a3dcd5e6f604e56156";
+    };
+    "2.1.276" = {
+      "darwin-arm64" = "9de364db11a410d53cbbb0f6b1f18c66c90053efc9a63370072856d10db66329";
+      "darwin-x64" = "cf0b4af7bce5d991a577d1150e86d45b7b83ef57cdb0384044ca54661ded24c6";
+      "linux-arm64" = "e9ac3df956083645578a382ad64ec304468666e362c33bfdefd803cd6ff596b0";
+      "linux-x64" = "8a56c8a14bd3cb246e2bdb7e60aefe0f609bff78c8bbcc5ea6b1817c111c6145";
+    };
+    "2.1.277" = {
+      "darwin-arm64" = "73d6a2a55c46907e49bd8bb7608e134333bd71173351ee16ddce7d7db9914b9c";
+      "darwin-x64" = "82b74d616e360cdff37dd1cecdf03e6bdfaa02411d914faac7af22a273a3132d";
+      "linux-arm64" = "242c4d743beabc822edd8f247101bb800b4036c69e74b9e2a1adb120dfe46f5d";
+      "linux-x64" = "722210f05ba494d8f6df69423c4d4f2960900f7a007d0532851c7a36e375cab7";
+    };
+    "2.1.278" = {
+      "darwin-arm64" = "bd245662fb8a0e321b3bf133e930371d6563c387527885f30b2613aef3ba14d6";
+      "darwin-x64" = "c522425e3d42275d2ac2238757ef8ba7f80d165a934044ec5a7a5fd7d7b9950b";
+      "linux-arm64" = "7de6cab134e48321148e30182c98614118e8f4666819412bead45865190b34ed";
+      "linux-x64" = "5c4735937844e84f8a93306e841a5b0e12252909b07870f789b190468da147ab";
+    };
+    "2.1.280" = {
+      "darwin-arm64" = "387a5c5dcdbb815085edf0baf79591f9d8894efe922bceaf3d75b1b08055229d";
+      "darwin-x64" = "c1d32d87630482250633208ab77855429b24010ae3086a7ff7539b57b93168d4";
+      "linux-arm64" = "92f2b4fd05d0bdcf7b9a0d4e0ecef4a1e4b368b290cd8fd07cff9a50013f45a2";
+      "linux-x64" = "1e08503dbdf3c2cb0d706d32f3408277388d1c76ef108673e8fe42c1b322925b";
+    };
+    "2.1.281" = {
+      "darwin-arm64" = "a922981f6f3b55a251ef9f9dbaa0621a5f99cbcb5ca67f8a797476ccfc83f626";
+      "darwin-x64" = "a9355cbb0d291ce948efcf61a6ef397401672f64fa5e5e67bca092fed6cd9088";
+      "linux-arm64" = "dd27b36438a4fed1670cd29bad2fda6a73b628b6da55443e5c2f647fe6ed328f";
+      "linux-x64" = "56fe3da88458465fb27d7e9299dddb3fead55750fb9c2de795f233b5eea6dce1";
+    };
+    "2.1.282" = {
+      "darwin-arm64" = "fcfd837103965c64de34a6b9b94370d77a347ea71819715a27d5f0ef01775ea4";
+      "darwin-x64" = "5c34b00b5c0f3862b76011015c334e91904c4593afea7a5451e00746ad7934c1";
+      "linux-arm64" = "6764ffc39e9fed425a493ff61ea28506d1ba83996ce81a48d1177dbb393419c9";
+      "linux-x64" = "3afe8535c0cc33f0e24f7b25dab7a1727b8b592196f8496a8bc302ba2161eed3";
+    };
+    "2.1.283" = {
+      "darwin-arm64" = "d8cb1e5c79684cc12a8bfc813e3a2073406921b6245744b3009be3ab5651d21e";
+      "darwin-x64" = "c896d2aee12ff4d95861033d9730d3d22dc19e4f32779134d3399ef3dfb0e77a";
+      "linux-arm64" = "346d294f0103d6fc0de11ac953579b5c62dfa90698a4cfc486b6f927c615e697";
+      "linux-x64" = "1859583ce32920595c61ef868bee52e1b1594f7486db209935e01f1e5e804ae2";
+    };
+    "2.1.284" = {
+      "darwin-arm64" = "50a14c2f50f56668380fdda490167f1d3630d5cc18fb8aed3073c2c7ea7314fe";
+      "darwin-x64" = "79441b868935a11ed0630b2ee59327eda9f6a93bb8d470bd6633c03df76d2135";
+      "linux-arm64" = "3dd0f96d7ada463152d20300186f6cfc6ab94b57e218f49e3ac86db42ac695a6";
+      "linux-x64" = "5cd90aabd83f8a15136c35aa37bb1d92b348993573316643dc3fe4e04afbf88f";
+    };
+    "2.1.285" = {
+      "darwin-arm64" = "51f09bd1e021d9fa8a1864c179799bd37cb39962a937935c5cf6823398e86db4";
+      "darwin-x64" = "24835f7ca4b4338c33ad21c98a3402d9c22f89b8055075d18828e97973844ec3";
+      "linux-arm64" = "24fac77749bed3d91365d6b6915aa4b824e14318ecb6bc17adbc192f01c9173d";
+      "linux-x64" = "33dad1ec615a2e08cc78b494f05c110e49916de2c79d78ec8799ebf46b233d29";
+    };
+    "2.1.286" = {
+      "darwin-arm64" = "75e3016e9d2570767b08e43a7467d4817a4f149232c169ca295f2c95fef21433";
+      "darwin-x64" = "53e6a936e89519d695230f9cc97943991286b72766674fba11bee845f0a7c047";
+      "linux-arm64" = "0292fa22ac2fd43e16be9d0e511ddd8347280d6e0ebaca744ef5b27e05d8d0f8";
+      "linux-x64" = "fe503f65c6289d59c23e5b21ae44f03583f997dd33a2cbfc75ab4f96fb8fc73f";
+    };
   };
 
   # Must stay equal to `DIY_CODEX_VERSION` in
@@ -455,6 +497,17 @@
     "0.153.3"
     "0.153.4"
     "0.154.0"
+    "0.155.0"
+    "0.155.1"
+    "0.156.0"
+    "0.156.1"
+    "0.157.0"
+    "0.157.1"
+    "0.158.0"
+    "0.159.0"
+    "0.159.1"
+    "0.159.2"
+    "0.159.3"
   ];
 
   codex-sources = {
@@ -1030,6 +1083,248 @@
         code-mode-host-sha256 = "a68df7cca23c6da7cde175677df7de61c73a234add1333a1254b86d641af01f7";
       };
     };
+    "0.155.0" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "5a584b7cddc2a97083cada53f10f5bc4231526b7f64105f6a5bb82d01ccdba49";
+        code-mode-host-sha256 = "3d751deef91b4526f086029c9395feb872abf7a717e45752ad1b33dcb387fa6b";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "cc84081b15284eea10c8b8d428818d1c8debdce5a7f0f4f5c04dfc7c72518174";
+        code-mode-host-sha256 = "285d1c6fdacf9b500fe041c0a98b06cf58eb7ea35549554bcb2a0c04866ef49d";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "8b4a9c356916c515f7c93f918a01b8fa1371bcc9758addbfa723b85fbec5694b";
+        code-mode-host-sha256 = "0ecd8e263468b520770c6dc6c9ebafeba3052c0c9796eabc5b0c469f77d5489b";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "e415cc3adb94ade16e8d44b4dd58a9201cc34b2ee51a5d6eddf2a3a00aecb6c0";
+        code-mode-host-sha256 = "328c1bebe09fc727053794576efea353d3b18381ee8883f5283b37ae4a7854d4";
+      };
+    };
+    "0.155.1" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "5e5a51470dce2423f9d96bd191d0bbc4cc0e2848a6833df5178eaf47a07a3768";
+        code-mode-host-sha256 = "e8957108eebd70963b0906857ceb7f7a2b477d1972a7147041c625d4071b508a";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "ff22ad0bf28b8568dbfb28ef0ea64451fe5170fa0f9118bf764ca6cb24c27791";
+        code-mode-host-sha256 = "4d1d2377a39842c13fa07c70e2ddd1592ff4edc4846cf32ce90df07f5568066a";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "d6c7e62fbd688d52ee04f3929d0613705d32a920a42db7a139e366eaf1f4a2d7";
+        code-mode-host-sha256 = "516f2ed76d4ae96c2074d3c08f4576ed1bdc5c3a97e26734d7319de8b6861683";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "a0ef8b2debc3bf747e07b1a039354de31300ac0dcc2276498ba281470b5d9115";
+        code-mode-host-sha256 = "9fd083743af55be818aceb351d371fb5136f5b6aa3938f167087373d27067b2d";
+      };
+    };
+    "0.156.0" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "30dae0e553768a7bc564cf9c42d6e619d24e89565ebe6d1bc589e858ca202ac3";
+        code-mode-host-sha256 = "77e47e9f00820566b2d6e25bfcc1890c1a6eb10a8a0b0a178dcc0b37127739ee";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "91d13633e483d483d4e6577e10fd12d313658cc9bc98816cc270e34b65dd1cb2";
+        code-mode-host-sha256 = "1166a934f1b1e19050cc0f3851bbb9447ad9af0992b880838a5b378da259756c";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "77d17a672617a7fd3777ca9d2edffdc0ccd190907881bff3fb4aed4b214ac5a2";
+        code-mode-host-sha256 = "d8265a45e207b341fd5e722628e199ac52dd35435a67cea3e5ea246420f8e6b0";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "3d49d9af25a5168cfc51e50e520ab238b23083c259ae7c14f89b007cb2545c7b";
+        code-mode-host-sha256 = "8383c79b0b6b4f77f01a1ca548fe1d550ad96a6e91b9fc1180bb69a449cae53b";
+      };
+    };
+    "0.156.1" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "2bd64af14dedd47795f2f6bfd5d125cf79199acc2c7ba222144e08127111a5ca";
+        code-mode-host-sha256 = "2625d023e2b6e03d2bcc437a3e0e0831c25d3c722d2854638a8e74921ff79bd9";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "55e34586dee53720dd94451022632fffc9e3b55b24715acdd9453fd3566a54df";
+        code-mode-host-sha256 = "fc968d9e7212d7fbb1e1546d2836f3b07c5f388109c05b8428c1f3f3091d7209";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "558e12aaa6dacb335ec47240bf9721db8a54746806d64f01185a403f44f79b72";
+        code-mode-host-sha256 = "40198138b03798ffa8c0da4c827a8ca5896774ea104b7110c2a2c0c7560cbe94";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "aff46539a83aff86e3c62c592bce2c50d95391f9df289afaf03a50c01d14533d";
+        code-mode-host-sha256 = "a929daa9f6a0bddc00c0c9e6402df117b125acd96f9d554f6c99c32c7e66c608";
+      };
+    };
+    "0.157.0" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "0f1522362bf8c8bbb58bf2fa8a3c600a0b723f1d4e3405ab831afeda32438909";
+        code-mode-host-sha256 = "a5b33ff6c7a50134d0885fbbf194caf1ce2745bc57946445cb664165b06d2357";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "bbf8cc81f88df38a33df31b11362ffe03e56af1ba78963073ecc82225098cb73";
+        code-mode-host-sha256 = "8c9bded8ea97c0e56b91279632d4c27a04d6734d5663f66e006d24b260c12755";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "e6fbe2798e941b833f7e3bc34010f7443240ac4a149ce1876f32cbfa0ba7d25f";
+        code-mode-host-sha256 = "3b31358135e16bf8090efcb0404c44807c512a4fd82387de03a52a51ed05c910";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "db3fe3adaa35c50edfb68a988a117782fe3492960fb63d7003eb6748ccc0657b";
+        code-mode-host-sha256 = "47d32419e895c9cddbb664a2890bfb250ef0e3fded3da70e5f2bc61479f1989c";
+      };
+    };
+    "0.157.1" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "3c45b162b7a76f51325015b1d0a8112c73219b7a9b59cd5762c37c9ba55894fa";
+        code-mode-host-sha256 = "288332d2c970df5c61c8fbdfeac64a8bf72fb1ac1945942da4537ecf63138314";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "281a9b806b5f62b70d1e2b65101bda369095f2f72fa1231b8e0410f7901c9a20";
+        code-mode-host-sha256 = "3fe5a8fc6b38ffbb40575f1749f89479eb2c344f6d53337b9ea85470605b0c96";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "4c6b1c17c1c5fd0d4fb2951b7481867b95ea732b1feab269c98588b15db16253";
+        code-mode-host-sha256 = "e83742806da98e9a77ad24309ebd1629e8227755a341ad0b428f885c97bb318e";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "e98c1e8e028e8137fa2d2415c82ec58e7b3701a627e3554aace5b3ca31454af2";
+        code-mode-host-sha256 = "3516f9b8bbe6bc06ee7bdb92b293a17eab194b3f10b9b9ea10c5b839e972d7fc";
+      };
+    };
+    "0.158.0" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "341c4a08f9ce1935b3007376dc2a3d50a0a89112930e9a474ae61367218f6e8a";
+        code-mode-host-sha256 = "19363918da75f5d2b805b6fffafd84ea3c8976e03e751192c04aea5bd70d4ab4";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "bb3983d45f53cae150c7798993748be75cdd9774c60d1f284c09dd28a919e069";
+        code-mode-host-sha256 = "b4a7ecd9808f0bcb673f3fb70261528c646fdb0aee1f89798550ca8f7ea31b48";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "91e3fafe5ff845a8f685a05d04919146fb30fdc9245af1a42a2f7f239959e90c";
+        code-mode-host-sha256 = "541bebec84765ad0d21a3591bed18e251dc1cf164cef203e05002fb045ab1cec";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "af9f5aa6e6662accf9d707cef0d9ca083880a173a9c2b6c22947edb7830e5778";
+        code-mode-host-sha256 = "5455c64be4ba371444710895aff6d74d653985a3bfc454a8b7fe42d6e6d11e3d";
+      };
+    };
+    "0.159.0" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "976ffe03c2d064ebeb5a900f523c4d4a369f299b5193e2232cfc05a642739d33";
+        code-mode-host-sha256 = "40b55636ff9dd1fa010143e11351c6d356feb3f8cacdabde592282f2268be10a";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "6c71ac93a87196f80303c3e23a8ac559a92a2f30dd89e7f6848074aab615b7fe";
+        code-mode-host-sha256 = "4a631c18a94c3525778035b97e5c6ea286854e9d835d90a84be651023abf8d00";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "16a4e75d80e7628fa23daa3d949442fbcff955875519d7d5788f341ee85fc16d";
+        code-mode-host-sha256 = "4b09c8acbd38edb5080ef8baf7a429fcbb95db6b39f66dcc8fc37afed86c4eb6";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "6e587a08cb39599816c598b07e17b4bcbf9d41b5c1c0793a4b632b6741e9cbc0";
+        code-mode-host-sha256 = "f9d22969e793d7320f9ca0c2c0e0d0ec65400ac755ce20b809b64369985be947";
+      };
+    };
+    "0.159.1" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "5098086ea2fda26bbe63b164cad03541b4d69e4177962bc475daaf008512945f";
+        code-mode-host-sha256 = "574e792ca61377cb8356c7afbc88245910a91daff5159029e761d7eb37c9ef75";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "041a489866e18e42b444c712b60098bdb60fe53b958376af30b24973fa5c05b8";
+        code-mode-host-sha256 = "ad414315a4eba174260abc28c8e3b9bc823470238b0be41afb605b4af3beabf7";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "84e7be7c58ef9b6e1609d9c5f14a8e92506fbf276dc35c76a8f121e83620af95";
+        code-mode-host-sha256 = "aa96b7ecdc69e6889e9a74565f5344b68783c83da4fcc3dc9daaac28fd8e9b08";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "47af8bb41b00eaf3a809c27d5f8357740910373a6a5dedb54f9ee748cedd6851";
+        code-mode-host-sha256 = "3b8644bdb39dbeed1ab55293672dd0fce1f3b8fbdd9175308d7468b4af0d54bc";
+      };
+    };
+    "0.159.2" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "025deffd84cbc99d88ef952e585dc67c7c94e4273f89ba3d45f7e5799743c13c";
+        code-mode-host-sha256 = "4f9f3c0e3eabe9bee128946bb04cc9523423e82f9751880b7f03d41aa9e482f2";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "3f4e1f71aa05b1dd3d02dd66e780f7857cf19c693498a171f038f74ef3ef3be9";
+        code-mode-host-sha256 = "cfe7d17004ecaaa7c7b9084d89746bc99e815ee4b39a1b5d686b430b6b067cc1";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "472ee4d49464a4f8792bbf0162bd9ac18d7036dbc00900a03e95f715887e930f";
+        code-mode-host-sha256 = "011967737e5eef730963dd63636e1006408ced43cbb3d6ca68c5c233998d6430";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "26586b0d246d41a799b0ef8ee1add370f0fb0721b3709340f28db612381616ea";
+        code-mode-host-sha256 = "fb6b0c4a7b24ed0728d1208ebc0061383da60debc6d61cf63e02c48ac7f7630f";
+      };
+    };
+    "0.159.3" = {
+      "darwin-arm64" = {
+        target = "aarch64-apple-darwin";
+        sha256 = "51de50a39ea592b5b0a64ae0474548c282181cb6b96d9bd08965a682ae12774c";
+        code-mode-host-sha256 = "d1a3254374b733fff1fa31cbeb20f65e3ef871e3431c196353dea189df15d4c5";
+      };
+      "darwin-x64" = {
+        target = "x86_64-apple-darwin";
+        sha256 = "cbaea8206d3189b8a7cd7c1b476e14a541ab22d469c37253f758ff71d4ed24b7";
+        code-mode-host-sha256 = "d27385b2c5bc0cd9537154c84abafeeddba38f93e135257f1cf6ca4e862fcb9f";
+      };
+      "linux-arm64" = {
+        target = "aarch64-unknown-linux-musl";
+        sha256 = "cd5f307b3fcd6080773e684b86c3114a67d4f1c61dc447be09876b552eb4bea7";
+        code-mode-host-sha256 = "7cbb47c472c2dc115abfeebf52ff11bf66eb364bf8f5d14659742615919b8e6f";
+      };
+      "linux-x64" = {
+        target = "x86_64-unknown-linux-musl";
+        sha256 = "b48ca1b2d6b1bf42b944e02c3d937c898e24651916684cdc35fdedf31b291bcb";
+        code-mode-host-sha256 = "0f58dd9848c717382e5223e39c1fc8f43a8f4a8cbe20d7af0c0dee0ef3abd438";
+      };
+    };
   };
 
   # ─────────────────────────────────────────────────────────────────────
@@ -1042,9 +1337,6 @@
 
   gemini-default = "0.59.0";
   gemini = [
-    "0.52.0"
-    "0.53.0"
-    "0.53.1"
     "0.54.0"
     "0.54.4"
     "0.55.1"
@@ -1052,14 +1344,11 @@
     "0.57.0"
     "0.58.0"
     "0.59.0"
+    "0.60.0"
+    "0.61.0"
+    "0.62.0"
   ];
   gemini-npm = {
-    "0.52.0" =
-      "sha512-/6FvfvlcsOJtn3NAgTp5/ca9xS6nmat4otQ+NEVoT6lovmI2N5jHxtBqGtjLUo+cvBfGgtR2WmkCPxxpHjr61Q==";
-    "0.53.0" =
-      "sha512-2taA43ERfQ4yPzJGYGTQ4LPjDsFs8d52v1SbInm8ZKtzSyXlHJnI4LHL/wGRBY0MGqH/IWCv7zvT+8aZPu3Sew==";
-    "0.53.1" =
-      "sha512-xBGdD/tl05gsTpD2oV1Bq0NCb4BBeTnjSbKxHtwOB7nt1QMaqWYJ9WsOEsQQhQ2P1v0UJth1F17SAXvdZ5mASw==";
     "0.54.0" =
       "sha512-Olber5MK116YhYzdSn0/UPNo3rbxj4CJEgSBARIELwKFm1NHGJ4Fc7kMjvEPPLtxip0Aki8xUM28HG4sQ2GE0g==";
     "0.54.4" =
@@ -1074,17 +1363,16 @@
       "sha512-++LtUYMcLE8dVxMcuwv6kIp8+h6z+std/7iVE+vSunkrwNDaWMFkWw/psv2RSySWjr2A1SsEEIGCK0xULWY2sA==";
     "0.59.0" =
       "sha512-RHcjpQEMwVkrWz75mEFsuMuM0JRVJgzLQzkGhEY6SE0KjwOWFA1wYKTUqpzDUHprcE2mgcTActyd4ihVdC2dpg==";
+    "0.60.0" =
+      "sha512-bp6aLytN+beto8sTHIzMyK5Y6Ry5mMZrBdNGx3EiAjqIpS99B8c/Elha6xyYRIabgFs0Q75/xDauNRAqHGY34w==";
+    "0.61.0" =
+      "sha512-dbQ9A0qBtFJNi6XBkHvfZ6Azpn6PNgH/P8h2MZ67RLlX8hSAVjup39CRWqdRxZv7YXIuhrFaytr8y0jKnkoxnQ==";
+    "0.62.0" =
+      "sha512-A1rw0Tf2sHLpGncfYdaq5WaJIufKAP8il4BmHD5Yw4ewmB/Wo0vRQb2bEvx7OqyaPFPZCh0hVhcMKsICZyIBww==";
   };
 
   qwen-default = "0.23.4";
   qwen = [
-    "0.19.12"
-    "0.20.0"
-    "0.20.1"
-    "0.21.0"
-    "0.21.1"
-    "0.21.2"
-    "0.21.3"
     "0.21.4"
     "0.21.5"
     "0.21.6"
@@ -1106,24 +1394,18 @@
     "0.23.2"
     "0.23.3"
     "0.23.4"
+    "0.24.0"
+    "0.24.1"
+    "0.24.2"
+    "0.24.3"
+    "0.24.4"
+    "0.24.5"
+    "0.24.6"
+    "0.24.7"
   ];
   qwen-npm = {
     "0.15.11" =
       "sha512-jWQRLlIYEbLuXBlxhXiwUqVo7Pigtf6EfKsUacqT0eoGx/WktNuLSituorTZTRGYcutVuEsakYZpnPeyc1aK8g==";
-    "0.19.12" =
-      "sha512-r13/LK6GOtAAFOc52OptliXxkNF/2fN0hifoC82BELdcItkjmOzEZlTDQ7tLEf8XEAvai/LPHePYQoJqChEV0Q==";
-    "0.20.0" =
-      "sha512-Dm7A5enckn2pzXkauQJ5StKVZEaId8lbxNK5k/sXyJumiFVpi/Y/8X+ntIbBOcMH9QIwaZFAf4tnuPwT9vnOFg==";
-    "0.20.1" =
-      "sha512-KKCOwUw+u6s9NVXBcSzOtnHvWrFiHu4fBPlWk066ZGOlEd2x23q6u0f7jIq5N7PlsQuRYKFPtrVc21RLbf0vpA==";
-    "0.21.0" =
-      "sha512-h4t8crH1WTKS4I3uolOQGTzvGu7iW9DuqIegaq+v8yRXTyTkNV7k74AARHPWYh5DJL1ZY/ZCDsOuPsNhaLlnog==";
-    "0.21.1" =
-      "sha512-UTBegRxy3Sy5PbxyVjezHb/pNp24qxrgUnq8V0cNrnlldkvI8iB3/4N3akwhEI3nAFC3Lu1cNPxIV/gIK9L3uw==";
-    "0.21.2" =
-      "sha512-7XgYqIs7CN2EtLi4diwT5gOy6MKmaIrglNq1+VSZZtbFwh1t2IrqMcyCBhKCskVy9xs6Xh5UEUCEC57fsjojeA==";
-    "0.21.3" =
-      "sha512-Ar9E5VLfj5ZSYi1qAL+/HrjqeLSzFy2MNzL0sCsgmnkc8fOj3OlbClUHv5ZVFG6zO8p/nx2OERq0Y7Ox2H1IAg==";
     "0.21.4" =
       "sha512-vZ5jOOVG9Yev0oKxBEscyntgZofHuVqXbBraWFds3bV/Ru1dpQGmwNFJP0fevoR5TLOWNbiOv2DPLz3vhNd0yQ==";
     "0.21.5" =
@@ -1166,22 +1448,39 @@
       "sha512-QaBNg5y/nfKJCMdVYjZmEx9n0StGTvg3NIYRExHIy9OWgBQ4wE7MQc7YrAMvy13pUmqJhYlpwOtvNsGDAgvYdA==";
     "0.23.4" =
       "sha512-qrM7Lwp9S6LfIx8Mh9sAr4aBPyUa9W0k72uOQJPsJ6Z8ClAzoEQzkdLD1TrchioJicgSckM1PLyendibyXHElA==";
+    "0.24.0" =
+      "sha512-2NJiNkUcbPm30UH/iMBkRYVZ4R8cKH2qpJPIEOSIajhPK1mqVGngDymvYwm9VCZbN/g9iZ11RihAdHFWfePqRA==";
+    "0.24.1" =
+      "sha512-I69Rt43Q7LFrOdbHHMVfrO3l/f8E6Qdskb/ja2LX5nVone69ioQsggrIH9nTERkUjWoJEvdOlbjf33sbhuBfxA==";
+    "0.24.2" =
+      "sha512-Dx9A8SVIPcT7P9R3hyoBy7aWn1askUssB60OO0E0MCKAcbrPqrGStHB5lgHoLFREfAopRzjNiYUIUr5MNEQZlA==";
+    "0.24.3" =
+      "sha512-DAwXSdLFNmP2udO0TXxpj1U16EJKOmxc4OBrZvlgvzMQLwbG7c403UjZVLpHldISnQxX7bbFtltWuBr+FGXCiw==";
+    "0.24.4" =
+      "sha512-pmexy/Nj+BKd3Un1ogqGQE8V4GJn5B6N9PQOrU1GH+lMR29kn6Bgf6YdbZa8hNIoTmAKT1LTPK+P8TibZRPPVg==";
+    "0.24.5" =
+      "sha512-m1YqzSqwXLUFXvLLwnH8qAewEtMCV+gjYVWZbvvGaEZivFXhiXMBsh3C/hlZ7EGgj0BjVKS4i0PE3KwPYGIsLw==";
+    "0.24.6" =
+      "sha512-bifj+Nw4xOn72RHKuNRt2avZxHFkIxt/Qaa/Rs2AERNJ53Yh6BRAXCidw89hTITaL0CHNl1aMvG9ZT+mT9PBzw==";
+    "0.24.7" =
+      "sha512-NE+Ps9juMJS7DaHEVENIAJWCrzTiO/2bNq2TidmxmFc0ZbSMVKCfX3tlu2RY+CoP8xHFfUcy3MfQDQNszBJpJQ==";
   };
 
   copilot-default = "1.0.83";
   copilot = [
-    "1.0.72"
-    "1.0.73"
-    "1.0.74"
-    "1.0.75"
-    "1.0.76"
-    "1.0.77"
     "1.0.78"
     "1.0.79"
     "1.0.80"
     "1.0.81"
     "1.0.82"
     "1.0.83"
+    "1.0.84"
+    "1.0.85"
+    "1.0.86"
+    "1.0.87"
+    "1.0.88"
+    "1.0.89"
+    "1.0.90"
   ];
 
   # Amp (Sourcegraph) — a continuous-deployment npm agent tracked with a
@@ -1198,7 +1497,7 @@
   # gate) and a per-version nix build. The add-only discovery
   # (scripts/discover-agent-versions.py `amp_diff`) grows this slice toward the
   # full cadence set one day at a time as archives are captured.
-  amp-default = "0.0.1789461065-g3013e9";
+  amp-default = "0.0.1790820109-g3273db";
   # The first entry is the SUPPORTED PROTOCOL PIN, and it is here deliberately
   # rather than as a product of the cadence window.
   #
@@ -1221,22 +1520,6 @@
   # the pin has aged out and `amp_proto.rs` needs re-deriving against a build
   # still in the window.
   amp = [
-    "0.0.1784319456-g6a2cfc"
-    "0.0.1784405652-g14c7e6"
-    "0.0.1784492094-g5d18e2"
-    "0.0.1784579245-g674b85"
-    "0.0.1784651282-gd826ef"
-    "0.0.1784751724-g9d1cfb"
-    "0.0.1784838101-ga3144b"
-    "0.0.1784924859-g1d9e3d"
-    "0.0.1784996198-gd115de"
-    "0.0.1785097128-g7f4e23"
-    "0.0.1785184098-gdd0f3f"
-    "0.0.1785270250-gc20589"
-    "0.0.1785356380-g8b3671"
-    "0.0.1785454476-gc35fdf"
-    "0.0.1785538769-g986738"
-    "0.0.1785616099-g24ff49"
     "0.0.1785701947-g840756"
     "0.0.1785775571-g90a48e"
     "0.0.1785875347-gbc402f"
@@ -1281,57 +1564,37 @@
     "0.0.1789253948-gda72aa"
     "0.0.1789329654-g2cdf19"
     "0.0.1789416054-g834320"
-    "0.0.1789461065-g3013e9"
+    "0.0.1789514932-g161c83"
+    "0.0.1789588847-gf375db"
+    "0.0.1789675234-g2899fe"
+    "0.0.1789764455-g07cced"
+    "0.0.1789848041-gfc88c5"
+    "0.0.1789947666-g0115d6"
+    "0.0.1790029976-g3fff2f"
+    "0.0.1790113007-gc0c797"
+    "0.0.1790179256-g22a153"
+    "0.0.1790280054-g69c3da"
+    "0.0.1790366488-gdd50cc"
+    "0.0.1790452833-gea4e33"
+    "0.0.1790539243-gec0608"
+    "0.0.1790625640-gdbe3f3"
+    "0.0.1790718776-g48e450"
+    "0.0.1790798464-g1c0876"
+    "0.0.1790820109-g3273db"
   ];
 
   goose-default = "1.50.1";
   goose = [
-    "1.44.0"
-    "1.45.0"
     "1.46.0"
     "1.47.0"
     "1.48.0"
     "1.49.0"
     "1.50.0"
     "1.50.1"
+    "1.51.0"
+    "1.52.0"
   ];
   goose-sources = {
-    "1.44.0" = {
-      "darwin-arm64" = {
-        asset = "goose-aarch64-apple-darwin.tar.gz";
-        sha256 = "fa17293d48778ace60bf3cdcfbb2fcbd74628216a22cc45b020bd1ca45b42170";
-      };
-      "darwin-x64" = {
-        asset = "goose-x86_64-apple-darwin.tar.gz";
-        sha256 = "3a4f89bbc14448ca4cb8f28b7b41e7e891c130a546d6ee6acd8cb2ff77cb3b4d";
-      };
-      "linux-arm64" = {
-        asset = "goose-aarch64-unknown-linux-gnu.tar.gz";
-        sha256 = "da6cb005d421b0bdcb83fe8386ba5ae8060ef17adf64641a684d4fc4b9e1c15f";
-      };
-      "linux-x64" = {
-        asset = "goose-x86_64-unknown-linux-gnu.tar.gz";
-        sha256 = "07febc8b4f73bdfdc3ece3d34d0e21b005f3a4f43008f95b85d6538da8f6bac1";
-      };
-    };
-    "1.45.0" = {
-      "darwin-arm64" = {
-        asset = "goose-aarch64-apple-darwin.tar.gz";
-        sha256 = "90c50d653d7fd978ec5d436b548eca8613dc2d26d028b486b7c52271267ec500";
-      };
-      "darwin-x64" = {
-        asset = "goose-x86_64-apple-darwin.tar.gz";
-        sha256 = "8b1371cde21ee707a9a4ecbe730c20093e6489453b52ee89031f7187edc802e7";
-      };
-      "linux-arm64" = {
-        asset = "goose-aarch64-unknown-linux-gnu.tar.gz";
-        sha256 = "c9894106c90e404ac8b8d67c628aea2943dd6a1bc83bfd8e2171d482fa43d72a";
-      };
-      "linux-x64" = {
-        asset = "goose-x86_64-unknown-linux-gnu.tar.gz";
-        sha256 = "e0db638ac437ca0a60b0c1622f45322608d228d1a285214c3bf48fd9763346a5";
-      };
-    };
     "1.46.0" = {
       "darwin-arm64" = {
         asset = "goose-aarch64-apple-darwin.tar.gz";
@@ -1440,18 +1703,46 @@
         sha256 = "2c21e82360f3670f52decb6dddd91857aa6c181cc30e4fddb699b3bf96189e2d";
       };
     };
+    "1.51.0" = {
+      "darwin-arm64" = {
+        asset = "goose-aarch64-apple-darwin.tar.gz";
+        sha256 = "07699b8f00e1275219253b698c87cb1c2a28ab154e708098d60a383cf9e925df";
+      };
+      "darwin-x64" = {
+        asset = "goose-x86_64-apple-darwin.tar.gz";
+        sha256 = "7bb8e670059dfd8b2dc99076d128663be93f2de9e57141a62b2213c64899442d";
+      };
+      "linux-arm64" = {
+        asset = "goose-aarch64-unknown-linux-gnu.tar.gz";
+        sha256 = "e47da01a5378383b050bd736be3989d94ba8160d0a7e7df8280ddb2aec6fd306";
+      };
+      "linux-x64" = {
+        asset = "goose-x86_64-unknown-linux-gnu.tar.gz";
+        sha256 = "fc53761f5b907499d5fe21ef940c2bc57b2d93b4c8b858be24261cc136c6108e";
+      };
+    };
+    "1.52.0" = {
+      "darwin-arm64" = {
+        asset = "goose-aarch64-apple-darwin.tar.gz";
+        sha256 = "7674b0124aab685c71f8782fb7e65bac100c736ce3de0c9d3bf46ba07910e412";
+      };
+      "darwin-x64" = {
+        asset = "goose-x86_64-apple-darwin.tar.gz";
+        sha256 = "9fb8f60f36b2b2545f5e163a68c54b83c62e5c8baae4914d7aea377623a44cf9";
+      };
+      "linux-arm64" = {
+        asset = "goose-aarch64-unknown-linux-gnu.tar.gz";
+        sha256 = "ae602c4f6e9a785bf087da52c89908d4dc6aa605dcc17bf83293873f626d9c85";
+      };
+      "linux-x64" = {
+        asset = "goose-x86_64-unknown-linux-gnu.tar.gz";
+        sha256 = "4aee1f770b405c44194c0e9407df1fb06bda4c50eee935f0d8fd10731821cc5e";
+      };
+    };
   };
 
   opencode-default = "1.18.31";
   opencode = [
-    "1.18.4"
-    "1.18.5"
-    "1.18.6"
-    "1.18.7"
-    "1.18.8"
-    "1.18.9"
-    "1.18.10"
-    "1.18.11"
     "1.18.12"
     "1.18.13"
     "1.18.14"
@@ -1472,6 +1763,9 @@
     "1.18.29"
     "1.18.30"
     "1.18.31"
+    "1.18.32"
+    "1.18.33"
+    "1.18.34"
   ];
   opencode-sources = {
     "1.14.49" = {
@@ -1508,150 +1802,6 @@
       "linux-x64" = {
         asset = "opencode-linux-x64-baseline.tar.gz";
         sha256 = "f4cf8a86dd787884af7eeb53497e4d48d7772579ab2c6e10bcce8062e992eadb";
-      };
-    };
-    "1.18.4" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "04fb881b632b323c712dfda6dcbbc6fce736394f07ba76176e52d6665925d4e6";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "e177c532654572079981db1dce464a78adbaed9654a142848b2e81beb8c9f5c6";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "eba87efba3976d533a24cca0316f8ef375b5f8e797c0a95c25ee919700b7ba35";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "4d87e414607b77fef940256021e42fbbf37b8c62b06ced76b69e26c5dcbfbabc";
-      };
-    };
-    "1.18.5" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "85f6f9eece174d3bf0c92588086a65284388b891256c8f4102dc317d476ffca6";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "f972e376cf7d6af855919093674123f6912ec8388af83c9aee2c2e9d6e536203";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "18b643362fdf0b8d5b8711b3e160dafb4e68d0bfc00288f56fd1298fd72da69d";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "d61cefe7d59b26cab43d4758aa411b8e47a4228904eea362ca7d6c6f6d0f3ea8";
-      };
-    };
-    "1.18.6" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "3f0bcf8e53ab338140ee31225363753164702768e55f0e3b43fd7e21f63121ce";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "a47a81f73235e60325e3943a9a02f315d8e7904b708502be81e9ec4ab1611c5b";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "9d3c24c72dd817f9ac3c73c4dad2ec5a31dc4c2b93071846a3cd6c8f5a8fe8d2";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "c4c46ed9d9bb621ae62f335a9cad9ce9acca9f0a653428a0e3cb4b4290dc3775";
-      };
-    };
-    "1.18.7" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "47efed233667713fd3e0603ddaea95d0ee2076ce00dc9faa7dbc9208aeb13505";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "feee11da7697a80e2fcf943ff9ca392d4e960c5ddabd918bdd6e4de790279b7e";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "6c791e453c2ca03ee3dea09ebd16bfdfac4837e45d344a1487cd196b80090fc7";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "96df9b0b4fcabb420c445dfdcf45d49570a57546603bbb4784593c6dfb098d7e";
-      };
-    };
-    "1.18.8" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "0fb2e11a819dd97949f0f7e0348e0e0c4fd8c42b3a5ed7aee1f0d437c94b9f0c";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "0193ed3f295bb93f073ae0e8fa0737e9b31f167464761901589401fd278d4cc4";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "3e1b4f3bd12764c911f9211910608f85429b6209900a662c7ed27196c9033b93";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "132b605fe6081e1daf1a59a43a83125db86864d59feb9c68320fafbe0cb0bdb1";
-      };
-    };
-    "1.18.9" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "6f998b7dabb9425bb348fd0d88afeb92a14422771231cec9b0f4374b947397e6";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "b9e6081f4db1f2066910f121258c23c8243438d22b1b80987d1569c5e40ef00e";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "b16bd7593ea960a25d9c6849b3023bcd9b9244a6f51675341fd2052043b0670f";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "3eddbc5423264055f2527a0abd2d3a6fc6bbca3dced6bbd85d5d4cc27beacad2";
-      };
-    };
-    "1.18.10" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "641fe2e65e42db76c2d32db5f85573c3682a8c72f82d01568a922a8feccc4658";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "b2d9e161b3c6f398ab8a21a129455550c7b79b68579bb542dbc986f10b084ae4";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "41ae3041e91b894e4c0dc06a73a9a2796254bf390ffb99626a43af5e2912d170";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "e2841f720dee95855524cd8c8aad45438e9e7e13f6f043e85c246f2907bc2cf9";
-      };
-    };
-    "1.18.11" = {
-      "darwin-arm64" = {
-        asset = "opencode-darwin-arm64.zip";
-        sha256 = "188ff6a716bcd40e33ac62f17f4aec9bd760164fa6a2cde66f779a5db4abc7ce";
-      };
-      "darwin-x64" = {
-        asset = "opencode-darwin-x64.zip";
-        sha256 = "95953ab2aca4322b90690bf34697cc9b47b6a7c72f78e7c469056fb589124d31";
-      };
-      "linux-arm64" = {
-        asset = "opencode-linux-arm64.tar.gz";
-        sha256 = "03e07aa461ac241dfa8c7ab54ed58c7a0e911c62fc3cb490b83e4fb3424eb73b";
-      };
-      "linux-x64" = {
-        asset = "opencode-linux-x64-baseline.tar.gz";
-        sha256 = "3b97ef1d5f27a0460b5fd64a59919009d16fb61f5138725b77fef51ad2d09a20";
       };
     };
     "1.18.12" = {
@@ -2014,117 +2164,63 @@
         sha256 = "b283e8dbe9e6fc224bb4b79992ce3bd2174b8b7b0c3e7d1b4e6024a1d11edc84";
       };
     };
+    "1.18.32" = {
+      "darwin-arm64" = {
+        asset = "opencode-darwin-arm64.zip";
+        sha256 = "fa643f93401c13508d8d513780e54ce9cc01203d501114be9b88d62408b8101f";
+      };
+      "darwin-x64" = {
+        asset = "opencode-darwin-x64.zip";
+        sha256 = "a24bf10499382f8855e19d2a081b8683e4ab99c7c2affb32dc89b17c8a00ccd6";
+      };
+      "linux-arm64" = {
+        asset = "opencode-linux-arm64.tar.gz";
+        sha256 = "568461b7d4d8c19865c97e9a1102e613049c6039d01fe772154de873c1865840";
+      };
+      "linux-x64" = {
+        asset = "opencode-linux-x64-baseline.tar.gz";
+        sha256 = "763af386ef88a8cab18df00fcf055690e5a55e31a7088beabe02307142a6adce";
+      };
+    };
+    "1.18.33" = {
+      "darwin-arm64" = {
+        asset = "opencode-darwin-arm64.zip";
+        sha256 = "24b12873e605b3db3387cb355f43ba7451cd6065c180d8c188663337d2eeb553";
+      };
+      "darwin-x64" = {
+        asset = "opencode-darwin-x64.zip";
+        sha256 = "90c7e7d9ffa0d8691ca0f15b42a7b89b72e17a4d26074b9ef06559ff87b221ec";
+      };
+      "linux-arm64" = {
+        asset = "opencode-linux-arm64.tar.gz";
+        sha256 = "c63486624621924bf43be5c01abd252885661a734814224f6d70188a33aea858";
+      };
+      "linux-x64" = {
+        asset = "opencode-linux-x64-baseline.tar.gz";
+        sha256 = "440ca65423e99505cf285f8660684503cc54f6f9e6b64cfcd11bf412369be6d5";
+      };
+    };
+    "1.18.34" = {
+      "darwin-arm64" = {
+        asset = "opencode-darwin-arm64.zip";
+        sha256 = "8522b70f545184b3a8d97c5ca4f814093b2476d72aebfda8c48bcd072ec31d1b";
+      };
+      "darwin-x64" = {
+        asset = "opencode-darwin-x64.zip";
+        sha256 = "66bf0638cffad3b65bd6648cc3947619e1dd71f4bfeee0a81e087ac036bb1088";
+      };
+      "linux-arm64" = {
+        asset = "opencode-linux-arm64.tar.gz";
+        sha256 = "bbdb3f00c2c51e42e315525233151309724226a8776da8e9145e3b0fa3d5310f";
+      };
+      "linux-x64" = {
+        asset = "opencode-linux-x64-baseline.tar.gz";
+        sha256 = "24b0d458d21ef548b2752166303defcf7f4945b049fb4876ab78dfaf86d81b27";
+      };
+    };
   };
 
   copilot-sources = {
-    "1.0.72" = {
-      "darwin-arm64" = {
-        package = "@github/copilot-darwin-arm64";
-        integrity = "sha512-hUYF/MwE9dji6XVmZ9DkZ8emV/n1Y/8zuAPI8Yfa4mo7smHcRF3LIUUZMVOwdhl0IZj7rvFJJpjfGjXtP5VGcg==";
-      };
-      "darwin-x64" = {
-        package = "@github/copilot-darwin-x64";
-        integrity = "sha512-4M5qlL5Tf+DVXBcMEBW8v6fGCQKl2Dnpcj5qhFQbPdARHCZNtkBxg2lHWmbHeNmlMU85tndy2Kzb+iAIALTUAw==";
-      };
-      "linux-arm64" = {
-        package = "@github/copilot-linux-arm64";
-        integrity = "sha512-+3Xzfm6Rb+g/oKlD1ZhYzZnrlRnaLkpMYN/9PBwIvBzj3t+c5sH3TDnCEA17Y5oSJeWhuXEyGr9YhuAIuZPemw==";
-      };
-      "linux-x64" = {
-        package = "@github/copilot-linux-x64";
-        integrity = "sha512-PjEJXRoR+SXwFo+GUgogC9DKrl/ZhT+/u1Jd3Sa0SdhWGRRqUjPUBzmNeJN9tcT8Q9VeZ1qSk1beD7JszV57ng==";
-      };
-    };
-    "1.0.73" = {
-      "darwin-arm64" = {
-        package = "@github/copilot-darwin-arm64";
-        integrity = "sha512-5jv7t2sw35/zI0cPze38hG6239NT5/q/Emjx6gLibYkolDqMDJjpm17Ps7tc8oafUEOiMQMb+ar7+qi6rSiGJA==";
-      };
-      "darwin-x64" = {
-        package = "@github/copilot-darwin-x64";
-        integrity = "sha512-l794k6Ahb11AG2FQT/P4TEWxWblzM1h8aQQCzG8jBWp8dfwjhyYjJ+d+0CWQzM3Fc1ddNUZRjKXCUsfvFjiZhQ==";
-      };
-      "linux-arm64" = {
-        package = "@github/copilot-linux-arm64";
-        integrity = "sha512-Zu0W5nupJjNeem0brqU/pG+VY0IWr6EWr/FsC90g5SEDiaM4VhVNVWcz8t0E3DQCSYetV6IBaNMtjs/3uIIiDQ==";
-      };
-      "linux-x64" = {
-        package = "@github/copilot-linux-x64";
-        integrity = "sha512-k33XIr6/PVp+K+5F/zv3No4PPaNImvHz73mcbIw63oxh5iiacXjgr0WqbBIS5s/rkhOWjNPIkbof/TTPZ7mQjA==";
-      };
-    };
-    "1.0.74" = {
-      "darwin-arm64" = {
-        package = "@github/copilot-darwin-arm64";
-        integrity = "sha512-yuYzNVQDe32p9podRicB/cMxWck/E9pNTaY/agBURkZJ1IGard/7Sa8ji3j/RrBOS2RtvobEATFc17kuWufpMw==";
-      };
-      "darwin-x64" = {
-        package = "@github/copilot-darwin-x64";
-        integrity = "sha512-7LiLrJPx+Jdy+JzMW9ulUgAmijC0EC2pcLztcJNlu1jVCS2YUEaKapX8xNSYj2Gm7LXO0kgvvAx1nzvZb8Jg7g==";
-      };
-      "linux-arm64" = {
-        package = "@github/copilot-linux-arm64";
-        integrity = "sha512-VCU+Q2heZbDjiPAIm9QJSQgk92ER+PERBov/6dqVcwvTvqcl+6MgyPHbdeNagEWiASiKqXkgpwKuZozEHckV+w==";
-      };
-      "linux-x64" = {
-        package = "@github/copilot-linux-x64";
-        integrity = "sha512-dBuN0+iCLI/paIUM9XgMA47VEsKEd35k/yxQ08u8EpmEbzwk/zfM8tRCufDhuB9wjs9Y8rcMxr8UvNmBp1Ww+g==";
-      };
-    };
-    "1.0.75" = {
-      "darwin-arm64" = {
-        package = "@github/copilot-darwin-arm64";
-        integrity = "sha512-avt2ganQwtycGkqz9z8JpARoEz2Fzi02O+WitbB8I8iF3jfvEGpQ8k3z9oSCPAAO0rIMBeSl05xEUUV5RJwfRA==";
-      };
-      "darwin-x64" = {
-        package = "@github/copilot-darwin-x64";
-        integrity = "sha512-eyM5cz83d9h05m6cnnG7tIHR4lSHHXUnxXeQm4rU3nGB1uwHWOa1TH9B4uAaW3zKQgkCkNgm+IlcPJ7geM0KBg==";
-      };
-      "linux-arm64" = {
-        package = "@github/copilot-linux-arm64";
-        integrity = "sha512-PuGjPCy+z7DrD0rkcXQRBzoA8lVxD1WC6UeZxkZaIb9asueE798eqHHMV169zYiA3gsiSegIKu5J/aUeWwhpuQ==";
-      };
-      "linux-x64" = {
-        package = "@github/copilot-linux-x64";
-        integrity = "sha512-aGDtUrNyj/ubqLfXOomL4XYZR//1Cs4tDGe7r/464e3Nw4WlNxWPjBbNyOCcUPUMbPHXck6TyxjEvBwwlKCK5w==";
-      };
-    };
-    "1.0.76" = {
-      "darwin-arm64" = {
-        package = "@github/copilot-darwin-arm64";
-        integrity = "sha512-A0Izj4xZRm4syCaHXcAdHXF1IDuwLGCQiDdriGhennvGbGck5Ku+cDbLEgoBGb6Eqk2VcToV0Aik5YQrAlfRlw==";
-      };
-      "darwin-x64" = {
-        package = "@github/copilot-darwin-x64";
-        integrity = "sha512-F/I+F6oLBvKoSjxgRLytjxyRk/e+Zi01dsE9KT95qg29ntdAM2MGplrpmmk08eQly7IyfJT2eZcfceOHZFPvUQ==";
-      };
-      "linux-arm64" = {
-        package = "@github/copilot-linux-arm64";
-        integrity = "sha512-gI0ZdgIcL5bMj3yM25GIlfw1pIIZAYwMux/gSb406OlAOcBlkssLgcioltZV1ifHe/344FsO+BhZ5zAS6tEn7g==";
-      };
-      "linux-x64" = {
-        package = "@github/copilot-linux-x64";
-        integrity = "sha512-mZXoaiOW6SZD++YEonprGLsesxRFiUQme1K17Q7x7jycD4FMgexGFPOzF6KwfxnPBIPwQu/RXvz1VUPYY3n3DQ==";
-      };
-    };
-    "1.0.77" = {
-      "darwin-arm64" = {
-        package = "@github/copilot-darwin-arm64";
-        integrity = "sha512-sCWSH5+Flm/OxFe7dzsBfyj7ADBkzkR54Sz5NGw7dtcVVEOnVUkZLjEtNmZ1t5QRD4Sf1+g/DiwgJEbsR9xR1w==";
-      };
-      "darwin-x64" = {
-        package = "@github/copilot-darwin-x64";
-        integrity = "sha512-ReNlB+g+OBiqHwmY5leJBIyvHZQcjyWL/OY8aVimHyESn2ToPKP3eUNTzSUJvvbPM6+0LXwEpijLedkRd2Cn1g==";
-      };
-      "linux-arm64" = {
-        package = "@github/copilot-linux-arm64";
-        integrity = "sha512-A8j/WBPFvV5WfLbgnIIQLUVuFRAR7kLyc5WgId6XLCu1ARbkRM7353zz9mEXXwjc6LqotHVg80ooANJjNtmSPg==";
-      };
-      "linux-x64" = {
-        package = "@github/copilot-linux-x64";
-        integrity = "sha512-2eefKkdUnQ1Y8oxyRyexHBXVpuSmrfEM8XJauquVjPc0JqF5nab9axwpFPzrRSF1GB+25F9tUK2sDQRyp08wag==";
-      };
-    };
     "1.0.78" = {
       "darwin-arm64" = {
         package = "@github/copilot-darwin-arm64";
@@ -2233,6 +2329,132 @@
         integrity = "sha512-G4pe5/4axjULMFpJBU7ran69++7RIn5wlFn8XMhXaFECB18cPVOfU7B9xgoCFbHGFAT4kATl45Fa9dtshKUNmg==";
       };
     };
+    "1.0.84" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-rR2S8mcJpWBfuefz7cp2xnsMEjqn69jiNHpQOQNatfUSX/NBfXIPSbTmIw/ni6VDh+3l05Ik0g6ndhsWt6F0xg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-jXBR51eGvEPfd+8pvHhtjkUB0TRQRjNsvGBtTAumnB2JSrXfUFm2pFa649C3+dv8wGCII8ropZrbAUrxLVRR3Q==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-Hx8Nd9BxqM8RFrflYok5kOjqU9yaqLqeSUbV7AZQXheZzCRoZ8UQ4VOX1M0W4Cytn+JiCjDPMiDY22DbaASkPw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-uuZtq511ZAQs0YkV6A+715MEyaBfkZO0D194xZY/drmNZcXwckXTqeJI8B1TEeLgyO/wL4LNB4CGlRxkba2kHA==";
+      };
+    };
+    "1.0.85" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-FqoLTSpgJanY1FmuE2636Fxup9sc5w/VnNzvF8OLyXHtlwWzNm21Zl8an9/MOJHEt1442EUxZlgjItdVdeW7Fg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-nTNJQfP6fZA4HkOneFPlTBtIOnocu9mavlZ7vL+wwgZl+YgVAKnbFwa0OGzSJVZSTr16XtW95rGL/bD88XkJFQ==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-VhiYw/N4mOzGH7AG7h+e2eZ/dlnaS5+BwmnOFOMvzj/fjBCFbzLB8+l/3sHkNh/pmwnqwztGMkm0u2UWmlAxZw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-2P7bRLwPjZjWY+wI7H2tOZX6Wv6nS3Lc/m2tAWigS9MwH91YpUnJpHUCXSvRW7Q3shFKzFw4KeKL+OOz5pxGRA==";
+      };
+    };
+    "1.0.86" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-OinxattAYZqcVCQPPdlcgMga5a8BgVOXzz9F9qulUOIv+98fWE2mRX7R1s1W+LrqxmHQts6TKROXOBWtcRpdHA==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-YXOsXwDvXa6nQDdw3GRukJ1mOPiw/lCnL4hjxhs7lSlcI6Eep/6qnKHrRtWE+pGjLgrgxGRa5grjpr1oq4HitA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-HbzCTIsfr7XrX+A+PzdzPrTAahkycizof/7jD66yKlUlSiDK1aOtQSymK8vIViMZfEhSZrY9OUp4atBEmnfk+w==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-ROyWMEP8nKFoa+7l2majzfgA5jaqid0qEYTClf9oooS+8S6CIhKYlW1VO6Lt3lDicoCI1S2RWbR7vJ6ZQy/TFw==";
+      };
+    };
+    "1.0.87" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-g2JDSLjtuMXbv77y09vv+8mbMLaUp7dM71cOdOdyA5POGdAs3EVTY+F4nxqlBtuaSNuQvjK9Jj0oq1rKGHYVaQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-WREJu8+JPrCol3TnSdnBVis4nigqcx4PU2okXFrLfUCLIFrPFTK4IORwZ4AilvUio9ZDiMrRizWMTM5E0Ay7oA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-txu2tOaEw96R8e1cFcn/pJ1Nkt+P5vIrfJkXrVRY8L8tsffk+RDrOJGOotWv8lRgmumVCoHKtoN92BjJYwsXnQ==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-tPpTYbtmtc2Ro4dTxmkRy9GVLJY5vx7fXy6vIKNMY/eDcSi+wxQaY6Hfoy/1AU4lYEcvg5NDAiassclNv03giw==";
+      };
+    };
+    "1.0.88" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-gt52dl+ja+G88RjLuSec59fA8C9HNfdGxKwwqE7eAIJXZYSKwKvuMy4B79WlCtlpnH/QKbs5Z9VsU0BTxe3EAg==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-GO5KwVR5vD1vNRe0jDDXFdpOHpS780ytVSRklk0DT6bK6HIpWXqbfnOasP9OZpPClaAYO4CShkGMhHv6vKRxaA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-aqtfMpA0B2cdKWydFXnlXawaqNRjG4gC5Dpe+sO/qVXQllSEi8moqiYzkUaVo4W5VEPwIXDLxCbDzsRw7Jt66w==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-wNigl8rqixvtYoRtygNf1NQIXx77MWC6XyqoV7fcfvSwWI3GJCltnczaNLbC611K9Hex39KyiUR5ZmGhQ+LzLw==";
+      };
+    };
+    "1.0.89" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-CaBNRZ1gRgatEdlgL2l/Ykw+79sOOYhBWFh3ohifYL7XgPBLf4xnXf59WlOTRT3Ojm4RSbbu/qVwBAa/elIdPQ==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-C+O/Rx1NuVjTiNHOEfpN2t8GyPhdc8hYuiPScggsXhQz4J2VGXp+l+249HMh/62P8bkZZS/Hze8kJjy03qemTA==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-RQu275/pQFVmuAm+HRMUW0E2b9sIZsZ7jHtxWFRkdG5s5EdfySAxPVLKVpjqw/ZK/w3eWciMqvzJZ0QipJ2bcg==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-wkF+uILxEncP3HI6+ZhK4draB7UVuk043Emx3MGOtdbuS9Ug29w2wKCVdKafIAnc/wj27x32uItBPgv3K5WUug==";
+      };
+    };
+    "1.0.90" = {
+      "darwin-arm64" = {
+        package = "@github/copilot-darwin-arm64";
+        integrity = "sha512-TmNxIy9ANQPnc1clDKCHaCnx9QyEtTsOcf6+rKcNH/gXdyq4xk0UH2MaTCyhGMyXGQWelbo5zf05iJpexE4kHw==";
+      };
+      "darwin-x64" = {
+        package = "@github/copilot-darwin-x64";
+        integrity = "sha512-ijhikBWJHQhplFUznNcpdLBlyHBCn0d46iPjZRZGS9wuA4gjhOybChIiC4C5vgbqY7lxx/59+FPmIiETUtXpbg==";
+      };
+      "linux-arm64" = {
+        package = "@github/copilot-linux-arm64";
+        integrity = "sha512-lwc/dL93eacvmm7uTM+QZ5HHUniWaXu+p49rTN1Utg4+dGx6VeBuJ1pg5x4/3MhMeKRPiwFk3WSacazSpOI/nw==";
+      };
+      "linux-x64" = {
+        package = "@github/copilot-linux-x64";
+        integrity = "sha512-6kER/d/7xxyoP4wF9k48L0KIY/tyDLESGFpcKkVebzTfuhcwQhJx/E+XPeMupWJxdSTBRy0/D0eLEjR27hnydA==";
+      };
+    };
   };
 
   # Per-version, per-platform native amp binaries. Version list + cadence
@@ -2240,294 +2462,6 @@
   # (npm-platform): each platform names the @ampcode/cli-<os>-<arch> native
   # package and its SRI integrity (consumed by nix fetchurl as `hash`).
   amp-sources = {
-    "0.0.1784319456-g6a2cfc" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-RxE2Zq035dVAvKMENn5qV0WzbB2+qMtn4CCXabDcU4SkDl1cNDLw9OPr+OgOQsVVEpNAjadQeaFEDZgSsiTcCA==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-mBA1Wqlg14hTSXaXBMNya7mNGK5nE7h979KDxrT4aYe6YkbbcWGk948elQCZVw5++H/jVucdbN/DaxtnMMZx8Q==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-UcvEfqsTlJFKcCZVKQoDQsDx+dcvuWW8hRZkqLY4X1l/L1FBJ6U5v/pEE6gWa2CJ9ZbKKjCnvt6Oz7jL2ygwWQ==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-asPLncruTxtZmR16cyu0xoe/hJRTivXtg684zH5ezQfGxxa2ikb6YlU9nE12F7ZzVvRR3BxrfeyaDs5ae8YD6Q==";
-      };
-    };
-    "0.0.1784405652-g14c7e6" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-GT4gRBwLyDdZX9ic6LN64PK+ShqMU8rZjx/IgDpebPmz8T6+mqW8byJ5kyzrdhWk2J7p7/H6n5G2Koc1I8UkeA==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-7ITX4sUtBY5RrXuhmnmQoiSedFdytcdLM0pDbwI1c5bZtCkvEULccdYA159Gvm7aHtI9iMR3SExt4Gzgq9AGfQ==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-dpjlIIcquVbLLbhz+zphm8qUE3zSE/DEbYLIB8HPqKqblGtvP0KvGaCx5fo2wNvzBdjoL8ED3wSwfs953b/20w==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-jq3YZHBs7HDnNxOgLstP645o3dxmXB457js1vYBOo4CKCNKEQeLM+2NABzVvcQHDGR/gB5cbnqNx5R7Cb8aC2A==";
-      };
-    };
-    "0.0.1784492094-g5d18e2" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-iA4BPzQF6qtLJsy6UCFTWt/Xddv+PfAw35WeK1Xejxa2zibk0qorIwqQo0+qium0HdiLIfnmeq8CCeBIcL27kg==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-kF1khtyoGTMMpKhElKbyFWjAgetbfp2aQ4MoJ3hRg4H1OkQDDqa3YjZKXZMgPIwMd72g78wXW4m2OBRzbOwDTg==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-URIOwVZ6XI1fe/iH0xTAVi7KQ16xUKFlyF++fv4x8aCNKQhhR4v01RuAs4ePp8Trqt3vckLkaAPmYQY0eMkUaw==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-63OLnzbYy7iZhHcw1TaEaTOcdr18XouL2RtxLTH9T8BBGOvnFVMxBTHQzl3H4sQj2X5NVnxVEsLFvODBfJD4yg==";
-      };
-    };
-    "0.0.1784579245-g674b85" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-2Z2BdTiLkyjTw3pLVECgDTzaqQkEPsQLxlnBrpHSFO64hp+gMH9YLIldoRyC8qjz5HeJxPicVN4K5LFfQPZ8Mw==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-RKm3gJS5Jl3r7SP+uC3icn5z7kiNbwwEbZlB3Q9os4KNvaVsU7qR58q1UlE+PQbDpSdlliSSrdNQnAByW5+/Qw==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-SQBE9MMXxdoDKucjdZSSaM2IyKMD3NOcVwezz7RjCXJqP/xFLf6ZMuF50Suo6F/f8w1r58KFOEuDzTlFQMQoSA==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-VwKXKwL54HjfNCHoML0DtXQSDOekwNi5X+7HGGFNLNA4jV8ZhQEJPowZgTglC8RBXrDUXlluEQs8v/dTlRfZ2Q==";
-      };
-    };
-    "0.0.1784651282-gd826ef" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-N9gXtTATma5FsAT/S1skcxGQJ+ffqE1uqPNN897duQSXVZOjdz4E68bavtnS5GmvjOG7NDgarLGE4eI9ivczxA==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-nU1PhA8lU+XkC1vjPMluWRg7lwQtBwrYn6oXfDHZDZcCkB8A3iinN6EyVTtBbmoxkZMb6P8xJL7TDb/MEdh5DA==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-3u6aCrdUJcYpvrFNVowOkGsM14uPt7O8Y5HP7maya1cro7a2jA/skxQl6loWmz6rc30IsDeTLhjdqQbvnJRmYQ==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-nv341degjs7mOYlGhsyW30+EB/Srh1T+/yZRKT+gljLCmyfIzKQ8i+GBDOIm1ldjYz16SEZxhfQ2ufecR0pXyQ==";
-      };
-    };
-    "0.0.1784751724-g9d1cfb" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-QUMXqhQWPe3mdCBQ/hNHRySEgMJwFy7t98yGPm9jiincvtdAHIgzU3es+fySb5aLhwJ8o+RDjjFLPDoYSe3T0Q==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-c9gpaxTyf2fSUc89otdwmERbYkdnSzXG2+iydQtkR7cEXq0uLU0B9Muwd2Jpi3y+8+cEEBGhUtIiJGO0LBzllA==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-Dj8D67cjI4Z8wutxAiTkJ7/7Gkq+1fP7mRfHL7ytlPHajUVwDowRMyE6ywODWoI2gBeYBVFmr+K/w/xxvIPthg==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-r7TiDyxNTyxu/KpH2c47J5bNwPiHCeAgWtK5YixcGG6hvZBgPqiGzaVg1ZfnxVOevfqLw9EOsjfCtkF2DEnBYQ==";
-      };
-    };
-    "0.0.1784838101-ga3144b" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-TCLNaTsdQ5LzwUns9oxqE3Azq7b0zGRsVadjOLVpk0IkMGm8cPPEpIjw76w2j9VUDnfuc73Xv61ne7KohrUzcQ==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-CreGyDgh8GYMCVls8umY741HRDSnu1pn+lxBMp4TPzldMQy/Q1bwQ1L8O9lWd3sfUxNFiWJ4Ya531j+yZhgZcg==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-bGuIE2BGdmhgjGyaRat8quolUi8qGzlYiV3qw5wxjmPpOy3lVyjqAIXwQfFEL99HkXmV1QbC9tmkor5yWNPeWw==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-7xhhmzA8gPmJ8mMwW62VzLvuG0RymfJquRS5kutNVBhs40HodJ+Sl74n6ETyvwnu9XjMg9LHlDZqBSxd4J2p5A==";
-      };
-    };
-    "0.0.1784924859-g1d9e3d" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-YLu1zOPefZdPET72JonoHlShNJWdVUGkoa4g+sFhOhnYrMTGwx/lq0vM9TiT5IxOlwoL8G9M9Xpurb5wQkOEWw==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-5LTY1CFjMskL3IdN0xR0U9uz5mYf4JO1qZo1EXpieGKomOyjSBqQmgLp0B0K/9D5eAuBRV9BM4EbDWNroP7Bsw==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-h0fNIal5gKkMMPYnbTm9KagwujVuSKtlsb2bsmN4zOAH3BYXbRcOCYyNVIGXGHydBwgQqi2lEwCnZK6KueHetA==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-EKg7GiBLvFNpbDeLH304uAcDfDwn8b4qCa2yujKEhrW+/43RhBfnTidRxuAWVRnZw77ckdXtZhbv6Us3k6i9Ww==";
-      };
-    };
-    "0.0.1784996198-gd115de" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-itvpx1HzxVIwIAjAlEwWDEpdYc64Oy9Rm7z5K1uoJMmWdwmwDCeEF7bWR+l4i2Ca+mih46nui2Akdn6bvjd9kQ==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-oGDQnHD94AbHMY8xAEpFsuXkli5oh+MRLnbJ0mvybVrn1JBGHl3vXYbrpQrxjf7GiXypTi1gRgcAQoJoX/Knlw==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-5G548o4zrKQzABdnrp6PjdmYmtA6DJClM+SqOmbZvsUokOf3bVMUp1cxMyss5M11Rf+Esks4I8jtQnGbef9l4A==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-998ZmtGG0ePRYnM+JCV+ubsuNz+cdem8Kk1VzL7lDTTphY+ripKCmrbWkIWadssF1CVfQmKS/3iAmimPCQ1Fkg==";
-      };
-    };
-    "0.0.1785097128-g7f4e23" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-rKn/7rviblQcW1Xy7FH4m4/TcQydpSKfwlUrX8EhT5aq4PXtjXR5Y8PUKFncDcLcKkmeoCW79Qsx+cKOn411eQ==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-3W4JlJDr4G5lWixDA1YA5z83ymNQyb5L2OU2DOguR9fld1CntBRjeaO7o5D2G5Gh/K8RhCfBE6qwgTC/XFYfwA==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-ePkcHellqwKwookJuZjrTRP6/QnvitpBmcdeOST6mMBhS8kutSacFSpem+c7FnJkrkypxYdYfKDzu6bTmww8MA==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-qJjBqRLNEyTIgzJA2zjiWtNzraJuxdx/Olut0J4mnPW3/puVyXJUkEnv071kHX2Qe/eAIUj0I1NOe+9hFa0LRg==";
-      };
-    };
-    "0.0.1785184098-gdd0f3f" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-T4M3nPPEM/eyp6AKy/bTyvEL9hlJtAtsLRyLLZCRYJC147Hz7XqXGiD0yF1Lo9nweJbjihWQKbip3i1nO+4p7g==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-VaMdLVcX08HgGSoZ2kqunCoSgNrhxUB0MJem83xaTF/y9SrJAouzCW47iwtmcgS0KsJpYaFVYjPEx/M6femvcA==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-uWppVna5BUZEEVR417MBBLXoE3Wv845hqG2tTYCKM5yLDPOgwQkGjWrNE7fC7PiNyaPihjRTukA/lt+mNxyrAg==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-30wqYp1yTp8uikybuqKY/HSN8yIERuacJwNgcutHYkiJblm19cMh8DHfKWw0LHu2ZXMM7P8pHUFfEvX0tCxEog==";
-      };
-    };
-    "0.0.1785270250-gc20589" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-VyG8279UQ6hYLlaaJ1MD4sXb9yFkxunomHHa935vubYOkSvAOnI0ZLoHHql7hi73a/s46aqIINvGlEZ9t7bV+w==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-YZweKmBrK1r6xYpx6oCvBCLFoaKlAk7eo/lpwfCc6XwEkXtIwk3XjeKojqd6wxCRoZaC0fF7uYekpGOSXbncgQ==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-aa22m/OM0Sb8mqge9LiEAmj4lT57s5bw9zwFXXpMVySLZQsZLY85+Ue4x+NIlbSFeVv3K8UE/3/mX5PFdQ/fvQ==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-wtsJiCMPjYp0PeY6J03vT8FJ6eU7gzcQip+l6EKzMQ2VdJxhGd7OpEWmmzzV/TFjymD99Pnv/VCk/dYyVcOk+w==";
-      };
-    };
-    "0.0.1785356380-g8b3671" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-fPaFWrw9j8TfcaQgWhFWfmwqcYjGrSplrBXTZKKTXvLR3HIKyZvJu6FU647rZbtcqRSZZ9uxC/donuLktOzbvA==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-lbvyi3UES3Hav13/z9pAeMJ4ryZdlX9Gs8JEoGHc7ycLjdUb4VPgn8UL+c2t5X1oYe3v95zWOVJgKTw1ZptgVQ==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-Lnq/d8ATyvM/KCC6ji/5qQtDVBNAPMV02P7xbX/gORtFnVDQUBgOzLhqZYaqUsxsNlwNuV29oQVOXfcUMh/dyQ==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-ziDqsA+3sJTkZE8td97cukO77ycYgGj41xkHaE6oE0OTpcItqJ3vXTE4JabU4PqmXD10AblVmeiNzHbPtqL+ng==";
-      };
-    };
-    "0.0.1785454476-gc35fdf" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-wgBfY2DjSXr3tiTlZZGkAXDI0wOYENNX8Orc9hqSjl8ZNpYIa7lNQmao2Flth7W8u5WmvtGlbm3RuMYVSYJUCQ==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-JPC1uLOmk4Uh3ht5MDj/lzlxeo96kgaky/iseS/R3YX59wEobaJR1C5WK5B594hGeImt6LVlScAs7OZd43U7eQ==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-C7d2KM5P6k8RrYfbyrF7Al+6UJcYms8NJKGT9hjYSOn4OAGN2k6oHhCFiKuuLO7ZzzVA7KOjGXUE2ema1qADgA==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-vxcCP99jrxIS0cn2fWQOfFnTL7fUYJ4cz+c7rkppmjGEc8cjvnVbU/c/RnP79j7d/qjf80Rmvusx01N9/rEImA==";
-      };
-    };
-    "0.0.1785538769-g986738" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-ZVhsXGTtbi9XZSFig0+N7jqyhVfMLSKw6isX4rpzsapcPOdkV+rCa1NKYYtnzgCq16oCg3nehOEQuagfTj5vkg==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-KdPNGkVwjdLdeP52fr+ytTvm/fsc9s0x6uiaBRftlU0A2qbD5qnAGwv7UUSG13Z+E0XUOxy6ZJ4SHrixZfbYcg==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-2ARma4RGL3nuefc542WLkoKMnC6pE9+pkcsJiaBB33M9GuBKoVizugxLkCkrY0DHKnKXT2QLdMtYSs8OCNwUwg==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-woEhCLNjKpr7+RWAOeaUSuOvRBDwDr0g4h2jpL34GIyl++ncQjoVKNOjbVoGjZR1KimWDAwtHqfVxvbEvJanfQ==";
-      };
-    };
-    "0.0.1785616099-g24ff49" = {
-      "darwin-arm64" = {
-        package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-hsYzqRXLZ3ZKsvoEPGSZIa2mSud4lZkZJU0Zj7JU+IwKx6QahHPRp+TROQ0u39igl3FY9DqjHpb8jxx3fIHx0g==";
-      };
-      "darwin-x64" = {
-        package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-a3DTc0rxegDHTw9WUiLFDflhhjC9Kt/b24UeVbCVBNW+m2QTH/4AXcEuh4dW5yZTw437l7V/IyZF2MnBLT2hwQ==";
-      };
-      "linux-arm64" = {
-        package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-0BZh63qO6glRX9S3Y9+Q0puYvsKiSTw9FT7bhQis98rl8B4AI3xyX+nm8ssUSm+cyxXlp33T0oKLQqbSqF9erg==";
-      };
-      "linux-x64" = {
-        package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-pJIfGs1FKq5WuegPwOH2vvwe12iZw4hzqM0WQNpOPFrmtnK9IaGXaYL8GQDZQJfJX3DzgkZaujTd68Pf9GRK9Q==";
-      };
-    };
     "0.0.1785701947-g840756" = {
       "darwin-arm64" = {
         package = "@ampcode/cli-darwin-arm64";
@@ -3320,22 +3254,310 @@
         integrity = "sha512-Y/kFgL63rQwZqbGmGFnYMPdTd/huGWDCmkeTJl0hCsl+r9tj9eIMsomQunGu7P7wIoj6DQeU4o9KQtHyg4JZNQ==";
       };
     };
-    "0.0.1789461065-g3013e9" = {
+    "0.0.1789514932-g161c83" = {
       "darwin-arm64" = {
         package = "@ampcode/cli-darwin-arm64";
-        integrity = "sha512-OMagNPj2NKgBrdys8P8FU4MFHlxlvBtbPS/xWfioSFGyZGtd3HsOb5RrMy8yElPWgjp0PANUYO+Y9jqN1vNrvg==";
+        integrity = "sha512-dyiGkbpdIyl88X7TFYlc5yk9N5tc8E0ABaX+C7P1UDVFnABwf4AXozh3QGXrpXj/471gekxrUMPaukxLLFoe5Q==";
       };
       "darwin-x64" = {
         package = "@ampcode/cli-darwin-x64";
-        integrity = "sha512-zJ712VdrNUTeaRIUsVqlA4G5mS02uGKlWgLDlUzUptQaMtzpYCeZNA4F3iaURaN5oOpPfrdMGXsIOFAxAQxYoA==";
+        integrity = "sha512-MuLu1SgaxCQUesIgQY7DtCY5ppVm/8leaPYyqtWf/66SuGEeD3Ja9GBLdiNVD1TR3aOjoX30xx19f+e+EoUWHQ==";
       };
       "linux-arm64" = {
         package = "@ampcode/cli-linux-arm64";
-        integrity = "sha512-0PPG4vSoPi2m16OYkgzxf06WxMqltBVAE5nbb7ubtpcES3CQTbcxtP3pxaVLWjNiAgTaNapPedeMZUD2MjerqQ==";
+        integrity = "sha512-Ok+ARv3cIkR07DfKup43PSJrTyxCrqY58Sk5wzFpV0rtdj9rtB9ZOwgh76rIb6p8WB+0glyg9as65bYOibx72g==";
       };
       "linux-x64" = {
         package = "@ampcode/cli-linux-x64";
-        integrity = "sha512-48+oBE1cm+CN/Cov6nnp8i8b7oePWyi3jTpx9EBxvdoJOJxeDfVeRxN3RLg7IrhdSJyPXvX3fIZehIagtvRhcA==";
+        integrity = "sha512-iYTep0PnBvcCs75FZtMp06GfDanQ6x7l36Eys6/9XuZBs6K1u92/VW800gUDHSTSujIS2F0NEE18SHNenrDPBw==";
+      };
+    };
+    "0.0.1789588847-gf375db" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-HvJaWcl+XInzgPe5lMVUxC3J6CTCRyLQKdO67CVYKhM0lKQ0iTfwiTna0cJz1A9gkXn+aCzIEgOIqaRHiobsCA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-/5XEaRWRVQLBjbQO/w9x8EbT2k99m0MdBsPWQode1yKSkHLCoCzKVCHEYXyafoauMo31/BY4mlrNVmOLus3UQA==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-LyYNI8UD4NWBWYosAlQZMmKKdcwUPjcU6QklW97yZuHyqvqeL6nQ3YjGB2kg+UdAsZOf99r5fDGqMsX3mDBhVw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-4gq7ik2tvdLaPquB6t9xFk25vDru3ycIrJ2teFRpXFP0895dzrv9iLv3K82nKIKLkjttcU3fND20K3jS05/NqA==";
+      };
+    };
+    "0.0.1789675234-g2899fe" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-8DJ00mubtIO/ZT+3P0VQHtPsqHiaRYTUsGVoCIe7KlnlcxIeHDRV4pv4xi0ANezEYs5EvwwA4kPX0Rkgt6DYYw==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-1R4S6zXF1ldP2tHi/dPPzCi2zB58fAv0rwzmmtonsAzshoHQuXOB4Csc327Erwb20v5fA9K/RN6JnhxIWXHcFw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-4MFPsJsztGWdflOznIIExtKuusAZe8TLsaY4sJV8jjqxShGv7wnjDcLDhZIpbXbPuTDTT3w5yD+3ae/18Y58XA==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-LT5ytp9y3WzZCaa0w5BezXtKlQiaa9z+BSLrPqmJ7XcCfLqBw5oyiwwRq0OaWZlPmjVLVlE53JiJ7TXmXvMtAg==";
+      };
+    };
+    "0.0.1789764455-g07cced" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-4gA8PDY4QkaULC4RzUo63olzz/7i43pch/LXB/4xnvxofXqwyqHRPvPfdEAL/hNWg0Nl5AhuVFdxCQ2eo59JPQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-7wze/VBZ4bF/YbluP30feSV+QIOwF4oNChrLAdid05w0QLsSePTxKczD6nIIVWfgO3jrt6ztxSUMI3sICrrHUQ==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-hTENU8XCmqx/sEOfkpGXY2uSeSaoFR/MznUnPxsrKcBt58uqzl99ceDpEHOzyXMwovBEI2Cx/CpME3OBwZV/Sg==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-yxW98kp4uBsyLZNwyYg5N8l+ezkd3PyPJdf+rHr/6rnO3YknQstTUGMNEFI5xzhSg3bEXrOfRk6wUEluwSo67w==";
+      };
+    };
+    "0.0.1789848041-gfc88c5" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-SqrgOQt7Q+5hNNXdHL+mPwrgfZTmpk4g/aBWwXDA0Bm+koi/NFIgtiiBgmrn+IrpNXpR0ret3Vabl9Enb+hTxQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-g5kAcXVKML30OS3uDTVASX6LH68YV+4FaNjdo+PuzOfiGTIdltfW8w1i+hRQ5yKpYoxqvDVozuhAlFM8BP3HUg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-G2fXh0MnIL2WMX8pCrs3oYm2SWyOifa6C8BGlM2Qr0QKG3Fb9jRds59cdBtMMq5njY45QFMC16UT/p+3rkJPiw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-MlJu2BTMo4LMBq00Xg6SAEsaVnUC8t2dLplsc9rHP+oMhat4fdIm75cw2TCkAA9PXrhe9gl6091rNbQrkkjRLQ==";
+      };
+    };
+    "0.0.1789947666-g0115d6" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-KYW+Kn1HSCQscInw8rzMiBoMIu4QBhXzfPsWPPjAuOf1LfujuXN+Mdh0iQPArfMarXNx/gWY+7fxIXAZuKvtJQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-rrp5ZDquE3ayDj5FCMw/GcS7Se4Tsm0+9YaGA2bi8XoK5NaRMpLte36Zp/7B8UumsX68gLT3ixamBNExZFvMQw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-Jpmbqh0WE0NIKwA11Vvcr3pOUrsqlEAhutdaqRbXRC5bdX9rgNA96zAVEei0CZKZqDCSog0iYCkLN0zoFMzGMg==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-/FKju5Ia/Y3fvmYbGJOF/iZVllMbrSRDXQL0dQkPHSIhT0GY70bKpHbQcBNrTxP8625P5NeP+mhLHJ23vwQ02Q==";
+      };
+    };
+    "0.0.1790029976-g3fff2f" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-rt3fWgqKt4PSJd+v47IEnPeeZ6qsDokHvROdznxKrH3akNvjE0rdJ9KRbqiOEdZSgQrfoPw9a+h7pBGgN9Xl0Q==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-cgq6yPFzHJZtzp5VDi/39E97iGoGzFgt9j+7k6iFJrZ6j953XVaYXMAYzVjxy3xmNRV3P69Z2z3V1LRd1UO6cQ==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-IxSlQ6hflK6KmHdoXP4R5stmgVj1zjs6IH8JcHNEtL3Qw01QSvYrneCl1cxVqrakA6htgOSKnY7ohfwIcyJWgw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-CXLlAeZ11RRfQOUWWzfeeh7gUihGVYtytgNDGyy2tLz1cjIfgFPYjkBQY6HeoNwAhtoZFnb4XKIuinkLQmvU5Q==";
+      };
+    };
+    "0.0.1790113007-gc0c797" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-NUjxA6s682tqduCgo6vGJ+RLBh9+7PoTVXS+l86mDiBnGKSYmrKfSqtQlRCoysqeqaLL5DpZCkHPhpzGSNlCfQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-K5TmlsmZ+lFimLWppszblQguUjnYCcFCYUdtquIdZYIF1Ys6EBz0XnJsbgTJeEZXci8m9989GkQYSuzBoGKrmA==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-gS1f3HG1RfSfb1i+Ik9Q1wBB+NPB6xyalxH7r0IWOq/NHlKQGGNZ+Mve58ARxpnPsKGd3krSWK5tbtWMq047Ow==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-2J0iyb/vu/cl+AqOkJqbhWdUmvxSH2EGMphWylIBgC4euqAgppmWbS8kH8xeMFafJlJtSowJPxCMc1H2anlOZw==";
+      };
+    };
+    "0.0.1790179256-g22a153" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-TI9a7tD9f6JQluoA94LN7NTXrarIj2OHNkndJ0AMnRzXoXJMHP0WwWxHQXwfHIyDA5p5dES30rH9FXqzdEi86A==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-x1q19CLxgBatM7YyFTxgS8kDP7w4oup2nrghWIIOoIuasC7U+uVakr1naQ2hTILRRqR5yrEFKWnRtK5lJEglkg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-3M6Y1G38t2xfEUP4w+zr0KrU3Y5GEaYiATAJpqJeeXITwa8Pmcon/qHdd7QMbjXR93cqc5sS8MuZp9y/xXAJ2Q==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-8yXKEUd2GTK4WuyC5CoftcRJWGQvRrfhF5/b0glMnM4BtCTzX4w2rwJgEYa6EnwBVkRG0uyNBMI8TvntHOeZ2w==";
+      };
+    };
+    "0.0.1790280054-g69c3da" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-qWkFSRhh4iDySR0j0+58uzV37UpbOqCrITpT7ZE4/jz0smQIKaLo7ztg1KCxuFd2mfVCtdvz3sciHRtaHKS3zg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-rSEjsBJEhvE6zlUC7BLX+f1g97B1Q9CTa+mEkNnbbvHkDHZ+Ld+GjaRLhxvJsi7t0s0rijKBLc9mF6SWM1H9ig==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-WCkRUH1O9Mb4xzoEHKeqm0Isx8bGq0c7Eq8OCT2rIxFSwf5qER39ms+/6y2/phNoLhCzBdPjs5Yht8Wgiq86aQ==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-w+V8cOznx5y00QtuI8oZyhyQcZZLu1Di3Xg9HC8lITp6ZD5Y6dBkJ1Rzrql4rZ6rtP5cpHoUSeqzJ7TOPYv5yg==";
+      };
+    };
+    "0.0.1790366488-gdd50cc" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-CwqMO8DpTcCaol/rlQ2UWJGs8u7Tup8igcUgnwpJ3Pql7WvLz8NWQTeqdH82z8+Cka7bWjjN4f8JPvPeIV72nQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-WbnLBDl49H4gTfA7qwVF1RQZbk992K3nspD94TmutH0zBCMHO1BqdlDuC4TJgg/CILldkDQXcYBoWMGdHOeL4g==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-SmZ58W3LtSrTuhda/nLwb8/+h6mtQTtQJlWdnMciDFiF0yQQNZu5SxtsaAn99FvyBhnX1FWLhvZi4JJhKNijxA==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-V/V8I1+32zN067xRP4i/7wkJMeTInaYRkM5nrk20haxs/Kll60qbGIeIPNbexJ2BaEFyE7CAdMU6dSXGuXeW+w==";
+      };
+    };
+    "0.0.1790452833-gea4e33" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-qMOjPEVPQnHVhpxMKoXkrS9TCopac9CgWfgPueRUXtUgyaNoIaHO5d4enPmHWgBzYxd7lUVghiEEg4fZG49LWg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-QlLGVFf+WPYWV1YlYAH7SrneTwHkcX+2OjbPRgjfKsAeILRrVMy+jmob3gnwVva7uN6LynAgEfMA1vKSZxtMfA==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-L9mFWhFKm3uE26SGuvsss047qrvqvv6PGOUQrQ4Jnly6gZr23DfGbaI+5erP9iF9vyI5LMfIBk84Kf1dxZje6Q==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-/VVKxne2xXqEpe+CdWaaovN9q3ZoBss+L+7abOium4pxNENy30d8dIzeRjY46Yiqr1l+lW8OyLFVjK7xJm6Mrg==";
+      };
+    };
+    "0.0.1790539243-gec0608" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-RDQ9xDVE1HMluV1yOshkisLOImaGDmfNFXUimKhhUdKXE6BXhkfv15noYt3yk36yeaGydQUbFl1PRmcT2/1MUQ==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-+ygJsaQ0TbX6fSv0Vfap7qgxVkhEOc3bCg+5kt3GjGap+K3db17xbuTzGVxDHffjJUQ1L8DhS7L3QguxNsmNBg==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-BHv4AxmJ6l45oljhDcEMS6E9nHE25aL0OYJ2cHZy6o8dBAE4xIGn5zFeO0sb0vNl71pcaH5phKFSjtuHzk1+vA==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-R3CIkbfG2G4BNhJ5uklE2IQe9Nqe12aBX1yDqv5uvLTKLEmCLaq8jF9/T6mQXTLzbeS9PiggmgHxY6I6CDjWvA==";
+      };
+    };
+    "0.0.1790625640-gdbe3f3" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-WN5rb473mBXe1ArYjPVUznfzilwawpk8U0SwQnag9iNvGw/oBmL+DBRPDv6YbF68X0jAkz5Hym1sPiGmEY9Rbg==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-iFqVaJQSgLzcT+qCCpcowCo1qRswwRbYs4hRh9CdcAhZShyPo6K6IFD0IoowAOV8sjCiATr+KSi59AD2y5Fu+w==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-/iG5wMvXtglDKkvPjuX+zzJjJKAgBYH0rntGhO50poPYkKkw7mk+NWRLYGwKfM3ZZOLPNaYB2qU4E4JUKaMMMA==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-EPJEZZAtzhUKbGiYF2aHlulFNFmt8DanF5eiNTp0gPpPHyZD3w1m0mlm409QCSfB7ZurtiqwzrBkrZFayZKYyw==";
+      };
+    };
+    "0.0.1790718776-g48e450" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-CkOSWaSmbuk4WwI6825xgDl68hdiEUv35mXZkf+I3osV3Y5kHYc6nptBoxr/UClvClDl3WDSZagdvEIJAVK7Uw==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-IoqTaztacC9QklaBzqozfM6BbqDXCLEJOMAOK1Qe1JW/Lcifq+5J+zZYuVJ/7Qw2sYIRFHKRdJ0gCsfzjynJ+w==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-t2D1MQ+z0eMD7mtEIce+aGIOMHUtFJ3HEnVH+FVk/YzewJae+pDV7pQWRH0/LOEDcalzxfKl98ET1SKf6M6ucw==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-rq8Zn/ck+E8b21TUEv/Hn8WBCBq87I+ZAzI3yZhqUlrrZEy5sF9kpyEjJRA/cKYpimX8HQIdpkNKBf9pmXLyiw==";
+      };
+    };
+    "0.0.1790798464-g1c0876" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-gEo8KJYp4e+x/rwtNOidZjADpOgtL/GdtOEGc48lGPBg4ohEubThhbGNIIvkZ8z27pj92yKurdqyutuPRIxPwA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-Ks7tZgD1cXBYNH2o3MRWeVqEQat5N9l/QHu+Mepkx31CJCrPYJ0rCJ/Bse7M8SkYSIVOHuZh3UoNT5Q1ZxzW6A==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-YzX63lKQwa1rJstCT3OIQd0/ibvw2Su7lb7gbLP8oahqAS5ki2/T1FVjtE6TFHNP2/Y2N8GZyW7oqiPVq3a+YQ==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-TszrUrllBU2WJrgCnE1sbBRUTQppOwbdrd2SRwKAac76Hy1l9dkES08W2xHuknwvs6CdPwI/2WBqG6l1NDTwOA==";
+      };
+    };
+    "0.0.1790820109-g3273db" = {
+      "darwin-arm64" = {
+        package = "@ampcode/cli-darwin-arm64";
+        integrity = "sha512-iRSlIWV5/xEAe8kB9v2UNUejj4PrtcjpAUtOwhNllufPcpX/UsBqVCaXc3qKrcNFI+srbKKqfvBnA92uBa4ZWA==";
+      };
+      "darwin-x64" = {
+        package = "@ampcode/cli-darwin-x64";
+        integrity = "sha512-CzJJcSk3oOuUig5okDMTuxOzvCVK37y8tIAMIEuwOp5p8QNoSAfuPN0M7pdOp2H7savyGcaUHFUYKNabCS2rGw==";
+      };
+      "linux-arm64" = {
+        package = "@ampcode/cli-linux-arm64";
+        integrity = "sha512-9Ux+jvlTNAI1AHyeE0IL4OBwOBjt72qsNzjDt9HHu89fpRIh5U56JdDsO7P7A/Qs4n4BEoNI9t63GQT6/vALPg==";
+      };
+      "linux-x64" = {
+        package = "@ampcode/cli-linux-x64";
+        integrity = "sha512-WBkiA2qLL9+vOtoYUkr1QssSsdQHfTkZbyAmiR0wJT/iWeTouEk/luejsAdFm+RQW3t7Vofx35dujyFxWZD9WA==";
       };
     };
   };
@@ -3347,9 +3569,10 @@
   # on-screen "Run this command?" round-trip, so it is the default. Cursor has no
   # public release feed (vendor CDN / install script), so the discovery half
   # tracks the latest lab build from cursor.com/install rather than a Releases API.
-  cursor-default = "2026.09.10-fd3934a";
+  cursor-default = "2026.09.28-64d2043";
   cursor = [
     "2026.09.10-fd3934a"
+    "2026.09.28-64d2043"
   ];
 
   # Per-version, per-platform sha256 (hex) of Cursor's `agent-cli-package.tar.gz`.
@@ -3361,6 +3584,12 @@
       "linux-arm64" = "e0494438b01c37bc34848491d1f3478ef469494c56caf020de11796d146db64a";
       "darwin-x64" = "964cc72e88125c6b48ecaaebef68bf7cb752eb7b9d010a5535cf9f8e677dcf83";
       "darwin-arm64" = "aec0b01ae056de48a02fe315fbf0580eb91377752d993307499988cbe0285423";
+    };
+    "2026.09.28-64d2043" = {
+      "linux-x64" = "6e4cd936a4866b8a77c50ff51a564460d715772fabc477a01aa0f0455d9559f0";
+      "linux-arm64" = "c737599b27d3d8d6743c72b487204e335f3a8ea2fdbaf18302ee207a646ffd8d";
+      "darwin-x64" = "3efe0dff2f3d92a1e8139e33fef182801556b57ed50a6afd7bac19c4fad09549";
+      "darwin-arm64" = "c0d7e9cd2e62438610b886d3439907dc1f98c2923b07b3a41416cc919aaf53c7";
     };
   };
 
@@ -3402,11 +3631,11 @@
   # (GROK_* helpers) and the Static-Binary-Command-Interception /
   # Agent-Test-Matrix-Completion follow-ups. Version strings are the plain
   # X.Y.Z build ids used in the download URL grok-<ver>-<os>-<arch>.
-  grok-default = "1.0.30";
+  grok-default = "1.0.46";
   grok = [
-    "1.0.30"
-    "1.0.31"
-    "1.0.32"
+    "1.0.44"
+    "1.0.45"
+    "1.0.46"
   ];
 
   # Per-version, per-platform sha256 (hex) of grok's bare CDN binary. Keys are
@@ -3414,23 +3643,23 @@
   # the builder uses verbatim in the URL — no dash->slash remap (unlike cursor).
   # Windows is intentionally omitted: the nix matrix never builds it.
   grok-sha256 = {
-    "1.0.30" = {
-      "linux-x86_64" = "504dd6546ab991b75d36698242875ce461489cd1f8cd84285873cb55bd5c7d54";
-      "linux-aarch64" = "aad8c3c8a8b294c21377df60d368507f4bcd3530c6c30af10ee02a54cec188cc";
-      "macos-x86_64" = "809db1f1fb30373b431648ccfc889baaf47827dd7a113a3b9937c5ecd53e977c";
-      "macos-aarch64" = "d53b6e543e482716236748914331db50145c696ac7af91f1ebdedcf5654cfecb";
+    "1.0.44" = {
+      "linux-x86_64" = "f76431873efc5c8a50892d1e1247eaee23f6664bca385fbd55a06a8e7d3caedc";
+      "linux-aarch64" = "a31506d73b4454bbf70c3c2821e41a042fa7838058ba1b271b009a926d175239";
+      "macos-x86_64" = "b3346485ff2c00601d72300421769ad73323d92760f6f798c799f0aa4db33928";
+      "macos-aarch64" = "b637a934c22ee480cc133a783712f5abd845ae87f7b0aa646c220af3d67f7c28";
     };
-    "1.0.31" = {
-      "linux-x86_64" = "d37fa3e50c5509a12af4bb4fc4f3c6bb2eadfc28f8f3e88dc21935b47e4e342f";
-      "linux-aarch64" = "42705891cfbe56076eb61b3c87592302729f72b017b713946e3b3a507a3146af";
-      "macos-x86_64" = "9c02e59cff998bb0d003a7c345cae3d25dae84dcbb818b647bf6b191dcca3664";
-      "macos-aarch64" = "6444143255f8c5095d26b40ebd362bbedee76bddb98fa8f634efe871fde8ba23";
+    "1.0.45" = {
+      "linux-x86_64" = "3ef9bf5689ae9cc58f1bc918ae6067627a3667c7519245b9e8aacd9288559718";
+      "linux-aarch64" = "c3b73519d6d3d5dfc6b8d22268f43f9095dd9fec9e368762c21d276dd478c15b";
+      "macos-x86_64" = "95c5d8bb4f0c4a2b2e691290d324c55a94b8090dda9ed2588df4d016cceb0b2c";
+      "macos-aarch64" = "7c850a97f900fee60b4cbe6b4aa2d873a0ceec9d11430e3a7917728e8c6091e1";
     };
-    "1.0.32" = {
-      "linux-x86_64" = "519493ba078dc280be954ed6c94e356bdedf51e053a98d48ccd779ee0446905b";
-      "linux-aarch64" = "2b1053a8d200b3ab02988745b157d7f87dab80cee5660e527844d0bf09dbb4c9";
-      "macos-x86_64" = "26e40b3b9917b803f5ce032f0a6768316eab3a3a8c1088f44aa290a4acd875ac";
-      "macos-aarch64" = "7bfcd0938367a3696dcde7b53f66549e7f274918a67887500dda06272c7d810f";
+    "1.0.46" = {
+      "linux-x86_64" = "41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4adb44fc";
+      "linux-aarch64" = "45b0943e736f00a249b9cf02af2be9e0749d97c09a6f55cfcf3029a1a836f23e";
+      "macos-x86_64" = "5bfc1251b1a7307b9366d0cb5a1fd3f2563b5b319df49f9a9b09b4efe557fea8";
+      "macos-aarch64" = "e8daa302364c9c3b6a5546d511cfbd1ab5e5d407a9b04282f660665ea405f9f3";
     };
   };
 }

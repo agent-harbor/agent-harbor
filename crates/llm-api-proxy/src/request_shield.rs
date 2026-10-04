@@ -592,6 +592,18 @@ mod tests {
     use super::*;
     use ah_config_types::secret_shielding::{SecretShieldingConfig, SecretSource};
 
+    /// A trusted-local session's class, for the fixtures below.
+    ///
+    /// Goes through the real decision function
+    /// ([`ah_config_types::session_trust::SessionTrustClass::for_session`]) rather
+    /// than fabricating a witness: a `#[cfg(test)]` back door that minted one
+    /// would be an escape hatch around the control the witness exists to be.
+    fn trusted_local_class() -> ah_config_types::session_trust::SessionTrustClass {
+        ah_config_types::session_trust::SessionTrustClass::for_session(
+            ah_config_types::session_trust::ThirdPartyGrantPresence::Absent,
+        )
+    }
+
     fn resolved_with_values(values: &[&str]) -> ResolvedSecrets {
         let config = SecretShieldingConfig {
             mode: Some(SecretShieldMode::On),
@@ -1039,7 +1051,10 @@ mod tests {
 
             // Round-trip: the placeholder rehydrates to the RAW secret (so the
             // agent gets the usable value regardless of how it was encoded).
-            let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+            let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+                trusted_local_class().trusted_local().expect("trusted-local"),
+                &resolved,
+            );
             let (restored, _) = rehydrator.rehydrate_bytes(format!("got {token}").as_bytes());
             assert_eq!(
                 String::from_utf8(restored).unwrap(),
@@ -1089,7 +1104,10 @@ mod tests {
             assert_eq!(outcome.total_occurrences(), 1, "{label}: occurrence count");
 
             // Round-trip: the placeholder rehydrates to the RAW secret.
-            let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+            let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+                trusted_local_class().trusted_local().expect("trusted-local"),
+                &resolved,
+            );
             let (restored, _) = rehydrator.rehydrate_bytes(format!("got {token}").as_bytes());
             assert_eq!(
                 String::from_utf8(restored).unwrap(),
@@ -1185,7 +1203,10 @@ mod tests {
         let resolved = resolved_with_values(&[secret, other]);
         let token = resolved.placeholders().get_placeholder(secret).unwrap().to_string();
         let shielder = RequestShielder::from_resolved(&resolved);
-        let rehydrator = ResponseRehydrator::from_resolved(&resolved);
+        let rehydrator = ResponseRehydrator::for_trusted_local_from_resolved(
+            trusted_local_class().trusted_local().expect("trusted-local"),
+            &resolved,
+        );
 
         // A representative request body: a system prompt + a long conversation
         // with the secret sprinkled in, padded with prose to a few KB.

@@ -93,6 +93,40 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ cookies, raw: cookieHeader }));
+  } else if (url.pathname === '/session/app') {
+    // M7 SessionBundle capture surface: establish an authenticated browser
+    // session (a persistent HttpOnly cookie) and seed localStorage, so a
+    // Playwright storageState capture picks up both. Optionally mark the
+    // session device-bound (DBSC) via ?dbsc=1 so the migration gate can be
+    // exercised end-to-end.
+    const dbsc = url.searchParams.get('dbsc') === '1';
+    const setCookies = [`ah_session_tok=authenticated-${Date.now()}; Path=/; HttpOnly; ${MAX_AGE}`];
+    if (dbsc) {
+      setCookies.push(`__Secure-DBSC-session=bound-${Date.now()}; Path=/; ${MAX_AGE}`);
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/html',
+      'Set-Cookie': setCookies,
+    });
+    res.end(
+      '<!doctype html><html><head><title>mock app</title></head><body>' +
+        '<div data-testid="app">signed in</div>' +
+        "<script>localStorage.setItem('ah_session', 'authenticated');" +
+        "localStorage.setItem('ah_user', 'mock-user');</script>" +
+        '</body></html>',
+    );
+  } else if (url.pathname === '/session/protected') {
+    // The "protected page": authenticated only when the session cookie the app
+    // set is present. This is the verifyLogin target for injection.
+    const cookieHeader = req.headers.cookie ?? '';
+    const cookies: Record<string, string> = {};
+    for (const pair of cookieHeader.split(';')) {
+      const [name, ...rest] = pair.trim().split('=');
+      if (name) cookies[name] = rest.join('=');
+    }
+    const authenticated = typeof cookies['ah_session_tok'] === 'string';
+    res.writeHead(authenticated ? 200 : 401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ authenticated, cookies }));
   } else if (url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');

@@ -1536,6 +1536,14 @@ pub struct AccessPointArgs {
     /// Unlike `--db-path`, this accepts PostgreSQL and can coordinate durable
     /// gateway ownership and commands across replicas. Also read from
     /// `AH_GATEWAY_DATABASE_URL`.
+    ///
+    /// On a hosted database it must authenticate as the dedicated
+    /// executor-gateway login `ah_executor_gateway`, which `ah-migrate`
+    /// creates (without a password; provision its credential out of band) and
+    /// grants exactly the gateway's control plane
+    /// (Durable-Execution-State-and-HA.md §4). The startup probe
+    /// ([`ah_local_db::verify_executor_gateway_database`]) refuses any other
+    /// login: the request role and the background workers hold none of it.
     #[arg(
         long = "db-url",
         env = "AH_GATEWAY_DATABASE_URL",
@@ -1772,17 +1780,9 @@ impl AccessPointArgs {
                 let db = Database::connect_existing_postgres(url, &PoolConfig::default())
                     .await
                     .context("connect to already-migrated shared fleet database")?;
-                for statement in [
-                    "SELECT node_id FROM server_nodes WHERE 1 = 0",
-                    "SELECT org_id, svid_serial FROM executor_gateways WHERE 1 = 0",
-                    "SELECT serial_hex, tenant, revoked_at FROM issued_svids WHERE 1 = 0",
-                    "SELECT command_id, org_id, state FROM commands WHERE 1 = 0",
-                ] {
-                    sqlx::query(statement)
-                        .execute(db.pool())
-                        .await
-                        .context("shared fleet database schema/permissions are not ready")?;
-                }
+                ah_local_db::verify_executor_gateway_database(&db)
+                    .await
+                    .context("shared fleet database schema/permissions are not ready")?;
                 info!(backend = ?db.backend(), "Shared fleet database opened");
                 Ok(Some(Arc::new(db)))
             }
@@ -3852,10 +3852,22 @@ pub async fn handle_executor_connection(
     // Hello receipt. Non-fatal on persistence errors — the executor is
     // still operational; we just lose capability-aware placement for
     // it until the next successful write.
+    //
+    // The rows are stamped with the server-side authoritative tenant (the
+    // org of the exact SVID validated above), never the Hello claim. On
+    // hosted PostgreSQL that stamp is the inventory's forced-RLS tenant key:
+    // only this org's signed placement transactions can see these rows.
     if let Some(db) = database.as_deref() {
         if !hello_data.features.is_empty() {
             let store = ExecutorFeaturesStore::new(db.pool());
-            match store.replace_features(&hello_data.executor_id, &hello_data.features).await {
+            match store
+                .replace_features_for_org(
+                    &hello_data.executor_id,
+                    &authoritative_tenant_id,
+                    &hello_data.features,
+                )
+                .await
+            {
                 Ok(()) => {
                     info!(
                         executor_id = %executor_id,
@@ -3888,7 +3900,6 @@ pub async fn handle_executor_connection(
                     &executor_id,
                     &node_id,
                     GATEWAY_LEASE_TTL_SECS,
-                    &authoritative_tenant_id,
                     &cert_identity.serial_hex,
                 )
                 .await
@@ -4208,10 +4219,14 @@ pub async fn handle_executor_connection(
 
     // M8.d wire-up: clear the executor's persisted feature inventory
     // on disconnect so capability-aware placement immediately stops
-    // returning this executor. Non-fatal on persistence errors.
+    // returning this executor. Non-fatal on persistence errors. Only the rows
+    // of the organization this connection's SVID authorized are cleared: an
+    // executor id is not unique across organizations.
     if let Some(db) = database.as_deref() {
         let store = ExecutorFeaturesStore::new(db.pool());
-        if let Err(err) = store.clear_for_executor(&executor_id).await {
+        if let Err(err) =
+            store.clear_for_executor_of_org(&executor_id, &authoritative_tenant_id).await
+        {
             warn!(
                 executor_id = %executor_id,
                 error = %err,
@@ -4259,6 +4274,10 @@ pub async fn handle_executor_connection(
 /// On any error (RPC failure, malformed response, persistence error)
 /// the caller logs a warn and continues the connection — a re-announce
 /// failure should not tear down the executor connection.
+///
+/// `org_id` is the connection's authoritative tenant (the org of the SVID
+/// validated at `Hello`); the re-announced rows are stamped with it exactly
+/// like the `Hello` inventory.
 #[allow(dead_code)] // SC3: the one-shot stream protocol limitation
 // prevents this from being exercised on the wire today; kept so the
 // future multi-message protocol can re-enable it without rebuilding.
@@ -4267,6 +4286,7 @@ async fn issue_features_reannounce(
     recv: &mut quinn::RecvStream,
     executor_id: &str,
     reason: &str,
+    org_id: &str,
     database: &Database,
 ) -> Result<()> {
     let req = FeaturesReannounceRequest::new(executor_id.to_string(), reason.to_string());
@@ -4312,7 +4332,7 @@ async fn issue_features_reannounce(
 
     let store = ExecutorFeaturesStore::new(database.pool());
     store
-        .replace_features(executor_id, &response.features)
+        .replace_features_for_org(executor_id, org_id, &response.features)
         .await
         .context("persist FeaturesReannounceResponse features")?;
     info!(

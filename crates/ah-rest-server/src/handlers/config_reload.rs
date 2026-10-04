@@ -39,6 +39,7 @@ use ah_rest_api_contract::{
 };
 use axum::{Extension, Json, extract::State};
 
+use crate::DeploymentMode;
 use crate::error::{ServerError, ServerResult};
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::security_audit::SecurityAuditLogger;
@@ -46,6 +47,13 @@ use crate::state::AppState;
 
 /// The stable subsystem name for the Marketplace catalog.
 const MARKETPLACE_SUBSYSTEM: &str = "marketplace";
+
+/// The stable subsystem name for the connected-servers catalog (Remote-Mode M3).
+///
+/// `ah servers add|remove` signal `POST /api/v1/config/reload {"subsystems":
+/// ["servers"]}` after mutating `[servers.<name>]` so the running daemon
+/// re-reads the catalog without a restart.
+const SERVERS_SUBSYSTEM: &str = "servers";
 
 /// Whether the authenticated principal may run the admin-gated config reload.
 /// Mirrors the executor-management gate posture: an org owner / admin (or a
@@ -74,16 +82,84 @@ fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     Ok(cwd.join(".ah/org/extras"))
 }
 
+/// Resolve the config file the connected-servers catalog is read from:
+/// `AH_SERVERS_CONFIG` when set (used by tests and non-standard deployments),
+/// else the standard user-scope config file discovered by `config_core`.
+fn servers_config_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("AH_SERVERS_CONFIG") {
+        return PathBuf::from(path);
+    }
+    config_core::paths::discover_paths(None).user
+}
+
+/// The `servers` subsystem's reload: re-read the `[servers.<name>]` catalog from
+/// the config file (without a restart) and report the resulting entries.
+///
+/// The daemon uses the refreshed catalog to (re)establish its connections to the
+/// enabled servers; here in M3 the reload re-reads the file and returns the
+/// current catalog as evidence. The reported `catalog` carries each server name
+/// with its URL in `title`.
+fn reload_servers(
+    subscriber: Option<&std::sync::Arc<crate::tray_metrics::MultiServerSubscriber>>,
+) -> ServerResult<ConfigReloadSubsystemEffect> {
+    let path = servers_config_path();
+    let catalog = if path.exists() {
+        let body = std::fs::read_to_string(&path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to read servers config '{}': {err}",
+                path.display()
+            ))
+        })?;
+        ah_config_types::server::parse_servers_catalog(&body).map_err(ServerError::BadRequest)?
+    } else {
+        Default::default()
+    };
+
+    // Validate every entry as part of the reload so a malformed catalog is a
+    // loud reload failure rather than a silently-skipped server.
+    for (name, entry) in &catalog {
+        entry
+            .validate()
+            .map_err(|err| ServerError::BadRequest(format!("server '{name}': {err}")))?;
+    }
+
+    // Remote-Mode M4: re-point the workstation daemon's multi-server tray
+    // aggregator at the refreshed catalog. Reconcile spawns subscriptions for
+    // newly-added servers and tears them down for removed ones, so `ah servers
+    // add|remove` (which triggers this reload) re-subscribes the tray without a
+    // restart. Only meaningful on the resident daemon; a plain server carries no
+    // subscriber and this is a no-op.
+    if let Some(subscriber) = subscriber {
+        subscriber.reconcile(&catalog);
+    }
+
+    let entries: Vec<ConfigReloadCatalogEntry> = catalog
+        .into_iter()
+        .filter(|(_, entry)| entry.enabled)
+        .map(|(name, entry)| ConfigReloadCatalogEntry {
+            name,
+            version: String::new(),
+            title: Some(entry.url),
+        })
+        .collect();
+
+    Ok(ConfigReloadSubsystemEffect {
+        registry: Some(path.display().to_string()),
+        catalog: entries,
+        ..Default::default()
+    })
+}
+
 /// `POST /api/v1/config/reload`
 ///
 /// The general admin-gated server-configuration reload. Reloads configuration
-/// without a restart and reports per-subsystem effects. Restrict to one
-/// subsystem with `subsystem` (e.g. `"marketplace"`); reloads every subsystem
-/// when omitted.
+/// without a restart and reports per-subsystem effects. Select subsystems with
+/// `subsystems`; when omitted, only `"marketplace"` is reloaded.
 ///
 /// Admin-gated: a non-admin (or unauthenticated) caller is refused with `403`
 /// and the denial is audit-logged. Only an admin-gated request re-runs the
-/// reload / re-scans the registry + offered set.
+/// reload / re-scans the registry + offered set. The host's `servers` catalog
+/// requires a platform administrator in multi-tenant deployments.
 #[utoipa::path(
     post,
     path = "/api/v1/config/reload",
@@ -101,7 +177,23 @@ pub async fn config_reload(
     State(state): State<AppState>,
     Json(req): Json<ConfigReloadRequest>,
 ) -> ServerResult<Json<ConfigReloadResponse>> {
-    if !principal_is_admin(&principal) {
+    let requested = req.subsystems.unwrap_or_else(|| vec![MARKETPLACE_SUBSYSTEM.to_string()]);
+
+    // Authorize the entire request before dispatching any subsystem. The
+    // servers catalog belongs to the host operator, not to the requesting org:
+    // its paths, upstream URLs, and authenticated subscriptions must not become
+    // available to an organization administrator in a multi-tenant deployment.
+    let denial = if !principal_is_admin(&principal) {
+        Some("config reload requires an administrator")
+    } else if state.config.deployment_mode == DeploymentMode::MultiTenant
+        && requested.iter().any(|name| name == SERVERS_SUBSYSTEM)
+        && principal.role.as_deref() != Some("platform_admin")
+    {
+        Some("servers config reload requires a platform administrator")
+    } else {
+        None
+    };
+    if let Some(reason) = denial {
         // Audit-log the refusal (mirrors the publication.approve denial posture)
         // before returning 403, so a non-admin reload attempt is durably
         // recorded for security review.
@@ -113,21 +205,15 @@ pub async fn config_reload(
                 subject,
                 "/api/v1/config/reload",
                 "config.reload",
-                "caller is not an administrator",
+                reason,
             )
             .await;
-        return Err(ServerError::Forbidden(
-            "config reload requires an administrator".to_string(),
-        ));
+        return Err(ServerError::Forbidden(reason.to_string()));
     }
 
     // Per-subsystem dispatch. `marketplace` is one subsystem; new subsystems
     // plug in here by populating their own effect. When `subsystems` is omitted,
-    // every reloadable subsystem runs.
-    let requested: Vec<String> = req
-        .subsystems
-        .clone()
-        .unwrap_or_else(|| vec![MARKETPLACE_SUBSYSTEM.to_string()]);
+    // only the marketplace is reloaded.
 
     let mut subsystems = BTreeMap::new();
     for name in requested {
@@ -135,6 +221,10 @@ pub async fn config_reload(
             MARKETPLACE_SUBSYSTEM => {
                 let effect = reload_marketplace(&state, &tenant_ctx).await?;
                 subsystems.insert(MARKETPLACE_SUBSYSTEM.to_string(), effect);
+            }
+            SERVERS_SUBSYSTEM => {
+                let effect = reload_servers(state.multi_server_tray.as_ref())?;
+                subsystems.insert(SERVERS_SUBSYSTEM.to_string(), effect);
             }
             other => {
                 return Err(ServerError::BadRequest(format!(
@@ -400,4 +490,60 @@ async fn transition_added_clears_disabled(
         .await
         .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    /// The `servers` subsystem reload re-reads the `[servers.<name>]` catalog
+    /// from the config file (pointed at via `AH_SERVERS_CONFIG`) and reports the
+    /// enabled entries — no restart, no `400 unknown subsystem`.
+    #[test]
+    #[serial]
+    fn test_servers_subsystem_reload_reads_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+ui = "tui"
+
+[servers.dev]
+url = "https://dev.harbor.corp"
+auth_mode = "api_key"
+api_key = "secret"
+enabled = true
+
+[servers.old]
+url = "https://old.harbor.corp"
+auth_mode = "header"
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        std::env::set_var("AH_SERVERS_CONFIG", &path);
+        let effect = reload_servers(None).expect("servers reload succeeds");
+        std::env::remove_var("AH_SERVERS_CONFIG");
+
+        // Only the enabled server is reported; the disabled one is filtered out.
+        assert_eq!(effect.catalog.len(), 1);
+        let dev = &effect.catalog[0];
+        assert_eq!(dev.name, "dev");
+        assert_eq!(dev.title.as_deref(), Some("https://dev.harbor.corp"));
+    }
+
+    /// A missing catalog file is a clean empty reload, not an error.
+    #[test]
+    #[serial]
+    fn test_servers_subsystem_reload_missing_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("does-not-exist.toml");
+        std::env::set_var("AH_SERVERS_CONFIG", &path);
+        let effect = reload_servers(None).expect("missing catalog is empty, not an error");
+        std::env::remove_var("AH_SERVERS_CONFIG");
+        assert!(effect.catalog.is_empty());
+    }
 }

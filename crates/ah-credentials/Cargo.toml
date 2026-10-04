@@ -19,6 +19,16 @@ aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 ah-config-types = { path = "../ah-config-types" }
 ah-domain-types = { path = "../ah-domain-types" }
 
+# M3: unattended-auth factors. Reuse the authenticator primitives (RFC 6238 TOTP,
+# ES256 soft-token WebAuthn signer, mandatory 2FA-secret decryption audit, and
+# policy-driven provider selection) rather than reimplementing crypto; the
+# vault-backed factor store seals seeds/passkeys under SecretTier::TwoFactor.
+ah-authenticator = { workspace = true }
+ah-vault-crypto = { workspace = true }
+async-trait = { workspace = true }
+data-encoding = "2"
+uuid = { workspace = true }
+
 # Error handling
 anyhow = { workspace = true }
 argon2 = { version = "0.5", features = ["std", "password-hash"] }
@@ -58,7 +68,8 @@ tracing = { workspace = true }
 zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 config-core = { path = "../config-core" }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 wiremock = "0.6"

@@ -91,7 +91,7 @@ describe('single-file generation', () => {
   it('writes the plan the provider returned to the inferred path', async () => {
     const { deps, prompts } = scripted(milestoneFile('Sharding', ['M0', 'M1']));
 
-    await executeLoop(deps, ['--directory=specs/Public', 'Add per-tenant sharding']);
+    await executeLoop(deps, ['--directory=specs', 'Add per-tenant sharding']);
 
     const target = path.join(tmp, 'specs/per-tenant-sharding.milestones.org');
     expect(fs.existsSync(target)).toBe(true);
@@ -200,11 +200,11 @@ describe('single-file generation', () => {
 
 describe('output path resolution', () => {
   it('side-steps an existing plan rather than overwriting it', async () => {
-    fs.mkdirSync(path.join(tmp, 'specs/Public'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'specs'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'ORIGINAL');
 
     const { deps } = scripted(milestoneFile('Second', ['M0']));
-    await executeLoop(deps, ['--directory=specs/Public', 'Add sharding']);
+    await executeLoop(deps, ['--directory=specs', 'Add sharding']);
 
     expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'utf8')).toBe(
       'ORIGINAL',
@@ -213,11 +213,11 @@ describe('output path resolution', () => {
   });
 
   it('backs the old plan up under --force', async () => {
-    fs.mkdirSync(path.join(tmp, 'specs/Public'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'specs'), { recursive: true });
     fs.writeFileSync(path.join(tmp, 'specs/sharding.milestones.org'), 'ORIGINAL');
 
     const { deps } = scripted(milestoneFile('Replacement', ['M0']));
-    await executeLoop(deps, ['--directory=specs/Public', '--force', 'Add sharding']);
+    await executeLoop(deps, ['--directory=specs', '--force', 'Add sharding']);
 
     expect(fs.readFileSync(path.join(tmp, 'specs/sharding.milestones.org.bak'), 'utf8')).toBe(
       'ORIGINAL',

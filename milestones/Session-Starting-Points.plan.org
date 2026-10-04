@@ -2019,7 +2019,7 @@
 
 *** Outstanding Tasks
 
-*** Lima Backend (macOS)
+# ===== Lima Backend (macOS) =====
 
 ** M34: Implement LimaOrchestrator
     :PROPERTIES:
@@ -2158,7 +2158,7 @@
      - [ ] Prove VM starting-point selectors change the workspace contents
            inside the target VM, not only the selected launch image.
 
-*** QEMU/KVM Backend (Linux)
+# ===== QEMU/KVM Backend (Linux) =====
 
 ** M37: Implement QemuKvmOrchestrator
     :PROPERTIES:
@@ -2202,7 +2202,7 @@
 *** Outstanding Tasks
      - [ ] Decide on libvirt vs direct qemu management
 
-*** Hyper-V Backend (Windows)
+# ===== Hyper-V Backend (Windows) =====
 
 ** M38: Implement HyperVOrchestrator
     :PROPERTIES:
@@ -2246,7 +2246,7 @@
 *** Outstanding Tasks
      - [ ] Research PowerShell Direct vs SSH for exec
 
-*** CLI and Validation
+# ===== CLI and Validation =====
 
 ** M39: ah vm CLI Commands
     :PROPERTIES:
@@ -2329,7 +2329,7 @@
      - [ ] Document platform-specific VM health, networking, SSH, and image
            quirks found during live validation.
 
-*** Remote Provisioning and Pre-built Images
+# ===== Remote Provisioning and Pre-built Images =====
 
 ** M41: Remote Provisioning Command
     :PROPERTIES:
@@ -6394,7 +6394,7 @@
       status: passed
       evidence: The fresh independent correction pass on 2026-09-07 strengthened the regression to reject any additional IOThread object, root-drive ID occurrence, root-drive consumer, or dedicated-IOThread assignment. The exact `just test-rust-single test_qemu_build_args_place_root_disk_on_dedicated_iothread` gate executed the named test once and passed with 0 failed and 0 ignored; the harness reported no skipped-tests directory. `just test-rust-package ah-vm` passed all 215 selected tests with nextest reporting 0 skipped. The unique-log helper creates a new retained file atomically for each invocation and every behavior assertion reports that path on failure. The flake dev shell's QEMU 10.2.2 exposed the `iothread` property on `virtio-blk-pci` for both x86_64 and aarch64, and accepted the exact object/drive/device form through QMP startup on the x86 `pc` and Arm `virt` machines. The retained production proof below independently covers QEMU 9.2.4. `just fmt-rust-check` and `just lint-rust` passed on the corrected source.
 
-*** Independent Review Evidence
+*** Notes: Independent Review Evidence
     - With the checkout based at upstream
       `c34bf60b8766f30d505ce6488893b478be9a2c24` plus the uncommitted IOThread
       candidate, controlled foreground production-QEMU proof9 used an isolated

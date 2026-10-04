@@ -263,7 +263,7 @@ fn run_sandbox(workspace: &Path, extra_flags: &[(&str, &str)], bash_cmd: &str) -
     let ah = ah_binary();
     let bash = resolve_test_bash();
     let mut c = Command::new(&ah);
-    c.arg("agent").arg("sandbox");
+    c.arg("sandbox");
     c.arg("--fs-snapshots").arg(canonical_provider());
     for (flag, value) in extra_flags {
         c.arg(flag).arg(value);
@@ -320,7 +320,6 @@ fn skip_if_provider_unavailable(name: &str) -> bool {
 fn probe_provider_availability() -> Result<(), String> {
     let workspace = fresh_workspace();
     let probe = Command::new(ah_binary())
-        .arg("agent")
         .arg("sandbox")
         .arg("--fs-snapshots")
         .arg(canonical_provider())

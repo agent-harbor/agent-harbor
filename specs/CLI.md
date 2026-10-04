@@ -62,7 +62,7 @@ The anchors below ensure existing cross-references from specs, contributor guide
 - <a id="ah-session-timeline"></a>**ah session timeline**: see [session.md](CLI/session.md#ah-session-timelinetime-travelbranching)
 - <a id="ah-branch"></a>**ah branch**: see [snapshot.md](CLI/snapshot.md#ah-branch)
 - <a id="ah-health"></a>**ah health**: see [repo.md](CLI/repo.md#ah-health)
-- <a id="ah-browser-profiles"></a>**ah browser-profiles**: see [repo.md](CLI/repo.md#ah-browser-profiles)
+- <a id="ah-browser-profiles"></a>**ah browser-profiles**: see [browser.md](CLI/browser.md#ah-browser-profiles)
 - <a id="ah-bundle"></a>**ah bundle**: see [ai-workflow.md](CLI/ai-workflow.md#ah-bundle)
 - <a id="ah-spec"></a>**ah spec**: see [ai-workflow.md](CLI/ai-workflow.md#ah-spec)
 - <a id="ah-research-feature-discovery-lifecycle"></a>**ah research**: see [ai-workflow.md](CLI/ai-workflow.md#ah-research-feature-discovery-lifecycle)

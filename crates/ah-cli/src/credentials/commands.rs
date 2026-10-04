@@ -372,6 +372,63 @@ pub enum CredentialCommands {
         #[arg(long)]
         passphrase: Option<String>,
     },
+    /// Enroll and manage per-account unattended-authentication factors (M3):
+    /// TOTP seeds and AH-managed login passkeys, sealed under
+    /// `SecretTier::TwoFactor` and synced fleet-wide. Never prints a seed/code.
+    #[command(name = "2fa", subcommand)]
+    Twofa(TwofaCommands),
+}
+
+/// `ah credentials 2fa …` — unattended-authentication factor enrollment (M3).
+#[derive(Debug, Clone, Subcommand)]
+pub enum TwofaCommands {
+    /// Enroll a TOTP seed (Base32) for an account, sealed as a shared vault
+    /// object. The seed is validated but never echoed.
+    AddTotp {
+        /// Account name or alias.
+        account: String,
+        /// A label distinguishing this factor (default: `totp`).
+        #[arg(long, default_value = "totp")]
+        label: String,
+        /// The Base32 TOTP seed. Falls back to `AH_TOTP_SECRET` / an interactive
+        /// prompt so it never lands in shell history.
+        #[arg(long)]
+        secret: Option<String>,
+        /// Vault passphrase (flag → AH_VAULT_PASSPHRASE → prompt).
+        #[arg(long)]
+        vault_passphrase: Option<String>,
+    },
+    /// Mint an AH-managed login passkey for an account: seal the PRIVATE key and
+    /// print the PUBLIC key + credential id for the user to register on their
+    /// provider account ("add a passkey"). The private key never leaves the vault.
+    AddPasskey {
+        /// Account name or alias.
+        account: String,
+        /// A label distinguishing this factor (default: `passkey`).
+        #[arg(long, default_value = "passkey")]
+        label: String,
+        /// The provider's relying-party id (e.g. `example.com`).
+        #[arg(long)]
+        rp_id: String,
+        /// The origin bound into the ceremony (default: `https://<rp-id>`).
+        #[arg(long)]
+        origin: Option<String>,
+        /// Vault passphrase (flag → AH_VAULT_PASSPHRASE → prompt).
+        #[arg(long)]
+        vault_passphrase: Option<String>,
+    },
+    /// List an account's enrolled factors (metadata only — never a seed/code).
+    List {
+        /// Account name or alias.
+        account: String,
+    },
+    /// Remove an enrolled factor from an account.
+    Remove {
+        /// Account name or alias.
+        account: String,
+        /// The factor label to remove.
+        label: String,
+    },
 }
 
 /// `ah credentials device …` — vault device management (milestone M3).
@@ -871,6 +928,196 @@ impl CredentialsArgs {
                 )
                 .await
             }
+            CredentialCommands::Twofa(command) => {
+                run_twofa_command(&credentials_config, command, self.json).await
+            }
+        }
+    }
+}
+
+/// Dispatch `ah credentials 2fa add-totp|add-passkey|list|remove` against the
+/// vault-backed factor store (M3).
+async fn run_twofa_command(
+    config: &CredentialsConfig,
+    command: TwofaCommands,
+    json: bool,
+) -> Result<()> {
+    use ah_credentials::two_factor::{ManagedPasskeyCredential, VaultTwoFactorStore};
+
+    match command {
+        TwofaCommands::AddTotp {
+            account,
+            label,
+            secret,
+            vault_passphrase,
+        } => {
+            validate_account_name(&account)
+                .map_err(|e| anyhow::anyhow!("invalid account name '{account}': {e}"))?;
+            let passphrase = resolve_vault_passphrase(vault_passphrase)?;
+            let seed = match secret {
+                Some(s) => s,
+                None => match std::env::var("AH_TOTP_SECRET") {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => {
+                        eprint!("TOTP seed (Base32): ");
+                        std::io::stderr().flush()?;
+                        let mut buf = String::new();
+                        std::io::stdin().read_line(&mut buf)?;
+                        buf.trim().to_string()
+                    }
+                },
+            };
+            let store = VaultTwoFactorStore::new(config.clone(), passphrase);
+            store
+                .enroll_totp(&account, &label, &seed)
+                .await
+                .map_err(|e| anyhow::anyhow!("enroll TOTP factor: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "enrolled": true, "account": account, "label": label, "kind": "totp"
+                    }))?
+                );
+            } else {
+                println!(
+                    "Enrolled TOTP factor {} for account {}.",
+                    label.clone().green(),
+                    account.green()
+                );
+            }
+            Ok(())
+        }
+        TwofaCommands::AddPasskey {
+            account,
+            label,
+            rp_id,
+            origin,
+            vault_passphrase,
+        } => {
+            validate_account_name(&account)
+                .map_err(|e| anyhow::anyhow!("invalid account name '{account}': {e}"))?;
+            let passphrase = resolve_vault_passphrase(vault_passphrase)?;
+            let origin = origin.unwrap_or_else(|| format!("https://{rp_id}"));
+            // Mint a fresh soft-passkey; the credential id is a random handle AH
+            // controls (the user registers the public key on their provider).
+            let credential = ManagedPasskeyCredential::generate()
+                .map_err(|e| anyhow::anyhow!("mint soft-passkey: {e}"))?;
+            let credential_id = uuid::Uuid::now_v7().into_bytes().to_vec();
+            let store = VaultTwoFactorStore::new(config.clone(), passphrase);
+            store
+                .enroll_passkey(
+                    &account,
+                    &label,
+                    &credential,
+                    &credential_id,
+                    &rp_id,
+                    &origin,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("enroll passkey factor: {e}"))?;
+            let public_key_b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                &credential.public_key_sec1,
+            );
+            let credential_id_b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                &credential_id,
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "enrolled": true,
+                        "account": account,
+                        "label": label,
+                        "kind": "passkey",
+                        "rp_id": rp_id,
+                        "origin": origin,
+                        "credential_id": credential_id_b64,
+                        "public_key_sec1": public_key_b64,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Enrolled AH-managed login passkey {} for account {}.",
+                    label.clone().green(),
+                    account.green()
+                );
+                println!("Register this PUBLIC key on your provider account (rp_id {rp_id}):");
+                println!("  credential id: {}", credential_id_b64.green());
+                println!("  public key (SEC1, base64url): {}", public_key_b64.green());
+                println!(
+                    "The private key is sealed in the vault and never leaves it; revoke by deleting the passkey on the provider."
+                );
+            }
+            Ok(())
+        }
+        TwofaCommands::List { account } => {
+            let passphrase = std::env::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
+            let store = VaultTwoFactorStore::new(config.clone(), passphrase);
+            let factors =
+                store.list(&account).await.map_err(|e| anyhow::anyhow!("list factors: {e}"))?;
+            if json {
+                let items: Vec<_> = factors
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "label": f.label,
+                            "kind": f.kind,
+                            "enrolled_at": f.enrolled_at.to_rfc3339(),
+                            "rp_id": f.rp_id,
+                            "credential_id": f.credential_id,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "account": account, "factors": items }))?
+                );
+            } else if factors.is_empty() {
+                println!("No 2FA factors enrolled for account {}.", account.green());
+            } else {
+                println!("2FA factors for account {}:", account.green());
+                for f in &factors {
+                    match f.rp_id.as_deref() {
+                        Some(rp) => {
+                            println!("  {} ({}, rp {})", f.label.clone().green(), f.kind, rp)
+                        }
+                        None => println!("  {} ({})", f.label.clone().green(), f.kind),
+                    }
+                }
+            }
+            Ok(())
+        }
+        TwofaCommands::Remove { account, label } => {
+            let passphrase = std::env::var("AH_VAULT_PASSPHRASE").unwrap_or_default();
+            let store = VaultTwoFactorStore::new(config.clone(), passphrase);
+            let removed = store
+                .remove(&account, &label)
+                .await
+                .map_err(|e| anyhow::anyhow!("remove factor: {e}"))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "removed": removed, "account": account, "label": label
+                    }))?
+                );
+            } else if removed {
+                println!(
+                    "Removed 2FA factor {} from account {}.",
+                    label.clone().green(),
+                    account.green()
+                );
+            } else {
+                println!(
+                    "No 2FA factor {} enrolled for account {}.",
+                    label.clone().yellow(),
+                    account.green()
+                );
+            }
+            Ok(())
         }
     }
 }

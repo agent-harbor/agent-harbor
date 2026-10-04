@@ -87,7 +87,7 @@
     - The coverage doc enumerates each event type and, per agent, whether it
       is applicable; a reviewer can map each opencode-applicable event to a
       concrete step in ~opencode_all_events.yaml~.
-*** Definition of Done
+*** Notes: Definition of Done
     - Enhanced scenario committed; opencode agreement passes; coverage doc in
       place; no other scenario or test regressed.
 
@@ -114,7 +114,7 @@
       ~session_file_agreement_opencode::v<ver>~ sub-test passes.
     - ~just check-agent-archive-coverage~ exits 0 for opencode.
     - Full suite: no regressions.
-*** Definition of Done
+*** Notes: Definition of Done
     - All in-window opencode archives committed; coverage gate green; per-version
       sub-tests pass; documented how CI sets the env var.
 
@@ -145,7 +145,7 @@
       native session agreement) under the standard run command.
     - With ~AH_INSTALLED_GOOSE_VERSIONS~ set, per-version sub-tests pass.
     - Coverage gate green for goose; full suite: no regressions.
-*** Definition of Done
+*** Notes: Definition of Done
     - Goose fully in the AHR agreement matrix, exhaustive scenario, archives +
       coverage green, no regressions.
 
@@ -173,7 +173,7 @@
     - Coverage gate green for gemini; full suite: no regressions.
     - The agreement mode used is documented and genuinely asserts event
       reproduction (NOT a trivially-true assertion).
-*** Definition of Done
+*** Notes: Definition of Done
     - Gemini fully in the AHR agreement matrix with a real, non-weak agreement
       assertion, exhaustive scenario, archives + coverage green, no regressions.
 
@@ -190,7 +190,7 @@
 *** Verification
     - ~session_file_agreement_qwen~ fallback + per-version pass; coverage green;
       no regressions; non-weak agreement assertion.
-*** Definition of Done
+*** Notes: Definition of Done
     - Qwen fully in the AHR agreement matrix, exhaustive scenario, archives +
       coverage green, no regressions.
 
@@ -207,7 +207,7 @@
 *** Verification
     - ~session_file_agreement_copilot~ fallback + per-version pass; coverage
       green; no regressions; non-weak agreement assertion.
-*** Definition of Done
+*** Notes: Definition of Done
     - Copilot fully in the AHR agreement matrix, exhaustive scenario, archives +
       coverage green, no regressions.
 
@@ -228,7 +228,7 @@
     - The recipe produces valid ~;~-joined install-dir lists for every agent.
     - A CI dry-run (or documented local run) shows per-version sub-tests
       generated for every agent.
-*** Definition of Done
+*** Notes: Definition of Done
     - CI wiring committed; coverage gate is a merge gate; no regressions.
 
 ** M8: Latest version of every agent in the OTHER matrices
@@ -269,7 +269,7 @@
     - Each applicable agent shows a latest-version sub-test in the other
       matrices; gaps are logged via ~ci_skip_tracker~ with a clear reason, not
       silently dropped.
-*** Definition of Done
+*** Notes: Definition of Done
     - Other matrices cover latest versions or log explicit, reviewed gaps; no
       regressions.
 

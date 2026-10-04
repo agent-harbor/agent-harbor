@@ -352,7 +352,7 @@ async fn test_sandbox_quick() -> SelfTestResult {
 
     // Try a minimal sandbox run with /bin/true or echo
     // This tests that libseccomp works and namespaces can be created
-    let result = Command::new(&ah_path).args(["agent", "sandbox", "--", "true"]).output();
+    let result = Command::new(&ah_path).args(["sandbox", "--", "true"]).output();
 
     let duration = start.elapsed();
 

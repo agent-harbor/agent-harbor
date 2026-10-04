@@ -549,6 +549,10 @@ pub struct UserHost {
     pub home: PathBuf,
     pub state: PathBuf,
     pub runtime: PathBuf,
+    /// Isolated `%APPDATA%` (Windows): the daemon resolves its log under it,
+    /// and the ambient value would both pollute the developer's real roaming
+    /// profile and hide the log from the test.
+    pub appdata: PathBuf,
     pub pid_file: PathBuf,
     pub control_sock: PathBuf,
     pub db_path: PathBuf,
@@ -557,12 +561,42 @@ pub struct UserHost {
 }
 
 impl UserHost {
+    /// Where the daemon this host spawns writes `daemon.log`.
+    ///
+    /// Mirrors `ah_logging::get_standard_log_path_for_component("daemon")` for
+    /// the isolated HOME this host exports: macOS nests logs under
+    /// `~/Library/Logs`, Linux under `~/.local/share/agent-harbor`, Windows
+    /// under `%APPDATA%/agent-harbor`. A single hardcoded layout is wrong on
+    /// every other platform — the previous `Library/Logs` spelling could never
+    /// observe a Linux daemon.
+    pub fn daemon_log_path(&self) -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            self.home.join("Library").join("Logs").join("daemon.log")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.home.join(".local").join("share").join("agent-harbor").join("daemon.log")
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.appdata.join("agent-harbor").join("daemon.log")
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            self.home.join("agent-harbor.log")
+        }
+    }
+}
+
+impl UserHost {
     pub fn new(root: &Path) -> Result<Self> {
         let ah_home = root.join("user-ah-home");
         let home = root.join("user-home");
         let state = root.join("user-state");
         let runtime = root.join("user-run");
-        for dir in [&ah_home, &home, &state, &runtime] {
+        let appdata = root.join("user-appdata");
+        for dir in [&ah_home, &home, &state, &runtime, &appdata] {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         let shim = root.join("ah-shim");
@@ -588,6 +622,7 @@ impl UserHost {
             home,
             state,
             runtime,
+            appdata,
             pid_file: root.join("client.pid"),
             control_sock: root.join("c.sock"),
             db_path: root.join("client.sqlite"),
@@ -602,6 +637,14 @@ impl UserHost {
             .env("AH_HOME", &self.ah_home)
             .env("XDG_STATE_HOME", &self.state)
             .env("XDG_RUNTIME_DIR", &self.runtime)
+            // The daemon resolves its log under XDG_DATA_HOME when set and
+            // under $HOME/.local/share otherwise (Linux), and under %APPDATA%
+            // (Windows). Strip the ambient XDG override so the Linux path is
+            // a pure function of the isolated HOME, and isolate APPDATA so a
+            // Windows daemon can neither pollute the real roaming profile nor
+            // hide its log from `daemon_log_path`.
+            .env_remove("XDG_DATA_HOME")
+            .env("APPDATA", &self.appdata)
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("AH_DAEMON_DB_PATH", &self.db_path)

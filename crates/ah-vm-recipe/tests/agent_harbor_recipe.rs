@@ -2323,6 +2323,37 @@ fn executable_on_path(name: &str) -> anyhow::Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("required executable {name:?} is not available on PATH"))
 }
 
+/// Resolve `mount` to a binary the bwrap fixtures can execute INSIDE the
+/// sandbox. A bare PATH lookup finds the NixOS setuid wrapper
+/// (/run/wrappers/..., often a per-shell temp dir) which is neither bound
+/// into the sandbox nor readable there — so prefer the sandbox-visible
+/// locations (/run/current-system/sw, /bin, /usr, /nix) first.
+#[cfg(target_os = "linux")]
+fn sandbox_visible_mount() -> anyhow::Result<PathBuf> {
+    [
+        "/run/current-system/sw/bin/mount",
+        "/bin/mount",
+        "/usr/bin/mount",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|candidate| candidate.is_file())
+    .map(|candidate| candidate.canonicalize())
+    .transpose()?
+    .or_else(|| {
+        executable_on_path("mount").ok()?.canonicalize().ok().filter(|resolved| {
+            resolved.starts_with("/nix")
+                || resolved.starts_with("/bin")
+                || resolved.starts_with("/usr")
+        })
+    })
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "no sandbox-visible mount binary (need /run/current-system/sw, /bin, /usr, or /nix)"
+        )
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn configure_spoofed_boundary_functions(command: &mut Command) {
     for name in [
@@ -2643,7 +2674,7 @@ fn run_bootstrap_beneath_same_device_bind(
 ) -> anyhow::Result<std::process::Output> {
     let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
-    let mount = executable_on_path("mount")?.canonicalize()?;
+    let mount = sandbox_visible_mount()?;
     let stat = executable_on_path("stat")?.canonicalize()?;
     let mut command = Command::new(bwrap);
     configure_spoofed_boundary_functions(&mut command);
@@ -2877,7 +2908,7 @@ fn run_stage_state_beneath_same_device_bind(
 ) -> anyhow::Result<std::process::Output> {
     let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
-    let mount = executable_on_path("mount")?.canonicalize()?;
+    let mount = sandbox_visible_mount()?;
     let stat = executable_on_path("stat")?.canonicalize()?;
     let mut command = Command::new(bwrap);
     configure_spoofed_boundary_functions(&mut command);
@@ -6823,6 +6854,103 @@ AH_DEVSHELL_SKIP_WORKSPACE_SETUP=caller-value \
         fs::read_to_string(&side_effect_log).expect("read workspace side-effect log"),
         "",
         "cached commands must source the serialized environment without rerunning workspace setup; {evidence}"
+    );
+}
+
+#[test]
+fn agent_harbor_cached_devshell_install_stays_in_faked_home_when_system_install_is_disabled() {
+    let repo = repo_root();
+    let common_script = repo
+        .join("scripts")
+        .join("dev-vm")
+        .join("stages")
+        .join("agent-harbor-project-common.sh");
+    let temp = tempfile::tempdir().expect("create temp dir");
+    let project = temp.path().join("project");
+    let bin_dir = temp.path().join("bin");
+    let home = temp.path().join("home");
+    let devshell_dir = temp.path().join("devshells");
+    fs::create_dir_all(&project).expect("create fake project");
+    fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+    fs::create_dir_all(&home).expect("create fake home");
+    fs::write(project.join("flake.nix"), "{}").expect("write fake flake");
+
+    let nix_script = bin_dir.join("nix");
+    fs::write(
+        &nix_script,
+        r#"#!/usr/bin/env bash
+if [[ "${1:-}" == "print-dev-env" ]]; then
+  cat <<'ENV'
+export PATH="/cached/bin:${PATH:-}"
+ENV
+  exit 0
+fi
+exit 42
+"#,
+    )
+    .expect("write fake nix");
+    fs::set_permissions(&nix_script, fs::Permissions::from_mode(0o755)).expect("chmod fake nix");
+
+    // sudo that "works": without the AH_TEST_NO_SYSTEM_DEVSHELL_INSTALL
+    // gate the installer takes the sudo branch and runs `sudo -n install`
+    // through this no-op, so the wrapper never lands in the faked home and
+    // the assertions below fail. With the gate the installer must take the
+    // user branch even though sudo succeeds.
+    let sudo_script = bin_dir.join("sudo");
+    fs::write(&sudo_script, "#!/usr/bin/env bash\nexit 0\n").expect("write fake sudo");
+    fs::set_permissions(&sudo_script, fs::Permissions::from_mode(0o755)).expect("chmod fake sudo");
+
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+source "$1"
+ah_project_install_cached_devshell "$2"
+"#,
+        )
+        .arg("--")
+        .arg(&common_script)
+        .arg(&project)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("HOME", &home)
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .env("AH_PROJECT_NIX_USE_SUDO", "0")
+        .env("AH_TEST_NO_SYSTEM_DEVSHELL_INSTALL", "1")
+        .output()
+        .expect("install cached devshell wrapper");
+    if !output.status.success() {
+        let log = write_test_log(
+            "agent_harbor_cached_devshell_install_stays_in_faked_home_when_system_install_is_disabled",
+            &output,
+        );
+        panic!(
+            "cached devshell install failed; full output written to {}",
+            log.display()
+        );
+    }
+
+    let wrapper = home.join(".local/bin/ah-agent-devshell-exec");
+    assert!(
+        wrapper.is_file(),
+        "installer must place the wrapper in the faked home when the system install is disabled"
+    );
+    let run = Command::new(&wrapper)
+        .arg("true")
+        .env("AH_AGENT_DEVSHELL_DIR", &devshell_dir)
+        .output()
+        .expect("run installed wrapper");
+    assert!(
+        run.status.success(),
+        "installed wrapper must source the cached env and exec; stderr={:?}",
+        String::from_utf8_lossy(&run.stderr)
     );
 }
 

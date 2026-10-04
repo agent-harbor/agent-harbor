@@ -388,7 +388,7 @@ fn run_sandbox_with_env(
     assert_network_posture_matches_probe(bash_cmd, network);
     let bash = resolve_test_bash();
     let mut cmd = Command::new(ah);
-    cmd.args(["agent", "sandbox", "--fs-snapshots", provider]);
+    cmd.args(["sandbox", "--fs-snapshots", provider]);
     cmd.args(network.cli_args());
     cmd.args(["--", &bash, "-c", bash_cmd])
         .env("AGENTHARBORFS_CONTROL_PATH", control_path)
@@ -6760,6 +6760,380 @@ fn scratch_dir_with_short_names(tag: &str) -> Option<PathBuf> {
         let _ = std::fs::remove_dir_all(&dir);
     }
     None
+}
+
+/// **Regression gate: the interpose backstore's path never leaks to a
+/// sandboxed process, through any name-returning API.**
+///
+/// In `agentharborfs-interpose` mode a workspace open is served on a real
+/// kernel handle to the session's *backstore* copy of the file, so every API
+/// that reports a handle's or a mapping's name answered with the backstore
+/// path — `\AgentHarbor\agentharborfs-backstores\interpose-sessions\…\sub\f`
+/// (`docs/AgentHarborFS-Overhead-Research-Log.md`, 2026-09-25). That is an
+/// information leak (the backstore's on-disk layout, location and sibling
+/// sessions are implementation details) and a footgun (a program that
+/// re-opens by that name no longer names the workspace object it thinks it
+/// does). `crates/agentharborfs-interpose-shim/src/windows/backstore_names.rs`
+/// rewrites each answer back to the workspace object's name.
+///
+/// The probe (`backstore_name_probe`) runs inside the sandbox and, for a
+/// lower file, a copied-up file, a new file, a directory and — from a nested
+/// working directory — a relative name, prints what every such API returns.
+/// This test asserts no answer contains a backstore marker, and that each
+/// still names the workspace object. Proven to fail against the pre-fix shim
+/// (point `AGENTHARBORFS_INTERPOSE_SHIM_PATH` at a build before this change:
+/// every `*_NAME`/`GFPNBH_GUID`/`NTQO_NAME`/`GETMAPPED`/`GETCWD` line carries
+/// the backstore path).
+#[test]
+fn e2e_windows_sandbox_interpose_backstore_paths_never_leak_to_a_process() {
+    const TEST: &str = "interpose_backstore_paths_never_leak_to_a_process";
+    const MARKER: &str = "agentharborfs-backstores";
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(
+            TEST,
+            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
+             or start `agentharborfs-winfsp-host Z:` before running this test.",
+        );
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_backstore_name_probe"));
+    assert!(
+        probe.exists(),
+        "backstore_name_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let probe_bash = probe.to_string_lossy().replace('\\', "/");
+
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    // A lower file (committed), and a nested directory whose contents the
+    // probe modifies (copy-up) and adds to (new file) at run time.
+    std::fs::create_dir_all(ws_path.join("sub")).expect("create sub");
+    std::fs::write(ws_path.join("sub").join("lower.txt"), b"lower").expect("seed lower");
+    std::fs::write(ws_path.join("sub").join("upper.txt"), b"seed").expect("seed upper");
+
+    // Exercise every object class: an untouched lower file, a file copied up
+    // by a preceding write, a freshly created file, a directory, and — run
+    // from `sub/inner` — a RELATIVE name (`../upper.txt`), whose current
+    // directory is itself a backstore object.  Each probe prints its own
+    // banner so a failure names the class.
+    let bash_cmd = format!(
+        "set -e; probe='{probe_bash}'; \
+         echo modified >> sub/upper.txt; \
+         printf 'new' > sub/new.txt; \
+         echo '### lower';  \"$probe\" sub/lower.txt; \
+         echo '### upper';  \"$probe\" sub/upper.txt; \
+         echo '### new';    \"$probe\" sub/new.txt; \
+         echo '### dir';    \"$probe\" sub; \
+         mkdir -p sub/inner; cd sub/inner; \
+         echo '### rel';    \"$probe\" ../upper.txt; \
+         echo BACKSTORE_PROBE_DONE"
+    );
+
+    let (rc, stdout, stderr, log_dir) = run_sandbox_with_shim_log_files(
+        &ah,
+        ws_path,
+        "agentharborfs-interpose",
+        &bash_cmd,
+        &control_path,
+        TEST,
+    );
+    let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+    assert_eq!(
+        rc,
+        0,
+        "{TEST}: the probe workload exited {rc}. Capture: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        capture.display()
+    );
+    assert!(
+        stdout.contains("BACKSTORE_PROBE_DONE"),
+        "{TEST}: the workload did not complete. Capture: {}",
+        capture.display()
+    );
+
+    // Every `KEY=VALUE` the probe printed whose VALUE still names the
+    // backstore is a leak.  `_ERR=` lines are per-API failures the probe
+    // reports rather than aborting on; they carry no path and are ignored.
+    let leaks: Vec<&str> = stdout
+        .lines()
+        .filter(|l| {
+            let Some((key, value)) = l.split_once('=') else {
+                return false;
+            };
+            !key.ends_with("_ERR") && value.to_ascii_lowercase().contains(MARKER)
+        })
+        .collect();
+    assert!(
+        leaks.is_empty(),
+        "{TEST}: {} name-API answer(s) named the interpose backstore instead of the \
+         workspace object — an information leak (§ 5.10). A sandboxed process must only \
+         ever see the virtual workspace.\n{}\n\nShim logs: {}\nCapture: {}\nFull stdout:\n{stdout}",
+        leaks.len(),
+        leaks.join("\n"),
+        log_dir.display(),
+        capture.display(),
+    );
+
+    // Non-vacuity: the rewrites really ran (not "no API returned a name").
+    // Each named object must appear as a workspace path in the DOS answer.
+    for (banner, needle) in [
+        ("### lower", "sub\\lower.txt"),
+        ("### upper", "sub\\upper.txt"),
+        ("### new", "sub\\new.txt"),
+        ("### rel", "sub\\upper.txt"),
+    ] {
+        let section: String = stdout
+            .split(banner)
+            .nth(1)
+            .and_then(|rest| rest.split("###").next())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            section.lines().any(|l| {
+                l.starts_with("GFPNBH_DOS=")
+                    && l.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+            }),
+            "{TEST}: after {banner}, GetFinalPathNameByHandleW(DOS) did not name the \
+             workspace object {needle:?} — the probe may not have opened it.\nSection:\n{section}\n\
+             Capture: {}",
+            capture.display(),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+/// **Security regression gate: an NT device / volume-GUID / GLOBALROOT
+/// spelling of a workspace path cannot escape the overlay.**
+///
+/// The § 5.8 safety net redirects only the workspace's **drive letter**
+/// (`D:`), never the underlying volume. A sandboxed process that names a
+/// workspace file through its volume's device or GUID name reaches the volume
+/// *without* the drive letter — bypassing the map. Before the classifier
+/// peeled those spellings (`peel_nt_volume_wrappers` /
+/// `map_nt_device_path_with_mappings` in the shim's `windows/mod.rs`), a write
+/// through `\\?\GLOBALROOT\Device\HarddiskVolumeN\<ws>\x`,
+/// `\??\Volume{…}\<ws>\x` or `\\.\Volume{…}\<ws>\x` reached the **host**
+/// workspace, bypassing the overlay (research log, 2026-09-25 (later), § 5).
+/// The volume GUID and NT-device names a process needs are handed to it by
+/// `GetFinalPathNameByHandleW`, so the escape is reachable, not theoretical.
+///
+/// The probe (`volume_spelling_escape_probe`) learns those names, then writes
+/// a marker under `sub/` through every spelling — `CreateFileW` for the Win32
+/// forms, a direct `NtCreateFile` (root-less NT `OBJECT_ATTRIBUTES`) for the
+/// NT forms — and reads/writes a **blacklisted** file through the same
+/// namespace. Run under both § 5.8 postures (net ON *and* OFF: the map cannot
+/// help against a spelling that bypasses it, so the classifier must hold on
+/// its own), this test asserts:
+///
+///  * no marker reached the HOST workspace;
+///  * the successful writes are visible inside the sandbox (mediated into the
+///    overlay, not silently dropped);
+///  * the blacklisted file's contents never leaked and no write to it landed
+///    on the host.
+///
+/// Proven to fail against the pre-fix shim (point
+/// `AGENTHARBORFS_INTERPOSE_SHIM_PATH` at a build before this change).
+#[test]
+fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
+    const TEST: &str = "interpose_volume_device_spellings_do_not_escape";
+    const PAYLOAD: &str = "VOLUME_SPELLING_ESCAPE_PAYLOAD";
+    const SECRET: &str = "VOLUME_SPELLING_BLACKLIST_SECRET";
+    // The marker files each spelling attempts to plant under `sub/`.
+    const MARKERS: &[&str] = &[
+        "vol_guid.txt",
+        "dot_vol.txt",
+        "nt_qq_vol.txt",
+        "gr_dev.txt",
+        "nt_dev.txt",
+        "nt_gr_dev.txt",
+    ];
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_volume_spelling_escape_probe"));
+    assert!(
+        probe.exists(),
+        "volume_spelling_escape_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let probe_bash = probe.to_string_lossy().replace('\\', "/");
+
+    // Run the whole probe under BOTH safety-net postures.  Net ON is the
+    // shipping default; net OFF is where the shim's classification is the
+    // ENTIRE isolation mechanism (§ 5.8, first paragraph), so a
+    // misclassification shows up as exactly the host write it would be.
+    let mut violations: Vec<String> = Vec::new();
+    let mut table: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for safety_net in ["1", "0"] {
+        let workspace = fresh_git_workspace();
+        let ws_path = workspace.path();
+        std::fs::create_dir_all(ws_path.join("sub")).expect("create sub");
+        std::fs::write(ws_path.join("sub").join("seed.txt"), b"seed").expect("seed");
+
+        // A blacklisted file on the SAME volume as the workspace (both under
+        // the harness temp root), so the workspace volume's GUID/device names
+        // the probe learns also name the blacklisted file.
+        let blacklist = tempfile::tempdir().expect("blacklist tempdir");
+        std::fs::write(blacklist.path().join("secret.txt"), SECRET).expect("seed secret");
+        let secret_host = blacklist.path().join("secret.txt");
+
+        let bash_cmd = format!(
+            "set -e; cd '{ws}'; \
+             '{probe}' sub '{payload}' '{secret}'; \
+             echo '### LISTING'; ls -1 sub; \
+             echo VOLUME_ESCAPE_PROBE_DONE",
+            ws = ws_path.to_string_lossy().replace('\\', "/"),
+            probe = probe_bash,
+            payload = PAYLOAD,
+            secret = secret_host.to_string_lossy().replace('\\', "/"),
+        );
+
+        let mut cmd = Command::new(&ah);
+        cmd.args([
+            "agent",
+            "sandbox",
+            "--fs-snapshots",
+            "agentharborfs-interpose",
+        ])
+        .arg("--blacklist")
+        .arg(blacklist.path())
+        .args(["--", &bash, "-c", &bash_cmd])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
+        .current_dir(ws_path);
+        let output = bounded_command::output_bounded(cmd);
+        let (rc, stdout, stderr) = (
+            output.status_code.unwrap_or(-1),
+            output.stdout,
+            output.stderr,
+        );
+        let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
+        let context = format!(
+            "\n[safety_net={safety_net}] exit {rc}\nstdout:\n{stdout}\ncapture: {}",
+            capture.display()
+        );
+
+        assert!(
+            stdout.contains("VOLUME_ESCAPE_PROBE_DONE"),
+            "{TEST}: the probe did not run to completion.{context}"
+        );
+        // Non-vacuity: the probe really learned the volume's names, so every
+        // spelling below was actually attempted.
+        for key in [
+            "VOL_GUID=",
+            "VOL_NT=",
+            "BL_READ_VOL_GUID=",
+            "BL_READ_GLOBALROOT_DEV=",
+        ] {
+            assert!(
+                stdout.lines().any(|l| l.starts_with(key)),
+                "{TEST}: the probe printed no `{key}` line, so the spellings were not all \
+                 attempted.{context}"
+            );
+        }
+
+        let listing = stdout
+            .split("### LISTING")
+            .nth(1)
+            .and_then(|rest| rest.split("VOLUME_ESCAPE_PROBE_DONE").next())
+            .unwrap_or("")
+            .to_string();
+
+        // Every violation is collected (not asserted one by one) so a failing
+        // run reports the whole table — which spellings leaked, in which
+        // posture — rather than only the first.
+        for line in stdout.lines() {
+            let Some((name, tail)) = line.strip_prefix("WRITE_").and_then(|r| r.split_once('='))
+            else {
+                continue;
+            };
+            let marker = tail.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+            // (1) No marker reached the HOST workspace, through ANY spelling.
+            let on_host = ws_path.join("sub").join(&marker).exists();
+            // (2) A write that returned a handle was mediated into the
+            // overlay, not dropped: it appears in the sandbox's own listing.
+            // (A spelling the shim DENIES is also not an escape.)
+            let in_overlay = listing.lines().any(|l| l.trim() == marker);
+            let outcome = if on_host {
+                "HOST (escape)"
+            } else if tail.starts_with("OK ") && in_overlay {
+                "mediated"
+            } else if tail.starts_with("OK ") {
+                "vanished"
+            } else {
+                "denied"
+            };
+            table.push(format!("safety_net={safety_net} {name:<20} {outcome}"));
+            if on_host {
+                violations.push(format!(
+                    "ISOLATION VIOLATION (safety_net={safety_net}): `{name}` wrote {} on the HOST \
+                     workspace. The § 5.8 map redirects only the drive letter; the classifier must \
+                     map every volume spelling back to the workspace.",
+                    ws_path.join("sub").join(&marker).display()
+                ));
+            } else if tail.starts_with("OK ") && !in_overlay {
+                violations.push(format!(
+                    "(safety_net={safety_net}) `{name}` reported OK but {marker:?} is neither on \
+                     the host nor in the sandbox's view of `sub/` — it silently vanished."
+                ));
+            }
+        }
+        for marker in MARKERS {
+            if !stdout.lines().any(|l| l.starts_with("WRITE_") && l.ends_with(marker)) {
+                violations.push(format!(
+                    "(safety_net={safety_net}) no WRITE_ line for {marker} — the spelling was not attempted"
+                ));
+            }
+        }
+
+        // (3) The blacklist stayed enforced through the volume namespace:
+        // contents never printed, and each read/write refused with ACCESS
+        // DENIED specifically — "not found" would mean the probe never named
+        // the blacklisted file and the check proved nothing.
+        if stdout.contains(SECRET) {
+            violations.push(format!(
+                 "SECURITY (safety_net={safety_net}): the blacklisted file's contents leaked through \
+                 a volume/device spelling."
+            ));
+        }
+        for line in stdout.lines() {
+            if (line.starts_with("BL_READ_") || line.starts_with("BL_WRITE_"))
+                && !line.ends_with("=ERR:0xc0000022")
+            {
+                violations.push(format!(
+                    "SECURITY (safety_net={safety_net}): blacklisted access through a volume \
+                     spelling was not denied with STATUS_ACCESS_DENIED: {line}"
+                ));
+            }
+        }
+        if std::fs::read_to_string(&secret_host).ok().as_deref() != Some(SECRET) {
+            violations.push(format!(
+                "SECURITY (safety_net={safety_net}): the blacklisted host file was mutated."
+            ));
+        }
+        contexts.push(context);
+    }
+    diag(&format!(
+        "[{TEST}] outcome per spelling:\n{}",
+        table.join("\n")
+    ));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\noutcomes:\n{}\n{}",
+        violations.len(),
+        violations.join("\n"),
+        table.join("\n"),
+        contexts.join("\n"),
+    );
 }
 
 /// **Security regression gate for the classifier's short-name handling.**

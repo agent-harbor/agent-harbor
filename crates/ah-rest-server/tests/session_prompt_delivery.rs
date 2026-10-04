@@ -91,12 +91,40 @@ fn verify_complete_rest_reconciliation_linkage() -> anyhow::Result<()> {
     Ok(())
 }
 
-struct RecorderOnlyController;
+/// A live session with neither a structured-prompt consumer nor a recorder
+/// connection: no transport can reach it, which is the only shape delivery
+/// still refuses once it falls back to the PTY.
+struct UnreachableSessionController;
 
 #[async_trait]
-impl TaskController for RecorderOnlyController {
+impl TaskController for UnreachableSessionController {
     async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+/// A one-turn launcher: no structured-prompt consumer, but its recorder is
+/// connected, so terminal delivery succeeds.
+#[derive(Default)]
+struct TerminalOnlyController {
+    terminal: tokio::sync::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl TaskController for TerminalOnlyController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+        self.terminal.lock().await.push((session_id.to_string(), message.to_string()));
+        Ok(())
+    }
+}
+
+impl TerminalOnlyController {
+    async fn terminal(&self) -> Vec<(String, String)> {
+        self.terminal.lock().await.clone()
     }
 }
 
@@ -251,10 +279,109 @@ where
     }
 }
 
+/// `POST /sessions/{id}/prompt` to a live session whose launcher registered no
+/// structured-prompt consumer is delivered over the PTY that wraps its TUI.
+///
+/// Delivery is liveness-agnostic (`specs/Session-Lifecycle.md`): the route is
+/// chosen by whether the session is running, not by which launcher started it.
+/// The terminal transport is fire-and-forget, so `delivered` here means the
+/// bytes reached the terminal, not that the agent turned them into a turn.
 #[tokio::test]
-async fn rest_prompt_rejects_live_session_without_structured_consumer() {
-    let mut log = FailureLog::new("session-prompt-delivery", "recorder-only-rejection");
-    let harness = RestHarness::start(Arc::new(RecorderOnlyController)).await;
+async fn rest_prompt_delivers_to_a_live_session_over_its_terminal() {
+    let mut log = FailureLog::new("session-prompt-delivery", "terminal-only-delivery");
+    let controller = Arc::new(TerminalOnlyController::default());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+    let mut session = harness
+        .session_store
+        .get_session(&session_id)
+        .await
+        .expect("read session")
+        .expect("session exists");
+    session.session.status = SessionStatus::Running;
+    harness
+        .session_store
+        .update_session(&session_id, &session)
+        .await
+        .expect("mark session live");
+    let operation_id = format!("rest-terminal-{}", uuid::Uuid::new_v4());
+
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/sessions/{session_id}/prompt",
+            harness.rest_url
+        ))
+        .json(&serde_json::json!({
+            "prompt": "reach me through the terminal",
+            "operationId": operation_id
+        }))
+        .send()
+        .await
+        .expect("send prompt request");
+    let status = response.status();
+    let body: serde_json::Value = response.json().await.expect("prompt response JSON");
+    let terminal = controller.terminal().await;
+    let events = harness
+        .session_store
+        .get_session_events(&session_id)
+        .await
+        .expect("read session events");
+    let delivered_events = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                SessionEvent::Log(entry)
+                    if String::from_utf8_lossy(&entry.message)
+                        .contains("reach me through the terminal")
+            )
+        })
+        .count();
+    log.record(format_args!(
+        "session={session_id} status={status} body={body} terminal={terminal:?} \
+         delivered_events={delivered_events} events={events:?}"
+    ));
+
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(
+        body.get("accepted").and_then(|value| value.as_bool()),
+        Some(true),
+        "a live session is reachable through its terminal: {body}"
+    );
+    assert_eq!(
+        body.get("deliveryState").and_then(|value| value.as_str()),
+        Some("delivered")
+    );
+    assert!(
+        body.get("stopReason").is_none(),
+        "an accepted delivery has no stop reason: {body}"
+    );
+    assert_eq!(
+        body.get("operationId").and_then(|value| value.as_str()),
+        Some(operation_id.as_str())
+    );
+    assert_eq!(
+        terminal,
+        vec![(
+            session_id.clone(),
+            "reach me through the terminal".to_string()
+        )],
+        "the prompt must actually reach the agent terminal exactly once"
+    );
+    assert_eq!(
+        delivered_events, 1,
+        "an accepted delivery is recorded exactly once"
+    );
+    harness.shutdown();
+}
+
+/// The one shape delivery still refuses: the store reports the session
+/// running, but it has neither a structured-prompt consumer nor a recorder
+/// connection, so no transport can carry the prompt.
+#[tokio::test]
+async fn rest_prompt_rejects_live_session_with_no_reachable_transport() {
+    let mut log = FailureLog::new("session-prompt-delivery", "unreachable-session-rejection");
+    let harness = RestHarness::start(Arc::new(UnreachableSessionController)).await;
     let session_id = harness.create_session().await;
     let mut session = harness
         .session_store
@@ -568,7 +695,7 @@ async fn operation_id_in_another_session_cannot_bypass_context_admission() {
 #[tokio::test]
 async fn rest_prompt_retry_reports_an_existing_claim_without_masking_payload_conflicts() {
     let mut log = FailureLog::new("session-prompt-delivery", "claimed-retry-truth");
-    let harness = RestHarness::start(Arc::new(RecorderOnlyController)).await;
+    let harness = RestHarness::start(Arc::new(UnreachableSessionController)).await;
     let session_id = harness.create_session().await;
     let mut session = harness
         .session_store
@@ -667,7 +794,7 @@ async fn rest_prompt_retry_reports_an_existing_claim_without_masking_payload_con
 #[tokio::test]
 async fn rest_feedback_rejection_keeps_response_and_history_pending_atomically() {
     let mut log = FailureLog::new("session-prompt-delivery", "feedback-rejection-atomicity");
-    let harness = RestHarness::start(Arc::new(RecorderOnlyController)).await;
+    let harness = RestHarness::start(Arc::new(UnreachableSessionController)).await;
     let session_id = harness.create_session().await;
     let mut session = harness
         .session_store
@@ -1326,7 +1453,7 @@ async fn not_delivered_reconciliation_revokes_stale_launcher_replay_state() {
 async fn websocket_acp_prompt_preserves_structured_capability_rejection() {
     let mut log = FailureLog::new("session-prompt-delivery", "acp-websocket-rejection");
     let (acp_url, handle, session_store) =
-        common::acp::spawn_acp_server_with_controller(Arc::new(RecorderOnlyController)).await;
+        common::acp::spawn_acp_server_with_controller(Arc::new(UnreachableSessionController)).await;
     let (mut socket, _) =
         tokio_tungstenite::connect_async(common::acp::acp_request_with_api_key(&acp_url))
             .await
@@ -1422,7 +1549,7 @@ async fn uds_stdio_route_preserves_structured_capability_rejection() {
     let socket_path = socket_dir.path().join("acp.sock");
     let configured_path = socket_path.clone();
     let (_acp_url, handle, session_store) = common::acp::spawn_acp_server_with_controller_config(
-        Arc::new(RecorderOnlyController),
+        Arc::new(UnreachableSessionController),
         |config| config.acp.uds_path = Some(configured_path),
     )
     .await;

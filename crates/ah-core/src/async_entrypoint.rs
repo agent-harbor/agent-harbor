@@ -212,7 +212,7 @@ mod tests {
     /// platform default, otherwise it is decoration and the daemon overflows
     /// again. Touching 10 MiB proves the enlargement is real.
     #[test]
-    fn entrypoint_thread_has_more_stack_than_the_platform_default() {
+    fn test_entrypoint_thread_has_more_stack_than_the_platform_default() {
         let touched =
             run_on_entrypoint_stack("entrypoint-stack-probe", || consume_stack(PROBE_DEPTH))
                 .expect("spawn entrypoint thread");
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn value_is_returned_from_the_entrypoint_thread() {
+    fn test_value_is_returned_from_the_entrypoint_thread() {
         let value = run_on_entrypoint_stack("entrypoint-value-probe", || 7u32 * 6)
             .expect("spawn entrypoint thread");
         assert_eq!(value, 42);

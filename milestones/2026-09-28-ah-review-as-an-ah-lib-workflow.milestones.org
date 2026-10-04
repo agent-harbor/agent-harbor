@@ -1,0 +1,141 @@
+#+TITLE: `ah review` as an ah-lib Workflow Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 — a conformance harness both the Rust and the ah-lib review paths must satisfy.
+  :last_updated: 2026-09-28
+  :current_milestone: M1
+  :status: planned
+  :executive_summary: Finish the M8–M11 migration for =ah review=: its fan-out loop body still lives in Rust (=crates/ah-cli/src/review.rs=) while =ah research=, =ah spec=, =ah plan= and =ah implement= moved to overridable ah-lib TypeScript. M1 adds a conformance harness both paths must satisfy, M2 makes the review-fan-out loop the single implementation, M3 has the loop-mode matrix cover isolated review.
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: One implementation of the review fan-out: =ah review= runs the ah-lib review-fan-out loop that the loop-mode matrix already exercises, so a fix to one path can no longer be missing from the other, and projects can override how reviewers fan out, not only what they are told.
+  :related_specs: [[file:../specs/Long-Horizon-Task-Execution.md]] [[file:../specs/Code-Review-Agents/Code-Review-Agents-Overview.md]] [[file:../specs/CLI.md]]
+  :END:
+
+M8–M11 of =ah-workflow-commands= moved the loop bodies of =ah research=, =ah spec=,
+=ah plan= and =ah implement= out of Rust into overridable ah-lib TypeScript.
+=ah review= was not in that scope and remains a ~8,900-line Rust loop body in
+=crates/ah-cli/src/review.rs=; its use of =ah-lib= is asset resolution for reviewer
+prompts only (=ah_lib_for_repo=, =ah-lib-overlay/review-agents/fragments/=).
+
+The exclusion has no principled basis. Every argument the specifications give for
+migrating the others applies unchanged, and one of them has now been paid for:
+
+- *Overridability.* A project can change what reviewers are told, not how the
+  fan-out behaves.
+- *No drift from the SDK surface.* =Long-Horizon-Task-Execution.md=: "ah-lib's loops
+  *are* SDK consumers, so they cannot drift from the surface they demonstrate." The
+  Rust path drifted — it lost the branch-collection step its TypeScript counterpart
+  has, and a reviewer's security fix was destroyed as a result
+  (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md=).
+- *They are the loops the matrix tests.* The loop-mode matrix "reviews IN PLACE", so
+  the Rust isolated path is exercised by neither the matrix nor
+  =ah-lib/tests/milestone-review-isolation.test.ts=, which covers the TypeScript loop.
+  That is why the missing fetch shipped unnoticed.
+- *The example set is the design.* review-fan-out is deliberately in
+  =ah-lib/loops/=; a second divergent implementation of an existing example inverts
+  the argument the set rests on.
+
+The point of this plan is to remove the duplication, not merely to copy the missing
+step across. Porting =collectReviewerBranches= into Rust stops the data loss and is
+tracked separately as an immediate fix; it leaves two implementations of one shape.
+
+* Milestones
+
+** M1: A conformance harness both paths must satisfy
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :END:
+
+*** Goal
+    Before moving anything, pin what =ah review= does that must keep working, with
+    tests that run against *either* implementation. Migrating an 8,900-line loop body
+    with no executable definition of its behaviour is how a migration quietly loses
+    features, and the M24 audit of M1–M7 found eleven deliverables unimplemented
+    behind green statuses.
+
+*** Deliverables
+    - [ ] A behavioural suite driven through the CLI surface, not internals, covering:
+      reviewer fan-out and concurrency, workspace preparation per working-copy mode,
+      branch collection, the coordinator merge including its conflict path, report
+      archiving, cleanup, and the run's terminal state
+    - [ ] The suite runs against the Rust implementation today and is the acceptance
+      gate for the TypeScript one
+    - [ ] Isolated working copies are exercised, not only in-place — the gap that let
+      the branch loss ship
+
+*** Verification
+    - test_name: test_the_conformance_suite_passes_against_the_rust_implementation
+      description: Establishes the baseline. Fails if the suite encodes behaviour the shipped command does not have, which would otherwise be discovered as a "regression" during migration
+      status: pending
+      file: tests/e2e-tests/review-conformance/mod.rs
+
+    - test_name: test_the_suite_covers_an_isolated_working_copy
+      description: A cow-overlay or worktree run is included and asserts a reviewer's commit reaches the caller. Fails if the suite only ever reviews in place, which is the blind spot that hid the branch loss
+      status: pending
+      file: tests/e2e-tests/review-conformance/mod.rs
+
+** M2: The review-fan-out loop becomes the single implementation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: large
+   :END:
+
+*** Goal
+    =ah review= dispatches to an ah-lib loop, as =ah implement= does. The existing
+    =ah-lib/loops/review-isolation.ts= is the starting point rather than a template to
+    copy: it already carries the collection step, the manifest and the merge hand-off.
+
+*** Deliverables
+    - [ ] =ah review changes= and =ah review codebase= run the ah-lib loop
+    - [ ] Reviewer prompts and overlays keep working exactly as now, since projects
+      already depend on =.ah/ah-lib-overlay=
+    - [ ] The loop is overridable per project, which is the property the migration
+      exists to deliver
+    - [ ] The Rust loop body is deleted, not left beside it — a dormant duplicate is
+      how the drift recurs
+    - [ ] =ah review merge=, =cleanup= and =cleanup-orphans= keep their contracts
+
+*** Verification
+    - test_name: test_the_conformance_suite_passes_against_the_ah_lib_loop
+      description: The M1 suite, unchanged, against the migrated command. This is the migration's definition of done
+      status: pending
+      file: tests/e2e-tests/review-conformance/mod.rs
+
+    - test_name: test_a_project_override_changes_fan_out_behaviour
+      description: A project-supplied loop alters reviewer behaviour that no prompt could — e.g. the concurrency or the merge policy. Fails while only prompts are overridable, so it cannot pass until the migration is real
+      status: pending
+      file: ah-lib/tests/review-fan-out-override.test.ts
+
+    - test_name: test_no_rust_review_loop_body_remains
+      description: The command's loop body is gone from crates/ah-cli, leaving argument parsing and dispatch. Guards against the duplication this plan exists to remove
+      status: pending
+      file: crates/ah-cli/tests/review_is_a_workflow.rs
+
+** M3: The loop-mode matrix covers isolated review
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: small
+   :END:
+
+*** Goal
+    The matrix "reviews IN PLACE", which is why an isolated-workspace defect was
+    invisible to it. Close that.
+
+*** Deliverables
+    - [ ] At least one matrix scenario names =--working-copy= and asserts collected
+      reviewer work
+    - [ ] The scenario runs in CI on the platforms the matrix already covers
+
+*** Verification
+    - test_name: test_the_matrix_exercises_an_isolated_working_copy
+      description: A matrix case runs with an isolated working copy and fails if a reviewer's commit does not reach the caller. Mutation control: removing the collection step must turn this case red
+      status: pending
+      file: tests/loop-modes/review_isolated.rs

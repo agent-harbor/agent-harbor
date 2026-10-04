@@ -78,6 +78,19 @@ const EMBED_SIDE_FILES = [
   'framed-reauth.ts',
   'origin-policy.ts',
   'generated/redteam-catalog.ts',
+  // M14: the manifest canonicalization grammar and its conformance vectors. The
+  // grammar runs on attacker-supplied bytes and must reach the same answer as the
+  // Rust transcription, so it has no business reading anything about the frame it
+  // is in — and the sweep above is what makes that unwriteable rather than
+  // merely true today.
+  'manifest.ts',
+  'generated/manifest-vectors.ts',
+  // The pinned confusable fold table, which is what makes a divergence between
+  // the two transcriptions of `skeletonChar` a failing test rather than something
+  // a reader has to notice. Data only, and scanned for the same reason the
+  // vectors are: a generated file is still a file this package ships.
+  'generated/manifest-fold-table.ts',
+  'manifest-agreement.ts',
 ];
 
 /**

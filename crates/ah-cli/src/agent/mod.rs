@@ -20,6 +20,7 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod models;
+pub mod monitor;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
 // `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows

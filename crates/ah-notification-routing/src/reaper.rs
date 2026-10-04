@@ -188,6 +188,7 @@ mod tests {
             source: NotificationSource::Infrastructure {
                 component: "tests".to_string(),
             },
+            trust: crate::model::Trust::Substrate,
             payload: NotificationPayload {
                 title: "hi".to_string(),
                 body: None,

@@ -106,10 +106,16 @@ surface exposes it, and `deliver()` branches on it. (This replaces today's behav
 `Session::deliver(message)` is the single way any producer (a human via the WebUI/TUI, the
 Manager Agent, a channel adapter) sends a message into a session:
 
-- **If `Live`** -- append the message to the durable inbox before pushing it through a
-  registered structured-prompt consumer. The committed input therefore survives server or
-  launcher process death before consumption. Canonical delivered history is projected only
-  after the consumer acknowledges the structured turn.
+- **If `Live`** -- append the message to the durable inbox, then push it to the running
+  process. The committed input therefore survives server or launcher process death before
+  consumption. There are two live transports, tried in this order:
+  1. a **registered structured-prompt consumer**, which acknowledges a complete structured
+     frame and turns the message into a new agent turn;
+  2. failing that, the **PTY that wraps the session's TUI**, written as newline-terminated
+     terminal input.
+
+  Canonical delivered history is projected only after the chosen transport succeeds.
+
 - **If `Dormant`** -- append the message to the durable inbox and atomically transition to
   `Resuming`: restore the session (snapshot + session file), launch the agent with its resume
   flag, and have the resumed process consume the queued messages in order.
@@ -117,12 +123,26 @@ Manager Agent, a channel adapter) sends a message into a session:
   projection worker consumes it. `Provisioning` uses the same durable queue and its registered
   structured consumer drains it when the launcher becomes ready.
 
-Failed or unavailable transport attempts are not durable user-history events. A recorder or
-raw terminal connection is not a structured-prompt consumer; live capability exists only while
-an explicitly registered consumer can acknowledge a complete structured frame.
+Failed or unavailable transport attempts are not durable user-history events. A delivery is
+refused only when _no_ transport can carry it: no structured-prompt consumer, no terminal
+connection, and -- for a session that is not running -- no successful resume. That refusal
+names every cause; it is never a silent drop.
+
+**The two live transports do not give the same guarantee, and the difference is deliberate.**
+A structured-prompt consumer acknowledges the complete frame, so `delivered` means the agent
+accepted a new turn. The PTY is byte-level and fire-and-forget: a successful write means the
+bytes reached the terminal, and nothing reports whether the agent read them. `delivered` on
+the terminal route therefore means _handed to the terminal_, and no stronger claim is made
+anywhere in the product surface. A recorder or raw terminal connection is still not a
+structured-prompt consumer, and it never acknowledges a structured frame on a consumer's
+behalf; it is a second, weaker transport, not a substitute acknowledgement.
 
 This makes delivery **liveness-agnostic to the caller**. The caller does not need to know
-whether an agent process is alive; the `Session` decides whether to push or resume.
+whether an agent process is alive, or which kind of launcher started it; the `Session`
+decides whether to push -- over the structured consumer or the terminal -- or to resume.
+In particular, a one-turn `--non-interactive` launcher registers no structured consumer, and
+a follow-up prompt or a feedback answer for such a session is delivered over its terminal
+rather than refused.
 
 Delivery is also **participant-aware**: `deliver` carries the sender as a
 `Participant`, and the injection step renders the message to the agent with an

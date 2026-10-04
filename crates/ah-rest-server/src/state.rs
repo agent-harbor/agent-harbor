@@ -14,7 +14,7 @@ use crate::{
     models::SessionStore,
     sandbox_defaults::SandboxHostCapacityProvider,
     sdk_auth::SdkTokenIssuer,
-    tray_metrics::TokenRateAggregator,
+    tray_metrics::{MultiServerSubscriber, TokenRateAggregator},
 };
 use ah_config_types::starting_point::TrackedRefConfig;
 use ah_domain_types::AgentCatalog;
@@ -2259,6 +2259,12 @@ pub struct AppState {
     /// empty store) so the handler and tests share one instance.
     pub marketplace_catalog: Arc<MarketplaceCatalogState>,
 
+    /// Local credentials provider (Credential-Automation M12). `None` on
+    /// deployments with no vault-holding daemon, in which case the credentials
+    /// REST endpoints behave as an empty vault. Serves per-executor
+    /// health/metadata ONLY — never credential plaintext.
+    pub credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
+
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
 
@@ -2357,6 +2363,17 @@ pub struct AppState {
     /// the endpoint returns 503; the daemon constructs and shares the
     /// aggregator with its recording aggregator.
     pub tray_metrics: Option<Arc<TokenRateAggregator>>,
+
+    /// Multi-server tray aggregator (Remote-Mode M4).
+    ///
+    /// When `Some`, the resident daemon subscribes to every `[servers.<name>]`
+    /// entry's `GET /api/v1/metrics/tokens` stream and the loopback metrics
+    /// endpoint merges their frames with the local snapshot into one
+    /// aggregate-across-all-connected-servers tray frame. Reconciled by the
+    /// `servers` config-reload subsystem so `ah servers add|remove` re-subscribes
+    /// without a restart. `None` on a plain server with no connected-server
+    /// catalog (the endpoint then serves its ordinary local/fleet frame).
+    pub multi_server_tray: Option<Arc<MultiServerSubscriber>>,
 
     /// In-memory registry of task-associated context files declared at
     /// task creation time. Populated by `POST /api/v1/tasks` whenever
@@ -3037,6 +3054,17 @@ pub struct AppState {
     /// in the commercial package. See [`crate::share_metering::GranteeSsoGate`].
     pub grantee_sso_gate: Option<std::sync::Arc<dyn crate::share_metering::GranteeSsoGate>>,
 
+    /// Session-Leadership-Migration — the deployment-supplied boundaries
+    /// `POST /api/v1/sessions/{id}/switch-os` composes: the target-executor
+    /// provisioning boundary, the cross-host blob transport, and the clean-clone
+    /// seam (see [`crate::switch_os_wiring::SwitchOsWiring`]).
+    ///
+    /// `None` is the default, and the route then answers `501 Not Implemented`:
+    /// a deployment with no way to provision a target-OS executor has nowhere to
+    /// hand session leadership to. A deployment installs this at startup, the
+    /// same way it installs [`Self::vm_session_launcher`].
+    pub switch_os: Option<std::sync::Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+
     /// Scheduled Tasks subsystem (Phase S.4) — wakeup channel into the
     /// background [`ah_scheduled_tasks_runtime::Runner`].  PATCH
     /// handlers that change a row's `schedule` field send `()` on this
@@ -3084,6 +3112,13 @@ pub struct AppState {
     /// registers a synthetic enrollment so the handler's await loop
     /// completes deterministically.
     pub vm_session_launcher: std::sync::Arc<dyn crate::vm_session_launcher::VmSessionLauncher>,
+
+    /// AH2 direct (no-agent) sandbox jobs. `None` when the serving process
+    /// has not installed a manager (the endpoints then answer
+    /// `501 substrate-unavailable`); the per-user daemon installs one with
+    /// the `local-sandbox` substrate. See
+    /// `specs/REST-Service/Direct-Sandbox-Launch.md`.
+    pub sandbox_jobs: Option<std::sync::Arc<crate::sandbox_jobs::SandboxJobManager>>,
 
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///

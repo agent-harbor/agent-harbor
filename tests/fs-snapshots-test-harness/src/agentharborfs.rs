@@ -28,6 +28,8 @@ use anyhow::{Context, Result, anyhow};
 use fs2::FileExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::process::CommandExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -264,6 +266,20 @@ impl FuseDaemonGuard {
         remove_file_if_present(&self.socket_path, &mut errors);
         remove_file_if_present(&self.socket_path.with_extension("pid"), &mut errors);
         remove_file_if_present(&self.socket_path.with_extension("unit"), &mut errors);
+        // Best-effort removal of the private socket directory `new_isolated`
+        // creates. Only directories in the harness-owned
+        // `ah-agentharborfs-<uuid>` namespace are touched, and only when
+        // empty (`remove_dir`, never recursive): anything else in there is
+        // not ours to delete.
+        if let Some(parent) = self.socket_path.parent() {
+            let owned = parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("ah-agentharborfs-"));
+            if owned {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
         if let Some(runtime_dir) = self.runtime_dir.take() {
             if let Err(error) = std::fs::remove_dir_all(&runtime_dir) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -368,14 +384,26 @@ impl FuseHarness {
         // limited to roughly 104–108 bytes, so prefer the runner's temp root but
         // fall back to the universally user-writable `/tmp` when its absolute
         // path would exceed a conservative cross-platform bound.
+        //
+        // The socket lives in a private 0700 subdirectory, never directly in
+        // the shared temp root: the daemon client refuses socket directories
+        // that another local identity could write to.
         let isolated_root = test_agentharborfs_base_dir();
-        let socket_name = format!("ah-agentharborfs-{harness_id}.sock");
-        let preferred_socket = std::env::temp_dir().join(&socket_name);
-        let socket_path = if preferred_socket.as_os_str().as_encoded_bytes().len() < 90 {
-            preferred_socket
-        } else {
-            Path::new("/tmp").join(socket_name)
+        let socket_dir_name = format!("ah-agentharborfs-{harness_id}");
+        let socket_dir = {
+            let preferred = std::env::temp_dir().join(&socket_dir_name);
+            if preferred.join("daemon.sock").as_os_str().as_encoded_bytes().len() < 90 {
+                preferred
+            } else {
+                Path::new("/tmp").join(socket_dir_name)
+            }
         };
+        std::fs::create_dir_all(&socket_dir)
+            .with_context(|| format!("creating socket dir {}", socket_dir.display()))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("securing socket dir {}", socket_dir.display()))?;
+        let socket_path = socket_dir.join("daemon.sock");
         let mount_point = isolated_root.join(format!("isolated-mount-{harness_id}"));
         let repo_root = mount_point.join("fs-snapshots");
         Ok(Self {

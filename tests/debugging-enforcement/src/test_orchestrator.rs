@@ -3,303 +3,121 @@
 
 //! Test orchestrator for debugging enforcement tests.
 //!
-//! This program coordinates E2E tests for debugging functionality:
-//! - gdb attach works in debug mode
-//! - gdb attach fails in normal mode
-//! - host processes are invisible from sandbox
+//! Checks, each fail-closed (there is no "skipped" outcome; a sandbox that
+//! cannot start is a failure):
+//! - ptrace works **within** a sandbox (debugging is enabled by default,
+//!   `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §6/§19);
+//! - a host process is invisible, unsignalable and untraceable from the
+//!   sandbox (§4, §14). Control: the same tester run on the host must reach
+//!   the marker, so an "isolated" verdict cannot come from a blind probe.
+//!
+//! Not covered here: denying ptrace in "normal" (non-debug) mode. That relies
+//! on the seccomp policy (§19), which the `ah agent sandbox` path does not
+//! install yet; asserting it would test a mechanism the product does not use.
+//!
+//! Helper binaries are resolved as siblings of this orchestrator (they are
+//! built into the same `<target>/debug`); `sleep` is resolved through `PATH`.
 
-use clap::Parser;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
 use tracing::{error, info};
 
-#[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
-struct Args {
-    /// Path to sbx-helper binary
-    #[arg(long, default_value = "../../target/debug/sbx-helper")]
-    sbx_helper_path: String,
+fn sibling(name: &str) -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let path = exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name));
+    anyhow::ensure!(
+        path.is_file(),
+        "required helper binary missing: {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn sbx(helper: &Path, argv: &[&str]) -> Command {
+    let mut cmd = Command::new(helper);
+    cmd.arg("--").args(argv).stdin(Stdio::null());
+    cmd
+}
+
+/// ptrace inside one sandbox: a sandboxed tracer attaches to its sandboxed
+/// sibling. Must succeed (exit 0).
+fn ptrace_within_sandbox(helper: &Path, ptrace_tester: &Path) -> anyhow::Result<()> {
+    // `exec` makes the tracer the parent of the tracee, which Yama
+    // (`ptrace_scope=1`) requires; the sleeper dies with the PID namespace.
+    let script = format!(
+        "sleep 30 & exec {} --target-pid $!",
+        ptrace_tester.display()
+    );
+    let status = sbx(helper, &["sh", "-c", &script]).status()?;
+    anyhow::ensure!(status.success(), "in-sandbox ptrace failed: {status}");
+    Ok(())
+}
+
+/// A host marker process is unreachable from a sandbox; the host control run
+/// reaches it.
+fn host_process_isolation(helper: &Path, tester: &Path) -> anyhow::Result<()> {
+    let tag = format!("3600.{}", std::process::id());
+    let mut marker = Command::new("sleep").arg(&tag).stdin(Stdio::null()).spawn()?;
+    let marker_cmdline = format!("sleep {tag}");
+    let pid = marker.id().to_string();
+    let args = [
+        "--host-pid",
+        pid.as_str(),
+        "--marker",
+        marker_cmdline.as_str(),
+    ];
+    let tester_s = tester.to_string_lossy().to_string();
+    let mut argv = vec![tester_s.as_str()];
+    argv.extend(args);
+    let sandboxed = sbx(helper, &argv).status();
+    let control = Command::new(tester).args(args).status();
+    let alive = marker.try_wait()?.is_none();
+    let _ = marker.kill();
+    let _ = marker.wait();
+    let sandboxed = sandboxed?;
+    let control = control?;
+    anyhow::ensure!(
+        control.code() == Some(1),
+        "control: tester on the host did not reach the marker ({control}); the check would be vacuous"
+    );
+    anyhow::ensure!(
+        sandboxed.success(),
+        "host marker reachable from the sandbox: {sandboxed}"
+    );
+    anyhow::ensure!(alive, "host marker died while the sandbox ran");
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
+    let helper = sibling("sbx-helper")?;
+    let ptrace_tester = sibling("ptrace_tester")?;
+    let visibility_tester = sibling("process_visibility_tester")?;
+    info!(helper = %helper.display(), "starting debugging enforcement tests");
 
-    let args = Args::parse();
-    let sbx_helper = if args.sbx_helper_path.starts_with("../../") {
-        // Default (unset) path: resolve sbx-helper as a sibling of this
-        // orchestrator. Both are built into the same `<target>/debug`
-        // directory, so this is correct even when CARGO_TARGET_DIR relocates
-        // the build output out of the worktree.
-        let exe_path = std::env::current_exe()?;
-        let exe_dir = exe_path.parent().unwrap();
-        exe_dir.join("sbx-helper").to_string_lossy().to_string()
-    } else {
-        args.sbx_helper_path
-    };
-
-    info!("Starting debugging enforcement tests");
-    info!("Using sbx-helper at: {}", sbx_helper);
-
-    let mut results = Vec::new();
-
-    // Test 1: gdb attach should work in debug mode
-    info!("Test 1: Testing ptrace attach in debug mode (--seccomp --seccomp-debug)");
-    let (result1, skipped1) = test_ptrace_in_debug_mode(&sbx_helper);
-    results.push(("ptrace_debug_mode", result1, skipped1));
-
-    // Test 2: gdb attach should fail in normal mode
-    info!("Test 2: Testing ptrace attach in normal mode (--seccomp)");
-    let (result2, skipped2) = test_ptrace_in_normal_mode(&sbx_helper);
-    results.push(("ptrace_normal_mode", result2, skipped2));
-
-    // Test 3: host processes should be invisible from sandbox
-    info!("Test 3: Testing host process isolation");
-    let (result3, skipped3) = test_host_process_isolation(&sbx_helper);
-    results.push(("host_process_isolation", result3, skipped3));
-
-    // Report results
-    info!("=== Test Results ===");
-    let mut passed = 0;
+    let results = [
+        (
+            "ptrace_within_sandbox",
+            ptrace_within_sandbox(&helper, &ptrace_tester),
+        ),
+        (
+            "host_process_isolation",
+            host_process_isolation(&helper, &visibility_tester),
+        ),
+    ];
     let mut failed = 0;
-    let mut skipped = 0;
-
-    for (name, success, is_skipped) in &results {
-        if *is_skipped {
-            info!("⚠️  {}: SKIPPED (insufficient privileges)", name);
-            skipped += 1;
-        } else if *success {
-            info!("✅ {}: PASSED", name);
-            passed += 1;
-        } else {
-            error!("❌ {}: FAILED", name);
-            failed += 1;
+    for (name, result) in &results {
+        match result {
+            Ok(()) => info!(test = name, "PASS"),
+            Err(e) => {
+                error!(test = name, error = %e, "FAIL");
+                failed += 1;
+            }
         }
     }
-
-    info!(
-        "=== Summary: {}/{} tests passed, {} skipped ===",
-        passed,
-        passed + failed + skipped,
-        skipped
-    );
-
     if failed > 0 {
         std::process::exit(1);
     }
-
+    info!("all debugging enforcement tests passed");
     Ok(())
-}
-
-fn test_ptrace_in_debug_mode(sbx_helper: &str) -> (bool, bool) {
-    // Start a target process in the sandbox with debug mode enabled
-    // The target will be a simple sleep process
-    let target_cmd = Command::new(sbx_helper)
-        .args([
-            "--seccomp",
-            "--seccomp-debug",
-            "/nix/store/xbp2j3z0lhizr5vvzff4dgdcxgs8i2w7-coreutils-9.7/bin/sleep",
-            "10",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-
-    let mut target_process = match target_cmd {
-        Ok(p) => p,
-        Err(e) => {
-            error!("Failed to start target process in debug mode: {}", e);
-            return (false, false);
-        }
-    };
-
-    let target_pid = target_process.id() as i32;
-    info!(
-        "Started target process with PID {} in debug mode",
-        target_pid
-    );
-
-    // Give the sandbox a moment to start up
-    thread::sleep(Duration::from_millis(500));
-
-    if let Some(result) = ensure_target_process_ready(&mut target_process, "debug mode") {
-        return result;
-    }
-
-    // Now try to attach to it using our ptrace tester
-    let test_result = Command::new(sbx_helper)
-        .args([
-            "--seccomp",
-            "--seccomp-debug",
-            "../../target/debug/ptrace_tester",
-            "--target-pid",
-            &target_pid.to_string(),
-        ])
-        .status();
-
-    // Clean up the target process
-    let _ = target_process.kill();
-
-    match test_result {
-        Ok(status) if status.success() => {
-            info!("Ptrace attach succeeded in debug mode as expected");
-            (true, false) // (success=true, skipped=false)
-        }
-        Ok(status) if status.code() == Some(1) => {
-            // Exit code 1 indicates sandbox creation failed due to permissions
-            info!("⚠️  Ptrace test in debug mode skipped due to insufficient privileges");
-            info!("   This test requires elevated privileges to create namespaces");
-            (true, true) // (success=true, skipped=true)
-        }
-        Ok(status) => {
-            error!("Ptrace attach failed in debug mode with status: {}", status);
-            (false, false)
-        }
-        Err(e) => {
-            error!("Failed to run ptrace test in debug mode: {}", e);
-            (false, false)
-        }
-    }
-}
-
-fn test_ptrace_in_normal_mode(sbx_helper: &str) -> (bool, bool) {
-    // Start a target process in the sandbox with normal mode (no debug)
-    let target_cmd = Command::new(sbx_helper)
-        .args([
-            "--seccomp",
-            "/nix/store/xbp2j3z0lhizr5vvzff4dgdcxgs8i2w7-coreutils-9.7/bin/sleep",
-            "10",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
-
-    let mut target_process = match target_cmd {
-        Ok(p) => p,
-        Err(e) => {
-            error!("Failed to start target process in normal mode: {}", e);
-            return (false, false);
-        }
-    };
-
-    let target_pid = target_process.id() as i32;
-    info!(
-        "Started target process with PID {} in normal mode",
-        target_pid
-    );
-
-    // Give the sandbox a moment to start up
-    thread::sleep(Duration::from_millis(500));
-
-    if let Some(result) = ensure_target_process_ready(&mut target_process, "normal mode") {
-        return result;
-    }
-
-    // Now try to attach to it using our ptrace tester
-    let test_result = Command::new(sbx_helper)
-        .args([
-            "--seccomp",
-            "../../target/debug/ptrace_tester",
-            "--target-pid",
-            &target_pid.to_string(),
-        ])
-        .status();
-
-    // Clean up the target process
-    let _ = target_process.kill();
-
-    match test_result {
-        Ok(status) if status.code() == Some(2) => {
-            // Exit code 2 means EPERM, which is expected
-            info!("Ptrace attach correctly failed with EPERM in normal mode");
-            (true, false) // (success=true, skipped=false)
-        }
-        Ok(status) if status.code() == Some(1) => {
-            // Exit code 1 indicates sandbox creation failed due to permissions
-            info!("⚠️  Ptrace test in normal mode skipped due to insufficient privileges");
-            info!("   This test requires elevated privileges to create namespaces");
-            (true, true) // (success=true, skipped=true)
-        }
-        Ok(status) => {
-            error!(
-                "Ptrace attach failed with unexpected status in normal mode: {}",
-                status
-            );
-            (false, false)
-        }
-        Err(e) => {
-            error!("Failed to run ptrace test in normal mode: {}", e);
-            (false, false)
-        }
-    }
-}
-
-fn ensure_target_process_ready(
-    target_process: &mut std::process::Child,
-    mode: &str,
-) -> Option<(bool, bool)> {
-    match target_process.try_wait() {
-        Ok(None) => {
-            info!("Sandbox process is running, proceeding with ptrace test");
-            None
-        }
-        Ok(Some(status)) if status.code() == Some(1) => {
-            info!(
-                "⚠️  Sandbox exited with permission error (expected in unprivileged environment)"
-            );
-            info!("   This test requires privileges to create namespaces and mount filesystems");
-            info!("   Skipping ptrace test in {}", mode);
-            Some((true, true))
-        }
-        Ok(Some(status)) => {
-            error!(
-                "Target process exited before ptrace test in {} with status: {}",
-                mode, status
-            );
-            Some((false, false))
-        }
-        Err(e) => {
-            error!("Failed to check sandbox process status in {}: {}", mode, e);
-            let _ = target_process.kill();
-            Some((false, false))
-        }
-    }
-}
-
-fn test_host_process_isolation(sbx_helper: &str) -> (bool, bool) {
-    // Get our own PID as a host process to test against
-    let host_pid = std::process::id() as i32;
-    info!("Testing isolation from host process {}", host_pid);
-
-    // Try to ptrace the host process from within the sandbox
-    let test_result = Command::new(sbx_helper)
-        .args([
-            "--seccomp",
-            "--seccomp-debug",
-            "../../target/debug/process_visibility_tester",
-            "--host-pid",
-            &host_pid.to_string(),
-        ])
-        .status();
-
-    match test_result {
-        Ok(status) if status.success() => {
-            info!("Host process correctly isolated from sandbox");
-            (true, false) // (success=true, skipped=false)
-        }
-        Ok(status) if status.code() == Some(1) => {
-            // Exit code 1 indicates sandbox creation failed due to permissions
-            info!("⚠️  Host process isolation test skipped due to insufficient privileges");
-            info!("   This test requires elevated privileges to create namespaces");
-            (true, true) // (success=true, skipped=true)
-        }
-        Ok(status) => {
-            error!("Host process isolation test failed with status: {}", status);
-            (false, false)
-        }
-        Err(e) => {
-            error!("Failed to run host process isolation test: {}", e);
-            (false, false)
-        }
-    }
 }

@@ -12,7 +12,7 @@ use std::{
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionStatus,
+    SessionEvent, SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
@@ -233,6 +233,37 @@ impl TaskController for RecordingController {
     }
 }
 
+/// Models a live REST-launched session: `executor.rs` launches every REST
+/// session with `--non-interactive`, so its one-turn ACP launcher registers a
+/// recorder and never a structured-prompt consumer. Leaving `send_prompt` and
+/// `structured_prompt_ready` at their trait defaults reproduces that exactly,
+/// and `inject_message` records the terminal route the delivery must take.
+#[derive(Default)]
+struct NoPromptConsumerController {
+    terminal: Mutex<Vec<(String, String)>>,
+}
+
+impl NoPromptConsumerController {
+    fn terminal(&self) -> Vec<(String, String)> {
+        self.terminal.lock().expect("terminal recorder is not poisoned").clone()
+    }
+}
+
+#[async_trait]
+impl TaskController for NoPromptConsumerController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+        self.terminal
+            .lock()
+            .expect("terminal recorder is not poisoned")
+            .push((session_id.to_string(), message.to_string()));
+        Ok(())
+    }
+}
+
 /// Bring up the real handler stack over the production database-backed session
 /// store (the only store that owns a durable delivery inbox) plus a recording
 /// live-transport double.
@@ -243,6 +274,17 @@ impl TaskController for RecordingController {
 async fn create_m17_delivery_server(
     temp: &Path,
 ) -> anyhow::Result<(RunningServer, AppState, Arc<RecordingController>)> {
+    let controller = Arc::new(RecordingController::default());
+    let (server, state) = create_m17_delivery_server_with(temp, controller.clone()).await?;
+    Ok((server, state, controller))
+}
+
+/// The same stack over an explicit live-transport double, so a test can model
+/// a launcher that registers no structured-prompt consumer at all.
+async fn create_m17_delivery_server_with(
+    temp: &Path,
+    controller: Arc<dyn TaskController>,
+) -> anyhow::Result<(RunningServer, AppState)> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
@@ -251,10 +293,9 @@ async fn create_m17_delivery_server(
         ..ServerConfig::default()
     };
     let mut state = DefaultServerDependencies::new_read_only(config).await?.into_state();
-    let controller = Arc::new(RecordingController::default());
-    state.task_controller = Some(controller.clone());
+    state.task_controller = Some(controller);
     let server = start_server(state.clone()).await?;
-    Ok((server, state, controller))
+    Ok((server, state))
 }
 
 /// Create a task over HTTP (so the task + session rows the feedback and
@@ -640,6 +681,161 @@ async fn test_session_feedback_respond_delivers_over_live_transport() -> anyhow:
     );
 
     log.record("live-transport respond verified");
+    server.stop().await;
+    Ok(())
+}
+
+/// `POST .../respond` for feedback bound to a **live** session whose launcher
+/// registered no structured-prompt consumer -- the shape of every
+/// REST-launched session -- reaches the documented `answered` outcome by
+/// delivering the answer over the session's terminal.
+///
+/// `specs/REST-Service/API.md` admits `409 Conflict` on this route only for a
+/// request that is already `answered`, `expired` or `withdrawn`, and
+/// `specs/Agent-Feedback.md` has the asking agent blocking on
+/// `GET /feedback/{fid}` until the status leaves `pending`. A rejection here
+/// therefore strands the requester forever, so delivery is liveness-agnostic:
+/// the answer goes to the PTY that wraps the TUI, and the row, the session
+/// history and the durable operation finalize in one transaction.
+#[tokio::test]
+async fn test_session_feedback_respond_to_live_session_without_prompt_consumer_is_answered()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-respond-live-without-consumer");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let controller = Arc::new(NoPromptConsumerController::default());
+    let (server, state) = create_m17_delivery_server_with(temp.path(), controller.clone()).await?;
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "m17 respond to a live session without a prompt consumer",
+        SessionStatus::Running,
+    )
+    .await?;
+    log.record(format!("task_id={task_id} session_id={session_id}"));
+
+    let http = reqwest::Client::new();
+    let feedback_id =
+        create_session_feedback(&http, &server.base_url, &task_id, &session_id).await?;
+
+    let answer = json!({ "environment": "staging", "release": "m17" });
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer, "comment": "ship it" }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "respond body={body}");
+    assert_eq!(body["status"], "answered", "respond body={body}");
+    assert_eq!(
+        body["delivery_operation_state"], "delivered",
+        "respond body={body}"
+    );
+    let operation_id = body["delivery_operation_id"]
+        .as_str()
+        .expect("a delivered answer reports its durable operation identity")
+        .to_string();
+
+    assert_eq!(
+        controller.terminal(),
+        vec![(session_id.clone(), format!("{answer}\n\nship it"))],
+        "the answer must reach the agent over its terminal exactly once"
+    );
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    assert_eq!(stored["status"], "answered", "stored={stored}");
+    assert_eq!(stored["response"], answer);
+    assert_eq!(stored["comment"], "ship it");
+
+    let events = state.session_store.get_session_events(&session_id).await?;
+    let responded = events
+        .iter()
+        .filter(|event| match event {
+            SessionEvent::Log(entry) => {
+                String::from_utf8_lossy(&entry.message).contains("\"feedback_responded\"")
+            }
+            _ => false,
+        })
+        .count();
+    let rendered = events
+        .iter()
+        .map(|event| match event {
+            SessionEvent::Log(entry) => {
+                format!("log: {}", String::from_utf8_lossy(&entry.message))
+            }
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>();
+    log.record(format!(
+        "feedback_responded_events={responded} events={rendered:?}"
+    ));
+    assert_eq!(
+        responded, 1,
+        "the answer publishes exactly one feedback_responded record: {rendered:?}"
+    );
+
+    // An exact replay (a lost success response) returns the committed decision
+    // and creates no second durable operation.
+    let (replay_status, replay_body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": answer, "comment": "ship it" }),
+    )
+    .await?;
+    log.record(format!("replay status={replay_status} body={replay_body}"));
+    assert_eq!(replay_status, StatusCode::OK, "replay body={replay_body}");
+    assert_eq!(replay_body["status"], "answered");
+
+    // A different answer for an already-finalized request is a real conflict --
+    // the only 409 this route admits.
+    let (conflict_status, conflict_body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": { "environment": "production" } }),
+    )
+    .await?;
+    log.record(format!(
+        "conflict status={conflict_status} body={conflict_body}"
+    ));
+    assert_eq!(
+        conflict_status,
+        StatusCode::CONFLICT,
+        "conflict body={conflict_body}"
+    );
+
+    let operations = state
+        .session_store
+        .session_delivery_store(ah_local_db::TenantContext::default().org_id().as_str())
+        .expect("durable delivery journal")
+        .list_for_session(&session_id)
+        .await?;
+    log.record(format!("operations={operations:?}"));
+    assert_eq!(
+        operations
+            .iter()
+            .map(|operation| (operation.operation_id.as_str(), operation.state.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(operation_id.as_str(), "delivered")],
+        "the replay and the conflict must not create a second durable operation"
+    );
+    assert_eq!(
+        controller.terminal().len(),
+        1,
+        "neither the replay nor the conflict may deliver a second copy: {:?}",
+        controller.terminal()
+    );
+
+    log.record("live-without-consumer respond verified");
     server.stop().await;
     Ok(())
 }

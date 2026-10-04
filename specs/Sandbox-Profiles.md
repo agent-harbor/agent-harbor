@@ -1,5 +1,12 @@
----
-status: Early-Draft, Needs-Expansion
+# Sandbox Profiles
+
+## Implementation Status
+
+- Status: Partial / In Progress (`🚧`)
+- Local OS Isolation Profiles (Linux/macOS/Windows): `✓` ([`crates/ah-sandbox`](../crates/ah-sandbox), [`crates/ah-sandbox-linux`](../crates/ah-sandbox-linux), [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../crates/ah-sandbox-windows))
+- Named Sandbox Profile Config Schema: `✓` ([`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs#L160))
+- Third-Party Confinement Profile (`third_party_native_minimal_v1`): `🚧`
+
 ---
 
 Sandbox profiles define how local executions are isolated. They are orthogonal to UI and to local/remote mode. The profile is resolved from config or flags and determines the executor that hosts the agent and its per‑task workspace.
@@ -130,8 +137,23 @@ the negative-test coverage (per `test_suite_digest`) as acceptable.
 
 Configuration:
 
-- See [Configuration](Configuration.md) for `[[sandbox]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config.
+- See [Configuration](Configuration.md) for `[[sandbox-profile]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config. For single-session local sandbox execution parameters, see [`[sandbox]` in Configuration](Configuration.md#sandbox-section).
 
 Notes:
 
 - Snapshot preference and workspace mounting are described in [FS-Snapshots/FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md). In fleets, snapshots are taken on the leader host only.
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/ah-sandbox-linux`](../crates/ah-sandbox-linux): Linux sandboxing providers.
+- [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos): macOS Seatbelt sandboxing profile provider.
+- [`crates/ah-sandbox-windows`](../crates/ah-sandbox-windows): Windows AppContainer, Job Object, and token-based sandboxing.
+- [`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs): Strongly-typed `SandboxProfile` schema for fleet configuration.
+
+## Key Integration Tests
+
+- [`crates/ah-cli/tests/sandbox_path_classes.rs`](../crates/ah-cli/tests/sandbox_path_classes.rs): Asserts cross-platform path classification rules across sandbox profiles.
+- [`crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs`](../crates/ah-sandbox-windows-e2e-tests/tests/smoke_tests.rs): Tests Windows sandbox profile launch and isolation invariants.

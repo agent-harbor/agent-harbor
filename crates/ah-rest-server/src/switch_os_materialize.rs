@@ -342,20 +342,133 @@ fn delta_is_empty(delta: &WorkspaceDelta) -> bool {
         && delta.binary_files.is_empty()
 }
 
+/// Reject a fenced file path that could escape the target working tree.
+///
+/// The canonical lexical rule, applied at BOTH ends: the REST handler calls it
+/// while decoding the request so a hostile fence is a pre-confirmation `400`,
+/// and [`write_tracked_file`] calls it again immediately before the write, so
+/// the containment does not depend on which caller reached the materializer
+/// ([`WorkingTreeMaterializer::materialize`] is a public seam a deployment may
+/// drive from elsewhere).
+///
+/// A fenced path is only ever a repo-relative path inside a version-controlled
+/// tree, so anything that is absolute, carries a Windows drive prefix, or steps
+/// through `..` is refused. Separators are checked in both spellings because the
+/// fence crosses an OS boundary: a `C:\...` or `..\...` path must be refused on
+/// Unix too, where `Path::components` would see it as one opaque file name.
+pub fn validate_fence_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("switch-os fence carries a file with an empty path".to_string());
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err(format!(
+            "switch-os fence path '{path}' must be repo-relative"
+        ));
+    }
+    // A Windows drive prefix (`C:\...`) is absolute on the target even though it
+    // does not start with a separator.
+    if path.as_bytes().get(1) == Some(&b':') {
+        return Err(format!(
+            "switch-os fence path '{path}' must be repo-relative"
+        ));
+    }
+    for component in path.split(['/', '\\']) {
+        if component == ".." {
+            return Err(format!(
+                "switch-os fence path '{path}' must not traverse outside the workspace"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve where a fenced file may be written, refusing every way the write
+/// could land outside `target_root`.
+///
+/// The lexical rule above is necessary but not sufficient: the clean clone is a
+/// checkout of a base commit, and a version-controlled tree may legitimately
+/// contain symlinks. A fence file named `link/owned.txt`, where `link` is a
+/// checked-out symlink to somewhere else on the host, contains no `..` and is
+/// perfectly repo-relative, yet `create_dir_all` + `write` would follow the link
+/// and write outside the workspace with the server's privileges. So each parent
+/// component is walked under the canonicalized root and refused if it is a
+/// symlink or a non-directory, missing directories are created one level at a
+/// time rather than through an unresolved path, and the file itself is refused
+/// if it already exists as a symlink.
+///
+/// This is the same discipline `ah_workspace_delta::apply` applies to the delta
+/// layers written onto the same tree moments later; the fenced files were the
+/// one writer on this path that did not have it.
+fn tracked_file_target(target_root: &Path, path: &str) -> Result<PathBuf, MaterializeError> {
+    let reject = |reason: String| MaterializeError::Write {
+        path: path.to_string(),
+        reason,
+    };
+    validate_fence_path(path).map_err(reject)?;
+
+    let root = target_root.canonicalize().map_err(|e| MaterializeError::Write {
+        path: path.to_string(),
+        reason: format!("resolving the workspace root: {e}"),
+    })?;
+    let segments: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let Some((file_name, parents)) = segments.split_last() else {
+        return Err(reject("path names no file".to_string()));
+    };
+
+    let mut current = root;
+    for segment in parents {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(reject(format!(
+                    "parent component '{segment}' is a symlink, which would write outside the \
+                     workspace"
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(reject(format!(
+                    "parent component '{segment}' exists and is not a directory"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)
+                    .map_err(|e| reject(format!("creating parent directory '{segment}': {e}")))?;
+            }
+            Err(error) => {
+                return Err(reject(format!(
+                    "inspecting parent component '{segment}': {error}"
+                )));
+            }
+        }
+    }
+
+    current.push(file_name);
+    if std::fs::symlink_metadata(&current)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(reject(
+            "target is a symlink, which would write outside the workspace".to_string(),
+        ));
+    }
+    Ok(current)
+}
+
 /// Write a materialized tracked file into the target working tree, creating parent
 /// directories and preserving the executable bit.
+///
+/// The destination is resolved by [`tracked_file_target`], which refuses any path
+/// that could leave the workspace.
 fn write_tracked_file(
     target_root: &Path,
     file: &FencedFile,
     bytes: &[u8],
 ) -> Result<(), MaterializeError> {
-    let path = target_root.join(&file.path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| MaterializeError::Write {
-            path: file.path.clone(),
-            reason: e.to_string(),
-        })?;
-    }
+    let path = tracked_file_target(target_root, &file.path)?;
     std::fs::write(&path, bytes).map_err(|e| MaterializeError::Write {
         path: file.path.clone(),
         reason: e.to_string(),
@@ -524,5 +637,142 @@ mod tests {
             })
             .expect_err("tampered content must fail verification");
         assert!(matches!(err, MaterializeError::HashMismatch { .. }));
+    }
+
+    /// **The escape this writer had to be told about.** A fenced file whose
+    /// parent is a symlink checked out by the clean clone is repo-relative and
+    /// contains no `..`, so the lexical rule alone lets it through — and the
+    /// write then follows the link and lands OUTSIDE the workspace, with the
+    /// server's privileges, silently reporting success.
+    ///
+    /// The clean-clone closure plants the symlink exactly as a checkout of a
+    /// base commit whose tree contains one would. `ah_workspace_delta::apply`
+    /// already refuses this for the delta layers written onto the same tree
+    /// moments later; the fenced files must refuse it too.
+    #[cfg(unix)]
+    #[test]
+    fn a_fenced_file_cannot_be_written_through_a_symlinked_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("owned.txt"), b"host content").unwrap();
+
+        let attack = FencedFile::new("escape-link/owned.txt", b"PWNED".to_vec());
+        let mut src = HashMap::new();
+        src.insert(attack.blob_hash(), attack.content.clone());
+        let transport = Arc::new(InMemoryTransport::new(src));
+
+        let fence = FencedSnapshot {
+            base_commit: "base".into(),
+            files: vec![attack],
+            delta: empty_delta("base"),
+        };
+        let target = tmp.path().join("target");
+        let outside_for_clone = outside.clone();
+        let err = WorkingTreeMaterializer::new(cas, transport)
+            .materialize(&fence, &target, move |_base, root| {
+                // A checkout of a base commit whose tree carries a symlink.
+                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(&outside_for_clone, root.join("escape-link"))
+                    .map_err(|e| e.to_string())
+            })
+            .expect_err("a write through a symlinked parent must be refused");
+
+        assert!(
+            matches!(&err, MaterializeError::Write { reason, .. } if reason.contains("symlink")),
+            "unexpected refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("owned.txt")).unwrap(),
+            b"host content",
+            "the file outside the workspace was overwritten"
+        );
+    }
+
+    /// The same escape aimed at the file itself rather than a parent: the fence
+    /// names a path the checkout left as a symlink pointing outside.
+    #[cfg(unix)]
+    #[test]
+    fn a_fenced_file_cannot_be_written_onto_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("authorized_keys");
+        std::fs::write(&victim, b"host content").unwrap();
+
+        let attack = FencedFile::new("config", b"PWNED".to_vec());
+        let mut src = HashMap::new();
+        src.insert(attack.blob_hash(), attack.content.clone());
+        let transport = Arc::new(InMemoryTransport::new(src));
+
+        let fence = FencedSnapshot {
+            base_commit: "base".into(),
+            files: vec![attack],
+            delta: empty_delta("base"),
+        };
+        let target = tmp.path().join("target");
+        let victim_for_clone = victim.clone();
+        let err = WorkingTreeMaterializer::new(cas, transport)
+            .materialize(&fence, &target, move |_base, root| {
+                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+                std::os::unix::fs::symlink(&victim_for_clone, root.join("config"))
+                    .map_err(|e| e.to_string())
+            })
+            .expect_err("a write onto a symlink must be refused");
+
+        assert!(
+            matches!(&err, MaterializeError::Write { reason, .. } if reason.contains("symlink")),
+            "unexpected refusal: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"host content",
+            "the symlink target outside the workspace was overwritten"
+        );
+    }
+
+    /// Traversal is refused at the writer, not only at the REST handler:
+    /// [`WorkingTreeMaterializer::materialize`] is a public seam, so the
+    /// containment cannot depend on which caller reached it.
+    #[test]
+    fn a_traversing_fenced_path_is_refused_by_the_writer_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("owned.txt"), b"host content").unwrap();
+
+        for path in [
+            "../outside/owned.txt",
+            "nested/../../outside/owned.txt",
+            "/etc/owned.txt",
+            "..\\outside\\owned.txt",
+            "C:\\Windows\\owned.txt",
+        ] {
+            let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
+            let attack = FencedFile::new(path, b"PWNED".to_vec());
+            let mut src = HashMap::new();
+            src.insert(attack.blob_hash(), attack.content.clone());
+            let fence = FencedSnapshot {
+                base_commit: "base".into(),
+                files: vec![attack],
+                delta: empty_delta("base"),
+            };
+            let target = tmp.path().join("target");
+            let result = WorkingTreeMaterializer::new(cas, Arc::new(InMemoryTransport::new(src)))
+                .materialize(&fence, &target, |_base, root| {
+                    std::fs::create_dir_all(root).map_err(|e| e.to_string())
+                });
+            assert!(
+                result.is_err(),
+                "{path:?} escaped the workspace instead of being refused"
+            );
+        }
+        assert_eq!(
+            std::fs::read(outside.join("owned.txt")).unwrap(),
+            b"host content",
+            "a traversing fenced path reached outside the workspace"
+        );
     }
 }

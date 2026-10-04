@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 pub mod error;
+pub mod mount_api;
+pub mod policy;
 
 pub type Result<T> = std::result::Result<T, error::Error>;
 

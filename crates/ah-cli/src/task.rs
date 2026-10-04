@@ -1036,7 +1036,8 @@ impl TaskCreateArgs {
         }
     }
 
-    fn rest_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> &'static str {
+    /// REST contract spelling shared by task and direct agent dispatch.
+    pub(crate) fn rest_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> &'static str {
         match mode {
             ah_fs_snapshots::WorkingCopyMode::InPlace => "in_place",
             ah_fs_snapshots::WorkingCopyMode::Worktree => "git_worktree",

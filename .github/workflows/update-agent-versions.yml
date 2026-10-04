@@ -105,6 +105,23 @@ jobs:
       - name: Run update script
         id: update
         env:
+          # The discovery half reads each vendor's release feed, and the
+          # GitHub Releases API allows 60 unauthenticated requests per hour
+          # per IP. This is a shared self-hosted runner, so an unauthenticated
+          # run has essentially no budget and fails with
+          # `HTTP Error 403: rate limit exceeded` — which is what every
+          # scheduled run that reached the script did from 2026-09-24
+          # onward, leaving the rolling window to rot silently.
+          # `agent_versions_common.py` sends
+          # `Authorization: Bearer $GITHUB_TOKEN` when the variable is set;
+          # its own docstring says "CI and local runs both want the token".
+          #
+          # The job's own `GITHUB_TOKEN` is the least-privileged credential
+          # that lifts the limit: it is scoped to this repository, it is not
+          # the cross-repo App token this workflow mints for checkout, and
+          # reading another public repository's releases needs no more than a
+          # valid identity.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Optional override for the reference "now" used by the rolling
           # window cut.  Left unset in normal runs — the script falls back
           # to system UTC.  Populated only when a scheduled debug run needs
@@ -271,6 +288,21 @@ jobs:
           else
             git checkout -b "$BRANCH"
           fi
+
+          # The update script writes canonical content but not canonical
+          # formatting: an SRI hash makes `"<version>" = "sha512-…";` long
+          # enough that nixfmt breaks it after the `=`, and the script emits
+          # one line. This checkout has the repo's pre-commit hooks wired to
+          # `git commit`, so on 2026-09-23 — the last scheduled run that got
+          # past discovery — the nixfmt hook rewrote nix/agent-versions.nix,
+          # reported "files were modified by this hook", and the commit below
+          # exited 1. The run therefore opened no PR even though the script
+          # had succeeded, which is the same silent outcome as the rate-limit
+          # failures. Normalize through the hook's own entry point before
+          # staging, rather than teaching the generator to reimplement
+          # nixfmt's line-breaking. Anything the hooks still object to fails
+          # the commit, as it should.
+          python3 scripts/hooks/run-nixfmt.py nix/agent-versions.nix
 
           git add \
             scripts/windows-devenv/toolchain-versions.env \

@@ -59,11 +59,37 @@ struct RecordingController {
 }
 
 /// Models a live recorder/one-turn runtime with no structured follow-up
-/// consumer. The trait's default readiness and send methods reject delivery.
-struct UnavailableStructuredPromptController;
+/// consumer: the trait's default readiness and send methods refuse a
+/// structured turn, and the message is delivered over the terminal instead.
+#[derive(Default)]
+struct RecorderOnlyController {
+    terminal: tokio::sync::Mutex<Vec<(String, String)>>,
+}
 
 #[async_trait::async_trait]
-impl TaskController for UnavailableStructuredPromptController {
+impl TaskController for RecorderOnlyController {
+    async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+        self.terminal.lock().await.push((session_id.to_string(), message.to_string()));
+        Ok(())
+    }
+}
+
+impl RecorderOnlyController {
+    async fn terminal(&self) -> Vec<(String, String)> {
+        self.terminal.lock().await.clone()
+    }
+}
+
+/// A live session the store still reports as running but which has neither a
+/// structured consumer nor a recorder connection, so nothing can reach it.
+struct UnreachableSessionController;
+
+#[async_trait::async_trait]
+impl TaskController for UnreachableSessionController {
     async fn stop_task(&self, _session_id: &str) -> anyhow::Result<()> {
         Ok(())
     }
@@ -380,14 +406,20 @@ async fn test_manager_answer_marks_feedback_answered() {
     );
 }
 
-/// A Manager answer is not a resolved feedback request until its structured
-/// turn is accepted. Recorder-only liveness must leave both feedback and
-/// durable history unchanged so the question remains answerable.
+/// A Manager answer to a **live** session whose one-turn launcher registered no
+/// structured-prompt consumer still resolves the question it is unblocking:
+/// the answer travels over the session's terminal.
+///
+/// `specs/Manager-Agent.md` says the Manager "does **not** need to know whether
+/// the agent's process is still alive: if the session is **`Live`**, the
+/// message is pushed", and that "the answer is recorded against the originating
+/// feedback request so its lifecycle (`Answered`) and the session timeline stay
+/// consistent".
 #[tokio::test]
-async fn rejected_manager_answer_keeps_feedback_pending_without_false_history() {
+async fn manager_answer_to_live_session_without_prompt_consumer_reaches_the_terminal() {
     let mut log = FailureLog::new(
         "manager-decision-delivery",
-        "rejected-answer-keeps-feedback-pending",
+        "live-answer-delivered-through-terminal",
     );
     let (_dir, db) = open_db().await;
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -398,9 +430,10 @@ async fn rejected_manager_answer_keeps_feedback_pending_without_false_history() 
 
     let dp = DecisionPoint::parked(fid.to_string(), "Which database?", vec![]);
     let outcome = decide_answer(&dp, "Use SQLite.").await;
+    let controller = Arc::new(RecorderOnlyController::default());
     let result = deliver_manager_decision(
         store.clone(),
-        Some(Arc::new(UnavailableStructuredPromptController)),
+        Some(controller.clone()),
         db.pool().clone(),
         TenantContext::default(),
         &session_id,
@@ -409,20 +442,109 @@ async fn rejected_manager_answer_keeps_feedback_pending_without_false_history() 
         &outcome,
     )
     .await;
+    let terminal = controller.terminal().await;
     let status = feedback_status(&db, fid).await;
+    let operation_id = ah_local_db::stable_session_delivery_operation_id(
+        TenantContext::default().org_id().as_str(),
+        &session_id,
+        "feedback",
+        &fid.to_string(),
+    );
+    let operation = SessionDeliveryStore::new(db.pool())
+        .get(&operation_id)
+        .await
+        .expect("read durable manager operation")
+        .expect("durable manager operation exists");
+    let after = store.get_session_events(&session_id).await.expect("read answered history");
+    log.record(format_args!(
+        "result={result:?}\nfeedback_status={status:?}\noperation={operation:?}\n\
+         terminal={terminal:?}\nevents_before={before:?}\nevents_after={after:?}"
+    ));
+
+    let delivered = result.expect("a live answer without a consumer still resolves the request");
+    assert!(
+        !delivered.resumed_dormant(),
+        "a live session is pushed, not resumed"
+    );
+    assert_eq!(
+        delivered.answered_request_id.as_deref(),
+        Some(fid.to_string().as_str())
+    );
+    assert_eq!(status, FeedbackStatus::Answered);
+    assert_eq!(operation.state, SessionDeliveryState::Delivered);
+    assert!(
+        after.len() > before.len(),
+        "the acknowledged answer publishes durable Manager history: {after:?}"
+    );
+    assert!(
+        after.iter().any(|event| matches!(
+            event,
+            SessionEvent::Log(entry)
+                if String::from_utf8_lossy(&entry.message) == "manager: [from: Manager]\nUse SQLite."
+        )),
+        "the answer is recorded with Manager attribution: {after:?}"
+    );
+    assert_eq!(
+        terminal,
+        vec![(
+            session_id.clone(),
+            "[from: Manager]\nUse SQLite.".to_string()
+        )],
+        "the answer must actually reach the agent through its terminal"
+    );
+}
+
+/// A Manager *continue* to a live session with neither a structured-prompt
+/// consumer nor a recorder connection has no transport at all, so it keeps the
+/// stable rejection and writes no durable history.
+///
+/// This is the remaining refusal under the liveness-agnostic contract: the
+/// message could not be delivered by any route, and a delivery that did not
+/// happen must never become history.
+#[tokio::test]
+async fn manager_continue_to_unreachable_live_session_is_rejected_without_history() {
+    let mut log = FailureLog::new(
+        "manager-decision-delivery",
+        "unreachable-continue-writes-no-history",
+    );
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_id = seed_session(&db, &store).await;
+    set_status(&store, &session_id, SessionStatus::Running).await;
+    let before = store.get_session_events(&session_id).await.expect("read initial history");
+
+    let llm = ScriptedManagerLlm::new().with(
+        ManagerSituation::HeartbeatDecision,
+        r#"{"action":"continue","message":"please continue"}"#,
+    );
+    let fw = DecisionFramework::new(PromptAssembler::new(AhLib::embedded()), llm);
+    let dp = DecisionPoint::turn_end("Implemented the parser.", vec![]);
+    let ctx = ah_manager_agent::decision::DecisionContext::neutral("/repo/specs");
+    let outcome = fw.decide(&dp, &ctx, &ConsentBoundary::conservative()).await.expect("decide");
+
+    let result = deliver_manager_decision(
+        store.clone(),
+        Some(Arc::new(UnreachableSessionController)),
+        db.pool().clone(),
+        TenantContext::default(),
+        &session_id,
+        SessionStatus::Running,
+        &dp,
+        &outcome,
+    )
+    .await;
     let after = store.get_session_events(&session_id).await.expect("read rejected history");
     log.record(format_args!(
-        "result={result:?}\nfeedback_status={status:?}\nevents_before={before:?}\nevents_after={after:?}"
+        "result={result:?}\nevents_before={before:?}\nevents_after={after:?}"
     ));
 
     assert!(matches!(
         result,
         Err(ah_rest_server::error::ServerError::StructuredPromptUnavailable(_))
     ));
-    assert_eq!(status, FeedbackStatus::Pending);
     assert_eq!(
         after, before,
-        "rejected answer must not create durable history"
+        "a rejected Manager steer must not create durable history"
     );
 }
 

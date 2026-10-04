@@ -148,7 +148,7 @@ tracking — full AHR (Agent Harbor Recording) sessions are submitted to the
 platform server for analysis (including fraud detection), and only the
 platform server tracks ELO ratings and maintains leaderboards.
 
-**Platform API** (see [platform/specs/Platform-API.md](../../platform/specs/Platform-API.md)):
+**Platform API** (see [platform/specs/Platform-API.md](../platform/specs/Platform-API.md)):
 
 | Method | Path                               | Description                                      |
 | ------ | ---------------------------------- | ------------------------------------------------ |
