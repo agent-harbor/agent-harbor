@@ -6042,7 +6042,9 @@ mod tests {
             record.starting_point_artifact_identity = Some(artifact.to_string());
             sessions.update(&record).await.expect("persist the resource-axis status");
         }
-        log.record("inserted one `finished` and one `reclaimed` session, each holding a starting point");
+        log.record(
+            "inserted one `finished` and one `reclaimed` session, each holding a starting point",
+        );
 
         assert!(
             sessions
