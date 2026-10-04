@@ -2875,6 +2875,7 @@ async fn boot_real_hosted_cell(
         EXECUTOR_ACCRUAL_SWEEP_INTERVAL, EXECUTOR_DRAIN_SWEEP_INTERVAL,
         PreparedHostedServingParams, boot_prepared_hosted_serving_cell,
     };
+    use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
 
     // The KEK + JWT trust were validated up front; surface a precise error if a
     // caller somehow reached here without them rather than panicking.
@@ -2936,6 +2937,14 @@ async fn boot_real_hosted_cell(
         accrual_interval: EXECUTOR_ACCRUAL_SWEEP_INTERVAL,
         drain_interval: EXECUTOR_DRAIN_SWEEP_INTERVAL,
         billing_client_override: None,
+        // TPWI M0 deliverable 4 / M20a deliverable 4: this hosted boot requests
+        // NO third-party (BYOS) feature flag. Default-closed is the posture, not
+        // an omission -- `boot_prepared_hosted_serving_cell` arms the runtime
+        // interlock from this value, so the launch gate runs on this path too.
+        // Spelled out rather than defaulted via `..Default::default()` so a field
+        // added to the params type cannot silently default this one.
+        third_party_flags: ThirdPartyFeatureFlagRequest::none(),
+        third_party_harness_dir: None,
     };
 
     boot_prepared_hosted_serving_cell(params).await.map_err(|err| {

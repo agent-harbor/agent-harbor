@@ -130,6 +130,7 @@ use ah_platform_api::schema::{
 };
 use ah_platform_api::test_support;
 use ah_platform_api::test_support::HostedFixture;
+use ah_platform_api::third_party::flags::ThirdPartyFeatureFlagRequest;
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
 use ah_rest_server::config::PlatformConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -1598,6 +1599,12 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
         accrual_interval: Duration::from_secs(60),
         drain_interval: Duration::from_secs(60),
         billing_client_override: None,
+        // TPWI M20a: the default-closed third-party posture, so this fixture
+        // asserts the same prepared-serving sequence it always did. The asking
+        // case is driven by the platform suite's
+        // `t_arming_the_interlock_refuses_on_the_unwritten_planes`.
+        third_party_flags: ThirdPartyFeatureFlagRequest::none(),
+        third_party_harness_dir: None,
     };
     let cell = boot_prepared_hosted_serving_cell(params).await.expect(
         "ah-rest-server hosted boot must succeed with a dedicated request-role serving pool",
@@ -1694,6 +1701,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
         accrual_interval: Duration::from_secs(60),
         drain_interval: Duration::from_secs(60),
         billing_client_override: None,
+        third_party_flags: ThirdPartyFeatureFlagRequest::none(),
+        third_party_harness_dir: None,
     })
     .await
     {
