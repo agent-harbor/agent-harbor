@@ -17,7 +17,18 @@
 //! - `FAKE_CLAUDE_REPORT_PATH=<abs-path>` selects the JSON report path the
 //!   shim writes to. When unset the shim parses the prompt for a
 //!   `target/ah-review/.../ah-review-<reviewer>.json` substring (the
-//!   real reviewer prompts already encode this).
+//!   real reviewer prompts already encode this), looking first at the argv
+//!   after `--` and then at **standard input**.
+//!
+//!   Stdin matters because that is where a real `ah review` run puts it:
+//!   `ah claude --prompt-file <path>` reads the file and pipes the body to the
+//!   agent's stdin, passing only `--print --dangerously-skip-permissions` in
+//!   argv (measured). So a cell that drives the whole command — rather than
+//!   invoking this shim directly, as `review_gate_cells.rs`'s original cells
+//!   do — cannot name the report path in advance when the reviewer works in a
+//!   provider-allocated workspace, and the prompt is the only place the path
+//!   exists. The path in the prompt is relative to the reviewer's workspace,
+//!   which is this process's working directory, so it resolves as written.
 //!
 //! ## Scripted outcomes
 //!
@@ -32,6 +43,13 @@
 //! - `hallucination`: write AND commit a real file (`src/real_edit.rs`), but
 //!   emit a report claiming a fix at `src/never_touched.rs`. Review-harness
 //!   asserts the hallucination guard rejects.
+//! - `invalid-report`: exit 0 having written a report that is not JSON at all.
+//!   This is the one scripted outcome that the schema gate rejects on EVERY
+//!   execution shape, including `ah review`'s default in-place single-reviewer
+//!   run — where the fix-without-commit and hallucination guards do not apply,
+//!   because that run has no isolated workspace and no `baseCommit` to diff
+//!   against. It exists so that the gate's retry accounting can be driven on
+//!   that path too, which is the path a caller gets without passing any flags.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -44,6 +62,7 @@ const SUCCESS: &str = "success";
 const REVIEWER_FAILURE: &str = "reviewer-failure";
 const MISSING_COMMIT: &str = "missing-commit";
 const HALLUCINATION: &str = "hallucination";
+const INVALID_REPORT: &str = "invalid-report";
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -62,10 +81,11 @@ fn main() {
     let report_path = env::var_os("FAKE_CLAUDE_REPORT_PATH")
         .map(PathBuf::from)
         .or_else(|| find_report_path_in_prompt(&prompt))
+        .or_else(|| find_report_path_in_prompt(&read_prompt_from_stdin()))
         .unwrap_or_else(|| {
             eprintln!(
                 "fake-claude-reviewer: no FAKE_CLAUDE_REPORT_PATH set and no \
-                 target/ah-review/.../ah-review-*.json path in the prompt"
+                 target/ah-review/.../ah-review-*.json path in the prompt (argv or stdin)"
             );
             std::process::exit(2);
         });
@@ -77,6 +97,7 @@ fn main() {
         REVIEWER_FAILURE => Err("scripted reviewer failure".to_string()),
         MISSING_COMMIT => run_missing_commit(&cwd, &report_path),
         HALLUCINATION => run_hallucination(&cwd, &report_path),
+        INVALID_REPORT => run_invalid_report(&report_path),
         other => {
             eprintln!("fake-claude-reviewer: unknown FAKE_CLAUDE_BEHAVIOR={other:?}");
             std::process::exit(2);
@@ -87,6 +108,18 @@ fn main() {
         eprintln!("fake-claude-reviewer: {err}");
         std::process::exit(1);
     }
+}
+
+/// The prompt body a real launcher pipes in, or an empty string when stdin is
+/// a terminal or already closed.
+///
+/// Read to the end rather than line by line: the only thing wanted out of it is
+/// a substring, and a partial read could cut the path in half.
+fn read_prompt_from_stdin() -> String {
+    use std::io::Read as _;
+    let mut body = String::new();
+    let _ = std::io::stdin().read_to_string(&mut body);
+    body
 }
 
 fn extract_prompt_after_separator(args: &[String]) -> Option<String> {
@@ -151,6 +184,20 @@ fn run_hallucination(cwd: &Path, report_path: &Path) -> Result<(), String> {
         report_path,
         "pass",
         &[("src/never_touched.rs", "This file was never edited")],
+    )
+}
+
+/// Write something that is not JSON, and exit successfully.
+///
+/// Exiting 0 is the point: a reviewer whose *process* failed is a different
+/// case, already covered by `reviewer-failure`, and one the coordinator reports
+/// through the worker's verdict. This one is a reviewer that believes it
+/// finished and whose report the gate cannot read, which is what the gate's
+/// nudge exists for.
+fn run_invalid_report(report_path: &Path) -> Result<(), String> {
+    write_file_with_parent(
+        report_path,
+        "not a json document at all, written by fake-claude-reviewer\n",
     )
 }
 

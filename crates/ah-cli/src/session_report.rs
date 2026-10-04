@@ -182,6 +182,55 @@ pub struct ReportRunStep {
     pub outcome: String,
 }
 
+/// What one child of a run cost in **retries**, as the stored report holds it.
+///
+/// A run that nudged a reviewer four times and a run whose reviewer simply took
+/// four hours are indistinguishable to a caller that is told only the elapsed
+/// time, and a caller cannot tell how close the run came to exhausting the
+/// budget (`milestones/2026-10-01-agentic-ux-improvements.milestones.org` M7,
+/// "Invisible retries"). So the counts are a field of the report rather than a
+/// line in a log: a log line has no reader, while this is in the one interface
+/// `specs/Agent-Notification-Channel.md` § "The final report" tells a reader to
+/// use.
+///
+/// Every number here is **substrate-computed** — the gate counts its own turns —
+/// so it may appear in the concise verdict region above
+/// [`EXTERNAL_SECTION_BANNER`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportAttempts {
+    /// Which child the attempts targeted. The worker id, so it joins to
+    /// [`ReportWorker::id`] and to `ah session children`'s rows.
+    pub child: String,
+    /// How many times the run read and validated this child's report,
+    /// including the first read. `1` is a child that got it right first time.
+    pub attempts: usize,
+    /// How many nudges were delivered, which is `attempts - 1`.
+    pub nudges_sent: usize,
+    /// The budget the nudges were spent against (`REVIEWER_NUDGE_BUDGET`).
+    pub budget: usize,
+    /// What was left of the budget. `0` is a child that exhausted it, which is
+    /// the fact a caller most needs and the one nothing reported before.
+    pub remaining: usize,
+}
+
+impl ReportAttempts {
+    /// One child's line: `security: 4 attempts, 3 of 3 nudges sent, 0 left`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        format!(
+            "{}: {} attempt{}, {} of {} nudge{} sent, {} left",
+            self.child,
+            self.attempts,
+            if self.attempts == 1 { "" } else { "s" },
+            self.nudges_sent,
+            self.budget,
+            if self.budget == 1 { "" } else { "s" },
+            self.remaining,
+        )
+    }
+}
+
 /// One artifact path, behind `--artifacts`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportArtifact {
@@ -241,6 +290,39 @@ pub struct SessionReport {
     /// [`EXTERNAL_SECTION_BANNER`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_resolution: Option<String>,
+    /// Which phase of itself the run is in, while it is still going.
+    ///
+    /// The deliverable this exists for is that "reviewers done, resolving
+    /// conflicts" must be distinguishable from "finished" without reading a
+    /// log. A run has phases after its workers stop — collection, the
+    /// coordinator merge and the `--loop smart` conflict resolution inside it,
+    /// the completion policy, the archive, the teardown — and a reader told
+    /// only "running" cannot tell a wedged reviewer from a resolution in
+    /// flight, while a reader told "finished" before those phases resolve has
+    /// been told something false for the length of them.
+    ///
+    /// Substrate-chosen, from [`crate::review::ReviewPhase`]. Absent on a
+    /// finished report: a run that has resolved every phase is in none of
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// What became of the resources the run allocated, once it has let them go
+    /// or failed to.
+    ///
+    /// `released`, `kept` or `held`
+    /// ([`crate::review::ReviewDisposition`]). The filed defect this closes
+    /// (`issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`)
+    /// is that a run left non-terminal over an unreleased child resource said
+    /// so nowhere a reader looks: `specs/Task-Resource-Management.md`
+    /// § "Summary" promises "anything unresolved is **surfaced to a human**",
+    /// and "succeeded, and every resource released" and "succeeded, and three
+    /// workspaces are still held" are different outcomes for the reader even
+    /// when the review itself is identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
+    /// What each child cost in retries. Empty for a run that nudged nobody.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<ReportAttempts>,
     /// Artifact paths, behind `--artifacts`.
     pub artifacts: Vec<ReportArtifact>,
 }
@@ -266,6 +348,17 @@ impl SessionReport {
             ReportState::Finished => self.outcome.as_deref().unwrap_or("finished"),
         };
         let mut line = format!("{} {} {state}", self.unit, self.subject_id);
+        // Immediately after the state word, because the whole point is that a
+        // reader who reads no further than the state is not misled by it: a run
+        // whose reviewers have stopped while its coordinator merge is still
+        // resolving a conflict is `running`, and saying which phase is what
+        // stops that reading as "stuck" — or, worse, being confused with
+        // "finished", which is the inversion M7 exists to remove.
+        if self.state == ReportState::Running {
+            if let Some(phase) = self.phase_clause() {
+                line.push_str(&format!(" ({phase})"));
+            }
+        }
         if self.tally.workers > 0 {
             line.push_str(&format!(
                 ": {} {}, {} passed, {} failed",
@@ -297,7 +390,66 @@ impl SessionReport {
                 line.push_str(resolution);
             }
         }
+        // The run's resource disposition, on the same line as its verdict and
+        // only when it is not the ordinary one. `specs/Task-Resource-Management.md`
+        // § "Summary" promises that anything unresolved is surfaced to a human,
+        // and a run holding a workspace it did not release is the canonical
+        // unresolved thing: before this, the only record of it was a `stopping`
+        // row an operator would have to know to query.
+        if let Some(clause) = self.disposition_clause() {
+            line.push_str(&format!("; {clause}"));
+        }
         line
+    }
+
+    /// The parenthetical after `running`: `phase merge — reviewers done,
+    /// resolving conflicts`, or just the id for a phase this renderer does not
+    /// know.
+    fn phase_clause(&self) -> Option<String> {
+        let phase = self.phase.as_deref()?;
+        Some(match crate::review::review_phase_description(phase) {
+            Some(description) => format!("phase {phase} — {description}"),
+            None => format!("phase {phase}"),
+        })
+    }
+
+    /// `3 workspace(s) still held`, or `None` when everything went back.
+    ///
+    /// `released` says nothing, because it is the ordinary case and a line that
+    /// says so on every run trains a reader to skip it — which is exactly how
+    /// the one run where it matters gets skipped too.
+    fn disposition_clause(&self) -> Option<String> {
+        match self.disposition.as_deref()? {
+            "released" => None,
+            other => Some(format!("resources {other}")),
+        }
+    }
+
+    /// The retry line, or `None` for a run that nudged nobody.
+    ///
+    /// One line per child that was retried, so "which child each attempt
+    /// targeted" is answered rather than rolled into a total — a run that spent
+    /// three nudges on one reviewer and a run that spent one on each of three
+    /// are different situations for the caller.
+    #[must_use]
+    pub fn attempt_summary(&self) -> Option<String> {
+        let retried: Vec<&ReportAttempts> =
+            self.attempts.iter().filter(|entry| entry.nudges_sent > 0).collect();
+        if retried.is_empty() {
+            return None;
+        }
+        let total: usize = retried.iter().map(|entry| entry.nudges_sent).sum();
+        Some(format!(
+            "retries: {total} nudge{} across {} {} — {}",
+            if total == 1 { "" } else { "s" },
+            retried.len(),
+            if retried.len() == 1 {
+                singular(&self.worker_noun)
+            } else {
+                &self.worker_noun
+            },
+            retried.iter().map(|entry| entry.line()).collect::<Vec<_>>().join("; "),
+        ))
     }
 
     /// The next action, which is the other half of the concise default.
@@ -338,6 +490,23 @@ impl SessionReport {
                     format!(
                         "next: every {} passed, but the run's own {steps} did not — \
                          ah session report {} --artifacts has the paths",
+                        singular(&self.worker_noun),
+                        self.subject_id,
+                    )
+                } else if let Some(clause) = self.disposition_clause() {
+                    // Every worker passed, every run-owned step succeeded, and
+                    // something of the caller's is still allocated. The filed
+                    // defect is exactly this cell printing
+                    // "nothing — every reviewer passed": the review did
+                    // succeed, so this must not read as a failure, and it must
+                    // not read as an unqualified success either.
+                    // The follow-up is the artifacts, not `ah review cleanup`:
+                    // that command takes a run *directory* rather than an id,
+                    // and advertising a coordinate the id does not resolve is
+                    // the mistake this module's header is about.
+                    format!(
+                        "next: every {} passed, but {clause} — ah session report {} \
+                         --artifacts names the run directory to clean up",
                         singular(&self.worker_noun),
                         self.subject_id,
                     )
@@ -526,6 +695,9 @@ pub fn start_report(
         run_steps: Vec::new(),
         loop_mode: None,
         loop_resolution: None,
+        phase: None,
+        disposition: None,
+        attempts: Vec::new(),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -534,6 +706,52 @@ pub fn start_report(
             })
             .collect(),
     };
+    store_report(dir, &report)?;
+    Ok(report)
+}
+
+/// What a **live** run knows about itself beyond its workers' verdicts: which
+/// phase it is in, what it has retried, and what became of its resources.
+///
+/// A struct rather than three more positional arguments on
+/// [`finish_report_with_loop`], which already takes six: two of these are
+/// `Option<&str>` and would be swappable by accident, and the third is a slice.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReportProgress<'a> {
+    /// The phase the run is in, from [`crate::review::ReviewPhase::as_str`].
+    /// `None` on a report that has resolved every phase.
+    pub phase: Option<&'a str>,
+    /// What became of the run's resources, from
+    /// [`crate::review::ReviewDisposition::as_str`]. `None` until the teardown
+    /// has answered.
+    pub disposition: Option<&'a str>,
+    /// Per-child retry accounting.
+    pub attempts: &'a [ReportAttempts],
+}
+
+/// Update the phase and the retry counts on the report of a run that is **still
+/// going**, leaving everything else as it stands.
+///
+/// Read-modify-write rather than re-assembled, because a phase transition knows
+/// the phase and nothing else: re-assembling from what the caller happens to
+/// hold at that moment would drop the workers `start_report` recorded. A run
+/// that has no report yet is not an error — a `--dry-run` has none, and a run
+/// whose store could not be written must still run (see the module header) — so
+/// the failure is returned for the caller to log rather than propagated.
+pub fn record_report_progress(
+    dir: &Path,
+    subject_id: &str,
+    progress: &ReportProgress<'_>,
+) -> Result<SessionReport> {
+    let mut report = load_report(dir, subject_id)?;
+    report.phase = progress.phase.map(ToOwned::to_owned);
+    if let Some(disposition) = progress.disposition {
+        report.disposition = Some(disposition.to_string());
+    }
+    if !progress.attempts.is_empty() {
+        report.attempts = progress.attempts.to_vec();
+    }
+    report.assembled_at = Utc::now();
     store_report(dir, &report)?;
     Ok(report)
 }
@@ -572,6 +790,49 @@ pub fn finish_report_with_loop(
     loop_mode: Option<&str>,
     loop_resolution: Option<&str>,
 ) -> Result<SessionReport> {
+    assemble_report(
+        dir,
+        run,
+        workspaces,
+        artifacts,
+        loop_mode,
+        loop_resolution,
+        &ReportProgress::default(),
+    )
+}
+
+/// [`finish_report_with_loop`] for a run that also has phases, retries or a
+/// resource disposition to state.
+pub fn finish_report_with_progress(
+    dir: &Path,
+    run: &FinishedRun,
+    workspaces: &BTreeMap<String, PathBuf>,
+    artifacts: &[(&str, PathBuf)],
+    loop_mode: Option<&str>,
+    loop_resolution: Option<&str>,
+    progress: &ReportProgress<'_>,
+) -> Result<SessionReport> {
+    assemble_report(
+        dir,
+        run,
+        workspaces,
+        artifacts,
+        loop_mode,
+        loop_resolution,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_report(
+    dir: &Path,
+    run: &FinishedRun,
+    workspaces: &BTreeMap<String, PathBuf>,
+    artifacts: &[(&str, PathBuf)],
+    loop_mode: Option<&str>,
+    loop_resolution: Option<&str>,
+    progress: &ReportProgress<'_>,
+) -> Result<SessionReport> {
     let report = SessionReport {
         subject_id: run.subject_id.clone(),
         unit: run.unit.clone(),
@@ -601,6 +862,9 @@ pub fn finish_report_with_loop(
             .collect(),
         loop_mode: loop_mode.map(ToOwned::to_owned),
         loop_resolution: loop_resolution.map(ToOwned::to_owned),
+        phase: progress.phase.map(ToOwned::to_owned),
+        disposition: progress.disposition.map(ToOwned::to_owned),
+        attempts: progress.attempts.to_vec(),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -640,7 +904,15 @@ pub fn harvest_narrative(worker_report: &Path) -> Option<String> {
 /// Render the report the way the flags ask for.
 #[must_use]
 pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
-    let mut out = vec![report.verdict(), report.next_action()];
+    let mut out = vec![report.verdict()];
+    // In the concise default, not behind `--detail`: a caller that cannot tell
+    // a slow reviewer from a retried one is confused by the default output, and
+    // "read it again with a flag" is not an answer to that. Substrate-computed,
+    // so it sits above `EXTERNAL_SECTION_BANNER` legitimately.
+    if let Some(attempts) = report.attempt_summary() {
+        out.push(attempts);
+    }
+    out.push(report.next_action());
     if detail {
         out.push(String::new());
         out.push(EXTERNAL_SECTION_BANNER.to_string());

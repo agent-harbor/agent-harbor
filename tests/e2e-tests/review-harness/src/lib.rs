@@ -87,4 +87,10 @@ pub mod behavior {
     /// claims a path the workspace diff doesn't touch.
     /// `validate_workspace_changed_paths_for_fixes` should reject this.
     pub const HALLUCINATION: &str = "hallucination";
+    /// Exit 0 having written something that is not JSON. The only scripted
+    /// outcome the schema gate rejects on EVERY execution shape, including the
+    /// in-place single-reviewer run that is `ah review`'s default — where there
+    /// is no isolated workspace and no `baseCommit`, so the commit and
+    /// hallucination guards do not apply.
+    pub const INVALID_REPORT: &str = "invalid-report";
 }

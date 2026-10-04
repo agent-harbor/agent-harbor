@@ -66,7 +66,8 @@ use crate::session_report::{
     finish_report_with_loop, harvest_narrative, reports_dir, start_report,
 };
 use ah_notification_routing::{
-    FanOutParent, FinishedRun, RunStep, TerminalOutcome, WorkerVerdict, spawn_announcement,
+    FanOutParent, FinishedRun, RunStep, RunTally, TerminalOutcome, WorkerVerdict,
+    spawn_announcement,
 };
 
 const DEFAULT_REVIEWERS: &[&str] = &[
@@ -783,6 +784,14 @@ impl ReviewInvocation {
         // rather than silently left here.
         let mut recording_daemon_guard: Option<ReviewRecordingDaemonGuard> = None;
 
+        // What the reviewers' schema gates spend, declared out here so that
+        // every reporting site below — the fan-out's own report, and the
+        // backstop for a run that never reached it — reads the same ledger.
+        // One ledger, two readers, rather than each surface counting for
+        // itself: M7's third deliverable is that the report and `show` agree,
+        // and two counts cannot.
+        let attempt_ledger = ReviewAttemptLedger::default();
+
         let review_result = async {
             if !self.common.dry_run {
                 recording_daemon_guard = Some(ReviewRecordingDaemonGuard::new(
@@ -849,6 +858,50 @@ impl ReviewInvocation {
                 )
             );
 
+            // The run's report exists from here — BEFORE the execution shape is
+            // branched on — for the same reason M2 moved the reviewer
+            // registration to this point: so that no execution path can omit
+            // it. One did. `start_report` was reached only from
+            // `run_prepared_reviewers` and from the detached launcher, so a
+            // FOREGROUND in-place single-reviewer run — which is
+            // `ah review`'s default shape
+            // (`default_review_execution_runs_in_place_sequentially`) — stored
+            // no report at all, and `finish_unreported_run` then returned
+            // early because its gate is "is the existing report still
+            // running". So `ah session report <run-id>`, which
+            // `specs/Agent-Notification-Channel.md` § "The final report" makes
+            // the *single* advertised interface and which the run's own banner
+            // advertises three lines above this, answered "no report for
+            // <id>" for the default invocation. Discovered by M7's in-place
+            // cell, whose subject is the retry counts that report has to
+            // carry.
+            //
+            // `run_prepared_reviewers` still calls it again, with each
+            // reviewer's workspace filled in; this one knows only the
+            // reviewers' names, which is what makes the command answer at all.
+            if !self.common.dry_run {
+                if let Err(error) = reports_dir().and_then(|dir| {
+                    start_report(
+                        &dir,
+                        run_id,
+                        "review",
+                        "reviewers",
+                        &reviewers,
+                        &std::collections::BTreeMap::new(),
+                        &review_artifact_coordinate_paths(&run_dir),
+                    )
+                    .map(|_| ())
+                }) {
+                    // Never fatal: a run that cannot write its report must
+                    // still run.
+                    tracing::warn!("could not start the run's session report: {error:#}");
+                }
+                // And the phase it is in, so a reader polling the longest phase
+                // of the run is told what is happening rather than only that
+                // something is.
+                self.announce_phase(run_id, &ReviewRunProgress::new(), &attempt_ledger);
+            }
+
             if execution.uses_prepared_workspaces() && !self.common.dry_run {
                 return self
                     .run_prepared_reviewers(
@@ -860,6 +913,7 @@ impl ReviewInvocation {
                         execution,
                         loop_mode,
                         run_sessions.as_ref(),
+                        &attempt_ledger,
                     )
                     .await;
             }
@@ -941,8 +995,9 @@ impl ReviewInvocation {
             // left `running` forever.
             let mut reviewer_failure = None;
             for (index, run) in reviewer_runs.iter().enumerate() {
-                let result =
-                    self.run_single_reviewer(run, &repo_root, execution.working_copy).await;
+                let result = self
+                    .run_single_reviewer(run, &repo_root, execution.working_copy, &attempt_ledger)
+                    .await;
                 let outcome = if result.is_ok() {
                     TerminalOutcome::Succeeded
                 } else {
@@ -998,6 +1053,7 @@ impl ReviewInvocation {
             run_started,
             review_result.as_ref().err(),
             run_sessions.as_ref(),
+            &attempt_ledger,
         )
         .await;
 
@@ -1023,6 +1079,43 @@ impl ReviewInvocation {
         review_result
     }
 
+    /// Put the phase a live run is in, and what it has retried so far, on the
+    /// report a caller reads.
+    ///
+    /// Best-effort and never fatal, like every other write to the report store:
+    /// a run that cannot write its report must still run (see
+    /// `crate::session_report`'s module header). A `--dry-run` has no report at
+    /// all and this is a no-op for it.
+    ///
+    /// Called at every phase boundary rather than on a timer, because a phase
+    /// boundary is the only moment the answer changes and a timer would be a
+    /// second mechanism to keep in step with the first.
+    fn announce_phase(
+        &self,
+        run_id: &str,
+        progress: &ReviewRunProgress,
+        attempts: &ReviewAttemptLedger,
+    ) {
+        if self.common.dry_run {
+            return;
+        }
+        let recorded = attempts.report_attempts();
+        if let Err(error) = reports_dir().and_then(|dir| {
+            crate::session_report::record_report_progress(
+                &dir,
+                run_id,
+                &crate::session_report::ReportProgress {
+                    phase: progress.phase_name(),
+                    disposition: progress.disposition().map(ReviewDisposition::as_str),
+                    attempts: &recorded,
+                },
+            )
+            .map(|_| ())
+        }) {
+            tracing::debug!("could not record the run's phase on its report: {error:#}");
+        }
+    }
+
     /// If this run's report is still `running`, finish it and publish the one
     /// `session.finished` nothing else is going to publish.
     ///
@@ -1037,6 +1130,7 @@ impl ReviewInvocation {
         started: Instant,
         error: Option<&anyhow::Error>,
         run_sessions: Option<&crate::review_session::ReviewRunSessions>,
+        attempts: &ReviewAttemptLedger,
     ) {
         if self.common.dry_run {
             return;
@@ -1065,13 +1159,24 @@ impl ReviewInvocation {
         if error.is_some() {
             finished = finished.with_run_steps(vec![RunStep::failed("review setup")]);
         }
-        if let Err(report_error) = finish_report_with_loop(
+        // The retry accounting survives this path too, which is the one that
+        // matters most for it: a run that died before reaching its own
+        // reporting step is a run whose caller has nothing but this report, and
+        // "it was retried three times and the budget is gone" is the single
+        // most useful thing such a report can carry.
+        let recorded = attempts.report_attempts();
+        if let Err(report_error) = crate::session_report::finish_report_with_progress(
             &dir,
             &finished,
             &std::collections::BTreeMap::new(),
             &review_artifact_coordinate_paths(run_dir),
             None,
             None,
+            &crate::session_report::ReportProgress {
+                phase: None,
+                disposition: None,
+                attempts: &recorded,
+            },
         ) {
             tracing::warn!(
                 "could not finish the report of a run that never reported: {report_error:#}"
@@ -1298,6 +1403,7 @@ impl ReviewInvocation {
         run: &ReviewerRun,
         repo_root: &Path,
         working_copy: WorkingCopyMode,
+        attempts: &ReviewAttemptLedger,
     ) -> anyhow::Result<()> {
         let args = build_launcher_args(&self.common, &run.prompt_file, repo_root, working_copy)?;
         println!("\n--- {} reviewer ---", run.reviewer);
@@ -1366,8 +1472,13 @@ impl ReviewInvocation {
             agent: self.common.agent,
             recording_env,
         });
-        let outcome = run_reviewer_schema_gate(&run.output_file, &mut driver).await?;
-        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+        let gate = run_reviewer_schema_gate_recording(
+            &run.output_file,
+            &mut driver,
+            Some((run.reviewer.as_str(), attempts)),
+        )
+        .await?;
+        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = gate.outcome {
             anyhow::bail!(
                 "{} reviewer exhausted nudge budget ({} retries) without producing a valid report: {last_error}",
                 run.reviewer,
@@ -1407,6 +1518,7 @@ impl ReviewInvocation {
         execution: ReviewExecution,
         loop_mode: LoopMode,
         run_sessions: Option<&crate::review_session::ReviewRunSessions>,
+        attempt_ledger: &ReviewAttemptLedger,
     ) -> anyhow::Result<()> {
         let mut plans = Vec::new();
         let build_result = self
@@ -1531,9 +1643,17 @@ impl ReviewInvocation {
         // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
         // with branches and worktrees nobody can find again.
         let review_start_head = read_workspace_head(repo_root);
+        // The run's phase ledger, declared and announced BEFORE the reviewers
+        // start. Announcing it only once the reviewer phase ended would leave
+        // the LONGEST phase of the run with no phase recorded — measured: a
+        // 27-second scripted run spent 13.5 seconds with its report saying
+        // `running` and naming nothing, which is the "is it stuck or is it
+        // working" question M7's fourth deliverable exists to answer.
+        let mut progress = ReviewRunProgress::new();
+        self.announce_phase(&run_id, &progress, attempt_ledger);
         // Carried into every reviewer runner so each child's row moves the
         // moment its own agent exits. See `ReviewerExitObserver`.
-        let exits = ReviewerExitObserver::new(run_sessions);
+        let exits = ReviewerExitObserver::new(run_sessions, Some(attempt_ledger));
         let run_result = async {
             if let Err(error) = setup_result {
                 return Err(error);
@@ -1607,8 +1727,19 @@ impl ReviewInvocation {
         // made before the failure are exactly the work a user wants after
         // diagnosing it, and an interrupted run tears its workspaces down
         // without forcing `--keep-workspaces`.
+        //
+        // The run's phase ledger starts here, with the one phase that has
+        // ended. Everything below is a *post-reviewer* phase, and the whole of
+        // M7's first deliverable is that none of them may be terminal by
+        // omission: a reader told "finished" while the coordinator merge is
+        // still resolving a conflict has been told something false for the
+        // length of the resolution.
+        progress.resolve_failed(ReviewPhase::Reviewers, run_result.is_err());
+        self.announce_phase(&run_id, &progress, attempt_ledger);
         let collection =
             collect_reviewer_branches(repo_root, &collection_targets_from_plans(&plans));
+        progress.resolve_failed(ReviewPhase::Collection, collection.failed());
+        self.announce_phase(&run_id, &progress, attempt_ledger);
         for failure in &collection.failures {
             // Printed as well as folded into the run's outcome: the path is the
             // only thing that makes the commits recoverable by hand, and it
@@ -1676,6 +1807,14 @@ impl ReviewInvocation {
         let merge_result = if review_interrupted {
             Ok(ReviewMergeOutcome::NothingToMerge)
         } else {
+            // The `merge` phase is already on the run's report: the announce
+            // after the collection phase resolved made `merge` the live one,
+            // which is deliberate rather than incidental. `--loop smart`
+            // resolves a conflict *inside* this call, and on the run that
+            // motivated this milestone that resolution was the longest thing
+            // the run did. A phase recorded only once the merge returned would
+            // say nothing for the whole of the window where saying something
+            // matters.
             merge_review_branches_from_plans(
                 repo_root,
                 run_dir,
@@ -1726,48 +1865,48 @@ impl ReviewInvocation {
         let merge_failed = merge_result.is_err()
             || matches!(&merge_result, Ok(ReviewMergeOutcome::Conflict { .. }));
         let post_completion_failed = post_completion_result.is_err();
+        progress.resolve_failed(ReviewPhase::Merge, merge_failed);
+        progress.resolve_failed(ReviewPhase::PostCompletion, post_completion_failed);
+        self.announce_phase(&run_id, &progress, attempt_ledger);
         let cleanup_keep_workspaces = self.common.keep_workspaces
             || collection.failed()
             || merge_failed
             || post_completion_failed;
 
-        // Assemble the run's report and publish its ONE `session.finished`,
-        // both **before** `cleanup_review_run_resources` tears the reviewer
-        // workspaces down. Ordering these after the teardown is the defect that
+        // Harvest each reviewer's verdict and its own words out of its
+        // workspace, **before** `cleanup_review_run_resources` tears those
+        // workspaces down. Ordering this after the teardown is the defect that
         // made a real session's reports appear missing: an isolated workspace is
         // ephemeral by construction, so anything still living inside one at that
         // point is gone.
         //
-        // One event for the run, never one per reviewer: a fan-out of six is one
-        // unit of work the caller asked for, and six lines would be precisely
-        // the spam the channel's high-bar rule forbids.
-        //
         // The run's outcome is the conjunction of its reviewers' verdicts and of
         // the steps the run itself owns. Rolling it up from verdicts alone is
         // what let a run that lost a reviewer's fix publish `succeeded`.
-        for verdict in review_worker_verdicts(&plans) {
+        // Read once: each verdict costs a status file and a report file off a
+        // workspace that is about to stop existing, and two reads could differ.
+        let verdicts = review_worker_verdicts(&plans);
+        let reviewer_tally = RunTally::of(&verdicts);
+        for verdict in verdicts {
             fan_out.child_finished(verdict.id, verdict.outcome, verdict.narrative);
         }
-        // Every child has a verdict, so the parent has a terminal state and may
-        // publish. `finished_run` answering `None` until then is the structural
-        // form of "the parent publishes nothing until every child is terminal";
-        // a fan-out with no children at all is not terminal either, which is why
-        // this has a fallback rather than an `expect`.
-        let finished_run = fan_out
-            .finished_run(review_started.elapsed())
-            .unwrap_or_else(|| {
-                FinishedRun::session(
-                    &run_id,
-                    "review",
-                    TerminalOutcome::Failed,
-                    review_started.elapsed(),
-                )
-            })
-            .with_run_steps(review_run_owned_steps(
-                collection.failed(),
-                merge_failed,
-                post_completion_failed,
-            ));
+
+        // The reviewer phase failing for a reason **no verdict carries** is the
+        // filed defect of this milestone, and it is what decides whether the
+        // reviewer phase earns a `RunStep` of its own. The run that reported
+        // `succeeded: 3 reviewers, 3 passed, 0 failed` while its last printed
+        // line was `Error: security-injection: failed to deliver
+        // schema-validation nudge …` is exactly this shape: every reviewer had
+        // a passing report on disk, so the roll-up from verdicts was honest and
+        // complete, and the error the process was about to exit with reached
+        // neither the stored report nor the published `session.finished`.
+        //
+        // `RunStep`'s own documentation is the rule being applied: it exists for
+        // "a fan-out [that] has parts that can fail with every worker reporting
+        // success". The reviewer phase is such a part — nudge delivery, the
+        // multiplexer, an interrupt — and it was the one part that had no step.
+        let unexplained_reviewer_failure =
+            run_result.is_err() && reviewer_tally.failed == 0 && reviewer_tally.cancelled == 0;
 
         // Children before parents, on the *state* axis: every child session is
         // terminal before the parent's single `session.finished` is published,
@@ -1813,24 +1952,44 @@ impl ReviewInvocation {
             }
             _ => None,
         };
-        match reports_dir().and_then(|dir| {
-            finish_report_with_loop(
-                &dir,
-                &finished_run,
-                &review_workspaces(&plans),
-                &review_artifact_coordinate_paths(run_dir),
-                Some(loop_mode.as_str()),
-                loop_resolution.as_deref(),
+        // The run's roll-up from its workers. Every child has a verdict by now,
+        // so the parent has a terminal state and may publish: `finished_run`
+        // answering `None` until then is the structural form of "the parent
+        // publishes nothing until every child is terminal", and a fan-out with
+        // no children at all is not terminal either, which is why this has a
+        // fallback rather than an `expect`.
+        let run_so_far = fan_out.finished_run(review_started.elapsed()).unwrap_or_else(|| {
+            FinishedRun::session(
+                &run_id,
+                "review",
+                TerminalOutcome::Failed,
+                review_started.elapsed(),
             )
-        }) {
-            Ok(report) => println!("\n{}\n{}", report.verdict(), report.next_action()),
-            Err(error) => tracing::warn!("could not assemble the run's session report: {error:#}"),
-        }
-        if let Some(channel) = progress_channel.as_ref() {
-            channel.publish_finished(&finished_run).await;
-        }
+        });
+        let workspaces = review_workspaces(&plans);
+        let artifact_paths = review_artifact_coordinate_paths(run_dir);
 
+        // ONE `finished` write per run, and it happens below, after the
+        // teardown has answered. This is the half of M7's first deliverable
+        // that changes behaviour rather than guarding it: a `finish_report_*`
+        // call used to sit HERE, with the archive and the teardown still to
+        // come and the run still able to fail on either — so
+        // `ah session report`, which `specs/Agent-Notification-Channel.md`
+        // § "The final report" makes the single advertised interface, answered
+        // "succeeded … next: nothing" for a run that was about to exit
+        // non-zero.
+        //
+        // Nothing is lost by moving it. The reason the write had to precede the
+        // teardown was each worker's narrative, and `review_worker_verdicts`
+        // above has already copied those out of the workspaces and into
+        // `run_so_far`; the write below reads memory, not disk. What the move
+        // buys is that a `finished` report cannot exist before the run's
+        // resource disposition does — which is why the finished report always
+        // carries one, and why a disposition-less finished report is the
+        // signature of this ordering having been undone.
         let archive_result = archive_review_reports(&plans);
+        progress.resolve_failed(ReviewPhase::Archive, archive_result.is_err());
+        self.announce_phase(&run_id, &progress, attempt_ledger);
         // The run's own teardown, and the only place entitled to assert
         // `Finished` rather than ask: the reviewer phase above has returned, so
         // this run is over — and `cleanup_review_run_resources` stops any
@@ -1864,6 +2023,20 @@ impl ReviewInvocation {
                 Err(format!("{child}'s workspace could not be released"))
             }
         });
+        // The last phase, and the one the filed issue is about. Three answers,
+        // not two: a run that let everything go, a run that was *asked* to keep
+        // its workspaces, and a run that could not release them. The third
+        // leaves the parent non-terminal and is now said in the report as well,
+        // which is the gap — `specs/Task-Resource-Management.md` § "Summary"
+        // promises anything unresolved is surfaced to a human, and a `stopping`
+        // row an operator would have to know to query is not that.
+        progress.dispose(if !reaping.all_released() {
+            ReviewDisposition::Held
+        } else if cleanup_keep_workspaces {
+            ReviewDisposition::Kept
+        } else {
+            ReviewDisposition::Released
+        });
         if let Some(sessions) = run_sessions {
             // NOW each child may carry its outcome, because now it is true of
             // its resources as well as of its agent. One write per child, from
@@ -1887,10 +2060,66 @@ impl ReviewInvocation {
             {
                 sessions.set_reviewer_state(&child, state).await;
             }
+        }
+
+        // NOW the run is finished: every phase has resolved, so it has an
+        // outcome to state. The three things a caller reads — this process's
+        // exit status, the published `session.finished` and the stored report —
+        // are all derived from `progress` from here on, which is what makes
+        // them agree. `with_run_steps` folds every failed phase onto the
+        // workers' roll-up, so a reviewer phase that errored with every verdict
+        // passing fails the run instead of publishing `succeeded`.
+        let finished_run = run_so_far
+            .clone()
+            .with_run_steps(progress.run_steps(unexplained_reviewer_failure));
+        let disposition = progress.disposition().map(ReviewDisposition::as_str);
+        let attempts = attempt_ledger.report_attempts();
+        match reports_dir().and_then(|dir| {
+            crate::session_report::finish_report_with_progress(
+                &dir,
+                &finished_run,
+                &workspaces,
+                &artifact_paths,
+                Some(loop_mode.as_str()),
+                loop_resolution.as_deref(),
+                &crate::session_report::ReportProgress {
+                    phase: None,
+                    disposition,
+                    attempts: &attempts,
+                },
+            )
+        }) {
+            Ok(report) => {
+                println!("\n{}", report.verdict());
+                if let Some(retries) = report.attempt_summary() {
+                    println!("{retries}");
+                }
+                println!("{}", report.next_action());
+            }
+            Err(error) => tracing::warn!("could not assemble the run's session report: {error:#}"),
+        }
+        // One event for the run, never one per reviewer: a fan-out of six is one
+        // unit of work the caller asked for, and six lines would be precisely
+        // the spam the channel's high-bar rule forbids. Published after the
+        // teardown, because `session.finished` is the announcement that the run
+        // is over and it was being sent while the run still had two phases to
+        // go.
+        if let Some(channel) = progress_channel.as_ref() {
+            channel.publish_finished(&finished_run).await;
+        }
+        if let Some(sessions) = run_sessions {
             // A child that failed to release leaves the parent NON-terminal
             // rather than orphaning it: the parent row is the only thing that
-            // names the closure a reconciler would have to reach.
-            sessions.finish_run(finished_run.outcome, reaping.all_released()).await;
+            // names the closure a reconciler would have to reach. And a run
+            // with a phase still pending leaves it non-terminal for the same
+            // class of reason — see `finish_run_with_phases`.
+            sessions
+                .finish_run_with_phases(
+                    finished_run.outcome,
+                    reaping.all_released(),
+                    &progress.pending_phases(),
+                )
+                .await;
         }
         if !reaping.all_released() {
             tracing::warn!(
@@ -5115,11 +5344,22 @@ fn launch_parallel_review_panes(
 #[derive(Clone, Copy, Default)]
 struct ReviewerExitObserver<'a> {
     sessions: Option<&'a crate::review_session::ReviewRunSessions>,
+    /// Where the schema gate's retries are recorded, so the run's report can
+    /// state them.
+    ///
+    /// Carried here rather than threaded separately for the reason the session
+    /// handle is: there are three reviewer runners and a fourth would otherwise
+    /// be able to silently skip the accounting, which is the failure M3 built
+    /// this observer to prevent for the exit transition.
+    attempts: Option<&'a ReviewAttemptLedger>,
 }
 
 impl<'a> ReviewerExitObserver<'a> {
-    fn new(sessions: Option<&'a crate::review_session::ReviewRunSessions>) -> Self {
-        Self { sessions }
+    fn new(
+        sessions: Option<&'a crate::review_session::ReviewRunSessions>,
+        attempts: Option<&'a ReviewAttemptLedger>,
+    ) -> Self {
+        Self { sessions, attempts }
     }
 
     /// One reviewer's agent has exited. Its work has ended; its resources have
@@ -5128,6 +5368,12 @@ impl<'a> ReviewerExitObserver<'a> {
         if let Some(sessions) = self.sessions {
             sessions.reviewer_work_ended(reviewer).await;
         }
+    }
+
+    /// The accounting argument [`run_reviewer_schema_gate_recording`] takes for
+    /// one child.
+    fn accounting_for<'b>(&self, reviewer: &'b str) -> Option<(&'b str, &'a ReviewAttemptLedger)> {
+        self.attempts.map(|ledger| (reviewer, ledger))
     }
 }
 
@@ -5194,8 +5440,14 @@ async fn wait_for_parallel_reviewers(
                 agent: plan.agent,
                 recording_env: plan.recording_env.clone(),
             });
-            let outcome = match run_reviewer_schema_gate(&plan.output_file, &mut driver).await {
-                Ok(outcome) => outcome,
+            let gate = match run_reviewer_schema_gate_recording(
+                &plan.output_file,
+                &mut driver,
+                exits.accounting_for(&plan.reviewer),
+            )
+            .await
+            {
+                Ok(gate) => gate,
                 Err(error) => {
                     failures.push(format!(
                         "{} reviewer gate driver failed: {error:#}",
@@ -5204,7 +5456,7 @@ async fn wait_for_parallel_reviewers(
                     continue;
                 }
             };
-            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = gate.outcome {
                 failures.push(format!(
                     "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
                     plan.reviewer,
@@ -5326,6 +5578,7 @@ enum ReviewerConsole {
 async fn run_one_reviewer_directly(
     plan: &ParallelReviewerRun,
     console: ReviewerConsole,
+    exits: ReviewerExitObserver<'_>,
 ) -> anyhow::Result<()> {
     println!("\n--- {} reviewer ---", plan.reviewer);
     println!("{}", format_command_for_display(&plan.args));
@@ -5411,8 +5664,13 @@ async fn run_one_reviewer_directly(
             agent: plan.agent,
             recording_env: plan.recording_env.clone(),
         });
-        let outcome = run_reviewer_schema_gate(&plan.output_file, &mut driver).await?;
-        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = outcome {
+        let gate = run_reviewer_schema_gate_recording(
+            &plan.output_file,
+            &mut driver,
+            exits.accounting_for(&plan.reviewer),
+        )
+        .await?;
+        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = gate.outcome {
             anyhow::bail!(
                 "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
                 plan.reviewer,
@@ -5535,7 +5793,7 @@ async fn run_prepared_reviewers_concurrently(
             running.push(async move {
                 (
                     plan.reviewer.clone(),
-                    run_one_reviewer_directly(plan, ReviewerConsole::LogFile).await,
+                    run_one_reviewer_directly(plan, ReviewerConsole::LogFile, exits).await,
                 )
             });
         }
@@ -5565,7 +5823,7 @@ async fn run_prepared_reviewers_directly(
     exits: ReviewerExitObserver<'_>,
 ) -> anyhow::Result<()> {
     for plan in plans {
-        let result = run_one_reviewer_directly(plan, ReviewerConsole::Inherit).await;
+        let result = run_one_reviewer_directly(plan, ReviewerConsole::Inherit, exits).await;
         // Before the `?`, so a reviewer that FAILED still reports that its
         // work ended. The error is what stops the loop; it is not a reason to
         // leave the row claiming to run, and this is the arm a sequential run
@@ -6391,24 +6649,472 @@ pub const REVIEW_STEP_POST_COMPLETION: &str = "post-completion";
 /// (`issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.md`).
 /// Succeeding steps are recorded as well as failing ones, so the stored report
 /// lists the whole set; only the ones that did not succeed reach the summary.
+///
+/// ## One derivation, reached two ways
+///
+/// This is now a **thin spelling** of [`ReviewRunProgress::run_steps`] rather
+/// than a second implementation of it. `ah review` builds the ledger as it
+/// goes, phase by phase, and the run's report is assembled from it; this
+/// function is the three-boolean spelling for a caller that has the three
+/// predicates and nothing else, and it fills the phases those predicates do not
+/// name with their successful values. Keeping it as its own `vec![..]` would be
+/// exactly the drift `specs/Auto-Daemonization.md` § "Implementation gap" item 3
+/// is about: two implementations of one thing, which do not disagree on the
+/// commit that adds the second one.
 #[must_use]
 pub fn review_run_owned_steps(
     collection_failed: bool,
     merge_failed: bool,
     post_completion_failed: bool,
 ) -> Vec<RunStep> {
-    vec![
-        review_run_step(REVIEW_STEP_COLLECTION, collection_failed),
-        review_run_step(REVIEW_STEP_MERGE, merge_failed),
-        review_run_step(REVIEW_STEP_POST_COMPLETION, post_completion_failed),
-    ]
+    let mut progress = ReviewRunProgress::new();
+    progress.resolve(ReviewPhase::Reviewers, ReviewPhaseState::Succeeded);
+    progress.resolve_failed(ReviewPhase::Collection, collection_failed);
+    progress.resolve_failed(ReviewPhase::Merge, merge_failed);
+    progress.resolve_failed(ReviewPhase::PostCompletion, post_completion_failed);
+    progress.resolve(ReviewPhase::Archive, ReviewPhaseState::Succeeded);
+    progress.dispose(ReviewDisposition::Released);
+    // `false`: a caller with three booleans has no way to say that the reviewer
+    // phase failed for a reason no verdict carries, which is the only condition
+    // under which that phase earns a step.
+    progress.run_steps(false)
 }
 
-fn review_run_step(name: &str, failed: bool) -> RunStep {
-    if failed {
-        RunStep::failed(name)
-    } else {
-        RunStep::succeeded(name)
+/// The reviewer phase: every reviewer launched, driven and adjudicated.
+pub const REVIEW_STEP_REVIEWERS: &str = "reviewers";
+/// Archiving each reviewer's report out of its workspace.
+pub const REVIEW_STEP_ARCHIVE: &str = "archive";
+/// The teardown: releasing every resource the run allocated.
+pub const REVIEW_STEP_DISPOSITION: &str = "disposition";
+
+// ---------------------------------------------------------------------------
+// A run's phases, and the record a caller reads them from
+// ---------------------------------------------------------------------------
+
+/// Every phase of a review run, in the order a run passes through them.
+///
+/// ## Why this exists as a set rather than as three booleans
+///
+/// It existed as three booleans ([`review_run_owned_steps`]), and the
+/// consequence was the defect
+/// `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M7 calls the
+/// *status inversion*: a supervising agent read its run as finished while
+/// `--loop smart` was resolving a reviewer conflict, and the report of
+/// "finished" was wrong by the length of the resolution. A phase that nobody
+/// wrote a boolean for was terminal **by omission** — the run's terminal state
+/// was derived from the phases someone remembered, and the ones they did not
+/// remember were silently treated as done.
+///
+/// A set fixes that structurally: a phase starts [`ReviewPhaseState::Pending`]
+/// and the run is not finished while any phase is pending, so adding a phase
+/// makes the run *less* finished rather than invisibly more.
+///
+/// The ordering of the variants is the run's own order, and
+/// [`ReviewRunProgress::live_phase`] reports the first pending one, which is
+/// what a reader is told while the run is going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReviewPhase {
+    /// Launching, driving and adjudicating every reviewer.
+    Reviewers,
+    /// Bringing each reviewer's commits into the caller's repository.
+    Collection,
+    /// The coordinator merge onto `ah-review/<run-id>` — including, on a
+    /// `--loop smart` run, the agent resolution of a conflict between
+    /// reviewers. This is the phase the measured inversion happened in.
+    Merge,
+    /// `--merge-policy` / `--push-policy` work after the merge.
+    PostCompletion,
+    /// Copying each reviewer's report out of its workspace before the
+    /// workspace stops existing.
+    Archive,
+    /// Releasing every resource the run allocated.
+    Disposition,
+}
+
+impl ReviewPhase {
+    /// How many phases there are. The ledger is an array of this length indexed
+    /// by [`Self::index`], so a variant added without extending [`Self::all`]
+    /// stops compiling.
+    pub const COUNT: usize = 6;
+
+    /// Every phase, in run order.
+    #[must_use]
+    pub const fn all() -> [Self; Self::COUNT] {
+        [
+            Self::Reviewers,
+            Self::Collection,
+            Self::Merge,
+            Self::PostCompletion,
+            Self::Archive,
+            Self::Disposition,
+        ]
+    }
+
+    /// The phase's substrate-chosen name, which is what the report, the
+    /// `session.finished` summary and `ah session show` all print.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reviewers => REVIEW_STEP_REVIEWERS,
+            Self::Collection => REVIEW_STEP_COLLECTION,
+            Self::Merge => REVIEW_STEP_MERGE,
+            Self::PostCompletion => REVIEW_STEP_POST_COMPLETION,
+            Self::Archive => REVIEW_STEP_ARCHIVE,
+            Self::Disposition => REVIEW_STEP_DISPOSITION,
+        }
+    }
+
+    /// What a reader is told while this phase is the live one.
+    ///
+    /// Phrased from the reader's position rather than the implementation's:
+    /// "reviewers done, resolving conflicts" is the sentence M7's deliverable
+    /// asks to be distinguishable from "finished", and a reader who is told
+    /// only `merge` has to know what a coordinator merge is to get there.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Reviewers => "reviewers working",
+            Self::Collection => "reviewers done, collecting their commits",
+            Self::Merge => "reviewers done, resolving conflicts",
+            Self::PostCompletion => "merged, applying the completion policy",
+            Self::Archive => "archiving the reviewers' reports",
+            Self::Disposition => "releasing the run's resources",
+        }
+    }
+
+    /// This phase's slot in the ledger.
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Reviewers => 0,
+            Self::Collection => 1,
+            Self::Merge => 2,
+            Self::PostCompletion => 3,
+            Self::Archive => 4,
+            Self::Disposition => 5,
+        }
+    }
+}
+
+/// The reader-facing prose for a phase named by its string, for
+/// [`crate::session_report`], which renders a phase it did not choose.
+///
+/// `None` for a phase this vocabulary does not know, so a report written by
+/// some other unit renders its own phase name rather than being mislabelled.
+#[must_use]
+pub fn review_phase_description(phase: &str) -> Option<&'static str> {
+    ReviewPhase::all()
+        .into_iter()
+        .find(|known| known.as_str() == phase)
+        .map(ReviewPhase::description)
+}
+
+/// How one phase ended, or that it has not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReviewPhaseState {
+    /// Not reached yet, or still going. The run is **not** finished.
+    #[default]
+    Pending,
+    /// Did what it was asked.
+    Succeeded,
+    /// Ended without doing it. The run failed, whatever its workers said.
+    Failed,
+}
+
+/// What became of the resources a run allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDisposition {
+    /// Everything went back.
+    Released,
+    /// Kept on purpose (`--keep-workspaces`), so they were promoted to
+    /// persistent resource intents and are no longer this run's to reclaim.
+    /// The parent is not orphaning them.
+    Kept,
+    /// Not released, and nobody asked for that. The parent session stays
+    /// **non-terminal**, because its row is the only thing that names the
+    /// closure a reconciler would have to reach.
+    Held,
+}
+
+impl ReviewDisposition {
+    /// The word the report carries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Released => "released",
+            Self::Kept => "kept",
+            Self::Held => "held",
+        }
+    }
+}
+
+/// One validation turn the run spent on one child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewNudgeAttempt {
+    /// Which child the attempts targeted.
+    pub child: String,
+    /// Reads-and-validates, including the first one.
+    pub attempts: usize,
+    /// Nudges delivered: `attempts - 1`.
+    pub nudges_sent: usize,
+    /// The budget they were spent against.
+    pub budget: usize,
+}
+
+impl ReviewNudgeAttempt {
+    /// What is left of the budget. Saturating, because a budget that was
+    /// somehow overspent must report `0` rather than panic in a report writer.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.budget.saturating_sub(self.nudges_sent)
+    }
+
+    /// The projection both `ah session report` and `ah session show` read.
+    #[must_use]
+    pub fn to_report(&self) -> crate::session_report::ReportAttempts {
+        crate::session_report::ReportAttempts {
+            child: self.child.clone(),
+            attempts: self.attempts,
+            nudges_sent: self.nudges_sent,
+            budget: self.budget,
+            remaining: self.remaining(),
+        }
+    }
+}
+
+/// Where the reviewer runners record what the schema gate cost, so the run's
+/// report can state it.
+///
+/// ## Why a shared ledger rather than a return value
+///
+/// The gate runs in three different runners — sequential, concurrent and
+/// multiplexer panes — two of which are free functions that return
+/// `anyhow::Result<()>` and whose error is the *only* thing the run sees today.
+/// Threading a count back out of each would mean three different return types
+/// and three call sites deciding how to merge them. A ledger passed down beside
+/// [`ReviewerExitObserver`] (and carried *by* it) means one place records and
+/// one place reads, which is the same argument M1 made for one parentage path.
+///
+/// Interior mutability because the observer is `Copy` and handed to each runner
+/// by value.
+#[derive(Default)]
+pub struct ReviewAttemptLedger {
+    attempts: std::sync::Mutex<Vec<ReviewNudgeAttempt>>,
+}
+
+impl ReviewAttemptLedger {
+    /// Record what one child's schema gate cost.
+    ///
+    /// Replaces an earlier entry for the same child rather than appending, so a
+    /// re-entered chunk reports what the gate last spent rather than a sum of
+    /// two runs that never both happened.
+    pub fn record(&self, child: &str, attempts: usize, nudges_sent: usize, budget: usize) {
+        let Ok(mut known) = self.attempts.lock() else {
+            return;
+        };
+        let entry = ReviewNudgeAttempt {
+            child: child.to_string(),
+            attempts,
+            nudges_sent,
+            budget,
+        };
+        match known.iter_mut().find(|existing| existing.child == child) {
+            Some(existing) => *existing = entry,
+            None => known.push(entry),
+        }
+    }
+
+    /// Everything recorded so far, in the order the children were gated.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<ReviewNudgeAttempt> {
+        self.attempts.lock().map(|known| known.clone()).unwrap_or_default()
+    }
+
+    /// The report projection of [`Self::snapshot`].
+    #[must_use]
+    pub fn report_attempts(&self) -> Vec<crate::session_report::ReportAttempts> {
+        self.snapshot().iter().map(ReviewNudgeAttempt::to_report).collect()
+    }
+}
+
+/// What a review run has resolved about itself: one state per
+/// [`ReviewPhase`], plus the disposition of its resources.
+///
+/// ## The one derivation of "is this run finished"
+///
+/// [`Self::is_complete`] and [`Self::outcome`] are the only answers, and both
+/// read the whole phase set. The run's session may not reach a terminal state
+/// while [`Self::is_complete`] is false — enforced in
+/// [`crate::review_session::ReviewRunSessions::finish_run_with_phases`], which
+/// is the one method that writes the parent's status, for the same reason the
+/// children ordering is enforced there rather than asked of each caller.
+#[derive(Debug, Clone)]
+pub struct ReviewRunProgress {
+    states: [ReviewPhaseState; ReviewPhase::COUNT],
+    disposition: Option<ReviewDisposition>,
+}
+
+impl Default for ReviewRunProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReviewRunProgress {
+    /// A run that has resolved nothing: every phase pending.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            states: [ReviewPhaseState::Pending; ReviewPhase::COUNT],
+            disposition: None,
+        }
+    }
+
+    /// One phase's state.
+    #[must_use]
+    pub fn state(&self, phase: ReviewPhase) -> ReviewPhaseState {
+        self.states[phase.index()]
+    }
+
+    /// Record how a phase ended.
+    pub fn resolve(&mut self, phase: ReviewPhase, state: ReviewPhaseState) {
+        self.states[phase.index()] = state;
+    }
+
+    /// Record a phase as succeeded or failed from the predicate the run already
+    /// has.
+    pub fn resolve_failed(&mut self, phase: ReviewPhase, failed: bool) {
+        self.resolve(
+            phase,
+            if failed {
+                ReviewPhaseState::Failed
+            } else {
+                ReviewPhaseState::Succeeded
+            },
+        );
+    }
+
+    /// What became of the run's resources, once the teardown has answered.
+    pub fn dispose(&mut self, disposition: ReviewDisposition) {
+        self.disposition = Some(disposition);
+        // A teardown that could not release what it allocated is a phase that
+        // failed, and the exit status already says so; `Held` is recorded
+        // beside it rather than instead of it, so the report can state the
+        // resource fact without the verdict having to carry it.
+        self.resolve(
+            ReviewPhase::Disposition,
+            match disposition {
+                ReviewDisposition::Released | ReviewDisposition::Kept => {
+                    ReviewPhaseState::Succeeded
+                }
+                ReviewDisposition::Held => ReviewPhaseState::Failed,
+            },
+        );
+    }
+
+    /// The disposition, or `None` while the teardown has not answered.
+    #[must_use]
+    pub fn disposition(&self) -> Option<ReviewDisposition> {
+        self.disposition
+    }
+
+    /// The first phase that has not resolved, which is the one a reader is told
+    /// about while the run is going. `None` once every phase has.
+    #[must_use]
+    pub fn live_phase(&self) -> Option<ReviewPhase> {
+        ReviewPhase::all()
+            .into_iter()
+            .find(|phase| self.state(*phase) == ReviewPhaseState::Pending)
+    }
+
+    /// Every phase that has not resolved, for the refusal message when a run
+    /// tries to go terminal too early.
+    #[must_use]
+    pub fn pending_phases(&self) -> Vec<&'static str> {
+        ReviewPhase::all()
+            .into_iter()
+            .filter(|phase| self.state(*phase) == ReviewPhaseState::Pending)
+            .map(ReviewPhase::as_str)
+            .collect()
+    }
+
+    /// Whether every phase has resolved. A run that is not complete is not
+    /// finished, however its reviewers ended.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.live_phase().is_none()
+    }
+
+    /// The run's own outcome, from the whole phase set.
+    ///
+    /// A pending phase answers `None` rather than a verdict, because the
+    /// question "how did this end" has no answer yet — returning `Succeeded`
+    /// for a run that has not finished is precisely the inversion.
+    #[must_use]
+    pub fn outcome(&self) -> Option<TerminalOutcome> {
+        if !self.is_complete() {
+            return None;
+        }
+        Some(
+            if ReviewPhase::all()
+                .into_iter()
+                .any(|phase| self.state(phase) == ReviewPhaseState::Failed)
+            {
+                TerminalOutcome::Failed
+            } else {
+                TerminalOutcome::Succeeded
+            },
+        )
+    }
+
+    /// The run-owned steps for
+    /// [`FinishedRun::with_run_steps`](ah_notification_routing::FinishedRun::with_run_steps).
+    ///
+    /// The reviewer phase is emitted **only when its failure is not already in
+    /// the workers' verdicts**, which `unexplained_reviewer_failure` decides.
+    /// A reviewer that failed is already counted in
+    /// `"3 reviewers, 2 passed, 1 failed"`, and naming the phase again would
+    /// tell the reader nothing; a reviewer *phase* that failed with every
+    /// verdict passing is the filed defect — a run that errored and published
+    /// `succeeded` — and is exactly what [`RunStep`] exists for.
+    ///
+    /// A phase still pending contributes **no** step: see the arm below.
+    #[must_use]
+    pub fn run_steps(&self, unexplained_reviewer_failure: bool) -> Vec<RunStep> {
+        ReviewPhase::all()
+            .into_iter()
+            .filter_map(|phase| {
+                let state = self.state(phase);
+                // The reviewer phase is the workers' own column of the
+                // summary. It earns a step of its own only when it resolved in
+                // a way no verdict explains, or when it has not resolved at
+                // all.
+                if phase == ReviewPhase::Reviewers
+                    && state != ReviewPhaseState::Pending
+                    && !unexplained_reviewer_failure
+                {
+                    return None;
+                }
+                match state {
+                    ReviewPhaseState::Succeeded => Some(RunStep::succeeded(phase.as_str())),
+                    ReviewPhaseState::Failed => Some(RunStep::failed(phase.as_str())),
+                    // A phase that has not resolved is not a step that failed;
+                    // it is a step with nothing to say yet, and `cancelled`
+                    // would claim it was abandoned. What carries the
+                    // non-terminality is [`Self::is_complete`] and
+                    // [`Self::outcome`] answering `None`, which is the gate the
+                    // parent's status is written behind.
+                    ReviewPhaseState::Pending => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The progress a report carries, for
+    /// [`crate::session_report::ReportProgress`].
+    #[must_use]
+    pub fn phase_name(&self) -> Option<&'static str> {
+        self.live_phase().map(ReviewPhase::as_str)
     }
 }
 
@@ -10677,6 +11383,30 @@ pub(crate) trait ReviewerGateDriver: Send {
     async fn nudge_and_await_next_turn(&mut self, prompt: &str) -> anyhow::Result<()>;
 }
 
+/// What one reviewer's schema gate did, and what it cost.
+///
+/// The cost is returned rather than logged because M7's third deliverable is
+/// that attempt counts are first-class in `ah session report` and `show`: a run
+/// that took 2h21m and made four attempts against `REVIEWER_NUDGE_BUDGET` told
+/// its caller neither number, so a slow reviewer and a retried one were the
+/// same observation. A count that lives only in a `println!` leaves the two
+/// surfaces nothing to agree on.
+#[derive(Debug, PartialEq)]
+pub(crate) struct ReviewerGateRun {
+    /// Whether a valid report was ever produced.
+    pub(crate) outcome: ReviewerGateOutcome,
+    /// Reads-and-validates, including the first one. `1` is a reviewer that got
+    /// it right first time; `1 + REVIEWER_NUDGE_BUDGET` is one that exhausted
+    /// the budget.
+    pub(crate) attempts: usize,
+    /// Nudges actually delivered, which is `attempts - 1`.
+    pub(crate) nudges_sent: usize,
+    /// The budget they were spent against, carried with them so a reader is
+    /// told how close the run came rather than being expected to know the
+    /// constant.
+    pub(crate) budget: usize,
+}
+
 /// Drive the gate-then-nudge retry loop for a single reviewer.
 ///
 /// This is the function that replaces the historical `bail!`-on-first-failure
@@ -10687,12 +11417,49 @@ pub(crate) trait ReviewerGateDriver: Send {
 pub(crate) async fn run_reviewer_schema_gate(
     output_file: &Path,
     driver: &mut dyn ReviewerGateDriver,
-) -> anyhow::Result<ReviewerGateOutcome> {
+) -> anyhow::Result<ReviewerGateRun> {
+    run_reviewer_schema_gate_recording(output_file, driver, None).await
+}
+
+/// [`run_reviewer_schema_gate`], writing what it spends into `accounting` as it
+/// spends it.
+///
+/// ## Why it records as it goes rather than returning the total
+///
+/// Because the run that motivated the count never reached a return. The filed
+/// defect's reviewer failed on nudge **delivery** — "failed to deliver
+/// schema-validation nudge to reviewer session (attempt 1)" — which propagates
+/// out of here with `?`, so a count carried only in the success value would be
+/// zero for exactly the run whose retries a caller most needs to see. The
+/// ledger is written before each nudge is awaited and again after each
+/// validation, so whatever the gate did survives however it ended.
+///
+/// `accounting` is the child's name and the run's ledger. `None` for the unit
+/// tests, which assert the arithmetic rather than the wiring.
+pub(crate) async fn run_reviewer_schema_gate_recording(
+    output_file: &Path,
+    driver: &mut dyn ReviewerGateDriver,
+    accounting: Option<(&str, &ReviewAttemptLedger)>,
+) -> anyhow::Result<ReviewerGateRun> {
     let mut last_error = String::new();
+    let mut nudges_sent = 0usize;
+    let record = |attempts: usize, nudges_sent: usize| {
+        if let Some((child, ledger)) = accounting {
+            ledger.record(child, attempts, nudges_sent, REVIEWER_NUDGE_BUDGET);
+        }
+    };
     // Initial check + REVIEWER_NUDGE_BUDGET retries = 1 + 3 = 4 attempts max.
     for attempt in 0..=REVIEWER_NUDGE_BUDGET {
+        record(attempt + 1, nudges_sent);
         match driver.read_and_validate().await {
-            Ok(_report) => return Ok(ReviewerGateOutcome::Pass),
+            Ok(_report) => {
+                return Ok(ReviewerGateRun {
+                    outcome: ReviewerGateOutcome::Pass,
+                    attempts: attempt + 1,
+                    nudges_sent,
+                    budget: REVIEWER_NUDGE_BUDGET,
+                });
+            }
             Err(err) => {
                 last_error = err;
                 if attempt == REVIEWER_NUDGE_BUDGET {
@@ -10700,6 +11467,10 @@ pub(crate) async fn run_reviewer_schema_gate(
                     break;
                 }
                 let nudge = format_reviewer_nudge(output_file, &last_error);
+                // Counted before the delivery is awaited, because a nudge that
+                // was attempted and failed to arrive is still budget spent.
+                nudges_sent += 1;
+                record(attempt + 1, nudges_sent);
                 driver
                     .nudge_and_await_next_turn(&nudge)
                     .await
@@ -10712,7 +11483,13 @@ pub(crate) async fn run_reviewer_schema_gate(
             }
         }
     }
-    Ok(ReviewerGateOutcome::InfrastructureFailure { last_error })
+    record(REVIEWER_NUDGE_BUDGET + 1, nudges_sent);
+    Ok(ReviewerGateRun {
+        outcome: ReviewerGateOutcome::InfrastructureFailure { last_error },
+        attempts: REVIEWER_NUDGE_BUDGET + 1,
+        nudges_sent,
+        budget: REVIEWER_NUDGE_BUDGET,
+    })
 }
 
 /// Production `ReviewerGateDriver` that relaunches `ah <agent>` with the
@@ -16798,12 +17575,19 @@ mod tests {
     #[tokio::test]
     async fn reviewer_gate_passes_immediately_when_first_output_is_valid() {
         let mut driver = ScriptedReviewerGateDriver::new(vec![Ok(passing_report())]);
-        let outcome =
-            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-                .await
-                .expect("gate must not error on a passing first read");
+        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+            .await
+            .expect("gate must not error on a passing first read");
 
-        assert_eq!(outcome, ReviewerGateOutcome::Pass);
+        assert_eq!(gate.outcome, ReviewerGateOutcome::Pass);
+        // The accounting M7 reports, from the same run: one read, no nudge, the
+        // whole budget intact. `1` rather than `0` because the first read is an
+        // attempt — a reviewer that got it right first time still cost the run
+        // one validation, and a count that started at zero would make
+        // "attempts" and "nudges" the same number under a different name.
+        assert_eq!(gate.attempts, 1, "one read, and it passed");
+        assert_eq!(gate.nudges_sent, 0, "a passing first read spends nothing");
+        assert_eq!(gate.budget, REVIEWER_NUDGE_BUDGET);
         assert!(
             driver.nudges_sent.is_empty(),
             "passing first output must not trigger any nudge; sent {:?}",
@@ -16821,12 +17605,19 @@ mod tests {
             Err("trailing garbage after JSON object".to_string()),
             Ok(passing_report()),
         ]);
-        let outcome =
-            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-                .await
-                .expect("gate should report Pass once a valid report appears");
+        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+            .await
+            .expect("gate should report Pass once a valid report appears");
 
-        assert_eq!(outcome, ReviewerGateOutcome::Pass);
+        assert_eq!(gate.outcome, ReviewerGateOutcome::Pass);
+        // The run the filed issue measured: four attempts against a budget of
+        // three, which it reported nowhere.
+        assert_eq!(
+            gate.attempts,
+            REVIEWER_NUDGE_BUDGET + 1,
+            "three failed turns plus the one that passed is four attempts"
+        );
+        assert_eq!(gate.nudges_sent, REVIEWER_NUDGE_BUDGET);
         assert_eq!(
             driver.nudges_sent.len(),
             REVIEWER_NUDGE_BUDGET,
@@ -16858,12 +17649,19 @@ mod tests {
             Err("missing 'verdict' field".to_string()),
             Err("missing 'verdict' field".to_string()),
         ]);
-        let outcome =
-            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-                .await
-                .expect("gate must surface an InfrastructureFailure value, not bail");
+        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+            .await
+            .expect("gate must surface an InfrastructureFailure value, not bail");
 
-        match outcome {
+        assert_eq!(gate.attempts, REVIEWER_NUDGE_BUDGET + 1);
+        assert_eq!(gate.nudges_sent, REVIEWER_NUDGE_BUDGET);
+        assert_eq!(
+            gate.budget.saturating_sub(gate.nudges_sent),
+            0,
+            "a reviewer that exhausted the budget reports nothing left of it, which is the \
+             fact M7 exists to surface"
+        );
+        match gate.outcome {
             ReviewerGateOutcome::InfrastructureFailure { last_error } => {
                 assert!(
                     last_error.contains("missing 'verdict' field"),
@@ -18014,12 +18812,13 @@ mod tests {
         );
         let mut driver =
             ScriptedReviewerGateDriver::new(vec![Err(halluc_err.clone()), Ok(passing_report())]);
-        let outcome =
-            run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-                .await
-                .expect("gate must pass once the relaunched reviewer corrects the hallucination");
+        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
+            .await
+            .expect("gate must pass once the relaunched reviewer corrects the hallucination");
 
-        assert_eq!(outcome, ReviewerGateOutcome::Pass);
+        assert_eq!(gate.outcome, ReviewerGateOutcome::Pass);
+        assert_eq!(gate.attempts, 2);
+        assert_eq!(gate.nudges_sent, 1);
         assert_eq!(
             driver.nudges_sent.len(),
             1,
@@ -19847,6 +20646,589 @@ mod tests {
                 ]
             }),
             "remote review report collection flag missing: {command_args:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // M7: a run tells the truth about its own outcome, including its retries
+    // -----------------------------------------------------------------------
+
+    /// The outcome derivation reads the **whole phase set**, so a phase that has
+    /// not resolved makes the run non-terminal and a phase that errored makes it
+    /// failed — whichever phase it is.
+    ///
+    /// ## What this is defending against, and why it is asserted over the set
+    ///
+    /// The measured defect
+    /// (`milestones/2026-10-01-agentic-ux-improvements.milestones.org` M7,
+    /// "Status inversion") is that a supervising agent read its run as finished
+    /// while `--loop smart` was resolving a reviewer conflict, so "the report of
+    /// 'finished' was wrong by the length of the resolution". The shape of that
+    /// bug is a phase being **terminal by omission**: the run's state was
+    /// derived from the parts someone had written a boolean for
+    /// (`review_run_owned_steps`'s three), and the parts nobody had written one
+    /// for were silently treated as done.
+    ///
+    /// So this asserts over `ReviewPhase::all()` rather than naming the
+    /// conflict resolution: the property is "no phase is terminal by omission",
+    /// and a cell that checked only the merge would pass for a seventh phase
+    /// added next year. The exhaustive `match` below is the other half — a
+    /// variant added to the enum without being added to `all()` stops this test
+    /// compiling.
+    ///
+    /// @tag review
+    /// @tag ah-cli
+    /// @tag unit
+    #[test]
+    fn test_the_run_outcome_is_derived_from_every_phase_not_the_reviewer_phase() {
+        // The phase set is complete and its indices are its positions, which is
+        // what makes the ledger's array and `all()` the same vocabulary.
+        assert_eq!(ReviewPhase::all().len(), ReviewPhase::COUNT);
+        for (position, phase) in ReviewPhase::all().into_iter().enumerate() {
+            assert_eq!(
+                phase.index(),
+                position,
+                "{phase:?} must index its own slot, or the ledger reads another phase's state"
+            );
+            // Exhaustive on purpose: adding a variant without adding it to
+            // `all()` fails to compile here rather than silently reducing the
+            // set this test covers.
+            match phase {
+                ReviewPhase::Reviewers
+                | ReviewPhase::Collection
+                | ReviewPhase::Merge
+                | ReviewPhase::PostCompletion
+                | ReviewPhase::Archive
+                | ReviewPhase::Disposition => {}
+            }
+            assert!(
+                !phase.description().is_empty(),
+                "{phase:?} must have something to tell a reader while it is live"
+            );
+        }
+
+        // A run that has resolved nothing is not finished and has no outcome.
+        // `None` rather than `Succeeded`: "how did this end" has no answer yet,
+        // and answering it with a verdict is the inversion in one function.
+        let fresh = ReviewRunProgress::new();
+        assert!(
+            !fresh.is_complete(),
+            "a run that has done nothing is not finished"
+        );
+        assert_eq!(fresh.outcome(), None);
+        assert_eq!(fresh.live_phase(), Some(ReviewPhase::Reviewers));
+        assert_eq!(fresh.pending_phases().len(), ReviewPhase::COUNT);
+
+        // ONE pending phase, in turn, over the whole set: the run is still not
+        // finished, and it is that phase a reader is told about. This is the
+        // cell that fails if a phase is terminal by omission.
+        for pending in ReviewPhase::all() {
+            let mut progress = ReviewRunProgress::new();
+            for phase in ReviewPhase::all() {
+                if phase != pending {
+                    progress.resolve(phase, ReviewPhaseState::Succeeded);
+                }
+            }
+            assert!(
+                !progress.is_complete(),
+                "{pending:?} is pending, so the run is not finished — which is what makes \
+                 'reviewers done, resolving conflicts' different from 'finished'"
+            );
+            assert_eq!(
+                progress.outcome(),
+                None,
+                "{pending:?} is pending, so the run has no outcome to publish"
+            );
+            assert_eq!(
+                progress.live_phase(),
+                Some(pending),
+                "the phase a reader is told about is the one that has not resolved"
+            );
+            assert_eq!(progress.pending_phases(), vec![pending.as_str()]);
+        }
+
+        // ONE failed phase, in turn, over the whole set: the run IS finished
+        // and it FAILED. An erroring phase fails the run whichever phase it is,
+        // which is the half of the filed defect where a run errored and
+        // published `succeeded`.
+        for failing in ReviewPhase::all() {
+            let mut progress = ReviewRunProgress::new();
+            for phase in ReviewPhase::all() {
+                progress.resolve(
+                    phase,
+                    if phase == failing {
+                        ReviewPhaseState::Failed
+                    } else {
+                        ReviewPhaseState::Succeeded
+                    },
+                );
+            }
+            assert!(
+                progress.is_complete(),
+                "every phase resolved, so the run is finished"
+            );
+            assert_eq!(
+                progress.outcome(),
+                Some(TerminalOutcome::Failed),
+                "{failing:?} failed, so the run failed"
+            );
+        }
+
+        // And the premise of the two loops above: with every phase succeeded
+        // the run is finished and succeeded, so neither loop's conclusion is
+        // something that holds vacuously.
+        let mut every_phase_succeeded = ReviewRunProgress::new();
+        for phase in ReviewPhase::all() {
+            every_phase_succeeded.resolve(phase, ReviewPhaseState::Succeeded);
+        }
+        assert!(every_phase_succeeded.is_complete());
+        assert_eq!(
+            every_phase_succeeded.outcome(),
+            Some(TerminalOutcome::Succeeded)
+        );
+        assert_eq!(every_phase_succeeded.live_phase(), None);
+
+        // The reviewer phase is the one phase whose failure the workers'
+        // verdicts may already carry, and the steps it contributes say so.
+        // Without `unexplained`, a reviewer that failed is reported once (in
+        // the tally) rather than twice; with it, the phase earns a step, which
+        // is the clause that makes the filed defect's run read `failed`.
+        let mut reviewers_failed = ReviewRunProgress::new();
+        for phase in ReviewPhase::all() {
+            reviewers_failed.resolve(
+                phase,
+                if phase == ReviewPhase::Reviewers {
+                    ReviewPhaseState::Failed
+                } else {
+                    ReviewPhaseState::Succeeded
+                },
+            );
+        }
+        let explained = reviewers_failed.run_steps(false);
+        assert!(
+            !explained.iter().any(|step| step.name == REVIEW_STEP_REVIEWERS),
+            "a reviewer failure the tally already states earns no second line: {explained:?}"
+        );
+        let unexplained = reviewers_failed.run_steps(true);
+        let reviewer_step = unexplained
+            .iter()
+            .find(|step| step.name == REVIEW_STEP_REVIEWERS)
+            .expect("a reviewer phase that failed with every verdict passing is a run step");
+        assert_eq!(reviewer_step.outcome, TerminalOutcome::Failed);
+        // Folded onto a roll-up in which every worker passed, the step is what
+        // turns the published outcome from `succeeded` into `failed` — the
+        // filed defect, in the one function that decides it.
+        let published = FinishedRun::fan_out(
+            "m7-run",
+            "review",
+            "reviewers",
+            vec![
+                WorkerVerdict::new("security", TerminalOutcome::Succeeded),
+                WorkerVerdict::new("idioms", TerminalOutcome::Succeeded),
+            ],
+            Duration::from_secs(8460),
+        );
+        assert_eq!(
+            published.outcome,
+            TerminalOutcome::Succeeded,
+            "the premise: rolled up from verdicts alone, this run reads succeeded"
+        );
+        assert_eq!(
+            published.clone().with_run_steps(unexplained.clone()).outcome,
+            TerminalOutcome::Failed,
+            "and with the reviewer phase folded in it reads failed, which is what the exit \
+             status already said"
+        );
+        assert_eq!(
+            published.with_run_steps(explained).outcome,
+            TerminalOutcome::Succeeded,
+            "while a reviewer failure the verdicts explain does not fail a run whose \
+             verdicts all passed — there is no such run, and inventing one would make \
+             every ordinary failure report a phantom phase"
+        );
+
+        // A pending phase contributes NO step, rather than a cancelled one: it
+        // did not happen *yet*, and `cancelled` would claim it was abandoned.
+        // The non-terminality is carried by `outcome()` answering `None`.
+        let mut mid_run = ReviewRunProgress::new();
+        mid_run.resolve(ReviewPhase::Reviewers, ReviewPhaseState::Succeeded);
+        mid_run.resolve(ReviewPhase::Collection, ReviewPhaseState::Succeeded);
+        let mid_steps = mid_run.run_steps(false);
+        assert_eq!(
+            mid_steps.iter().map(|step| step.name.as_str()).collect::<Vec<_>>(),
+            vec![REVIEW_STEP_COLLECTION],
+            "only the phases that resolved, and not the reviewer phase the tally covers: \
+             {mid_steps:?}"
+        );
+
+        // The disposition is the last phase, and its three answers are three
+        // different facts. Only one of them fails the run, and it is the one
+        // the exit status already fails on.
+        for (disposition, expected) in [
+            (ReviewDisposition::Released, TerminalOutcome::Succeeded),
+            (ReviewDisposition::Kept, TerminalOutcome::Succeeded),
+            (ReviewDisposition::Held, TerminalOutcome::Failed),
+        ] {
+            let mut progress = ReviewRunProgress::new();
+            for phase in ReviewPhase::all() {
+                progress.resolve(phase, ReviewPhaseState::Succeeded);
+            }
+            assert_eq!(
+                progress.disposition(),
+                None,
+                "the premise: nothing disposed yet"
+            );
+            progress.dispose(disposition);
+            assert_eq!(progress.disposition(), Some(disposition));
+            assert!(progress.is_complete());
+            assert_eq!(
+                progress.outcome(),
+                Some(expected),
+                "{disposition:?} must read as {expected:?}: a review that succeeded while its \
+                 workspaces were kept on purpose did succeed, and one that could not release \
+                 them exits non-zero, so the published outcome has to agree with that"
+            );
+        }
+    }
+
+    /// A nudge that was **attempted and did not arrive** is still budget spent,
+    /// and the multiplexer-pane runner records it like the others.
+    ///
+    /// ## Why this is the shape the filed defect had
+    ///
+    /// The run in
+    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`
+    /// did not fail its validation four times. It failed to *deliver* its first
+    /// nudge:
+    ///
+    /// ```text
+    /// Error: security-injection: failed to deliver schema-validation nudge to reviewer
+    /// session (attempt 1): security-injection reviewer cancelled through review session
+    /// status stopped
+    /// ```
+    ///
+    /// That error propagates out of the gate with `?`, so a count carried only
+    /// in the gate's success value would have been **zero** for exactly the run
+    /// whose retries the caller most needed to see. The ledger is therefore
+    /// written before each nudge is awaited, and this pins that: the waiter
+    /// below reaches a reviewer whose report does not parse, the relaunch
+    /// cannot be delivered in this harness, and the ledger still says one
+    /// attempt was made and one nudge was spent.
+    ///
+    /// It is also the only layer at which `wait_for_parallel_reviewers`'s own
+    /// accounting call site is reachable. That runner is chosen by
+    /// `review_uses_multiplexer(std::io::stdout().is_terminal())`, and a test's
+    /// stdout is never a terminal, so no end-to-end cell can take that path —
+    /// with the accounting removed from it alone, every e2e cell stays green.
+    ///
+    /// @tag review
+    /// @tag ah-cli
+    /// @tag unit
+    #[tokio::test]
+    async fn test_a_nudge_attempted_and_not_delivered_is_still_budget_spent() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let output_file = dir.path().join("security-invalid.json");
+        let status_file = dir.path().join("security-invalid.status");
+        // A report that does not parse, so the schema gate rejects it on its
+        // first read and reaches for a nudge. Exit 0, because a reviewer whose
+        // process failed is a different case the waiter reports from the status
+        // file without ever gating.
+        fs::write(&output_file, "{ not json").expect("write an unparseable report");
+        fs::write(&status_file, "0\n").expect("write the status file");
+        let plan = ParallelReviewerRun {
+            reviewer: "security-invalid".to_string(),
+            workspace: PreparedReviewWorkspace {
+                exec_path: dir.path().to_path_buf(),
+                cleanup_token: None,
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                task_branch: None,
+                base_commit: None,
+            },
+            prompt_file: dir.path().join("security-invalid.prompt.md"),
+            archived_prompt_file: dir.path().join("security-invalid.archived.prompt.md"),
+            output_file,
+            archived_output_file: dir.path().join("security-invalid.archived.json"),
+            remote_patch_file: None,
+            status_file,
+            agent: AgentSoftware::Codex,
+            args: Vec::new(),
+            command: String::new(),
+            recording_env: Vec::new(),
+            _credential_projection: None,
+        };
+
+        let ledger = ReviewAttemptLedger::default();
+        assert!(
+            ledger.snapshot().is_empty(),
+            "the premise: nothing has been gated yet"
+        );
+        let error =
+            wait_for_parallel_reviewers(&[plan], ReviewerExitObserver::new(None, Some(&ledger)))
+                .await
+                .expect_err("an unparseable report cannot be accepted");
+        let message = format!("{error:#}");
+
+        // THE PREMISE: the run reached the gate and the gate reached for a
+        // nudge it could not deliver. Without this the assertion below would
+        // hold for a run that never tried.
+        assert!(
+            message.contains("security-invalid"),
+            "the failure must name the reviewer that was gated: {message}"
+        );
+
+        // THE CONCLUSION: the attempt is on the record anyway.
+        let recorded = ledger.snapshot();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "the waiter records what it spent on the one reviewer it gated: {recorded:?}"
+        );
+        let entry = &recorded[0];
+        assert_eq!(entry.child, "security-invalid");
+        assert!(
+            entry.nudges_sent >= 1,
+            "a nudge that was attempted and did not arrive is budget spent — recording only \
+             DELIVERED nudges would report zero for the run the filed issue measured: \
+             {entry:?}"
+        );
+        assert_eq!(
+            entry.budget, REVIEWER_NUDGE_BUDGET,
+            "against the budget, carried with the count: {entry:?}"
+        );
+        assert_eq!(
+            entry.remaining(),
+            REVIEWER_NUDGE_BUDGET - entry.nudges_sent,
+            "and what is left of it is derived from the two, not stored twice: {entry:?}"
+        );
+        assert!(
+            entry.attempts >= 1,
+            "with at least the one read that failed: {entry:?}"
+        );
+    }
+
+    /// The run record carries the nudges sent, the budget left and the child
+    /// each attempt targeted, and **both** reader-facing projections read it.
+    ///
+    /// ## Why the ledger rather than the gate's return value
+    ///
+    /// The run that motivated this spent 2h21m and made four attempts, and the
+    /// only trace of either was a line on stderr. A count that lives in a
+    /// `println!` leaves `ah session report` and `ah session show` nothing to
+    /// agree on, which is this entry's own failure condition. So the gate writes
+    /// one ledger, the report is assembled from it, and `show` renders the same
+    /// stored record — two projections of one source rather than two counts.
+    ///
+    /// @tag review
+    /// @tag ah-cli
+    /// @tag unit
+    #[test]
+    fn test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record() {
+        let ledger = ReviewAttemptLedger::default();
+        assert!(
+            ledger.snapshot().is_empty(),
+            "the premise: a run that has gated nobody reports nothing"
+        );
+
+        // Three children, costing three different things: one that exhausted
+        // the budget, one that needed a single nudge, and one that got it right
+        // first time. The third is the one that proves the record is per-child
+        // rather than a total.
+        ledger.record("security-injection", 4, 3, REVIEWER_NUDGE_BUDGET);
+        ledger.record("idioms", 2, 1, REVIEWER_NUDGE_BUDGET);
+        ledger.record("goal-adherence", 1, 0, REVIEWER_NUDGE_BUDGET);
+
+        let recorded = ledger.snapshot();
+        assert_eq!(
+            recorded.iter().map(|entry| entry.child.as_str()).collect::<Vec<_>>(),
+            vec!["security-injection", "idioms", "goal-adherence"],
+            "which child each attempt targeted, in gate order: {recorded:?}"
+        );
+        assert_eq!(recorded[0].nudges_sent, 3);
+        assert_eq!(
+            recorded[0].remaining(),
+            0,
+            "a child that spent the whole budget reports nothing left of it"
+        );
+        assert_eq!(recorded[1].remaining(), 2);
+        assert_eq!(recorded[2].remaining(), REVIEWER_NUDGE_BUDGET);
+
+        // Re-gating a child replaces its entry rather than adding to it: a
+        // re-entered chunk must report what the gate last spent, not the sum of
+        // two runs that never both happened.
+        ledger.record("idioms", 3, 2, REVIEWER_NUDGE_BUDGET);
+        let replaced = ledger.snapshot();
+        assert_eq!(replaced.len(), 3, "still three children: {replaced:?}");
+        assert_eq!(replaced[1].nudges_sent, 2);
+
+        // PROJECTION ONE: the stored report, written by the production writer
+        // into a real store and read back through the production reader, so
+        // what is asserted is the document `ah session report` renders.
+        let store = tempfile::tempdir().expect("tempdir");
+        let run = FinishedRun::fan_out(
+            "m7-attempts",
+            "review",
+            "reviewers",
+            vec![
+                WorkerVerdict::new("security-injection", TerminalOutcome::Succeeded),
+                WorkerVerdict::new("idioms", TerminalOutcome::Succeeded),
+                WorkerVerdict::new("goal-adherence", TerminalOutcome::Succeeded),
+            ],
+            Duration::from_secs(8460),
+        );
+        let attempts = ledger.report_attempts();
+        crate::session_report::finish_report_with_progress(
+            store.path(),
+            &run,
+            &std::collections::BTreeMap::new(),
+            &[],
+            Some("smart"),
+            None,
+            &crate::session_report::ReportProgress {
+                phase: None,
+                disposition: Some(ReviewDisposition::Released.as_str()),
+                attempts: &attempts,
+            },
+        )
+        .expect("store the run's report");
+        let loaded = crate::session_report::load_report(store.path(), "m7-attempts")
+            .expect("read the report back the way `ah session report` does");
+        assert_eq!(
+            loaded.attempts.len(),
+            3,
+            "the report carries one entry per gated child: {:?}",
+            loaded.attempts
+        );
+        let exhausted = loaded
+            .attempts
+            .iter()
+            .find(|entry| entry.child == "security-injection")
+            .expect("the child that exhausted its budget is named");
+        assert_eq!(exhausted.attempts, 4);
+        assert_eq!(exhausted.nudges_sent, 3);
+        assert_eq!(exhausted.budget, REVIEWER_NUDGE_BUDGET);
+        assert_eq!(exhausted.remaining, 0);
+
+        // And it reaches the rendered output rather than only the JSON: a field
+        // nobody prints is a field a caller does not have.
+        let rendered = crate::session_report::render(&loaded, false, false);
+        assert!(
+            rendered.contains("retries:"),
+            "the concise default names the retries, because a caller that needs a flag to \
+             see them is the caller who cannot tell a slow reviewer from a retried one: \
+             {rendered}"
+        );
+        assert!(
+            rendered.contains("security-injection: 4 attempts, 3 of 3 nudges sent, 0 left"),
+            "with the child, the attempts, the nudges and what is left of the budget: \
+             {rendered}"
+        );
+        assert!(
+            !rendered.contains("goal-adherence"),
+            "and NOT the children that needed no nudge — a line naming every child trains \
+             a reader to skip it: {rendered}"
+        );
+
+        // PROJECTION TWO: `ah session show`, from the same stored record.
+        let shown = crate::session_cmd::format_session_run_progress(&loaded);
+        assert!(
+            shown.contains("Retries:   security-injection: 4 attempts, 3 of 3 nudges sent, 0 left"),
+            "`show` reports the same counts from the same record: {shown}"
+        );
+        assert!(
+            shown.contains("Resources: released"),
+            "and the run's resource disposition, which is the other half of the filed \
+             issue: {shown}"
+        );
+        assert!(
+            !shown.contains("goal-adherence"),
+            "and `show` filters the children that needed no nudge exactly as the report \
+             does — the two surfaces are projections of one record, so a child that is \
+             worth a line on one is worth a line on the other and a child that is not is \
+             not: {shown}"
+        );
+
+        // A live run: the phase is legible on both surfaces, and "finished" is
+        // not what either says. This is the pair of lines that distinguishes
+        // "reviewers done, resolving conflicts" from "finished".
+        //
+        // Written the way production writes a live report — `start_report` at
+        // spawn and `record_report_progress` at each phase boundary — rather
+        // than through a writer of its own, so what is asserted is the document
+        // `ah review` really produces. A second live-report writer existed here
+        // for one revision and was removed for exactly this reason: it was
+        // reachable only from this test, so the branch it exercised was not the
+        // branch production took.
+        let live_store = tempfile::tempdir().expect("tempdir");
+        crate::session_report::start_report(
+            live_store.path(),
+            "m7-live",
+            "review",
+            "reviewers",
+            &["security-injection".to_string(), "idioms".to_string()],
+            &std::collections::BTreeMap::new(),
+            &[],
+        )
+        .expect("start the live run's report");
+        crate::session_report::record_report_progress(
+            live_store.path(),
+            "m7-live",
+            &crate::session_report::ReportProgress {
+                phase: Some(ReviewPhase::Merge.as_str()),
+                disposition: None,
+                attempts: &attempts,
+            },
+        )
+        .expect("record the live phase");
+        let live = crate::session_report::load_report(live_store.path(), "m7-live")
+            .expect("read the live report back");
+        assert_eq!(live.state, crate::session_report::ReportState::Running);
+        assert_eq!(
+            live.outcome, None,
+            "a run that has not finished states no outcome"
+        );
+        let live_verdict = live.verdict();
+        assert!(
+            live_verdict.contains(
+                "review m7-live running (phase merge — reviewers done, resolving conflicts)"
+            ),
+            "the live verdict says which phase, in the reader's words: {live_verdict}"
+        );
+        assert!(
+            !live_verdict.contains("succeeded"),
+            "and never the outcome of a run that has not finished: {live_verdict}"
+        );
+        let live_shown = crate::session_cmd::format_session_run_progress(&live);
+        assert!(
+            live_shown.contains("Phase:     merge (reviewers done, resolving conflicts)"),
+            "`show` says the same thing: {live_shown}"
+        );
+        // And the retry counts are on the LIVE report, not only on the finished
+        // one. This is the window in which they are worth the most: a caller
+        // deciding whether to keep waiting needs "this child has already been
+        // nudged three times and the budget is gone" while the run is still
+        // going, which is precisely when the finished report does not exist.
+        // `record_report_progress` is the only writer that can put them there,
+        // and with its `attempts` write removed every other cell in the
+        // campaign stayed green.
+        assert_eq!(
+            live.attempts.len(),
+            3,
+            "the live report carries the ledger as it stands: {:?}",
+            live.attempts
+        );
+        assert!(
+            live_shown
+                .contains("Retries:   security-injection: 4 attempts, 3 of 3 nudges sent, 0 left"),
+            "`show` names them while the run is live: {live_shown}"
+        );
+        let live_rendered = crate::session_report::render(&live, false, false);
+        assert!(
+            live_rendered.contains("retries: 5 nudges across 2 reviewers")
+                && live_rendered
+                    .contains("security-injection: 4 attempts, 3 of 3 nudges sent, 0 left"),
+            "and so does `ah session report`, in its concise default, on a run that has \
+             not finished: {live_rendered}"
         );
     }
 }

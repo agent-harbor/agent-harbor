@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the last leg, and it is now closed too: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrived and nothing was published -- measured as an A/B on one fixture and filed. The fix is a **socket rather than a path**: `ah agent start`, which built the sandbox, is outside it, still holds the supervisor's coordinates and lives exactly as long as the launch, so it binds an append-only endpoint (`AH_SUPERVISOR_NOTIFY_SOCKET`), bind-mounts the socket's private directory the way the task-manager socket's already is, and re-adds the variable after the allowlist the way `AH_SESSION_ID` already is. The allowlist is deliberately **unchanged**, and a unit cell now asserts it still drops the pair, because a database path is a read-write handle to the supervisor's entire ledger where the channel needs "append one event" -- and in static mode that write is default-denied anyway. The endpoint fixes its recipient, database, organization, confirming session and workspace at bind time, admits no request field that could change any of them, and runs `verify_confirmation` on the substrate's own side of the boundary, so a request is a claim and never an event. A sibling endpoint rather than a verb on `AH_NOTIFICATION_SOCKET` for a measured reason: that socket's *name* is on the allowlist but the recorder allocates it under the OS temp directory and the sandbox mounts a private `/tmp`, so from inside a default launch the name arrives and the socket is not there — re-measured (the private `/tmp` holds the sandbox's own two DNS stubs and nothing else, and nothing bind-mounts the socket's directory), and filed as a defect in that socket rather than left as a fact about this one. `AH_SUPERVISOR_DAEMON_DB_PATH` is narrowed rather than retired -- the endpoint is built out of it, so it stays the carrier inside the substrate's own launch chain, and an untrusted agent sees it only under `--no-sandbox`, where the process that would host an endpoint `exec`s the agent and cannot outlive it. The notification suite is a two-by-two over the two axes that break different things (launch shape, sandbox posture) plus a retraction cell, mutation-measured: dropping the endpoint from the sandbox environment, never binding one, or making `ah agent issue confirmed` ignore it kills both sandboxed publish cells and nothing else; dropping `ah review`'s export kills both reviewer cells and nothing else. The sandbox is asserted to have really engaged rather than assumed — measured from inside the agent: four namespaces different from the host's, `/` a fresh tmpfs, `/tmp` private with four entries against the host's 5267, `/etc/shadow` unreadable, and the endpoint's socket directory its own bind mount in `mountinfo` — because a cell named "sandboxed" that degraded to a pass-through would prove the opposite of what it claims, and there is no fallback to degrade to. That fix's own verification pass then found three things it had claimed rather than measured, and they are the honest residue of this deliverable. **Seven sites were unpinned, not one**: `ah agent issue withdrawn`'s route, the `reports_dir` half of the containment rule, the protocol check, the size bound, the one-request-per-connection rule and `workspace_root_for`'s repository walk all killed nothing — the first because `ah agent issue` has two commands choosing their route separately, the second because `reports_dir` *is* a reviewer report's whole address, so the rule held on one field and left the host-wide probe on the other. Six now have cells, each verified to fail with its site mutated back, and only the bind mount remains unpinned. **The endpoint had a liveness defect no mutation would find**: a peer that connected and sent nothing was inside every size bound there is, and the accept loop read it inline, so one connection wedged the channel for the rest of the launch while `ah agent issue` blocked forever rather than failing — each connection is now read on its own task under a deadline, with the answers still serialized. And **the narrowing of `AH_SUPERVISOR_DAEMON_DB_PATH` was stated two ways that do not hold**: the boundary is the Linux local sandbox's rather than a flag's (several Linux no-sandbox shapes do outlive the agent, and macOS and Windows hand the pair to a *sandboxed* agent because neither arm filters the environment and neither binds an endpoint — filed), and "the two routes are never both live" needed a fix rather than a claim, because a nested unsandboxed launch inherited its parent's endpoint and had its confirmation refused; the endpoint's name is now scrubbed by `INTERNAL_ENV_VARS` on every arm. The general rule the two un-tickings earned: **if a flag changes which code path runs, the default value of that flag needs a cell of its own** — and the rule this pass earned: **a mutation table measures the rows it lists and says nothing about the rows nobody wrote down.** The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 is complete. M7 is next in sequence, while M8 and M9 remain the highest-value entry points for an agent caller.
+  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the last leg, and it is now closed too: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrived and nothing was published -- measured as an A/B on one fixture and filed. The fix is a **socket rather than a path**: `ah agent start`, which built the sandbox, is outside it, still holds the supervisor's coordinates and lives exactly as long as the launch, so it binds an append-only endpoint (`AH_SUPERVISOR_NOTIFY_SOCKET`), bind-mounts the socket's private directory the way the task-manager socket's already is, and re-adds the variable after the allowlist the way `AH_SESSION_ID` already is. The allowlist is deliberately **unchanged**, and a unit cell now asserts it still drops the pair, because a database path is a read-write handle to the supervisor's entire ledger where the channel needs "append one event" -- and in static mode that write is default-denied anyway. The endpoint fixes its recipient, database, organization, confirming session and workspace at bind time, admits no request field that could change any of them, and runs `verify_confirmation` on the substrate's own side of the boundary, so a request is a claim and never an event. A sibling endpoint rather than a verb on `AH_NOTIFICATION_SOCKET` for a measured reason: that socket's *name* is on the allowlist but the recorder allocates it under the OS temp directory and the sandbox mounts a private `/tmp`, so from inside a default launch the name arrives and the socket is not there — re-measured (the private `/tmp` holds the sandbox's own two DNS stubs and nothing else, and nothing bind-mounts the socket's directory), and filed as a defect in that socket rather than left as a fact about this one. `AH_SUPERVISOR_DAEMON_DB_PATH` is narrowed rather than retired -- the endpoint is built out of it, so it stays the carrier inside the substrate's own launch chain, and an untrusted agent sees it only under `--no-sandbox`, where the process that would host an endpoint `exec`s the agent and cannot outlive it. The notification suite is a two-by-two over the two axes that break different things (launch shape, sandbox posture) plus a retraction cell, mutation-measured: dropping the endpoint from the sandbox environment, never binding one, or making `ah agent issue confirmed` ignore it kills both sandboxed publish cells and nothing else; dropping `ah review`'s export kills both reviewer cells and nothing else. The sandbox is asserted to have really engaged rather than assumed — measured from inside the agent: four namespaces different from the host's, `/` a fresh tmpfs, `/tmp` private with four entries against the host's 5267, `/etc/shadow` unreadable, and the endpoint's socket directory its own bind mount in `mountinfo` — because a cell named "sandboxed" that degraded to a pass-through would prove the opposite of what it claims, and there is no fallback to degrade to. That fix's own verification pass then found three things it had claimed rather than measured, and they are the honest residue of this deliverable. **Seven sites were unpinned, not one**: `ah agent issue withdrawn`'s route, the `reports_dir` half of the containment rule, the protocol check, the size bound, the one-request-per-connection rule and `workspace_root_for`'s repository walk all killed nothing — the first because `ah agent issue` has two commands choosing their route separately, the second because `reports_dir` *is* a reviewer report's whole address, so the rule held on one field and left the host-wide probe on the other. Six now have cells, each verified to fail with its site mutated back, and only the bind mount remains unpinned. **The endpoint had a liveness defect no mutation would find**: a peer that connected and sent nothing was inside every size bound there is, and the accept loop read it inline, so one connection wedged the channel for the rest of the launch while `ah agent issue` blocked forever rather than failing — each connection is now read on its own task under a deadline, with the answers still serialized. And **the narrowing of `AH_SUPERVISOR_DAEMON_DB_PATH` was stated two ways that do not hold**: the boundary is the Linux local sandbox's rather than a flag's (several Linux no-sandbox shapes do outlive the agent, and macOS and Windows hand the pair to a *sandboxed* agent because neither arm filters the environment and neither binds an endpoint — filed), and "the two routes are never both live" needed a fix rather than a claim, because a nested unsandboxed launch inherited its parent's endpoint and had its confirmation refused; the endpoint's name is now scrubbed by `INTERNAL_ENV_VARS` on every arm. The general rule the two un-tickings earned: **if a flag changes which code path runs, the default value of that flag needs a cell of its own** — and the rule this pass earned: **a mutation table measures the rows it lists and says nothing about the rows nobody wrote down.** The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 is complete. M7 is complete too, and it closed two thirds of the defect it is named for. The run that reported `succeeded: 3 reviewers, 3 passed, 0 failed` while its last printed line was an error had a shape no narrower test could see: the reviewer *phase* failed -- a nudge that could not be delivered -- with all three reviewers' passing reports already on disk, so the roll-up from verdicts was honest and complete and the error reached neither the stored report nor the published event. A review run now has **six** phases rather than three booleans, a phase that has not resolved is not a success, and a phase that errored fails the run whatever its workers said; `RunStep`'s own documentation was already the rule ("a fan-out has parts that can fail with every worker reporting success"), and the reviewer phase was the one part that had no step. The deliverable about terminal state was done two ways, because it has a guard half and a behaviour half: `finish_run_with_phases` refuses a terminal parent over a pending phase, at the one method that writes that status and for the reason M2 put the children ordering there; and the report write and the `session.finished` publish moved from *before* the archive and the teardown to *after* them, which nothing was lost by -- every narrative is already in memory by then -- and which bought a deterministic proof of the ordering rather than a sampled one, because a `finished` report *written by the fan-out* always carries a resource disposition and so a disposition-less one is the signature of the move being undone -- scoped to the fan-out because the in-place shape has no post-reviewer phase and its backstop writer states no disposition. Retries are first-class in both surfaces from one ledger, counted *before* each nudge is awaited because the filed run failed on delivery and a count carried in the gate's return value would have read zero for exactly it. Phase is legible by **pull**, never by push: the channel's own § 2 lists phase transitions among the things it does not carry, and that stands. The verification pass is where the work was. **Four sites were unpinned, not one**: the phase-recording call sites (the plan's `review_loop_modes` entry calls the writer directly, so it pins the writer and not the caller), the retry accounting on `run_single_reviewer` -- the gate site a caller reaches by passing *no flags at all* -- the publish/report ordering, and `wait_for_parallel_reviewers`'s accounting, whose runner is chosen by stdout being a terminal and so is unreachable end to end. Each now has a cell, and three of them are cells the plan did not have. The in-place cell also **found the precondition for its own deliverable**: `start_report` was reached only from `run_prepared_reviewers` and the detached launcher, so a foreground in-place single-reviewer run -- `ah review`'s default shape -- stored *no session report at all*, and the single advertised retrieval interface answered "no report for <id>" for the default invocation. A third unpinned site was found and closed by M7's own verification pass, together with one defect: `record_report_progress`'s write of the retry ledger onto a *live* report was read by nothing, and `ah session show` printed a `Retries:` line for every gated child while `ah session report` filtered the ones that needed no nudge -- two projections of one record disagreeing, which is the deliverable's own failure condition. The pass also established by A/B that M7's reporting works in the **default sandboxed** configuration and that only the fixture's own `FAKE_CLAUDE_BEHAVIOR` knob fails to cross the allowlist, which is the confusion that un-ticked M6 twice. Two sites remain unpinned and are named rather than implied: the `collection`/`merge`/`post-completion` predicates (equally unpinned before M7, and closing them needs a shim that knows which reviewer it is so two branches can really conflict) and the call site passing the pending-phase list, which is observationally identical to `&[]` while production resolves every phase before settling. The filed issue is **narrowed rather than deleted**: the recording daemon's shutdown runs *after* the event, the report and the session row are all terminal -- measured at ten seconds of a twenty-seven-second run -- and `finish_review_invocation` folds its failure into the exit status, so the original title restates itself at a site whose fix is a location problem rather than a predicate. M8 and M9 remain the highest-value entry points for an agent caller.
   :last_updated: 2026-10-04
-  :current_milestone: M7
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), and a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6, complete).
+  :current_milestone: M8
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6), and a run now tells the truth about its own outcome: six phases rather than three booleans, a phase that has not resolved is not a success, and the exit status, the published `session.finished` and the stored report are three views of one run that agree -- with the retries a run spent, and the resources it did not give back, in the one interface a reader is told to use (M7, complete).
   :END:
 
 * Introduction
@@ -366,6 +366,92 @@
     directory's bind mount, which fails nothing in the dynamic sandbox posture
     and cannot be exercised in the static one because =crate::sandbox= does not
     construct it.
+  - *M7's phase ledger has six phases and three of their resolutions are
+    pinned end to end; the other three are not.* The derivation over the whole
+    set is pinned at the unit layer (one pending phase at a time, then one
+    failed phase at a time, over all six), and three *call sites* are pinned by
+    real runs: the reviewer phase, the archive phase and the disposition. The
+    =collection=, =merge= and =post-completion= predicates are **unpinned** --
+    with =progress.resolve_failed(Merge, false)= and
+    =resolve_failed(PostCompletion, false)= substituted, all 29 M7 cells stayed
+    green. This is not a coverage regression: the same three predicates reached
+    production through =review_run_owned_steps(collection.failed(),
+    merge_failed, post_completion_failed)= before M7 and were equally unpinned
+    there. Closing it needs a real =ah review= run whose coordinator merge
+    conflicts, which needs two reviewers writing *different* content to one file
+    -- the shim writes the same bytes in every workspace, so its two branches
+    merge cleanly -- and so a shim that knows which reviewer it is. The
+    ordering-sensitive half of what those predicates feed *is* covered, by the
+    archive cell: it is the phase that resolves after the point the report and
+    the event used to be written.
+  - *M7's refusal to write a terminal parent over a pending phase is pinned at
+    the registrar and not at the call site.* =finish_run_with_phases= refuses,
+    and =test_a_runs_session_stays_live_through_post_reviewer_phases= fails with
+    that refusal removed. What is **unpinned** is the call site passing
+    =&progress.pending_phases()= rather than =&[]=: in production
+    =ah review='s fan-out resolves every phase before it settles, so the
+    argument is always empty there and the two spellings are observationally
+    identical -- substituting =&[]= killed nothing. The guard is therefore a
+    guard, as its own documentation says, and what it guards against is a future
+    call site rather than a present one.
+  - *The =held= disposition is specified, carried, rendered and testable but not
+    produced by any fixture* -- the same shape as M3's =reclaimed=, and recorded
+    for the same reason. All three values round-trip through
+    =ReviewRunProgress::dispose= in the unit cell, and the *rendering* of a
+    non-default disposition is pinned end to end by the =kept= cell, which is
+    the branch =held= shares. What no cell drives is a teardown that **fails**:
+    =!reaping.all_released()= is reachable only when
+    =cleanup_review_run_resources= errors without =--keep-workspaces=, which
+    needs a workspace provider that refuses on demand. With the three-way choice
+    replaced by a constant =Released=, the =kept= cell is the only thing that
+    fails.
+  - *M7's boundary cells pass =--no-sandbox=, and the reason is a measured
+    property of the fixture rather than a preference.* The Linux local sandbox
+    builds the agent's environment from the closed allowlist M6 deliberately
+    left closed (=agent::start::SANDBOX_RUNTIME_PARENT_ENV_VARS=), and
+    =FAKE_CLAUDE_BEHAVIOR= is not on it -- so a sandboxed run reaches the shim
+    with the variable unset and the shim falls back to its =success= script.
+    Measured as an A/B on one fixture: the identical run with the flag dropped
+    reported =succeeded: 1 reviewers, 1 passed, 0 failed=, sent zero nudges, and
+    archived a report carrying the success script's own marker. A sandboxed arm
+    would have been a cell that silently tested the opposite of what it claims.
+    M6's rule ("if a flag changes which code path runs, the default value of
+    that flag needs a cell of its own") is satisfied on the axis that matters
+    here and is stated rather than assumed: every phase, the report, the
+    published event and the exit status are the **coordinator's**, and the
+    coordinator is outside the sandbox in both postures. What the sandbox
+    decides is what a reviewer's own process can reach, which is what M6's
+    two-by-two covers. The axis that *did* need a default-value cell is the
+    execution shape, and it got one.
+  - *The filed issue is **narrowed**, not deleted, and what survives is the same
+    defect at a site M7 does not reach.*
+    =issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md=
+    stays open around the private recording daemon's shutdown.
+    =ReviewRecordingDaemonGuard::cleanup()= runs in =ReviewInvocation::run=
+    *after* =run_prepared_reviewers= has published the event, written the
+    finished report and marked the session terminal, and
+    =finish_review_invocation= folds its failure into the exit status -- so a
+    run whose recording-daemon cleanup fails exits non-zero having already
+    published =succeeded=. Measured: the report, the event and the =sessions=
+    row are terminal for the last **ten seconds of a twenty-seven-second run**.
+    It is not closed here because the fix is a *location* problem rather than a
+    predicate: the settlement lives at the end of =run_prepared_reviewers=,
+    where the fan-out's verdicts, workspaces and loop resolution are, and that
+    function's tail is where M2's and M3's ordering invariants are expressed.
+    The second surviving part is one level in from the first observation: a run
+    whose resources are =held= says so, but not **which child's** --
+    =fan_out.children_not_released()= reaches a =tracing::warn!= and nothing a
+    reader fetches.
+  - *M7's two unfiled confusions are not filed as issues, and that is a reading
+    of the convention rather than an omission.* =ah-lib/guides/Recording-Issues.md=
+    rule 3 is "Issues are for what has no home yet" and the closing rule is
+    "closing an issue is deleting its file"; both confusions have a home (this
+    milestone) and both are closed by it, so a file for either would exist only
+    to be deleted in the same change. They are recorded in this plan, in the
+    four documents M7's fifth deliverable names, and -- for the part that
+    genuinely survives -- in the narrowed issue above. Stated here because a
+    reviewer checking the deliverable against its own words should find out that
+    it was satisfied by a different route and why.
 
 * Milestones
 
@@ -1915,7 +2001,7 @@
 
 ** M7: A run tells the truth about its own outcome, including its retries
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :END:
 
@@ -1934,47 +2020,258 @@
        run came to exhausting its budget.
 
 *** Deliverables
-    - [ ] A run's session reaches a terminal state only when the *whole* run is
-      finished, including post-reviewer phases such as conflict resolution
-    - [ ] A run that errors does not report success; the exit status, the published
-      =session.finished= and the report agree with each other
-    - [ ] Attempt counts are first-class in =ah session report= and =show=: nudges
-      sent, budget remaining, and which child each attempt targeted
-    - [ ] Phase is legible while the run is live, so "reviewers done, resolving
-      conflicts" is distinguishable from "finished" without reading a log
-    - [ ] The two unfiled confusions above are recorded in =issues/= under the
-      project's convention, so the campaign's findings are not only in this plan
+    - [X] A run's session reaches a terminal state only when the *whole* run is
+      finished, including post-reviewer phases such as conflict resolution. Done
+      two ways, because the deliverable has a guard half and a behaviour half.
+      The *guard*: =ReviewRunSessions::finish_run_with_phases= is the one method
+      that writes a run's parent status, and it refuses a terminal write while
+      any phase is pending — the same enforcement point, and the same argument,
+      as the children ordering M2 put there ("the list of callers between a
+      run's start and its settlement grows with every =?= added above them").
+      The *behaviour*: the =finish_report_*= call that used to sit before
+      =archive_review_reports= and =cleanup_review_run_resources= has moved
+      after them, and so has =publish_finished=, so the report and the event a
+      caller reads cannot exist before the phases that decide them. Nothing was
+      lost by moving: each worker's narrative is copied out of its workspace
+      into memory by =review_worker_verdicts= first, which is the reason the
+      write had to precede the teardown at all. What that buys is a
+      *deterministic* proof of the ordering — a =finished= report **written by
+      the fan-out** always carries a resource disposition, because it cannot be
+      written before one exists, so a disposition-less finished report is the
+      signature of the ordering having been undone, and that is what the
+      boundary cells assert rather than a sampled window. Scoped to the fan-out
+      on purpose: the in-place shape has no post-reviewer phase at all — no
+      collection, no merge, no archive, and no per-reviewer workspace to release
+      — and its report is written by =finish_unreported_run=, which states no
+      disposition because the run disposed of nothing. The verification pass
+      measured what the move costs as well as what it buys: the window in which
+      a *killed* process now leaves no terminal report where it previously left
+      a premature one is the archive plus the teardown, measured at **150ms of
+      a 27.5-second run**, and the state it leaves — a non-terminal session
+      whose report names the phase it died in — is the state
+      =specs/Task-Resource-Management.md= §4's reconciler keys on, where a
+      premature terminal row is the one a reconciler would skip
+    - [X] A run that errors does not report success; the exit status, the
+      published =session.finished= and the report agree with each other. The
+      filed defect's shape exactly: the reviewer *phase* can fail with every
+      reviewer's report passing on disk, and =RunStep='s own documentation
+      already names that case ("a fan-out has parts that can fail with every
+      worker reporting success"). The reviewer phase is now one of six, and it
+      earns a step of its own precisely when no verdict explains its failure, so
+      an ordinary failing reviewer is still reported once rather than twice
+    - [X] Attempt counts are first-class in =ah session report= and =show=:
+      nudges sent, budget remaining, and which child each attempt targeted. One
+      =ReviewAttemptLedger= written by the schema gate, two projections read it,
+      and the counts are in the *concise* default of both — a caller who needs
+      a flag to see them is the caller who cannot tell a slow reviewer from a
+      retried one. Written *before* each nudge is awaited rather than after,
+      because the filed run failed on nudge **delivery** and a count carried
+      only in the gate's success value would have been zero for exactly it
+    - [X] Phase is legible while the run is live, so "reviewers done, resolving
+      conflicts" is distinguishable from "finished" without reading a log. Six
+      phases, named in the stored report's verdict line and by
+      =ah session show=, announced at every boundary *including before the first
+      reviewer is launched* — which was missing from the first implementation and
+      is the window that matters: measured, a 27-second scripted run spent 13.7
+      seconds with its report saying =running= and naming nothing, which is the
+      "working or stuck" question this deliverable exists to answer. By **pull
+      and never by push**: =specs/Agent-Notification-Channel.md= § "2. Something
+      needs the parent's attention" lists phase transitions among the things the
+      channel does not carry, and that stands
+    - [X] The two unfiled confusions above are recorded in =issues/= under the
+      project's convention, so the campaign's findings are not only in this plan.
+      *Satisfied differently from the letter, and the reason is the convention
+      this deliverable invokes.* =ah-lib/guides/Recording-Issues.md= rejects both
+      confusions as issues twice over: rule 3 ("Issues are for what has no home
+      yet — this step rejects more candidate issues than any other") and the
+      closing rule ("a resolved issue describes a reality that no longer exists;
+      left in place it pollutes every search"). Both confusions have a home —
+      this milestone — and both are closed by it, so filing them would be
+      opening two files whose only correct next action is to delete them. What
+      *is* recorded in =issues/= is the measured residue: the filed issue is
+      **narrowed** rather than deleted, around the one site M7 does not reach
+      (below). The durable artifacts for the parts that are closed are the spec
+      amendments the convention asks for in that case —
+      =specs/Agent-Notification-Channel.md= § "What a run's terminal state is
+      derived from, and what the report states" (new),
+      =specs/CLI/session.md= § =ah session report= and § =show=,
+      =specs/CLI/review.md= § "What a run reports about itself", and
+      =ah-lib/guides/Driving-The-AH-CLI.md=, which is where an agent reads it
 
 *** Verification
-    Catalog metadata: =@tag review=, =@tag ah-cli= and
-    =@spec specs/CLI/review.md=; the phase entries also carry
-    =@spec specs/Long-Horizon-Task-Execution.md=. Determinism: the boundary
-    entries script the reviewer with the existing =fake-claude-reviewer= shim in
-    =tests/e2e-tests/review-harness/=, so a four-nudge run costs no model calls.
+    Catalog metadata: every entry below carries =@tag review= and
+    =@tag ah-cli=; the unit entries add =@tag unit=, the boundary entries
+    =@tag e2e=, and the =review_loop_modes.rs= entry =@tag session-lifecycle=.
+    Per the limitation this campaign measured in M4 and records above, =@spec=
+    is **documentation for a human reader and not a filterable attribute** —
+    =cargo-test-catalog='s =KNOWN_DIRECTIVES= does not include it — so the
+    specifications these entries are about are named here rather than in each
+    doc comment: =specs/CLI/review.md=, =specs/CLI/session.md=,
+    =specs/Agent-Notification-Channel.md= § "What a run's terminal state is
+    derived from, and what the report states", and
+    =specs/Long-Horizon-Task-Execution.md= for the nudge budget.
+
+    Determinism: the boundary entries script the reviewer with the existing
+    =fake-claude-reviewer= shim behind the production =AH_CLAUDE_BINARY=
+    override, so a four-nudge run costs no model calls, no credentials and no
+    network — a complete run with three nudged relaunches of the real launcher
+    takes about 28 seconds. The plan's claim that the shim could be used for
+    this was right and M3's correction of it ("it is driven directly by
+    =review_gate_cells.rs= and is not wired into =ah review='s launch path at
+    all") was true of the *suite* rather than of the shim: wiring it in cost one
+    change, which is recorded because it is the kind of claim that compounds.
+    =ah claude --prompt-file= pipes the prompt to the agent's **stdin** and
+    passes only =--print --dangerously-skip-permissions= in argv (measured from
+    the agent's own process), so the shim's report-path parser now reads stdin
+    as well as argv. Everything except the agent binary is real: the launcher,
+    the recorder, the private recording daemon, the workspace provider, the
+    schema gate and its budget, the collection, the coordinator merge, the
+    teardown, the session registrar and the notification queue.
+
+    *Three entries beyond the plan, each added because a mutation found a site
+    nothing killed.* They are listed below with the others and named here so a
+    reader knows the list grew:
+    =test_a_live_run_names_the_phase_it_is_in= (the phase-recording *call
+    sites*: with =announce_phase='s body made a no-op, every other cell stayed
+    green, because the =review_loop_modes.rs= entry calls
+    =record_report_progress= directly and so pins the writer rather than the
+    caller);
+    =test_the_default_in_place_shape_reports_its_retries_too= (M6's earned rule
+    applied — the retry accounting on =run_single_reviewer=, which is the gate
+    site a caller reaches by passing **no flags at all**, was killed by nothing);
+    and =test_a_phase_that_fails_after_the_reviewers_reaches_every_surface= (the
+    publish/report ordering: with =publish_finished= moved back ahead of the
+    teardown, nothing failed, because a reviewer-phase failure is known before
+    either write whichever order they are in).
+
+    Plus two unit entries beyond the plan's two:
+    =test_a_nudge_attempted_and_not_delivered_is_still_budget_spent=, which is
+    the only layer at which =wait_for_parallel_reviewers='s accounting site is
+    reachable at all (that runner is chosen by
+    =review_uses_multiplexer(std::io::stdout().is_terminal())=, and a test's
+    stdout is never a terminal), and which also pins the rule that a nudge
+    *attempted* and not delivered is budget spent — the filed run's own shape.
+
+    *One discovery, folded in, and it was the precondition for the third
+    deliverable rather than a bonus.* =start_report= was reached only from
+    =run_prepared_reviewers= and from the detached launcher, so a **foreground
+    in-place single-reviewer run — =ah review='s default shape — stored no
+    session report at all**, and =finish_unreported_run='s gate ("is the
+    existing report still running") then returned early over the absence. So
+    =ah session report <run-id>=, which the run's own banner advertises three
+    lines earlier and which =specs/Agent-Notification-Channel.md= makes the
+    *single* retrieval interface, answered "no report for <id>" for the default
+    invocation. The report now starts before the execution shape is branched on,
+    which is where M2 put the reviewer registration and for the same reason.
+
+    *The sampling, and why only one window is sampled.* The phase of a live run
+    is a state the run passes *through*, so the cell that pins it looks while
+    the run is in it, as M3's work-ended cell does. The windows were measured
+    rather than assumed, with a 10ms poller over the stored report: the reviewer
+    phase is **13.7 seconds** wide (four real launcher invocations) while =merge=
+    and =disposition= are **under 100ms** each. So the reviewer phase is what
+    the cell asserts on — a wide window sampled every 25ms with every distinct
+    sample retained — and the narrow ones are left to the
+    =review_loop_modes.rs= entry, which drives the real conflict resolution and
+    samples from *inside* it rather than racing it from outside.
+
+    That is the campaign's one timing-dependent cell, so the rate is **measured
+    rather than reasoned about**: 20 isolated runs, 20 passes, 0 failures — and
+    taken while an unrelated 64-way CPU load generator from another session was
+    running on the same host, which makes the measurement conservative rather
+    than optimistic. The arithmetic agrees: roughly 550 samples fall inside a
+    13.7-second window at a 25ms interval, so the cell fails only if the
+    reviewer phase never records its name at all, which is the thing it is for.
+    Re-measured by the verification pass: 20 isolated runs, 20 passes, at a host
+    load average of ~70 on 32 CPUs.
+
+    *What the verification pass added, and what it un-reported.* Twelve
+    mutations, of which nine were killed and three were not. The three: passing
+    =&[]= instead of =&progress.pending_phases()= at the one production call
+    site (observationally identical, because every phase is resolved by then —
+    proved the other way round by passing a *non-empty* slice there, which is
+    killed by =review_terminal_taxonomy='s
+    =test_a_run_publishes_session_finished_only_after_every_child_is_terminal=,
+    so the argument is live and only its value is inert); the =collection=,
+    =merge= and =post-completion= predicates (unpinned, and unpinned the same
+    way before M7, because both designs route them to =with_run_steps= and no
+    green suite drives a failing one through the real command — the archive is
+    the one post-reviewer phase a fixture can fail, and it *is* pinned); and
+    =record_report_progress='s write of the retry ledger onto a **live**
+    report, which nothing read — now pinned by
+    =test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record=,
+    which already wrote a live report and asserted only its phase.
+
+    One defect found and fixed: =ah session show= printed a =Retries:= line for
+    *every* gated child, including the ones that needed no nudge, while
+    =ah session report= filters them and =specs/CLI/session.md= § =show= says
+    "one =Retries:= line per child that was retried". The two projections of one
+    record disagreed, which is this deliverable's own failure condition; =show=
+    now applies the same filter, with the unfiltered ledger still available as
+    =attempts= under =--json=.
+
+    *The sandbox posture, measured rather than reasoned about.* The boundary
+    cells pass =--no-sandbox= because =FAKE_CLAUDE_BEHAVIOR= is not on the
+    sandbox's closed env allowlist, and the verification pass established by
+    A/B that this is a limitation of the *fixture* and not of the subject: the
+    identical run with the flag dropped records every phase
+    (=reviewers= → =merge= → =disposition= → =finished=), states its
+    disposition (=released=), carries the gate's accounting for the child
+    (=1 attempt, 0 of 3 nudges sent, 3 left= — correct for a reviewer that got
+    it right first time), agrees across exit status, report and published event,
+    and answers =ah session report= and =ah session show=. Only the shim's own
+    knob fails to cross, which the archived report's =success=-script marker
+    confirms. M7's reporting therefore works in the default sandboxed
+    configuration.
 
     - test_name: test_the_run_outcome_is_derived_from_every_phase_not_the_reviewer_phase
-      description: The outcome derivation treats a pending post-reviewer phase as non-terminal and an erroring phase as failure, asserted over the phase set rather than for conflict resolution alone. Fails if a phase added later is terminal by omission, which is how the inversion happened once already
-      status: pending
+      description: The outcome derivation treats a pending post-reviewer phase as non-terminal and an erroring phase as failure, asserted over the phase set rather than for conflict resolution alone -- one pending phase at a time over all six, then one failed phase at a time, with every-phase-succeeded asserted so neither loop holds vacuously. The phase set is compared to a written-out list in both directions, because a variant added to the enum and forgotten in all() breaks an exhaustive match at compile time while a variant removed from all() -- which is how a phase becomes terminal by omission -- is caught only by the comparison. Fails if a phase added later is terminal by omission, which is how the inversion happened once already
+      status: passing
       file: crates/ah-cli/src/review.rs
 
     - test_name: test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record
-      description: The run record names nudges sent, budget remaining and the child each attempt targeted, and both the report and show projections read from it. Fails if the count lives only in a log line, leaving the two surfaces nothing to agree on
-      status: pending
+      description: The run record names nudges sent, budget remaining and the child each attempt targeted, and both the report and show projections read from it -- the report written and read back through the production writer and reader, the show line through the same projection the command calls. Fails if the count lives only in a log line, leaving the two surfaces nothing to agree on
+      status: passing
+      file: crates/ah-cli/src/review.rs
+
+    - test_name: test_a_nudge_attempted_and_not_delivered_is_still_budget_spent
+      description: A nudge the gate reached for and could not deliver is still counted, which is the filed run's own shape -- its first nudge failed to arrive, and a count carried only in the gate's success value would have been zero for it. Also the only reachable layer for wait_for_parallel_reviewers's accounting site, whose runner is chosen by stdout being a terminal and so cannot be driven end to end. Fails if the ledger is written after the delivery rather than before it
+      status: passing
       file: crates/ah-cli/src/review.rs
 
     - test_name: test_a_runs_session_stays_live_through_post_reviewer_phases
-      description: With --loop smart resolving a conflict, the run's session is non-terminal until resolution completes. Fails if a caller can read "finished" while work continues, the inversion measured on run c80c1cd3
-      status: pending
+      description: With --loop smart resolving a real conflict through the production resolver loop, the run's session row and its stored report are both non-terminal -- sampled from inside the resolution, including after the run has ASKED to be marked finished, because the property is a property of the write rather than of where the call sits. The other direction is asserted too: once every phase resolves, the same method writes the terminal state. Fails if a caller can read "finished" while work continues, the inversion this milestone is named for
+      status: passing
       file: crates/ah-cli/tests/review_loop_modes.rs
 
     - test_name: test_a_run_that_errors_does_not_report_success
-      description: An erroring run's exit code, session.finished payload and report all say it failed. Fails if any one of the three disagrees, which is the filed defect
-      status: pending
+      description: An erroring run's exit code, session.finished payload and report all say it failed, and the report names the phase that failed. The premise is asserted first -- every reviewer PASSED -- because a run whose reviewer failed has always reported failed and a cell that did not establish this would prove nothing. Fails if any one of the three disagrees, which is the filed defect
+      status: passing
       file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
 
     - test_name: test_nudge_attempts_and_remaining_budget_are_reported
-      description: A run that nudged a reviewer four times reports four attempts and the remaining budget. Fails if retries stay invisible, leaving a slow run and a retried run indistinguishable to the caller
-      status: pending
+      description: A run that nudged a reviewer four times reports four attempts and the remaining budget, through ah session report and ah session show as well as in the stored document. The premise is read off the run's own relaunch lines, so "it was retried" is measured rather than inferred from the number under test. Fails if retries stay invisible, leaving a slow run and a retried run indistinguishable to the caller
+      status: passing
+      file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
+
+    - test_name: test_a_live_run_names_the_phase_it_is_in
+      description: While the reviewers are working the stored report names that phase, no running sample states an outcome, no finished sample names a phase, and the run really does cross from one to the other during the sampling. Fails if the phase-recording CALL SITES stop being reached -- which the review_loop_modes entry cannot see, because it calls the writer directly
+      status: passing
+      file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
+
+    - test_name: test_the_default_in_place_shape_reports_its_retries_too
+      description: The retry counts reach the report on an in-place single-reviewer run, which is ah review's DEFAULT shape and a different gate call site and a different report writer. M6's earned rule applied: if a flag changes which code path runs, the default value of that flag needs a cell of its own. Fails if the accounting is wired only on the prepared-workspaces path, which was measured to leave every other cell green
+      status: passing
+      file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
+
+    - test_name: test_the_report_states_the_runs_resource_disposition
+      description: A run that succeeded while keeping its workspaces says so in the verdict line and does not print "next: nothing" -- the exact line the filed issue quotes as the defect, printed over a run that had left a resource behind. Fails if the report states a verdict and not a disposition, which is the issue's own Expected section
+      status: passing
+      file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
+
+    - test_name: test_a_phase_that_fails_after_the_reviewers_reaches_every_surface
+      description: With every reviewer passing and the run's archive phase failing, the exit status, the stored report and the published event all say failed and the event names the phase. Fails if the report or the event is written before the phases that decide it -- the ordering a reviewer-phase failure cannot see, because it is known before either write whichever order they are in
+      status: passing
       file: tests/e2e-tests/review-harness/tests/review_gate_cells.rs
 
 ** M8: `ah claude` / `ah session new` start empty in an existing branch

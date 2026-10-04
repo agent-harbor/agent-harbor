@@ -590,7 +590,61 @@ impl ReviewRunSessions {
     /// an unreleased child resource is exactly how that resource becomes an
     /// orphan nothing can reach: the parent row was the only thing naming it.
     pub async fn finish_run(&self, outcome: TerminalOutcome, children_released: bool) {
+        self.finish_run_with_phases(outcome, children_released, &[]).await;
+    }
+
+    /// [`Self::finish_run`] for a run that has **phases of its own**, which may
+    /// not all have resolved.
+    ///
+    /// ## Why the ordering is enforced here and not asked of the caller
+    ///
+    /// For the reason the children ordering is. `specs/Task-Resource-Management.md`
+    /// §6 forbids a terminal parent over a live child, and this is the one
+    /// method that writes the parent's status, so it is where the refusal lives
+    /// rather than in each of the growing list of callers above it
+    /// ([`Self::settle_unfinished_reviewers`]). A run's own phases are the same
+    /// shape of fact on a different axis: a review run has parts that outlive
+    /// its reviewers — the collection, the coordinator merge and the
+    /// `--loop smart` conflict resolution inside it, the completion policy, the
+    /// archive, the teardown — and
+    /// `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M7
+    /// records a supervising agent reading its run as finished while a
+    /// resolution was still going, so that "the report of 'finished' was wrong
+    /// by the length of the resolution".
+    ///
+    /// A `pending_phases` that is not empty therefore leaves the parent
+    /// **non-terminal**, exactly as an unreleased child resource does, and for
+    /// the same reason: a parent marked done over work that has not happened is
+    /// a claim nothing can retract, and the row is the only thing a reader
+    /// following `session.finished` into the session graph has.
+    ///
+    /// `ah review`'s fan-out resolves every phase before it calls this, so in
+    /// the ordinary run this argument is empty and the branch is a **guard**
+    /// rather than a behaviour. That is deliberate: the guard is what makes
+    /// "only when the whole run is finished" a property of the write rather
+    /// than a property of where the call happens to sit, and the call site
+    /// moves every time a phase is added.
+    pub async fn finish_run_with_phases(
+        &self,
+        outcome: TerminalOutcome,
+        children_released: bool,
+        pending_phases: &[&str],
+    ) {
         self.parent_decided.store(true, std::sync::atomic::Ordering::SeqCst);
+        if !pending_phases.is_empty() {
+            // Said out loud, because a run that stops here has a caller waiting
+            // on a terminal state that is not coming, and the phase names are
+            // the whole diagnosis.
+            Self::complain(format_args!(
+                "the run's session stays non-terminal because {} of its own phase(s) have not \
+                 resolved: {}",
+                pending_phases.len(),
+                pending_phases.join(", ")
+            ));
+            self.settle_unfinished_reviewers(false).await;
+            self.set_status(&self.run_id.clone(), "stopping", false).await;
+            return;
+        }
         if children_released {
             // Children before parents, enforced HERE rather than asked of each
             // caller (`specs/Task-Resource-Management.md` §6).

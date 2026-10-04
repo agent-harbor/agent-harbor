@@ -141,9 +141,27 @@ DESCRIPTION
   torn down, and stored beside the daemon database. It therefore answers after
   an isolated workspace is gone, and it answers from the moment a run starts.
 
-  Output is concise by default: the verdict and the next action. `--detail` adds
-  the agent-written sections, which quote the reviewed material and are framed
-  as external input rather than as substrate-authored text.
+  Output is concise by default: the verdict, the retries and the next action.
+  `--detail` adds the agent-written sections, which quote the reviewed material
+  and are framed as external input rather than as substrate-authored text.
+
+  The concise output states four things beyond the verdict, and all four are
+  substrate-computed (Agent-Notification-Channel.md § "What a run's terminal
+  state is derived from, and what the report states"):
+
+    * the PHASE a run that is still going is in, named in the verdict line, so
+      "reviewers done, resolving conflicts" is distinguishable from "finished"
+      without reading a log. A finished run is in no phase and names none;
+    * which of the run's own PHASES did not succeed, when every worker passed
+      and the run failed anyway — the one case a reader is least equipped to
+      guess at, because no worker's account mentions it;
+    * the RETRIES each child cost: attempts made, retries delivered, the budget
+      and what is left of it. Without them a slow child and a child being
+      retried to exhaustion are the same observation;
+    * the run's RESOURCE DISPOSITION, when it is not "released". A run that kept
+      or could not release what it allocated says so here, because that is the
+      difference between "done" and "done, and something of yours is still
+      allocated", and the next action names it instead of "nothing".
 
 ARGS
   ID   The session or run id the notification named
@@ -580,6 +598,17 @@ agent rather than a reader of tables:
 reader who did not know to ask still learns that the session fanned out. A leaf
 reports `0`; a count the command could not compute reports `unknown` rather than
 `0`.
+
+For a session that is a **run with phases of its own** — `ah review` is the one
+today — `show` also reports the three facts `ah session report` carries, from
+the same record, so the two surfaces cannot disagree: a `Phase:` line while the
+run is live, a `Resources:` line naming the run's resource disposition, and one
+`Retries:` line per child that was retried. Under `--json` they are `phase`,
+`resourceDisposition` and `attempts`. They come from the stored report rather
+than from the `sessions` row, because they are facts about the run and the row
+has no column for them; a session that is not such a run, and a
+`--remote-server` target whose report store is not the caller's, report none of
+them rather than reporting them wrongly.
 
 **What the session DAG is, and is not.** It records what **Agent Harbor**
 spawned: every edge is written by the shared spawn path, so a worker is in the

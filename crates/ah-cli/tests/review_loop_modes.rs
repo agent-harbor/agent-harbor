@@ -61,17 +61,23 @@ use std::sync::Mutex;
 
 use ah_cli::implement::LoopMode;
 use ah_cli::review::{
-    CoordinatorBranchMode, ReviewManifestEntry, ReviewMergeBranch, ReviewMergeOutcome,
-    merge_review_branches, review_conflict_side, review_manifest_document,
-    review_merge_failure_message, review_run_owned_steps,
+    CoordinatorBranchMode, ReviewDisposition, ReviewManifestEntry, ReviewMergeBranch,
+    ReviewMergeOutcome, ReviewPhase, ReviewPhaseState, ReviewRunProgress, merge_review_branches,
+    review_conflict_side, review_manifest_document, review_merge_failure_message,
+    review_run_owned_steps,
 };
 use ah_cli::review_loop::{
     RESOLVED_BY_TRAILER, RESOLVER_AUTHOR_EMAIL, RESOLVER_AUTHOR_NAME, ReviewConflictLoop,
     ReviewConflictRequest, ReviewConflictResolverAgent, ReviewConflictSide,
     validate_review_loop_mode,
 };
+use ah_cli::review_session::ReviewRunSessions;
 use ah_cli::session_report::finish_report_with_loop;
-use ah_notification_routing::{FinishedRun, TerminalOutcome, WorkerVerdict};
+use ah_domain_types::AgentSoftware;
+use ah_local_db::TenantContext;
+use ah_notification_routing::{
+    FinishedRun, SessionLifecycle, TerminalOutcome, WorkerVerdict, lifecycle_of_status,
+};
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -1258,4 +1264,341 @@ fn the_resolvers_view_of_a_side_separates_the_verdict_from_the_prose() {
     );
     assert_eq!(side.verdict, "cancelled");
     assert_eq!(side.report, None);
+}
+
+// ---------------------------------------------------------------------------
+// M7: a run's session stays live through its post-reviewer phases
+// ---------------------------------------------------------------------------
+
+/// One observation of the two things a supervising agent can read about a live
+/// run, taken from inside the conflict resolution.
+#[derive(Debug)]
+struct LivenessSample {
+    /// What the run's own `sessions` row said.
+    session_status: String,
+    /// Whether the stored report said the run had finished.
+    report_state: ah_cli::session_report::ReportState,
+    /// Which phase the stored report named, if any.
+    report_phase: Option<String>,
+    /// What the stored report's one-line verdict read as.
+    report_verdict: String,
+}
+
+/// A resolver that, at the moment it is asked to resolve a conflict, makes the
+/// run try to settle itself and then records what a reader would have seen.
+///
+/// The settlement attempt is the point. The measured defect is a run that
+/// *decided it was finished* while `--loop smart` was still resolving, and the
+/// only way to pin the refusal is to ask for the terminal write at that moment
+/// — which is the one moment production must not grant it.
+struct SettlingResolver<'a> {
+    sessions: &'a ReviewRunSessions,
+    /// The ledger file, reopened for each sample so what is asserted is what
+    /// the ledger holds rather than what this handle remembers.
+    ledger: PathBuf,
+    reports: PathBuf,
+    run_id: String,
+    resolution: String,
+    samples: Mutex<Vec<LivenessSample>>,
+}
+
+impl SettlingResolver<'_> {
+    /// The run's phase ledger as it stands *inside* the coordinator merge: the
+    /// reviewers have finished and their commits are collected, and nothing
+    /// after the merge has happened.
+    fn mid_merge_progress() -> ReviewRunProgress {
+        let mut progress = ReviewRunProgress::new();
+        progress.resolve(ReviewPhase::Reviewers, ReviewPhaseState::Succeeded);
+        progress.resolve(ReviewPhase::Collection, ReviewPhaseState::Succeeded);
+        progress
+    }
+
+    async fn sample(&self) {
+        let session_status = session_status(&self.ledger, &self.run_id).await;
+        let report = ah_cli::session_report::load_report(&self.reports, &self.run_id)
+            .expect("the run's report is readable while the run is going");
+        self.samples.lock().expect("samples").push(LivenessSample {
+            session_status,
+            report_state: report.state,
+            report_phase: report.phase.clone(),
+            report_verdict: report.verdict(),
+        });
+    }
+
+    fn samples(&self) -> Vec<LivenessSample> {
+        std::mem::take(&mut *self.samples.lock().expect("samples"))
+    }
+}
+
+#[async_trait::async_trait]
+impl ReviewConflictResolverAgent for SettlingResolver<'_> {
+    async fn launch(
+        &self,
+        request: &ReviewConflictRequest,
+        prompt_file: &Path,
+    ) -> anyhow::Result<()> {
+        assert!(
+            prompt_file.exists(),
+            "the premise: a resolution really is in flight, so the resolver was handed a prompt"
+        );
+        // Before: what a reader sees while the resolution runs and nothing has
+        // asked the run to settle.
+        self.sample().await;
+        // The inversion, asked for directly: the run tries to write its
+        // terminal state with the merge phase still pending.
+        let progress = Self::mid_merge_progress();
+        assert_eq!(
+            progress.live_phase(),
+            Some(ReviewPhase::Merge),
+            "the premise: the phase in flight is the merge, which is where --loop smart \
+             resolves"
+        );
+        self.sessions
+            .finish_run_with_phases(TerminalOutcome::Succeeded, true, &progress.pending_phases())
+            .await;
+        // After: what a reader sees once the run has tried and been refused.
+        self.sample().await;
+
+        for path in &request.conflicts {
+            std::fs::write(request.worktree.join(path), &self.resolution)
+                .unwrap_or_else(|error| panic!("failed to write {path}: {error}"));
+        }
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        "settling resolver".to_string()
+    }
+}
+
+/// One session's `status` column, read through a second connection to the same
+/// file so what is asserted is what the ledger holds.
+async fn session_status(ledger: &Path, session_id: &str) -> String {
+    let database =
+        ah_local_db::Database::open_sqlite_path(ledger, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("reopen the run's ledger");
+    let store = ah_local_db::SessionStore::new(database.pool(), &TenantContext::default());
+    store
+        .get(session_id)
+        .await
+        .expect("read the run's session row")
+        .unwrap_or_else(|| panic!("{session_id} must have been registered"))
+        .status
+}
+
+/// With `--loop smart` resolving a conflict, the run's session and its stored
+/// report are both **non-terminal** until the resolution completes.
+///
+/// ## The measurement this reproduces
+///
+/// `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M7, "Status
+/// inversion": a supervising agent read its run's session as terminal while
+/// `--loop smart` was resolving a reviewer conflict, so "the report of
+/// 'finished' was wrong by the length of the resolution" — and on the run that
+/// was measured, the resolution was the longest thing the run did.
+///
+/// ## Why the cell asks for the terminal write rather than waiting for one
+///
+/// Because the property under test is a property of the **write**, not of where
+/// the call happens to sit. `ah review`'s fan-out resolves every phase before it
+/// settles, so a cell that merely watched would be asserting that a call nobody
+/// makes was not made — true, vacuous, and green for any implementation. So the
+/// resolver asks `finish_run_with_phases` for a terminal state at the one moment
+/// the run is not finished, and the refusal is what is asserted. That is the
+/// same shape as `a_run_cannot_go_terminal_over_a_reviewer_still_claiming_to_run`
+/// (M2) and for the same stated reason: the list of callers between a run's
+/// start and its settlement grows with every `?` added above them, so the
+/// ordering is enforced in the one method that writes the parent's status.
+///
+/// Both halves of what a caller reads are sampled, because they failed
+/// together: the `sessions` row (`ah session show`) and the stored report
+/// (`ah session report`, which `specs/Agent-Notification-Channel.md` § "The
+/// final report" makes the single advertised interface).
+///
+/// @tag review
+/// @tag ah-cli
+/// @tag session-lifecycle
+#[tokio::test]
+async fn test_a_runs_session_stays_live_through_post_reviewer_phases() {
+    let temp = TempDir::new().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let run_dir = temp.path().join("run");
+    let reports = temp.path().join("session-reports");
+    std::fs::create_dir_all(&run_dir).expect("create run dir");
+    std::fs::create_dir_all(&reports).expect("create the report store");
+    let base = init_repo(&repo);
+    reviewer_branch(&repo, &base, &SECURITY, "tracked.txt", "security-fix\n");
+    reviewer_branch(&repo, &base, &IDIOMS, "tracked.txt", "idioms-fix\n");
+
+    // The run as a session, in a ledger this cell owns: the real registrar,
+    // through the seam that exists so a test can take the production write path
+    // without setting process-wide environment variables.
+    let run_id = "6f1e5b0e-0000-4000-8000-000000000a07";
+    let ledger = temp.path().join("daemon.sqlite");
+    let sessions = ReviewRunSessions::with_database_path(&ledger, run_id)
+        .await
+        .expect("open the run's session database");
+    let reviewers = vec![SECURITY.reviewer.to_string(), IDIOMS.reviewer.to_string()];
+    sessions
+        .register_run("tracked.txt", &repo, AgentSoftware::Claude, &reviewers)
+        .await;
+    sessions.register_reviewers(&reviewers, &repo, AgentSoftware::Claude).await;
+    // Both reviewers have finished — which is the state the inversion was read
+    // in: every child terminal, and the run still working.
+    for reviewer in &reviewers {
+        sessions.reviewer_work_ended(reviewer).await;
+    }
+
+    // The report a caller polls, written by the production writer at spawn and
+    // advanced by the production phase recorder to the phase the merge is.
+    ah_cli::session_report::start_report(
+        &reports,
+        run_id,
+        "review",
+        "reviewers",
+        &reviewers,
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the run's report");
+    let mid_merge = SettlingResolver::mid_merge_progress();
+    ah_cli::session_report::record_report_progress(
+        &reports,
+        run_id,
+        &ah_cli::session_report::ReportProgress {
+            phase: mid_merge.phase_name(),
+            disposition: None,
+            attempts: &[],
+        },
+    )
+    .expect("record the live phase");
+
+    // PREMISE: before the merge, the run is live on both surfaces.
+    assert_eq!(
+        session_status(&ledger, run_id).await,
+        "running",
+        "the premise: the run's row is live before the merge"
+    );
+
+    let resolver = SettlingResolver {
+        sessions: &sessions,
+        ledger: ledger.clone(),
+        reports: reports.clone(),
+        run_id: run_id.to_string(),
+        resolution: "security-fix\nidioms-fix\n".to_string(),
+        samples: Mutex::new(Vec::new()),
+    };
+    let loop_ = ReviewConflictLoop {
+        mode: LoopMode::Smart,
+        agent: &resolver,
+        template: std::fs::read_to_string(repo_ah_lib_template())
+            .expect("the shipped conflict-resolution template"),
+        artifact_dir: run_dir.clone(),
+        check_override: Some(
+            "grep -q security-fix tracked.txt && grep -q idioms-fix tracked.txt".to_string(),
+        ),
+        sides: sides(),
+    };
+    let outcome = merge_review_branches(
+        &repo,
+        &format!("ah-review/{run_id}"),
+        &base,
+        &targets(),
+        CoordinatorBranchMode::ManualHandoff,
+        Some(&loop_),
+    )
+    .await
+    .expect("the merge itself does not error");
+
+    // PREMISE: the conflict was real and the resolution landed, so the samples
+    // below were taken while the run genuinely had work left to do.
+    let ReviewMergeOutcome::Success { resolutions, .. } = &outcome else {
+        panic!("expected Success after a resolved conflict, got {outcome:?}");
+    };
+    assert_eq!(
+        resolutions.len(),
+        1,
+        "one decision point was settled, so a resolution really was in flight: {resolutions:?}"
+    );
+
+    // THE CONCLUSION. Every sample taken during the resolution — including the
+    // one taken *after* the run asked to be marked finished — shows a run that
+    // has not finished, on both surfaces.
+    let samples = resolver.samples();
+    assert_eq!(
+        samples.len(),
+        2,
+        "two samples: before the settlement attempt and after it: {samples:?}"
+    );
+    for (index, sample) in samples.iter().enumerate() {
+        assert_eq!(
+            lifecycle_of_status(&sample.session_status),
+            SessionLifecycle::Live,
+            "sample {index}: the run's session must not be terminal while --loop smart is \
+             still resolving — it read {:?}, and a supervising agent reading that concludes \
+             the run is over: {samples:?}",
+            sample.session_status
+        );
+        assert_eq!(
+            sample.report_state,
+            ah_cli::session_report::ReportState::Running,
+            "sample {index}: and the single advertised interface must say so too: {samples:?}"
+        );
+        assert_eq!(
+            sample.report_phase.as_deref(),
+            Some(ReviewPhase::Merge.as_str()),
+            "sample {index}: naming the phase, so 'reviewers done, resolving conflicts' is \
+             distinguishable from 'finished' without reading a log: {samples:?}"
+        );
+        assert!(
+            sample
+                .report_verdict
+                .contains("running (phase merge — reviewers done, resolving conflicts)"),
+            "sample {index}: in the one line a reader is guaranteed to read: {:?}",
+            sample.report_verdict
+        );
+        assert!(
+            !sample.report_verdict.contains("succeeded"),
+            "sample {index}: and never as an outcome: {:?}",
+            sample.report_verdict
+        );
+    }
+
+    // And the settlement attempt was not merely ignored: the row says the run
+    // is stopping over phases that have not resolved, which is the signal a
+    // reconciler needs rather than silence.
+    assert_eq!(
+        samples[1].session_status, "stopping",
+        "the refused settlement leaves the row non-terminal and says which way: {samples:?}"
+    );
+
+    // THE OTHER DIRECTION, so the refusal is not unconditional: once every
+    // phase has resolved, the same method writes the terminal state.
+    let mut progress = mid_merge;
+    progress.resolve(ReviewPhase::Merge, ReviewPhaseState::Succeeded);
+    progress.resolve(ReviewPhase::PostCompletion, ReviewPhaseState::Succeeded);
+    progress.resolve(ReviewPhase::Archive, ReviewPhaseState::Succeeded);
+    progress.dispose(ReviewDisposition::Released);
+    assert!(
+        progress.is_complete(),
+        "the premise of this half: every phase has resolved"
+    );
+    sessions
+        .finish_run_with_phases(
+            progress.outcome().expect("a complete run has an outcome"),
+            true,
+            &progress.pending_phases(),
+        )
+        .await;
+    let settled = session_status(&ledger, run_id).await;
+    assert_eq!(
+        lifecycle_of_status(&settled),
+        SessionLifecycle::Ended,
+        "a run whose every phase has resolved does reach a terminal state; it read {settled:?}"
+    );
+    assert_eq!(
+        settled, "completed",
+        "with the outcome the phase set derived"
+    );
 }

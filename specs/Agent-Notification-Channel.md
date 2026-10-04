@@ -340,6 +340,51 @@ So the rules are:
   action. Detail comes from flags, on the same reasoning as `ah feedback show`:
   other modes cost tokens and are mainly needed after compaction.
 
+#### What a run's terminal state is derived from, and what the report states
+
+A run's terminal state is the conjunction of its workers' verdicts **and of every
+phase the run itself owns**. A review run's phases are its reviewers, the collection
+of their commits, the coordinator merge (including the `--loop smart` conflict
+resolution inside it), the completion policy, the archive, and the teardown that
+releases what the run allocated. The rules:
+
+- **A phase that has not resolved is not a success.** A run is not finished while
+  any phase of it is pending, and it may not publish `session.finished`, write a
+  finished report, or mark its session terminal until every one has. The failure
+  this forbids is a phase being terminal _by omission_ — a run whose state is
+  derived from the phases someone remembered to account for, with the rest silently
+  treated as done. It was measured: a supervising agent read its run as finished
+  while `--loop smart` was still resolving a reviewer conflict, and the report of
+  "finished" was wrong by the length of the resolution.
+- **A phase that errored fails the run, whatever its workers said.** A fan-out has
+  parts that can fail with every worker reporting success, which is why the report
+  names the part that failed rather than only the verdict. The exit status, the
+  published `session.finished` and the stored report are three views of one run and
+  must agree.
+- **The report states the run's resource disposition as well as its verdict.**
+  "Succeeded, and every resource released" and "succeeded, and three workspaces are
+  still held" are different outcomes for the reader even when the review itself is
+  identical, and `Task-Resource-Management.md` § "Summary" promises that anything
+  unresolved is surfaced to a human. A run left non-terminal over a resource it
+  could not release says so in the one interface a reader is told to use, instead of
+  only in a `sessions` row an operator would have to know to query. A disposition
+  other than "released" is not a failure — the review did succeed — and it is not an
+  unqualified success either, so the next action names it rather than reading
+  "nothing".
+- **Retry counts are part of the report.** A caller told only how long a run took
+  cannot tell a slow worker from one being retried, nor how close the run came to
+  exhausting its retry budget. The report therefore names, per child, the attempts
+  made, the retries delivered, the budget and what is left of it. All four are
+  substrate-computed, so they belong in the concise default rather than behind a
+  detail flag.
+- **Phase is legible while the run is live, by pull and never by push.** The stored
+  report names the phase a live run is in, so "reviewers done, resolving conflicts"
+  is distinguishable from "finished" without reading a log. This does **not** make a
+  phase transition an event: § "2. Something needs the parent's attention" lists
+  phase transitions among the things the channel does not carry, and that stands.
+  The phase is on the record a reader fetches when it decides to look, which is the
+  same boundary class 3 uses for external content.
+
 #### What the notification may say, and what it may not
 
 The notification may carry counts and states that Agent Harbor computed itself — "6
@@ -683,7 +728,7 @@ it should not.
 **An endpoint belongs to the launch that bound it.** An inherited one names a
 socket scoped to a different sub-session, and since `ah agent issue` prefers an
 endpoint and never falls back from one, a stale name makes a nested launch's
-confirmation be *refused* rather than merely ignored. The name is therefore
+confirmation be _refused_ rather than merely ignored. The name is therefore
 scrubbed on every launch path, and re-added only by the arm that bound one —
 which is what keeps the two routes from both being live for one producer.
 `ah agent issue` **names the route that served each event** in its own output,

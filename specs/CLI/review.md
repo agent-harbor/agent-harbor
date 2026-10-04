@@ -316,6 +316,36 @@ PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES
   fixes, commit their changes in isolated workspaces, and write the strict JSON
   report.
 
+  WHAT A RUN REPORTS ABOUT ITSELF
+
+  A review run is a session whose id is the run id, and
+  `ah session report <RUN_ID>` is the single advertised way to read it
+  (Agent-Notification-Channel.md § "The final report"). Four things about a
+  review in particular reach that report, and reach `ah session show` from the
+  same record:
+
+    * the PHASE the run is in while it is live — reviewers, collection, merge,
+      post-completion, archive, disposition — so a reader polling during a
+      `--loop smart` conflict resolution is told "reviewers done, resolving
+      conflicts" rather than only "running". A run's session and its report
+      reach a terminal state only once EVERY phase has resolved, the teardown
+      included;
+    * which of those phases did not succeed, when the reviewers all passed and
+      the run failed anyway. A reviewer that found a defect, fixed it, ran its
+      tests and committed honestly reports `pass` even when the nudge that
+      reached it could not be delivered, so a run's outcome is the conjunction
+      of its reviewers' verdicts AND of its own phases;
+    * the RETRIES each reviewer cost against the schema gate's nudge budget
+      (`Long-Horizon-Task-Execution.md`, "up to a configured limit"): attempts
+      made, nudges delivered, the budget and what is left of it. A reviewer that
+      exhausted the budget and a reviewer that was simply slow are otherwise the
+      same observation;
+    * the run's RESOURCE DISPOSITION — released, kept (`--keep-workspaces`), or
+      held, when the teardown could not let a workspace go. A held resource
+      leaves the run's session non-terminal on purpose, because the row is the
+      only thing that names what a reconciler would have to reach, and the
+      report says so rather than leaving it to a `sessions` query.
+
 EXAMPLES
   # Review current changes
   ah review changes

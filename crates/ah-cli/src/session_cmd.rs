@@ -793,10 +793,33 @@ pub async fn handle_session_command(
                     None
                 }
             };
+            // M7: the run's phase, its resource disposition and what each child
+            // cost in retries, from the one record that holds them. Read after
+            // the children for the same reason: a session that resolves must
+            // still render when this does not.
+            let run_report = stored_report_for(&args.session_id);
             if json {
                 let mut value =
                     serde_json::to_value(&response).context("failed to serialize the session")?;
                 if let Some(object) = value.as_object_mut() {
+                    if let Some(report) = &run_report {
+                        if let Some(phase) = &report.phase {
+                            object.insert("phase".to_string(), serde_json::json!(phase));
+                        }
+                        if let Some(disposition) = &report.disposition {
+                            object.insert(
+                                "resourceDisposition".to_string(),
+                                serde_json::json!(disposition),
+                            );
+                        }
+                        if !report.attempts.is_empty() {
+                            object.insert(
+                                "attempts".to_string(),
+                                serde_json::to_value(&report.attempts)
+                                    .context("failed to serialize the run's attempt counts")?,
+                            );
+                        }
+                    }
                     match &children {
                         Some(rows) => {
                             object.insert("childCount".to_string(), serde_json::json!(rows.len()));
@@ -821,6 +844,9 @@ pub async fn handle_session_command(
                     &args.session_id,
                     children.as_ref().map(Vec::len),
                 ));
+                if let Some(report) = &run_report {
+                    rendered.push_str(&format_session_run_progress(report));
+                }
                 write_stdout(rendered)
             }
         }
@@ -3065,6 +3091,62 @@ fn format_session_child_count(session_id: &str, children: Option<usize>) -> Stri
             "Children:  unknown (could not list sessions; try `ah session children {session_id}`)\n"
         ),
     }
+}
+
+/// The `Phase:`, `Resources:` and `Retries:` lines `ah session show` appends
+/// (milestone M7).
+///
+/// ## Why `show` reads the report store rather than the session row
+///
+/// Because the facts are the **run's**, not the session's, and the session row
+/// has nowhere to put them: `sessions` has no column for "which phase is this
+/// run in" and no column for "how many nudges did child three cost", and adding
+/// two would make them part of the REST contract for every session there is,
+/// including the eleven kinds of launch that have no phases at all. The run
+/// already assembles a durable record of exactly these facts in the report store
+/// (`crate::session_report`), keyed by the same id `show` was given, so `show`
+/// reads that record and both surfaces are projections of one source — which is
+/// M7's deliverable in so many words: "both the report and show projections read
+/// from it".
+///
+/// Empty for a session that has no stored report, which is every session that is
+/// not a run with phases, and for a `--api-base-url` target whose report store is
+/// not the caller's.
+pub(crate) fn format_session_run_progress(report: &crate::session_report::SessionReport) -> String {
+    let mut out = String::new();
+    if let Some(phase) = &report.phase {
+        match crate::review::review_phase_description(phase) {
+            Some(description) => out.push_str(&format!("Phase:     {phase} ({description})\n")),
+            None => out.push_str(&format!("Phase:     {phase}\n")),
+        }
+    }
+    if let Some(disposition) = &report.disposition {
+        out.push_str(&format!("Resources: {disposition}\n"));
+    }
+    // Only the children that were actually retried, which is what
+    // `specs/CLI/session.md` § `show` states ("one `Retries:` line per child
+    // that was retried") and the same filter `ah session report`'s
+    // `attempt_summary` applies. A line for every child — including the ones
+    // that got it right first time — is the failure
+    // `SessionReport::disposition_clause` names: a line printed on every run
+    // trains a reader to skip it, and then the one run where it matters is
+    // skipped too. The unfiltered set is still available, as `attempts` under
+    // `--json`, for a reader that wants the whole ledger.
+    for entry in report.attempts.iter().filter(|entry| entry.nudges_sent > 0) {
+        out.push_str(&format!("Retries:   {}\n", entry.line()));
+    }
+    out
+}
+
+/// The stored report for `session_id`, or `None` when there is none.
+///
+/// Never fatal and never a reason to refuse to render a session: a run with no
+/// report is the ordinary case for every session that is not a fan-out, and a
+/// report store that cannot be reached is a local-configuration fact rather than
+/// something about the session the caller asked about.
+fn stored_report_for(session_id: &str) -> Option<crate::session_report::SessionReport> {
+    let dir = crate::session_report::reports_dir().ok()?;
+    crate::session_report::load_report(&dir, session_id).ok()
 }
 
 fn session_list_filters(args: &SessionListArgs) -> FilterQuery {

@@ -657,3 +657,365 @@ pub fn assert_llm_traffic_was_mocked(result: &ReviewCommandResult) -> Result<()>
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Driving a real `ah review` against the SCRIPTED agent rather than the mocked
+// provider (milestone M7)
+// ---------------------------------------------------------------------------
+
+/// What a single review run driven by the `fake-claude-reviewer` shim should
+/// be.
+///
+/// ## Why this is a second entry point and not an option on [`ReviewRunOptions`]
+///
+/// Because it is a different **seam**, and the two cannot be composed. Every
+/// case above mocks the *provider* and runs the real `claude`, which is the
+/// right seam when what is under test involves credential projection, the
+/// agent's own argv contract, or its wire dialect — and
+/// [`assert_llm_traffic_was_mocked`] is what makes that fail closed. This one
+/// mocks the *agent binary* (through the production `AH_CLAUDE_BINARY`
+/// override, the same seam `crates/ah-cli/tests/launched_sub_session_notifications.rs`
+/// uses) and starts no provider at all, because what is under test is what the
+/// **coordinator** does with a reviewer whose report keeps failing validation:
+/// how many times it retries, what it reports about that, and whether the
+/// outcome it publishes agrees with its own exit status.
+///
+/// A real LLM cannot be asked to fail schema validation four times in a row,
+/// and a mocked provider would have to script four turns of a real agent's
+/// tool use to do it. The shim does it by construction, and the whole run —
+/// four launches of the real launcher — costs about thirty seconds with no
+/// model call.
+///
+/// Everything except the agent binary is real: the launcher, the recorder, the
+/// private recording daemon, the workspace provider, the schema gate and its
+/// nudge budget, the collection, the coordinator merge, the teardown, the
+/// session registrar and the notification queue.
+pub struct ScriptedReviewOptions<'a> {
+    /// Names this run's retained log file.
+    pub test_name: &'a str,
+    /// The run directory's name, which `ah review` uses as the RUN ID.
+    pub run_dir_name: &'a str,
+    /// The reviewers the run fans out to, in order.
+    pub reviewers: &'a [&'a str],
+    /// `--jobs`: how many reviewers run at once.
+    pub jobs: usize,
+    /// The `fake-claude-reviewer` binary, which only a test target can name
+    /// (`env!("CARGO_BIN_EXE_fake-claude-reviewer")` is not defined for this
+    /// library).
+    pub agent_binary: &'a Path,
+    /// `FAKE_CLAUDE_BEHAVIOR`. [`crate::behavior`] has the constants.
+    pub behavior: &'a str,
+    /// `--working-copy`, which selects the execution shape.
+    ///
+    /// `"worktree"` takes the prepared-workspaces path, where each reviewer
+    /// gets a workspace with a `baseCommit` and the fix-without-commit guard
+    /// applies. `"in-place"` with `jobs: 1` is the OTHER path and
+    /// `ah review`'s **default**: `ReviewExecution::uses_prepared_workspaces`
+    /// is `jobs > 1 || working_copy != in-place`, so that combination reaches
+    /// `run_single_reviewer`, a different gate call site with no workspace and
+    /// no base commit.
+    pub working_copy: &'a str,
+    /// Name the report path for the shim with `FAKE_CLAUDE_REPORT_PATH`,
+    /// instead of leaving it to find the path in the prompt.
+    ///
+    /// Needed on the in-place path and only there, and the reason is a property
+    /// of the prompt rather than a convenience. The prepared path writes the
+    /// report inside the reviewer's own workspace and puts the path in the
+    /// prompt **relative** to it (`output_file.strip_prefix(exec_path)`), which
+    /// is what the shim resolves against its working directory. The in-place
+    /// path writes it into the run directory and puts the **absolute** path in
+    /// the prompt, which the shim's parser does not reconstruct — it recovers
+    /// the text from `target/ah-review/` onwards and would resolve it against
+    /// the filesystem root. On that path the report's location is
+    /// `<run dir>/ah-review-<reviewer>.json`, which this harness composed, so
+    /// naming it is exact rather than a guess.
+    pub pin_report_path: bool,
+    /// `--keep-workspaces`, which makes the teardown promote each reviewer's
+    /// workspace to a persistent resource intent instead of releasing it.
+    ///
+    /// The flag is what makes a run's **resource disposition** something other
+    /// than `released`, which is the fact
+    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`
+    /// asked the report to state: "succeeded, and every resource released" and
+    /// "succeeded, and three workspaces are still held" are different outcomes
+    /// for the reader even when the review itself is identical.
+    pub keep_workspaces: bool,
+    /// Make the run's **archive** phase fail, by pre-creating
+    /// `<run dir>/reports` read-only.
+    ///
+    /// The archive is the one post-reviewer phase a fixture can fail on demand,
+    /// and it is the phase that resolves *after* the point the run used to
+    /// publish its `session.finished` and write its finished report. So it is
+    /// the only way to observe that those two moved: with them in their old
+    /// places, a run whose archive fails publishes `succeeded` and exits
+    /// non-zero, which is the filed defect in its second shape.
+    ///
+    /// `create_dir_all` accepts a directory that already exists whatever its
+    /// mode, so the run proceeds normally and only `fs::copy` into it fails.
+    pub fail_the_archive: bool,
+}
+
+/// One observation of the stored report, taken while the run was going.
+///
+/// Only the fields that change while a run is live, so a transcript of these is
+/// readable: everything else is either constant or the aftermath.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportSample {
+    /// Milliseconds since the run was spawned.
+    pub at_millis: u128,
+    /// `running` or `finished`.
+    pub state: String,
+    /// The phase the report named, if any.
+    pub phase: Option<String>,
+    /// The outcome the report stated, if any.
+    pub outcome: Option<String>,
+}
+
+/// The aftermath of a [`run_scripted_review`].
+pub struct ScriptedReviewResult {
+    /// The repository the review ran over.
+    pub repo: TempDir,
+    _agent_home: TempDir,
+    _output_root: TempDir,
+    /// The `AH_HOME` the review ran under.
+    pub caller_home: TempDir,
+    /// `--output-dir`, whose final component is the run id.
+    pub run_dir: PathBuf,
+    /// The run's id, which IS its run directory's name.
+    pub run_id: String,
+    /// The ledger the run registered its sessions in and published its one
+    /// `session.finished` into.
+    pub ledger: PathBuf,
+    /// Where `crate::session_report::reports_dir` resolved to for this run:
+    /// beside the ledger, which is what makes it predictable from here.
+    pub reports_dir: PathBuf,
+    /// The run's exit status and streams.
+    pub output: Output,
+    /// The retained log.
+    pub log: PathBuf,
+    /// Every observation of the stored report taken while the run was going,
+    /// in order, with the repeats collapsed.
+    ///
+    /// Collected unconditionally and cheaply (one `stat`+read of a small JSON
+    /// file every [`REPORT_POLL`]), because a cell that needs it cannot get it
+    /// afterwards — the states a run passes *through* are gone by the time the
+    /// process exits — and because a cell that does not need it still wants it
+    /// in its failure message.
+    pub report_samples: Vec<ReportSample>,
+}
+
+/// Run `ah review` once, for real, against the scripted agent, and wait for it.
+///
+/// `--no-sandbox` is passed, and the reason is **measured rather than
+/// preferred**. The Linux local sandbox builds the agent's environment from a
+/// closed allowlist (`agent::start::SANDBOX_RUNTIME_PARENT_ENV_VARS`, which M6
+/// of `milestones/2026-10-01-agentic-ux-improvements.milestones.org`
+/// deliberately left closed), and `FAKE_CLAUDE_BEHAVIOR` is not on it — so a
+/// sandboxed run reaches the shim with the variable **unset** and the shim
+/// falls back to its `success` script. Measured: the identical run with the
+/// flag dropped reported `succeeded: 1 reviewers, 1 passed, 0 failed` and sent
+/// zero nudges, with `"Touched by fake-claude-reviewer"` (the success script's
+/// marker) in the archived report. A sandboxed arm would therefore be a cell
+/// that silently tested the opposite of what it claims.
+///
+/// That is a limitation of this *fixture*, not an untested configuration of the
+/// subject: every phase, the report, the published event and the exit status
+/// are the **coordinator's**, and the coordinator is outside the sandbox in
+/// both postures. The sandbox decides what the reviewer's own process can
+/// reach, which is what M6's two-by-two covers.
+pub fn run_scripted_review(options: &ScriptedReviewOptions<'_>) -> Result<ScriptedReviewResult> {
+    anyhow::ensure!(
+        !options.reviewers.is_empty(),
+        "a review run needs at least one reviewer"
+    );
+    anyhow::ensure!(
+        options.agent_binary.is_file(),
+        "the scripted agent {} does not exist",
+        options.agent_binary.display()
+    );
+    let repo = seed_repo()?;
+    let caller_home = TempDir::new().context("create caller AH_HOME")?;
+    let agent_home = TempDir::new().context("create isolated agent home")?;
+    let output_root = TempDir::new().context("create review output root")?;
+
+    let run_dir = output_root.path().join(options.run_dir_name);
+    if options.fail_the_archive {
+        let archive = run_dir.join("reports");
+        fs::create_dir_all(&archive).context("create the archive directory")?;
+        let mut permissions = fs::metadata(&archive)?.permissions();
+        #[cfg(unix)]
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+        fs::set_permissions(&archive, permissions).context("seal the archive directory")?;
+    }
+    let ledger = caller_home.path().join("daemon.sqlite");
+    let reviewers = options.reviewers.join(",");
+    let jobs = options.jobs.max(1).to_string();
+
+    let mut command = Command::new(ah_binary_path());
+    command
+        .current_dir(repo.path())
+        .args([
+            "review",
+            "codebase",
+            "--agent",
+            "claude",
+            "--reviewers",
+            &reviewers,
+            "--jobs",
+            &jobs,
+            "--working-copy",
+            options.working_copy,
+            "--no-sandbox",
+            "--no-detach",
+            "--path",
+            "src",
+            "--output-dir",
+        ])
+        .arg(&run_dir)
+        .env("AH_HOME", caller_home.path())
+        // `AH_DAEMON_DB_PATH` takes PRECEDENCE over `AH_HOME` in
+        // `Database::default_daemon_path`, and the suite wrapper exports it for
+        // the whole run. Left inherited, this run's registration and its one
+        // event would land in the suite-wide ledger beside every other test's.
+        .env("AH_DAEMON_DB_PATH", &ledger)
+        // The whole seam: the production override that puts a stand-in where
+        // the real agent would be.
+        .env("AH_CLAUDE_BINARY", options.agent_binary)
+        .env(crate::BEHAVIOR_ENV, options.behavior)
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_DETACH_AGENTS")
+        .env_remove("AH_RECORDINGS_DIR")
+        .env_remove("AH_RECORD_OUT_FILE")
+        .env_remove("AH_REQUEST_CAPTURE")
+        .stdin(Stdio::null());
+    if options.keep_workspaces {
+        command.arg("--keep-workspaces");
+    }
+    if options.pin_report_path {
+        command.env(
+            crate::REPORT_PATH_HINT_ENV,
+            run_dir.join(format!("ah-review-{}.json", options.reviewers[0])),
+        );
+    } else {
+        // Removed rather than left inherited, so a stale export cannot make the
+        // shim write somewhere this run is not looking.
+        command.env_remove(crate::REPORT_PATH_HINT_ENV);
+    }
+    // Fence every home the parent might touch, so the developer's own profile
+    // is unreachable. The reviewer's own home is fenced by the launcher.
+    for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        command.env(key, agent_home.path());
+    }
+
+    // Files rather than pipes, for the reason `spawn_review_command` gives: a
+    // review run prints well past a pipe's buffer.
+    let stdout_path = output_root.path().join("ah-review.stdout");
+    let stderr_path = output_root.path().join("ah-review.stderr");
+    command
+        .stdout(Stdio::from(
+            fs::File::create(&stdout_path).context("create the run's stdout file")?,
+        ))
+        .stderr(Stdio::from(
+            fs::File::create(&stderr_path).context("create the run's stderr file")?,
+        ));
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("run ah review ({})", options.test_name))?;
+    // Sample the stored report while the run is going. The run is spawned
+    // rather than `status()`ed for exactly this: the phases a run passes
+    // *through* cannot be read from what it left behind.
+    let report_path =
+        reports_dir_for(caller_home.path()).join(format!("{}.json", options.run_dir_name));
+    let started = std::time::Instant::now();
+    let mut report_samples: Vec<ReportSample> = Vec::new();
+    let status = loop {
+        if let Some(status) = child.try_wait().context("poll the review process")? {
+            break status;
+        }
+        if let Some(sample) = read_report_sample(&report_path, started.elapsed().as_millis()) {
+            let changed = report_samples
+                .last()
+                .map(|last| {
+                    (&last.state, &last.phase, &last.outcome)
+                        != (&sample.state, &sample.phase, &sample.outcome)
+                })
+                .unwrap_or(true);
+            if changed {
+                report_samples.push(sample);
+            }
+        }
+        std::thread::sleep(REPORT_POLL);
+    };
+    let output = Output {
+        status,
+        stdout: fs::read(&stdout_path).unwrap_or_default(),
+        stderr: fs::read(&stderr_path).unwrap_or_default(),
+    };
+    let log = write_test_log(options.test_name, options.behavior, &output)?;
+    let reports_dir = reports_dir_for(caller_home.path());
+
+    Ok(ScriptedReviewResult {
+        repo,
+        _agent_home: agent_home,
+        _output_root: output_root,
+        caller_home,
+        run_dir,
+        run_id: options.run_dir_name.to_string(),
+        ledger,
+        reports_dir,
+        output,
+        log,
+        report_samples,
+    })
+}
+
+/// How often [`run_scripted_review`] samples the stored report.
+///
+/// 25ms, the interval `review_terminal_taxonomy.rs` already uses for the same
+/// job, so it is a known quantity rather than a new one. What the sampling has
+/// to catch is a phase window, and the widest one — the reviewer phase — is
+/// seconds wide by construction: the run drives a real launcher four times.
+pub const REPORT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Where `crate::session_report::reports_dir` resolves to for a run whose
+/// ledger is `<home>/daemon.sqlite`: beside the ledger.
+fn reports_dir_for(home: &Path) -> PathBuf {
+    home.join("session-reports")
+}
+
+/// One sample, or `None` while the report does not exist or is mid-write.
+///
+/// A failed read is `None` rather than an error: `store_report` writes through
+/// a temporary file and renames, so a reader never sees half a document, but it
+/// does see "not there yet" for the first moments of a run.
+fn read_report_sample(path: &Path, at_millis: u128) -> Option<ReportSample> {
+    let encoded = fs::read_to_string(path).ok()?;
+    let document: serde_json::Value = serde_json::from_str(&encoded).ok()?;
+    Some(ReportSample {
+        at_millis,
+        state: document.get("state")?.as_str()?.to_string(),
+        phase: document.get("phase").and_then(|value| value.as_str()).map(str::to_string),
+        outcome: document.get("outcome").and_then(|value| value.as_str()).map(str::to_string),
+    })
+}
+
+/// The sampled sequence, for a failure message.
+#[must_use]
+pub fn report_transcript(samples: &[ReportSample]) -> String {
+    let mut out = String::from(
+        "report samples (state, phase, outcome):
+",
+    );
+    for sample in samples {
+        out.push_str(&format!(
+            "  +{}ms  {}  phase={}  outcome={}
+",
+            sample.at_millis,
+            sample.state,
+            sample.phase.as_deref().unwrap_or("-"),
+            sample.outcome.as_deref().unwrap_or("-"),
+        ));
+    }
+    out
+}
