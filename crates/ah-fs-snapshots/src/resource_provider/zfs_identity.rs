@@ -140,6 +140,36 @@ fn is_zfs_target_absent_error(stderr: &str) -> bool {
     .iter()
     .any(|needle| stderr.contains(needle))
 }
+
+/// Whether **every** diagnostic in `stderr` is an exact-target absence.
+///
+/// `zfs list <names…>` exits **1** when any named target is missing, yet still
+/// prints the rows for the names that do exist. For a ledger-scoped inventory
+/// an absent target is the normal answer — it is precisely the signal the
+/// re-establishment pass looks for — so that exit must be read as success.
+/// Anything else on stderr (an unloaded module, a missing binary, permission
+/// denied) is an observation failure and must still fail loudly, so a single
+/// unrecognized line rejects the whole result. An empty stderr with a non-zero
+/// exit is unexplained and therefore also rejected.
+fn zfs_list_stderr_is_only_absences(stderr: &str) -> bool {
+    let mut saw_absence = false;
+    for line in stderr.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !is_zfs_target_absent_error(line) {
+            return false;
+        }
+        saw_absence = true;
+    }
+    saw_absence
+}
+
+/// How many substrate names one targeted `zfs list` may carry. Dataset names
+/// are short, so this stays far inside `ARG_MAX` while keeping the common case
+/// (a handful of active branches) to a single call.
+const ZFS_INVENTORY_TARGET_CHUNK: usize = 256;
 /// Stable lifecycle values shared with the daemon protocol.
 pub use ah_fs_snapshots_daemon::types::{
     ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE as ZFS_EPHEMERAL_WORKSPACE,
@@ -199,6 +229,69 @@ pub fn plan_clone_name(base_dataset: &str, branch_id: &str) -> String {
 /// The name of the workspace snapshot for `branch_id` on `dataset`.
 pub fn plan_snapshot_name(dataset: &str, branch_id: &str) -> String {
     format!("{dataset}@{ZFS_SNAPSHOT_MARKER}{branch_id}")
+}
+
+/// Every substrate name the ledger row behind `target` can occupy, or `None`
+/// when the row does not name its closure completely.
+///
+/// A ledger-scoped startup inventory is only correct if it asks about *all* of
+/// an intent's resources. That is more than `planned_name`: a ZFS workspace
+/// **closure** owns both the planned clone and a private origin snapshot, and
+/// the snapshot's name lives in the ledger only implicitly — derived from the
+/// clone exactly as [`crate::zfs_tokens::zfs_workspace_cleanup_token_from_intent`]
+/// derives it for cleanup. Missing it would leave the snapshot out of the
+/// reconciler's `matched` set, so a reap would destroy the clone and leak its
+/// origin.
+///
+/// Over-naming is harmless — an absent target simply does not come back — so
+/// the snapshot is derived whenever the planned clone carries its branch
+/// marker. Under-naming is not, so a row whose kind promises a closure but
+/// whose planned name does not carry that marker, or a starting point whose
+/// closure identity will not parse, returns `None` and the caller falls back
+/// to a full enumeration.
+pub fn zfs_intent_substrate_names(target: &ReestablishTarget) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let kind = target.resource_kind.as_str();
+    let push_closure_identity = |names: &mut Vec<String>, value: &str| -> bool {
+        match ah_local_db::ZfsStartingPointClosureIdentity::from_resource_identity(value) {
+            Ok(closure) => {
+                names.push(closure.dataset);
+                names.push(closure.snapshot);
+                true
+            }
+            Err(_) => false,
+        }
+    };
+
+    if matches!(
+        kind,
+        ah_local_db::ZFS_STARTING_POINT_CANDIDATE_KIND
+            | ah_local_db::ZFS_STARTING_POINT_CLOSURE_KIND
+    ) {
+        // A starting point's planned name IS its JSON dataset/snapshot closure.
+        if !push_closure_identity(&mut names, &target.planned_name) {
+            return None;
+        }
+    } else {
+        names.push(target.planned_name.clone());
+        let branch_suffix = format!("{ZFS_BRANCH_MARKER}{}", target.branch_id);
+        match target.planned_name.strip_suffix(&branch_suffix) {
+            Some(dataset) => names.push(plan_snapshot_name(dataset, &target.branch_id)),
+            // A closure whose planned clone is outside its durable branch
+            // identity cannot be derived; cleanup rejects such a row too.
+            None if kind.ends_with("workspace-closure") || kind == "closure" => return None,
+            None => {}
+        }
+    }
+
+    // The R2 write-back may have recorded a different substrate identity (or,
+    // for a starting point, the resolved closure).
+    if let Some(identity) = &target.identity {
+        if !push_closure_identity(&mut names, identity) {
+            names.push(identity.clone());
+        }
+    }
+    Some(names)
 }
 
 /// One row of `zfs list -H -p -o name,used,creation` output.
@@ -613,6 +706,100 @@ impl ZfsResourceProvider {
                 .is_some_and(|(dataset, _)| self.dataset_is_managed(dataset))
         }
     }
+
+    /// Turn one `zfs list -o <ZFS_INVENTORY_COLUMNS>` stdout into the AH-owned
+    /// resources it describes. Shared by the full-pool [`inventory`] and the
+    /// ledger-scoped [`inventory_targets`] so both apply the same ownership
+    /// gate, the same strict local-authority validation, and the same error
+    /// precedence to identical rows.
+    ///
+    /// Row processing is FILESYSTEM-FIRST and duplicate detection is per-type,
+    /// obtained by splitting the single output on the snapshot `@` separator.
+    fn discovered_from_inventory_rows(
+        &self,
+        stdout: &str,
+        deployment_id: &str,
+    ) -> Result<Vec<DiscoveredResource>> {
+        let (snapshot_rows, filesystem_rows): (Vec<_>, Vec<_>) = parse_zfs_inventory_output(stdout)
+            .into_iter()
+            .partition(|row| row.name.contains('@'));
+        let outputs = [("filesystem", filesystem_rows), ("snapshot", snapshot_rows)];
+        let mut discovered = Vec::new();
+        for (resource_type, rows) in outputs {
+            let mut names = std::collections::HashSet::new();
+            if rows.iter().any(|row| !names.insert(row.name.clone())) {
+                return Err(Error::provider(format!(
+                    "duplicate ZFS {resource_type} inventory row"
+                )));
+            }
+            for row in rows {
+                // Name-only recovery is intentionally available only inside
+                // this provider's configured AH dataset tree. A user-created
+                // `*-ah_clone_*` elsewhere in the pool is never ours to reap.
+                if !self.resource_is_managed(&row.name) {
+                    continue;
+                }
+                if !row.metadata_well_formed {
+                    continue;
+                }
+                // Fast path: the `zfs list` output above already carries the
+                // AH user properties. A row with NONE of them set can never
+                // validate — `observe_local_identity` would re-read the same
+                // absent properties and land in `Absent`/`Rejected`, both of
+                // which `continue` below — so skip the two `zfs get`
+                // subprocesses per such row. Without this, daemon startup
+                // (which awaits the M3/M4 passes before writing the pid
+                // file) shells out once per host dataset, which exceeds the
+                // daemon-startup timeouts on hosts with large non-AH ZFS
+                // inventories (docker/incus datasets). Rows carrying ANY AH
+                // signal still take the strict authority path, so the
+                // fail-closed posture is unchanged.
+                if row.branch_property.is_none()
+                    && row.owner_property.is_none()
+                    && row.lease_id_property.is_none()
+                    && row.lease_expires_epoch.is_none()
+                    && row.lifecycle.is_none()
+                {
+                    continue;
+                }
+                let actual = match self.observe_local_identity(&row.name)? {
+                    LocalAuthority::Present(identity) => identity,
+                    LocalAuthority::Absent => continue,
+                    LocalAuthority::Rejected(_) => {
+                        tracing::warn!(
+                            resource = %row.name,
+                            "skipping ZFS inventory row without valid local AH authority"
+                        );
+                        continue;
+                    }
+                };
+                let local_creation = match self.observe_local_creation_epoch(&row.name)? {
+                    LocalAuthority::Present(creation) => creation,
+                    LocalAuthority::Absent => continue,
+                    LocalAuthority::Rejected(_) => {
+                        tracing::warn!(
+                            resource = %row.name,
+                            "skipping ZFS inventory row without valid creation authority"
+                        );
+                        continue;
+                    }
+                };
+                let row_matches_local = row.owner_property.as_deref() == Some(&actual.owner)
+                    && row.branch_property.as_deref() == Some(&actual.branch)
+                    && row.lease_id_property.as_deref() == Some(&actual.lease_id)
+                    && row.lease_expires_epoch == i64::try_from(actual.lease_expires_epoch).ok()
+                    && row.lifecycle == Some(actual.lifecycle)
+                    && row.creation_epoch.and_then(|value| u64::try_from(value).ok())
+                        == Some(local_creation);
+                if row_matches_local {
+                    if let Some(res) = zfs_row_to_discovered(&row, deployment_id) {
+                        discovered.push(res);
+                    }
+                }
+            }
+        }
+        Ok(discovered)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -990,86 +1177,87 @@ impl ResourceProvider for ZfsResourceProvider {
                 out.stderr.trim()
             )));
         }
-        let (snapshot_rows, filesystem_rows): (Vec<_>, Vec<_>) =
-            parse_zfs_inventory_output(&out.stdout)
-                .into_iter()
-                .partition(|row| row.name.contains('@'));
-        let outputs = [("filesystem", filesystem_rows), ("snapshot", snapshot_rows)];
-        let mut discovered = Vec::new();
-        for (resource_type, rows) in outputs {
-            let mut names = std::collections::HashSet::new();
-            if rows.iter().any(|row| !names.insert(row.name.clone())) {
+        self.discovered_from_inventory_rows(&out.stdout, deployment_id)
+    }
+
+    /// A **ledger-scoped** inventory: one `zfs list` naming exactly the
+    /// substrate targets the caller already knows about, instead of enumerating
+    /// the whole pool.
+    ///
+    /// This is what takes the whole-pool scan off the daemon's readiness path.
+    /// A full `zfs list -t filesystem,snapshot` over this project's reference
+    /// host enumerates 763 rows in ~0.5-0.7 s behind a pool-wide lock (so
+    /// concurrent daemons serialize), while naming the targets answers in
+    /// ~10 ms. The startup passes only ever ask "is *this* branch's resource
+    /// up?", so the enumeration they pay for buys them nothing.
+    ///
+    /// A named target that does not exist is the **normal** answer here, not a
+    /// failure: `zfs list` exits 1 and writes `cannot open '<name>': dataset
+    /// does not exist` to stderr while still printing the rows for the names
+    /// that do exist. Those rows are parsed and the exit accepted; a stderr
+    /// carrying anything else still fails the query
+    /// (see [`zfs_list_stderr_is_only_absences`]).
+    async fn inventory_targets(
+        &self,
+        deployment_id: &str,
+        targets: &[String],
+    ) -> Result<Vec<DiscoveredResource>> {
+        // Duplicate names would make ZFS print a row twice and trip the
+        // duplicate-row guard below, so collapse them first. The order is
+        // irrelevant to the caller and deterministic for the test suite.
+        let unique: Vec<String> = targets
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique.is_empty() {
+            // Nothing in the ledger to ask about: the substrate is not
+            // consulted at all, which is the common case on a fresh daemon.
+            return Ok(Vec::new());
+        }
+        let mut stdout = String::new();
+        for chunk in unique.chunks(ZFS_INVENTORY_TARGET_CHUNK) {
+            let runner = self.runner.clone();
+            let chunk: Vec<String> = chunk.to_vec();
+            let out = tokio::task::spawn_blocking(move || {
+                let mut args: Vec<&str> = vec![
+                    "list",
+                    "-H",
+                    "-p",
+                    "-t",
+                    "filesystem,snapshot",
+                    "-o",
+                    ZFS_INVENTORY_COLUMNS,
+                ];
+                args.extend(chunk.iter().map(String::as_str));
+                runner.run("zfs", &args)
+            })
+            .await
+            .map_err(|error| {
+                Error::provider(format!("ZFS targeted inventory worker failed: {error}"))
+            })?;
+            if !out.success && !zfs_list_stderr_is_only_absences(&out.stderr) {
                 return Err(Error::provider(format!(
-                    "duplicate ZFS {resource_type} inventory row"
+                    "zfs list -t filesystem,snapshot <targets> failed: {}",
+                    out.stderr.trim()
                 )));
             }
-            for row in rows {
-                // Name-only recovery is intentionally available only inside
-                // this provider's configured AH dataset tree. A user-created
-                // `*-ah_clone_*` elsewhere in the pool is never ours to reap.
-                if !self.resource_is_managed(&row.name) {
-                    continue;
-                }
-                if !row.metadata_well_formed {
-                    continue;
-                }
-                // Fast path: the `zfs list` output above already carries the
-                // AH user properties. A row with NONE of them set can never
-                // validate — `observe_local_identity` would re-read the same
-                // absent properties and land in `Absent`/`Rejected`, both of
-                // which `continue` below — so skip the two `zfs get`
-                // subprocesses per such row. Without this, daemon startup
-                // (which awaits the M3/M4 passes before writing the pid
-                // file) shells out once per host dataset, which exceeds the
-                // daemon-startup timeouts on hosts with large non-AH ZFS
-                // inventories (docker/incus datasets). Rows carrying ANY AH
-                // signal still take the strict authority path, so the
-                // fail-closed posture is unchanged.
-                if row.branch_property.is_none()
-                    && row.owner_property.is_none()
-                    && row.lease_id_property.is_none()
-                    && row.lease_expires_epoch.is_none()
-                    && row.lifecycle.is_none()
-                {
-                    continue;
-                }
-                let actual = match self.observe_local_identity(&row.name)? {
-                    LocalAuthority::Present(identity) => identity,
-                    LocalAuthority::Absent => continue,
-                    LocalAuthority::Rejected(_) => {
-                        tracing::warn!(
-                            resource = %row.name,
-                            "skipping ZFS inventory row without valid local AH authority"
-                        );
-                        continue;
-                    }
-                };
-                let local_creation = match self.observe_local_creation_epoch(&row.name)? {
-                    LocalAuthority::Present(creation) => creation,
-                    LocalAuthority::Absent => continue,
-                    LocalAuthority::Rejected(_) => {
-                        tracing::warn!(
-                            resource = %row.name,
-                            "skipping ZFS inventory row without valid creation authority"
-                        );
-                        continue;
-                    }
-                };
-                let row_matches_local = row.owner_property.as_deref() == Some(&actual.owner)
-                    && row.branch_property.as_deref() == Some(&actual.branch)
-                    && row.lease_id_property.as_deref() == Some(&actual.lease_id)
-                    && row.lease_expires_epoch == i64::try_from(actual.lease_expires_epoch).ok()
-                    && row.lifecycle == Some(actual.lifecycle)
-                    && row.creation_epoch.and_then(|value| u64::try_from(value).ok())
-                        == Some(local_creation);
-                if row_matches_local {
-                    if let Some(res) = zfs_row_to_discovered(&row, deployment_id) {
-                        discovered.push(res);
-                    }
-                }
-            }
+            stdout.push_str(&out.stdout);
         }
-        Ok(discovered)
+        self.discovered_from_inventory_rows(&stdout, deployment_id)
+    }
+
+    /// The substrate names a daemon-startup inventory may be restricted to for
+    /// `intents` — every name those ledger rows authorize, or `None` when one
+    /// of them cannot be derived completely (then the caller keeps the full
+    /// enumeration rather than risking a hidden resource).
+    fn startup_inventory_scope(&self, intents: &[ReestablishTarget]) -> Option<Vec<String>> {
+        let mut names = std::collections::BTreeSet::new();
+        for intent in intents {
+            names.extend(zfs_intent_substrate_names(intent)?);
+        }
+        Some(names.into_iter().collect())
     }
 
     async fn destroy(&self, target: &DiscoveredResource) -> Result<DestroyOutcome> {
@@ -1558,6 +1746,10 @@ mod tests {
         everything_absent: bool,
         /// Exact destroy targets that should fail after being recorded.
         fail_destroy_targets: HashSet<String>,
+        /// Verbatim result for a `zfs list` that NAMES explicit targets. Lets a
+        /// test model what real ZFS does when one named dataset is absent
+        /// (exit 1, valid rows on stdout) and a genuine control-plane failure.
+        targeted_list_result: Option<CommandResult>,
     }
 
     impl FakeZfs {
@@ -1578,6 +1770,7 @@ mod tests {
                 existence_errors: std::collections::HashMap::new(),
                 everything_absent: false,
                 fail_destroy_targets: HashSet::new(),
+                targeted_list_result: None,
             }
         }
         fn absent() -> Self {
@@ -1617,18 +1810,57 @@ mod tests {
                 {
                     return CommandResult::failure(error.clone());
                 }
+                // Everything after the `-o <columns>` pair is an explicit
+                // target name: a LEDGER-SCOPED query rather than a whole-pool
+                // enumeration.
+                let targets: Vec<&str> = args
+                    .iter()
+                    .position(|arg| *arg == "-o")
+                    .map(|index| args[index.saturating_add(2)..].to_vec())
+                    .unwrap_or_default();
+                if !targets.is_empty() {
+                    if let Some(forced) = &self.targeted_list_result {
+                        return forced.clone();
+                    }
+                }
                 let per_type: Vec<&String> = requested
                     .iter()
                     .filter_map(|kind| self.list_stdout_by_type.get(*kind))
                     .collect();
+                let stdout = if per_type.is_empty() {
+                    self.list_stdout.clone()
+                } else {
+                    per_type.into_iter().cloned().collect::<Vec<String>>().concat()
+                };
+                if targets.is_empty() {
+                    return CommandResult {
+                        success: true,
+                        stdout,
+                        stderr: String::new(),
+                    };
+                }
+                // Model `zfs list <names…>`: only the named rows come back,
+                // and a name with no row makes the command exit non-zero while
+                // still printing the rows that do exist.
+                let kept: Vec<&str> = stdout
+                    .lines()
+                    .filter(|line| {
+                        line.split('\t').next().is_some_and(|name| targets.contains(&name))
+                    })
+                    .collect();
+                let missing: Vec<&&str> = targets
+                    .iter()
+                    .filter(|name| {
+                        !stdout.lines().any(|line| line.split('\t').next() == Some(**name))
+                    })
+                    .collect();
                 return CommandResult {
-                    success: true,
-                    stdout: if per_type.is_empty() {
-                        self.list_stdout.clone()
-                    } else {
-                        per_type.into_iter().cloned().collect::<Vec<String>>().concat()
-                    },
-                    stderr: String::new(),
+                    success: missing.is_empty(),
+                    stdout: kept.iter().map(|line| format!("{line}\n")).collect(),
+                    stderr: missing
+                        .iter()
+                        .map(|name| format!("cannot open '{name}': dataset does not exist\n"))
+                        .collect(),
                 };
             }
             if args.first() == Some(&"get") {
@@ -2531,6 +2763,261 @@ mod tests {
             "property-less row must issue no `zfs get`; log={}",
             log.display()
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Ledger-scoped startup inventory: the whole-pool enumeration must stay
+    // off the path the daemon awaits before writing its PID file.
+    // ------------------------------------------------------------------
+
+    fn reestablish_target(resource_kind: &str, planned_name: &str) -> ReestablishTarget {
+        ReestablishTarget {
+            branch_id: "branch-1".to_string(),
+            deployment_id: "ah-local".to_string(),
+            identity: None,
+            planned_name: planned_name.to_string(),
+            resource_kind: resource_kind.to_string(),
+        }
+    }
+
+    /// The fixture a scoped inventory is expected to find: one AH clone plus
+    /// the private origin snapshot of its closure.
+    fn scoped_inventory_fixture() -> (FakeZfs, String, String) {
+        let clone = "tank/work-ah_branch_branch-1".to_string();
+        let snapshot = "tank/work@ah_snapshot_branch-1".to_string();
+        let mut fake = FakeZfs::new();
+        fake.list_stdout_by_type.insert(
+            "filesystem".to_string(),
+            format!(
+                "{clone}\tbranch-1\tah-local\tzfs:clone:tank/work:branch-1\t1700000200\tephemeral-workspace\t1700000000\n"
+            ),
+        );
+        fake.list_stdout_by_type.insert(
+            "snapshot".to_string(),
+            format!(
+                "{snapshot}\tbranch-1\tah-local\tzfs:clone:tank/work:branch-1\t1700000200\tephemeral-workspace\t1700000000\n"
+            ),
+        );
+        fake.get_stdout_by_name
+            .insert(clone.clone(), local_identity_fixture("1700000200"));
+        fake.get_stdout_by_name
+            .insert(snapshot.clone(), local_identity_fixture("1700000200"));
+        (fake, clone, snapshot)
+    }
+
+    #[test]
+    fn startup_scope_covers_a_workspace_closures_private_origin_snapshot() {
+        // A `workspace-closure` intent owns BOTH the planned clone and a
+        // private origin snapshot the ledger names only implicitly. Scoping to
+        // `planned_name` alone would hide the snapshot from the reconciler's
+        // `matched` set, so a reap would destroy the clone and leak its origin.
+        let provider = ZfsResourceProvider::recovery_with_runner(Arc::new(FakeZfs::new()));
+        let scope = provider
+            .startup_inventory_scope(&[reestablish_target(
+                "persistent-workspace-closure",
+                "tank/work-ah_branch_branch-1",
+            )])
+            .expect("a derivable closure must be scopable");
+        assert_eq!(
+            scope,
+            vec![
+                "tank/work-ah_branch_branch-1".to_string(),
+                "tank/work@ah_snapshot_branch-1".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_scope_keeps_the_full_scan_when_a_closure_cannot_be_derived() {
+        // A closure whose planned clone sits outside its durable branch
+        // identity cannot be derived (cleanup rejects such a row too), so the
+        // scope must degrade to the full enumeration rather than to a
+        // silently incomplete answer.
+        let provider = ZfsResourceProvider::recovery_with_runner(Arc::new(FakeZfs::new()));
+        assert!(
+            provider
+                .startup_inventory_scope(&[reestablish_target(
+                    "persistent-workspace-closure",
+                    "tank/work-ah_branch_someone-else",
+                )])
+                .is_none()
+        );
+        // Likewise an unparseable starting-point closure identity.
+        assert!(
+            provider
+                .startup_inventory_scope(&[reestablish_target(
+                    ah_local_db::ZFS_STARTING_POINT_CLOSURE_KIND,
+                    "not-json",
+                )])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn startup_scope_expands_a_starting_points_dataset_and_snapshot() {
+        let provider = ZfsResourceProvider::recovery_with_runner(Arc::new(FakeZfs::new()));
+        let identity = ah_local_db::ZfsStartingPointClosureIdentity::new(
+            "tank/starting-points/base",
+            "tank/starting-points/base@ah_starting_point",
+        )
+        .expect("valid closure")
+        .to_resource_identity()
+        .expect("serializable closure");
+        let scope = provider
+            .startup_inventory_scope(&[reestablish_target(
+                ah_local_db::ZFS_STARTING_POINT_CLOSURE_KIND,
+                &identity,
+            )])
+            .expect("a parseable closure must be scopable");
+        assert_eq!(
+            scope,
+            vec![
+                "tank/starting-points/base".to_string(),
+                "tank/starting-points/base@ah_starting_point".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_provider_stack_issues_no_full_pool_enumeration() {
+        let log = test_log("startup-scoped-no-full-scan");
+        let _failure_log = FailureLog(log.clone());
+        // This is the test that makes the change stick: build the exact
+        // decorator stack `spawn_local_reconciler` builds for the AWAITED
+        // startup passes, drive it the M4 -> M3 -> M10 number of times, and
+        // assert on the recorded argv that the whole-pool `zfs list` never
+        // happens.
+        let (fake, clone, snapshot) = scoped_inventory_fixture();
+        let runner = Arc::new(fake);
+        let zfs = ZfsResourceProvider::recovery_with_runner(runner.clone());
+        let scope = zfs
+            .startup_inventory_scope(&[reestablish_target("persistent-workspace-closure", &clone)])
+            .expect("scopable intent");
+        let stack = crate::resource_provider::CachingResourceProvider::new(Box::new(
+            crate::resource_provider::ScopedInventoryProvider::new(Box::new(zfs), scope),
+        ));
+
+        for _ in 0..3 {
+            let discovered = stack.inventory("ah-local").await.expect("scoped inventory");
+            let mut names: Vec<&str> = discovered.iter().map(|r| r.identity.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                vec![clone.as_str(), snapshot.as_str()],
+                "log={}",
+                log.display()
+            );
+        }
+
+        let calls = runner.recorded();
+        std::fs::write(&log, format!("calls={calls:#?}\n")).expect("write scoped startup log");
+        let list_calls: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|call| call.get(1).map(String::as_str) == Some("list"))
+            .collect();
+        assert!(
+            !list_calls.is_empty(),
+            "the scoped pass must still consult ZFS; log={}",
+            log.display()
+        );
+        for call in &list_calls {
+            let named_targets = call
+                .iter()
+                .position(|arg| arg == "-o")
+                .is_some_and(|index| call.len() > index + 2);
+            assert!(
+                named_targets,
+                "every startup `zfs list` must name its targets (this one enumerates the whole \
+                 pool): {call:?}; log={}",
+                log.display()
+            );
+        }
+        // One scan, shared across the three passes by the caching decorator.
+        assert_eq!(list_calls.len(), 1, "log={}", log.display());
+        assert_eq!(
+            list_calls[0],
+            &vec![
+                "zfs".to_string(),
+                "list".to_string(),
+                "-H".to_string(),
+                "-p".to_string(),
+                "-t".to_string(),
+                "filesystem,snapshot".to_string(),
+                "-o".to_string(),
+                ZFS_INVENTORY_COLUMNS.to_string(),
+                clone.clone(),
+                snapshot.clone(),
+            ],
+            "log={}",
+            log.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_inventory_tolerates_an_absent_target() {
+        let log = test_log("targeted-inventory-absent-target");
+        let _failure_log = FailureLog(log.clone());
+        // `zfs list` exits 1 when a named dataset is gone, yet still prints the
+        // rows for the names that exist. An absent target is the NORMAL signal
+        // a re-establishment pass is looking for, so that exit must be read as
+        // success and the printed rows parsed.
+        let (fake, clone, _snapshot) = scoped_inventory_fixture();
+        let runner = Arc::new(fake);
+        let provider = ZfsResourceProvider::recovery_with_runner(runner.clone());
+
+        let discovered = provider
+            .inventory_targets(
+                "ah-local",
+                &[clone.clone(), "tank/work-ah_branch_vanished".to_string()],
+            )
+            .await
+            .expect("an absent target must not fail the query");
+
+        std::fs::write(&log, format!("discovered={discovered:#?}\n")).expect("write absent log");
+        assert_eq!(discovered.len(), 1, "log={}", log.display());
+        assert_eq!(discovered[0].identity, clone, "log={}", log.display());
+    }
+
+    #[tokio::test]
+    async fn targeted_inventory_fails_loudly_on_a_real_control_plane_error() {
+        // The absence tolerance must not swallow a genuine failure: an
+        // unloaded module or a permission denial is an observation failure,
+        // not proof that a dataset is gone.
+        let (mut fake, clone, _snapshot) = scoped_inventory_fixture();
+        fake.targeted_list_result = Some(CommandResult::failure(
+            "The ZFS modules are not loaded.\nTry running '/sbin/modprobe zfs'.",
+        ));
+        let provider = ZfsResourceProvider::recovery_with_runner(Arc::new(fake));
+        provider
+            .inventory_targets("ah-local", std::slice::from_ref(&clone))
+            .await
+            .expect_err("an unloaded ZFS module must fail the scoped query");
+
+        // Nor may one absent name excuse a second, genuine diagnostic in the
+        // same stderr.
+        let (mut fake, clone, _snapshot) = scoped_inventory_fixture();
+        fake.targeted_list_result = Some(CommandResult {
+            success: false,
+            stdout: String::new(),
+            stderr: "cannot open 'tank/gone': dataset does not exist\n\
+                     cannot open 'tank/locked': permission denied\n"
+                .to_string(),
+        });
+        let provider = ZfsResourceProvider::recovery_with_runner(Arc::new(fake));
+        provider
+            .inventory_targets("ah-local", &[clone])
+            .await
+            .expect_err("a non-absence diagnostic must still fail the scoped query");
+    }
+
+    #[tokio::test]
+    async fn targeted_inventory_with_no_targets_touches_no_substrate() {
+        // A daemon whose ledger holds no active ZFS intent must not run `zfs`
+        // at all on its startup path.
+        let runner = Arc::new(FakeZfs::new());
+        let provider = ZfsResourceProvider::recovery_with_runner(runner.clone());
+        assert!(provider.inventory_targets("ah-local", &[]).await.expect("empty").is_empty());
+        assert!(runner.recorded().is_empty());
     }
 
     #[tokio::test]
