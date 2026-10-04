@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 is completed pending independent review of slice M2c: M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; 2026-10-04) deliver every M2 deliverable and verification item; the blocked-item terminal error moved to M5 Outstanding Tasks.
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 stays in_progress for one task (M2 Outstanding Tasks): the independent M2c review (2026-10-04) found that a WebSocket response whose stream failed (a message over the frame limit, or a transport mismatch) never ends, so =is_finished()= routes every later response of the connection into that bypassed assembler; a fix and its regression test wait on branch =ap-m2c-review-ws-bypass-end= for a separate review. Otherwise M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; reviewed 2026-10-04) deliver every M2 deliverable and verification item. The blocked-item terminal error is an M6 Outstanding Task: M6 is the first milestone that runs a block-capable mode in the live proxy.
   :last_updated: 2026-10-04
   :current_milestone: M0
   :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
@@ -8907,7 +8907,7 @@
 
 ** M2: Provider-neutral logical-item transaction seam
    :PROPERTIES:
-   :status: completed
+   :status: in_progress
    :complexity: large
    :depends_on: M0
    :END:
@@ -8919,7 +8919,7 @@
     - [X] Define the internal asynchronous =CorrectionPlugin= interface and one
       host-owned decision pipeline used by built-in, subprocess, and any future
       Python, JavaScript, Lua, or Wasm adapter.
-    - [X] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
+    - [ ] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
       WebSockets. Buffer every repeated representation of an eligible item but
       continue streaming unrelated text and completed items when ordering allows.
     - [X] Key parallel calls independently by provider item ID and call ID; apply
@@ -9676,7 +9676,8 @@
       =test_logical_item_assembler_handles_arbitrary_fragmentation= and
       =test_unchanged_item_uses_lossless_fast_path=, extended in place. With
       them every M2 deliverable and verification item is complete and M2 is
-      =completed=. Everything is in =crates/ah-active-proxy=, still a leaf
+      =completed= (corrected by the independent review below: one WebSocket
+      defect keeps deliverable 3 open and M2 =in_progress=). Everything is in =crates/ah-active-proxy=, still a leaf
       library with no I/O and no clock. New dependencies, all already in the
       lockfile through =llm-api-proxy=: =bytes= 1 and =http= 1 (the MITM's
       =h2= stream hands DATA payloads over as =Bytes= and trailers as an
@@ -9813,7 +9814,8 @@
         =[DONE]= / =message_stop=) is unchanged: the spec assigns the
         adapter-qualified terminal or tool error to the integration, not to
         the seam, and no block-capable mode reaches the proxy before then. It
-        moved to M5 Outstanding Tasks. M2c gives the integration the
+        moved to M5 Outstanding Tasks (corrected by the independent review
+        below: M6 Outstanding Tasks). M2c gives the integration the
         primitives: =Http2ResponseSink::finish= reports a withheld frame
         instead of ending the stream, and an upstream reset ends it at once.
     - Tests (per-test logs under =target/test-logs/ah-active-proxy/=, 240 s
@@ -9946,6 +9948,173 @@
       =M:/ah-temp-apc-review/ap-m2c-run2-results=, =ap-m2c-mutants-rerun=
       and =ap-m2c-mutants-rerun2=.
 
+*** Implementation Details — M2c independent review, 2026-10-04
+    - Scope. An adversarial review of the uncommitted M2c slice on =agents=
+      =78f5f93d1=: every claim above re-checked against the code, RFC 9113,
+      the MITM (=crates/llm-api-proxy=: =proxy_http11_websocket=,
+      =handle_openai_responses_websocket=, tokio-tungstenite 0.24) and
+      =codex.rs=, plus new adversarial tests and mutants. One defect found
+      (below); M2 stays =in_progress= until its fix lands.
+    - Defect (MEDIUM, fails open). A WebSocket response whose stream failed
+      never ends. =stream_failure= puts the assembler in bypass, and
+      =push_message= then bypasses every message without looking for the
+      terminal event or a close, so =is_finished()= stays false and the
+      proxy routes every later response of the connection into the
+      bypassed assembler. Codex keeps one WebSocket per session, so one
+      oversized event (likeliest: a =response.completed= that echoes a large
+      output past a lowered frame limit) removes Active Proxy from the rest
+      of the session, silently after the one =StreamFailed= event. The same
+      holds after a =TransportMismatch=. Bytes are never lost, so it fails
+      open. The fix (=push_message= keeps recognizing a close message, and a
+      Responses terminal event by its top-level =type= read without decoding
+      the event, once the stream failed) and the regression test
+      =websocket_response_after_a_stream_failure_still_ends_at_its_terminal_event=
+      are on branch =ap-m2c-review-ws-bypass-end= for a separate review, as
+      the review does not land its own production code.
+    - Verdicts.
+      - Completeness. Deliverables 1, 2 and 4–7 and all seven verification
+        entries hold against their full descriptions; deliverable 3 is
+        unticked for the defect above. Earlier deferrals are resolved: the
+        HTTP/2 and WebSocket halves of both verification tests are real
+        (counts re-derived from this review's own run: 19,179 fragmentation
+        runs, 102 WebSocket fragmentations with 837 + 559 interleaved pings,
+        12,825 fast-path runs, 193 cancellation points, 2,934 aborts and
+        2,934 disconnects); =item/cancel= is the =CorrectionPlugin::cancel=
+        notification (a separate method, as the spec's JSON-RPC method is,
+        not a field of the stage request); "never passed to a rule" for a
+        failed item holds by construction, since a failed item is never a
+        =LogicalItem= the pipeline can take. =Content-Length= moved to M6.
+      - Where the blocked-item task lives: M6, not M5. M5 is observe-only and
+        =DecisionPipeline::verdict= never blocks in =observe=, so M5 cannot
+        produce a blocked item. M6 is the first milestone that runs a
+        non-observe pipeline in the live proxy (it releases corrected items
+        through the action gate and demotes a session "to observe-only"),
+        where a =block= failure policy or an upstream cancellation under
+        =block= withholds an item; M7 and M8 depend on M6. Nothing of it
+        belongs in M2: "Modes and failure behavior" requires an
+        adapter-qualified terminal or tool error, or termination with a
+        recorded failure. Releasing the frames after a block would instead
+        deliver =[DONE]= or =message_stop= for a stream that silently lacks
+        the item (and =response.completed= repeats the item, so it is
+        withheld as part of it). The seam's primitives suffice: the
+        =Blocked= disposition, =held_frames=, =Http2ResponseSink::finish=
+        returning =None=, and =disconnect=.
+      - HTTP/2. END_STREAM and trailers end the body (trailers carry
+        END_STREAM, §8.1); RST_STREAM aborts as an upstream cancellation
+        (§6.4); DATA or trailers after the end are typed errors (§5.1);
+        =finish= never ends the stream while a frame is withheld, sends
+        trailers only after the last DATA, and passes a reset at once;
+        DATA payloads are zero-copy slices no longer than the clamped
+        SETTINGS_MAX_FRAME_SIZE (§6.5.2). One imprecision: =reset= after a
+        complete response accepts any error code, not only the NO_ERROR the
+        notes and the doc comment name. That is the right behavior (the
+        response is complete, and the reset concerns only the request), so
+        only the wording is off.
+      - WebSocket. The shape matches the MITM and Codex: tokio-tungstenite
+        0.24 relays reassembled =tungstenite::Message= values,
+        =sec-websocket-extensions= is never forwarded, and one Responses
+        event arrives per text message, with several responses per
+        connection after a warmup. Control messages are =Control= frames
+        that carry nothing. Continuation frames never reach the proxy loop:
+        tungstenite reassembles them, and the tests feed it fragmented
+        frames. Apart from the defect above, the routing by =is_finished()=
+        holds.
+      - Cancellation. No partial transformed byte is released in any test;
+        each abandoned stage gets exactly one notice, after its future was
+        dropped; modes follow the ADR (upstream: the interrupted stage's
+        policy, =observe= always releases; downstream: =Discarded=); no
+        future, evaluation or registration leaks. H21 is equivalent (=finish=
+        already failed every open item and set the finished mode, so
+        =abort= emits nothing), and so is the default =cancel= body.
+        Observation: after an upstream abort the trailing frame (the
+        unframed residual of a partial SSE event) is released raw even when
+        it begins an echo of an item corrected earlier; it is provider bytes
+        of an event that never completes, which an SSE client discards.
+      - Off path. Independently re-derived from a clean worktree at
+        =78f5f93d1= (no lockfile swapping): =cargo tree --locked --offline -p
+        llm-api-proxy= with =-e normal,build,features= (6,197 lines), =-e
+        all= (6,260) and =-e all --target all= (6,977) are identical after
+        path normalization; the workspace feature graph differs only in
+        =ah-active-proxy='s own dependency lines; =ah-active-proxy= appears
+        nowhere in =llm-api-proxy='s graph, no crate depends on it, and the
+        =crates/llm-api-proxy= diff is empty.
+      - Mutation evidence. The first sweep's suspicious unviables were 57:
+        55 whose build phase exited =0xc0000142= (-1073741502) and 2 with
+        an exit 101 caused by the same DLL failure at link time
+        (=http2.rs= 226 =+= to =*=) or a genuine syntax error
+        (=assembler.rs= 1079 =>= to =<=). All 57 were re-run in
+        =ap-m2c-mutants-rerun=: none crashed again; 33 were caught, 22 are
+        unviable each with a real compiler error, and 2 were missed
+        (=rewriter.rs= 87 =+== to =*==, then caught in
+        =ap-m2c-mutants-rerun2=, and the equivalent default =cancel=). The
+        source diff the sweeps mutated is byte-identical to the tree under
+        review, and the sources match the author's SHA-256 record.
+    - Added tests (the review's, =tests/m2c_review_adversarial.rs=, 5):
+      - =websocket_terminal_event_mid_tool_call_ends_only_its_response=: a
+        warmup response, a response ended by =response.failed= or =error=
+        mid tool call, and a complete response on one connection, every
+        message fragmented with interleaved pings through tungstenite and
+        routed by =is_finished()=: exactly the open call fails
+        (=ProviderTerminated=), the interrupted response round-trips
+        exactly, and the next response equals the same events alone.
+      - =http2_reset_mid_correction_releases_only_provider_bytes_then_the_reset=:
+        RST_STREAM while two items are mid-correction (one stage applied,
+        the next never answers), real h2 both sides, under correct, enforce
+        and observe: only provider allocations (all of the prefix, or the
+        prefix before the first blocked item), then the reset even with
+        frames withheld, one notice per item, no leak; a reset with an
+        error code after a complete response changes nothing.
+      - =upstream_cancel_then_downstream_disconnect_discards_the_item=: the
+        first cause is kept, the plugin told it once, and the disconnected
+        rewriter discards the item; a blocked item is discarded by a later
+        disconnect, after which the sink needs no frame.
+      - =http2_sink_rechunks_at_exact_frame_size_boundaries=: =max - 1= to
+        =2 * max + 1= bytes at 16,384 and 65,535, zero-copy, through h2.
+      - =oversized_websocket_message_from_continuation_frames_passes_through=:
+        a message over the frame limit mid item, reassembled from a first
+        frame and 263 continuation frames with a ping after each, passes
+        through exactly.
+    - Evidence (native Windows x86-64, Repro dev environment; reviewed on
+      =78f5f93d1=, then rebased onto the =agents= tip and every gate re-run
+      before the push):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0= in a fresh target: the author's 69 run, 69 passed, 0
+        skipped; with the review's tests 74 run, 74 passed, 0 skipped.
+      - =cargo fmt -p ah-active-proxy --check=, strict crate clippy and the
+        hook-exact workspace clippy (=--locked --workspace --exclude
+        agent-client-protocol --tests --all-targets --all-features --no-deps
+        -- -D warnings=) pass; =ah lint=, =--check-tests= and
+        =--status-gate= report no issues.
+      - Mutation sample: cargo-mutants 27.1.0, =--in-diff= of the M2c
+        =src/= diff, =--shard 1/3= (52 mutants: =CancelSignal::watch=,
+        =CancelWatch= and its =Drop=, all of =encoder.rs='s and =http2.rs='s),
+        the whole package with the review's tests, =CARGO_TARGET_DIR= unset
+        so that each tree copy builds into its own target (the runner refuses
+        to start otherwise): 36 caught, 16 unviable (each a real compiler
+        error), 0 missed, 0 timed out, no =0xc0000142= build crash.
+      - Hand mutants (serial, in place, whole package, each restored and
+        SHA-256-verified in the same step; the no-change control passed): 22
+        mutants, 21 caught, 1 equivalent. Caught: a repeated =cancel=
+        reporting success (R1), a dropped watch removing the other
+        registrations (R2), a waker stored in the wrong registration (R3),
+        identical watch ids (R4), a discarded item recorded as blocked (R5),
+        with a delivered digest (R6) or with an upstream cause (R7), an
+        in-flight cancellation losing its cause (R9), a notice always naming
+        a downstream cause (R10), the first stage starting after the signal
+        fired (R11), the interrupted stage left unrecorded (R12), only a
+        downstream cause reported on the outcome (R13), a second
+        RST_STREAM accepted (R14), a disconnected stream ended normally
+        (R15), DATA after the end assembled (R16), trailers recorded as a
+        bare END_STREAM (R17), pings and pongs decoded as events (R18), bytes
+        in a WebSocket assembler not a mismatch (R19), an empty WebSocket
+        message dropped (R20), a little-endian close code (R21), and a
+        corrected WebSocket event re-encoded as SSE (R22). Equivalent: R8,
+        =disconnect= keeping the correction plans; after a disconnect
+        nothing reaches the encoder, so clearing them only frees memory.
+      - Logs: =target/test-logs/active-proxy-mutations/m2c-review-*.log=
+        and the per-test logs, archived with the cargo-mutants output to
+        =M:/campaign-test-logs-archive/ap-m2c-20261004/=.
+
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
       file-write, lifecycle and usage types.
@@ -9984,6 +10153,8 @@
       and WebSocket source, sink and re-encoding tests.
     - =crates/ah-active-proxy/tests/support/= — real =h2= and tungstenite
       framing helpers shared by the transport tests.
+    - =crates/ah-active-proxy/tests/m2c_review_adversarial.rs= — the M2c
+      independent review's adversarial transport and cancellation tests.
     - =crates/ah-active-proxy/tests/correction_client_accumulation.rs= — the
       M2b review's provider-SDK client-accumulation and digest checks.
     - =crates/ah-active-proxy/tests/logical_item_assembly.rs= — the M2
@@ -9998,9 +10169,24 @@
       =just test-active-proxy-m2-mutations= — the M2 mutation gate.
 
 *** Outstanding Tasks
-    - None. M2c delivered the M2c item (2026-10-04). The blocked-item
-      terminal error and the proxy-integration notes moved to M5
-      Outstanding Tasks.
+    - WebSocket response end after a stream failure (independent M2c review,
+      2026-10-04). After a message over =max_frame_bytes= (or a
+      =TransportMismatch=) the assembler is in bypass, and =push_message=
+      then never recognizes the response's terminal event or a close
+      message, so =is_finished()= stays false: the proxy keeps routing every
+      later response of the connection (every later Codex turn) into the
+      bypassed assembler, which passes them through undecoded. It is
+      lossless, so it fails open, but it silently removes Active Proxy from
+      the rest of the session. The likeliest trigger is a
+      =response.completed= that echoes a large output over a lowered frame
+      limit, so the oversized message can itself be the terminal event.
+      The fix and its regression test
+      (=websocket_response_after_a_stream_failure_still_ends_at_its_terminal_event=)
+      are on branch =ap-m2c-review-ws-bypass-end= for a separate review;
+      deliverable 3 is ticked and M2 completed once that lands.
+    - The blocked-item terminal error moved to M6 Outstanding Tasks and the
+      proxy-integration notes to M5 Outstanding Tasks (independent review
+      below).
 
 ** M3: Proxy-Side ah-plugin-host Adoption and Isolation Conformance
    :PROPERTIES:
@@ -10222,25 +10408,18 @@
       status: pending
 
 *** Outstanding Tasks
-    - From M2 (moved 2026-10-04). A blocked item: =ResponseRewriter=
-      withholds it and, by in-order release, everything after it
-      (=[DONE]=, =message_stop=, =response.completed=). Before any
-      block-capable mode reaches the proxy, the integrating milestone must
-      turn =Disposition::Blocked= into an adapter-qualified terminal or tool
-      error, or terminate the response with a recorded failure (spec "Modes
-      and failure behavior": the proxy "MUST NOT leave the client waiting
-      for an item completion event that will never arrive"); no milestone
-      deliverable names this yet. M2c's =Http2ResponseSink::finish= returns
-      =None= while a frame is withheld, so the integration can detect it.
-    - From M2 (2026-10-04). Wiring notes for the proxy loop: drop or
-      recompute =Content-Length= for a rewritten JSON body; feed each
+    - From M2 (2026-10-04). Wiring notes for the proxy loop: feed each
       =h2::RecvStream= DATA payload, its trailers and any =RST_STREAM= to
       =Http2ResponseSource= and send =Http2ResponseSink= frames through
       =send_h2_data=; start one assembler per WebSocket response (after each
       =response.create=) and route messages to the next one once
       =is_finished()=; fire the response's =CancelSignal= and call
       =ResponseRewriter::disconnect= when the agent connection closes, and
-      propagate it upstream (drop or reset the provider request).
+      propagate it upstream (drop or reset the provider request); release
+      every item the assembler fails with =release_unmodified=, since
+      observe never blocks. The blocked-item terminal error and the
+      =Content-Length= of a rewritten JSON body are M6 Outstanding Tasks:
+      observe neither blocks nor rewrites.
 
 ** M6: Rewrite ledger, action gate, and worldview convergence
    :PROPERTIES:
@@ -10294,6 +10473,36 @@
     - test_name: test_native_hook_cannot_double_mutate_owned_target
       description: An equivalent native command or file-content mutator is disabled, made audit-only, rejected as an ownership conflict, or causes observe-only demotion before silent correction.
       status: pending
+
+*** Outstanding Tasks
+    - From M2 (moved from M5 by the independent M2c review, 2026-10-04). A
+      blocked item: =ResponseRewriter= withholds it and, by in-order
+      release, everything after it (=[DONE]=, =message_stop=,
+      =response.completed=). Before a block-capable mode reaches the live
+      proxy, turn =Disposition::Blocked= into an adapter-qualified terminal
+      or tool error, or terminate the response with a recorded failure
+      (spec "Modes and failure behavior": the proxy "MUST NOT leave the
+      client waiting for an item completion event that will never
+      arrive"). It sits here because M6 is the first milestone that runs a
+      non-observe pipeline in the live proxy. M5 is observe-only, and
+      =DecisionPipeline::verdict= never blocks in =observe= (explicit
+      blocks, =block= failure policies and upstream cancellations all
+      release the original). M6 releases corrected items through the
+      action gate, demotes a session "to observe-only" on a convergence
+      mismatch and records typed block events, so there a rule's =block=
+      failure policy (M1's bounded =enforce= scope) or an upstream
+      cancellation under =block= can withhold an item. M7 (atomic failure,
+      "only an explicitly selected enforcement scope blocks") and M8
+      (direnv items "explicitly blocked" through the production MITM)
+      depend on M6 and inherit the requirement. The seam already gives the
+      integration what it needs: =settle= returns =Disposition::Blocked=,
+      =ResponseRewriter::held_frames= reports what is withheld,
+      =Http2ResponseSink::finish= returns =None= instead of ending the
+      stream, and =ResponseRewriter::disconnect=
+      discards every withheld frame before the adapter writes its terminal
+      error.
+    - From M2 (2026-10-04). Drop or recompute =Content-Length= for a
+      rewritten JSON body: M6 releases the first rewritten bytes.
 
 ** M7: Sandbox, fault isolation, and performance gates
    :PROPERTIES:
