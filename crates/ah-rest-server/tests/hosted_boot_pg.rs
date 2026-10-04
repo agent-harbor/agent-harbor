@@ -9316,6 +9316,12 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
             accrual_interval: Duration::from_secs(60),
             drain_interval: Duration::from_secs(60),
             billing_client_override: None,
+            // TPWI M20a: the default-closed third-party posture. `arm` returns
+            // disarmed for a request of nothing before any other boot step, so
+            // every refusal here still comes from the `instance_leases`
+            // posture check alone.
+            third_party_flags: ThirdPartyFeatureFlagRequest::none(),
+            third_party_harness_dir: None,
         })
         .await
         {
