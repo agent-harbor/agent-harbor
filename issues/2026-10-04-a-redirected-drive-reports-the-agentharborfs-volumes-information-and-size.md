@@ -60,6 +60,7 @@ intersection of the host's and the adapter's.
 
 ## Related
 
-- `issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`
-  (closed with this filing: the letter's own definition).
+- The 2026-10-03 issue about `QueryDosDevice` naming the branch for a
+  redirected drive, closed with this filing: the letter's own definition
+  (§ 5.8 "What a redirected drive letter reports").
 - `Local-Sandboxing-on-Windows.md` § 1.2, § 5.8.
