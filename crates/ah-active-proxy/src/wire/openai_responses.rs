@@ -169,16 +169,19 @@ impl ResponsesDecoder {
                 }
             }
             "response.content_part.done" => part_done(cx, data),
-            "response.completed" | "response.incomplete" | "response.failed" => {
-                response_terminal(cx, ty, data);
-            }
-            "error" => {
-                let reason = str_field(data, "message")
-                    .or_else(|| str_field(data, "code"))
-                    .unwrap_or("error")
-                    .to_owned();
-                cx.lifecycle(LifecycleKind::ProviderError, Some(reason.clone()));
-                cx.fail_all_open(&ItemFailureKind::ProviderTerminated { reason });
+            // `response.completed`, `.incomplete`, `.failed` and `error`:
+            // the one list the bypass also reads (`is_terminal_event`).
+            _ if is_terminal_type(ty) => {
+                if ty == "error" {
+                    let reason = str_field(data, "message")
+                        .or_else(|| str_field(data, "code"))
+                        .unwrap_or("error")
+                        .to_owned();
+                    cx.lifecycle(LifecycleKind::ProviderError, Some(reason.clone()));
+                    cx.fail_all_open(&ItemFailureKind::ProviderTerminated { reason });
+                } else {
+                    response_terminal(cx, ty, data);
+                }
             }
             // Annotations decorate finished text without changing it.
             "response.output_text.annotation.added" => {}
@@ -520,7 +523,10 @@ fn part_done(cx: &mut FrameCx<'_>, data: &Value) {
 }
 
 /// Event types after which the provider sends nothing more for the
-/// response: the three `response_terminal` events and `error`.
+/// response: the three [`response_terminal`] events and `error`. The decoder
+/// dispatches on this list ([`ResponsesDecoder::decode_event`]) and the
+/// bypass reads it ([`is_terminal_event`]), so the two cannot disagree on
+/// which events end a response.
 const TERMINAL_EVENT_TYPES: [&str; 4] = [
     "response.completed",
     "response.incomplete",
@@ -528,20 +534,134 @@ const TERMINAL_EVENT_TYPES: [&str; 4] = [
     "error",
 ];
 
-/// Whether a whole event payload is response-terminal, read without decoding
-/// the event: only the top-level `type` member is kept, and serde skips every
-/// other value without building it, so an event over the frame limit costs
-/// one bounded-memory pass. An unparseable payload is not terminal.
+fn is_terminal_type(ty: &str) -> bool {
+    TERMINAL_EVENT_TYPES.contains(&ty)
+}
+
+/// Whether a whole event payload is response-terminal, judged exactly as
+/// the decoder judges it but without building the document (for a message
+/// that already failed its stream, possibly over the frame limit).
+///
+/// The decoder parses the payload as UTF-8 into a [`Value`] and reads
+/// `str_field(&value, "type")`: the payload must be one valid JSON
+/// document, its top level an object (an array, a string or any other
+/// value is never an event), the last of duplicate `type` members wins, and
+/// only a string counts. [`EventHead`] walks every value through the same
+/// `deserialize_any` path [`Value`] takes, so the same syntax, UTF-8,
+/// escape, number-range and nesting checks reject the same payloads (every
+/// string, key or value, is parsed and so UTF-8-validated; any other
+/// non-ASCII byte is a syntax error), but keeps nothing beyond one flag; a
+/// `serde_json` scratch buffer for escaped strings is the only allocation. The decoder's resource limits
+/// (`max_frame_bytes`, depth, tokens) are deliberately not applied: the
+/// message may be the oversized one that failed the stream.
 pub(crate) fn is_terminal_event(payload: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Head<'a> {
-        #[serde(rename = "type", borrow, default)]
-        ty: Option<std::borrow::Cow<'a, str>>,
+    serde_json::from_slice::<EventHead>(payload).is_ok_and(|head| head.terminal)
+}
+
+/// The decoder's view of an event's top level: whether its (last) `type`
+/// member is a terminal event type. Deserializes from an object only.
+struct EventHead {
+    terminal: bool,
+}
+
+/// One JSON value, walked and discarded. For a string it records whether it
+/// is the key `type` and whether it is a terminal event type; every other
+/// value records neither ([`Walked::OTHER`]).
+struct Walked {
+    is_type_key: bool,
+    is_terminal_type: bool,
+}
+
+impl Walked {
+    const OTHER: Self = Self {
+        is_type_key: false,
+        is_terminal_type: false,
+    };
+}
+
+impl<'de> serde::Deserialize<'de> for EventHead {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HeadVisitor;
+        impl<'de> serde::de::Visitor<'de> for HeadVisitor {
+            type Value = EventHead;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an event object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<EventHead, A::Error> {
+                let mut terminal = false;
+                while let Some(key) = map.next_key::<Walked>()? {
+                    let value = map.next_value::<Walked>()?;
+                    if key.is_type_key {
+                        terminal = value.is_terminal_type;
+                    }
+                }
+                Ok(EventHead { terminal })
+            }
+        }
+        deserializer.deserialize_any(HeadVisitor)
     }
-    serde_json::from_slice::<Head<'_>>(payload)
-        .ok()
-        .and_then(|head| head.ty)
-        .is_some_and(|ty| TERMINAL_EVENT_TYPES.contains(&&*ty))
+}
+
+impl<'de> serde::Deserialize<'de> for Walked {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WalkVisitor;
+        impl<'de> serde::de::Visitor<'de> for WalkVisitor {
+            type Value = Walked;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Walked, E> {
+                Ok(Walked::OTHER)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Walked, E> {
+                Ok(Walked::OTHER)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Walked, E> {
+                Ok(Walked::OTHER)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Walked, E> {
+                Ok(Walked::OTHER)
+            }
+
+            fn visit_unit<E>(self) -> Result<Walked, E> {
+                Ok(Walked::OTHER)
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Walked, E> {
+                Ok(Walked {
+                    is_type_key: text == "type",
+                    is_terminal_type: is_terminal_type(text),
+                })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Walked, A::Error> {
+                while seq.next_element::<Walked>()?.is_some() {}
+                Ok(Walked::OTHER)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Walked, A::Error> {
+                while map.next_entry::<Walked, Walked>()?.is_some() {}
+                Ok(Walked::OTHER)
+            }
+        }
+        deserializer.deserialize_any(WalkVisitor)
+    }
 }
 
 fn response_terminal(cx: &mut FrameCx<'_>, ty: &str, data: &Value) {

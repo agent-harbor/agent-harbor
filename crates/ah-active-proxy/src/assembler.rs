@@ -1057,8 +1057,10 @@ impl ItemAssembler {
     /// an `error` event) or at a close message: every item still open fails
     /// as truncated, exactly as at the end of an HTTP body. A message larger
     /// than [`AssemblyLimits::max_frame_bytes`] fails the stream into
-    /// lossless pass-through. Every message, an empty one included, is
-    /// exactly one frame.
+    /// lossless pass-through. A response whose stream failed still ends at a
+    /// close message or at a message the decoder would read as its terminal
+    /// event, so the next response on the connection gets a fresh assembler.
+    /// Every message, an empty one included, is exactly one frame.
     pub fn push_message(
         &mut self,
         kind: MessageKind,
