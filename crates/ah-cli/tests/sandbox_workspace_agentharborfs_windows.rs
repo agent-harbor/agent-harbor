@@ -10139,6 +10139,174 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
     );
 }
 
+/// The keys of a `drive_alias_probe volume` run that describe what a drive
+/// letter names — each must read the same inside the sandbox as on the host.
+const VOLUME_REPORT_KEYS: &[&str] = &[
+    "QDD_W",
+    "QDD_A",
+    "QDD_SMALL",
+    "NT_LINK",
+    "QDD_LIST",
+    "VOLUME_NAME",
+    "VOLUME_NAME_SMALL",
+    "VOLUME_PATH",
+    "VOLUME_PATH_SMALL",
+    "DRIVE_TYPE",
+    "LOGICAL_DRIVE",
+];
+
+/// Run `drive_alias_probe volume <key> <letter> <path>` on the host, outside
+/// any sandbox: the answers a normal system gives.
+fn host_volume_report(
+    key: &str,
+    letter: char,
+    path: &std::path::Path,
+) -> std::collections::BTreeMap<String, String> {
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    let mut cmd = Command::new(&probe);
+    cmd.args(["volume", key, &format!("{letter}:")]).arg(path);
+    let output = bounded_command::output_bounded(cmd);
+    drive_alias_results(&output.stdout)
+}
+
+/// **A drive letter the § 5.8 map redirects reports the volume it names on the
+/// host** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "What a
+/// redirected drive letter reports").
+///
+/// The map points each redirected letter at the session's AgentHarborFS branch
+/// (or the branch's view of that drive), and until 2026-10-04 every API that
+/// reads the letter's definition said so: `QueryDosDevice("C:")` answered
+/// `\Device\HarddiskVolumeN\…\agentharborfs\branches\<id>` instead of
+/// `\Device\HarddiskVolumeN`
+/// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`,
+/// closed by this test's commit).
+///
+/// For the workspace's drive and, when the machine has one, a second drive
+/// holding the carve-out and blacklist roots (so it is redirected too), the
+/// probe's `volume` battery runs on the host and inside the sandbox, on the
+/// interpose transport (§ 5.8 map on) and the WinFsp transport, and every
+/// answer in [`VOLUME_REPORT_KEYS`] must be the host's: `QueryDosDeviceW` and
+/// `QueryDosDeviceA` (and their failure for a too-small buffer),
+/// `NtQuerySymbolicLinkObject` on `\??\<letter>` with its lengths, the
+/// letter's entries in the `QueryDosDeviceW(NULL)` listing,
+/// `GetVolumeNameForVolumeMountPointW` and `GetVolumePathNameW` (and their
+/// too-small-buffer failures), `GetDriveTypeW` and `GetLogicalDrives`. Session
+/// aliases keep their own answers
+/// (`e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system`).
+/// `GetVolumeInformationW` and `GetDiskFreeSpaceExW` are printed but not
+/// compared: the WinFsp volume answers them with its own file-system name,
+/// serial and size
+/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+#[test]
+fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
+    const TEST: &str = "redirected_drives_report_their_host_volume";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let roots_in = temp_root_off_drive(&std::env::temp_dir());
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let fixture = drive_alias_fixture(None, roots_in.as_deref());
+        // Every redirected drive: the workspace's, and the roots' when they
+        // are on another one.
+        let mut drives: Vec<(char, PathBuf)> = Vec::new();
+        for path in [fixture.workspace.path(), fixture.carveout.path()] {
+            if let Some(letter) = drive_letter_of(path) {
+                if !drives.iter().any(|(l, _)| *l == letter) {
+                    drives.push((letter, path.to_path_buf()));
+                }
+            }
+        }
+        let script = drives
+            .iter()
+            .map(|(letter, path)| {
+                format!(
+                    "\"$P\" volume VOL_{letter} {letter}: {path}; ",
+                    path = bash_single_quote(&path.to_string_lossy())
+                )
+            })
+            .collect::<String>();
+        let script = format!(
+            "P={probe}; {script}echo VOLUME_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe))
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(fixture.carveout.path())
+            .arg("--blacklist")
+            .arg(fixture.blacklist.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(fixture.workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("VOLUME_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let mut lines = Vec::new();
+        for (letter, path) in &drives {
+            let key = format!("VOL_{letter}");
+            let host = host_volume_report(&key, *letter, path);
+            for suffix in VOLUME_REPORT_KEYS {
+                let name = format!("{key}_{suffix}");
+                let want = host.get(&name).cloned().unwrap_or_else(|| "<missing>".into());
+                let got = sandboxed.get(&name).cloned().unwrap_or_else(|| "<missing>".into());
+                if want == "<missing>" {
+                    violations.push(format!("({label}) the host run printed no {name}"));
+                } else if !got.eq_ignore_ascii_case(&want) {
+                    violations.push(format!(
+                        "({label}) {name}: the host answers `{want}`, the sandbox `{got}`"
+                    ));
+                }
+            }
+            for (name, value) in host.iter().filter(|(k, _)| k.starts_with(&key)) {
+                lines.push(format!(
+                    "  {name}: host={value} sandbox={}",
+                    sandboxed.get(name).map(String::as_str).unwrap_or("<missing>")
+                ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A session whose roots span two drives runs like a single-drive one.**
 ///
 /// `Local-Sandboxing-on-Windows.md` § 5.8 redirects every drive a session's

@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-10-03
-  :revision: 7
+  :last_updated: 2026-10-04
+  :revision: 8
   :status: completed
   :current_milestone: M6 completed 2026-10-03; the initiative is complete — links (workspace, carve-out, both transports) and drive-letter aliases are virtualized, not refused; the spec (§ 1.2, § 5.11) describes the shipped behaviour, and the full Windows AgentHarborFS e2e file passes on both transports.
-  :next_steps: Two defects found during M5 remain open and are tracked as issues, outside this initiative — issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md (a session whose carve-out or blacklist root is on another drive than the workspace cannot start its first process, STATUS_DLL_NOT_FOUND; it also keeps a cross-drive alias chain covered by unit tests only) and issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md (QueryDosDevice of a § 5.8-redirected drive names the branch directory inside the sandbox).
+  :next_steps: None in this initiative. Both defects found during M5 are fixed (2026-10-03 and 2026-10-04, see the follow-up notes under M5); what remains — the WinFsp volume answering GetVolumeInformationW / GetDiskFreeSpaceExW for a redirected drive with its own name, serial and size — is tracked in issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -458,6 +458,13 @@
     runs the M5 alias test with the blacklist, carve-out and read-only roots
     on a second drive, on both transports, so the alias chain above is
     covered end to end.
+
+    Follow-up (2026-10-04): the =QueryDosDevice= issue is fixed — a
+    redirected letter reports the volume it names on the host
+    (=NtQuerySymbolicLinkObject=, =GetVolumeNameForVolumeMountPointW=,
+    =GetVolumePathNameW=), while session aliases keep their own answers
+    (=Local-Sandboxing-on-Windows.md= § 5.8 "What a redirected drive letter
+    reports"; =e2e_windows_sandbox_redirected_drives_report_their_host_volume=).
 
 ** M6: Retire the interim note and gate regressions
    :PROPERTIES:

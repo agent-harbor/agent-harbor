@@ -3391,6 +3391,192 @@ unsafe fn create_session_drive_link(
     unsafe { NtOpenSymbolicLinkObject(link_handle, desired_access, &oa) }
 }
 
+// ─── What a redirected drive letter reports (§ 1.2, § 5.8) ─────────────────
+//
+// The § 5.8 map points each redirected drive letter at the session's
+// AgentHarborFS branch (`\Device\…\branches\<id>`, or its `@<L>` view of
+// another drive), so the letter's symbolic link in the private directory
+// names the branch.  Every API that reads a drive letter's definition reads
+// that link — `QueryDosDeviceW` / `QueryDosDeviceA` open `\??\<L>:` and call
+// `NtQuerySymbolicLinkObject`, and so do MSYS2's and Cygwin's drive mappings
+// and any direct `Nt*` caller — so before this hook a sandboxed process was
+// told the branch's location where the host answers `\Device\HarddiskVolumeN`
+// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`).
+// § 1.2: within the boundary "the APIs that report on [operations] answer as
+// they would there".
+//
+// The hook answers a query on one of the launcher's redirect links with the
+// letter's pre-redirect NT device name, which the launcher resolved outside
+// the redirect and published (`ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES`,
+// the `nt_form` the host's own `QueryDosDeviceW` returned).  It changes the
+// report and nothing else: the link itself, and every path resolved through
+// it, still lead into the branch.  The shim's own reads of the live map
+// (`super::live_query_dos_device` — the T8 fallback gate must see the
+// redirect target) run under a hook guard and reach the unhooked function.
+// A session alias (M5) is a different link in the same directory, on a
+// letter the launcher never redirects, and keeps its own answer; a link
+// anywhere else — `\GLOBAL??\C:`, the logon session's map — is the host's
+// and is never touched.
+
+/// The session's private device-map directory, as the launcher published it
+/// (an absolute object path).  Latched: a launch-time property.
+fn session_device_map_directory() -> Option<&'static str> {
+    static DIRECTORY: once_cell::sync::OnceCell<Option<String>> = once_cell::sync::OnceCell::new();
+    DIRECTORY
+        .get_or_init(|| std::env::var(ah_win_device_map::ENV_DEVICE_MAP_DIRECTORY).ok())
+        .as_deref()
+}
+
+/// The pre-redirect identity of the drive letter a symbolic link object is
+/// the § 5.8 redirect of: `link_name` (the object's full name, from
+/// `NtQueryObject`) is a drive letter in the session's private `directory`
+/// and the launcher published an identity for that letter.  `None` for a
+/// link anywhere else and for a letter the launcher did not redirect — a
+/// session alias.  Pure, so it is unit-tested.
+fn redirect_identity_of_link<'a>(
+    link_name: &str,
+    directory: Option<&str>,
+    identities: &'a [ah_win_device_map::DriveVolumeIdentity],
+) -> Option<&'a ah_win_device_map::DriveVolumeIdentity> {
+    // Only the directory's absolute name: the object manager reports a link's
+    // full name, never the caller's `\??` spelling of it.
+    if !super::alias_broker::names_session_map(link_name, false, directory) {
+        return None;
+    }
+    let leaf = link_name.rsplit('\\').next()?;
+    let letter = ah_win_device_map::alias::drive_letter_of_device_name(leaf)?;
+    identities
+        .iter()
+        .find(|identity| identity.drive_letter.eq_ignore_ascii_case(&letter))
+}
+
+/// What `NtQuerySymbolicLinkObject` returns for a link whose target is
+/// `target_chars` UTF-16 units long and stored, as the system stores the links
+/// it creates for volumes, with a terminating NUL — so the link's
+/// `MaximumLength` is two bytes more than its `Length`.
+///
+/// The object manager's contract (ReactOS `NtQuerySymbolicLinkObject`,
+/// <https://github.com/reactos/reactos/blob/master/ntoskrnl/ob/oblink.c>,
+/// matching <https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-zwquerysymboliclinkobject>):
+/// with a `ReturnedLength` the caller is given the whole stored value
+/// (`MaximumLength` bytes), without one only `Length` bytes; a buffer smaller
+/// than that fails with `STATUS_BUFFER_TOO_SMALL` and writes nothing; either
+/// way `ReturnedLength` receives `MaximumLength`.  Pure.
+#[derive(Debug, PartialEq, Eq)]
+struct SymbolicLinkReply {
+    status: NTSTATUS,
+    /// Bytes of the stored value copied to the caller's buffer.
+    copied_bytes: usize,
+    /// The `Length` the caller's `UNICODE_STRING` is given on success.
+    length: u16,
+    /// What `*ReturnedLength` receives.
+    returned_length: u32,
+}
+
+fn symbolic_link_reply(
+    target_chars: usize,
+    caller_maximum_bytes: u16,
+    wants_returned_length: bool,
+) -> Option<SymbolicLinkReply> {
+    let length = u16::try_from(target_chars.checked_mul(2)?).ok()?;
+    let maximum = length.checked_add(2)?;
+    let used = if wants_returned_length {
+        maximum
+    } else {
+        length
+    };
+    Some(if caller_maximum_bytes >= used {
+        SymbolicLinkReply {
+            status: 0,
+            copied_bytes: usize::from(used),
+            length,
+            returned_length: u32::from(maximum),
+        }
+    } else {
+        SymbolicLinkReply {
+            status: STATUS_BUFFER_TOO_SMALL,
+            copied_bytes: 0,
+            length: 0,
+            returned_length: u32::from(maximum),
+        }
+    })
+}
+
+stackable_hooks::hook! {
+    unsafe fn NtQuerySymbolicLinkObject(
+        LinkHandle: HANDLE,
+        LinkTarget: *mut UNICODE_STRING,
+        ReturnedLength: *mut u32
+    ) -> NTSTATUS => agentharborfs_NtQuerySymbolicLinkObject {
+        // The kernel's answer first: an invalid handle, a handle without
+        // `SYMBOLIC_LINK_QUERY` or an unwritable buffer keeps the kernel's own
+        // error, exactly as outside the sandbox. Only an answer — or a
+        // too-small buffer for the branch's longer name — is replaced.
+        let status = stackable_hooks::call_next!(LinkHandle, LinkTarget, ReturnedLength);
+        if (status < 0 && status != STATUS_BUFFER_TOO_SMALL) || LinkTarget.is_null() {
+            return status;
+        }
+        let identities = super::redirected_drive_identities();
+        if identities.is_empty() {
+            return status;
+        }
+        // SAFETY: `LinkHandle` is the caller's handle, which the kernel just
+        // accepted for a query.
+        let Ok(name) = (unsafe { ah_win_device_map::object_name(LinkHandle) }) else {
+            return status;
+        };
+        let Some(identity) = redirect_identity_of_link(&name, session_device_map_directory(), identities) else {
+            return status;
+        };
+        let target: Vec<u16> = identity.nt_form.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: non-null, and the kernel accepted it as the caller's
+        // `UNICODE_STRING` for this call.
+        let caller = unsafe { &mut *LinkTarget };
+        // What the kernel already wrote into the caller's buffer (the
+        // branch's name), so none of it is left behind the host's.
+        let kernel_written = if status < 0 {
+            0
+        } else if ReturnedLength.is_null() {
+            usize::from(caller.Length)
+        } else {
+            // SAFETY: the kernel just wrote it.
+            (unsafe { *ReturnedLength }) as usize
+        }
+        .min(usize::from(caller.MaximumLength));
+        let Some(reply) = symbolic_link_reply(target.len() - 1, caller.MaximumLength, !ReturnedLength.is_null()) else {
+            return status;
+        };
+        if reply.status >= 0 {
+            let buffer = caller.Buffer as *mut u8;
+            let source = target.as_ptr() as *const u8;
+            // SAFETY: `reply.copied_bytes` is at most the caller's
+            // `MaximumLength` (checked by `symbolic_link_reply`) and at most
+            // `target`'s size in bytes; the zeroed tail stays within what the
+            // kernel wrote, itself within `MaximumLength`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(source, buffer, reply.copied_bytes);
+                if kernel_written > reply.copied_bytes {
+                    std::ptr::write_bytes(buffer.add(reply.copied_bytes), 0, kernel_written - reply.copied_bytes);
+                }
+            }
+            caller.Length = reply.length;
+        } else if kernel_written > 0 {
+            // The host's answer does not fit where the branch's did: fail as
+            // the kernel would, with nothing of the branch's name left behind.
+            // SAFETY: the kernel wrote these bytes, within `MaximumLength`.
+            unsafe { std::ptr::write_bytes(caller.Buffer as *mut u8, 0, kernel_written) };
+            caller.Length = 0;
+        }
+        if !ReturnedLength.is_null() {
+            // SAFETY: the caller's out-pointer, which the kernel just wrote.
+            unsafe { *ReturnedLength = reply.returned_length };
+        }
+        let outcome = if reply.status >= 0 { Outcome::Ok } else { Outcome::Error(reply.status as u32) };
+        log_hook_str("NtQuerySymbolicLinkObject", Some(&name), Some(&identity.nt_form), "redirected-drive-host-volume", outcome);
+        reply.status
+    }
+}
+
 stackable_hooks::hook! {
     unsafe fn NtFsControlFile(
         FileHandle: HANDLE,
@@ -3456,6 +3642,102 @@ stackable_hooks::hook! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identities() -> Vec<ah_win_device_map::DriveVolumeIdentity> {
+        vec![
+            ah_win_device_map::DriveVolumeIdentity {
+                drive_letter: 'C',
+                guid_form: r"\\?\Volume{0000000c-0000-0000-0000-000000000000}".to_string(),
+                nt_form: r"\Device\HarddiskVolume3".to_string(),
+            },
+            ah_win_device_map::DriveVolumeIdentity {
+                drive_letter: 'D',
+                guid_form: r"\\?\Volume{0000000d-0000-0000-0000-000000000000}".to_string(),
+                nt_form: r"\Device\HarddiskVolume7".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn only_the_launchers_redirect_links_report_the_host_volume() {
+        let dir = Some(r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7");
+        let ids = identities();
+        let nt = |name: &str, dir: Option<&str>| {
+            redirect_identity_of_link(name, dir, &ids).map(|i| i.nt_form.clone())
+        };
+        // The launcher's redirect of each drive, in any case.
+        assert_eq!(
+            nt(r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7\C:", dir).as_deref(),
+            Some(r"\Device\HarddiskVolume3")
+        );
+        assert_eq!(
+            nt(r"\SESSIONS\0\DOSDEVICES\00000000-0001\AH-SANDBOX-7\d:", dir).as_deref(),
+            Some(r"\Device\HarddiskVolume7")
+        );
+        // A session alias (M5): a letter the launcher did not redirect.
+        assert_eq!(
+            nt(r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7\X:", dir),
+            None
+        );
+        // The host's own links, another session's directory, a name that is
+        // not a drive letter, and no session at all.
+        assert_eq!(nt(r"\GLOBAL??\C:", dir), None);
+        assert_eq!(nt(r"\Sessions\0\DosDevices\00000000-0001\C:", dir), None);
+        assert_eq!(
+            nt(r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-8\C:", dir),
+            None
+        );
+        assert_eq!(
+            nt(
+                r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7\COM1",
+                dir
+            ),
+            None
+        );
+        assert_eq!(
+            nt(
+                r"\Sessions\0\DosDevices\00000000-0001\ah-sandbox-7\C:",
+                None
+            ),
+            None
+        );
+        // `\??` is the caller's spelling, never an object's own name.
+        assert_eq!(nt(r"\??\C:", dir), None);
+    }
+
+    #[test]
+    fn a_redirect_link_answers_as_a_volume_link_the_system_created() {
+        // `\Device\HarddiskVolume3`: 23 characters, stored with a NUL.
+        let ok = |copied_bytes, returned_length| SymbolicLinkReply {
+            status: 0,
+            copied_bytes,
+            length: 46,
+            returned_length,
+        };
+        let too_small = SymbolicLinkReply {
+            status: STATUS_BUFFER_TOO_SMALL,
+            copied_bytes: 0,
+            length: 0,
+            returned_length: 48,
+        };
+        // With a `ReturnedLength`, the whole stored value (NUL included).
+        assert_eq!(symbolic_link_reply(23, 48, true), Some(ok(48, 48)));
+        assert_eq!(symbolic_link_reply(23, 4096, true), Some(ok(48, 48)));
+        assert_eq!(symbolic_link_reply(23, 46, true), Some(too_small));
+        // Without one, only `Length` bytes.
+        assert_eq!(symbolic_link_reply(23, 46, false), Some(ok(46, 48)));
+        assert_eq!(
+            symbolic_link_reply(23, 45, false),
+            Some(SymbolicLinkReply {
+                status: STATUS_BUFFER_TOO_SMALL,
+                copied_bytes: 0,
+                length: 0,
+                returned_length: 48,
+            })
+        );
+        // A target no `UNICODE_STRING` can hold is not answered.
+        assert_eq!(symbolic_link_reply(40_000, u16::MAX, true), None);
+    }
 
     #[test]
     fn drive_letter_links_are_placed_by_the_directory_they_name() {

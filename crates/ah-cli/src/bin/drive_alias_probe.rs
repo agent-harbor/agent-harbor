@@ -43,6 +43,16 @@
 //!   process defined it must see the new alias.
 //! * `nt-link <key> <letter> <target>` — `NtCreateSymbolicLinkObject` of
 //!   `\??\<letter>`, then a read of `<letter>\seed.txt` through it.
+//! * `volume <key> <letter> <path>` — every API that reports which device or
+//!   volume a drive letter names, for `<letter>` and for `<path>` on it.
+//!   Run once on the host and once in the sandbox, the two outputs must agree
+//!   (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8): `QueryDosDeviceW` /
+//!   `QueryDosDeviceA` (all names, and with a buffer too small for them),
+//!   `NtQuerySymbolicLinkObject` on `\??\<letter>`, the drive letter's entries
+//!   in the `QueryDosDeviceW(NULL)` listing,
+//!   `GetVolumeNameForVolumeMountPointW`, `GetVolumePathNameW`,
+//!   `GetVolumeInformationW`, `GetDiskFreeSpaceExW`, `GetDriveTypeW` and
+//!   `GetLogicalDrives`.
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -439,6 +449,251 @@ mod win {
         }
     }
 
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtOpenSymbolicLinkObject(
+            link_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+        ) -> i32;
+        fn NtQuerySymbolicLinkObject(
+            link_handle: HANDLE,
+            link_target: *mut UnicodeString,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+
+    /// `NtQuerySymbolicLinkObject` on `\??\<letter>`: the link's active target,
+    /// its `Length` and the returned length, or the failing NTSTATUS.
+    fn nt_query_drive_link(letter: &str) -> Result<String, String> {
+        const SYMBOLIC_LINK_QUERY: u32 = 0x0001;
+        const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+        let mut name: Vec<u16> = format!(r"\??\{letter}").encode_utf16().collect();
+        let mut name_us = UnicodeString {
+            length: (name.len() * 2) as u16,
+            maximum_length: (name.len() * 2) as u16,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut attrs = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: std::ptr::null_mut(),
+            object_name: &mut name_us,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: every pointer is live for the call.
+        let status =
+            unsafe { NtOpenSymbolicLinkObject(&mut handle, SYMBOLIC_LINK_QUERY, &mut attrs) };
+        if status < 0 {
+            return Err(format!("open:{:#010x}", status as u32));
+        }
+        let mut buf = vec![0u16; 2048];
+        let mut target = UnicodeString {
+            length: 0,
+            maximum_length: (buf.len() * 2) as u16,
+            buffer: buf.as_mut_ptr(),
+        };
+        let mut returned = 0u32;
+        // SAFETY: `handle` is live; `target` describes `buf`.
+        let status = unsafe { NtQuerySymbolicLinkObject(handle, &mut target, &mut returned) };
+        // SAFETY: closes the link handle opened above.
+        unsafe { CloseHandle(handle) };
+        if status < 0 {
+            return Err(format!("query:{:#010x}", status as u32));
+        }
+        // `Length` covers the active target and the returned length the whole
+        // stored value (a NUL, or every stacked `DefineDosDevice` target).
+        Ok(format!(
+            "{} length={} returned={returned}",
+            String::from_utf16_lossy(&buf[..target.length as usize / 2]),
+            target.length
+        ))
+    }
+
+    /// A `NUL`-separated, double-`NUL`-terminated name list, `|`-joined.
+    fn multi_string<T: Copy + PartialEq + Default>(
+        buf: &[T],
+        to: impl Fn(&[T]) -> String,
+    ) -> String {
+        buf.split(|c| *c == T::default())
+            .filter(|s| !s.is_empty())
+            .map(to)
+            .collect::<Vec<_>>()
+            .join("|")
+    }
+
+    /// The `volume` battery (see the module docs). Every key is relative to
+    /// `<key>_`.
+    fn volume(key: &str, letter: &str, path: &str) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+            GetVolumePathNameW, QueryDosDeviceA,
+        };
+        let letter = letter.trim_end_matches(['\\', ':']).to_ascii_uppercase() + ":";
+        let root = format!(r"{letter}\");
+        print_result(&format!("{key}_QDD_W"), query(&letter));
+        let ansi: Vec<u8> = letter.bytes().chain(Some(0)).collect();
+        let mut abuf = vec![0u8; 4096];
+        // SAFETY: `ansi` is NUL-terminated; the buffer length is in characters.
+        let len = unsafe { QueryDosDeviceA(ansi.as_ptr(), abuf.as_mut_ptr(), abuf.len() as u32) };
+        print_result(
+            &format!("{key}_QDD_A"),
+            if len == 0 {
+                Err(last_error())
+            } else {
+                Ok(multi_string(&abuf[..len as usize], |s| {
+                    String::from_utf8_lossy(s).into_owned()
+                }))
+            },
+        );
+        // A buffer too small for the answer fails the call, on any system.
+        let wide = to_wide(&letter);
+        let mut small = [0u16; 4];
+        // SAFETY: as above.
+        let len = unsafe { QueryDosDeviceW(wide.as_ptr(), small.as_mut_ptr(), small.len() as u32) };
+        print_result(
+            &format!("{key}_QDD_SMALL"),
+            if len == 0 {
+                Err(last_error())
+            } else {
+                Ok(format!("len={len}"))
+            },
+        );
+        match nt_query_drive_link(&letter) {
+            Ok(target) => println!("{key}_NT_LINK=OK:{target}"),
+            Err(e) => println!("{key}_NT_LINK=ERR:{e}"),
+        }
+        // `QueryDosDeviceW(NULL)`: how often the letter is listed.
+        let mut list = vec![0u16; 1 << 20];
+        // SAFETY: a null name lists every DOS device; the length is in characters.
+        let len =
+            unsafe { QueryDosDeviceW(std::ptr::null(), list.as_mut_ptr(), list.len() as u32) };
+        print_result(
+            &format!("{key}_QDD_LIST"),
+            if len == 0 {
+                Err(last_error())
+            } else {
+                let names = multi_string(&list[..len as usize], String::from_utf16_lossy);
+                let count = names.split('|').filter(|n| n.eq_ignore_ascii_case(&letter)).count();
+                Ok(format!("{letter}x{count}"))
+            },
+        );
+        let wroot = to_wide(&root);
+        let mut vbuf = vec![0u16; 260];
+        // SAFETY: `wroot` is NUL-terminated; the length is in characters.
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(wroot.as_ptr(), vbuf.as_mut_ptr(), vbuf.len() as u32)
+        };
+        print_result(
+            &format!("{key}_VOLUME_NAME"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(multi_string(&vbuf, String::from_utf16_lossy))
+            },
+        );
+        // A buffer too small for a volume GUID path.
+        let mut vsmall = [0u16; 10];
+        // SAFETY: as above.
+        let ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                wroot.as_ptr(),
+                vsmall.as_mut_ptr(),
+                vsmall.len() as u32,
+            )
+        };
+        print_result(
+            &format!("{key}_VOLUME_NAME_SMALL"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(String::new())
+            },
+        );
+        let wpath = to_wide(path);
+        let mut pbuf = vec![0u16; 1024];
+        // SAFETY: `wpath` is NUL-terminated; the length is in characters.
+        let ok =
+            unsafe { GetVolumePathNameW(wpath.as_ptr(), pbuf.as_mut_ptr(), pbuf.len() as u32) };
+        print_result(
+            &format!("{key}_VOLUME_PATH"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(multi_string(&pbuf, String::from_utf16_lossy))
+            },
+        );
+        // A buffer too small for the mount point.
+        let mut psmall = [0u16; 2];
+        // SAFETY: as above.
+        let ok =
+            unsafe { GetVolumePathNameW(wpath.as_ptr(), psmall.as_mut_ptr(), psmall.len() as u32) };
+        print_result(
+            &format!("{key}_VOLUME_PATH_SMALL"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(String::new())
+            },
+        );
+        let mut label = vec![0u16; 261];
+        let mut fs_name = vec![0u16; 261];
+        let (mut serial, mut max_component, mut flags) = (0u32, 0u32, 0u32);
+        // SAFETY: every output buffer is writable for the length passed.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wroot.as_ptr(),
+                label.as_mut_ptr(),
+                label.len() as u32,
+                &mut serial,
+                &mut max_component,
+                &mut flags,
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+        print_result(
+            &format!("{key}_VOLUME_INFO"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(format!(
+                    "fs={} serial={serial:#010x} flags={flags:#010x} max={max_component} label={}",
+                    multi_string(&fs_name, String::from_utf16_lossy),
+                    multi_string(&label, String::from_utf16_lossy)
+                ))
+            },
+        );
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        // SAFETY: `wroot` is NUL-terminated; the outputs are writable.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wroot.as_ptr(),
+                &mut avail,
+                &mut total,
+                &mut free,
+            )
+        };
+        print_result(
+            &format!("{key}_DISK_TOTAL"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(format!("{total}"))
+            },
+        );
+        // SAFETY: `wroot` is NUL-terminated.
+        let drive_type = unsafe { GetDriveTypeW(wroot.as_ptr()) };
+        println!("{key}_DRIVE_TYPE=OK:{drive_type}");
+        // `GetLogicalDrives`: is the letter's bit set?
+        // SAFETY: no arguments.
+        let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let bit = u32::from(letter.as_bytes()[0] - b'A');
+        println!("{key}_LOGICAL_DRIVE=OK:{}", (drives >> bit) & 1);
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -482,6 +737,10 @@ mod win {
             }
             "query" => {
                 print_result(&arg(2), query(&arg(3)));
+                std::process::ExitCode::SUCCESS
+            }
+            "volume" => {
+                volume(&arg(2), &arg(3), &arg(4));
                 std::process::ExitCode::SUCCESS
             }
             "read" => {

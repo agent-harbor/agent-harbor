@@ -117,7 +117,7 @@ fn evaluate_kbp_fallback_availability() -> bool {
         );
         return false;
     }
-    let Some(actual) = query_dos_device(&drive) else {
+    let Some(actual) = super::live_query_dos_device(&drive) else {
         log_hook_str(
             "kbp_fallback",
             Some(&drive),
@@ -167,37 +167,6 @@ fn evaluate_kbp_fallback_availability() -> bool {
         Outcome::Ok,
     );
     matches
-}
-
-/// `QueryDosDeviceW(<name>)`, resolved against **this** process's device
-/// map. Returns the first (primary) target name, or `None` on failure.
-fn query_dos_device(name: &str) -> Option<String> {
-    use std::os::windows::ffi::OsStringExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryDosDeviceW(lpDeviceName: *const u16, lpTargetPath: *mut u16, ucchMax: u32) -> u32;
-    }
-
-    // Strip any trailing separator: `QueryDosDeviceW` wants `"D:"`, not
-    // `"D:\"` — the latter returns ERROR_FILE_NOT_FOUND, which would
-    // silently disable the fallback for a cosmetic reason.
-    let name = name.trim_end_matches(['\\', '/']);
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-
-    // `QueryDosDeviceW` writes a NUL-separated, double-NUL-terminated
-    // list when a name has multiple targets. 1024 UTF-16 units is ample
-    // for a device path; on overflow we simply report "unknown" and fail
-    // closed rather than growing the buffer, because a device path that
-    // long is not something this gate should be silently accepting.
-    let mut buf = vec![0u16; 1024];
-    let len = unsafe { QueryDosDeviceW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-    if len == 0 {
-        return None;
-    }
-    // Take the first NUL-terminated string in the returned list.
-    let first_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(std::ffi::OsString::from_wide(&buf[..first_len]).to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

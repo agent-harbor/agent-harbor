@@ -4538,3 +4538,53 @@ single-drive row running.
   The § 5.10 respelling, where enabled, already used the pre-redirect volume
   identity the launcher publishes for every redirected drive. Not
   benchmarked: no bench workload has roots on a second drive.
+
+### 2026-10-04 — A redirected drive letter reports the volume it names on the host
+
+Inside a session with the § 5.8 map, `QueryDosDevice("C:")` answered the
+branch directory (`\Device\HarddiskVolume5\…\agentharborfs\branches\<id>@C`)
+where the host answers `\Device\HarddiskVolume5`. Confirmed on `agents` @
+`c4deeab04` for both letters of a two-drive session, on the interpose
+transport (map on) and the WinFsp transport, with a new probe battery
+(`drive_alias_probe volume`) that asks every API reporting what a letter is.
+It found three more answers with the same cause — the letter's link names a
+directory on the WinFsp volume: `NtQuerySymbolicLinkObject` on `\??\C:` (the
+layer under `QueryDosDevice`), `GetVolumeNameForVolumeMountPointW("C:\")`
+(`ERROR_INVALID_FUNCTION` instead of `\\?\Volume{…}\`) and
+`GetVolumePathNameW("C:\Users\…")` (`C:\Users\` instead of `C:\`). The
+letter's entries in `QueryDosDevice(NULL)`, `GetLogicalDrives` and
+`GetDriveTypeW` already matched the host.
+
+- **Fix.** The shim answers from the host's own records, which the launcher
+  already publishes for the `GetFinalPathNameByHandleW` volume forms
+  (`AGENTHARBORFS_DRIVE_VOLUME_IDENTITIES`): an `NtQuerySymbolicLinkObject`
+  hook replaces the answer for the launcher's redirect links — identified by
+  the object's name, a letter in the session's private directory with a
+  published identity — with the pre-redirect NT device name, under the object
+  manager's length rules; `GetVolumeNameForVolumeMountPointW` answers a
+  redirected root with its published volume GUID path; `GetVolumePathNameW`
+  answers a path on a redirected letter with the longest system-wide mount
+  point above it (mount manager enumeration, which does not go through the
+  device map). Session aliases (M5) are other links and keep their answers.
+  The shim's own reads of the live map — the T8 fallback gate must see the
+  redirect target — go through one guarded helper, `live_query_dos_device`,
+  which replaced three copies of the same `QueryDosDeviceW` wrapper.
+  `Local-Sandboxing-on-Windows.md` § 5.8 "What a redirected drive letter
+  reports".
+- **Proof.** `e2e_windows_sandbox_redirected_drives_report_their_host_volume`
+  compares the battery's answers on the host and in the sandbox for every
+  redirected drive, buffer-too-small failures included, on both transports.
+  On the pre-fix shim it fails on the four rows above for both letters and
+  both transports; with the fix all match. The M5 alias tests (both), the T8
+  fallback test, the `GetFinalPathNameByHandleW`, volume-spelling, backstore
+  name, alias-and-junction, two-drive and escape-census tests pass with the
+  fix.
+- **What it costs.** One `NtQueryObject` per `NtQuerySymbolicLinkObject` in a
+  session with a redirect, and one mount-manager enumeration per
+  `GetVolumePathNameW` of a path on a redirected letter; neither is on a file
+  I/O path, and the classifier's own letter lookups are unchanged. Not
+  benchmarked.
+- **Not fixed here.** `GetVolumeInformationW` and `GetDiskFreeSpaceExW` on a
+  redirected root describe the WinFsp volume (`AgentHarborFS`, one serial for
+  every drive, a fixed 1 GiB size); the adapter answers those, so it is a
+  different defect, filed under `issues/`.

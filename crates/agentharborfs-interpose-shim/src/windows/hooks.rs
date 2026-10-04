@@ -2073,6 +2073,196 @@ stackable_hooks::hook! {
     }
 }
 
+// ─── The volume a redirected drive letter is on (§ 1.2, § 5.8) ─────────────
+//
+// `GetVolumeNameForVolumeMountPointW("C:\")` answers a drive root's volume
+// GUID path by asking the device behind the letter
+// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getvolumenameforvolumemountpointw>).
+// Behind a § 5.8-redirected letter is a directory on the AgentHarborFS WinFsp
+// volume, which is no volume root, so the call failed `ERROR_INVALID_FUNCTION`
+// inside the sandbox (`mountvol C: /L`: "Incorrect function.") where the host
+// answers `\\?\Volume{…}\`.  `GetVolumePathNameW` walks the directories of
+// the path it is given looking for the mount point above it, and on a
+// redirected letter those are the branch's: it answered `C:\Users\` for
+// `C:\Users\…` where the host answers `C:\`.  Both now answer from the host's
+// own records: a redirected root's volume GUID path is the one the launcher
+// resolved outside the redirect and published
+// (`ah_win_device_map::ENV_DRIVE_VOLUME_IDENTITIES`), and a path's mount point
+// is the longest of the folders the mount manager lists for the whole system.
+// A mounted folder below a redirected root, and every path on a drive the
+// sandbox did not redirect, go to the real calls.
+
+/// `GetVolumeNameForVolumeMountPointW`'s answer for `mount_point` when it is
+/// the root of a drive the sandbox redirected (`C:\`, or `\\?\C:\`), from the
+/// launcher-published identities: the volume GUID path with its trailing
+/// separator, `\\?\Volume{…}\`.  `None` for any other mount point.  Pure.
+fn redirected_root_volume_name(
+    mount_point: &str,
+    identities: &[ah_win_device_map::DriveVolumeIdentity],
+) -> Option<String> {
+    let root = mount_point.strip_prefix(r"\\?\").unwrap_or(mount_point);
+    let bytes = root.as_bytes();
+    // The API requires the trailing backslash; `C:` (no separator) is not a
+    // mount point and keeps the real call's answer.
+    if bytes.len() != 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\'
+    {
+        return None;
+    }
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let identity = identities.iter().find(|identity| identity.drive_letter == letter)?;
+    let guid = identity.guid_form.trim_end_matches('\\');
+    // The launcher publishes it as `GetVolumeNameForVolumeMountPointW`
+    // returned it on the host (`\\?\Volume{…}`); anything else is not a
+    // volume GUID path to report.
+    guid.starts_with(r"\\?\Volume{").then(|| format!("{guid}\\"))
+}
+
+/// `ERROR_FILENAME_EXCED_RANGE`: what `GetVolumeNameForVolumeMountPointW`
+/// and `GetVolumePathNameW` fail with on the host when the buffer cannot hold
+/// the answer (measured: a 10-character buffer for the volume GUID path of
+/// `C:\`, a 2-character one for the mount point `C:\`).
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+
+stackable_hooks::hook! {
+    unsafe fn GetVolumeNameForVolumeMountPointW(
+        lpszVolumeMountPoint: *const u16,
+        lpszVolumeName: *mut u16,
+        cchBufferLength: u32
+    ) -> i32 => agentharborfs_GetVolumeNameForVolumeMountPointW {
+        if let Some(mount_point) = wide_to_string(lpszVolumeMountPoint) {
+            if let Some(name) = redirected_root_volume_name(&mount_point, super::redirected_drive_identities()) {
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                if lpszVolumeName.is_null() || (cchBufferLength as usize) < wide.len() {
+                    log_hook_str("GetVolumeNameForVolumeMountPointW", Some(&mount_point), Some(&name), "redirected-drive-host-volume", Outcome::Error(ERROR_FILENAME_EXCED_RANGE));
+                    set_last_error(ERROR_FILENAME_EXCED_RANGE);
+                    return 0;
+                }
+                // SAFETY: the caller's buffer holds `cchBufferLength` >=
+                // `wide.len()` characters.
+                unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), lpszVolumeName, wide.len()) };
+                log_hook_str("GetVolumeNameForVolumeMountPointW", Some(&mount_point), Some(&name), "redirected-drive-host-volume", Outcome::Ok);
+                return 1;
+            }
+        }
+        stackable_hooks::call_next!(lpszVolumeMountPoint, lpszVolumeName, cchBufferLength)
+    }
+}
+
+/// `GetVolumePathNameW`'s answer for the absolute drive-letter path
+/// `full_path`, given every folder a volume is mounted at on that path's
+/// drive (`mount_points`, each `X:\…\` with its trailing separator, as
+/// `GetVolumePathNamesForVolumeNameW` lists them): the longest mount point
+/// the path is at or below, spelled as the path spells it, else the drive
+/// root.  `None` when `full_path` is not an absolute drive-letter path.  Pure.
+///
+/// That is the API's contract
+/// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getvolumepathnamew>:
+/// "the root of the volume where the end point of the specified path is
+/// located", e.g. `C:\Mnt\Ddrive\` for a path below a volume mounted there).
+fn volume_path_of(full_path: &str, mount_points: &[String]) -> Option<String> {
+    let path = full_path.strip_prefix(r"\\?\").unwrap_or(full_path);
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    // Compare with a trailing separator, so `C:\Mnt\D` is not under a mount
+    // point at `C:\Mnt\Ddrive\` and `C:\Mnt\Ddrive` is at it.
+    let with_separator = if path.ends_with('\\') {
+        path.to_string()
+    } else {
+        format!("{path}\\")
+    };
+    let lower = with_separator.to_ascii_lowercase();
+    let longest = mount_points
+        .iter()
+        .map(|m| m.to_ascii_lowercase())
+        .filter(|m| m.ends_with('\\') && lower.starts_with(m.as_str()))
+        .map(|m| m.len())
+        .max()
+        .unwrap_or(3);
+    Some(with_separator[..longest].to_string())
+}
+
+/// Every folder any volume is mounted at, from the mount manager — which
+/// answers for the whole system, not through this process's device map, so
+/// it lists the host's drive letters and mounted folders even for a drive the
+/// sandbox redirected (`FindFirstVolumeW` / `GetVolumePathNamesForVolumeNameW`,
+/// <https://learn.microsoft.com/windows/win32/fileio/enumerating-volume-guid-paths>).
+fn host_mount_points() -> Vec<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
+    };
+    let _guard = stackable_hooks::HookGuard::new();
+    let mut out = Vec::new();
+    let mut volume = vec![0u16; 64];
+    // SAFETY: the buffer holds `volume.len()` characters.
+    let find = unsafe { FindFirstVolumeW(volume.as_mut_ptr(), volume.len() as u32) };
+    if find == INVALID_HANDLE_VALUE {
+        return out;
+    }
+    loop {
+        let mut names = vec![0u16; 1024];
+        let mut needed = 0u32;
+        // SAFETY: `volume` is the NUL-terminated name the enumeration
+        // returned; `names` holds `names.len()` characters.
+        let ok = unsafe {
+            GetVolumePathNamesForVolumeNameW(
+                volume.as_ptr(),
+                names.as_mut_ptr(),
+                names.len() as u32,
+                &mut needed,
+            )
+        };
+        if ok != 0 {
+            out.extend(
+                names.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy),
+            );
+        }
+        // SAFETY: `find` is the live enumeration handle.
+        if unsafe { FindNextVolumeW(find, volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: closes the enumeration opened above.
+    unsafe { FindVolumeClose(find) };
+    out
+}
+
+stackable_hooks::hook! {
+    unsafe fn GetVolumePathNameW(
+        lpszFileName: *const u16,
+        lpszVolumePathName: *mut u16,
+        cchBufferLength: u32
+    ) -> i32 => agentharborfs_GetVolumePathNameW {
+        // Only an absolute path on a redirected drive: the real call walks
+        // that drive's directories, which on a redirected letter are the
+        // branch's, and stops below the root (measured: `C:\Users\` for
+        // `C:\Users\…`).  Every other path keeps the real answer.
+        if let Some(path) = wide_to_string(lpszFileName) {
+            let letter = super::drive_prefix(&path).and_then(|d| d.chars().next());
+            let redirected = letter.is_some_and(|l| {
+                super::redirected_drive_identities().iter().any(|identity| identity.drive_letter == l)
+            });
+            if redirected {
+                if let Some(answer) = full_path_name(&path).and_then(|full| volume_path_of(&full, &host_mount_points())) {
+                    let wide: Vec<u16> = answer.encode_utf16().chain(std::iter::once(0)).collect();
+                    if lpszVolumePathName.is_null() || (cchBufferLength as usize) < wide.len() {
+                        log_hook_str("GetVolumePathNameW", Some(&path), Some(&answer), "redirected-drive-host-volume", Outcome::Error(ERROR_FILENAME_EXCED_RANGE));
+                        set_last_error(ERROR_FILENAME_EXCED_RANGE);
+                        return 0;
+                    }
+                    // SAFETY: the caller's buffer holds `cchBufferLength` >=
+                    // `wide.len()` characters.
+                    unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), lpszVolumePathName, wide.len()) };
+                    log_hook_str("GetVolumePathNameW", Some(&path), Some(&answer), "redirected-drive-host-volume", Outcome::Ok);
+                    return 1;
+                }
+            }
+        }
+        stackable_hooks::call_next!(lpszFileName, lpszVolumePathName, cchBufferLength)
+    }
+}
+
 // ─── Directory enumeration ──────────────────────────────────────────────────
 
 /// State a single FindFirst/Next/Close session keeps in the shim. A daemon
@@ -2980,6 +3170,68 @@ fn current_process_pseudo_handle() -> HANDLE {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirected_drive_root_names_its_host_volume() {
+        let identities = vec![ah_win_device_map::DriveVolumeIdentity {
+            drive_letter: 'C',
+            guid_form: r"\\?\Volume{ef25a17e-0538-4dae-9fbd-689dcc9cdb34}".to_string(),
+            nt_form: r"\Device\HarddiskVolume5".to_string(),
+        }];
+        let want = Some(r"\\?\Volume{ef25a17e-0538-4dae-9fbd-689dcc9cdb34}\".to_string());
+        assert_eq!(redirected_root_volume_name(r"C:\", &identities), want);
+        assert_eq!(redirected_root_volume_name(r"c:\", &identities), want);
+        assert_eq!(redirected_root_volume_name(r"\\?\C:\", &identities), want);
+        // Not a drive root, not a redirected letter, not a mount point.
+        assert_eq!(
+            redirected_root_volume_name(r"C:\mnt\vol\", &identities),
+            None
+        );
+        assert_eq!(redirected_root_volume_name(r"D:\", &identities), None);
+        assert_eq!(redirected_root_volume_name("C:", &identities), None);
+        assert_eq!(
+            redirected_root_volume_name(r"\\?\Volume{x}\", &identities),
+            None
+        );
+        // A published form that is no volume GUID path is not reported.
+        let odd = vec![ah_win_device_map::DriveVolumeIdentity {
+            drive_letter: 'C',
+            guid_form: r"\Device\HarddiskVolume5".to_string(),
+            nt_form: r"\Device\HarddiskVolume5".to_string(),
+        }];
+        assert_eq!(redirected_root_volume_name(r"C:\", &odd), None);
+    }
+
+    #[test]
+    fn a_path_on_a_redirected_drive_is_under_its_longest_host_mount_point() {
+        let mounts: Vec<String> = [
+            r"C:\",
+            r"D:\",
+            r"C:\Mnt\Ddrive\",
+            r"C:\Mnt\Ddrive\Mnt\Edrive\",
+        ]
+        .iter()
+        .map(|m| m.to_string())
+        .collect();
+        let at = |path: &str| volume_path_of(path, &mounts);
+        assert_eq!(at(r"C:\Users\zahary\x.txt").as_deref(), Some(r"C:\"));
+        assert_eq!(at(r"C:\").as_deref(), Some(r"C:\"));
+        assert_eq!(at(r"\\?\C:\Users").as_deref(), Some(r"C:\"));
+        // The documented example, spelled as the caller spelled it.
+        assert_eq!(
+            at(r"C:\mnt\ddrive\Mnt\Edrive\Dir\Subdir\MyFile").as_deref(),
+            Some(r"C:\mnt\ddrive\Mnt\Edrive\")
+        );
+        assert_eq!(at(r"C:\Mnt\Ddrive").as_deref(), Some(r"C:\Mnt\Ddrive\"));
+        // A sibling whose name only starts like a mount point is not under it.
+        assert_eq!(at(r"C:\Mnt\DdriveX\y").as_deref(), Some(r"C:\"));
+        // No mount manager answer: the drive root.
+        assert_eq!(volume_path_of(r"E:\x", &[]).as_deref(), Some(r"E:\"));
+        // Not an absolute drive-letter path.
+        assert_eq!(at(r"relative\x"), None);
+        assert_eq!(at(r"C:relative"), None);
+        assert_eq!(at(r"\\server\share\x"), None);
+    }
 
     #[test]
     fn split_find_search_pattern_keeps_parent_for_extension_mask() {

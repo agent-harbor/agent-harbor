@@ -1222,22 +1222,41 @@ fn drive_prefix(path: &str) -> Option<String> {
     Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
 }
 
-fn query_dos_device(drive: &str) -> Option<String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+/// `QueryDosDeviceW(<name>)` as the **live** device map of this process
+/// answers it — the first (active) target, or `None` when the name is not
+/// defined.  `name` is a DOS device name such as `"D:"`; a trailing separator
+/// is dropped (`"D:\"` would fail with `ERROR_FILE_NOT_FOUND`).
+///
+/// The one place the shim reads a drive letter's target, for its own
+/// decisions: the classifier's alias resolution ([`resolve_aliased_drive_path`]),
+/// the volume mappings ([`interpose_dos_device_mappings`]), the
+/// T8 fallback gate (`kbp_fallback`) and the `GetFinalPathNameByHandleW`
+/// volume forms (`handle_hooks`).  Every one of them needs the **real**
+/// answer of the map — `kbp_fallback` must see the § 5.8 redirect target to
+/// prove the map is live — while what a sandboxed program is told about a
+/// redirected letter is its pre-redirect volume
+/// (`nt_hooks`' `NtQuerySymbolicLinkObject` hook, § 5.8 "What a redirected
+/// drive letter reports").  The call is therefore made under a
+/// [`stackable_hooks::HookGuard`], which sends `QueryDosDeviceW`'s own
+/// `NtQuerySymbolicLinkObject` to the unhooked function.
+///
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-querydosdevicew>
+pub(crate) fn live_query_dos_device(name: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn QueryDosDeviceW(lpDeviceName: *const u16, lpTargetPath: *mut u16, ucchMax: u32) -> u32;
-    }
-
-    let drive_wide: Vec<u16> = OsStr::new(drive).encode_wide().chain(std::iter::once(0)).collect();
+    let _guard = stackable_hooks::HookGuard::new();
+    let name = name.trim_end_matches(['\\', '/']);
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // `QueryDosDeviceW` writes a NUL-separated, double-NUL-terminated list;
+    // 1024 UTF-16 units is ample for a device path, and an answer that does
+    // not fit is reported as "unknown" rather than truncated.
     let mut buf = vec![0u16; 1024];
-    let len = unsafe { QueryDosDeviceW(drive_wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the buffer
+    // length is passed in characters, per the API contract.
+    let len = unsafe { QueryDosDeviceW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if len == 0 {
         return None;
     }
-
     let first_nul = buf.iter().position(|ch| *ch == 0).unwrap_or(len as usize);
     if first_nul == 0 {
         return None;
@@ -1441,7 +1460,7 @@ fn interpose_dos_device_mappings() -> &'static [DosDeviceMapping] {
                 // is not launcher-redirected (else it would already be in
                 // `mappings`), so `QueryDosDeviceW` answers with the host
                 // device.
-                if let Some(device_prefix) = query_dos_device(&drive) {
+                if let Some(device_prefix) = live_query_dos_device(&drive) {
                     mappings.push(DosDeviceMapping {
                         device_prefix,
                         drive_prefix: drive.clone(),
@@ -1799,7 +1818,7 @@ fn resolve_aliased_drive_path(dos_path: &str) -> Option<String> {
                 }
             }
         }
-        let answer = query_dos_device(&key);
+        let answer = live_query_dos_device(&key);
         if let Some(tag) = tag {
             if let Ok(mut cache) = DRIVE_ALIAS_CACHE.lock() {
                 if cache.epoch == Some(tag) {

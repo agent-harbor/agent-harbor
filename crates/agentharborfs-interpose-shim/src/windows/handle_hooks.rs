@@ -762,9 +762,7 @@ fn published_volume_info(drive_letter: char) -> Option<VolumeInfo> {
 /// outer `lookup_volume_info` caches the result).
 #[cfg(windows)]
 fn resolve_volume_info_uncached(drive_letter: char) -> Option<VolumeInfo> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetVolumeNameForVolumeMountPointW, QueryDosDeviceW,
-    };
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
 
     // The launcher's answer wins for a drive the sandbox redirected: the
     // kernel queries below cannot succeed for such a letter.
@@ -803,24 +801,9 @@ fn resolve_volume_info_uncached(drive_letter: char) -> Option<VolumeInfo> {
     let guid_form = guid_form_raw.trim_end_matches('\\').to_string();
 
     // ── NT-device form ───────────────────────────────────────────
-    // `QueryDosDeviceW` expects the drive WITHOUT trailing slash,
-    // e.g. `D:` (NOT `D:\`).
-    let dos_name: Vec<u16> = std::ffi::OsStr::new(&format!("{drive_letter}:"))
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut nt_buf = vec![0u16; 1024];
-    let written =
-        unsafe { QueryDosDeviceW(dos_name.as_ptr(), nt_buf.as_mut_ptr(), nt_buf.len() as u32) };
-    if written == 0 {
-        return None;
-    }
-    // The return is a sequence of NUL-terminated strings; the first
-    // one is the canonical device path.
-    let first_nul = nt_buf.iter().position(|&c| c == 0).unwrap_or(nt_buf.len());
-    let nt_form = std::ffi::OsString::from_wide(&nt_buf[..first_nul])
-        .to_string_lossy()
-        .into_owned();
+    // The drive's target as this process's live device map names it (the
+    // drive is not redirected, else the launcher's identity above answered).
+    let nt_form = super::live_query_dos_device(&format!("{drive_letter}:"))?;
 
     Some(VolumeInfo { guid_form, nt_form })
 }
