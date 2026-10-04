@@ -199,8 +199,9 @@ export function cutoverMessage(job: OrgDeletionJob): string | null {
 
 /**
  * Whether the saga recorded any operator-action follow-ups. A non-empty list
- * does NOT mean deletion failed — the cutover/purge still proceeds — it means an
- * operator must finish something manually (e.g. a billing close that errored).
+ * means an operator must finish something manually (e.g. a billing close that
+ * errored). Most follow-ups do not stop the cutover/purge, but one recorded at
+ * `terminating_executors` (a host not confirmed gone) holds the job there.
  */
 export function hasOperatorFollowUps(job: OrgDeletionJob): boolean {
   return Array.isArray(job.failures) && job.failures.length > 0;

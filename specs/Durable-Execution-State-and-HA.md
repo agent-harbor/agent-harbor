@@ -1345,8 +1345,8 @@ Cell B: same structure
 Inside each cell everything in this document holds unchanged: splittable
 single-writer shards, executor gateways, durable commands + operations,
 instance leases + reconciliation, forced RLS (per table in the
-[tenant isolation registry](Hosted-Tenant-Isolation.md#registry), where
-`instance_leases` is still an open gap), partitioned append data, delegated
+[tenant isolation registry](Hosted-Tenant-Isolation.md#registry)),
+partitioned append data, delegated
 substrate autoscaling. Across cells, billing/analytics/fleet
 capacity aggregate **asynchronously**, and we prefer **warm-region DR** over
 simultaneous cross-region writes for the same org. The progression is:

@@ -1349,6 +1349,7 @@ async fn migrator_reconciles_delivery_role_as_restricted_createrole_principal() 
     assert_restricted_workspaces_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_executor_features_posture(&bootstrap, &names, &mut log).await;
     assert_restricted_gateway_control_plane_posture(&bootstrap, &names, &mut log).await;
+    assert_restricted_instance_leases_posture(&bootstrap, &names, &mut log).await;
     let adopted: Option<String> = sqlx::query_scalar(
         "SELECT owner_org_id::text FROM resource_branches WHERE id = 'restricted-legacy'",
     )
@@ -7957,6 +7958,487 @@ async fn migrator_forces_tenant_isolation_on_share_grants_with_definer_resolver(
 /// `issued_svids` names its tenant column that way.
 const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "tenant"];
 
+/// `instance_leases` posture: the platform registry's forced tenant floor, the
+/// request login's narrowed grant (no DELETE), and no authority at all for the
+/// worker, the delivery worker or the executor gateway.
+async fn instance_leases_posture(pool: &PgPool, names: &PgNames) -> String {
+    let relation = "public.instance_leases";
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive hosted executor gateway role");
+    format!(
+        "{} worker={} delivery_worker={} gateway={} maintenance={}",
+        signed_request_tenant_posture(pool, names, "instance_leases").await,
+        effective_table_privileges(pool, &names.worker, relation).await,
+        effective_table_privileges(pool, &delivery_worker, relation).await,
+        effective_table_privileges(pool, &gateway, relation).await,
+        effective_table_privileges(pool, &names.maintenance, relation).await,
+    )
+}
+
+/// The exact converged `instance_leases` posture (Hosted-Tenant-Isolation
+/// registry, class P): ENABLE+FORCE RLS with exactly the tenant and the gated
+/// maintenance policies, the request login holding SELECT, INSERT and UPDATE
+/// only, maintenance SELECT, and nothing for any other serving principal.
+fn expected_instance_leases_posture(names: &PgNames) -> String {
+    let acl = vec![
+        format!("{}:SELECT", names.maintenance),
+        format!("{}:INSERT", names.request),
+        format!("{}:SELECT", names.request),
+        format!("{}:UPDATE", names.request),
+    ];
+    format!(
+        "instance_leases: enabled=true forced=true \
+         policies=[\"ah_maintenance_read\", \"ah_tenant_isolation\"] tenant_policy_exact=true \
+         acl={acl:?} request=[\"SELECT\", \"INSERT\", \"UPDATE\"] column_access=true \
+         sequences=[] worker=[] column_access=false delivery_worker=[] column_access=false \
+         gateway=[] column_access=false maintenance=[\"SELECT\"] column_access=true"
+    )
+}
+
+/// Under the production-shaped restricted CREATEROLE migration login the
+/// platform registry must leave `instance_leases` at exactly the posture a
+/// superuser migration produces: a REVOKE the login could not perform would
+/// degrade to a WARNING and leave the request login's DELETE in place.
+async fn assert_restricted_instance_leases_posture(
+    pool: &PgPool,
+    names: &PgNames,
+    log: &mut TestLog,
+) {
+    let posture = instance_leases_posture(pool, names).await;
+    log.record(format!("restricted instance_leases posture={posture}"));
+    assert_eq!(
+        posture,
+        expected_instance_leases_posture(names),
+        "restricted migration must leave instance_leases at the exact converged posture"
+    );
+}
+
+/// Run one probe statement as the request login, signed for `org_id` or with no
+/// organization context, in its own transaction that is always rolled back.
+/// `count` probes report the scalar they return, the others the rows affected.
+async fn lease_probe(
+    request: &PgPool,
+    admin: &PgPool,
+    names: &PgNames,
+    org_id: Option<&str>,
+    sql: &str,
+) -> String {
+    let mut transaction = match org_id {
+        Some(org_id) => signed_login_transaction(request, admin, names, org_id).await,
+        None => request.begin().await.expect("begin unsigned request login probe"),
+    };
+    let outcome = if sql.trim_start().starts_with("SELECT") {
+        probe_outcome(sqlx::query_scalar::<_, i64>(sql).fetch_one(&mut *transaction).await)
+    } else {
+        probe_outcome(
+            sqlx::query(sql)
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected()),
+        )
+    };
+    let _ = transaction.rollback().await;
+    outcome
+}
+
+/// One lease as the migration owner sees it, bypassing nothing but row
+/// security: `org_id:state:desired`.
+async fn lease_row(admin: &PgPool, lease_id: &str) -> String {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT org_id, state, desired FROM public.instance_leases WHERE lease_id = $1",
+    )
+    .bind(lease_id)
+    .fetch_optional(admin)
+    .await
+    .expect("read lease as the migration owner");
+    match row {
+        Some((org, state, desired)) => format!("{org}:{state}:{desired}"),
+        None => "missing".to_string(),
+    }
+}
+
+/// Hosted-Tenant-Isolation M3 / Durable-Execution-State-and-HA M9.
+/// `instance_leases` is forced-RLS on `org_id` in the production catalog
+/// (`full-current`, product and platform sharing `public`), and through the
+/// real request login:
+///
+/// - the platform orchestrator's real code path drives its own organization's
+///   host lease through acquire (provision), renew (last-seen), stop/start,
+///   expire (a failed create's `creating` lease) and release (confirmed
+///   terminate);
+/// - a transaction signed for org B can neither read, retarget, forge nor
+///   delete org A's lease, and the orchestrator and store acting for org B get
+///   `NotFound` / a tenant-context refusal, never success;
+/// - an unsigned transaction — the pre-Batch-10 orchestrator path — sees none
+///   and writes none;
+/// - no worker, delivery-worker or gateway authority exists, and maintenance
+///   reads only inside its gated context and cannot write.
+#[tokio::test]
+async fn instance_leases_forced_rls_through_the_request_login() {
+    use ah_local_db::instance_leases::{IntendParams, LeaseError, LeaseKind, LeaseStore};
+    use ah_platform_api::executor_orchestrator::{
+        HostTermination, InProcessBackend, Orchestrator, OrchestratorError,
+    };
+
+    let mut log = TestLog::new("instance_leases_forced_rls_through_the_request_login");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_leases_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive hosted executor gateway role");
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: Vec::new(),
+        released: false,
+    };
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("full-current migration converges instance_leases");
+    assert_no_migrator_sessions(&url).await;
+    let admin = admin_pool(&url).await;
+
+    let posture = instance_leases_posture(&admin, &names).await;
+    log.record(format!("instance_leases posture={posture}"));
+    assert_eq!(posture, expected_instance_leases_posture(&names));
+
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let exec_a = uuid::Uuid::new_v4().to_string();
+    let exec_b = uuid::Uuid::new_v4().to_string();
+    let exec_a_failed = uuid::Uuid::new_v4().to_string();
+    for (org, slug) in [(&org_a, "lease-org-a"), (&org_b, "lease-org-b")] {
+        sqlx::query("INSERT INTO orgs (id, name, slug) VALUES ($1::uuid, $2, $2)")
+            .bind(org)
+            .bind(format!("{slug}-{}", uniq()))
+            .execute(&admin)
+            .await
+            .expect("seed organization");
+    }
+    for (executor, org) in [
+        (&exec_a, &org_a),
+        (&exec_b, &org_b),
+        (&exec_a_failed, &org_a),
+    ] {
+        sqlx::query(
+            "INSERT INTO managed_executors \
+             (id, org_id, machine_class, os, cpu_arch, region, status, per_second_rate_micros) \
+             VALUES ($1, $2::uuid, 'standard', 'linux', 'x86_64', 'us-east', 'provisioning', 100)",
+        )
+        .bind(executor)
+        .bind(org)
+        .execute(&admin)
+        .await
+        .expect("seed managed executor row");
+    }
+
+    // The real orchestrator runs on the restricted request login itself.
+    let request = request_login_pool(&admin, &url, &names).await;
+    let mut login_url = url::Url::parse(&url).expect("valid database URL");
+    login_url.set_username(&names.request).expect("set request login user");
+    login_url
+        .set_password(Some(REQUEST_LOGIN_PASSWORD))
+        .expect("set request login password");
+    let request_store =
+        ah_local_db::Database::connect_existing_postgres(login_url.as_str(), &Default::default())
+            .await
+            .expect("connect the request login as the orchestrator's pool");
+    let pool = request_store.pool();
+    let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let backend = Arc::new(InProcessBackend::new());
+    let orchestrator = Orchestrator::new(backend.clone());
+    let class = ah_platform_api::executor_catalog::get_machine_class("standard")
+        .expect("standard machine class");
+    let provision = |executor: String, org: String| {
+        let orchestrator = orchestrator.clone();
+        let signer = signer.clone();
+        async move {
+            orchestrator
+                .provision_host(
+                    pool,
+                    &signer,
+                    class,
+                    &executor,
+                    &org,
+                    "linux",
+                    class.default_cpu_arch(),
+                    "us-east",
+                    "registry/ubuntu:24.04",
+                    None,
+                )
+                .await
+        }
+    };
+
+    // ACQUIRE: each organization provisions its own host through the real path.
+    provision(exec_a.clone(), org_a.clone())
+        .await
+        .expect("org A provisions its host");
+    provision(exec_b.clone(), org_b.clone())
+        .await
+        .expect("org B provisions its host");
+    let lease_a = Orchestrator::host_lease_id(&exec_a);
+    let lease_b = Orchestrator::host_lease_id(&exec_b);
+    assert_eq!(
+        lease_row(&admin, &lease_a).await,
+        format!("{org_a}:running:running")
+    );
+    assert_eq!(
+        lease_row(&admin, &lease_b).await,
+        format!("{org_b}:running:running")
+    );
+
+    // Through the request login, signed for org B.
+    let b = Some(org_b.as_str());
+    let probes = [
+        (
+            b,
+            format!("SELECT COUNT(*) FROM instance_leases WHERE lease_id = '{lease_a}'"),
+        ),
+        (b, "SELECT COUNT(*) FROM instance_leases".to_string()),
+        (
+            b,
+            format!(
+                "UPDATE instance_leases SET desired = 'terminated' WHERE lease_id = '{lease_a}'"
+            ),
+        ),
+        (
+            b,
+            format!("UPDATE instance_leases SET org_id = '{org_b}' WHERE lease_id = '{lease_a}'"),
+        ),
+        (
+            b,
+            format!("UPDATE instance_leases SET org_id = '{org_a}' WHERE lease_id = '{lease_b}'"),
+        ),
+        (
+            b,
+            format!(
+                "INSERT INTO instance_leases (lease_id, org_id, orchestrator, lease_kind, state, \
+                 desired, created_at, updated_at) VALUES ('forged', '{org_a}', 'x', \
+                 'managed_executor_host', 'running', 'running', 't', 't')"
+            ),
+        ),
+        (
+            b,
+            format!("DELETE FROM instance_leases WHERE lease_id = '{lease_a}'"),
+        ),
+        (
+            b,
+            format!("DELETE FROM instance_leases WHERE lease_id = '{lease_b}'"),
+        ),
+        (None, "SELECT COUNT(*) FROM instance_leases".to_string()),
+        (
+            None,
+            format!(
+                "UPDATE instance_leases SET desired = 'terminated' WHERE lease_id = '{lease_a}'"
+            ),
+        ),
+        (
+            None,
+            format!(
+                "INSERT INTO instance_leases (lease_id, org_id, orchestrator, lease_kind, state, \
+                 desired, created_at, updated_at) VALUES ('forged', '{org_a}', 'x', \
+                 'managed_executor_host', 'running', 'running', 't', 't')"
+            ),
+        ),
+    ];
+    let mut outcomes = Vec::new();
+    for (org, sql) in &probes {
+        outcomes.push(lease_probe(&request, &admin, &names, *org, sql).await);
+    }
+    log.record(format!("request-login probes={outcomes:#?}"));
+    assert_eq!(
+        outcomes,
+        vec![
+            "ok:0",              // org B cannot read org A's lease
+            "ok:1",              // org B sees exactly its own lease
+            "ok:0",              // cannot retarget org A's lease
+            "ok:0",              // cannot take org A's lease over
+            "rls-denied",        // cannot move its own lease into org A
+            "rls-denied",        // cannot forge a lease for org A
+            "permission-denied", // cannot delete org A's lease
+            "permission-denied", // cannot delete even its own lease
+            "ok:0",              // unsigned sees nothing
+            "ok:0",              // unsigned retargets nothing
+            "rls-denied",        // unsigned forges nothing
+        ],
+        "org B and unsigned request transactions must be confined by instance_leases RLS"
+    );
+
+    // The real store and orchestrator acting for org B: NotFound or a
+    // tenant-context refusal, never success, and org A's lease untouched.
+    let store_b = LeaseStore::for_org(pool, &signer, &org_b);
+    assert!(store_b.get(&lease_a).await.expect("org B read").is_none());
+    assert!(matches!(
+        store_b.mark_desired_terminated(&lease_a).await,
+        Err(LeaseError::NotFound(_))
+    ));
+    let adopt = store_b
+        .intend(&IntendParams {
+            lease_id: lease_a.clone(),
+            org_id: org_b.clone(),
+            team_id: None,
+            orchestrator: "adopt".to_string(),
+            lease_kind: LeaseKind::ManagedExecutorHost,
+            session_id: None,
+            session_group_id: None,
+            shard_id: None,
+            region: None,
+            attributes: None,
+        })
+        .await;
+    assert!(
+        matches!(adopt, Err(LeaseError::TenantContext(_))),
+        "org B must not adopt org A's lease id: {adopt:?}"
+    );
+    for refused in [
+        orchestrator.terminate_host(pool, &signer, &org_b, &exec_a).await.map(|_| ()),
+        orchestrator.stop_host(pool, &signer, &org_b, &exec_a).await,
+        orchestrator.start_host(pool, &signer, &org_b, &exec_a).await,
+    ] {
+        assert!(
+            matches!(
+                refused,
+                Err(OrchestratorError::Lease(LeaseError::NotFound(_)))
+            ),
+            "org B's orchestrator call on org A's host must be NotFound: {refused:?}"
+        );
+    }
+    // The pre-Batch-10 path — an unscoped store on the request pool — sees and
+    // retargets nothing.
+    let unscoped = LeaseStore::new(pool);
+    assert!(unscoped.get(&lease_a).await.expect("unscoped read").is_none());
+    assert_eq!(unscoped.count(&lease_a).await.expect("unscoped count"), 0);
+    assert!(matches!(
+        unscoped.mark_desired_terminated(&lease_a).await,
+        Err(LeaseError::NotFound(_))
+    ));
+    assert_eq!(
+        lease_row(&admin, &lease_a).await,
+        format!("{org_a}:running:running")
+    );
+
+    // Org A's own lifecycle through the real code path.
+    let store_a = LeaseStore::for_org(pool, &signer, &org_a);
+    store_a.set_last_seen(&lease_a).await.expect("RENEW: org A renews its lease");
+    orchestrator
+        .stop_host(pool, &signer, &org_a, &exec_a)
+        .await
+        .expect("org A stops its host");
+    assert_eq!(
+        lease_row(&admin, &lease_a).await,
+        format!("{org_a}:stopped:stopped")
+    );
+    orchestrator
+        .start_host(pool, &signer, &org_a, &exec_a)
+        .await
+        .expect("org A restarts it");
+    assert_eq!(
+        lease_row(&admin, &lease_a).await,
+        format!("{org_a}:running:running")
+    );
+    // EXPIRE: a create that failed leaves a `creating` lease; past its TTL the
+    // organization expires it.
+    backend.fail_next_provision("simulated substrate create failure");
+    provision(exec_a_failed.clone(), org_a.clone())
+        .await
+        .expect_err("the injected create failure surfaces");
+    let lease_failed = Orchestrator::host_lease_id(&exec_a_failed);
+    assert_eq!(
+        lease_row(&admin, &lease_failed).await,
+        format!("{org_a}:creating:running")
+    );
+    store_a
+        .set_created_at_for_test(&lease_failed, -3600)
+        .await
+        .expect("age the intent");
+    store_a
+        .mark_failed(&lease_failed)
+        .await
+        .expect("EXPIRE: org A fails its stale intent");
+    assert_eq!(
+        lease_row(&admin, &lease_failed).await,
+        format!("{org_a}:failed:running")
+    );
+    // RELEASE: confirmed termination.
+    let released = orchestrator
+        .terminate_host(pool, &signer, &org_a, &exec_a)
+        .await
+        .expect("RELEASE: org A terminates its host");
+    assert_eq!(released, HostTermination::Terminated);
+    assert_eq!(
+        lease_row(&admin, &lease_a).await,
+        format!("{org_a}:terminated:terminated")
+    );
+    assert_eq!(
+        lease_row(&admin, &lease_b).await,
+        format!("{org_b}:running:running")
+    );
+
+    // No other serving principal holds authority; maintenance reads only gated.
+    let mut principals = Vec::new();
+    for role in [
+        &names.worker,
+        &delivery_worker,
+        &gateway,
+        &names.maintenance,
+    ] {
+        let mut transaction = role_transaction(&admin, role).await;
+        let read = probe_outcome(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM instance_leases")
+                .fetch_one(&mut *transaction)
+                .await,
+        );
+        let _ = transaction.rollback().await;
+        principals.push(format!("{role}:{read}"));
+    }
+    let mut transaction = role_transaction(&admin, &names.maintenance).await;
+    sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+        .execute(&mut *transaction)
+        .await
+        .expect("enter the gated maintenance context");
+    let gated = probe_outcome(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM instance_leases")
+            .fetch_one(&mut *transaction)
+            .await,
+    );
+    let gated_write = probe_outcome(
+        sqlx::query("UPDATE instance_leases SET desired = 'terminated'")
+            .execute(&mut *transaction)
+            .await
+            .map(|done| done.rows_affected()),
+    );
+    let _ = transaction.rollback().await;
+    principals.push(format!("maintenance-gated:{gated}:{gated_write}"));
+    log.record(format!("principals={principals:?}"));
+    assert_eq!(
+        principals,
+        vec![
+            format!("{}:permission-denied", names.worker),
+            format!("{delivery_worker}:permission-denied"),
+            format!("{gateway}:permission-denied"),
+            format!("{}:ok:0", names.maintenance),
+            "maintenance-gated:ok:3:permission-denied".to_string(),
+        ]
+    );
+
+    request_store.pool().close().await;
+    request.close().await;
+    admin.close().await;
+    fixture.release().await;
+}
+
 /// KNOWN-GAP LIST. Every `public` relation with a [`TENANT_SCOPE_COLUMNS`]
 /// column that a `full-current` migration leaves WITHOUT forced tenant RLS,
 /// other than the reviewed [`NO_REQUEST_ACCESS_TENANT_TABLES`].
@@ -7984,10 +8466,6 @@ const TENANT_SCOPE_COLUMNS: &[&str] = &["org_id", "owner_org_id", "tenant_id", "
 ///
 /// Kept sorted by table name; each reason is the one-line blocker.
 const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
-    (
-        "instance_leases",
-        "platform orchestrator lease statements are unsigned; platform registry pending",
-    ),
     (
         "org_deletion_jobs",
         "platform org-deletion saga, deliberately unregistered; cross-org sweeper",

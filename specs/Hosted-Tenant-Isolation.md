@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-10-01
+last_updated: 2026-10-03
 ---
 
 # Hosted Tenant Isolation
@@ -139,6 +139,7 @@ through inheritance. "gated" means maintenance reads only through
 | `executor_active_tasks`           | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                                                         |
 | `executor_team_authorizations`    | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                                                         |
 | `extra_entitlements`              | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                                                         |
+| `instance_leases`                 | `org_id`                                    | P       | yes        | S/I/U                 | —           | —                            | —                     | S (gated)        | request DELETE and TRUNCATE withheld (`REQUEST_REVOKED_TABLE_PRIVILEGES`); every lease statement in the signed org transaction (`LeaseStore::for_org`)  |
 | `invitations`                     | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        | `ah_owner_invitation_resolver` behind `invitation_by_token`                                                                                             |
 | `invoices`                        | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                                                         |
 | `managed_executors`               | `org_id`                                    | P       | yes        | S/I/U/D               | —           | —                            | —                     | S (gated)        |                                                                                                                                                         |
@@ -211,7 +212,6 @@ through inheritance. "gated" means maintenance reads only through
 | `runtimes`                        | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                                                      |
 | `shards`                          | `org_id`                                    | U       | yes        | —                     | —           | —                            | —                     | S (gated)        | local daemon and HA harness stores only                                                                                                                 |
 | `start_token_uses`                | `org_id` (nullable), `tenant_id` (nullable) | N       | **no**     | —                     | S/I/U/D     | inh.                         | —                     | S (ungated)      | worker-direct JTI anti-replay set; its tenant columns are never written                                                                                 |
-| `instance_leases`                 | `org_id`                                    | K (B10) | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | platform orchestrator lease statements run unsigned                                                                                                     |
 | `org_deletion_jobs`               | `org_id`                                    | K (B13) | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | platform saga; the sweeper scans across orgs on the request pool                                                                                        |
 | `vault_devices`                   | `org_id` (nullable)                         | K (B9)  | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | NULL org = personal vault                                                                                                                               |
 | `vault_objects`                   | `org_id` (nullable)                         | K (B9)  | **no**     | S/I/U/D               | —           | —                            | —                     | S (ungated)      | NULL org = personal vault                                                                                                                               |
@@ -280,7 +280,10 @@ Four mechanisms keep the catalog at the posture above.
    `ah_tenant_isolation` policy. It also refuses when a serving role owns a
    relation or bypasses RLS, when a partition, view or definer escapes the
    floor, or when a worker holds authority outside the worker registries. It
-   walks the registry only.
+   walks the registry only. For a registered relation whose request grant is
+   narrower than the schema-wide one (`REQUEST_REVOKED_TABLE_PRIVILEGES`,
+   today DELETE and TRUNCATE on `instance_leases`) it also refuses a request
+   role that holds the withheld privilege again.
 3. **Product boot posture checks.** The real-hosted dependency builder
    (`crates/ah-rest-server/src/dependencies.rs`) refuses to start when any
    product-converged relation drifts from its exact posture. That covers RLS,
@@ -368,7 +371,6 @@ These are known and scheduled
 | Relations                                              | Why they are open                                                                                                                                                                           | Closes in                                                                                                                                                                                |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `vault_objects`, `vault_devices`, `vault_team_members` | The only accessor, platform `ah-vault-sync`, runs unsigned. A NULL org means the personal vault, which no org policy can express, and the platform registry refuses nullable scope columns. | Batch 9: split storage ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md#hosted-vault-storage)); milestone M2                                               |
-| `instance_leases`                                      | The platform orchestrator's lease statements run unsigned, and the org-deletion sweeper maps a lease NotFound to success, which would leak billable hosts once RLS hides the row.           | Batch 10: platform registry and a signed orchestrator; milestone M3                                                                                                                      |
 | `org_deletion_jobs`                                    | The platform keeps it out of request RLS on purpose, but the enqueue and status paths and the sweeper all run on the request pool.                                                          | Batch 13: org policy plus a worker-pool sweeper ([Platform-Commercial.md](../platform/specs/Platform-Commercial.md#organization-deletion-is-a-saga-not-on-delete-cascade)); milestone M4 |
 | every unregistered tenant relation                     | See [Enforcement gaps](#enforcement-gaps).                                                                                                                                                  | Batch 14: platform catalog-scan boot assertion; milestone M5                                                                                                                             |
 
@@ -442,6 +444,17 @@ accessor can find them.
    member of an organization create that organization's presence row under
    any executor id, which must not keep another organization's instance
    alive.
+9. **A row the signed context cannot see is never evidence that it is
+   gone.** Under forced RLS a missing row and another organization's row look
+   the same. A decision that must fail closed treats both as unconfirmed.
+   Organization deletion is the case in point: an executor whose host lease
+   the deleting organization cannot see, or a host the substrate has not
+   confirmed gone, keeps the saga at executor termination and is recorded as
+   an operator-action failure; billing is not closed
+   ([Platform-Commercial.md](../platform/specs/Platform-Commercial.md#organization-deletion-is-a-saga-not-on-delete-cascade)).
+   The same organization-scoped lease store refuses an intent on a lease id
+   another organization already holds, so a provisioning request cannot create
+   a substrate resource that no lease of its own records.
 
 ## Resolved spec conflicts
 
@@ -473,6 +486,33 @@ before any org context exists, so the directory will not be served through
 per-org RLS. It will instead have its own principal and a declared non-org
 scope in the registry, like `server_nodes`. Until then the cell-local copies
 stay class U.
+
+### `instance_leases`
+
+The durable lease layer is product genesis DDL, and the platform schema creates
+the same relation for a standalone platform deployment. Its only hosted
+accessor is the platform's managed-executor orchestrator together with the
+organization-deletion saga; the product's reconciler, operations worker, crash
+recovery, safety controller and cloud-VM launcher open the daemon's local
+SQLite database, and the REST switch-OS orchestrator is not installed in
+hosted serving. The relation is therefore class P: registered in the platform's
+`TENANT_SCOPED_TABLES` and converged by `rls.sql` (Batch 10).
+
+Every lease statement of the orchestrator (provision, stop, start, terminate,
+the host-lease read) and of organization deletion runs through
+`ah_local_db::LeaseStore::for_org`: one transaction per store operation,
+signed for the organization the caller authorized, with the store's own
+`org_id` predicate on every statement as well. The auto-stop sweep scans idle
+hosts across organizations through the audited, SELECT-only maintenance
+context and writes each lease signed for that host's organization. No
+principal holds cross-organization write authority on the relation: no hosted
+reaper reconciles leases today (the reconciler runs in the local daemon), and a
+future hosted reaper gets its own named worker policy when it is designed
+([milestone M7](../milestones/Hosted-Tenant-Isolation.milestones.org)).
+
+The request role holds SELECT, INSERT and UPDATE only. No accessor deletes a
+lease, and a deleted lease would hide a live billable host from reconciliation
+and from organization deletion.
 
 ### `executor_gateways`
 

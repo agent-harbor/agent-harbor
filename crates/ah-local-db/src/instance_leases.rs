@@ -32,9 +32,10 @@
 
 use std::collections::BTreeMap;
 
-use sqlx::{AnyPool, Row};
+use sqlx::{Any, AnyPool, Row, Transaction};
 
-use crate::dialect::portable;
+use crate::connection::TenantTransactionContext;
+use crate::dialect::portable_conn;
 
 /// Lease lifecycle state machine (observed `state`), §2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,6 +179,13 @@ pub enum LeaseError {
         "desired=stopped is invalid for a session_instance lease ({lease_id:?}); only managed_executor_host supports stop/stopped"
     )]
     StopNotSupported { lease_id: String },
+
+    /// An organization-scoped store ([`LeaseStore::for_org`]) was asked to act
+    /// outside its organization: an intent naming another organization, or a
+    /// lease id that is already held by a lease the organization cannot see.
+    /// Nothing was written.
+    #[error("lease tenant context violation: {0}")]
+    TenantContext(String),
 }
 
 /// Result alias for lease-store operations.
@@ -263,8 +271,36 @@ pub fn lease_tags(
 
 /// Durable instance-lease store. Holds an `AnyPool` so the same code path
 /// runs over SQLite (local single-node) and PostgreSQL (HA).
+///
+/// A store has one of two scopes, following the [`crate::CommandStore`]
+/// model:
+///
+/// - **Unscoped** ([`LeaseStore::new`]): every statement runs in a plain
+///   transaction on the pool and names leases by `lease_id` alone. This is the
+///   local single-node store and the deployment-wide reconciler's working set
+///   ([`LeaseStore::list_active_by_orchestrator`] spans every organization).
+///   In a hosted database `instance_leases` is under forced row-level
+///   security, so an unscoped store on the request login sees no lease at all
+///   and can write none.
+/// - **Organization-scoped** ([`LeaseStore::for_org`]): every operation opens
+///   one transaction, establishes the authenticated organization context in it
+///   through the caller's [`TenantTransactionContext`] (the platform's signed
+///   `set_org_context` in hosted serving), and runs all of its statements
+///   there. Every statement also carries `org_id = <the store's org>`, so the
+///   scope holds on SQLite, where there is no row-level security, and a lease
+///   of another organization is indistinguishable from a missing one:
+///   [`LeaseError::NotFound`], never success.
+///   (`specs/Hosted-Tenant-Isolation.md`, design rule 1.)
 pub struct LeaseStore<'a> {
     pool: &'a AnyPool,
+    tenant: Option<LeaseTenantScope<'a>>,
+}
+
+/// The organization an [`LeaseStore::for_org`] store is fixed to, and the
+/// provider that proves it to the database inside each transaction.
+struct LeaseTenantScope<'a> {
+    context: &'a dyn TenantTransactionContext,
+    org_id: String,
 }
 
 // Read-routing policy (§4): lease state is in the strong-read set — reaping,
@@ -275,10 +311,70 @@ impl crate::connection::RoutedReads for LeaseStore<'_> {
         crate::connection::ReadConsistency::Strong;
 }
 
+/// The extra predicate every organization-scoped statement carries. It is a
+/// constant (never interpolated from data); the organization id is bound.
+const ORG_PREDICATE: &str = " AND org_id = ?";
+
 impl<'a> LeaseStore<'a> {
-    /// Construct a store over the given connection pool.
+    /// Construct an unscoped store over the given connection pool: the local
+    /// single-node store, or an explicitly classified cross-organization
+    /// worker. Hosted request paths use [`Self::for_org`].
     pub fn new(pool: &'a AnyPool) -> Self {
-        Self { pool }
+        Self { pool, tenant: None }
+    }
+
+    /// Construct a store fixed to one authenticated organization. Each
+    /// operation runs in its own transaction with `context` establishing
+    /// `org_id` first, so on a hosted database every statement is evaluated
+    /// against the forced tenant policy of that organization.
+    pub fn for_org(
+        pool: &'a AnyPool,
+        context: &'a dyn TenantTransactionContext,
+        org_id: &str,
+    ) -> Self {
+        Self {
+            pool,
+            tenant: Some(LeaseTenantScope {
+                context,
+                org_id: org_id.to_string(),
+            }),
+        }
+    }
+
+    /// The organization this store is fixed to (`None` for an unscoped store).
+    pub fn org_id(&self) -> Option<&str> {
+        self.tenant.as_ref().map(|scope| scope.org_id.as_str())
+    }
+
+    /// Open the transaction one logical operation runs in, with the
+    /// organization context established first when the store is scoped.
+    async fn begin(&self) -> LeaseResult<Transaction<'static, Any>> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(scope) = &self.tenant {
+            scope.context.establish(&mut tx, &scope.org_id).await?;
+        }
+        Ok(tx)
+    }
+
+    /// `ORG_PREDICATE` for a scoped store, nothing for an unscoped one.
+    fn org_predicate(&self) -> &'static str {
+        if self.tenant.is_some() {
+            ORG_PREDICATE
+        } else {
+            ""
+        }
+    }
+
+    /// Bind the store's organization as the final placeholder of a statement
+    /// built with [`Self::org_predicate`].
+    fn bind_org<'q>(
+        &self,
+        query: sqlx::query::Query<'q, Any, sqlx::any::AnyArguments<'q>>,
+    ) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments<'q>> {
+        match &self.tenant {
+            Some(scope) => query.bind(scope.org_id.clone()),
+            None => query,
+        }
     }
 
     /// **I1 — Intent before action.** Insert a `creating, desired=running`
@@ -288,15 +384,28 @@ impl<'a> LeaseStore<'a> {
     ///
     /// Idempotent on `lease_id`: a repeat call with the same id is a no-op
     /// (the existing row is left untouched), never a duplicate.
+    ///
+    /// On an organization-scoped store the intent must name the store's
+    /// organization, and the lease must be visible to it once the insert ran:
+    /// `ON CONFLICT DO NOTHING` would otherwise report success for a lease id
+    /// that another organization already holds, and the caller would go on to
+    /// create a substrate resource no lease of its own records.
     pub async fn intend(&self, params: &IntendParams) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
+        if self.org_id().is_some_and(|org_id| params.org_id != org_id) {
+            return Err(LeaseError::TenantContext(format!(
+                "intent for lease {:?} names another organization than the store's",
+                params.lease_id
+            )));
+        }
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
         // `INSERT ... ON CONFLICT DO NOTHING` makes the write idempotent on
-        // the `lease_id` primary key, on both SQLite and PostgreSQL. A single
-        // statement is its own (committed) transaction, satisfying I1 — there
-        // is no later step in this function that could leave the row
+        // the `lease_id` primary key, on both SQLite and PostgreSQL. The
+        // transaction commits before this function returns, satisfying I1 —
+        // there is no later step in this function that could leave the row
         // un-committed.
-        let sql = portable(
-            self.pool,
+        let sql = portable_conn(
+            &mut tx,
             r#"
             INSERT INTO instance_leases
                 (lease_id, org_id, session_id, session_group_id,
@@ -306,8 +415,7 @@ impl<'a> LeaseStore<'a> {
             VALUES (?, ?, ?, ?, ?, ?, 'creating', 'running', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(lease_id) DO NOTHING
             "#,
-        )
-        .await?;
+        );
         sqlx::query(&sql)
             .bind(&params.lease_id)
             .bind(&params.org_id)
@@ -321,8 +429,18 @@ impl<'a> LeaseStore<'a> {
             .bind(&params.attributes)
             .bind(&now)
             .bind(&now)
-            .execute(self.pool)
+            .execute(&mut *tx)
             .await?;
+        if self.tenant.is_some() && self.count_in(&mut tx, &params.lease_id).await? == 0 {
+            // Nothing was inserted and no lease of this organization holds the
+            // id: it belongs to a lease this organization cannot see. Roll back
+            // (dropping the transaction) and refuse.
+            return Err(LeaseError::TenantContext(format!(
+                "lease id {:?} is held by a lease outside this organization",
+                params.lease_id
+            )));
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -335,29 +453,30 @@ impl<'a> LeaseStore<'a> {
         vm_id: Option<&str>,
         cloud_resource_uri: Option<&str>,
     ) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET vm_id = ?,
-                   cloud_resource_uri = ?,
-                   updated_at = ?
-             WHERE lease_id = ?
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(vm_id)
-            .bind(cloud_resource_uri)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET vm_id = ?, \
+                        cloud_resource_uri = ?, \
+                        updated_at = ? \
+                  WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(
+                sqlx::query(&sql).bind(vm_id).bind(cloud_resource_uri).bind(&now).bind(lease_id),
+            )
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -366,71 +485,51 @@ impl<'a> LeaseStore<'a> {
     /// links the enrolled `executor_id`. Idempotent: a lease already in a
     /// terminal state is not regressed.
     pub async fn mark_running(&self, lease_id: &str, executor_id: Option<&str>) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET state = 'running',
-                   executor_id = COALESCE(?, executor_id),
-                   last_seen_at = ?,
-                   updated_at = ?
-             WHERE lease_id = ?
-               AND state NOT IN ('terminated', 'failed')
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(executor_id)
-            .bind(&now)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET state = 'running', \
+                        executor_id = COALESCE(?, executor_id), \
+                        last_seen_at = ?, \
+                        updated_at = ? \
+                  WHERE lease_id = ? \
+                    AND state NOT IN ('terminated', 'failed'){}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(sqlx::query(&sql).bind(executor_id).bind(&now).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
             // Either the lease does not exist, or it is already terminal
             // (idempotent no-op). Distinguish so callers get a clear error
             // for a genuinely-missing lease.
-            self.ensure_exists(lease_id).await?;
+            self.ensure_exists_in(&mut tx, lease_id).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
     /// Set `desired=terminated` (the reconciler will drive teardown). This is
     /// the goal change; the substrate delete + confirmation happen separately
-    /// and only then does [`mark_terminated`] move `state` terminal (I3).
+    /// and only then does [`Self::mark_terminated`] move `state` terminal (I3).
     /// Idempotent.
     pub async fn mark_desired_terminated(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET desired = 'terminated',
-                   updated_at = ?
-             WHERE lease_id = ?
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
-            .await?
-            .rows_affected();
-        if affected == 0 {
-            return Err(LeaseError::NotFound(lease_id.to_string()));
-        }
-        Ok(())
+        self.set_desired(lease_id, DesiredState::Terminated).await
     }
 
     /// Set `desired=stopped` for a `managed_executor_host` lease. Rejects the
     /// transition for a `session_instance` lease (§2) without mutating
     /// anything. Idempotent for hosts.
     pub async fn mark_desired_stopped(&self, lease_id: &str) -> LeaseResult<()> {
+        let mut tx = self.begin().await?;
         let lease = self
-            .get(lease_id)
+            .get_in(&mut tx, lease_id)
             .await?
             .ok_or_else(|| LeaseError::NotFound(lease_id.to_string()))?;
         if !lease.lease_kind.supports_stop() {
@@ -438,18 +537,21 @@ impl<'a> LeaseStore<'a> {
                 lease_id: lease_id.to_string(),
             });
         }
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET desired = 'stopped',
-                   updated_at = ?
-             WHERE lease_id = ?
-            "#,
-        )
-        .await?;
-        sqlx::query(&sql).bind(&now).bind(lease_id).execute(self.pool).await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET desired = 'stopped', \
+                        updated_at = ? \
+                  WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        self.bind_org(sqlx::query(&sql).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -463,36 +565,37 @@ impl<'a> LeaseStore<'a> {
     /// Idempotent on `lease_id`: re-confirming an already-`terminated` lease
     /// is a no-op, not a duplicate or an error.
     pub async fn mark_terminated(&self, lease_id: &str, confirmed_gone: bool) -> LeaseResult<()> {
+        let mut tx = self.begin().await?;
         if !confirmed_gone {
             // Guard FIRST, before any write, so a non-confirmed call can never
             // leave a half-applied terminal state.
-            self.ensure_exists(lease_id).await?;
+            self.ensure_exists_in(&mut tx, lease_id).await?;
             return Err(LeaseError::NotConfirmedGone {
                 lease_id: lease_id.to_string(),
             });
         }
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET state = 'terminated',
-                   updated_at = ?
-             WHERE lease_id = ?
-               AND state <> 'terminated'
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET state = 'terminated', \
+                        updated_at = ? \
+                  WHERE lease_id = ? \
+                    AND state <> 'terminated'{}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(sqlx::query(&sql).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
             // Already terminated (idempotent no-op) or missing — disambiguate.
-            self.ensure_exists(lease_id).await?;
+            self.ensure_exists_in(&mut tx, lease_id).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -500,27 +603,28 @@ impl<'a> LeaseStore<'a> {
     /// matching resource; the operations ledger reported the create `failed`).
     /// Idempotent; does not regress an already-`terminated` lease.
     pub async fn mark_failed(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET state = 'failed',
-                   updated_at = ?
-             WHERE lease_id = ?
-               AND state NOT IN ('terminated', 'failed')
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET state = 'failed', \
+                        updated_at = ? \
+                  WHERE lease_id = ? \
+                    AND state NOT IN ('terminated', 'failed'){}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(sqlx::query(&sql).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
-            self.ensure_exists(lease_id).await?;
+            self.ensure_exists_in(&mut tx, lease_id).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -542,11 +646,12 @@ impl<'a> LeaseStore<'a> {
         self.set_host_state(lease_id, "stopped").await
     }
 
-    /// Shared body for [`mark_stopping`]/[`mark_stopped`]: the stop lifecycle
-    /// applies ONLY to `managed_executor_host` leases.
+    /// Shared body for [`Self::mark_stopping`]/[`Self::mark_stopped`]: the stop
+    /// lifecycle applies ONLY to `managed_executor_host` leases.
     async fn set_host_state(&self, lease_id: &str, state: &str) -> LeaseResult<()> {
+        let mut tx = self.begin().await?;
         let lease = self
-            .get(lease_id)
+            .get_in(&mut tx, lease_id)
             .await?
             .ok_or_else(|| LeaseError::NotFound(lease_id.to_string()))?;
         if !lease.lease_kind.supports_stop() {
@@ -554,24 +659,22 @@ impl<'a> LeaseStore<'a> {
                 lease_id: lease_id.to_string(),
             });
         }
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET state = ?,
-                   updated_at = ?
-             WHERE lease_id = ?
-               AND state NOT IN ('terminated', 'failed')
-            "#,
-        )
-        .await?;
-        sqlx::query(&sql)
-            .bind(state)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET state = ?, \
+                        updated_at = ? \
+                  WHERE lease_id = ? \
+                    AND state NOT IN ('terminated', 'failed'){}",
+                self.org_predicate()
+            ),
+        );
+        self.bind_org(sqlx::query(&sql).bind(state).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -579,26 +682,33 @@ impl<'a> LeaseStore<'a> {
     /// (re)assert the goal for a `session_instance`). Idempotent; does not
     /// touch the observed `state` — the reconciler drives `state→running`.
     pub async fn mark_desired_running(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET desired = 'running',
-                   updated_at = ?
-             WHERE lease_id = ?
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        self.set_desired(lease_id, DesiredState::Running).await
+    }
+
+    /// Shared body for the unconditional goal changes
+    /// ([`Self::mark_desired_terminated`], [`Self::mark_desired_running`]).
+    async fn set_desired(&self, lease_id: &str, desired: DesiredState) -> LeaseResult<()> {
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET desired = ?, \
+                        updated_at = ? \
+                  WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(sqlx::query(&sql).bind(desired.as_str()).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -606,27 +716,27 @@ impl<'a> LeaseStore<'a> {
     /// (the resource is present and its session/executor is live, §3). Does
     /// not change `state`/`desired`. Idempotent.
     pub async fn set_last_seen(&self, lease_id: &str) -> LeaseResult<()> {
-        let now = crate::db_time::db_now(self.pool).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET last_seen_at = ?,
-                   updated_at = ?
-             WHERE lease_id = ?
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&now)
-            .bind(&now)
-            .bind(lease_id)
-            .execute(self.pool)
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET last_seen_at = ?, \
+                        updated_at = ? \
+                  WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(sqlx::query(&sql).bind(&now).bind(&now).bind(lease_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -641,76 +751,137 @@ impl<'a> LeaseStore<'a> {
         lease_id: &str,
         offset_secs: i64,
     ) -> LeaseResult<()> {
-        let ts = crate::db_time::db_now_plus(self.pool, offset_secs).await?;
-        let sql = portable(
-            self.pool,
-            r#"
-            UPDATE instance_leases
-               SET created_at = ?,
-                   updated_at = ?
-             WHERE lease_id = ?
-            "#,
-        )
-        .await?;
-        let affected = sqlx::query(&sql)
-            .bind(&ts)
-            .bind(&ts)
-            .bind(lease_id)
-            .execute(self.pool)
+        let mut tx = self.begin().await?;
+        let ts = crate::db_time::db_now_plus_conn(tx.as_mut(), offset_secs).await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "UPDATE instance_leases \
+                    SET created_at = ?, \
+                        updated_at = ? \
+                  WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        let affected = self
+            .bind_org(sqlx::query(&sql).bind(&ts).bind(&ts).bind(lease_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if affected == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
+        tx.commit().await?;
         Ok(())
     }
 
-    /// Read a single lease by id.
+    /// Read a single lease by id. On an organization-scoped store a lease of
+    /// another organization reads as `None`.
     pub async fn get(&self, lease_id: &str) -> LeaseResult<Option<InstanceLease>> {
-        let sql = portable(self.pool, SELECT_COLUMNS).await?;
-        let row = sqlx::query(&sql).bind(lease_id).fetch_optional(self.pool).await?;
-        match row {
-            None => Ok(None),
-            Some(row) => Ok(Some(row_to_lease(&row)?)),
-        }
+        let mut tx = self.begin().await?;
+        let lease = self.get_in(&mut tx, lease_id).await?;
+        tx.commit().await?;
+        Ok(lease)
     }
 
     /// List every lease for one orchestrator that is NOT in a terminal
     /// state (`terminated`/`failed`). This is the reconciler's working set
     /// for a `(provider, account, region)` inventory pass: it diffs these
     /// against the tagged `list` of live substrate resources (§3). Ordered
-    /// by `lease_id` for deterministic, restart-stable iteration.
+    /// by `lease_id` for deterministic, restart-stable iteration. An unscoped
+    /// store lists every organization's leases; an organization-scoped store
+    /// lists only its own.
     pub async fn list_active_by_orchestrator(
         &self,
         orchestrator: &str,
     ) -> LeaseResult<Vec<InstanceLease>> {
-        let sql = portable(
-            self.pool,
+        let mut tx = self.begin().await?;
+        let sql = portable_conn(
+            &mut tx,
             &format!(
                 "{SELECT_LIST_COLUMNS} WHERE orchestrator = ? \
-                 AND state NOT IN ('terminated', 'failed') ORDER BY lease_id"
+                 AND state NOT IN ('terminated', 'failed'){} ORDER BY lease_id",
+                self.org_predicate()
             ),
-        )
-        .await?;
-        let rows = sqlx::query(&sql).bind(orchestrator).fetch_all(self.pool).await?;
+        );
+        let rows = self.bind_org(sqlx::query(&sql).bind(orchestrator)).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.iter().map(row_to_lease).collect()
+    }
+
+    /// List every lease that is NOT in a terminal state (`terminated` /
+    /// `failed`), whatever its orchestrator, ordered by `lease_id`. On an
+    /// organization-scoped store this is the organization's complete set of
+    /// live leases: what organization deletion must see confirmed terminated
+    /// before it may count the organization's executors as gone.
+    pub async fn list_active(&self) -> LeaseResult<Vec<InstanceLease>> {
+        let mut tx = self.begin().await?;
+        let sql = portable_conn(
+            &mut tx,
+            &format!(
+                "{SELECT_LIST_COLUMNS} WHERE state NOT IN ('terminated', 'failed'){} \
+                 ORDER BY lease_id",
+                self.org_predicate()
+            ),
+        );
+        let rows = self.bind_org(sqlx::query(&sql)).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
         rows.iter().map(row_to_lease).collect()
     }
 
     /// Count rows for a lease id (used by tests to prove idempotency — a
     /// repeated `intend()` must not create a second row).
     pub async fn count(&self, lease_id: &str) -> LeaseResult<i64> {
-        let sql = portable(
-            self.pool,
-            "SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?",
-        )
-        .await?;
-        let row = sqlx::query(&sql).bind(lease_id).fetch_one(self.pool).await?;
+        let mut tx = self.begin().await?;
+        let count = self.count_in(&mut tx, lease_id).await?;
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    /// [`Self::get`] inside the operation's transaction.
+    async fn get_in(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        lease_id: &str,
+    ) -> LeaseResult<Option<InstanceLease>> {
+        let sql = portable_conn(
+            tx,
+            &format!(
+                "{SELECT_LIST_COLUMNS} WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        let row = self
+            .bind_org(sqlx::query(&sql).bind(lease_id))
+            .fetch_optional(&mut **tx)
+            .await?;
+        row.as_ref().map(row_to_lease).transpose()
+    }
+
+    /// [`Self::count`] inside the operation's transaction.
+    async fn count_in(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        lease_id: &str,
+    ) -> LeaseResult<i64> {
+        let sql = portable_conn(
+            tx,
+            &format!(
+                "SELECT COUNT(*) AS n FROM instance_leases WHERE lease_id = ?{}",
+                self.org_predicate()
+            ),
+        );
+        let row = self.bind_org(sqlx::query(&sql).bind(lease_id)).fetch_one(&mut **tx).await?;
         Ok(row.try_get::<i64, _>("n")?)
     }
 
-    /// Error with [`LeaseError::NotFound`] if no lease row exists.
-    async fn ensure_exists(&self, lease_id: &str) -> LeaseResult<()> {
-        if self.count(lease_id).await? == 0 {
+    /// Error with [`LeaseError::NotFound`] if no lease row is visible.
+    async fn ensure_exists_in(
+        &self,
+        tx: &mut Transaction<'static, Any>,
+        lease_id: &str,
+    ) -> LeaseResult<()> {
+        if self.count_in(tx, lease_id).await? == 0 {
             return Err(LeaseError::NotFound(lease_id.to_string()));
         }
         Ok(())
@@ -718,23 +889,14 @@ impl<'a> LeaseStore<'a> {
 }
 
 /// The full lease column list + `FROM`, without any `WHERE` clause, so it
-/// can back both the single-row [`LeaseStore::get`] and the reconciler's
-/// list queries.
+/// backs the single-row [`LeaseStore::get`] and every list query, each of which
+/// appends its own predicates.
 const SELECT_LIST_COLUMNS: &str = r#"
     SELECT lease_id, org_id, session_id, session_group_id, orchestrator,
            lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
            region, team_id, shard_id, last_seen_at, attributes,
            created_at, updated_at
       FROM instance_leases
-"#;
-
-const SELECT_COLUMNS: &str = r#"
-    SELECT lease_id, org_id, session_id, session_group_id, orchestrator,
-           lease_kind, state, desired, cloud_resource_uri, vm_id, executor_id,
-           region, team_id, shard_id, last_seen_at, attributes,
-           created_at, updated_at
-      FROM instance_leases
-     WHERE lease_id = ?
 "#;
 
 fn row_to_lease(row: &sqlx::any::AnyRow) -> LeaseResult<InstanceLease> {
@@ -1035,6 +1197,127 @@ mod tests {
             store.get(host).await.unwrap().unwrap().desired,
             DesiredState::Stopped
         );
+    }
+
+    /// A context provider for the organization-scoped store on SQLite, where
+    /// there is no row-level security to prove an organization to: the scope
+    /// then rests on the `org_id` predicate every scoped statement carries.
+    #[derive(Debug)]
+    struct UnprovenSqliteContext;
+
+    #[async_trait::async_trait]
+    impl TenantTransactionContext for UnprovenSqliteContext {
+        async fn establish(
+            &self,
+            _tx: &mut Transaction<'_, Any>,
+            _org_id: &str,
+        ) -> std::result::Result<(), sqlx::Error> {
+            Ok(())
+        }
+    }
+
+    fn host_params(lease_id: &str, org_id: &str) -> IntendParams {
+        IntendParams {
+            org_id: org_id.to_string(),
+            ..intend_params(lease_id, LeaseKind::ManagedExecutorHost)
+        }
+    }
+
+    /// An organization-scoped store reads, renews, retargets and terminates
+    /// only its own organization's leases: another organization's lease is
+    /// indistinguishable from a missing one (`None` / `NotFound`), never a
+    /// silent success, and an intent can neither name another organization
+    /// nor adopt a lease id another organization already holds.
+    #[tokio::test]
+    async fn org_scoped_store_is_confined_to_its_organization() {
+        let db = fresh_db().await;
+        let context = UnprovenSqliteContext;
+        let org_a = LeaseStore::for_org(db.pool(), &context, "org-a");
+        let org_b = LeaseStore::for_org(db.pool(), &context, "org-b");
+        assert_eq!(org_a.org_id(), Some("org-a"));
+        assert_eq!(LeaseStore::new(db.pool()).org_id(), None);
+
+        org_a.intend(&host_params("lease-a", "org-a")).await.unwrap();
+
+        // Org B sees nothing of org A's lease and cannot act on it.
+        assert!(org_b.get("lease-a").await.unwrap().is_none());
+        assert_eq!(org_b.count("lease-a").await.unwrap(), 0);
+        assert!(org_b.list_active().await.unwrap().is_empty());
+        assert!(org_b.list_active_by_orchestrator("aws-ec2").await.unwrap().is_empty());
+        for refused in [
+            org_b.record_substrate_id("lease-a", Some("vm-x"), None).await,
+            org_b.mark_running("lease-a", None).await,
+            org_b.mark_desired_terminated("lease-a").await,
+            org_b.mark_desired_stopped("lease-a").await,
+            org_b.mark_desired_running("lease-a").await,
+            org_b.mark_terminated("lease-a", true).await,
+            org_b.mark_terminated("lease-a", false).await,
+            org_b.mark_failed("lease-a").await,
+            org_b.mark_stopping("lease-a").await,
+            org_b.mark_stopped("lease-a").await,
+            org_b.set_last_seen("lease-a").await,
+            org_b.set_created_at_for_test("lease-a", -60).await,
+        ] {
+            assert!(
+                matches!(refused, Err(LeaseError::NotFound(ref id)) if id == "lease-a"),
+                "org B must get NotFound for org A's lease, got {refused:?}"
+            );
+        }
+
+        // Org B can neither adopt org A's lease id nor intend for org A.
+        let adopted = org_b.intend(&host_params("lease-a", "org-b")).await;
+        assert!(
+            matches!(adopted, Err(LeaseError::TenantContext(_))),
+            "an intent on a lease id another org holds must be refused, got {adopted:?}"
+        );
+        let forged = org_b.intend(&host_params("lease-forged", "org-a")).await;
+        assert!(
+            matches!(forged, Err(LeaseError::TenantContext(_))),
+            "an intent naming another org must be refused, got {forged:?}"
+        );
+        let unscoped = LeaseStore::new(db.pool());
+        assert_eq!(unscoped.count("lease-forged").await.unwrap(), 0);
+
+        // Org A's lease is untouched by all of the above.
+        let lease = unscoped.get("lease-a").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                lease.org_id.as_str(),
+                lease.state,
+                lease.desired,
+                lease.vm_id
+            ),
+            ("org-a", LeaseState::Creating, DesiredState::Running, None)
+        );
+
+        // Org A drives its own lease through the whole host lifecycle.
+        org_a
+            .record_substrate_id("lease-a", Some("vm-a"), Some("arn:vm-a"))
+            .await
+            .unwrap();
+        org_a.mark_running("lease-a", Some("exec-a")).await.unwrap();
+        org_a.set_last_seen("lease-a").await.unwrap();
+        org_a.mark_desired_stopped("lease-a").await.unwrap();
+        org_a.mark_stopped("lease-a").await.unwrap();
+        org_a.mark_desired_running("lease-a").await.unwrap();
+        org_a.mark_running("lease-a", None).await.unwrap();
+        assert_eq!(org_a.list_active().await.unwrap().len(), 1);
+        org_a.mark_desired_terminated("lease-a").await.unwrap();
+        assert!(matches!(
+            org_a.mark_terminated("lease-a", false).await,
+            Err(LeaseError::NotConfirmedGone { .. })
+        ));
+        org_a.mark_terminated("lease-a", true).await.unwrap();
+        let lease = org_a.get("lease-a").await.unwrap().unwrap();
+        assert_eq!(
+            (lease.state, lease.desired, lease.vm_id.as_deref()),
+            (
+                LeaseState::Terminated,
+                DesiredState::Terminated,
+                Some("vm-a")
+            )
+        );
+        assert!(org_a.list_active().await.unwrap().is_empty());
     }
 
     /// I2: the shared tag-stamping helper produces the lease_id +

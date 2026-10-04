@@ -9266,3 +9266,121 @@ async fn hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id
         "every inventory reader must stay within one organization under a shared executor id"
     );
 }
+
+/// Hosted-Tenant-Isolation Batch 10: `instance_leases` is in the platform
+/// registry, so in the production layout (product and platform sharing
+/// `public`) the hosted serving boot refuses each drift of its posture, one at
+/// a time and reverted exactly: FORCE off, an extra permissive policy, a
+/// request DELETE grant (the registry withholds it) and any worker authority.
+/// The reverted catalog boots again, so each refusal is attributable to its
+/// drift.
+#[tokio::test]
+async fn hosted_boot_refuses_drifted_instance_leases_posture() {
+    let mut log = TestLog::new("instance-leases-boot-drift");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedleasedrift_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+    run_migration(MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    })
+    .await
+    .expect("prepare the product catalog and platform roles");
+    let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+    let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let boot = || async {
+        match boot_prepared_hosted_serving_cell(PreparedHostedServingParams {
+            serving_url: request_url.clone(),
+            maintenance_url: maintenance_url.clone(),
+            org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
+            jwt_config: trusted_jwt(),
+            sso_kek: test_sso_kek(),
+            names: Some(names.clone()),
+            accrual_interval: Duration::from_secs(60),
+            drain_interval: Duration::from_secs(60),
+            billing_client_override: None,
+        })
+        .await
+        {
+            Ok(cell) => {
+                cell.shutdown().await.expect("hosted cell structured shutdown");
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        }
+    };
+
+    // (drift, exact revert, the violation the refusal must name)
+    let drifts = [
+        (
+            "ALTER TABLE public.instance_leases NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.instance_leases FORCE ROW LEVEL SECURITY".to_string(),
+            "tenant table `instance_leases` has RLS enabled but not FORCED",
+        ),
+        (
+            "CREATE POLICY stale_lease_policy ON public.instance_leases \
+               USING (true) WITH CHECK (true)"
+                .to_string(),
+            "DROP POLICY stale_lease_policy ON public.instance_leases".to_string(),
+            "tenant table `instance_leases` has RLS enabled but no policy applies",
+        ),
+        (
+            format!(
+                "GRANT DELETE ON TABLE public.instance_leases TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.instance_leases FROM {}",
+                names.request
+            ),
+            "request role holds DELETE on `instance_leases`",
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.instance_leases TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.instance_leases FROM {}",
+                names.worker
+            ),
+            "relation `instance_leases`",
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert, expected) in &drifts {
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let refusal = boot().await;
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        log.record(format!("drift={drift} boot_refusal={refusal:?}"));
+        refusals.push((drift.clone(), *expected, refusal));
+    }
+    let restored = boot().await;
+    log.record(format!("restored_boot_refusal={restored:?}"));
+    admin.close().await;
+    fixture.release().await;
+
+    for (drift, expected, refusal) in refusals {
+        let refusal =
+            refusal.unwrap_or_else(|| panic!("drift `{drift}` must refuse the hosted boot"));
+        assert!(
+            refusal.contains("refusing to start") && refusal.contains(expected),
+            "the refusal for `{drift}` must name `{expected}`: {refusal}"
+        );
+    }
+    assert_eq!(restored, None, "the reverted catalog must boot");
+}

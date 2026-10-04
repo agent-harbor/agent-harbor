@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :spec: Hosted-Tenant-Isolation.md
-  :next_steps: M3 (Batch 10, instance_leases in the platform registry with a signed orchestrator) is the highest-exposure open gap; M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) follow; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 needs an owner decision before any code.
-  :last_updated: 2026-10-01
-  :current_milestone: M3
-  :executive_summary: 77 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); open: vault x3 (B9), instance_leases (B10), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch decision.
+  :next_steps: M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) are the open gaps; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 needs an owner decision before any code.
+  :last_updated: 2026-10-03
+  :current_milestone: M2
+  :executive_summary: 78 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); instance_leases in the platform registry with a signed orchestrator and a fail-closed org-deletion step (B10); open: vault x3 (B9), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch decision.
   :END:
 
 * Introduction
@@ -110,7 +110,7 @@
 
 *** Verification
     - test_name: every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap
-      description: after full-current every public relation with an org_id/owner_org_id/tenant_id/tenant column is forced with ah_tenant_isolation, a proven no-request-access relation, or on the shrink-only known-gap list (now vault x3, instance_leases, org_deletion_jobs)
+      description: after full-current every public relation with an org_id/owner_org_id/tenant_id/tenant column is forced with ah_tenant_isolation, a proven no-request-access relation, or on the shrink-only known-gap list (now vault x3, org_deletion_jobs)
       status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
@@ -225,28 +225,79 @@
 
 ** M3: instance_leases in the platform registry (Batch 10)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
 
+   The relation's accessors were classified in both repositories regardless of
+   cfg: the platform orchestrator (provision, stop, start, terminate, the
+   host-lease read, auto-stop) and organization deletion are its only hosted
+   accessors. The product's reconciler, operations worker, crash recovery,
+   safety controller, cloud-VM launcher and presence checkpoint run on the
+   daemon's local SQLite database, and the REST switch-OS orchestrator is not
+   installed in hosted serving. So no hosted accessor crosses organizations on
+   =instance_leases=, and no principal is given cross-organization authority
+   on it (see the spec section =instance_leases=).
+
 *** Deliverables
-    - [ ] =LeaseStore= gains a tenant-scoped mode (the =CommandStore= model).
-      Platform orchestrator lease statements (provision, stop, start,
-      terminate) run under =begin_org_tx=.
-    - [ ] =instance_leases= is registered in the platform registry (and
-      =rls.sql=), with a named reconciler/worker policy for the cross-org
-      reaper.
-    - [ ] The org-deletion sweeper stops mapping a lease NotFound to success
-      (=org_deletion.rs=). A lease it cannot see is unconfirmed, never
-      terminated, so billable hosts cannot leak silently.
-    - [ ] =hosted_boot_pg= exact registry counts and the m0b exact lists are
-      updated; =instance_leases= leaves =KNOWN_TENANT_RLS_GAPS=.
+    - [X] =LeaseStore= gains an organization-scoped mode (=LeaseStore::for_org=,
+      the =CommandStore= model): one transaction per operation, signed through
+      a =TenantTransactionContext= (the platform signer implements it), plus
+      the store's own =org_id= predicate on every statement. Another
+      organization's lease reads as =None= / =NotFound=; an intent naming
+      another organization, or on a lease id another organization holds, is a
+      =TenantContext= refusal. Every platform orchestrator lease statement
+      (provision, stop, start, terminate, =host_lease=) runs through it, for
+      the organization the caller authorized.
+    - [X] =instance_leases= is registered in the platform registry
+      (=TENANT_SCOPED_TABLES=, =rls.sql=): the forced floor, maintenance SELECT
+      gated, and the request role's DELETE and TRUNCATE withheld
+      (=REQUEST_REVOKED_TABLE_PRIVILEGES=, refused at boot). Decision on the
+      planned reconciler/worker policy: there is no hosted cross-organization
+      lease accessor, so none is granted (least privilege). The auto-stop sweep
+      scans idle hosts through the audited maintenance context and writes each
+      lease signed for its organization; organization deletion signs for the
+      job's organization. A hosted lease reaper gets its own named policy when
+      it is designed (M7).
+    - [X] Organization deletion fails closed (=org_deletion.rs=): an executor
+      whose host lease the job's organization cannot see, a host the substrate
+      has not confirmed gone, or a live lease of another orchestrator keeps the
+      saga at =terminating_executors= with an operator-action failure (recorded
+      once); billing is not closed. The step also re-drives every live lease of
+      the organization, not only those of non-terminated executor rows. The
+      provision handler refuses a credential-bearing image before creating the
+      executor row, so a rejected image no longer leaves a lease-less executor
+      row. A crash or a failed lease intent between the row's commit and the
+      lease intent still can, and that blocks the deletion with no operator
+      procedure yet (issue filed with this batch, listed under M9).
+    - [X] =instance_leases= leaves =KNOWN_TENANT_RLS_GAPS=. The registry counts
+      in =hosted_boot_pg= (23/19/3) and the m0b exact optional lists do not
+      change: the relation joins the required =TENANT_SCOPED_TABLES=, because
+      the platform schema creates it.
 
 *** Verification
     - test_name: instance_leases_forced_rls_through_the_request_login
       description: signed org B can neither read nor retarget org A's lease; unsigned sees none; the m10/m13 orchestrator suites stay green; the sweeper reports a hidden lease as unconfirmed
-      status: pending
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+      impl: instance_leases_forced_rls_through_the_request_login in crates/ah-migrate/tests/migration_pg.rs (posture, request-login probes, orchestrator lifecycle on the request login); the sweeper half is test_org_deletion_fails_closed_on_hidden_or_live_lease_pg in platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+    - test_name: test_org_deletion_fails_closed_on_hidden_or_live_lease_pg
+      description: a lease hidden from the deleting organization, or a host the substrate has not confirmed gone, blocks deletion at terminating_executors without closing billing or touching the other organization's lease; the sweeper on the request pool completes the confirmable job, and the re-homed lease then completes too
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+    - test_name: test_auto_stop_crosses_orgs_only_through_its_intended_principals
+      description: the auto-stop sweep stops two organizations' idle hosts only with the maintenance scan and signed request writes; the request login alone scans nothing and the maintenance principal cannot write a lease
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m10_executor_pg.rs
+    - test_name: instance_leases_boot_assertion_refuses_drift_pg
+      description: FORCE off, a constant-true tenant policy, an extra permissive policy, a request DELETE or TRUNCATE grant and any worker authority on instance_leases each refuse the boot assertion; re-running the RLS layer revokes a request DELETE
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m0b_schema_security.rs
+    - test_name: hosted_boot_refuses_drifted_instance_leases_posture
+      description: in the production layout the hosted serving boot refuses each instance_leases drift and boots once it is reverted
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
 
 ** M4: org_deletion_jobs under an org policy with a worker-pool sweeper (Batch 13)
    :PROPERTIES:
@@ -480,6 +531,11 @@
     - [ ] A hosted reaper principal (a product worker child role) with a named
       cross-org policy on =resource_intents= and =resource_branches=, plus a
       boot posture check.
+    - [ ] If the durable-HA lease reconciler ever runs against the hosted
+      database, it gets the same treatment on =instance_leases=: a named
+      worker policy registered with the platform worker registry, replacing
+      today's posture in which no principal crosses organizations on leases
+      (M3).
 
 *** Verification
     - test_name: hosted_resource_intent_reaper_reconciles_abandoned_obligations_pg
@@ -523,6 +579,10 @@
     - [ ] [[file:../issues/2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load.md][Flaky sharing test under load]]
     - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.md][20260926000001 PostgreSQL down migration fails on a converged database]]
     - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]
+    - [ ] [[file:../issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.md][Managed-executor terminate trusts a missing substrate id and stamps unconfirmed hosts terminated]]
+      (Batch 10)
+    - [ ] [[file:../issues/2026-10-03-org-deletion-blocks-indefinitely-on-a-lease-less-executor-row-with-no-operator-path.md][Organization deletion blocks indefinitely on a lease-less executor row, with no operator path]]
+      (Batch 10)
 
 *** Verification
     - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
