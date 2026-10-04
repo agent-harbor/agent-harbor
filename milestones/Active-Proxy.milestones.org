@@ -4,8 +4,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 is in_progress: slice M2a (crates/ah-active-proxy: logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits) passed independent review on 2026-10-01, and the one review finding (a fail-open reused-routing-key defect) was fixed and independently verified the same day; M2b (CorrectionPlugin, item transactions, lossless fast path) and M2c (HTTP/2, WebSocket, cancellation propagation) follow.
-  :last_updated: 2026-10-01
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 is completed pending independent review of slice M2c: M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; 2026-10-04) deliver every M2 deliverable and verification item; the blocked-item terminal error moved to M5 Outstanding Tasks.
+  :last_updated: 2026-10-04
   :current_milestone: M0
   :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
   :END:
@@ -8907,7 +8907,7 @@
 
 ** M2: Provider-neutral logical-item transaction seam
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :complexity: large
    :depends_on: M0
    :END:
@@ -8919,26 +8919,26 @@
     - [X] Define the internal asynchronous =CorrectionPlugin= interface and one
       host-owned decision pipeline used by built-in, subprocess, and any future
       Python, JavaScript, Lua, or Wasm adapter.
-    - [ ] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
+    - [X] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
       WebSockets. Buffer every repeated representation of an eligible item but
       continue streaming unrelated text and completed items when ordering allows.
     - [X] Key parallel calls independently by provider item ID and call ID; apply
       maximum bytes, nesting, token count, open items, and buffering duration
       without truncating and correcting partial input.
-    - [ ] Preserve an immutable provider-original item and require every proposal
+    - [X] Preserve an immutable provider-original item and require every proposal
       to name its input revision and precondition digest. Make unchanged items use
       the raw fast path whenever transport semantics permit.
     - [X] Model every item as an atomic transaction with private candidate
       revisions and a single commit/rollback point. Never expose an intermediate
       candidate or retain an earlier mutation when a later stage fails.
-    - [ ] Propagate downstream disconnect and upstream cancellation through the
+    - [X] Propagate downstream disconnect and upstream cancellation through the
       item transaction without releasing a partial transformed representation.
 
 *** Verification
     - test_name: test_logical_item_assembler_handles_arbitrary_fragmentation
       description: Equivalent tool calls split across arbitrary JSON, SSE, HTTP/2, and WebSocket boundaries assemble into the same immutable logical item.
       file: crates/ah-active-proxy/tests/logical_item_assembly.rs
-      status: passed 2026-10-01 for the JSON and SSE halves (M2a); 12 bodies (all 4 formats, JSON and SSE) under 17,780 partitions with identical events; JSON and SSE items of each format are equivalent; the HTTP/2 DATA-frame and WebSocket-message halves are M2c and are not yet covered
+      status: passed 2026-10-04 for every transport; JSON and SSE (M2a): 12 bodies (all 4 formats) under 17,780 partitions with identical events, JSON and SSE items of each format equivalent; HTTP/2 (M2c): the same 12 bodies served by a real h2 0.4 server in DATA frames split at every frame boundary +-1 byte, byte-at-a-time and 24 random partitions, ending with END_STREAM or trailers, read by a real h2 client into Http2ResponseSource (1,293 partitions, 212,816 DATA frames), every run yielding the identical events and immutable items of the whole body; WebSocket (M2c): both OpenAI Responses fixtures as one text message per event behind a Codex warmup response on the same connection, every message fragmented into RFC 6455 continuation frames (whole, one byte per frame, 48 random) and the frame bytes read in arbitrary chunks through tungstenite 0.24 (102 runs), identical events; binary messages and 1,396 interleaved pings yield the same items, which equal the SSE items representation for representation; 19,179 runs in total
     - test_name: test_parallel_tool_items_are_buffered_independently
       description: Interleaved parallel tool calls do not mix identifiers, arguments, terminal events, or cancellation state.
       file: crates/ah-active-proxy/tests/logical_item_assembly.rs
@@ -8946,11 +8946,23 @@
     - test_name: test_unchanged_item_uses_lossless_fast_path
       description: An unchanged known or unknown item preserves raw bytes or frames when possible and never drops an unknown event.
       file: crates/ah-active-proxy/tests/correction_pipeline.rs
-      status: passed 2026-10-02 (M2b) for JSON bodies and SSE, the only transports the M2 assembler has; every M2a fixture of all 4 formats plus the Gemini array, Code Assist and max_tokens bodies, each also with unknown events, comments and retry blocks (SSE) or unknown members and items (JSON), under three unchanged pipelines and every split near each frame boundary, byte-at-a-time and seeded random partitions; every frame is the identical Arc the assembler produced; M2c must extend it to HTTP/2 DATA frames and WebSocket messages
+      status: passed 2026-10-04 for every transport; JSON and SSE (M2b): every M2a fixture of all 4 formats plus the Gemini array, Code Assist and max_tokens bodies, each also with unknown events, comments and retry blocks (SSE) or unknown members and items (JSON), under three unchanged pipelines and every split near each frame boundary, byte-at-a-time and seeded random partitions; every frame is the identical Arc the assembler produced; HTTP/2 (M2c): the same 26 bodies plus a 40 KiB-event body, under the three unchanged pipelines, no plugin and a no-op plugin, each in 4 DATA-frame splits through real h2 on both sides of the proxy (540 runs): the downstream client receives exactly the provider body and END_STREAM or trailers, every DATA payload is a zero-copy slice of the assembler's allocation no longer than 16,384 bytes (the 40 KiB event is re-chunked), and the stream ends only after the last frame; beside one corrected item (15 bodies) every unrelated frame stays the identical allocation; WebSocket (M2c): both Responses fixtures as text messages, also with unknown events, pings and empty pongs, fragmented and read through tungstenite, under the same 5 pipelines (20 runs): every message, control messages included, is released as the identical payload allocation and re-sent as the same message; beside one corrected item every other message stays the identical allocation (2 runs); 12,825 runs in total
     - test_name: test_item_limit_never_corrects_truncated_input
       description: Size, nesting, open-item, token, and duration limits produce typed failures without passing a partial item to a rule.
       file: crates/ah-active-proxy/tests/logical_item_assembly.rs
       status: passed 2026-10-01 (M2a); independent review re-ran the package: 31/31 passed, 0 skipped; no rule host exists before M2b, so "never passed to a rule" is asserted at the assembler boundary (a failed or truncated item is never emitted as ItemCompleted)
+    - test_name: test_cancellation_at_every_await_point_releases_no_partial_correction
+      description: Cancelling a multi-stage evaluation at every await point, for upstream cancellation and downstream disconnect under every mode, and by dropping the evaluation future, never releases a partial transformed representation, records exact stage results and item/cancel notices, and leaks no plugin future or signal registration.
+      file: crates/ah-active-proxy/tests/item_cancellation.rs
+      status: passed 2026-10-04 (M2c); 193 cancellation points: three pipelines of three stages (0/0/0, 2/0/3 and 1/2/1 pending polls) cancelled before any stage, at every pending poll and after the evaluation, for both causes under correct/passthrough, enforce/block and observe, with and without the host disconnecting first; a cancellation fired inside a stage's final poll; the interrupted stage's versus the pipeline's own policy; and dropping the future at every poll
+    - test_name: test_upstream_abort_mid_item_releases_no_partial_transformed_output
+      description: An upstream abort in the middle of an item, over HTTP/1.1, HTTP/2 and WebSocket and with evaluations settled or in flight, releases only provider bytes and complete corrections, ends HTTP/2 with the upstream reset, and leaks nothing.
+      file: crates/ah-active-proxy/tests/item_cancellation.rs
+      status: passed 2026-10-04 (M2c); 2,934 aborts: after every half-frame input of 6 SSE fixtures and 2 JSON bodies over HTTP/1.1 and HTTP/2 and of the 2 Responses fixtures over WebSocket, each with evaluations settled at once or still in flight
+    - test_name: test_downstream_disconnect_mid_item_releases_nothing_more
+      description: A downstream disconnect in the middle of an item, over every transport and with evaluations settled or in flight, releases nothing after the disconnect, discards every withheld frame and in-flight item, and leaks nothing.
+      file: crates/ah-active-proxy/tests/item_cancellation.rs
+      status: passed 2026-10-04 (M2c); 2,934 disconnects at the same points as the upstream aborts, with the rest of the response still arriving afterwards
 
 *** Implementation Details — M2a logical items and JSON/SSE assembler, 2026-10-01
     - Slicing. M2 is delivered in three slices. *M2a* (this note) delivers the
@@ -9656,6 +9668,284 @@
       =std::os::unix= breaks above were fixed and landed in the same push,
       so the hook-exact workspace clippy passes on the landed tree.
 
+*** Implementation Details — M2c HTTP/2, WebSocket and cancellation, 2026-10-04
+    - Scope. M2c completes deliverables 3 (HTTP/2 and WebSocket assembly), 5
+      (the raw fast path and the splice re-encoder over both) and 7
+      (cancellation through the item transaction), all now ticked, and the
+      HTTP/2 and WebSocket halves of
+      =test_logical_item_assembler_handles_arbitrary_fragmentation= and
+      =test_unchanged_item_uses_lossless_fast_path=, extended in place. With
+      them every M2 deliverable and verification item is complete and M2 is
+      =completed=. Everything is in =crates/ah-active-proxy=, still a leaf
+      library with no I/O and no clock. New dependencies, all already in the
+      lockfile through =llm-api-proxy=: =bytes= 1 and =http= 1 (the MITM's
+      =h2= stream hands DATA payloads over as =Bytes= and trailers as an
+      =http::HeaderMap=), and =tungstenite= 0.24 without default features
+      (the MITM relays =tokio_tungstenite::tungstenite::Message= of
+      =tokio-tungstenite= 0.24); dev-dependencies =h2= 0.4 and =tokio= for
+      real HTTP/2 framing in the tests.
+    - Transport source abstraction. A transport is how the provider frames
+      one response for the assembler (=Transport=: =Json=, =Sse=, and the new
+      =WebSocket=); a carrier is how each frame travels
+      (=FrameRecord::carrier= and =ReleasedFrame::carrier=:
+      =FrameCarrier::Body= or =FrameCarrier::Message(MessageKind)=).
+      - HTTP/2 is not a transport of its own: an HTTP/2 response body is the
+        same JSON or SSE byte stream in DATA frames whose boundaries carry no
+        meaning (RFC 9113 §6.1), so an item assembled from DATA frames is the
+        identical item assembled from the HTTP/1.1 body (the fragmentation
+        test compares events, not just equivalence). =Http2ResponseSource=
+        wraps an =ItemAssembler= and adds only the stream-level framing:
+        =data(payload, end_stream)=; =END_STREAM= or =trailers= ends the body
+        (=finish=, so an open item fails as truncated; trailers always carry
+        END_STREAM, RFC 9113 §8.1); =reset(code)= is an upstream
+        =RST_STREAM= (§6.4) and aborts the response as
+        =AbortCause::UpstreamCancelled=; DATA, trailers or a second reset
+        after the end are the typed =Http2StreamError::FrameAfterEnd=
+        (§5.1, half-closed (remote)), except the =NO_ERROR= reset a server may
+        send after a complete response to stop the request upload (§8.1),
+        which changes nothing. The =RST_STREAM= code is a =u32= because
+        =h2::Reason= is a lossless =u32= newtype and linking =h2= would pull
+        its runtime into this I/O-free crate.
+      - WebSocket is message-framed. The only provider wire Agent Harbor's
+        agents speak over WebSocket is OpenAI Responses as Codex uses it
+        (=responses_websockets= / =responses_websockets_v2= in
+        =crates/ah-agents/src/codex.rs=): one Responses streaming event per
+        text message, no SSE framing and no =[DONE]=, several responses per
+        connection, each up to its terminal event; the MITM relays it in
+        =proxy_http11_websocket= and the scenario server serves exactly this
+        shape in =handle_openai_responses_websocket=
+        (=crates/llm-api-proxy/src/main.rs=). The tungstenite reader has
+        already reassembled RFC 6455 frames (continuations, interleaved
+        control frames, masking) into =Message=s, so message fragmentation
+        never reaches the proxy loop; the source takes one complete message:
+        =ItemAssembler::push_message(kind, payload)= (and
+        =push_websocket(&Message)=). A text or binary message is one event
+        frame decoded by the same decoders as an SSE =data= payload; ping and
+        pong are =FrameKind::Control= frames that carry nothing; the response
+        ends at =response.completed=, =response.incomplete=,
+        =response.failed= or =error= (any terminal lifecycle) or at a close
+        message, failing an open item as truncated exactly like the end of an
+        HTTP body, and =is_finished()= tells the proxy to route later
+        messages to the next response's assembler (as the MITM sees the next
+        =response.create=). Every message, an empty one included, is exactly
+        one frame. A message over =max_frame_bytes= fails the stream into
+        lossless bypass, and bytes pushed into a WebSocket assembler or a
+        message pushed into a JSON/SSE assembler is the typed
+        =StreamFailureKind::TransportMismatch=, with everything already
+        received passed through first. The MITM forwards no
+        =Sec-WebSocket-Extensions=, so no =permessage-deflate= payload reaches
+        it. Other providers have no WebSocket inference wire (Amp's RivetKit
+        protocol is not a JSON/SSE response format, as in M2a), so only
+        Responses is claimed and tested.
+      - Reuse. The MITM's own framing types are used at both edges
+        (=bytes::Bytes=, =http::HeaderMap=, =tungstenite::Message=,
+        =CloseFrame=); no frame parser was written. New types and why:
+        =FrameCarrier= and =MessageKind= (a complete message's kind; the
+        tungstenite =OpCode= also names continuation and reserved frame
+        opcodes, which a complete message never has), =Http2End=,
+        =Http2Frame= and =Http2StreamError= (the stream-level outcome and
+        frames of one response; =h2= has no I/O-free equivalent), and
+        =CancelSignal= / =CancelNotice= (below).
+    - Re-encoding rules per transport. HTTP/2: the sink
+      (=Http2ResponseSink=) shares each released frame with
+      =Bytes::from_owner= — an unchanged frame reaches the wire as the
+      assembler's own allocation — and cuts it into zero-copy slices no
+      longer than the peer's =SETTINGS_MAX_FRAME_SIZE= (clamped to
+      16,384..16,777,215, RFC 9113 §6.5.2); that is the only re-chunking a
+      longer re-encoded frame needs (flow control stays with the MITM's
+      =send_h2_data=). =END_STREAM= (an empty DATA frame) or the upstream's
+      trailers are sent only once the rewriter holds no frame
+      (=finish= returns =None= while one is withheld), an upstream reset is
+      propagated at once, and a disconnected downstream needs no frame.
+      WebSocket: a message is its own payload, so a re-encoded event is the
+      spliced payload sent as one unfragmented message of the provider's
+      kind (=ReleasedFrame::to_message=; RFC 6455 §5.4 leaves an
+      intermediary's fragmentation free, and tungstenite sends a message as
+      one frame); an unchanged message keeps its exact payload and opcode,
+      and the corrected payload equals the corrected SSE =data= of the same
+      event byte for byte. Over every transport the splice is the M2b one
+      (=encode_frame= now reads a message payload whole and an SSE payload
+      from its =data= lines). The MITM must drop or recompute
+      =Content-Length= for a rewritten JSON body (M5).
+    - Cancellation state machine (spec "V1 subprocess model": =item/cancel=
+      is a "best-effort cancellation notification for a disconnected or
+      cancelled provider response"; ADR "Composition and failure
+      consequences": cancellation "rolls back the entire item or blocks it
+      under an explicitly authorized policy. An earlier mutation is never
+      partially kept"). One =CancelSignal= per response; the host fires it
+      once with the cause (the first cause wins), and it wakes every
+      evaluation waiting on it; each evaluation deregisters when it finishes
+      or is dropped (=watchers()= is the leak check).
+      - Assembling. Upstream abort (an =RST_STREAM=, a connection error, a
+        WebSocket transport error): =abort(UpstreamCancelled)= fails every
+        open item as =Cancelled=; the host releases it unmodified
+        (=passthrough=) or keeps it withheld (=block=), so the agent gets at
+        most the provider's own bytes. A close message or =END_STREAM=
+        mid-item is a truncation, as at the end of an HTTP body.
+      - Evaluating. =DecisionPipeline::evaluate_cancellable= checks the
+        signal at every await point, ahead of the stage: before a stage
+        starts (a cancelled response starts no further stage) and on every
+        poll of the pending stage. On cancellation the in-flight stage future
+        is dropped first, then its plugin receives exactly one
+        =CorrectionPlugin::cancel(&CancelNotice)= (pipeline revision, stage,
+        original digest, input revision and digest, cause) — the in-process
+        =item/cancel= that the M4 subprocess adapter will forward — no later
+        stage runs, the stage is recorded as =StageResult::Cancelled=, and
+        the transaction is dropped uncommitted. Dropping the evaluation future
+        itself (the M2b behaviour) sends the same notice, with no cause.
+        Upstream: the outcome follows the interrupted stage's failure policy
+        (the pipeline's own before any stage started): =passthrough= and
+        =observe= release the original, =block= withholds it, kind
+        =EngineError=, =HostFailure::Cancelled(UpstreamCancelled)=.
+        Downstream: the item is =Disposition::Discarded=.
+      - Evaluated, not settled. An evaluation that finished before the signal
+        settles normally: a correction that committed is complete in every
+        representation the agent receives (later echoes are re-encoded by the
+        same plan), so it is not partial.
+      - Downstream disconnect. =ResponseRewriter::disconnect()= is terminal:
+        every withheld frame and plan is discarded, later frames are
+        discarded on admission, and every outcome settled afterwards is
+        rolled back and recorded as =Discarded=
+        (=HostFailure::Cancelled(DownstreamDisconnect)=, no delivered
+        digest, no commit); a discard outcome disconnects the rewriter
+        itself. The HTTP/2 sink sends nothing more.
+      - The blocked-item finding (a withheld item also withholds
+        =[DONE]= / =message_stop=) is unchanged: the spec assigns the
+        adapter-qualified terminal or tool error to the integration, not to
+        the seam, and no block-capable mode reaches the proxy before then. It
+        moved to M5 Outstanding Tasks. M2c gives the integration the
+        primitives: =Http2ResponseSink::finish= reports a withheld frame
+        instead of ending the stream, and an upstream reset ends it at once.
+    - Tests (per-test logs under =target/test-logs/ah-active-proxy/=, 240 s
+      deadlines; unit tests through =src/test_log.rs=):
+      - =test_logical_item_assembler_handles_arbitrary_fragmentation= and
+        =test_unchanged_item_uses_lossless_fast_path=: extended with their
+        HTTP/2 and WebSocket halves (see Verification). The real stacks are
+        shared helpers: =tests/support/h2_wire.rs= (an =h2= server and client
+        over an in-memory duplex, flow control as in =send_h2_data=, a reset
+        sent only after the client read every byte before it) and
+        =tests/support/ws_wire.rs= (tungstenite's frame codec for fragmented
+        server frames with optional interleaved pings, and its client reader
+        over reads split at arbitrary offsets).
+      - =tests/item_cancellation.rs= (4 tests): the three cancellation
+        verification tests, plus =cancel_wakes_an_evaluation_blocked_on_another_thread=
+        (evaluations parked on a never-ready stage on their own threads
+        return once the signal fires: the stage is dropped and notified and
+        every thread ends). Each cancellation asserts that every released
+        frame of an item without a complete committed correction is the
+        identical provider allocation and every rewritten frame equals the
+        same frame of the uncancelled corrected run; exact decisions, stage
+        records and notices (the abandoned future dropped before its notice);
+        rewriter held/discarded counts; and no live plugin future, pending
+        evaluation or signal registration.
+      - =tests/transport_sources.rs= (4 tests):
+        =http2_source_follows_stream_framing= (END_STREAM mid-item,
+        trailers, an upstream reset through real h2 reaching the downstream
+        client after exactly the released prefix, frames after the end,
+        the NO_ERROR reset, a downstream abort, the buffering limit through
+        =poll=); =http2_sink_rechunks_without_copying_and_ends_last=;
+        =websocket_source_segments_responses_and_control_messages= (each
+        terminal event, a close mid-item with every earlier frame already
+        streamed, bypass after the end, the frame limit, transport
+        mismatches both ways, exact round trips of every message kind);
+        =corrected_items_reencode_over_http2_and_websocket= (every corrected
+        body over HTTP/2 equals its HTTP/1.1 bytes and re-parses through a
+        second real h2 hop to the committed items; over WebSocket every
+        message equals the corrected SSE =data= and re-parses to them).
+      - =src/cancel.rs= unit tests (2): first cause wins, each pending
+        watcher is woken once, registrations are removed on drop.
+    - Off path. Nothing under =crates/llm-api-proxy= changed and no
+      workspace crate depends on =ah-active-proxy=; the M1 =off= mode still
+      constructs none of it. See Evidence for the dependency-graph proof.
+    - Evidence (native Windows x86-64, Repro dev environment, =agents=
+      =78f5f93d1= plus M2c, uncommitted):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 69 run, 69 passed, 0 skipped (18 unit, 51
+        integration; M2c adds 2 unit and 8 integration tests to the 59).
+      - Strict =cargo clippy --locked -p ah-active-proxy --tests
+        --all-targets --all-features --no-deps -- -D warnings= and
+        =cargo fmt -p ah-active-proxy --check= pass.
+      - Hook-exact workspace clippy: =cargo clippy --locked --workspace --exclude agent-client-protocol --tests --all-targets --all-features --no-deps -- -D warnings= passes on this tree (exit 0; only the pre-existing "excluded package not found" and =sqlx-postgres= future-incompatibility notices).
+      - Off path: =git diff= of =crates/llm-api-proxy= against =agents= is
+        empty, and the only file changed outside the crate is =Cargo.lock=
+        (the crate's own dependency list gains =bytes=, =h2=, =http=,
+        =tokio= and =tungstenite=, all already locked at the versions
+        =llm-api-proxy= uses; no package is added or changes version).
+        =cargo tree --workspace -i ah-active-proxy= lists only the crate
+        itself. With the base =Cargo.lock= and crate manifest swapped back
+        in (and restored, SHA-256-verified), =cargo tree -p llm-api-proxy=
+        with =-e normal,build,features= (2,947 lines) and =-e all= (2,980
+        lines), and the whole workspace's feature graph without the crate's
+        own line (5,960 lines), are identical before and after M2c; the
+        crate appears 0 times in =llm-api-proxy='s graph. So no proxy build
+        changes, and the M1 =off= mode constructs none of it.
+      - =ah lint=, =ah lint --check-tests= and =ah lint --status-gate= on
+        this file: report no issues.
+    - Author mutation pass (cargo-mutants 27.1.0, =--in-diff= of every
+      changed and new =src/= line against =agents= =78f5f93d1=, nextest
+      =single= profile with =--fail-fast=, 300 s test deadline, tree copies
+      each building into its own target directory; sources
+      SHA-256-identical to the pre-run digests after every run). 154
+      mutants: 106 caught, 46 unviable, 2 missed, 0 timed out; both misses
+      are resolved below, so the final count is 0 missed and 0 timed out.
+      - The first sweep (=--jobs 3=) recorded 152 of 154 outcomes before the
+        host failed it with =os error 1453= (insufficient quota) while
+        copying a tree. In that sweep 57 mutants were recorded unviable
+        without any compiler error and their logs show nextest exiting
+        =0xc0000142= (DLL initialization failed): environmental, not results.
+        Every outcome was therefore re-checked against its log; the 57, the
+        2 never run, the 3 misses and one kill without a failing test were
+        re-run (=--jobs 2=, 63 mutants: 38 caught, 23 unviable with real
+        compiler errors, 2 missed, no environmental failure). The rerun's two
+        "kills without a failing test" (=http2.rs= 225 =<= to =<== and 226
+        =+= to =*= in =Http2ResponseSink::send=) are genuine: the mutant
+        loops forever producing DATA slices and the fast-path test aborts
+        on a 96 GiB allocation.
+      - The first sweep's 3 misses (=push_message='s frame-limit comparison
+        =>= to =>== and the overflow offset =+= to =-= / =*=) are caught by a
+        stronger =websocket_source_segments_responses_and_control_messages=
+        (a message exactly at the limit is decoded; exact violation and
+        offset).
+      - =rewriter.rs= 87 =+== to =*== in =ResponseRewriter::admit= (the
+        discarded count after a disconnect) is caught by
+        =test_downstream_disconnect_mid_item_releases_nothing_more= now
+        pinning the exact discarded count (targeted rerun: 1 caught).
+      - Equivalent: =pipeline.rs= 82, the default
+        =CorrectionPlugin::cancel= body (=let _ = notice;=) replaced by
+        =()=. The default ignores the notice either way.
+      - The 46 unviable mutants are compiler-invalid: =Default::default()=
+        for types without =Default= (=PipelineOutcome=, =Verdict=,
+        =ItemDecision=, =Message=, =MessageKind=, =ReleasedFrame=,
+        =AssemblyEvent=), deleted arms of exhaustive matches, and
+        =as u64 <= rewrites that parse as generics.
+    - Hand mutants on the cancellation and transport paths (serial, in
+      place, whole package with =--fail-fast=, each restored in the same
+      step and SHA-256-verified; plus a no-change control that passed): 25
+      mutants, 24 caught, 1 proven equivalent. Caught: skipping the
+      stage-start check (H1), polling the stage before the signal (H2),
+      notifying before dropping the stage future (H3), an in-flight
+      cancellation following the pipeline's policy (H4) and a stage-start
+      one following the first stage's (H5), never disarming the notice
+      (H6), a notice without its cause (H7), a downstream cancellation
+      releasing the original (H8), an upstream one never blocking (H9), a
+      discard outcome not disconnecting (H10), =admit= releasing after a
+      disconnect (H11), =disconnect= keeping withheld frames (H12), a
+      disconnected rewriter still committing (H13), =cancel= waking nobody
+      (H14), a dropped watch staying registered (H15), a pending watch
+      registering no waker (H16), a later cause replacing the first (H17),
+      a WebSocket response not ending at its terminal event (H18) or at a
+      close (H19), a transport mismatch dropping buffered bytes (H20), the
+      sink ending while a frame is withheld (H22) or sending after the end
+      (H23), a WebSocket payload read as SSE (H24), a re-sent text message
+      becoming binary (H25). Equivalent: H21, a reset after =END_STREAM=
+      aborting the assembler — =finish= already failed every open item and
+      set the finished mode, so =abort= emits nothing and the result is the
+      same empty event list.
+    - Logs: =target/test-logs/active-proxy-mutations/m2c-author-*.log=
+      (sweeps) and =m2c-hand-*.log=; cargo-mutants output under
+      =M:/ah-temp-apc-review/ap-m2c-run2-results=, =ap-m2c-mutants-rerun=
+      and =ap-m2c-mutants-rerun2=.
+
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
       file-write, lifecycle and usage types.
@@ -9678,8 +9968,22 @@
     - =crates/ah-active-proxy/src/encoder.rs= — representation
       classification and splice re-encoding.
     - =crates/ah-active-proxy/src/rewriter.rs= — =ResponseRewriter=: the
-      single commit point, in-order release and the raw fast path.
-    - =crates/ah-active-proxy/tests/correction_pipeline.rs= — the M2b tests.
+      single commit point, in-order release, the raw fast path and the
+      downstream-disconnect state.
+    - =crates/ah-active-proxy/src/cancel.rs= — =CancelSignal=, the
+      response's cancellation signal and watcher registrations.
+    - =crates/ah-active-proxy/src/http2.rs= — =Http2ResponseSource= and
+      =Http2ResponseSink=: HTTP/2 stream framing and zero-copy DATA frames.
+    - =crates/ah-active-proxy/src/websocket.rs= — WebSocket message
+      conversion, =push_websocket= and =ReleasedFrame::to_message=.
+    - =crates/ah-active-proxy/tests/correction_pipeline.rs= — the M2b tests
+      and the HTTP/2 and WebSocket fast path.
+    - =crates/ah-active-proxy/tests/item_cancellation.rs= — the M2c
+      cancellation tests.
+    - =crates/ah-active-proxy/tests/transport_sources.rs= — the M2c HTTP/2
+      and WebSocket source, sink and re-encoding tests.
+    - =crates/ah-active-proxy/tests/support/= — real =h2= and tungstenite
+      framing helpers shared by the transport tests.
     - =crates/ah-active-proxy/tests/correction_client_accumulation.rs= — the
       M2b review's provider-SDK client-accumulation and digest checks.
     - =crates/ah-active-proxy/tests/logical_item_assembly.rs= — the M2
@@ -9694,25 +9998,9 @@
       =just test-active-proxy-m2-mutations= — the M2 mutation gate.
 
 *** Outstanding Tasks
-    - M2c: HTTP/2 DATA-frame correlation and WebSocket-message frame sources
-      (Codex Responses over WebSocket) feeding the same decoders; downstream
-      disconnect and upstream cancellation propagated through
-      =ItemAssembler::abort= into the item transaction; the HTTP/2 and
-      WebSocket halves of =test_logical_item_assembler_handles_arbitrary_fragmentation=
-      and of =test_unchanged_item_uses_lossless_fast_path=. For
-      cancellation, drop (or race) the =DecisionPipeline::evaluate= future,
-      then =ResponseRewriter::release_unmodified= the item, or keep it
-      withheld on downstream disconnect, and add an =item/cancel= signal
-      to the stage request. Extend the raw fast path and the splice
-      re-encoder to WebSocket messages and HTTP/2 DATA re-chunking;
-      deliverable 5 can be ticked once both hold. M5 must recompute
-      =Content-Length= for a rewritten JSON body.
-    - A blocked item: =ResponseRewriter= withholds it and, by in-order
-      release, everything after it. Before any block-capable mode reaches
-      the proxy, the integrating milestone must turn
-      =Disposition::Blocked= into an adapter-qualified terminal or tool
-      error, or terminate the response with a recorded failure (spec "Modes
-      and failure behavior"); no milestone deliverable names this yet.
+    - None. M2c delivered the M2c item (2026-10-04). The blocked-item
+      terminal error and the proxy-integration notes moved to M5
+      Outstanding Tasks.
 
 ** M3: Proxy-Side ah-plugin-host Adoption and Isolation Conformance
    :PROPERTIES:
@@ -9932,6 +10220,27 @@
     - test_name: test_active_proxy_scenario_harness_uses_marketplace_installed_plugin
       description: The production-path harness obtains the exact plugin executable, digest, grants, and protocol only from a signed Extra installed and enabled through the normal Marketplace path; session rule opt-in remains a separate gate.
       status: pending
+
+*** Outstanding Tasks
+    - From M2 (moved 2026-10-04). A blocked item: =ResponseRewriter=
+      withholds it and, by in-order release, everything after it
+      (=[DONE]=, =message_stop=, =response.completed=). Before any
+      block-capable mode reaches the proxy, the integrating milestone must
+      turn =Disposition::Blocked= into an adapter-qualified terminal or tool
+      error, or terminate the response with a recorded failure (spec "Modes
+      and failure behavior": the proxy "MUST NOT leave the client waiting
+      for an item completion event that will never arrive"); no milestone
+      deliverable names this yet. M2c's =Http2ResponseSink::finish= returns
+      =None= while a frame is withheld, so the integration can detect it.
+    - From M2 (2026-10-04). Wiring notes for the proxy loop: drop or
+      recompute =Content-Length= for a rewritten JSON body; feed each
+      =h2::RecvStream= DATA payload, its trailers and any =RST_STREAM= to
+      =Http2ResponseSource= and send =Http2ResponseSink= frames through
+      =send_h2_data=; start one assembler per WebSocket response (after each
+      =response.create=) and route messages to the next one once
+      =is_finished()=; fire the response's =CancelSignal= and call
+      =ResponseRewriter::disconnect= when the agent connection closes, and
+      propagate it upstream (drop or reset the provider request).
 
 ** M6: Rewrite ledger, action gate, and worldview convergence
    :PROPERTIES:
