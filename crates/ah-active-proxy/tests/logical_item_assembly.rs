@@ -20,9 +20,16 @@
 //! (`fixtures_deserialize_through_provider_sdk_types`), so the corpus cannot
 //! drift into shapes a provider never emits.
 //!
-//! Scope: this file covers JSON-body and SSE fragmentation. HTTP/2 DATA-frame
-//! and WebSocket-message boundaries are milestone M2c
-//! (`milestones/Active-Proxy.milestones.org`, M2 Implementation Details).
+//! Transports (M2c): JSON bodies and SSE byte streams; the same bodies in
+//! HTTP/2 DATA frames, served and read by the real `h2` 0.4 stack the MITM
+//! runs (`tests/support/h2_wire.rs`); and OpenAI Responses over WebSocket,
+//! one event per message, framed into arbitrarily fragmented RFC 6455
+//! frames and reassembled by tungstenite 0.24, the MITM's WebSocket stack
+//! (`tests/support/ws_wire.rs`). No WebSocket or HTTP/2 capture exists in the
+//! repository; the WebSocket messages are the Responses fixture's events in
+//! the documented Codex `responses_websockets` shape (one JSON event per text
+//! message, no SSE framing, several responses per connection), as served by
+//! `handle_openai_responses_websocket` in `crates/llm-api-proxy/src/main.rs`.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -34,11 +41,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_active_proxy::{
-    AbortCause, AssemblyEvent, AssemblyLimits, FileWriteShape, FrameKind, FrameRecord,
-    ItemAssembler, ItemFailure, ItemFailureKind, ItemRef, ItemSelection, LifecycleKind, LimitKind,
-    LimitViolation, LogicalItem, ReleaseGate, RepresentationRole, StreamFailureKind, ToolInput,
-    Transport, WireFormat,
+    AbortCause, AssemblyEvent, AssemblyLimits, FileWriteShape, FrameCarrier, FrameKind,
+    FrameRecord, Http2End, Http2ResponseSource, ItemAssembler, ItemFailure, ItemFailureKind,
+    ItemRef, ItemSelection, LifecycleKind, LimitKind, LimitViolation, LogicalItem, MessageKind,
+    ReleaseGate, RepresentationRole, StreamFailureKind, ToolInput, Transport, WireFormat,
 };
+use tungstenite::Message;
+
+#[path = "support/h2_wire.rs"]
+mod h2_wire;
+#[path = "support/ws_wire.rs"]
+mod ws_wire;
+
+use h2_wire::Wire;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -526,9 +541,8 @@ fn fail_with_log(mut log: File, path: &std::path::Path, message: &str) -> ! {
 
 // ================================================================== tests
 
-/// Equivalent tool calls split across arbitrary JSON and SSE boundaries
-/// assemble into the same immutable logical item. HTTP/2 DATA-frame and
-/// WebSocket boundaries are M2c.
+/// Equivalent tool calls split across arbitrary JSON, SSE, HTTP/2, and
+/// WebSocket boundaries assemble into the same immutable logical item.
 #[test]
 fn test_logical_item_assembler_handles_arbitrary_fragmentation() {
     run_logged(
@@ -638,6 +652,9 @@ fn test_logical_item_assembler_handles_arbitrary_fragmentation() {
                 )?;
             }
 
+            total_runs += http2_half(&corpus, &mut rng, log)?;
+            total_runs += websocket_half(&mut rng, log)?;
+
             // The same response over JSON and SSE yields equivalent items.
             for format in WireFormat::ALL {
                 let json = FIXTURES
@@ -705,6 +722,256 @@ fn test_logical_item_assembler_handles_arbitrary_fragmentation() {
             Ok(())
         },
     );
+}
+
+/// Trailers an HTTP/2 response may end with (RFC 9113 §8.1).
+fn trailers() -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        "x-upstream-duration-ms",
+        http::HeaderValue::from_static("812"),
+    );
+    trailers
+}
+
+/// The HTTP/2 half: every corpus body served by a real `h2` server in DATA
+/// frames split at each partition, ending with `END_STREAM` or with
+/// trailers, read by a real `h2` client and fed to an
+/// [`Http2ResponseSource`], yields exactly the events of the whole body —
+/// the identical immutable items — and the source reports the stream end.
+fn http2_half(
+    corpus: &[CorpusEntry],
+    rng: &mut SplitMix,
+    log: &mut File,
+) -> Result<usize, Box<dyn Error>> {
+    let now = Instant::now();
+    let limits = AssemblyLimits::default();
+    let mut runs = 0;
+    for (index, entry) in corpus.iter().enumerate() {
+        let input = &entry.input;
+        let reference = run_cuts(entry.format, entry.transport, limits, input, &[], now);
+        let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
+        for frame in frames(&reference) {
+            let boundary = frame.span.end as usize;
+            for cut in boundary.saturating_sub(1)..=(boundary + 1).min(input.len()) {
+                partitions.push(vec![cut]);
+            }
+        }
+        partitions.push((1..input.len()).collect());
+        partitions.extend((0..24).map(|_| random_cuts(rng, input.len())));
+        let mut data_frames = 0;
+        for (number, cuts) in partitions.iter().enumerate() {
+            let mut sent: Vec<Wire> = Vec::new();
+            let mut last = 0;
+            for &cut in cuts.iter().chain(std::iter::once(&input.len())) {
+                if cut > last {
+                    sent.push(Wire::Data(bytes::Bytes::copy_from_slice(&input[last..cut])));
+                }
+                last = cut;
+            }
+            let with_trailers = (index + number) % 2 == 1;
+            if with_trailers {
+                sent.push(Wire::Trailers(trailers()));
+            }
+            let received = h2_wire::transfer(&sent);
+            data_frames += received.iter().filter(|w| matches!(w, Wire::Data(_))).count();
+            let mut source =
+                Http2ResponseSource::new(assembler(entry.format, entry.transport, limits));
+            let events = h2_wire::feed(&mut source, &received, now);
+            if events != reference {
+                return Err(format!(
+                    "{}: HTTP/2 DATA frames split at {cuts:?} changed the assembled events",
+                    entry.name
+                )
+                .into());
+            }
+            let expected_end = if with_trailers {
+                Http2End::Trailers(trailers())
+            } else {
+                Http2End::EndStream
+            };
+            if source.end() != Some(&expected_end) || !source.assembler().is_finished() {
+                return Err(format!("{}: stream end {:?}", entry.name, source.end()).into());
+            }
+        }
+        runs += partitions.len();
+        writeln!(
+            log,
+            "{} over HTTP/2: {} partitions ({data_frames} DATA frames) identical",
+            entry.name,
+            partitions.len()
+        )?;
+    }
+    Ok(runs)
+}
+
+/// Events of every response on one WebSocket connection: a new assembler
+/// starts after each response's terminal event, as the proxy does when the
+/// client sends its next `response.create`.
+fn websocket_responses(format: WireFormat, messages: &[Message]) -> Vec<Vec<AssemblyEvent>> {
+    let now = Instant::now();
+    let mut responses: Vec<Vec<AssemblyEvent>> = Vec::new();
+    let mut current: Option<ItemAssembler> = None;
+    for message in messages {
+        let assembler = current.get_or_insert_with(|| {
+            responses.push(Vec::new());
+            assembler(format, Transport::WebSocket, AssemblyLimits::default())
+        });
+        let events = assembler
+            .push_websocket(message, now)
+            .expect("a reader yields messages, never raw frames");
+        let finished = assembler.is_finished();
+        responses.last_mut().expect("current response").extend(events);
+        if finished {
+            current = None;
+        }
+    }
+    if let Some(mut assembler) = current {
+        responses.last_mut().expect("current response").extend(assembler.finish(now));
+    }
+    responses
+}
+
+/// The Codex warmup exchange that precedes the first real response on a
+/// connection (`generate: false`).
+fn warmup() -> Vec<Message> {
+    vec![
+        Message::text(
+            r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_warmup","object":"response","status":"in_progress","output":[]}}"#,
+        ),
+        Message::text(
+            r#"{"type":"response.completed","sequence_number":1,"response":{"id":"resp_warmup","object":"response","status":"completed","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}"#,
+        ),
+    ]
+}
+
+/// The structure of an item, independent of frame numbering.
+fn item_shape(item: &LogicalItem) -> (String, Vec<(RepresentationRole, String)>) {
+    (
+        format!("{:?} {:?}", item.identity, item.body),
+        item.representations.iter().map(|r| (r.role, r.pointer.clone())).collect(),
+    )
+}
+
+/// The WebSocket half: every Responses fixture as one text message per
+/// event, behind a warmup response on the same connection, with every
+/// message fragmented into continuation frames at arbitrary payload offsets
+/// and the frame bytes read in arbitrary chunks, yields exactly the events
+/// of the unfragmented messages. Binary messages and pings injected between
+/// fragments yield the same items, and the items equal the SSE items of the
+/// same fixture in content, identifiers and every representation.
+fn websocket_half(rng: &mut SplitMix, log: &mut File) -> Result<usize, Box<dyn Error>> {
+    let mut runs = 0;
+    for fixture in FIXTURES
+        .iter()
+        .filter(|f| f.format == WireFormat::OpenAiResponses && f.transport == Transport::Sse)
+    {
+        let payloads = sse_payloads(&bytes_of(fixture))?;
+        let events: Vec<Message> = payloads.iter().map(|p| Message::text(p.clone())).collect();
+        let mut connection = warmup();
+        connection.extend(events.iter().cloned());
+        let reference = websocket_responses(fixture.format, &connection);
+        let [warm, response] = reference.as_slice() else {
+            return Err(format!("{}: {} responses", fixture.name, reference.len()).into());
+        };
+        if !completed(warm).is_empty() || !failures(response).is_empty() {
+            return Err(format!("{}: warmup items or failures", fixture.name).into());
+        }
+        assert_expected_tools(fixture.name, response, fixture.tools)?;
+        for frame in frames(response) {
+            if frame.carrier != FrameCarrier::Message(MessageKind::Text) {
+                return Err(
+                    format!("{}: {} carrier {:?}", fixture.name, frame.id, frame.carrier).into(),
+                );
+            }
+        }
+        let items = completed(response);
+        if items.iter().any(|item| item.transport != Transport::WebSocket) {
+            return Err(format!("{}: item transport", fixture.name).into());
+        }
+        // Each message whole; each message one byte per frame; random
+        // fragmentation under random read splits; byte-at-a-time reads.
+        let mut plans = vec!["whole", "byte frames", "byte reads"];
+        plans.extend(std::iter::repeat_n("random", 48));
+        let mut fragment_count = 0;
+        for label in &plans {
+            let mut fragments = |_: usize, length: usize| -> Vec<usize> {
+                match *label {
+                    "whole" | "byte reads" => Vec::new(),
+                    "byte frames" => (1..length).collect(),
+                    _ => random_cuts(rng, length),
+                }
+            };
+            let wire = ws_wire::encode(&connection, &mut fragments, false);
+            let reads = match *label {
+                "whole" | "byte frames" => Vec::new(),
+                "byte reads" => (1..wire.len()).collect(),
+                _ => random_cuts(rng, wire.len()),
+            };
+            let received = ws_wire::decode(&wire, &reads);
+            fragment_count += 1;
+            if received != connection {
+                return Err(
+                    format!("{}: tungstenite reassembled other messages", fixture.name).into(),
+                );
+            }
+            if websocket_responses(fixture.format, &received) != reference {
+                return Err(format!(
+                    "{}: {label} WebSocket fragmentation changed the assembled events",
+                    fixture.name
+                )
+                .into());
+            }
+        }
+        runs += fragment_count;
+        // Binary messages and interleaved pings: the same items.
+        let binary: Vec<Message> =
+            connection.iter().map(|m| Message::binary(m.clone().into_data())).collect();
+        let as_binary = websocket_responses(
+            fixture.format,
+            &ws_wire::decode(
+                &ws_wire::encode(&binary, &mut |_, length| random_cuts(rng, length), false),
+                &[],
+            ),
+        );
+        let wire = ws_wire::encode(&connection, &mut |_, length| random_cuts(rng, length), true);
+        let with_pings = ws_wire::decode(&wire, &random_cuts(rng, wire.len()));
+        let pings = with_pings.iter().filter(|m| m.is_ping()).count();
+        let pinged = websocket_responses(fixture.format, &with_pings);
+        if completed(&as_binary[1]) != items {
+            return Err(format!("{}: binary messages changed the items", fixture.name).into());
+        }
+        let shapes: Vec<_> = items.iter().map(|i| item_shape(i)).collect();
+        let pinged_shapes: Vec<_> = completed(&pinged[1]).iter().map(|i| item_shape(i)).collect();
+        let control = frames(&pinged[1]).iter().filter(|f| f.kind == FrameKind::Control).count()
+            + frames(&pinged[0]).iter().filter(|f| f.kind == FrameKind::Control).count();
+        if pinged_shapes != shapes || pings == 0 || control != pings {
+            return Err(format!(
+                "{}: interleaved pings ({pings}, {control} control frames) changed the items",
+                fixture.name
+            )
+            .into());
+        }
+        // The same response over SSE: the same items, representation for
+        // representation.
+        let sse_items = completed(&run_whole(
+            fixture,
+            AssemblyLimits::default(),
+            Instant::now(),
+        ));
+        let sse_shapes: Vec<_> = sse_items.iter().map(|i| item_shape(i)).collect();
+        if sse_shapes != shapes || sse_items.iter().zip(&items).any(|(a, b)| !a.equivalent(b)) {
+            return Err(format!("{}: WebSocket items differ from SSE items", fixture.name).into());
+        }
+        runs += 2;
+        writeln!(
+            log,
+            "{} over WebSocket: {fragment_count} fragmentations identical, {} items equal to SSE, binary and {pings} interleaved pings",
+            fixture.name,
+            items.len()
+        )?;
+    }
+    Ok(runs)
 }
 
 /// Interleaved parallel tool calls do not mix identifiers, arguments,
@@ -1596,16 +1863,17 @@ fn fixtures_deserialize_through_provider_sdk_types() {
             let payloads: Vec<String> = match fixture.transport {
                 Transport::Json => vec![String::from_utf8(input)?],
                 Transport::Sse => sse_payloads(&input)?,
+                Transport::WebSocket => return Err("no WebSocket fixture file".into()),
             };
             for payload in payloads.iter().filter(|p| p.as_str() != "[DONE]") {
                 match (fixture.format, fixture.transport) {
-                    (WireFormat::OpenAiChatCompletions, Transport::Sse) => {
+                    (WireFormat::OpenAiChatCompletions, Transport::Sse | Transport::WebSocket) => {
                         serde_json::from_str::<CreateChatCompletionStreamResponse>(payload)?;
                     }
                     (WireFormat::OpenAiChatCompletions, Transport::Json) => {
                         serde_json::from_str::<CreateChatCompletionResponse>(payload)?;
                     }
-                    (WireFormat::OpenAiResponses, Transport::Sse) => {
+                    (WireFormat::OpenAiResponses, Transport::Sse | Transport::WebSocket) => {
                         let (payload, custom_items) = split_custom_tool_calls(payload)?;
                         let event: ResponseEvent = serde_json::from_str(&payload)?;
                         // async-openai 0.29 predates the custom-tool input events.
@@ -1622,7 +1890,7 @@ fn fixtures_deserialize_through_provider_sdk_types() {
                         serde_json::from_str::<Response>(&payload)?;
                         checked += custom_items;
                     }
-                    (WireFormat::AnthropicMessages, Transport::Sse) => {
+                    (WireFormat::AnthropicMessages, Transport::Sse | Transport::WebSocket) => {
                         serde_json::from_str::<StreamEvent>(payload)?;
                     }
                     (WireFormat::AnthropicMessages, Transport::Json) => {

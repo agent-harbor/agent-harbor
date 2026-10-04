@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-active-proxy"
-description = "Active Proxy provider-neutral logical items, item-scoped JSON/SSE assembler, correction transactions and re-encoder"
+description = "Active Proxy provider-neutral logical items, item-scoped JSON/SSE/HTTP/2/WebSocket assembler, correction transactions, cancellation and re-encoder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,11 +17,22 @@ ah-domain-types = { workspace = true }
 # (`specs/Active-Proxy.md` §"Audit and observability"). Blake3 is the digest
 # the Active Proxy manifest types already use for executables and resources.
 blake3 = { workspace = true }
+# HTTP/2 frame source and sink (M2c): the MITM's `h2` stream hands each DATA
+# payload over as `bytes::Bytes` and trailers as an `http::HeaderMap`; the
+# sink shares released frames with `Bytes::from_owner` instead of copying.
+# Both are already in the lockfile through llm-api-proxy (bytes 1, http 1).
+bytes = "1"
+http = "1"
 serde = { workspace = true, features = ["derive"] }
 # `raw_value` recovers the exact byte span of each item inside a JSON body so
 # the raw-frame correlation of non-streaming responses is byte-precise.
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
+# WebSocket message source and sink (M2c): the MITM relays
+# `tokio_tungstenite::tungstenite::Message` (tokio-tungstenite 0.24, i.e.
+# tungstenite 0.24). Only the message and frame types are used, so the
+# handshake and TLS features stay off.
+tungstenite = { version = "0.24", default-features = false }
 
 [dev-dependencies]
 # Schema oracles only: every fixture event must deserialize through the same
@@ -29,3 +40,7 @@ thiserror = { workspace = true }
 # cannot drift into shapes a real provider never emits.
 anthropic-ai-sdk = "0.2"
 async-openai = "0.29"
+# Real HTTP/2 DATA framing for the M2c transport tests: the same `h2` 0.4
+# server and client stack the MITM runs, over an in-memory duplex.
+h2 = "0.4"
+tokio = { workspace = true }

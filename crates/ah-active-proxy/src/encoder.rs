@@ -17,7 +17,9 @@
 //! removed, or reordered, so SSE `event:` names, `id:` lines, Responses
 //! `sequence_number`s, usage, and terminal events are untouched. A frame
 //! that carries nothing of a corrected item is released as the very same
-//! `Arc` the assembler produced.
+//! `Arc` the assembler produced. A WebSocket message is its own payload, so
+//! a re-encoded event is the spliced payload, sent as one message of the
+//! same kind; an HTTP/2 body is re-encoded exactly like its HTTP/1.1 form.
 //!
 //! Each representation is classified once ([`classify`]):
 //!
@@ -52,7 +54,7 @@
 
 use std::collections::HashMap;
 
-use crate::event::{FrameKind, FrameRecord};
+use crate::event::{FrameCarrier, FrameKind, FrameRecord};
 use crate::item::{
     ArgumentCarrier, FrameId, ItemBody, ItemRef, LogicalItem, RepresentationRole, TextChannel,
     ToolInput, WireFormat,
@@ -241,12 +243,17 @@ fn split_fragments(
     Ok(pieces)
 }
 
-/// The decoded JSON payload of a frame that can carry representations.
+/// The decoded JSON payload of a frame that can carry representations: a
+/// whole JSON body, the `data` of an SSE event, or a whole WebSocket
+/// message.
 fn payload_text(frame: &FrameRecord) -> Option<String> {
-    let bytes = match frame.kind {
-        FrameKind::JsonBody => frame.raw.to_vec(),
-        FrameKind::Event { .. } | FrameKind::UnknownEvent { .. } => {
+    let bytes = match (frame.carrier, &frame.kind) {
+        (FrameCarrier::Body, FrameKind::JsonBody) => frame.raw.to_vec(),
+        (FrameCarrier::Body, FrameKind::Event { .. } | FrameKind::UnknownEvent { .. }) => {
             sse::data_payload(&frame.raw, frame.span.start == 0)
+        }
+        (FrameCarrier::Message(_), FrameKind::Event { .. } | FrameKind::UnknownEvent { .. }) => {
+            frame.raw.to_vec()
         }
         _ => return None,
     };
@@ -302,9 +309,13 @@ pub(crate) fn encode_frame(
     if rewritten == payload {
         return None;
     }
-    Some(match frame.kind {
-        FrameKind::JsonBody => rewritten.into_bytes(),
-        _ => sse::replace_data(&frame.raw, frame.span.start == 0, rewritten.as_bytes()),
+    // A JSON body and a WebSocket message are the payload itself; an SSE
+    // event keeps every non-`data` line.
+    Some(match (frame.carrier, &frame.kind) {
+        (FrameCarrier::Body, FrameKind::Event { .. } | FrameKind::UnknownEvent { .. }) => {
+            sse::replace_data(&frame.raw, frame.span.start == 0, rewritten.as_bytes())
+        }
+        _ => rewritten.into_bytes(),
     })
 }
 

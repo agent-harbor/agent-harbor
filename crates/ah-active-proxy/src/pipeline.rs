@@ -26,18 +26,34 @@
 //! Observers, final validators, applicability filters, write-set ownership,
 //! stage deadlines and circuit breakers belong to M4 and plug into this
 //! pipeline; the pipeline itself reads no clock and performs no I/O.
-//! Cancellation is dropping the future returned by
-//! [`DecisionPipeline::evaluate`]: the transaction lives inside it, so
-//! nothing has been committed and nothing can be released.
+//!
+//! Cancellation (M2c). [`DecisionPipeline::evaluate_cancellable`] races every
+//! await point against the response's [`CancelSignal`]: before a stage is
+//! started, and on every poll of the stage's pending future, the signal is
+//! checked first. When it fired, the in-flight stage future is dropped, its
+//! plugin receives one [`CorrectionPlugin::cancel`] notification (the
+//! in-process form of `item/cancel`, `specs/Active-Proxy.md` §"V1 subprocess
+//! model"), no later stage runs, and the outcome carries the cause. The
+//! transaction lives inside the future and is never committed there, so a
+//! cancellation can only roll back: an upstream cancellation follows the
+//! interrupted stage's failure policy (ADR "Composition and failure
+//! consequences": cancellation "rolls back the entire item or blocks it
+//! under an explicitly authorized policy"), and a downstream disconnect
+//! discards the item, because nobody is left to receive it. Dropping the
+//! evaluation future itself is still a valid cancellation: the in-flight
+//! stage is dropped with it and its plugin is notified the same way.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use ah_domain_types::active_proxy::FallbackPolicy;
 
+use crate::cancel::CancelSignal;
 use crate::digest::{DigestKey, ItemDigest};
 use crate::encoder::EncodeError;
+use crate::event::AbortCause;
 use crate::item::{ItemIdentity, ItemRef, LogicalItem};
 use crate::limits::AssemblyLimits;
 use crate::transaction::{
@@ -55,6 +71,34 @@ pub type PluginFuture<'a> = Pin<Box<dyn Future<Output = StageDecision> + Send + 
 pub trait CorrectionPlugin: Send + Sync {
     /// Evaluate one complete item at one pipeline stage.
     fn evaluate(&self, request: EvaluationRequest) -> PluginFuture<'_>;
+
+    /// `item/cancel`: best-effort notification that an evaluation this
+    /// plugin was asked for was abandoned before its decision was used. It
+    /// is sent exactly once per abandoned request, after the request's
+    /// future was dropped, so the plugin can stop its work; it must not
+    /// block. The default ignores it (an in-process rule has nothing left
+    /// running once its future is dropped).
+    fn cancel(&self, notice: &CancelNotice) {
+        let _ = notice;
+    }
+}
+
+/// The `item/cancel` notification: which request was abandoned, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CancelNotice {
+    /// Revision of the compiled pipeline.
+    pub pipeline_revision: Arc<str>,
+    /// The abandoned stage.
+    pub stage: StageOrdinal,
+    /// Digest of the provider-original item.
+    pub original_digest: ItemDigest,
+    /// Candidate revision the stage was evaluating.
+    pub input_revision: CandidateRevision,
+    /// Digest of that revision.
+    pub input_digest: ItemDigest,
+    /// Why: the response's cancellation cause, or `None` when the host
+    /// dropped the evaluation without firing the signal.
+    pub cause: Option<AbortCause>,
 }
 
 /// Everything a stage receives (`item/evaluate`: "the original digest,
@@ -156,6 +200,9 @@ pub enum Disposition {
     Corrected,
     /// Nothing of the item; its frames stay withheld.
     Blocked,
+    /// Nothing of the item: the downstream connection closed, so its frames
+    /// were discarded.
+    Discarded,
 }
 
 /// What one stage did.
@@ -187,6 +234,12 @@ pub enum StageResult {
         /// Stable reason code.
         reason: String,
     },
+    /// The response was cancelled while the stage was evaluating; its
+    /// decision was never used.
+    Cancelled {
+        /// Cancellation cause.
+        cause: AbortCause,
+    },
 }
 
 /// Audit record of one stage: retained even when the transaction rolls back
@@ -213,6 +266,9 @@ pub(crate) enum Verdict {
     Release(DecisionKind),
     /// Roll back and deliver nothing of the item.
     Block(DecisionKind),
+    /// Roll back: the downstream connection closed, so nothing of the
+    /// response can be delivered any more.
+    Discard,
 }
 
 /// A failure the host detected at its final check, after every stage.
@@ -222,6 +278,8 @@ pub enum HostFailure {
     RepresentationConflict,
     /// The candidate cannot be carried by the provider representations.
     Unencodable(EncodeError),
+    /// The response was cancelled before the item's decision was delivered.
+    Cancelled(AbortCause),
 }
 
 /// The pipeline's result: the still-uncommitted transaction and every stage
@@ -233,6 +291,7 @@ pub struct PipelineOutcome {
     pub(crate) stages: Vec<StageRecord>,
     pub(crate) pipeline_revision: Arc<str>,
     pub(crate) failure_policy: FallbackPolicy,
+    pub(crate) cancelled: Option<AbortCause>,
 }
 
 impl PipelineOutcome {
@@ -244,6 +303,11 @@ impl PipelineOutcome {
     /// Every stage record.
     pub fn stages(&self) -> &[StageRecord] {
         &self.stages
+    }
+
+    /// The cancellation that ended the evaluation, if any.
+    pub fn cancelled(&self) -> Option<AbortCause> {
+        self.cancelled
     }
 }
 
@@ -279,6 +343,37 @@ enum Stop {
     Block,
     Unrepaired(DecisionKind),
     Failure(FallbackPolicy),
+    /// The response was cancelled; an upstream cancellation follows the
+    /// failure policy of the interrupted stage (or the pipeline's own, when
+    /// no stage was in flight).
+    Cancelled(AbortCause, FallbackPolicy),
+}
+
+/// The plugin of a stage whose `evaluate` was called and whose decision has
+/// not been used yet. Dropped while armed — on cancellation, or because the
+/// whole evaluation future was dropped — it sends the plugin its one
+/// `item/cancel` notice. It is declared before the stage's future, so the
+/// future is always dropped first.
+struct InFlight<'a> {
+    plugin: &'a dyn CorrectionPlugin,
+    notice: Option<CancelNotice>,
+    signal: Option<&'a CancelSignal>,
+}
+
+impl InFlight<'_> {
+    /// The decision was used: no notice.
+    fn disarm(&mut self) {
+        self.notice = None;
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(mut notice) = self.notice.take() {
+            notice.cause = self.signal.and_then(CancelSignal::cause);
+            self.plugin.cancel(&notice);
+        }
+    }
 }
 
 /// The host-owned decision pipeline.
@@ -315,11 +410,40 @@ impl DecisionPipeline {
 
     /// Run every stage once, in order, over one complete item.
     pub async fn evaluate(&self, original: Arc<LogicalItem>) -> PipelineOutcome {
+        self.run(original, None).await
+    }
+
+    /// [`DecisionPipeline::evaluate`], cancelled by `signal`: the signal is
+    /// checked before each stage starts and on every poll of a pending
+    /// stage, ahead of the stage itself. Once it fired, the in-flight stage
+    /// future is dropped, its plugin is notified, no later stage runs, and
+    /// the outcome records a [`StageResult::Cancelled`] stage (when one was
+    /// in flight) and the cause.
+    pub async fn evaluate_cancellable(
+        &self,
+        original: Arc<LogicalItem>,
+        signal: &CancelSignal,
+    ) -> PipelineOutcome {
+        self.run(original, Some(signal)).await
+    }
+
+    async fn run(
+        &self,
+        original: Arc<LogicalItem>,
+        signal: Option<&CancelSignal>,
+    ) -> PipelineOutcome {
         let mut transaction = ItemTransaction::begin(original, self.key.clone(), self.limits);
         let mut stages = Vec::new();
         let mut stop = None;
+        let mut watch = signal.map(CancelSignal::watch);
         for (index, stage) in self.stages.iter().enumerate() {
             let ordinal = StageOrdinal(u32::try_from(index).unwrap_or(u32::MAX));
+            // Await point: before the stage starts. A cancelled response
+            // starts no further stage.
+            if let Some(cause) = watch.as_ref().and_then(|watch| watch.cause()) {
+                stop = Some(Stop::Cancelled(cause, self.failure_policy));
+                break;
+            }
             let input = transaction.candidate().clone();
             let request = EvaluationRequest {
                 pipeline_revision: self.revision.clone(),
@@ -329,7 +453,48 @@ impl DecisionPipeline {
                 candidate: input.clone(),
                 applied: transaction.applied().to_vec(),
             };
-            let decision = stage.plugin.evaluate(request).await;
+            let mut in_flight = InFlight {
+                plugin: &*stage.plugin,
+                notice: Some(CancelNotice {
+                    pipeline_revision: self.revision.clone(),
+                    stage: ordinal,
+                    original_digest: transaction.original_digest(),
+                    input_revision: input.revision,
+                    input_digest: input.digest,
+                    cause: None,
+                }),
+                signal,
+            };
+            let mut future = stage.plugin.evaluate(request);
+            // Await point: every poll of the pending stage, the signal
+            // first.
+            let raced = poll_fn(|cx| {
+                if let Some(watch) = watch.as_mut() {
+                    if let Poll::Ready(cause) = watch.poll_cancelled(cx) {
+                        return Poll::Ready(Err(cause));
+                    }
+                }
+                future.as_mut().poll(cx).map(Ok)
+            })
+            .await;
+            let decision = match raced {
+                Ok(decision) => {
+                    in_flight.disarm();
+                    decision
+                }
+                Err(cause) => {
+                    drop(future);
+                    drop(in_flight);
+                    stages.push(StageRecord {
+                        stage: ordinal,
+                        input_revision: input.revision,
+                        input_digest: input.digest,
+                        result: StageResult::Cancelled { cause },
+                    });
+                    stop = Some(Stop::Cancelled(cause, stage.failure_policy));
+                    break;
+                }
+            };
             let (result, ended) = match decision {
                 StageDecision::Unchanged => (StageResult::Unchanged, None),
                 StageDecision::Proposal(proposal) => {
@@ -369,6 +534,13 @@ impl DecisionPipeline {
                 break;
             }
         }
+        // The evaluation is over: deregister before returning, so a settled
+        // outcome holds nothing of the signal.
+        drop(watch);
+        let cancelled = match stop {
+            Some(Stop::Cancelled(cause, _)) => Some(cause),
+            _ => None,
+        };
         let verdict = self.verdict(stop, transaction.is_modified());
         PipelineOutcome {
             transaction,
@@ -376,6 +548,7 @@ impl DecisionPipeline {
             stages,
             pipeline_revision: self.revision.clone(),
             failure_policy: self.failure_policy,
+            cancelled,
         }
     }
 
@@ -392,6 +565,10 @@ impl DecisionPipeline {
     ///   stage's policy (§"Capability and failure boundary").
     /// * An explicit block withholds the item except in `observe`, which
     ///   always forwards the original.
+    /// * A cancellation rolls back every candidate. Upstream, the provider
+    ///   response is gone but the agent is still connected, so it is a
+    ///   failure under the interrupted stage's policy; downstream, nobody is
+    ///   left to receive anything, so the item is discarded (in every mode).
     fn verdict(&self, stop: Option<Stop>, modified: bool) -> Verdict {
         let observe = self.mode == PipelineMode::Observe;
         match stop {
@@ -404,10 +581,14 @@ impl DecisionPipeline {
                 Verdict::Block(kind)
             }
             Some(Stop::Unrepaired(kind)) => Verdict::Release(kind),
-            Some(Stop::Failure(FallbackPolicy::Block)) if !observe => {
-                Verdict::Block(DecisionKind::EngineError)
+            Some(Stop::Cancelled(AbortCause::DownstreamDisconnect, _)) => Verdict::Discard,
+            Some(
+                Stop::Failure(FallbackPolicy::Block)
+                | Stop::Cancelled(AbortCause::UpstreamCancelled, FallbackPolicy::Block),
+            ) if !observe => Verdict::Block(DecisionKind::EngineError),
+            Some(Stop::Failure(_) | Stop::Cancelled(AbortCause::UpstreamCancelled, _)) => {
+                Verdict::Release(DecisionKind::EngineError)
             }
-            Some(Stop::Failure(_)) => Verdict::Release(DecisionKind::EngineError),
         }
     }
 }

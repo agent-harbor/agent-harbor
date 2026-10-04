@@ -85,11 +85,14 @@ impl WireFormat {
     }
 }
 
-/// Response body transport handled by the assembler.
+/// How the provider frames one response for the assembler.
 ///
-/// HTTP/2 DATA framing and WebSocket messages are milestone M2c. An HTTP/2
-/// response body is the same SSE or JSON byte stream split at DATA-frame
-/// boundaries, which the assembler already treats as arbitrary fragmentation.
+/// HTTP/2 is not a separate transport here: an HTTP/2 response body is the
+/// same JSON or SSE byte stream carried in DATA frames, whose boundaries carry
+/// no meaning (RFC 9113 §6.1), so an item assembled from HTTP/2 DATA frames
+/// is the identical item assembled from the HTTP/1.1 body
+/// ([`crate::Http2ResponseSource`] adds only the stream-level framing). A
+/// WebSocket response is framed by messages instead of bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
@@ -98,10 +101,15 @@ pub enum Transport {
     /// A `text/event-stream` body.
     /// <https://html.spec.whatwg.org/multipage/server-sent-events.html>
     Sse,
+    /// WebSocket messages, one provider event per text or binary message
+    /// (RFC 6455; OpenAI Responses as Codex uses it).
+    WebSocket,
 }
 
 impl Transport {
-    /// Select the transport from a response `Content-Type` value.
+    /// Select the byte-stream transport from a response `Content-Type`
+    /// value. A WebSocket upgrade has no response body; its caller selects
+    /// [`Transport::WebSocket`] directly.
     pub fn from_content_type(content_type: &str) -> Self {
         if content_type.to_ascii_lowercase().contains("text/event-stream") {
             Self::Sse
@@ -123,8 +131,8 @@ impl fmt::Display for ItemRef {
     }
 }
 
-/// Stable handle for one raw provider frame (one SSE event, or one JSON body),
-/// assigned in stream order.
+/// Stable handle for one raw provider frame (one SSE event, one JSON body, or
+/// one WebSocket message), assigned in stream order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FrameId(pub u64);
 
@@ -134,7 +142,8 @@ impl fmt::Display for FrameId {
     }
 }
 
-/// Half-open byte range `[start, end)` in the decoded response body.
+/// Half-open byte range `[start, end)` in the decoded response body (for a
+/// WebSocket response, in the concatenation of its message payloads).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ByteSpan {
     /// Offset of the first byte.

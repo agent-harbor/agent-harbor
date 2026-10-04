@@ -34,8 +34,8 @@ use ah_domain_types::active_proxy::ItemKind;
 use serde_json::Value;
 
 use crate::event::{
-    AbortCause, AssemblyEvent, CarriedRepresentation, FrameKind, FrameRecord, ItemFailure,
-    ItemFailureKind, StreamFailure, StreamFailureKind,
+    AbortCause, AssemblyEvent, CarriedRepresentation, FrameCarrier, FrameKind, FrameRecord,
+    ItemFailure, ItemFailureKind, MessageKind, StreamFailure, StreamFailureKind,
 };
 use crate::item::{
     ArgumentCarrier, ByteSpan, FrameId, ItemBody, ItemIdentity, ItemRef, JsonArguments,
@@ -937,7 +937,11 @@ pub(crate) enum Field {
 #[derive(Debug)]
 enum Input {
     Sse(SseFramer),
-    Json { body: Vec<u8> },
+    Json {
+        body: Vec<u8>,
+    },
+    /// Complete WebSocket messages: nothing is ever buffered between them.
+    Messages,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -971,6 +975,7 @@ impl ItemAssembler {
         let input = match transport {
             Transport::Sse => Input::Sse(SseFramer::new(limits.max_frame_bytes)),
             Transport::Json => Input::Json { body: Vec::new() },
+            Transport::WebSocket => Input::Messages,
         };
         Self {
             table: ItemTable::new(format, transport, limits, selection),
@@ -999,15 +1004,29 @@ impl ItemAssembler {
         self.table.open
     }
 
+    /// Whether the response ended: [`ItemAssembler::finish`] or
+    /// [`ItemAssembler::abort`] was called, or, for a WebSocket response, its
+    /// terminal event or a close message arrived. Later input is passed
+    /// through as [`FrameKind::Bypass`]; on a WebSocket connection it belongs
+    /// to the next response.
+    pub fn is_finished(&self) -> bool {
+        self.mode == Mode::Finished
+    }
+
     /// Consume the next chunk of the decoded response body received at `now`.
+    /// A WebSocket assembler takes [`ItemAssembler::push_message`] instead;
+    /// a byte chunk fails its stream as a typed transport mismatch.
     pub fn push(&mut self, chunk: &[u8], now: Instant) -> Vec<AssemblyEvent> {
         let mut events = Vec::new();
         if chunk.is_empty() && self.mode == Mode::Decoding {
             self.poll_into(now, &mut events);
             return events;
         }
+        if self.mode == Mode::Decoding && matches!(self.input, Input::Messages) {
+            self.transport_mismatch(Transport::Sse, &mut events);
+        }
         if self.mode != Mode::Decoding {
-            self.bypass(chunk.to_vec(), &mut events);
+            self.bypass(chunk.to_vec(), FrameCarrier::Body, &mut events);
             return events;
         }
         self.first_byte_at.get_or_insert(now);
@@ -1023,8 +1042,113 @@ impl ItemAssembler {
                 body.extend_from_slice(chunk);
                 self.check_json_body(now, &mut events);
             }
+            Input::Messages => {}
         }
         events
+    }
+
+    /// Consume one complete WebSocket message of `kind` received at `now`
+    /// (`ItemAssembler::push_websocket` converts the MITM's message type).
+    ///
+    /// A text or binary message is one provider event, decoded exactly like
+    /// an SSE `data` payload. Ping and pong are [`FrameKind::Control`] frames
+    /// that carry nothing. The response ends at its terminal event
+    /// (`response.completed`, `response.incomplete`, `response.failed`, or
+    /// an `error` event) or at a close message: every item still open fails
+    /// as truncated, exactly as at the end of an HTTP body. A message larger
+    /// than [`AssemblyLimits::max_frame_bytes`] fails the stream into
+    /// lossless pass-through. Every message, an empty one included, is
+    /// exactly one frame.
+    pub fn push_message(
+        &mut self,
+        kind: MessageKind,
+        payload: &[u8],
+        now: Instant,
+    ) -> Vec<AssemblyEvent> {
+        let carrier = FrameCarrier::Message(kind);
+        let mut events = Vec::new();
+        if self.mode == Mode::Decoding && !matches!(self.input, Input::Messages) {
+            self.transport_mismatch(Transport::WebSocket, &mut events);
+        }
+        if self.mode != Mode::Decoding {
+            self.bypass(payload.to_vec(), carrier, &mut events);
+            return events;
+        }
+        self.first_byte_at.get_or_insert(now);
+        let limits = self.table.limits;
+        if payload.len() as u64 > limits.max_frame_bytes {
+            let violation = LimitViolation::new(
+                LimitKind::FrameBytes,
+                limits.max_frame_bytes,
+                limits.max_frame_bytes + 1,
+            );
+            let offset = self.next_offset + limits.max_frame_bytes;
+            self.stream_failure(
+                StreamFailureKind::LimitExceeded(violation),
+                offset,
+                &mut events,
+            );
+            self.bypass(payload.to_vec(), carrier, &mut events);
+            return events;
+        }
+        self.table.expire(now, &mut events);
+        let data = match kind {
+            MessageKind::Text | MessageKind::Binary => Some(payload.to_vec()),
+            MessageKind::Ping | MessageKind::Pong | MessageKind::Close => None,
+        };
+        let block = SseEvent {
+            start: self.next_offset,
+            raw: payload.to_vec(),
+            event: None,
+            data,
+        };
+        let frame_at = events.len();
+        self.process_block(block, carrier, now, &mut events);
+        let ended = kind == MessageKind::Close
+            || events[frame_at..].iter().any(|event| {
+                matches!(
+                    event,
+                    AssemblyEvent::Lifecycle(LifecycleEvent {
+                        kind: LifecycleKind::ResponseCompleted
+                            | LifecycleKind::ResponseIncomplete
+                            | LifecycleKind::ResponseFailed
+                            | LifecycleKind::ProviderError,
+                        ..
+                    })
+                )
+            });
+        if ended {
+            let truncated = ItemFailureKind::Truncated {
+                detail: "WebSocket response ended before the item completed".to_owned(),
+            };
+            self.table.fail_all_open(&truncated, None, &mut events);
+            self.mode = Mode::Finished;
+        }
+        events
+    }
+
+    /// Input of the `received` transport reached an assembler of another
+    /// one: fail every open item and the stream, after passing through
+    /// everything already received but not yet framed, so nothing is lost
+    /// or reordered.
+    fn transport_mismatch(&mut self, received: Transport, events: &mut Vec<AssemblyEvent>) {
+        let residual = match &mut self.input {
+            Input::Sse(framer) => framer.take_residual(),
+            Input::Json { body } => Some(Residual {
+                start: 0,
+                bytes: std::mem::take(body),
+            }),
+            Input::Messages => None,
+        };
+        let kind = StreamFailureKind::TransportMismatch {
+            expected: self.table.transport,
+            received,
+        };
+        let offset = residual.as_ref().map_or(self.next_offset, |residual| residual.start);
+        self.stream_failure(kind, offset, events);
+        if let Some(Residual { start, bytes }) = residual {
+            self.emit_raw(start, bytes, FrameKind::Bypass, FrameCarrier::Body, events);
+        }
     }
 
     /// Enforce the buffering-duration limit at `now` without new bytes.
@@ -1039,7 +1163,7 @@ impl ItemAssembler {
             return;
         }
         match self.input {
-            Input::Sse(_) => self.table.expire(now, events),
+            Input::Sse(_) | Input::Messages => self.table.expire(now, events),
             Input::Json { .. } => self.check_json_body(now, events),
         }
     }
@@ -1058,7 +1182,13 @@ impl ItemAssembler {
                         self.overflow(overflow, &mut events);
                     } else if let Some(Residual { start, bytes }) = residual {
                         self.table.expire(now, &mut events);
-                        self.emit_raw(start, bytes, FrameKind::Trailing, &mut events);
+                        self.emit_raw(
+                            start,
+                            bytes,
+                            FrameKind::Trailing,
+                            FrameCarrier::Body,
+                            &mut events,
+                        );
                     } else {
                         self.table.expire(now, &mut events);
                     }
@@ -1069,6 +1199,7 @@ impl ItemAssembler {
                         self.decode_json_body(now, &mut events);
                     }
                 }
+                Input::Messages => self.table.expire(now, &mut events),
             }
         }
         let truncated = ItemFailureKind::Truncated {
@@ -1082,7 +1213,8 @@ impl ItemAssembler {
     /// Abort the response (downstream disconnect or upstream cancellation).
     /// Every open item fails as cancelled; completed items are unaffected.
     /// Bytes already received but not yet framed are emitted as a trailing
-    /// frame so nothing received is lost.
+    /// frame so nothing received is lost (a WebSocket response has none:
+    /// every message is complete when it is pushed).
     pub fn abort(&mut self, cause: AbortCause) -> Vec<AssemblyEvent> {
         let mut events = Vec::new();
         if self.mode == Mode::Decoding {
@@ -1093,9 +1225,16 @@ impl ItemAssembler {
                     start: 0,
                     bytes: std::mem::take(body),
                 }),
+                Input::Messages => None,
             };
             if let Some(Residual { start, bytes }) = residual {
-                self.emit_raw(start, bytes, FrameKind::Trailing, &mut events);
+                self.emit_raw(
+                    start,
+                    bytes,
+                    FrameKind::Trailing,
+                    FrameCarrier::Body,
+                    &mut events,
+                );
             }
         }
         self.table
@@ -1110,14 +1249,17 @@ impl ItemAssembler {
         id
     }
 
+    /// Emit raw bytes as one frame that carries nothing. Empty bytes of a
+    /// byte stream are no frame; an empty WebSocket message still is one.
     fn emit_raw(
         &mut self,
         start: u64,
         bytes: Vec<u8>,
         kind: FrameKind,
+        carrier: FrameCarrier,
         events: &mut Vec<AssemblyEvent>,
     ) {
-        if bytes.is_empty() {
+        if bytes.is_empty() && carrier == FrameCarrier::Body {
             return;
         }
         let id = self.next_frame_id();
@@ -1129,12 +1271,13 @@ impl ItemAssembler {
             raw: Arc::from(bytes),
             kind,
             carries: Vec::new(),
+            carrier,
         }));
     }
 
-    fn bypass(&mut self, bytes: Vec<u8>, events: &mut Vec<AssemblyEvent>) {
+    fn bypass(&mut self, bytes: Vec<u8>, carrier: FrameCarrier, events: &mut Vec<AssemblyEvent>) {
         let start = self.next_offset;
-        self.emit_raw(start, bytes, FrameKind::Bypass, events);
+        self.emit_raw(start, bytes, FrameKind::Bypass, carrier, events);
     }
 
     fn stream_failure(
@@ -1163,7 +1306,7 @@ impl ItemAssembler {
         );
         if let Input::Sse(framer) = &mut self.input {
             if let Some(Residual { start, bytes }) = framer.take_residual() {
-                self.emit_raw(start, bytes, FrameKind::Bypass, events);
+                self.emit_raw(start, bytes, FrameKind::Bypass, FrameCarrier::Body, events);
             }
         }
     }
@@ -1197,7 +1340,7 @@ impl ItemAssembler {
         if let Some((violation, offset)) = failure {
             let bytes = std::mem::take(body);
             self.stream_failure(StreamFailureKind::LimitExceeded(violation), offset, events);
-            self.emit_raw(0, bytes, FrameKind::Bypass, events);
+            self.emit_raw(0, bytes, FrameKind::Bypass, FrameCarrier::Body, events);
         }
     }
 
@@ -1209,11 +1352,20 @@ impl ItemAssembler {
     ) {
         for block in blocks {
             self.table.expire(now, events);
-            self.process_block(block, now, events);
+            self.process_block(block, FrameCarrier::Body, now, events);
         }
     }
 
-    fn process_block(&mut self, block: SseEvent, now: Instant, events: &mut Vec<AssemblyEvent>) {
+    /// Decode one SSE event block, or one WebSocket message presented as a
+    /// block whose `data` is the whole payload (`None` for a control
+    /// message).
+    fn process_block(
+        &mut self,
+        block: SseEvent,
+        carrier: FrameCarrier,
+        now: Instant,
+        events: &mut Vec<AssemblyEvent>,
+    ) {
         let id = self.next_frame_id();
         let span = ByteSpan {
             start: block.start,
@@ -1233,7 +1385,8 @@ impl ItemAssembler {
             events: Vec::new(),
         };
         let kind = match block.data.as_deref() {
-            None => FrameKind::Comment,
+            None if carrier == FrameCarrier::Body => FrameKind::Comment,
+            None => FrameKind::Control,
             Some(b"[DONE]") => {
                 cx.lifecycle(LifecycleKind::DoneSentinel, None);
                 FrameKind::DoneSentinel
@@ -1270,6 +1423,7 @@ impl ItemAssembler {
             raw: Arc::from(block.raw),
             kind,
             carries,
+            carrier,
         }));
         events.extend(caused);
     }
@@ -1325,6 +1479,7 @@ impl ItemAssembler {
             raw: Arc::from(body.as_slice()),
             kind,
             carries,
+            carrier: FrameCarrier::Body,
         }));
         events.extend(caused);
         // A body over the JSON shape limits is never parsed, so none of its

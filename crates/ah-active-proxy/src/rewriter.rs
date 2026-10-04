@@ -24,6 +24,18 @@
 //! representations conflicted and checks that every withheld representation
 //! can carry the candidate. A candidate that is never committed cannot reach
 //! the encoder: the rewriter only encodes [`crate::CommittedCorrection`]s.
+//!
+//! Downstream disconnect (M2c). [`ResponseRewriter::disconnect`] is the
+//! response's terminal state once the agent connection closed: every
+//! withheld frame is discarded and nothing is ever released again — not a
+//! later frame, not an item settled afterwards (it is recorded as
+//! [`Disposition::Discarded`] and never committed), not a failed item
+//! released unmodified. An upstream cancellation needs no state of its own:
+//! the assembler fails every open item as cancelled, the host releases or
+//! keeps those under their policy, and every evaluation still in flight
+//! settles as a rollback ([`HostFailure::Cancelled`]); so a frame released
+//! after an upstream cancellation is either the provider's own or part of a
+//! correction that committed completely before it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -31,7 +43,7 @@ use std::sync::Arc;
 use ah_domain_types::active_proxy::FallbackPolicy;
 
 use crate::encoder::{CorrectionPlan, encode_frame};
-use crate::event::FrameRecord;
+use crate::event::{AbortCause, FrameCarrier, FrameRecord};
 use crate::item::{FrameId, ItemRef};
 use crate::pipeline::{
     DecisionKind, Disposition, HostFailure, ItemDecision, PipelineOutcome, Verdict,
@@ -47,6 +59,9 @@ pub struct ReleasedFrame {
     pub bytes: Arc<[u8]>,
     /// Whether the bytes differ from the provider's.
     pub rewritten: bool,
+    /// How the frame travels: a slice of the body, or one WebSocket message
+    /// of the same kind as the provider's.
+    pub carrier: FrameCarrier,
 }
 
 /// Release and re-encoding for one response.
@@ -55,6 +70,8 @@ pub struct ResponseRewriter {
     gate: ReleaseGate,
     plans: HashMap<ItemRef, CorrectionPlan>,
     conflicts: HashSet<ItemRef>,
+    disconnected: bool,
+    discarded: usize,
 }
 
 impl ResponseRewriter {
@@ -64,9 +81,38 @@ impl ResponseRewriter {
     }
 
     /// Admit the next assembler frame; returns every frame releasable now.
+    /// After a downstream disconnect the frame is discarded.
     pub fn admit(&mut self, frame: FrameRecord) -> Vec<ReleasedFrame> {
+        if self.disconnected {
+            self.discarded += 1;
+            return Vec::new();
+        }
         let released = self.gate.admit(frame);
         self.encode(released)
+    }
+
+    /// The downstream connection closed: discard every withheld frame and
+    /// every correction plan, and release nothing from now on. Returns how
+    /// many frames were discarded. Idempotent.
+    pub fn disconnect(&mut self) -> usize {
+        if !self.disconnected {
+            self.disconnected = true;
+            let held = std::mem::take(&mut self.gate);
+            self.discarded += held.held_frames();
+            self.plans.clear();
+            self.conflicts.clear();
+        }
+        self.discarded
+    }
+
+    /// Whether [`ResponseRewriter::disconnect`] was called.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    /// Frames discarded by the disconnect, withheld ones and later ones.
+    pub fn discarded_frames(&self) -> usize {
+        self.discarded
     }
 
     /// Record an [`crate::AssemblyEvent::RepresentationConflict`]: a
@@ -77,7 +123,9 @@ impl ResponseRewriter {
 
     /// Resolve `item` without any correction: a failed item under the
     /// pass-through policy, or a transaction whose evaluation was cancelled
-    /// by dropping its future. Its frames are released unchanged.
+    /// by dropping its future. Its frames are released unchanged. After a
+    /// downstream disconnect the gate holds nothing (every withheld frame was
+    /// discarded and later ones are never admitted), so nothing is released.
     pub fn release_unmodified(&mut self, item: ItemRef) -> Vec<ReleasedFrame> {
         let released = self.gate.resolve(item);
         self.encode(released)
@@ -85,7 +133,9 @@ impl ResponseRewriter {
 
     /// Settle a pipeline outcome: commit or roll back the transaction, then
     /// release every frame that became releasable. A blocked item stays
-    /// unresolved, so none of its frames is ever released.
+    /// unresolved, so none of its frames is ever released. An outcome of a
+    /// downstream disconnect disconnects the rewriter, and after a
+    /// disconnect every outcome is rolled back and discarded.
     pub fn settle(&mut self, outcome: PipelineOutcome) -> (ItemDecision, Vec<ReleasedFrame>) {
         let PipelineOutcome {
             transaction,
@@ -93,6 +143,7 @@ impl ResponseRewriter {
             stages,
             pipeline_revision,
             failure_policy,
+            cancelled,
         } = outcome;
         let original = transaction.original().clone();
         let original_digest = transaction.original_digest();
@@ -105,9 +156,21 @@ impl ResponseRewriter {
             original_digest,
             delivered_digest: Some(original_digest),
             stages,
-            host_failure: None,
+            host_failure: cancelled.map(HostFailure::Cancelled),
             correction: None,
         };
+        // Nobody is left to receive the item: whatever the stages decided,
+        // it is rolled back and recorded as discarded.
+        let discard = |mut decision: ItemDecision| {
+            decision.kind = DecisionKind::EngineError;
+            decision.disposition = Disposition::Discarded;
+            decision.delivered_digest = None;
+            decision.host_failure = Some(HostFailure::Cancelled(AbortCause::DownstreamDisconnect));
+            (decision, Vec::new())
+        };
+        if self.disconnected {
+            return discard(decision);
+        }
         let block = |decision: &mut ItemDecision, kind| {
             decision.kind = kind;
             decision.disposition = Disposition::Blocked;
@@ -118,6 +181,10 @@ impl ResponseRewriter {
             Verdict::Block(kind) => {
                 block(&mut decision, kind);
                 return (decision, Vec::new());
+            }
+            Verdict::Discard => {
+                self.disconnect();
+                return discard(decision);
             }
             Verdict::Commit => {
                 let failure = if self.conflicts.contains(&original.item_ref) {
@@ -166,11 +233,13 @@ impl ResponseRewriter {
                     id: frame.id,
                     bytes: Arc::from(bytes),
                     rewritten: true,
+                    carrier: frame.carrier,
                 },
                 None => ReleasedFrame {
                     id: frame.id,
                     bytes: frame.raw,
                     rewritten: false,
+                    carrier: frame.carrier,
                 },
             })
             .collect()

@@ -509,6 +509,9 @@ fn payloads(body: &Body, output: &[u8]) -> Result<Vec<String>, Box<dyn Error>> {
     match body.transport {
         Transport::Json => Ok(vec![String::from_utf8(output.to_vec())?]),
         Transport::Sse => sse_payloads(output),
+        // A WebSocket response is a sequence of messages, not one byte
+        // output; `tests/transport_sources.rs` checks it message by message.
+        Transport::WebSocket => Err("a WebSocket response has no byte output".into()),
     }
 }
 
@@ -521,7 +524,7 @@ fn chat_view(body: &Body, output: &[u8]) -> Result<ClientView, Box<dyn Error>> {
         }
         view.payloads += 1;
         match body.transport {
-            Transport::Sse => {
+            Transport::Sse | Transport::WebSocket => {
                 let chunk: CreateChatCompletionStreamResponse = serde_json::from_str(&payload)
                     .map_err(|e| format!("Chat chunk rejected by async-openai: {e}: {payload}"))?;
                 for choice in chunk.choices {
@@ -664,7 +667,7 @@ fn responses_view(body: &Body, output: &[u8]) -> Result<ClientView, Box<dyn Erro
                     }
                 }
             }
-            Transport::Sse => {
+            Transport::Sse | Transport::WebSocket => {
                 let event: ResponseEvent = serde_json::from_value(value.clone())
                     .map_err(|e| format!("Responses event rejected by async-openai: {e}"))?;
                 match event {
@@ -752,7 +755,7 @@ fn anthropic_view(body: &Body, output: &[u8]) -> Result<ClientView, Box<dyn Erro
     for payload in payloads(body, output)? {
         view.payloads += 1;
         match body.transport {
-            Transport::Sse => {
+            Transport::Sse | Transport::WebSocket => {
                 let event: StreamEvent = serde_json::from_str(&payload).map_err(|e| {
                     format!("Anthropic event rejected by anthropic-ai-sdk: {e}: {payload}")
                 })?;

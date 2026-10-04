@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::item::{
     ByteSpan, FrameId, ItemIdentity, ItemRef, LifecycleEvent, LogicalItem, RepresentationRole,
-    UsageReport,
+    Transport, UsageReport,
 };
 use crate::limits::LimitViolation;
 
@@ -49,6 +49,39 @@ pub enum FrameKind {
     Trailing,
     /// Bytes passed through untouched after a stream-level failure.
     Bypass,
+    /// A WebSocket control message (ping, pong, or close). It carries no
+    /// item and is released in order.
+    Control,
+}
+
+/// The kind of one complete WebSocket message (RFC 6455 §5.2 opcodes of a
+/// whole message; continuation frames never appear in a complete message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    /// A text message (UTF-8 payload).
+    Text,
+    /// A binary message.
+    Binary,
+    /// A ping.
+    Ping,
+    /// A pong.
+    Pong,
+    /// A close message; its payload is the RFC 6455 §5.5.1 close body.
+    Close,
+}
+
+/// How a frame travels on its transport, which decides how its payload is
+/// read and how it is sent downstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameCarrier {
+    /// A contiguous slice of a byte-stream body (a JSON body or an SSE event,
+    /// over HTTP/1.1 or in HTTP/2 DATA frames, whose boundaries carry no
+    /// meaning).
+    Body,
+    /// One complete WebSocket message of this kind; `raw` is its payload.
+    Message(MessageKind),
 }
 
 /// An item representation carried by a frame.
@@ -81,10 +114,12 @@ pub struct FrameRecord {
     pub kind: FrameKind,
     /// Eligible item representations the frame carries.
     pub carries: Vec<CarriedRepresentation>,
+    /// How the frame travels on its transport.
+    pub carrier: FrameCarrier,
 }
 
 /// Cause of an explicit abort.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AbortCause {
     /// The downstream agent connection closed.
@@ -190,6 +225,16 @@ pub enum StreamFailureKind {
     /// A limit that bounds the decoder itself was exceeded.
     #[error("{0}")]
     LimitExceeded(LimitViolation),
+    /// Input of another transport reached the assembler: byte-stream chunks
+    /// for a WebSocket response, or a WebSocket message for a JSON or SSE
+    /// body. The input and everything after it pass through untouched.
+    #[error("{received:?} input for a {expected:?} assembler")]
+    TransportMismatch {
+        /// The assembler's transport.
+        expected: Transport,
+        /// The transport of the input.
+        received: Transport,
+    },
 }
 
 /// A stream-level failure: decoding stopped at `offset` and every later byte

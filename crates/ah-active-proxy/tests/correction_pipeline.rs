@@ -16,8 +16,11 @@
 //! again by a fresh assembler, which cross-checks every repeated
 //! representation, so an inconsistent rewrite fails the test.
 //!
-//! Scope: JSON bodies and SSE. HTTP/2 DATA frames, WebSocket messages and
-//! cancellation propagation are milestone M2c.
+//! Transports: JSON bodies and SSE; since M2c also the same bodies in
+//! HTTP/2 DATA frames through the real `h2` 0.4 stack on both sides of the
+//! proxy (`tests/support/h2_wire.rs`), and OpenAI Responses over WebSocket,
+//! one event per message, through tungstenite 0.24 on both sides
+//! (`tests/support/ws_wire.rs`). Cancellation is `tests/item_cancellation.rs`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
@@ -35,13 +38,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ah_active_proxy::{
     ArgumentCarrier, AssemblyEvent, AssemblyLimits, CandidateRevision, CorrectionPlugin,
     DecisionKind, DecisionPipeline, DigestKey, Disposition, EncodeError, EvaluationRequest,
-    FrameId, FrameKind, FrameRecord, HostFailure, ItemAssembler, ItemBody, ItemDecision,
-    ItemDigest, ItemRef, ItemSelection, ItemTransaction, LimitKind, LogicalItem, PipelineMode,
-    PipelineStage, PluginFuture, Proposal, ProposalRejection, ReleasedFrame, Replacement,
-    RepresentationRole, ResponseRewriter, RuleRevision, StageDecision, StageOrdinal, StageResult,
-    ToolInput, Transport, WireFormat,
+    FrameCarrier, FrameId, FrameKind, FrameRecord, HostFailure, Http2Frame, Http2ResponseSink,
+    Http2ResponseSource, ItemAssembler, ItemBody, ItemDecision, ItemDigest, ItemRef, ItemSelection,
+    ItemTransaction, LimitKind, LogicalItem, PipelineMode, PipelineStage, PluginFuture, Proposal,
+    ProposalRejection, ReleasedFrame, Replacement, RepresentationRole, ResponseRewriter,
+    RuleRevision, StageDecision, StageOrdinal, StageResult, ToolInput, Transport, WireFormat,
 };
 use ah_domain_types::active_proxy::FallbackPolicy;
+use tungstenite::Message;
+
+#[path = "support/h2_wire.rs"]
+mod h2_wire;
+#[path = "support/ws_wire.rs"]
+mod ws_wire;
+
+use h2_wire::Wire;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -523,6 +534,78 @@ fn completed(events: &[AssemblyEvent]) -> Vec<Arc<LogicalItem>> {
         .collect()
 }
 
+/// The proxy's response loop: frames are admitted in order, completed items
+/// are evaluated and settled (at once or after the body), failed items are
+/// released unmodified, and conflicts are reported.
+struct Driver<'p> {
+    pipeline: &'p DecisionPipeline,
+    settle: Settle,
+    rewriter: ResponseRewriter,
+    run: Run,
+    pending: Vec<Arc<LogicalItem>>,
+}
+
+impl<'p> Driver<'p> {
+    fn new(pipeline: &'p DecisionPipeline, settle: Settle) -> Self {
+        Self {
+            pipeline,
+            settle,
+            rewriter: ResponseRewriter::new(),
+            run: Run {
+                frames: Vec::new(),
+                events: Vec::new(),
+                released: Vec::new(),
+                decisions: Vec::new(),
+                held: 0,
+            },
+            pending: Vec::new(),
+        }
+    }
+
+    /// Handle assembler events; returns the frames released by them.
+    fn handle(&mut self, events: Vec<AssemblyEvent>) -> Vec<ReleasedFrame> {
+        let mut released = Vec::new();
+        for event in events {
+            self.run.events.push(event.clone());
+            match event {
+                AssemblyEvent::Frame(frame) => {
+                    self.run.frames.push(frame.clone());
+                    released.extend(self.rewriter.admit(frame));
+                }
+                AssemblyEvent::ItemCompleted(item) if self.settle == Settle::Immediately => {
+                    released.extend(self.settle_item(item));
+                }
+                AssemblyEvent::ItemCompleted(item) => self.pending.push(item),
+                AssemblyEvent::ItemFailed(failure) => {
+                    released.extend(self.rewriter.release_unmodified(failure.item));
+                }
+                AssemblyEvent::RepresentationConflict { item, .. } => {
+                    self.rewriter.note_conflict(item);
+                }
+                _ => {}
+            }
+        }
+        self.run.released.extend(released.iter().cloned());
+        released
+    }
+
+    fn settle_item(&mut self, item: Arc<LogicalItem>) -> Vec<ReleasedFrame> {
+        let (decision, released) = self.rewriter.settle(block_on(self.pipeline.evaluate(item)));
+        self.run.decisions.push(decision);
+        released
+    }
+
+    /// Settle every deferred item, then report what stayed withheld.
+    fn finish(mut self) -> Run {
+        for item in std::mem::take(&mut self.pending) {
+            let released = self.settle_item(item);
+            self.run.released.extend(released);
+        }
+        self.run.held = self.rewriter.held_frames();
+        self.run
+    }
+}
+
 fn drive(body: &Body, cuts: &[usize], pipeline: &DecisionPipeline, settle: Settle) -> Run {
     let now = Instant::now();
     let mut assembler = ItemAssembler::new(
@@ -531,54 +614,245 @@ fn drive(body: &Body, cuts: &[usize], pipeline: &DecisionPipeline, settle: Settl
         AssemblyLimits::default(),
         ItemSelection::ALL,
     );
-    let mut rewriter = ResponseRewriter::new();
-    let mut run = Run {
-        frames: Vec::new(),
-        events: Vec::new(),
-        released: Vec::new(),
-        decisions: Vec::new(),
-        held: 0,
-    };
-    let mut pending = Vec::new();
-    let mut handle = |events: Vec<AssemblyEvent>,
-                      run: &mut Run,
-                      rewriter: &mut ResponseRewriter| {
-        for event in events {
-            run.events.push(event.clone());
-            match event {
-                AssemblyEvent::Frame(frame) => {
-                    run.frames.push(frame.clone());
-                    run.released.extend(rewriter.admit(frame));
-                }
-                AssemblyEvent::ItemCompleted(item) if settle == Settle::Immediately => {
-                    let (decision, released) = rewriter.settle(block_on(pipeline.evaluate(item)));
-                    run.decisions.push(decision);
-                    run.released.extend(released);
-                }
-                AssemblyEvent::ItemCompleted(item) => pending.push(item),
-                AssemblyEvent::ItemFailed(failure) => {
-                    run.released.extend(rewriter.release_unmodified(failure.item));
-                }
-                AssemblyEvent::RepresentationConflict { item, .. } => rewriter.note_conflict(item),
-                _ => {}
-            }
-        }
-    };
+    let mut driver = Driver::new(pipeline, settle);
     let mut last = 0;
     for &cut in cuts.iter().chain(std::iter::once(&body.input.len())) {
-        let events = assembler.push(&body.input[last..cut], now);
-        handle(events, &mut run, &mut rewriter);
+        driver.handle(assembler.push(&body.input[last..cut], now));
         last = cut;
     }
-    let events = assembler.finish(now);
-    handle(events, &mut run, &mut rewriter);
-    for item in pending {
-        let (decision, released) = rewriter.settle(block_on(pipeline.evaluate(item)));
-        run.decisions.push(decision);
-        run.released.extend(released);
+    driver.handle(assembler.finish(now));
+    driver.finish()
+}
+
+/// One response over HTTP/2 on both sides of the proxy.
+struct Http2Run {
+    run: Run,
+    /// What the proxy's sink emitted downstream.
+    sent: Vec<Http2Frame>,
+    /// What the downstream `h2` client received.
+    received: Vec<Wire>,
+}
+
+/// The sink's frames as stream events for the downstream `h2` server.
+fn wire_of(frames: &[Http2Frame]) -> Vec<Wire> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Http2Frame::Data { payload, .. } if payload.is_empty() => None,
+            Http2Frame::Data { payload, .. } => Some(Wire::Data(payload.clone())),
+            Http2Frame::Trailers(trailers) => Some(Wire::Trailers(trailers.clone())),
+            Http2Frame::Reset(reason) => Some(Wire::Reset(*reason)),
+        })
+        .collect()
+}
+
+fn trailers() -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        "x-upstream-duration-ms",
+        http::HeaderValue::from_static("812"),
+    );
+    trailers
+}
+
+/// `body` served by a real upstream `h2` server in DATA frames split at
+/// `cuts` (ending with trailers when `with_trailers`), read by the proxy's
+/// `h2` client into an [`Http2ResponseSource`], released through the
+/// rewriter into an [`Http2ResponseSink`] for a peer with `max_frame_size`,
+/// and sent by the proxy's `h2` server to a real downstream client.
+fn drive_h2(
+    body: &Body,
+    cuts: &[usize],
+    pipeline: &DecisionPipeline,
+    with_trailers: bool,
+    max_frame_size: u32,
+) -> Http2Run {
+    let now = Instant::now();
+    let mut upstream: Vec<Wire> = Vec::new();
+    let mut last = 0;
+    for &cut in cuts.iter().chain(std::iter::once(&body.input.len())) {
+        if cut > last {
+            upstream.push(Wire::Data(bytes::Bytes::copy_from_slice(
+                &body.input[last..cut],
+            )));
+        }
+        last = cut;
     }
-    run.held = rewriter.held_frames();
-    run
+    if with_trailers {
+        upstream.push(Wire::Trailers(trailers()));
+    }
+    let arrived = h2_wire::transfer(&upstream);
+    let assembler = ItemAssembler::new(
+        body.format,
+        body.transport,
+        AssemblyLimits::default(),
+        ItemSelection::ALL,
+    );
+    let mut source = Http2ResponseSource::new(assembler);
+    let mut driver = Driver::new(pipeline, Settle::Immediately);
+    let mut sink = Http2ResponseSink::new(max_frame_size);
+    let released = driver.handle(h2_wire::feed(&mut source, &arrived, now));
+    let mut sent = sink.send(released);
+    let end = source.end().cloned().expect("the upstream stream ended");
+    sent.extend(sink.finish(&end, &driver.rewriter).expect("nothing withheld"));
+    let received = h2_wire::transfer(&wire_of(&sent));
+    Http2Run {
+        run: driver.finish(),
+        sent,
+        received,
+    }
+}
+
+/// The HTTP/2 fast path: the downstream client received exactly the
+/// provider body and stream end; every DATA payload the sink emitted is a
+/// zero-copy slice of the assembler's own frame allocation, in order,
+/// none longer than the peer's maximum frame size; and the stream ended
+/// only after every frame.
+fn assert_http2_fast_path(
+    name: &str,
+    body: &Body,
+    h2: &Http2Run,
+    with_trailers: bool,
+) -> TestResult {
+    assert_lossless_fast_path(name, &h2.run, &body.input)?;
+    let mut slices = h2.sent.iter();
+    for released in &h2.run.released {
+        let raw = &h2.run.raw(released.id).raw;
+        let mut offset = 0;
+        while offset < raw.len() {
+            let Some(Http2Frame::Data {
+                payload,
+                end_stream: false,
+            }) = slices.next()
+            else {
+                return Err(format!("{name}: {} has no DATA frame", released.id).into());
+            };
+            if payload.as_ptr() != raw[offset..].as_ptr()
+                || payload.len() > Http2ResponseSink::DEFAULT_MAX_FRAME_SIZE as usize
+            {
+                return Err(
+                    format!("{name}: {} DATA is not a zero-copy slice", released.id).into(),
+                );
+            }
+            offset += payload.len();
+        }
+    }
+    let end: Vec<&Http2Frame> = slices.collect();
+    let expected_end = if with_trailers {
+        Http2Frame::Trailers(trailers())
+    } else {
+        Http2Frame::Data {
+            payload: bytes::Bytes::new(),
+            end_stream: true,
+        }
+    };
+    if end != [&expected_end] {
+        return Err(format!("{name}: stream end {end:?}").into());
+    }
+    let data: Vec<u8> = h2
+        .received
+        .iter()
+        .flat_map(|wire| match wire {
+            Wire::Data(data) => data.to_vec(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let downstream_trailers: Vec<&Wire> =
+        h2.received.iter().filter(|w| !matches!(w, Wire::Data(_))).collect();
+    let expected_trailers = if with_trailers {
+        vec![Wire::Trailers(trailers())]
+    } else {
+        Vec::new()
+    };
+    if data != body.input || downstream_trailers != expected_trailers.iter().collect::<Vec<_>>() {
+        return Err(format!(
+            "{name}: the downstream HTTP/2 client did not receive the provider response"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The Responses events of an SSE body as WebSocket text messages.
+fn websocket_messages(body: &Body) -> Vec<Message> {
+    let text = String::from_utf8(body.input.clone()).expect("UTF-8 body");
+    text.replace("\r\n", "\n")
+        .split("\n\n")
+        .filter(|block| !block.is_empty())
+        .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))
+        .map(|data| Message::text(data.to_owned()))
+        .collect()
+}
+
+/// One WebSocket response through the proxy: the provider's messages are
+/// framed by tungstenite into fragmented frames and read back by the
+/// proxy's tungstenite reader, assembled, released, and sent as messages,
+/// which a downstream tungstenite reader receives.
+struct WebSocketRun {
+    run: Run,
+    /// Messages the proxy received from upstream.
+    upstream: Vec<Message>,
+    /// Messages the proxy sent downstream.
+    sent: Vec<Message>,
+    /// Messages the downstream client read.
+    received: Vec<Message>,
+}
+
+fn drive_ws(
+    format: WireFormat,
+    messages: &[Message],
+    pipeline: &DecisionPipeline,
+    rng: &mut SplitMix,
+) -> WebSocketRun {
+    let now = Instant::now();
+    let wire = ws_wire::encode(messages, &mut |_, length| random_cuts(rng, length), true);
+    let upstream = ws_wire::decode(&wire, &random_cuts(rng, wire.len()));
+    let mut assembler = ItemAssembler::new(
+        format,
+        Transport::WebSocket,
+        AssemblyLimits::default(),
+        ItemSelection::ALL,
+    );
+    let mut driver = Driver::new(pipeline, Settle::Immediately);
+    let mut sent = Vec::new();
+    for message in &upstream {
+        let events = assembler.push_websocket(message, now).expect("a message");
+        sent.extend(driver.handle(events).iter().filter_map(ReleasedFrame::to_message));
+    }
+    sent.extend(
+        driver
+            .handle(assembler.finish(now))
+            .iter()
+            .filter_map(ReleasedFrame::to_message),
+    );
+    let run = driver.finish();
+    let downstream = ws_wire::encode(&sent, &mut |_, _| Vec::new(), false);
+    let received = ws_wire::decode(&downstream, &[]);
+    WebSocketRun {
+        run,
+        upstream,
+        sent,
+        received,
+    }
+}
+
+/// The WebSocket fast path: every message (data and control) is released
+/// as the identical payload allocation the assembler produced and sent as
+/// the same message, so the downstream client reads exactly the provider's
+/// messages.
+fn assert_websocket_fast_path(name: &str, ws: &WebSocketRun) -> TestResult {
+    let payloads: Vec<u8> =
+        ws.upstream.iter().flat_map(|message| message.clone().into_data()).collect();
+    assert_lossless_fast_path(name, &ws.run, &payloads)?;
+    for released in &ws.run.released {
+        if !matches!(released.carrier, FrameCarrier::Message(_)) {
+            return Err(format!("{name}: {} is not a message", released.id).into());
+        }
+    }
+    if ws.sent != ws.upstream || ws.received != ws.upstream {
+        return Err(format!("{name}: the downstream messages differ from the provider's").into());
+    }
+    Ok(())
 }
 
 fn reparse(body: &Body, output: &[u8]) -> Vec<AssemblyEvent> {
@@ -1165,7 +1439,8 @@ fn is_unknown(frame: &FrameRecord) -> bool {
 
 /// An unchanged known or unknown item preserves raw bytes or frames when
 /// possible and never drops an unknown event: every M2a format, JSON and
-/// SSE.
+/// SSE, the same bodies over HTTP/2 DATA frames, and OpenAI Responses over
+/// WebSocket messages.
 #[test]
 fn test_unchanged_item_uses_lossless_fast_path() {
     run_logged("test_unchanged_item_uses_lossless_fast_path", |log| {
@@ -1180,7 +1455,7 @@ fn test_unchanged_item_uses_lossless_fast_path() {
         let variants: Vec<Body> = bodies
             .iter()
             .map(|body| match body.transport {
-                Transport::Sse => with_unknown_events(body),
+                Transport::Sse | Transport::WebSocket => with_unknown_events(body),
                 Transport::Json => with_unknown_json(body),
             })
             .collect();
@@ -1343,9 +1618,229 @@ fn test_unchanged_item_uses_lossless_fast_path() {
                 return Err(format!("{}: unknown JSON members were dropped", body.name).into());
             }
         }
+        runs += http2_fast_path(&bodies, &unchanged, &mut rng, log)?;
+        runs += websocket_fast_path(&unchanged, &mut rng, log)?;
         writeln!(log, "total fast-path runs: {runs}")?;
         Ok(())
     });
+}
+
+/// No plugin and a no-op plugin: the off-path pipelines.
+fn off_path() -> [(&'static str, DecisionPipeline); 2] {
+    [
+        (
+            "no plugin",
+            pipeline(
+                PipelineMode::Correct,
+                FallbackPolicy::Passthrough,
+                Vec::new(),
+            ),
+        ),
+        (
+            "no-op plugin",
+            pipeline(
+                PipelineMode::Correct,
+                FallbackPolicy::Passthrough,
+                vec![stage(Arc::new(Noop), "noop", FallbackPolicy::Passthrough)],
+            ),
+        ),
+    ]
+}
+
+/// A Responses SSE body whose first event is a 40 KiB unknown event, so its
+/// frame exceeds the 16 KiB minimum HTTP/2 maximum frame size and the sink
+/// must re-chunk it.
+fn with_large_event(body: &Body) -> Body {
+    let large = format!(
+        "event: response.x_future_event\ndata: {{\"type\":\"response.x_future_event\",\"payload\":\"{}\"}}\n\n",
+        "x".repeat(40 * 1024)
+    );
+    let mut input = large.into_bytes();
+    input.extend_from_slice(&body.input);
+    Body {
+        name: format!("{}+large", body.name),
+        format: body.format,
+        transport: body.transport,
+        input,
+    }
+}
+
+/// The HTTP/2 half of the fast path: every body under every unchanged
+/// pipeline, with no plugin, and with a no-op plugin, served in DATA frames
+/// split at frame boundaries and at random, ending with `END_STREAM` or
+/// trailers, and the item corrected beside unchanged ones.
+fn http2_fast_path(
+    bodies: &[Body],
+    unchanged: &[(&'static str, DecisionPipeline)],
+    rng: &mut SplitMix,
+    log: &mut File,
+) -> Result<usize, Box<dyn Error>> {
+    let off = off_path();
+    let pipelines: Vec<&(&'static str, DecisionPipeline)> = off.iter().chain(unchanged).collect();
+    let mut bodies = bodies.to_vec();
+    bodies.push(with_large_event(&body_named("openai_responses_tools.sse")));
+    let mut runs = 0;
+    for (index, body) in bodies.iter().enumerate() {
+        let frames = drive(body, &[], &off[0].1, Settle::Immediately).frames;
+        let mut splits: Vec<Vec<usize>> = vec![
+            Vec::new(),
+            frames
+                .iter()
+                .map(|f| f.span.end as usize)
+                .filter(|&c| c < body.input.len())
+                .collect(),
+        ];
+        splits.extend((0..2).map(|_| random_cuts(rng, body.input.len())));
+        for (label, pipeline) in &pipelines {
+            for (number, cuts) in splits.iter().enumerate() {
+                let with_trailers = (index + number) % 2 == 0;
+                let name = format!("{} over HTTP/2 ({label}, split {number})", body.name);
+                let h2 = drive_h2(body, cuts, pipeline, with_trailers, 0);
+                assert_http2_fast_path(&name, body, &h2, with_trailers)?;
+                runs += 1;
+            }
+        }
+        if body.name.ends_with("+large") {
+            let h2 = drive_h2(body, &[], &off[0].1, false, 0);
+            let largest = h2.run.frames.iter().map(|f| f.raw.len()).max().unwrap_or(0);
+            let data = h2.sent.iter().filter(|f| matches!(f, Http2Frame::Data { .. })).count();
+            if largest <= Http2ResponseSink::DEFAULT_MAX_FRAME_SIZE as usize
+                || data <= h2.run.frames.len()
+            {
+                return Err(format!("{}: no frame was re-chunked", body.name).into());
+            }
+        }
+        writeln!(
+            log,
+            "{} over HTTP/2: lossless under {} pipelines",
+            body.name,
+            pipelines.len()
+        )?;
+    }
+    // A corrected item beside unchanged ones: unrelated frames stay
+    // zero-copy slices of the provider allocation, and the downstream
+    // client reads the rewriter's exact output.
+    for body in bodies
+        .iter()
+        .filter(|b| b.transport == Transport::Sse && !b.name.contains("max_tokens"))
+    {
+        let h2 = drive_h2(body, &[], &correcting(tools_only()), true, 0);
+        assert_every_representation_rewritten(&body.name, &h2.run)?;
+        assert_reparses_to_decisions(body, &h2.run)?;
+        for released in h2.run.released.iter().filter(|r| !r.rewritten) {
+            if !Arc::ptr_eq(&released.bytes, &h2.run.raw(released.id).raw) {
+                return Err(format!("{}: {} left the fast path", body.name, released.id).into());
+            }
+        }
+        let data: Vec<u8> = h2
+            .received
+            .iter()
+            .flat_map(|wire| match wire {
+                Wire::Data(data) => data.to_vec(),
+                _ => Vec::new(),
+            })
+            .collect();
+        if data != h2.run.output() || h2.received.last() != Some(&Wire::Trailers(trailers())) {
+            return Err(format!("{}: HTTP/2 client output differs", body.name).into());
+        }
+        runs += 1;
+    }
+    Ok(runs)
+}
+
+/// The WebSocket half of the fast path: both Responses fixtures as text
+/// messages, also with unknown events and pings and pongs between them,
+/// under every unchanged pipeline, with no plugin, and with a no-op plugin.
+fn websocket_fast_path(
+    unchanged: &[(&'static str, DecisionPipeline)],
+    rng: &mut SplitMix,
+    log: &mut File,
+) -> Result<usize, Box<dyn Error>> {
+    let off = off_path();
+    let pipelines: Vec<&(&'static str, DecisionPipeline)> = off.iter().chain(unchanged).collect();
+    let mut runs = 0;
+    for name in [
+        "openai_responses_tools.sse",
+        "openai_responses_interleaved.sse",
+    ] {
+        let body = body_named(name);
+        let plain = websocket_messages(&body);
+        let mut noisy = Vec::new();
+        for (index, message) in plain.iter().enumerate() {
+            noisy.push(message.clone());
+            match index % 3 {
+                0 => noisy.push(Message::text(
+                    r#"{"type":"response.x_future_event","sequence_number":0,"payload":{"kept":true}}"#,
+                )),
+                1 => noisy.push(Message::Ping(b"keepalive".to_vec())),
+                _ => noisy.push(Message::Pong(Vec::new())),
+            }
+        }
+        // The terminal event must stay last: move it behind the noise.
+        if let Some(position) = noisy
+            .iter()
+            .position(|m| m.to_text().is_ok_and(|t| t.contains("\"response.completed\"")))
+        {
+            let terminal = noisy.remove(position);
+            noisy.push(terminal);
+        }
+        for (variant, messages) in [("plain", &plain), ("unknown+control", &noisy)] {
+            for (label, pipeline) in &pipelines {
+                let label = format!("{name} over WebSocket ({variant}, {label})");
+                let ws = drive_ws(WireFormat::OpenAiResponses, messages, pipeline, rng);
+                assert_websocket_fast_path(&label, &ws)?;
+                if variant != "plain" {
+                    let unknown = ws
+                        .run
+                        .frames
+                        .iter()
+                        .filter(|f| matches!(f.kind, FrameKind::UnknownEvent { .. }))
+                        .count();
+                    let control =
+                        ws.run.frames.iter().filter(|f| f.kind == FrameKind::Control).count();
+                    if unknown == 0 || control == 0 {
+                        return Err(format!(
+                            "{label}: {unknown} unknown, {control} control frames"
+                        )
+                        .into());
+                    }
+                }
+                runs += 1;
+            }
+        }
+        // One corrected item beside unchanged ones: every other message is
+        // the identical allocation; the corrected messages re-parse to the
+        // committed item.
+        let ws = drive_ws(
+            WireFormat::OpenAiResponses,
+            &noisy,
+            &correcting(tools_only()),
+            rng,
+        );
+        let corrected = ws.run.decisions.iter().filter(|d| d.correction.is_some()).count();
+        if corrected == 0 || ws.received != ws.sent {
+            return Err(format!("{name}: nothing corrected over WebSocket").into());
+        }
+        for (released, message) in ws.run.released.iter().zip(&ws.sent) {
+            let raw = ws.run.raw(released.id);
+            if released.rewritten {
+                if !message.is_text()
+                    || raw.carrier != FrameCarrier::Message(ah_active_proxy::MessageKind::Text)
+                {
+                    return Err(format!("{name}: {} changed its message kind", released.id).into());
+                }
+            } else if !Arc::ptr_eq(&released.bytes, &raw.raw) {
+                return Err(format!("{name}: {} left the fast path", released.id).into());
+            }
+        }
+        runs += 1;
+        writeln!(
+            log,
+            "{name} over WebSocket: lossless under {} pipelines",
+            pipelines.len()
+        )?;
+    }
+    Ok(runs)
 }
 
 /// With no plugin or a no-op plugin the output is byte-identical to the
@@ -2558,7 +3053,7 @@ fn modes_and_policies_decide_delivery() {
                 let decision = run.decision(item.item_ref);
                 let delivered = match disposition {
                     D::Original => Some(decision.original_digest),
-                    D::Blocked => None,
+                    D::Blocked | D::Discarded => None,
                     D::Corrected => decision.correction.as_ref().map(|c| c.corrected_digest()),
                 };
                 if decision.kind != kind
@@ -2578,7 +3073,7 @@ fn modes_and_policies_decide_delivery() {
             match disposition {
                 D::Original => assert_lossless_fast_path(label, &run, &body.input)?,
                 D::Corrected => assert_reparses_to_decisions(&body, &run)?,
-                D::Blocked => {
+                D::Blocked | D::Discarded => {
                     let first_tool_frame = run
                         .frames
                         .iter()
