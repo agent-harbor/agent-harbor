@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 stays in_progress for one task (M2 Outstanding Tasks): the independent M2c review (2026-10-04) found that a WebSocket response whose stream failed (a message over the frame limit, or a transport mismatch) never ends, so =is_finished()= routes every later response of the connection into that bypassed assembler; a fix and its regression test wait on branch =ap-m2c-review-ws-bypass-end= for a separate review. Otherwise M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; reviewed 2026-10-04) deliver every M2 deliverable and verification item. The blocked-item terminal error is an M6 Outstanding Task: M6 is the first milestone that runs a block-capable mode in the live proxy.
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 stays in_progress for one task (M2 Outstanding Tasks): the independent verification of the WebSocket bypass-end fix (2026-10-04) found that, in normal decoding mode, a WebSocket terminal event within =max_frame_bytes= but over =max_json_depth= or =max_json_tokens= is an undecodable frame that does not end its response, so =is_finished()= routes the next response of the connection into the same assembler; it needs a new author and a separate review. The bypass-end defect the independent M2c review found (a WebSocket response whose stream failed never ended) is fixed, verified and landed (M2 "WebSocket response end after a stream failure"). Otherwise M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; reviewed 2026-10-04) deliver every M2 deliverable and verification item. The blocked-item terminal error is an M6 Outstanding Task: M6 is the first milestone that runs a block-capable mode in the live proxy.
   :last_updated: 2026-10-04
   :current_milestone: M0
   :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
@@ -10115,6 +10115,216 @@
         and the per-test logs, archived with the cargo-mutants output to
         =M:/campaign-test-logs-archive/ap-m2c-20261004/=.
 
+*** Implementation Details — WebSocket response end after a stream failure, 2026-10-04
+    - Defect (found by the independent M2c review, above). A WebSocket
+      response whose stream failed (a message over =max_frame_bytes=, or a
+      =TransportMismatch=) never ended: =push_message= bypassed every later
+      message without recognizing the terminal event or a close, so
+      =is_finished()= stayed false and the proxy routed every later response
+      of the connection (every later Codex turn) into the bypassed
+      assembler. Lossless, so it failed open, but it silently removed Active
+      Proxy from the rest of the session.
+    - Who. The fix and its regression test were written by the M2c reviewer
+      (=49aab3150= on =ap-m2c-review-ws-bypass-end=). A verifier rejected
+      that commit: four survivors (C03 the =Input::Messages= guard, C05
+      other formats ending on a Responses event, C06a/C06b
+      =response.incomplete= / =response.failed=) and a false end (a
+      top-level array such as =["response.completed"]= ended the response,
+      because a derived serde struct also deserializes from a sequence).
+      Completed by a separate implementation agent on branch
+      =ap-wsfix2-20261005= (the cherry-picked fix plus the changes below),
+      and verified and landed by another, separate reviewer (see
+      "Independent verification" below).
+    - Design: one predicate shared with the decoder, not a first-byte guard.
+      - The terminal event types are one list, =TERMINAL_EVENT_TYPES= in
+        =src/wire/openai_responses.rs=. =ResponsesDecoder::decode_event= now
+        dispatches its terminal arm on it (=_ if is_terminal_type(ty)=,
+        behavior unchanged), and the bypass reads the same list, so the two
+        cannot disagree on which event types end a response.
+      - The bypass cannot run the decoder itself: the message may be the
+        oversized one, and building its =Value= is what the frame limit
+        exists to prevent. =is_terminal_event= therefore reproduces how the
+        decoder reads the event (=str_field(&value, "type")= on the parsed
+        =Value=) with a visitor that walks every value through the same
+        =serde_json= =deserialize_any= path =Value= takes and keeps one
+        flag. The top level must be an object (only =visit_map= is
+        implemented, so an array, string or scalar is never an event), the
+        last of duplicate =type= members wins, only a string counts, and the
+        same syntax, UTF-8, escape, number-range and 128-level nesting
+        checks reject the same payloads. One pass, no document built; the
+        only allocation is serde_json's scratch buffer for escaped strings.
+      - A ={= first-byte guard alone would have fixed the array but kept the
+        other divergences the derived struct had, all found by the new
+        differential test against the rejected predicate: false ends on
+        invalid UTF-8 in a skipped string, an out-of-range number (=1e400=),
+        a lone surrogate escape, and nesting past 128 levels (serde's
+        =IgnoredAny= skips without those checks), and missed ends on a
+        duplicate =type= whose last value is terminal (the derived struct
+        rejects duplicate fields).
+      - Deliberately not applied in bypass: the decoder's resource limits
+        (=max_frame_bytes=, =max_json_depth=, =max_json_tokens=). The
+        message may be exactly the one over a limit, and an oversized
+        =response.completed= is the likeliest trigger of the defect.
+      - Only OpenAI Responses rides WebSocket (=src/websocket.rs=), so a
+        bypassed WebSocket response of another format ends only at a close.
+        Its own decoder's terminal events (for example Anthropic
+        =message_stop= or a provider =error=) do not end it in bypass. That
+        format/transport pair has no deployment; if one is ever added, its
+        terminal predicate must be shared the same way.
+      - =push_message= documents the bypassed end.
+    - Tests (=tests/m2c_review_adversarial.rs=; the reviewer's regression
+      test =websocket_response_after_a_stream_failure_still_ends_at_its_terminal_event=
+      is kept unchanged):
+      - =bypassed_websocket_response_ends_at_every_terminal_event_type=: each
+        of =response.completed=, =response.incomplete=, =response.failed=
+        and =error=, as text and as binary, after a frame-limit failure and
+        after a transport mismatch, ends the response and passes through as
+        one untouched bypass frame; the decoder ends at each too (C06a-h).
+      - =websocket_messages_never_end_an_sse_or_json_response=: SSE and JSON
+        assemblers fed every Responses terminal event and both close forms
+        as WebSocket messages, each message first in turn: a typed
+        =TransportMismatch=, every message passed through, never finished;
+        later body bytes still pass through and only =finish= ends it (C03).
+      - =bypassed_non_responses_websocket_response_ends_only_at_close=: Chat,
+        Anthropic and Gemini WebSocket assemblers, bypassed by either
+        failure, are not ended by the three =response.*= terminal events
+        (which their decoders do not end at either) and are ended by a
+        close (C05).
+      - =bypassed_terminal_detection_agrees_with_the_decoder=: a
+        differential test over 41 adversarial payloads plus all 153 events
+        of both OpenAI Responses fixtures (194 payloads), each with an
+        explicit expected verdict (a fixture event's is the decoder's own;
+        two are terminal): the decoding assembler, the
+        assembler bypassed by the frame limit and the one bypassed by a
+        mismatch must all match it. False ends covered: =["response.completed"]=,
+        =[ "error" ]=, =[{"type":"response.completed"}]=, a JSON string, a
+        =type= array, a later non-terminal, =null= or numeric =type=,
+        case and suffix variants, a nested-only or other-key terminal,
+        trailing bytes, a second document, a trailing comma, truncation, a
+        byte-order mark, invalid UTF-8, =1e400= and a lone surrogate at the
+        top level and inside an object and an array, nesting 200 deep, an
+        empty payload, ={}= and =null=. Ends covered: whitespace, a later
+        =type= member, escaped key and value, duplicates whose last value
+        is terminal (after a string, a number, an object), every scalar
+        kind and an escaped string in other members, a big integer, and
+        nesting 120 deep.
+    - Revert proof. With =assembler.rs=, =wire/mod.rs= and
+      =wire/openai_responses.rs= swapped for =f216cc175='s (SHA-256
+      =774ad55a...=, =bc24005e...=, =a1ddde23...=, byte-identical to the
+      =agents= tip), the regression test and three of the new tests fail
+      ("terminal after limit: finished false"; 6 of the file's 10 pass);
+      with only =openai_responses.rs= swapped for the rejected =49aab3150=
+      predicate, the differential test fails on 13 payloads: 3 missed ends
+      (the duplicate-=type= cases) and 10 false ends (both array forms,
+      invalid UTF-8, and =1e400= and a lone surrogate at the top level, in
+      an object and in an array, and nesting 200 deep). Every file restored
+      and SHA-256-verified.
+    - Evidence (native Windows x86-64, Repro dev environment, on =agents=
+      =fb6768baa=):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 79 run, 79 passed, 0 skipped (the 74 on =agents=, the
+        reviewer's regression test and the 4 new tests).
+      - Hand mutants (serial, in place, whole package, each restored and
+        SHA-256-verified in the same step; the no-change control passed):
+        35 mutants, 34 caught, 1 equivalent. Caught: the close no longer
+        ending (C01), the =Input::Messages= guard dropped (C03), Responses
+        never ending (C04), other formats ending on a Responses event (C05),
+        each terminal type dropped from the shared list (C06a-d) and from
+        the bypass alone (C06e-h), the finished mode never set (C07), ping
+        and pong ending (C08), any type ending (C09), an unparseable payload
+        ending (C10), the oversized and the mismatch paths using the plain
+        bypass (C11, C12), an array accepted as the event (C13), any or the
+        first of duplicate =type= members winning (C14, C15), any key read
+        as =type= (C16), nested arrays or objects not drained (C17, C18),
+        each scalar visitor removed (C19-C23), nested objects, top-level
+        members or array elements skipped with =IgnoredAny= (C24, C27,
+        C28), the decoder dropping =response.failed= (C25) and swapping its
+        =error= branch (C26). Equivalent: C02, dropping the
+        =mode == Mode::Bypass= conjunct; =bypass_message= runs only in
+        =Bypass= or =Finished=, and in =Finished= setting =Finished= again
+        changes nothing, so the conjunct only saves the scan of a message
+        that arrives after the end.
+      - cargo-mutants 27.1.0 =--in-diff= of this change's =src/= diff
+        against =fb6768baa=, the whole package, =CARGO_TARGET_DIR= unset so
+        every tree copy builds into its own target: 32 mutants, 17 caught,
+        13 unviable (each a real =E0277=: =Default= is deliberately not
+        implemented for =EventHead=, =Walked=, =FrameKind= or the assembler
+        events), 0 timed out, no =0xc0000142= crash, and 2 missed, both
+        equivalent: the two =Visitor::expecting= bodies replaced with
+        =Ok(())=. =expecting= only formats the text of a serde type error,
+        and =is_terminal_event= discards every error (=is_ok_and=), so no
+        caller can observe it. Sources SHA-256-identical before and after.
+      - =cargo fmt -p ah-active-proxy --check=, crate clippy and the
+        hook-exact workspace clippy (=--locked --workspace --exclude
+        agent-client-protocol --tests --all-targets --all-features --no-deps
+        -- -D warnings=), =just fmt-rust-check=, =ah lint=,
+        =--check-tests= and =--status-gate=: all pass (the workspace clippy
+        built the whole workspace in a fresh target with no finding).
+      - Logs: =M:/campaign-test-logs-archive/ap-wsfix2-20261005/=.
+    - Independent verification (a separate reviewer, 2026-10-04, native
+      Windows x86-64, on =agents= =fb6768baa=).
+      - Defect reproduced: with the tests on =fb6768baa= sources, the
+        regression test and three of the new tests fail ("terminal after
+        limit: finished false"); 6 of the file's 10 pass.
+      - Parity: a reviewer-written differential corpus of 251 payloads, each
+        sent as text and as binary, decoded and bypassed after a frame-limit
+        failure and after a transport mismatch, agrees with the decoder on
+        every payload (50 terminal). It covers nesting of 125-130 and 200
+        levels in every position (126 nested levels inside the event end
+        it, 127 do not, on both sides), 32 number forms and 5,000-digit
+        integers, fractions and exponents, escaped keys and values, lone and
+        paired surrogates, raw control characters, UTF-8, UTF-16 and
+        trailing BOMs, every JSON and non-JSON whitespace, empty objects,
+        every non-string =type=, triple duplicates, six invalid UTF-8
+        sequences in values, keys, the =type= value, nested strings and
+        after an escape, trailing bytes, concatenated and NDJSON documents.
+        The package's own feature set and the workspace's agree here:
+        workspace unification adds serde_json =preserve_order= and
+        =unbounded_depth=, and neither changes these checks (the depth
+        limit is lifted only by an explicit =disable_recursion_limit=).
+      - Cost: under a counting allocator the bypass push of a terminal event
+        peaks at 2.0x the payload (the frame's two copies) for a 64 MiB
+        string, 32 MiB of escapes, 2 Mi numbers, 2 Mi objects and 1 Mi keys,
+        where parsing the same payload into a =Value= peaks at up to 87x;
+        the 64 MiB payload took 0.12 s unoptimized.
+      - Equivalences confirmed: C02 (=bypass_message= runs only in =Bypass=
+        or =Finished=, and re-setting =Finished= is a no-op) and the two
+        =expecting= bodies (only the text of an error that
+        =is_terminal_event= discards; a body returning =Err= instead would
+        not be equivalent, because serde formats the message eagerly).
+      - Reviewer hand mutants (serial, in place, whole package, each restored
+        and SHA-256-verified; the no-change control passed): 12, 6 caught,
+        3 equivalent, 3 survivors that are test gaps, not defects (the code
+        under test is correct on every payload above):
+        - H01 =is_type_key= as =text.starts_with("type")= survives: no
+          landed payload has a key that only starts with =type= (the
+          reviewer corpus's ="type\u0000"= key kills it).
+        - H04 trimming ASCII whitespace before parsing survives: no landed
+          payload has a form feed around the event (the reviewer corpus
+          kills it).
+        - H10 adding =response.queued= to =TERMINAL_EVENT_TYPES= survives:
+          the decoder still matches =response.queued= in its earlier
+          lifecycle arm, so only the bypass would end there, and no landed
+          payload is a =response.queued= event. The shared list governs the
+          decoder only for types no earlier arm matches.
+        - Caught: the prefix terminal match, a sticky first terminal =type=,
+          =IgnoredAny= walking, the close ending only when empty, binary
+          never ending, the trailing-data check dropped, and an SSE
+          assembler ending at a message. Equivalent: =deserialize_map= for
+          the top level (serde_json rejects a non-object the same way),
+          setting =Finished= before the bypass frame is emitted (=emit_raw=
+          does not read the mode), and the control.
+      - cargo-mutants 27.1.0 =--in-diff= of the =src/= diff against
+        =fb6768baa=, whole package, =CARGO_TARGET_DIR= unset for the tree
+        copies: 32 mutants, 17 caught, 13 unviable (each a real =E0277=,
+        no =Default= impl), 0 timed out, and 2 missed, the two =expecting=
+        bodies, equivalent as above. This reproduces the author's run.
+      - Logs: =M:/campaign-test-logs-archive/ap-wsfix2-verify-20261005/=.
+    - M2 status. The fix ends a WebSocket response whose stream failed, the
+      gap the M2c review found, but the verification found a second
+      response-end gap in normal decoding mode (M2 Outstanding Tasks), so
+      deliverable 3 stays unticked and M2 stays =in_progress=. Deliverables
+      1, 2 and 4-7 and all seven verification entries hold as recorded.
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
       file-write, lifecycle and usage types.
@@ -10169,21 +10379,45 @@
       =just test-active-proxy-m2-mutations= — the M2 mutation gate.
 
 *** Outstanding Tasks
-    - WebSocket response end after a stream failure (independent M2c review,
-      2026-10-04). After a message over =max_frame_bytes= (or a
-      =TransportMismatch=) the assembler is in bypass, and =push_message=
-      then never recognizes the response's terminal event or a close
-      message, so =is_finished()= stays false: the proxy keeps routing every
-      later response of the connection (every later Codex turn) into the
-      bypassed assembler, which passes them through undecoded. It is
-      lossless, so it fails open, but it silently removes Active Proxy from
-      the rest of the session. The likeliest trigger is a
-      =response.completed= that echoes a large output over a lowered frame
-      limit, so the oversized message can itself be the terminal event.
-      The fix and its regression test
-      (=websocket_response_after_a_stream_failure_still_ends_at_its_terminal_event=)
-      are on branch =ap-m2c-review-ws-bypass-end= for a separate review;
-      deliverable 3 is ticked and M2 completed once that lands.
+    - WebSocket response end at an over-limit terminal event in normal
+      decoding mode (independent verification of the bypass-end fix,
+      2026-10-04). A text or binary message within =max_frame_bytes= but
+      over =max_json_depth= (default 64) or =max_json_tokens= goes through
+      =process_block=, where =decode_payload= returns
+      =Undecodable::Limit=: the frame is =FrameKind::Undecodable=, every
+      open item fails as =LimitExceeded=, no lifecycle event is emitted and
+      the mode stays =Decoding=. The stream does not fail, so the bypass
+      terminal detection never sees the message, although it would read it
+      as terminal (it applies no depth or token limit). =push_message= does
+      not end the response, and =is_finished()= routes the connection's
+      next response into the same assembler.
+      - Observed (reviewer probe, both Responses fixtures, a
+        =response.completed= nested 70 deep under default limits, and one of
+        2,000 numbers under =max_json_tokens= = 1000): the next response is
+        decoded in the old assembler (its 4 items complete, no bypass) and
+        ends the merged response at its own terminal event. Response 1's
+        =ResponseCompleted=, usage and response id are lost, and two
+        responses become one transaction. When every response ends over the
+        limit, three responses in a row never finish until the close.
+        Identifiers repeated across those responses would then conflict
+        (=IdentifierConflict=). The same terminal over SSE is harmless: the
+        body end ends it.
+      - Same class as the bypass-end defect (a WebSocket response that does
+        not end at its terminal event), but milder: Active Proxy keeps
+        decoding later responses instead of passing them through. Default
+        limits make it unlikely (Responses terminal events are shallow, and
+        arguments are one string token), but M1 policy may lower the limits,
+        and a =response.completed= echoing every output item is the largest
+        frame of a response.
+      - To fix (new author, separate review): end the response when a
+        WebSocket text or binary message is undecodable for a limit and
+        =ends_websocket_response= reads it as terminal. Add a regression
+        test for depth and tokens, with text and binary, and with the next
+        response then assembling in a fresh assembler. Also add the three
+        payloads the verification's survivors need: a key that only starts
+        with =type=, a form feed around the event, and a =response.queued=
+        event.
+      - Deliverable 3 is ticked when this lands.
     - The blocked-item terminal error moved to M6 Outstanding Tasks and the
       proxy-integration notes to M5 Outstanding Tasks (independent review
       below).
