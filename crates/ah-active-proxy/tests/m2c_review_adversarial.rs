@@ -933,3 +933,121 @@ fn oversized_websocket_message_from_continuation_frames_passes_through() {
         },
     );
 }
+
+/// A WebSocket response whose stream failed still ends: at its terminal
+/// event, at a close message, when the oversized message is itself the
+/// terminal event, and after a transport mismatch — but not at a later
+/// non-terminal or unparseable message. So the proxy's `is_finished()`
+/// routing gives the next response on the same connection a fresh
+/// assembler instead of passing every later Codex turn through undecoded.
+#[test]
+fn websocket_response_after_a_stream_failure_still_ends_at_its_terminal_event() {
+    run_logged(
+        "websocket_response_after_a_stream_failure_still_ends_at_its_terminal_event",
+        |log| {
+            let now = Instant::now();
+            let events: Vec<Message> =
+                sse_payloads(RESPONSES_SSE).into_iter().map(Message::text).collect();
+            // A limit every fixture event fits, and messages over it.
+            let largest = events.iter().map(Message::len).max().ok_or("no event")?;
+            let limits = AssemblyLimits {
+                max_frame_bytes: largest as u64 + 16,
+                ..AssemblyLimits::default()
+            };
+            let pad = "z".repeat(largest + 16);
+            let created = Message::text(
+                r#"{"type":"response.created","sequence_number":0,"response":{"id":"r1","status":"in_progress"}}"#,
+            );
+            let oversized =
+                Message::text(format!(r#"{{"type":"response.x_future","pad":"{pad}"}}"#));
+            let completed_msg = Message::text(
+                r#"{"type":"response.completed","sequence_number":3,"response":{"id":"r1","status":"completed","output":[]}}"#,
+            );
+            let oversized_terminal = Message::text(format!(
+                r#"{{"type":"response.completed","sequence_number":3,"response":{{"id":"r1","status":"completed","output":[{{"type":"message","pad":"{pad}"}}]}}}}"#
+            ));
+            let not_terminal = [
+                Message::text(r#"{"type":"response.output_text.delta","delta":"x"}"#),
+                Message::text(r#"{"kind":"response.completed"}"#),
+                Message::text("not json: response.completed"),
+                Message::Binary(vec![0xff, 0x00]),
+                Message::Ping(b"keepalive".to_vec()),
+                Message::Pong(Vec::new()),
+            ];
+            for (label, failing, ending) in [
+                (
+                    "terminal after limit",
+                    Some(oversized.clone()),
+                    Some(completed_msg.clone()),
+                ),
+                (
+                    "close after limit",
+                    Some(oversized.clone()),
+                    Some(Message::Close(None)),
+                ),
+                ("oversized terminal", None, Some(oversized_terminal)),
+                (
+                    "error after mismatch",
+                    None,
+                    Some(Message::text(
+                        r#"{"type":"error","code":"server_error","message":"boom"}"#,
+                    )),
+                ),
+            ] {
+                let mut first = responses_assembler(Transport::WebSocket, limits);
+                let mut got = first.push_websocket(&created, now).ok_or("a message")?;
+                if label == "error after mismatch" {
+                    got.extend(first.push(b"data: {}\n\n", now));
+                }
+                if let Some(failing) = &failing {
+                    got.extend(first.push_websocket(failing, now).ok_or("a message")?);
+                }
+                if label != "oversized terminal" {
+                    if !got.iter().any(|e| matches!(e, AssemblyEvent::StreamFailed(_))) {
+                        return Err(format!("{label}: the stream did not fail").into());
+                    }
+                    for message in &not_terminal {
+                        got.extend(first.push_websocket(message, now).ok_or("a message")?);
+                        if first.is_finished() {
+                            return Err(format!("{label}: {message:?} ended the response").into());
+                        }
+                    }
+                }
+                let ending = ending.ok_or("no ending")?;
+                got.extend(first.push_websocket(&ending, now).ok_or("a message")?);
+                if !got.iter().any(|e| matches!(e, AssemblyEvent::StreamFailed(_)))
+                    || !first.is_finished()
+                {
+                    return Err(format!("{label}: finished {}", first.is_finished()).into());
+                }
+                // Every message passed through intact, the ending included.
+                let last = frames(&got).last().copied().ok_or("no frame")?.clone();
+                if last.kind != FrameKind::Bypass
+                    || ah_active_proxy::websocket::message_of(
+                        match last.carrier {
+                            FrameCarrier::Message(kind) => kind,
+                            FrameCarrier::Body => return Err("a body frame".into()),
+                        },
+                        &last.raw,
+                    ) != ending
+                {
+                    return Err(format!("{label}: the ending did not pass through").into());
+                }
+                // The next response on the connection assembles normally.
+                let mut next = responses_assembler(Transport::WebSocket, limits);
+                let items: Vec<AssemblyEvent> = events
+                    .iter()
+                    .flat_map(|m| next.push_websocket(m, now).unwrap_or_default())
+                    .collect();
+                if completed(&items).is_empty()
+                    || !failures(&items).is_empty()
+                    || !next.is_finished()
+                {
+                    return Err(format!("{label}: the next response did not assemble").into());
+                }
+                writeln!(log, "{label}: the failed response ended")?;
+            }
+            Ok(())
+        },
+    );
+}

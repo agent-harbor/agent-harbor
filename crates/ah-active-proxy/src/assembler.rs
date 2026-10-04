@@ -46,7 +46,7 @@ use crate::item::{
 use crate::json_span;
 use crate::limits::{AssemblyLimits, JsonShapeMeter, LimitKind, LimitViolation, meter_document};
 use crate::sse::{FrameOverflow, Residual, SseEvent, SseFramer};
-use crate::wire::Decoder;
+use crate::wire::{Decoder, ends_websocket_response};
 
 /// Which item kinds are eligible for buffering and assembly.
 ///
@@ -1071,7 +1071,7 @@ impl ItemAssembler {
             self.transport_mismatch(Transport::WebSocket, &mut events);
         }
         if self.mode != Mode::Decoding {
-            self.bypass(payload.to_vec(), carrier, &mut events);
+            self.bypass_message(kind, payload, &mut events);
             return events;
         }
         self.first_byte_at.get_or_insert(now);
@@ -1088,7 +1088,7 @@ impl ItemAssembler {
                 offset,
                 &mut events,
             );
-            self.bypass(payload.to_vec(), carrier, &mut events);
+            self.bypass_message(kind, payload, &mut events);
             return events;
         }
         self.table.expire(now, &mut events);
@@ -1125,6 +1125,32 @@ impl ItemAssembler {
             self.mode = Mode::Finished;
         }
         events
+    }
+
+    /// Pass one message through untouched. A WebSocket response whose
+    /// stream failed still ends at a close message or at its terminal event,
+    /// so the proxy's [`ItemAssembler::is_finished`] routing gives the next
+    /// response on the connection a fresh assembler; every open item already
+    /// failed with the stream.
+    fn bypass_message(
+        &mut self,
+        kind: MessageKind,
+        payload: &[u8],
+        events: &mut Vec<AssemblyEvent>,
+    ) {
+        let ends = self.mode == Mode::Bypass
+            && matches!(self.input, Input::Messages)
+            && match kind {
+                MessageKind::Close => true,
+                MessageKind::Text | MessageKind::Binary => {
+                    ends_websocket_response(self.table.format, payload)
+                }
+                MessageKind::Ping | MessageKind::Pong => false,
+            };
+        self.bypass(payload.to_vec(), FrameCarrier::Message(kind), events);
+        if ends {
+            self.mode = Mode::Finished;
+        }
     }
 
     /// Input of the `received` transport reached an assembler of another

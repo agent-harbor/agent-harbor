@@ -519,6 +519,31 @@ fn part_done(cx: &mut FrameCx<'_>, data: &Value) {
     );
 }
 
+/// Event types after which the provider sends nothing more for the
+/// response: the three `response_terminal` events and `error`.
+const TERMINAL_EVENT_TYPES: [&str; 4] = [
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+    "error",
+];
+
+/// Whether a whole event payload is response-terminal, read without decoding
+/// the event: only the top-level `type` member is kept, and serde skips every
+/// other value without building it, so an event over the frame limit costs
+/// one bounded-memory pass. An unparseable payload is not terminal.
+pub(crate) fn is_terminal_event(payload: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head<'a> {
+        #[serde(rename = "type", borrow, default)]
+        ty: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_slice::<Head<'_>>(payload)
+        .ok()
+        .and_then(|head| head.ty)
+        .is_some_and(|ty| TERMINAL_EVENT_TYPES.contains(&&*ty))
+}
+
 fn response_terminal(cx: &mut FrameCx<'_>, ty: &str, data: &Value) {
     let response = data.get("response").unwrap_or(&Value::Null);
     cx.set_response_id(str_field(response, "id").map(str::to_owned));
