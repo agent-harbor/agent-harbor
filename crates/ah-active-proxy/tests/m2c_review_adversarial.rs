@@ -1,0 +1,935 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Active Proxy M2c independent review: adversarial transport and
+//! cancellation cases the author's suites do not reach.
+//!
+//! * A WebSocket response that ends at `response.failed` or `error` in the
+//!   middle of a tool call, on a connection that carries a Codex warmup
+//!   response before it and a complete response after it, with every data
+//!   message fragmented into continuation frames and pings interleaved,
+//!   all read through tungstenite 0.24.
+//! * An upstream `RST_STREAM` while an item is still being corrected (a
+//!   first stage already proposed a private candidate, the second never
+//!   answers), through a real `h2` client upstream and a real `h2` client
+//!   downstream, under `correct`, `enforce` and `observe`.
+//! * An upstream cancellation followed by a downstream disconnect (and the
+//!   reverse order of consequences: a blocked item, then a disconnect).
+//! * `SETTINGS_MAX_FRAME_SIZE` re-chunking at the exact frame-size
+//!   boundaries.
+//! * A WebSocket message larger than the frame limit, assembled by
+//!   tungstenite from hundreds of continuation frames with pings in
+//!   between, in the middle of an open item.
+
+use std::error::Error;
+use std::fs::File;
+use std::future::Future;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ah_active_proxy::{
+    AbortCause, AssemblyEvent, AssemblyLimits, CancelNotice, CancelSignal, CorrectionPlugin,
+    DecisionKind, DecisionPipeline, DigestKey, Disposition, EvaluationRequest, FrameCarrier,
+    FrameKind, FrameRecord, HostFailure, Http2End, Http2Frame, Http2ResponseSink,
+    Http2ResponseSource, ItemAssembler, ItemBody, ItemDecision, ItemFailureKind, ItemSelection,
+    LimitKind, LogicalItem, MessageKind, PipelineMode, PipelineOutcome, PipelineStage,
+    PluginFuture, Proposal, ReleasedFrame, Replacement, ResponseRewriter, RuleRevision,
+    StageDecision, StageResult, StreamFailureKind, ToolInput, Transport, WireFormat,
+};
+use ah_domain_types::active_proxy::FallbackPolicy;
+use bytes::Bytes;
+use tungstenite::Message;
+
+#[path = "support/h2_wire.rs"]
+mod h2_wire;
+#[path = "support/ws_wire.rs"]
+mod ws_wire;
+
+use h2_wire::Wire;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+const RESPONSES_SSE: &[u8] = include_bytes!("fixtures/openai_responses_tools.sse");
+const KEY: [u8; 32] = [0x3c; 32];
+
+// ------------------------------------------------------------------ helpers
+
+/// The `data` payload of every SSE event: the same response's WebSocket
+/// messages.
+fn sse_payloads(input: &[u8]) -> Vec<String> {
+    String::from_utf8(input.to_vec())
+        .expect("UTF-8 body")
+        .split("\n\n")
+        .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("data: ")))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn responses_assembler(transport: Transport, limits: AssemblyLimits) -> ItemAssembler {
+    ItemAssembler::new(
+        WireFormat::OpenAiResponses,
+        transport,
+        limits,
+        ItemSelection::ALL,
+    )
+}
+
+fn frames(events: &[AssemblyEvent]) -> Vec<&FrameRecord> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AssemblyEvent::Frame(frame) => Some(frame),
+            _ => None,
+        })
+        .collect()
+}
+
+fn completed(events: &[AssemblyEvent]) -> Vec<Arc<LogicalItem>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AssemblyEvent::ItemCompleted(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn failures(events: &[AssemblyEvent]) -> Vec<ItemFailureKind> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AssemblyEvent::ItemFailed(failure) => Some(failure.kind.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn data_frames(input: &[u8], size: usize) -> Vec<Wire> {
+    input
+        .chunks(size)
+        .map(|chunk| Wire::Data(Bytes::copy_from_slice(chunk)))
+        .collect()
+}
+
+fn received_data(received: &[Wire]) -> Vec<u8> {
+    received
+        .iter()
+        .flat_map(|wire| match wire {
+            Wire::Data(data) => data.to_vec(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn wire_of(frames: &[Http2Frame]) -> Vec<Wire> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Http2Frame::Data { payload, .. } if payload.is_empty() => None,
+            Http2Frame::Data { payload, .. } => Some(Wire::Data(payload.clone())),
+            Http2Frame::Trailers(trailers) => Some(Wire::Trailers(trailers.clone())),
+            Http2Frame::Reset(reason) => Some(Wire::Reset(*reason)),
+        })
+        .collect()
+}
+
+fn concat(released: &[ReleasedFrame]) -> Vec<u8> {
+    released.iter().flat_map(|f| f.bytes.iter().copied()).collect()
+}
+
+struct NoopWaker;
+
+impl Wake for NoopWaker {
+    fn wake(self: Arc<Self>) {}
+}
+
+// ------------------------------------------------------------------ plugins
+
+/// Proposes a leading `ah_review` member (JSON arguments) or a suffix
+/// (free-form input and text) at once.
+struct Corrector;
+
+impl CorrectionPlugin for Corrector {
+    fn evaluate(&self, request: EvaluationRequest) -> PluginFuture<'_> {
+        let replacement = match &*request.candidate.body {
+            ItemBody::ToolCall(call) => match &call.input {
+                ToolInput::Json(arguments) => {
+                    let inner = arguments.text().trim().strip_prefix('{').unwrap_or("}");
+                    let member = "\"ah_review\":\"\\u2713\"";
+                    Replacement::ToolArguments {
+                        text: if inner.trim() == "}" {
+                            format!("{{{member}}}")
+                        } else {
+                            format!("{{{member},{inner}")
+                        },
+                    }
+                }
+                ToolInput::Freeform { text } => Replacement::ToolFreeform {
+                    text: format!("{text}# reviewed\n"),
+                },
+            },
+            ItemBody::Text(item) => Replacement::Text {
+                text: format!("{} (reviewed)", item.text),
+            },
+        };
+        let decision = StageDecision::Proposal(Proposal {
+            rule: RuleRevision::new("review-a", "rev-1"),
+            input_revision: request.candidate.revision,
+            precondition_digest: request.candidate.digest,
+            replacement,
+        });
+        Box::pin(async move { decision })
+    }
+}
+
+/// A stage that never answers: it only ends by cancellation. Counts its
+/// live futures and records every `item/cancel` notice.
+#[derive(Default)]
+struct Hang {
+    live: Arc<AtomicIsize>,
+    notices: Mutex<Vec<CancelNotice>>,
+}
+
+struct HangFuture(Arc<AtomicIsize>);
+
+impl Drop for HangFuture {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Future for HangFuture {
+    type Output = StageDecision;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<StageDecision> {
+        Poll::Pending
+    }
+}
+
+impl CorrectionPlugin for Hang {
+    fn evaluate(&self, _request: EvaluationRequest) -> PluginFuture<'_> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Box::pin(HangFuture(self.live.clone()))
+    }
+
+    fn cancel(&self, notice: &CancelNotice) {
+        self.notices.lock().expect("notices").push(notice.clone());
+    }
+}
+
+fn stage(plugin: Arc<dyn CorrectionPlugin>, rule: &str, policy: FallbackPolicy) -> PipelineStage {
+    PipelineStage {
+        plugin,
+        rules: vec![RuleRevision::new(rule, "rev-1")],
+        failure_policy: policy,
+    }
+}
+
+/// `correct` with pass-through, `enforce` with block, and `observe` with a
+/// block policy that observe never applies.
+const MODES: [(PipelineMode, FallbackPolicy); 3] = [
+    (PipelineMode::Correct, FallbackPolicy::Passthrough),
+    (PipelineMode::Enforce, FallbackPolicy::Block),
+    (PipelineMode::Observe, FallbackPolicy::Block),
+];
+
+// ------------------------------------------------------------------ logging
+
+const DEADLINE: Duration = Duration::from_secs(240);
+
+fn run_logged(test_name: &str, test: impl FnOnce(&mut File) -> TestResult + Send + 'static) {
+    let (log, path) = unique_log(test_name).expect("create unique test log");
+    let mut worker_log = log.try_clone().expect("share the test log");
+    let (done, outcome) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| test(&mut worker_log)));
+        let _ = done.send(match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(payload) => Err(payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "test panicked".to_owned())),
+        });
+    });
+    let message = match outcome.recv_timeout(DEADLINE) {
+        Ok(Ok(())) => return,
+        Ok(Err(message)) => message,
+        Err(_) => format!("did not finish within {DEADLINE:?}"),
+    };
+    fail_with_log(log, &path, &message);
+}
+
+fn unique_log(test_name: &str) -> std::io::Result<(File, PathBuf)> {
+    let directory =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-active-proxy");
+    std::fs::create_dir_all(&directory)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = directory.join(format!("{test_name}-{}-{stamp}.log", std::process::id()));
+    let log = File::options().write(true).create_new(true).open(&path)?;
+    Ok((log, path))
+}
+
+fn fail_with_log(mut log: File, path: &std::path::Path, message: &str) -> ! {
+    let _ = writeln!(log, "FAILED: {message}");
+    let _ = log.flush();
+    let size = std::fs::metadata(path).map_or(0, |m| m.len());
+    panic!("{message}\nfull log: {} ({size} bytes)", path.display());
+}
+
+// ================================================================== tests
+
+/// One WebSocket connection carries a Codex warmup response, then a
+/// response that ends at `response.failed` or `error` in the middle of a
+/// tool call, then a complete response. Every data message is fragmented
+/// into continuation frames with a ping after each fragment and read
+/// through tungstenite. The proxy starts a new assembler whenever the
+/// current one `is_finished()`. The interrupted response truncates exactly
+/// the open tool call, its messages (pings included) round-trip exactly
+/// under pass-through, and the next response assembles the same items as
+/// the same events on a connection of their own.
+#[test]
+fn websocket_terminal_event_mid_tool_call_ends_only_its_response() {
+    run_logged(
+        "websocket_terminal_event_mid_tool_call_ends_only_its_response",
+        |log| {
+            let events: Vec<Message> =
+                sse_payloads(RESPONSES_SSE).into_iter().map(Message::text).collect();
+            let open = events
+                .iter()
+                .position(|m| {
+                    m.to_text().is_ok_and(|t| t.contains("function_call_arguments.delta"))
+                })
+                .ok_or("no argument delta")?;
+            let limits = AssemblyLimits::default();
+            // The complete response alone: the reference items.
+            let mut alone = responses_assembler(Transport::WebSocket, limits);
+            let now = Instant::now();
+            let reference: Vec<AssemblyEvent> = events
+                .iter()
+                .flat_map(|m| alone.push_websocket(m, now).unwrap_or_default())
+                .collect();
+            let reference_items: Vec<ItemBody> =
+                completed(&reference).iter().map(|i| i.body.clone()).collect();
+            if reference_items.is_empty() || !alone.is_finished() {
+                return Err("the reference response did not assemble".into());
+            }
+            for terminal in [
+                r#"{"type":"response.failed","sequence_number":14,"response":{"id":"r1","status":"failed","error":{"code":"server_error","message":"boom"},"output":[]}}"#,
+                r#"{"type":"error","sequence_number":14,"code":"server_error","message":"boom"}"#,
+            ] {
+                let mut connection = vec![
+                    Message::text(
+                        r#"{"type":"response.created","sequence_number":0,"response":{"id":"warm","status":"in_progress"}}"#,
+                    ),
+                    Message::text(
+                        r#"{"type":"response.completed","sequence_number":1,"response":{"id":"warm","status":"completed","output":[]}}"#,
+                    ),
+                ];
+                connection.extend(events[..=open].iter().cloned());
+                connection.push(Message::text(terminal));
+                connection.extend(events.iter().cloned());
+                let wire = ws_wire::encode(
+                    &connection,
+                    &mut |index, length| vec![length / 4, length / 2 + index % 3],
+                    true,
+                );
+                let cuts: Vec<usize> = (1..wire.len()).step_by(61).collect();
+                let received = ws_wire::decode(&wire, &cuts);
+                let data: Vec<&Message> = received.iter().filter(|m| !m.is_ping()).collect();
+                if data.len() != connection.len()
+                    || data.iter().zip(&connection).any(|(a, b)| *a != b)
+                {
+                    return Err("tungstenite did not reassemble the messages".into());
+                }
+                // Route as the proxy does: a new assembler after each end.
+                let mut responses: Vec<(ItemAssembler, Vec<Message>, Vec<AssemblyEvent>)> =
+                    Vec::new();
+                for message in &received {
+                    if responses.last().is_none_or(|(a, _, _)| a.is_finished()) {
+                        responses.push((
+                            responses_assembler(Transport::WebSocket, limits),
+                            Vec::new(),
+                            Vec::new(),
+                        ));
+                    }
+                    let (assembler, inputs, out) = responses.last_mut().ok_or("no response")?;
+                    inputs.push(message.clone());
+                    out.extend(assembler.push_websocket(message, now).ok_or("a message")?);
+                }
+                if responses.len() != 3 || responses.iter().any(|(a, _, _)| !a.is_finished()) {
+                    return Err(format!("{terminal}: {} responses", responses.len()).into());
+                }
+                // Warmup: no item.
+                let (_, _, warm) = &responses[0];
+                if !completed(warm).is_empty() || !failures(warm).is_empty() {
+                    return Err("the warmup response produced items".into());
+                }
+                // The interrupted response: exactly the open call truncated.
+                let (_, inputs, interrupted) = &responses[1];
+                let truncated: Vec<_> = interrupted
+                    .iter()
+                    .filter_map(|e| match e {
+                        AssemblyEvent::ItemFailed(f) => Some(f.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if truncated.len() != 1
+                    || !matches!(
+                        truncated[0].kind,
+                        ItemFailureKind::Truncated { .. }
+                            | ItemFailureKind::ProviderTerminated { .. }
+                    )
+                    || frames(interrupted)
+                        .iter()
+                        .any(|f| f.kind == FrameKind::Control && !f.carries.is_empty())
+                {
+                    return Err(format!("{terminal}: interrupted {truncated:?}").into());
+                }
+                let mut rewriter = ResponseRewriter::new();
+                let mut sent = Vec::new();
+                for event in interrupted.iter().cloned() {
+                    match event {
+                        AssemblyEvent::Frame(frame) => sent.extend(rewriter.admit(frame)),
+                        AssemblyEvent::ItemFailed(f) => {
+                            sent.extend(rewriter.release_unmodified(f.item));
+                        }
+                        AssemblyEvent::ItemCompleted(i) => {
+                            sent.extend(rewriter.release_unmodified(i.item_ref));
+                        }
+                        _ => {}
+                    }
+                }
+                let out: Vec<Message> = sent.iter().filter_map(ReleasedFrame::to_message).collect();
+                if &out != inputs || rewriter.held_frames() != 0 {
+                    return Err(format!("{terminal}: messages did not round-trip").into());
+                }
+                writeln!(
+                    log,
+                    "{terminal}: open call failed as {:?}",
+                    truncated[0].kind
+                )?;
+                // The next response is unaffected.
+                let (_, _, next) = &responses[2];
+                let items: Vec<ItemBody> = completed(next).iter().map(|i| i.body.clone()).collect();
+                if items != reference_items || !failures(next).is_empty() {
+                    return Err(format!("{terminal}: the next response differs").into());
+                }
+            }
+            writeln!(log, "terminal events end only their own response")?;
+            Ok(())
+        },
+    );
+}
+
+/// The provider resets the HTTP/2 stream while items are being corrected:
+/// the first stage already proposed a private candidate, the second never
+/// answers. Through a real `h2` client on both sides, under `correct`,
+/// `enforce` and `observe`, the agent receives only provider bytes —
+/// everything under pass-through and observe, everything before the first
+/// blocked item under block — and then the reset, even with frames still
+/// withheld; each abandoned stage gets exactly one notice; nothing leaks.
+#[test]
+fn http2_reset_mid_correction_releases_only_provider_bytes_then_the_reset() {
+    run_logged(
+        "http2_reset_mid_correction_releases_only_provider_bytes_then_the_reset",
+        |log| {
+            let limits = AssemblyLimits::default();
+            let now = Instant::now();
+            // Cut 40 bytes into the event after the first tool call
+            // completed: one item mid-correction, one item open.
+            let mut whole = responses_assembler(Transport::Sse, limits);
+            let mut reference = whole.push(RESPONSES_SSE, now);
+            reference.extend(whole.finish(now));
+            let mut last_end = 0;
+            let mut cut = None;
+            for event in &reference {
+                match event {
+                    AssemblyEvent::Frame(frame) => last_end = frame.span.end as usize,
+                    AssemblyEvent::ItemCompleted(item) if item.tool_call().is_some() => {
+                        cut = Some(last_end + 40);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let cut = cut.ok_or("no tool call")?;
+            let prefix = &RESPONSES_SSE[..cut];
+            let mut sent = data_frames(prefix, 89);
+            sent.push(Wire::Reset(8));
+            let received = h2_wire::transfer(&sent);
+            if received_data(&received) != prefix || received.last() != Some(&Wire::Reset(8)) {
+                return Err("the upstream h2 client did not see the prefix and reset".into());
+            }
+            for (mode, policy) in MODES {
+                let label = format!("{mode:?}/{policy:?}");
+                let hang = Arc::new(Hang::default());
+                let pipeline = DecisionPipeline::new(
+                    "review-rev",
+                    mode,
+                    policy,
+                    DigestKey::new(KEY),
+                    limits,
+                    vec![
+                        stage(Arc::new(Corrector), "review-a", policy),
+                        stage(hang.clone(), "review-b", policy),
+                    ],
+                );
+                let blocks = mode != PipelineMode::Observe && policy == FallbackPolicy::Block;
+                let signal = CancelSignal::new();
+                let mut source =
+                    Http2ResponseSource::new(responses_assembler(Transport::Sse, limits));
+                let mut rewriter = ResponseRewriter::new();
+                let mut admitted: Vec<FrameRecord> = Vec::new();
+                let mut released: Vec<ReleasedFrame> = Vec::new();
+                let mut pending: Vec<Pin<Box<dyn Future<Output = PipelineOutcome> + '_>>> =
+                    Vec::new();
+                let mut decisions: Vec<ItemDecision> = Vec::new();
+                let mut evaluated = 0;
+                let waker = Waker::from(Arc::new(NoopWaker));
+                let mut cx = Context::from_waker(&waker);
+                for wire in &received {
+                    let events = match wire {
+                        Wire::Data(data) => source.data(data, false, now)?,
+                        Wire::Reset(reason) => {
+                            signal.cancel(AbortCause::UpstreamCancelled);
+                            source.reset(*reason)?
+                        }
+                        Wire::Trailers(_) => return Err("unexpected trailers".into()),
+                    };
+                    for event in events {
+                        match event {
+                            AssemblyEvent::Frame(frame) => {
+                                admitted.push(frame.clone());
+                                released.extend(rewriter.admit(frame));
+                            }
+                            AssemblyEvent::ItemCompleted(item) => {
+                                evaluated += 1;
+                                pending
+                                    .push(Box::pin(pipeline.evaluate_cancellable(item, &signal)));
+                            }
+                            AssemblyEvent::ItemFailed(failure) => {
+                                if failure.kind
+                                    != (ItemFailureKind::Cancelled {
+                                        cause: AbortCause::UpstreamCancelled,
+                                    })
+                                {
+                                    return Err(format!("{label}: {failure:?}").into());
+                                }
+                                if !blocks {
+                                    released.extend(rewriter.release_unmodified(failure.item));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut still = Vec::new();
+                    for mut evaluation in pending.drain(..) {
+                        match evaluation.as_mut().poll(&mut cx) {
+                            Poll::Ready(outcome) => {
+                                let (decision, out) = rewriter.settle(outcome);
+                                decisions.push(decision);
+                                released.extend(out);
+                            }
+                            Poll::Pending => still.push(evaluation),
+                        }
+                    }
+                    pending = still;
+                }
+                // Every evaluation ended within one poll of the reset.
+                if !pending.is_empty()
+                    || hang.live.load(Ordering::SeqCst) != 0
+                    || signal.watchers() != 0
+                {
+                    return Err(format!("{label}: an evaluation or registration leaked").into());
+                }
+                let notices = hang.notices.lock().expect("notices").clone();
+                if evaluated == 0
+                    || decisions.len() != evaluated
+                    || notices.len() != evaluated
+                    || notices.iter().any(|n| n.cause != Some(AbortCause::UpstreamCancelled))
+                {
+                    return Err(format!(
+                        "{label}: {evaluated} evaluated, {} decisions, {} notices",
+                        decisions.len(),
+                        notices.len()
+                    )
+                    .into());
+                }
+                for decision in &decisions {
+                    let records: Vec<&StageResult> =
+                        decision.stages.iter().map(|s| &s.result).collect();
+                    let expected = if blocks {
+                        Disposition::Blocked
+                    } else {
+                        Disposition::Original
+                    };
+                    if decision.disposition != expected
+                        || decision.kind != DecisionKind::EngineError
+                        || decision.correction.is_some()
+                        || decision.host_failure
+                            != Some(HostFailure::Cancelled(AbortCause::UpstreamCancelled))
+                        || records.len() != 2
+                        || !matches!(records[0], StageResult::Applied(_))
+                        || !matches!(records[1], StageResult::Cancelled { .. })
+                    {
+                        return Err(format!("{label}: {decision:#?}").into());
+                    }
+                }
+                // Only provider allocations were released, in order.
+                for frame in &released {
+                    let raw = admitted
+                        .iter()
+                        .find(|f| f.id == frame.id)
+                        .ok_or("released a frame never admitted")?;
+                    if frame.rewritten || !Arc::ptr_eq(&frame.bytes, &raw.raw) {
+                        return Err(format!("{label}: {} is not the provider's", frame.id).into());
+                    }
+                }
+                let out = concat(&released);
+                if blocks {
+                    let first_held = admitted
+                        .iter()
+                        .find(|f| !released.iter().any(|r| r.id == f.id))
+                        .ok_or("nothing withheld")?;
+                    if rewriter.held_frames() == 0
+                        || out != prefix[..first_held.span.start as usize]
+                    {
+                        return Err(
+                            format!("{label}: released more than the unblocked prefix").into()
+                        );
+                    }
+                } else if out != prefix || rewriter.held_frames() != 0 {
+                    return Err(format!("{label}: the agent did not get the provider bytes").into());
+                }
+                // Downstream: the released bytes, then the reset, through h2.
+                let mut sink = Http2ResponseSink::new(Http2ResponseSink::DEFAULT_MAX_FRAME_SIZE);
+                let mut frames_out = sink.send(released.clone());
+                let end = source.end().cloned().ok_or("no upstream end")?;
+                frames_out.extend(sink.finish(&end, &rewriter).ok_or("the reset waited")?);
+                let downstream = h2_wire::transfer(&wire_of(&frames_out));
+                if received_data(&downstream) != out || downstream.last() != Some(&Wire::Reset(8)) {
+                    return Err(format!("{label}: downstream {downstream:?}").into());
+                }
+                writeln!(
+                    log,
+                    "{label}: {evaluated} in-flight items, {} bytes then RST_STREAM",
+                    out.len()
+                )?;
+            }
+            // A reset with an error code after a complete response changes
+            // nothing (RFC 9113 §8.1: the response is complete; the reset
+            // only concerns the request).
+            let mut source = Http2ResponseSource::new(responses_assembler(Transport::Sse, limits));
+            let complete = h2_wire::transfer(&data_frames(RESPONSES_SSE, 4096));
+            let events = h2_wire::feed(&mut source, &complete, now);
+            if completed(&events).is_empty() || !failures(&events).is_empty() {
+                return Err("the complete response did not assemble".into());
+            }
+            if source.reset(2) != Ok(Vec::new()) || source.end() != Some(&Http2End::EndStream) {
+                return Err("a reset after END_STREAM changed the response".into());
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The provider cancels first and the agent then disconnects: the signal
+/// keeps the first cause, the plugin is told that cause once, and the
+/// disconnected rewriter discards the item anyway. And the reverse
+/// consequence: an item blocked by an upstream cancellation under `enforce`
+/// is still withheld when the agent disconnects, and the disconnect
+/// discards it so the downstream stream needs nothing more.
+#[test]
+fn upstream_cancel_then_downstream_disconnect_discards_the_item() {
+    run_logged(
+        "upstream_cancel_then_downstream_disconnect_discards_the_item",
+        |log| {
+            let limits = AssemblyLimits::default();
+            let now = Instant::now();
+            let mut whole = responses_assembler(Transport::Sse, limits);
+            let mut events = whole.push(RESPONSES_SSE, now);
+            events.extend(whole.finish(now));
+            let all_frames: Vec<FrameRecord> = frames(&events).into_iter().cloned().collect();
+            let items = completed(&events);
+            let target =
+                items.iter().find(|i| i.tool_call().is_some()).ok_or("no tool call")?.clone();
+            for (mode, policy) in [
+                (PipelineMode::Correct, FallbackPolicy::Passthrough),
+                (PipelineMode::Enforce, FallbackPolicy::Block),
+            ] {
+                let label = format!("{mode:?}/{policy:?}");
+                let hang = Arc::new(Hang::default());
+                let pipeline = DecisionPipeline::new(
+                    "review-rev",
+                    mode,
+                    policy,
+                    DigestKey::new(KEY),
+                    limits,
+                    vec![
+                        stage(Arc::new(Corrector), "review-a", policy),
+                        stage(hang.clone(), "review-b", policy),
+                    ],
+                );
+                let mut rewriter = ResponseRewriter::new();
+                let mut released = Vec::new();
+                for frame in &all_frames {
+                    released.extend(rewriter.admit(frame.clone()));
+                }
+                for item in items.iter().filter(|i| i.item_ref != target.item_ref) {
+                    released.extend(rewriter.release_unmodified(item.item_ref));
+                }
+                let held = rewriter.held_frames();
+                if held == 0 {
+                    return Err(format!("{label}: the target withholds nothing").into());
+                }
+                let signal = CancelSignal::new();
+                let waker = Waker::from(Arc::new(NoopWaker));
+                let mut cx = Context::from_waker(&waker);
+                let mut evaluation =
+                    Box::pin(pipeline.evaluate_cancellable(target.clone(), &signal));
+                if evaluation.as_mut().poll(&mut cx).is_ready() || signal.watchers() != 1 {
+                    return Err(format!("{label}: the evaluation is not in flight").into());
+                }
+                if !signal.cancel(AbortCause::UpstreamCancelled)
+                    || signal.cancel(AbortCause::DownstreamDisconnect)
+                    || signal.cause() != Some(AbortCause::UpstreamCancelled)
+                {
+                    return Err(format!("{label}: the first cause did not win").into());
+                }
+                let Poll::Ready(outcome) = evaluation.as_mut().poll(&mut cx) else {
+                    return Err(format!("{label}: the cancelled evaluation is pending").into());
+                };
+                drop(evaluation);
+                let notices = hang.notices.lock().expect("notices").clone();
+                if outcome.cancelled() != Some(AbortCause::UpstreamCancelled)
+                    || notices.len() != 1
+                    || notices[0].cause != Some(AbortCause::UpstreamCancelled)
+                    || hang.live.load(Ordering::SeqCst) != 0
+                    || signal.watchers() != 0
+                {
+                    return Err(format!("{label}: outcome or notices {notices:?}").into());
+                }
+                if policy == FallbackPolicy::Passthrough {
+                    // The agent left before the host settled the item.
+                    if rewriter.disconnect() != held {
+                        return Err(format!("{label}: not every withheld frame discarded").into());
+                    }
+                    let (decision, out) = rewriter.settle(outcome);
+                    if decision.disposition != Disposition::Discarded
+                        || decision.kind != DecisionKind::EngineError
+                        || decision.delivered_digest.is_some()
+                        || decision.correction.is_some()
+                        || decision.host_failure
+                            != Some(HostFailure::Cancelled(AbortCause::DownstreamDisconnect))
+                        || !out.is_empty()
+                    {
+                        return Err(format!("{label}: {decision:#?}").into());
+                    }
+                } else {
+                    // Blocked first, then the agent leaves.
+                    let (decision, out) = rewriter.settle(outcome);
+                    if decision.disposition != Disposition::Blocked
+                        || !out.is_empty()
+                        || rewriter.held_frames() != held
+                    {
+                        return Err(format!("{label}: {decision:#?}").into());
+                    }
+                    let mut sink = Http2ResponseSink::new(0);
+                    if sink.finish(&Http2End::EndStream, &rewriter).is_some() {
+                        return Err(format!("{label}: the stream ended before the block").into());
+                    }
+                    if rewriter.disconnect() != held || rewriter.held_frames() != 0 {
+                        return Err(format!("{label}: the block survived the disconnect").into());
+                    }
+                    if sink.finish(&Http2End::EndStream, &rewriter) != Some(Vec::new()) {
+                        return Err(format!("{label}: frames for a gone client").into());
+                    }
+                }
+                if !rewriter.admit(all_frames[0].clone()).is_empty()
+                    || rewriter.discarded_frames() != held + 1
+                    || released.iter().any(|f| f.rewritten)
+                {
+                    return Err(format!("{label}: released after the disconnect").into());
+                }
+                writeln!(log, "{label}: first cause kept, {held} frames discarded")?;
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Released frames of exactly `max - 1`, `max`, `max + 1`, `2 * max` and
+/// `2 * max + 1` bytes become zero-copy DATA frames of at most the clamped
+/// `SETTINGS_MAX_FRAME_SIZE`, and a real `h2` client receives the same
+/// bytes.
+#[test]
+fn http2_sink_rechunks_at_exact_frame_size_boundaries() {
+    run_logged(
+        "http2_sink_rechunks_at_exact_frame_size_boundaries",
+        |log| {
+            for advertised in [16_384_u32, 65_535] {
+                let max = advertised as usize;
+                for length in [1, max - 1, max, max + 1, 2 * max, 2 * max + 1] {
+                    let bytes: Arc<[u8]> = (0..length).map(|i| (i % 251) as u8).collect();
+                    let mut sink = Http2ResponseSink::new(advertised);
+                    let out = sink.send(vec![ReleasedFrame {
+                        id: ah_active_proxy::FrameId(7),
+                        bytes: bytes.clone(),
+                        rewritten: true,
+                        carrier: FrameCarrier::Body,
+                    }]);
+                    let mut offset = 0;
+                    for frame in &out {
+                        let Http2Frame::Data {
+                            payload,
+                            end_stream: false,
+                        } = frame
+                        else {
+                            return Err(format!("{advertised}/{length}: {frame:?}").into());
+                        };
+                        if payload.is_empty()
+                            || payload.len() > max
+                            || payload.as_ptr() != bytes[offset..].as_ptr()
+                        {
+                            return Err(format!(
+                                "{advertised}/{length}: DATA of {} at {offset}",
+                                payload.len()
+                            )
+                            .into());
+                        }
+                        offset += payload.len();
+                    }
+                    if offset != length || out.len() != length.div_ceil(max) {
+                        return Err(format!("{advertised}/{length}: {} frames", out.len()).into());
+                    }
+                    if advertised == 16_384 {
+                        let mut wire = wire_of(&out);
+                        wire.extend(wire_of(
+                            &sink
+                                .finish(&Http2End::EndStream, &ResponseRewriter::new())
+                                .ok_or("withheld")?,
+                        ));
+                        if received_data(&h2_wire::transfer(&wire)) != bytes[..] {
+                            return Err(format!("{length}: h2 delivered other bytes").into());
+                        }
+                    }
+                }
+            }
+            writeln!(log, "frame-size boundaries hold")?;
+            Ok(())
+        },
+    );
+}
+
+/// A WebSocket message over the frame limit, arriving in the middle of an
+/// open item as hundreds of continuation frames with pings in between, is
+/// reassembled by tungstenite and passed through losslessly: one typed
+/// stream failure with the exact violation, the open item failed, and
+/// every message — the oversized one, the pings and everything after —
+/// re-sent as exactly the message received.
+#[test]
+fn oversized_websocket_message_from_continuation_frames_passes_through() {
+    run_logged(
+        "oversized_websocket_message_from_continuation_frames_passes_through",
+        |log| {
+            const LIMIT: u64 = 256 * 1024;
+            let limits = AssemblyLimits {
+                max_frame_bytes: LIMIT,
+                ..AssemblyLimits::default()
+            };
+            let mut messages: Vec<Message> =
+                sse_payloads(RESPONSES_SSE).into_iter().map(Message::text).collect();
+            let text_delta = messages
+                .iter()
+                .position(|m| m.to_text().is_ok_and(|t| t.contains("output_text.delta")))
+                .ok_or("no text delta")?;
+            let big = format!(
+                r#"{{"type":"response.output_text.delta","sequence_number":7,"item_id":"msg_68dd3a20417c8191b2c3d4e5f6a7b8c90c9d2e4f6a8b0c1d","output_index":1,"content_index":0,"delta":"{}"}}"#,
+                "y".repeat(LIMIT as usize)
+            );
+            let big_at = text_delta + 1;
+            messages.insert(big_at, Message::text(big.clone()));
+            let wire = ws_wire::encode(
+                &messages,
+                &mut |index, length| {
+                    if index == big_at {
+                        (997..length).step_by(997).collect()
+                    } else {
+                        Vec::new()
+                    }
+                },
+                true,
+            );
+            let cuts: Vec<usize> = (1..wire.len()).step_by(1499).collect();
+            let received = ws_wire::decode(&wire, &cuts);
+            let pings = received.iter().filter(|m| m.is_ping()).count();
+            if pings < 250 || received.iter().filter(|m| !m.is_ping()).count() != messages.len() {
+                return Err(format!("{pings} pings, {} messages", received.len()).into());
+            }
+            let now = Instant::now();
+            let mut ws = responses_assembler(Transport::WebSocket, limits);
+            let mut events = Vec::new();
+            for message in &received {
+                events.extend(ws.push_websocket(message, now).ok_or("a message")?);
+            }
+            let failed: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    AssemblyEvent::StreamFailed(f) => Some(f.clone()),
+                    _ => None,
+                })
+                .collect();
+            let violation_ok = failed.len() == 1
+                && matches!(failed[0].kind, StreamFailureKind::LimitExceeded(v)
+                    if v.limit == LimitKind::FrameBytes && v.maximum == LIMIT && v.observed == LIMIT + 1);
+            let bypass_big = frames(&events)
+                .iter()
+                .find(|f| f.kind == FrameKind::Bypass)
+                .map(|f| (f.carrier, f.raw.to_vec()));
+            if !violation_ok
+                || bypass_big
+                    != Some((
+                        FrameCarrier::Message(MessageKind::Text),
+                        big.clone().into_bytes(),
+                    ))
+                || !failures(&events)
+                    .iter()
+                    .any(|k| matches!(k, ItemFailureKind::StreamFailed { .. }))
+            {
+                return Err(format!("stream failure {failed:?}").into());
+            }
+            let mut rewriter = ResponseRewriter::new();
+            let mut sent = Vec::new();
+            for event in events {
+                match event {
+                    AssemblyEvent::Frame(frame) => sent.extend(rewriter.admit(frame)),
+                    AssemblyEvent::ItemFailed(f) => {
+                        sent.extend(rewriter.release_unmodified(f.item))
+                    }
+                    AssemblyEvent::ItemCompleted(i) => {
+                        sent.extend(rewriter.release_unmodified(i.item_ref));
+                    }
+                    _ => {}
+                }
+            }
+            let out: Vec<Message> = sent.iter().filter_map(ReleasedFrame::to_message).collect();
+            if out != received || rewriter.held_frames() != 0 || sent.iter().any(|f| f.rewritten) {
+                return Err("the connection did not pass through losslessly".into());
+            }
+            writeln!(
+                log,
+                "{} messages ({pings} pings) passed through after the limit",
+                received.len()
+            )?;
+            Ok(())
+        },
+    );
+}
