@@ -27,3 +27,8 @@ export * from './generated/redteam-catalog.js';
 // parties.
 export * from './manifest.js';
 export * from './manifest-agreement.js';
+// The BYOS browser executor's browser-resident command discipline (TPWI M21).
+// In this package for the same reason the protocol is: the receiving side is
+// where every drop decision is made, and the site whose page hosts the executor
+// has to be able to audit the thing that holds their plaintext credential.
+export * from './byos-executor.js';

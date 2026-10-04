@@ -91,6 +91,11 @@ const EMBED_SIDE_FILES = [
   // vectors are: a generated file is still a file this package ships.
   'generated/manifest-fold-table.ts',
   'manifest-agreement.ts',
+  // M21: the BYOS executor's command channel. It is subject to the ban for a
+  // sharper reason than the rest of this package: the executor holds a
+  // PLAINTEXT provider credential, and its channel is pinned by object identity
+  // precisely so it never has to reason about which frame it is in.
+  'byos-executor.ts',
 ];
 
 /**
