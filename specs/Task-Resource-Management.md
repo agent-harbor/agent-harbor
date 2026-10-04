@@ -333,7 +333,27 @@ hosted reaper needs its own worker principal and a scoped policy (tracked in
 [Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org)).
 Organization deletion must clear the org's `resource_branches` rows before the
 org row, and their intents go with them by cascade. Neither `owner_org_id`
-foreign key has an `ON DELETE` action.
+foreign key has an `ON DELETE` action. Because the request role cannot delete
+a branch, deletion goes through one SECURITY DEFINER function,
+`org_resource_ledger_clear(p_clear)`, owned by the platform schema owner and
+executable only by the request role inside the org's signed transaction:
+
+- it locks the org's branches (`FOR UPDATE`, which a new intent's foreign-key
+  check waits on) and counts the **blocking** intents: every intent of the org
+  that is not `terminated`, and every intent on one of the org's branches that
+  is not `terminated` or that another owner holds (another org, or a NULL-owner
+  row). Its owner sees the latter through a SELECT-only policy on
+  `resource_intents` scoped to the signed org's own branches;
+- only with `p_clear` and nothing blocking does it delete the org's branches;
+  the cascade then removes the org's own terminated intents and nothing else.
+
+Organization deletion asks it first without clearing, before billing closes,
+and holds the job while anything blocks, so no resource the org may still hold
+outlives its billing unnoticed; it clears during the purge. The owner holds
+exactly SELECT, DELETE and `UPDATE (last_seen)` on `resource_branches` and
+SELECT on `resource_intents` for this, converged by `ah-migrate` and checked at
+hosted boot
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
 
 ## 8. Actor liveness, fencing, and split-brain-safe restart
 

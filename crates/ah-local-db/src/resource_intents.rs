@@ -1086,6 +1086,117 @@ impl ResourceIntentStore {
     }
 }
 
+/// Name of the hosted resource-ledger clearing function: a SECURITY DEFINER
+/// PL/pgSQL function in `public`, owned by the platform schema-owner role, with
+/// a pinned `search_path` and EXECUTE granted only to the request role.
+/// `ah-migrate` converges it and the real-hosted boot check in ah-rest-server
+/// refuses startup when its hardening drifts.
+///
+/// Organization deletion must clear the organization's `resource_branches`
+/// (and, by `ON DELETE CASCADE`, their `resource_intents`) before the tenant
+/// row: neither `owner_org_id` foreign key has an `ON DELETE` action. The
+/// request role holds no DELETE on `resource_branches`, because the cascade
+/// runs as the table owner, around the intents' own row security, and could
+/// remove a row the deleting organization cannot see. The function is the one
+/// path that clears a branch, and only after proving, with every intent
+/// visible to it, that the cascade removes nothing but the signed
+/// organization's own terminated intents (see
+/// [`hosted_org_resource_ledger_clear_body`]). Called with `p_clear = false`
+/// it only reports, so organization deletion can refuse to close billing while
+/// an intent is live (`Hosted-Tenant-Isolation.md`, design rule 9).
+pub const HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION: &str = "org_resource_ledger_clear";
+
+/// The clearing function's parameter list, as `pg_get_function_arguments`
+/// prints it.
+pub const HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENTS: &str = "p_clear boolean";
+
+/// The clearing function's argument types alone (its identity for ACL
+/// statements).
+pub const HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENT_TYPES: &str = "boolean";
+
+/// The clearing function's result type as `pg_get_function_result` prints it:
+/// the number of intents that block clearing, and the number of branches the
+/// call deleted (always 0 unless `p_clear` and nothing blocked).
+pub const HOSTED_ORG_RESOURCE_LEDGER_CLEAR_RESULT: &str = "TABLE(blocking bigint, cleared bigint)";
+
+/// The clearing function's pinned `search_path` (`pg_catalog` first, so no
+/// object in `public` can shadow a built-in operator or function in its body).
+pub const HOSTED_ORG_RESOURCE_LEDGER_CLEAR_SEARCH_PATH: &str = "pg_catalog, public";
+
+/// The SELECT-only policy on `resource_intents` through which the clearing
+/// function's owner (the platform schema-owner role) sees **every** intent
+/// attached to one of the signed organization's own branches, whoever owns
+/// the intent. The tenant policy shows it only the organization's own intents,
+/// and a foreign or NULL-owner intent on one of those branches is exactly what
+/// the cascade must not remove unseen. It never applies to the request role.
+pub const HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY: &str = "ah_owner_org_resource_ledger_clear";
+
+/// The `USING` expression of [`HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY`] for
+/// the platform security schema `security_schema` (an already-quoted
+/// identifier): the intent hangs off a branch of the signed organization.
+/// Without a signed organization it matches nothing. It is written the way
+/// PostgreSQL deparses it (no `AS` before the alias), so the boot check can
+/// compare it with the catalog after removing only whitespace, parentheses,
+/// quotes and the `public.` qualifier.
+pub fn hosted_org_resource_ledger_clear_policy_using(security_schema: &str) -> String {
+    format!(
+        "branch_id IN (SELECT branch.id FROM public.resource_branches branch \
+         WHERE branch.owner_org_id::text = {security_schema}.current_org_id())"
+    )
+}
+
+/// The clearing function's exact PL/pgSQL body, for the platform security
+/// schema `security_schema` (an already-quoted identifier).
+///
+/// 1. Without a signed organization it raises: clearing is never anonymous.
+/// 2. It locks the signed organization's branches `FOR UPDATE` first.
+///    Committing a new intent takes a `KEY SHARE` lock on its branch (the
+///    foreign-key check), which conflicts, so from here on no intent can be
+///    attached to a branch this call may delete.
+/// 3. It counts the **blocking** intents: every intent of the organization
+///    that is not `terminated` (on any branch), and every intent on one of the
+///    organization's branches that is not `terminated` or that another owner
+///    holds (another organization, or a NULL-owner local/deployment row). The
+///    owner sees the latter through
+///    [`HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY`]; the organization's own
+///    view could not.
+/// 4. Only with `p_clear` and nothing blocking does it delete the
+///    organization's branches. Their intents, all the organization's own and
+///    all terminated, go with them by cascade.
+pub fn hosted_org_resource_ledger_clear_body(security_schema: &str) -> String {
+    format!(
+        "
+DECLARE
+    v_org text := {security_schema}.current_org_id();
+    v_blocking bigint;
+    v_cleared bigint := 0;
+BEGIN
+    IF v_org IS NULL THEN
+        RAISE EXCEPTION 'org_resource_ledger_clear needs a signed organization context'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    PERFORM 1 FROM public.resource_branches AS branch
+     WHERE branch.owner_org_id::text = v_org
+       FOR UPDATE;
+    SELECT count(*) INTO v_blocking
+      FROM public.resource_intents AS intent
+     WHERE (intent.owner_org_id::text = v_org AND intent.state <> 'terminated')
+        OR (intent.branch_id IN (SELECT branch.id FROM public.resource_branches AS branch
+                                  WHERE branch.owner_org_id::text = v_org)
+            AND (intent.state <> 'terminated'
+                 OR intent.owner_org_id IS NULL
+                 OR intent.owner_org_id::text <> v_org));
+    IF p_clear AND v_blocking = 0 THEN
+        DELETE FROM public.resource_branches AS branch
+         WHERE branch.owner_org_id::text = v_org;
+        GET DIAGNOSTICS v_cleared = ROW_COUNT;
+    END IF;
+    RETURN QUERY SELECT v_blocking, v_cleared;
+END
+"
+    )
+}
+
 /// The resource-intent ledger as one organization's hosted request traffic
 /// sees it (Task-Resource-Management R1/R2 over the REST transport).
 ///

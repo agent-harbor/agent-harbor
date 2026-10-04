@@ -1049,7 +1049,7 @@ async fn validate_real_hosted_session_delivery_posture(
         TenantRelation::keyed_by_org_id("share_grants"),
         REAL_HOSTED_SHARE_GRANTS_REQUEST_PRIVILEGES,
         "",
-        Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
+        Some(SHARE_GRANTS_OWNER_ACCESS),
     )
     .await?;
     validate_real_hosted_share_grant_resolver(pool, names, delivery_worker_role).await?;
@@ -1058,7 +1058,14 @@ async fn validate_real_hosted_session_delivery_posture(
     // its nullable `owner_org_id`: a drift that widens the tenant policy to
     // NULL-owner rows, adds a worker (reaper) policy or grant, or widens the
     // request role's authority refuses startup rather than expose one org's
-    // resource obligations, or the deployment's, to another.
+    // resource obligations, or the deployment's, to another. The schema
+    // owner's SELECT-only policy (every intent on the signed org's own
+    // branches, for the ledger-clearing function) must be exactly that.
+    let quoted_ledger_security_schema =
+        ah_platform_api::hosted_boot::quote_ident(&names.sec_schema)
+            .map_err(|error| anyhow::anyhow!("quote the platform security schema: {error}"))?;
+    let ledger_policy_using =
+        ah_local_db::hosted_org_resource_ledger_clear_policy_using(&quoted_ledger_security_schema);
     validate_real_hosted_signed_request_tenant_relation(
         pool,
         names,
@@ -1070,7 +1077,12 @@ async fn validate_real_hosted_session_delivery_posture(
         },
         REAL_HOSTED_RESOURCE_INTENTS_REQUEST_PRIVILEGES,
         "",
-        None,
+        Some(OwnerAccess {
+            policy: Some(ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY),
+            policy_using: &ledger_policy_using,
+            table_privileges: "SELECT",
+            column_privileges: "",
+        }),
     )
     .await?;
 
@@ -1078,7 +1090,9 @@ async fn validate_real_hosted_session_delivery_posture(
     // nullable `owner_org_id` too. A request DELETE there would cascade into
     // another org's intents as the table owner, so a drift back to unforced
     // RLS, a widened policy, any worker authority, any request DELETE, or any
-    // UPDATE beyond `last_seen` (a rename or re-owning) refuses startup.
+    // UPDATE beyond `last_seen` (a rename or re-owning) refuses startup. Only
+    // the ledger-clearing function's owner deletes a branch, and it holds
+    // exactly SELECT, DELETE and UPDATE of `last_seen`.
     validate_real_hosted_signed_request_tenant_relation(
         pool,
         names,
@@ -1090,7 +1104,14 @@ async fn validate_real_hosted_session_delivery_posture(
         },
         REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_PRIVILEGES,
         "",
-        None,
+        Some(RESOURCE_BRANCHES_OWNER_ACCESS),
+    )
+    .await?;
+    validate_real_hosted_org_resource_ledger_clear(
+        pool,
+        names,
+        delivery_worker_role,
+        &quoted_ledger_security_schema,
     )
     .await?;
 
@@ -1363,13 +1384,20 @@ struct RequestDefinerSpec<'a> {
     result: &'a str,
     search_path: &'a str,
     body: &'a str,
+    /// `pg_language.lanname` of the body: `sql` for the read-only resolvers,
+    /// `plpgsql` for the resource-ledger clearing function.
+    language: &'a str,
+    /// `pg_proc.provolatile`: `s` (STABLE) for the read-only resolvers, `v`
+    /// (VOLATILE) for the resource-ledger clearing function.
+    volatility: &'a str,
 }
 
 /// Assert a product SECURITY DEFINER function carries exactly the hardening
 /// ah-migrate converges (`converge_request_definer`): the only routine of that
 /// name in `public`; SECURITY DEFINER; owned by the platform schema owner; the
-/// exact pinned `search_path`; a plain STABLE, non-leakproof SQL function with
-/// the exact arguments and result; the exact body; a direct ACL whose only
+/// exact pinned `search_path`; a plain non-leakproof function of the spec's
+/// language and volatility with the exact arguments and result; the exact
+/// body; a direct ACL whose only
 /// non-owner entry is the request role's non-grantable EXECUTE (so no PUBLIC);
 /// and effective EXECUTE for the request role but neither the platform worker,
 /// maintenance, nor any of `denied_roles`.
@@ -1395,8 +1423,8 @@ async fn validate_real_hosted_request_definer(
            COALESCE((SELECT bool_and(routine.proconfig IS NOT NULL \
                AND routine.proconfig = ARRAY[format('search_path=%s', $3::text)]) \
              FROM routine), false), \
-           COALESCE((SELECT bool_and(routine.prokind = 'f' AND routine.language_name = 'sql' \
-               AND routine.provolatile = 's' AND NOT routine.proleakproof \
+           COALESCE((SELECT bool_and(routine.prokind = 'f' AND routine.language_name = $8 \
+               AND routine.provolatile::text = $9 AND NOT routine.proleakproof \
                AND pg_get_function_arguments(routine.oid) = $4 \
                AND pg_get_function_result(routine.oid) = $5) \
              FROM routine), false), \
@@ -1423,6 +1451,8 @@ async fn validate_real_hosted_request_definer(
     .bind(spec.result)
     .bind(spec.body)
     .bind(&names.request)
+    .bind(spec.language)
+    .bind(spec.volatility)
     .fetch_one(pool)
     .await
     .with_context(|| format!("inspect SECURITY DEFINER posture for {function}"))?;
@@ -1926,6 +1956,8 @@ async fn validate_real_hosted_executor_gateway_control_plane(
             result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
             search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
             body: &ah_local_db::hosted_executor_gateway_presence_body(&quoted_security_schema),
+            language: "sql",
+            volatility: "s",
         },
         &[delivery_worker_role, gateway_role],
     )
@@ -1953,8 +1985,43 @@ async fn validate_real_hosted_share_grant_resolver(
             result: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT,
             search_path: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
             body: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY,
+            language: "sql",
+            volatility: "s",
         },
         &[delivery_worker_role],
+    )
+    .await
+}
+
+/// Assert the hosted resource-ledger clearing function
+/// [`ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION`] carries exactly
+/// the hardening ah-migrate converges (see
+/// [`validate_real_hosted_request_definer`]): a VOLATILE PL/pgSQL SECURITY
+/// DEFINER owned by the schema owner, with the exact body (signed org only,
+/// lock first, refuse while any intent is live or foreign), executable by the
+/// request role alone and not by either worker login nor the gateway.
+async fn validate_real_hosted_org_resource_ledger_clear(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    quoted_security_schema: &str,
+) -> Result<()> {
+    let gateway_role = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .context("derive hosted executor gateway role")?;
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "resource-ledger clearing function",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION,
+            arguments: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENTS,
+            result: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_RESULT,
+            search_path: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_SEARCH_PATH,
+            body: &ah_local_db::hosted_org_resource_ledger_clear_body(quoted_security_schema),
+            language: "plpgsql",
+            volatility: "v",
+        },
+        &[delivery_worker_role, &gateway_role],
     )
     .await
 }
@@ -1988,6 +2055,58 @@ impl<'a> TenantRelation<'a> {
     }
 }
 
+/// The authority the platform schema-owner role holds on a product tenant
+/// relation because it owns a SECURITY DEFINER function that reads or clears
+/// it (see [`validate_real_hosted_signed_request_tenant_relation`]).
+#[derive(Clone, Copy)]
+struct OwnerAccess<'a> {
+    /// The owner-only, SELECT-only policy the function reads through, if any.
+    policy: Option<&'a str>,
+    /// That policy's `USING` expression as ah-migrate writes it. It is
+    /// compared with the catalog's deparsed form after
+    /// [`normalize_owner_policy_expression`] on both sides.
+    policy_using: &'a str,
+    /// The owner's exact direct table privileges, sorted and comma-separated.
+    table_privileges: &'a str,
+    /// The owner's exact direct column privileges, as sorted comma-separated
+    /// `column:PRIVILEGE` entries.
+    column_privileges: &'a str,
+}
+
+/// Normalize a policy expression for comparison with its deparsed catalog
+/// form: drop whitespace, parentheses and double quotes (PostgreSQL adds and
+/// removes all three when it deparses), and the `public.` qualifier (it prints
+/// one only when `public` is not on the session's `search_path`). The SQL side
+/// of [`validate_real_hosted_signed_request_tenant_relation`] applies the same
+/// transformation to `pg_get_expr`.
+fn normalize_owner_policy_expression(expression: &str) -> String {
+    expression
+        .chars()
+        .filter(|character| !character.is_whitespace() && !matches!(character, '(' | ')' | '"'))
+        .collect::<String>()
+        .replace("public.", "")
+}
+
+/// The schema owner's posture on `share_grants`: SELECT through the permalink
+/// resolver's constant-`true` policy.
+const SHARE_GRANTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
+    policy: Some(ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_POLICY),
+    policy_using: "true",
+    table_privileges: "SELECT",
+    column_privileges: "",
+};
+
+/// The schema owner's posture on `resource_branches`, for the resource-ledger
+/// clearing function: SELECT and DELETE (it reaches only the signed
+/// organization's branches, through the tenant policy) and UPDATE of
+/// `last_seen` only, which its `SELECT … FOR UPDATE` lock needs.
+const RESOURCE_BRANCHES_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
+    policy: None,
+    policy_using: "",
+    table_privileges: "DELETE,SELECT",
+    column_privileges: "last_seen:UPDATE",
+};
+
 /// Assert one relation of [`REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`] carries
 /// exactly the posture ah-migrate converges: ENABLE+FORCE RLS; exactly the
 /// signed-org `ah_tenant_isolation` policy keyed by the relation's
@@ -1998,11 +2117,14 @@ impl<'a> TenantRelation<'a> {
 /// non-owner authority beyond exactly `request_sequence_privileges`, held
 /// directly and without grant option by the request role.
 ///
-/// With `owner_resolver_policy`, the relation additionally carries exactly one
-/// more policy of that name, SELECT-only (`USING (true)`, no WITH CHECK) and
-/// scoped to the platform schema-owner role that owns a SECURITY DEFINER
-/// resolver, and that role holds a non-grantable direct SELECT (unless it owns
-/// the relation). Without it, neither is allowed.
+/// With `owner`, the platform schema-owner role that owns a SECURITY DEFINER
+/// function reading or clearing the relation holds exactly
+/// [`OwnerAccess::table_privileges`] and [`OwnerAccess::column_privileges`]
+/// directly and without grant option (unless it owns the relation), and the
+/// relation carries exactly one more policy when [`OwnerAccess::policy`] names
+/// one: SELECT-only (no WITH CHECK), scoped to that role alone, with the
+/// expected `USING` expression. Without `owner`, the role holds nothing and no
+/// third policy is allowed.
 ///
 /// An empty `request_privileges` is the no-request-access mode used for
 /// [`REAL_HOSTED_UNSERVED_TENANT_TABLES`]: besides no table privilege, no
@@ -2022,7 +2144,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     relation: TenantRelation<'_>,
     request_privileges: &str,
     request_sequence_privileges: &str,
-    owner_resolver_policy: Option<&str>,
+    owner: Option<OwnerAccess<'_>>,
 ) -> Result<()> {
     let TenantRelation {
         table: tenant_table,
@@ -2061,7 +2183,9 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                AND policy.polname = $9 \
                AND policy.polcmd = 'r' AND policy.polpermissive \
                AND policy.polroles = ARRAY[($10::name)::regrole::oid] \
-               AND pg_get_expr(policy.polqual, policy.polrelid) = 'true' \
+               AND regexp_replace(regexp_replace( \
+                     pg_get_expr(policy.polqual, policy.polrelid), \
+                     '[[:space:]()\"]', '', 'g'), 'public[.]', '', 'g') = $14 \
                AND policy.polwithcheck IS NULL), \
            (SELECT COUNT(*) = CASE WHEN $8 THEN 3 ELSE 2 END FROM pg_catalog.pg_policy policy \
              WHERE policy.polrelid = relation.oid), \
@@ -2078,20 +2202,24 @@ async fn validate_real_hosted_signed_request_tenant_relation(
              AND NOT has_table_privilege($6, relation.oid, \
                'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), \
            (SELECT COUNT(*) = cardinality(string_to_array($7, ',')) + 1 \
-                 + CASE WHEN $8 AND relation.relowner <> ($10::name)::regrole::oid \
-                        THEN 1 ELSE 0 END \
               FROM aclexplode(COALESCE( \
                 relation.relacl, acldefault('r', relation.relowner))) privilege \
-              WHERE privilege.grantee <> relation.relowner) \
+              WHERE privilege.grantee <> relation.relowner \
+                AND privilege.grantee <> ($10::name)::regrole::oid) \
+             AND (relation.relowner = ($10::name)::regrole::oid \
+               OR COALESCE((SELECT string_agg(privilege.privilege_type, ',' \
+                                              ORDER BY privilege.privilege_type) \
+                   FROM aclexplode(COALESCE( \
+                     relation.relacl, acldefault('r', relation.relowner))) privilege \
+                   WHERE privilege.grantee = ($10::name)::regrole::oid), '') = $15) \
              AND NOT EXISTS (SELECT 1 \
                FROM aclexplode(COALESCE( \
                  relation.relacl, acldefault('r', relation.relowner))) privilege \
                WHERE privilege.grantee <> relation.relowner \
                  AND (privilege.is_grantable \
-                      OR NOT (privilege.grantee IN (($2::name)::regrole::oid, \
-                                                    ($5::name)::regrole::oid) \
-                              OR ($8 AND privilege.grantee = ($10::name)::regrole::oid \
-                                  AND privilege.privilege_type = 'SELECT')))), \
+                      OR privilege.grantee NOT IN (($2::name)::regrole::oid, \
+                                                   ($5::name)::regrole::oid, \
+                                                   ($10::name)::regrole::oid))), \
            NOT EXISTS (SELECT 1 \
              FROM pg_catalog.pg_depend dependency \
              JOIN pg_catalog.pg_class sequence ON sequence.oid = dependency.objid \
@@ -2111,7 +2239,7 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                    WHERE privilege.grantee <> sequence.relowner \
                      AND (privilege.is_grantable \
                           OR privilege.grantee <> ($2::name)::regrole::oid)))), \
-           ($7 <> '' AND $13 = '') OR ( \
+           ($7 <> '' AND $13 = '' AND $16 = '') OR ( \
              COALESCE((SELECT string_agg(attribute.attname::text || ':' \
                                            || privilege.privilege_type, ',' \
                                          ORDER BY attribute.attname::text || ':' \
@@ -2119,14 +2247,24 @@ async fn validate_real_hosted_signed_request_tenant_relation(
                FROM pg_catalog.pg_attribute attribute \
                CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
                WHERE attribute.attrelid = relation.oid \
-                 AND privilege.grantee <> relation.relowner), '') = $13 \
+                 AND privilege.grantee = ($2::name)::regrole::oid), '') = $13 \
+             AND (relation.relowner = ($10::name)::regrole::oid \
+               OR COALESCE((SELECT string_agg(attribute.attname::text || ':' \
+                                             || privilege.privilege_type, ',' \
+                                           ORDER BY attribute.attname::text || ':' \
+                                             || privilege.privilege_type) \
+                 FROM pg_catalog.pg_attribute attribute \
+                 CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+                 WHERE attribute.attrelid = relation.oid \
+                   AND privilege.grantee = ($10::name)::regrole::oid), '') = $16) \
              AND NOT EXISTS (SELECT 1 \
                FROM pg_catalog.pg_attribute attribute \
                CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
                WHERE attribute.attrelid = relation.oid \
                  AND privilege.grantee <> relation.relowner \
                  AND (privilege.is_grantable \
-                      OR privilege.grantee <> ($2::name)::regrole::oid))) \
+                      OR privilege.grantee NOT IN (($2::name)::regrole::oid, \
+                                                   ($10::name)::regrole::oid)))) \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
@@ -2140,12 +2278,17 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     .bind(&names.maintenance)
     .bind(&names.worker)
     .bind(request_privileges)
-    .bind(owner_resolver_policy.is_some())
-    .bind(owner_resolver_policy.unwrap_or(""))
+    .bind(owner.and_then(|owner| owner.policy).is_some())
+    .bind(owner.and_then(|owner| owner.policy).unwrap_or(""))
     .bind(&names.owner)
     .bind(request_sequence_privileges)
     .bind(tenant_column)
     .bind(request_column_privileges)
+    .bind(owner.map_or_else(String::new, |owner| {
+        normalize_owner_policy_expression(owner.policy_using)
+    }))
+    .bind(owner.map_or("", |owner| owner.table_privileges))
+    .bind(owner.map_or("", |owner| owner.column_privileges))
     .fetch_optional(pool)
     .await
     .with_context(|| format!("inspect {relation_kind} posture for {tenant_table}"))?;

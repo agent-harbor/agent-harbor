@@ -879,12 +879,20 @@ struct RequestDefiner<'a> {
     result: &'a str,
     /// The pinned `search_path`.
     search_path: &'a str,
-    /// The SQL body.
+    /// The body.
     body: &'a str,
+    /// The body's language: `sql` for the read-only resolvers, `plpgsql` for
+    /// a definer that must lock, count and then write in order.
+    language: &'a str,
+    /// `STABLE` for a resolver that only reads; `VOLATILE` for one that
+    /// writes.
+    volatility: &'a str,
 }
 
-/// Converge one [`RequestDefiner`] in `schema`: a STABLE, SECURITY DEFINER SQL
-/// function with a pinned `search_path`, owned by the NOLOGIN schema owner,
+/// Converge one [`RequestDefiner`] in `schema`: a SECURITY DEFINER function of
+/// the definer's language and volatility (a STABLE SQL resolver, or the
+/// VOLATILE PL/pgSQL resource-ledger clearing function) with a pinned
+/// `search_path`, owned by the NOLOGIN schema owner,
 /// EXECUTE revoked from PUBLIC and every other grantee and granted only to the
 /// request role. This mirrors the platform's `invitation_by_token` resolver.
 ///
@@ -935,6 +943,8 @@ async fn converge_request_definer(
         result,
         search_path,
         body,
+        language,
+        volatility,
     } = definer;
     let function = format!("{schema}.{name}");
     // `only_actable_owners` restricts the pass to routines whose owner's
@@ -981,7 +991,7 @@ async fn converge_request_definer(
     sqlx::raw_sql(&format!(
         "CREATE FUNCTION {function}({parameters}) \
          RETURNS {result} \
-         LANGUAGE sql STABLE SECURITY DEFINER \
+         LANGUAGE {language} {volatility} SECURITY DEFINER \
          SET search_path = {search_path} \
          AS $ah_definer_body${body}$ah_definer_body$; \
          REVOKE ALL ON FUNCTION {function}({argument_types}) FROM PUBLIC; \
@@ -1046,6 +1056,73 @@ async fn converge_share_grant_resolver(
             result: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_RESULT,
             search_path: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH,
             body: ah_local_db::HOSTED_SHARE_GRANT_RESOLVER_BODY,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
+    .await
+}
+
+/// Converge the hosted resource-ledger clearing function
+/// [`ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION`] and the owner
+/// authority it reads and deletes through.
+///
+/// The request role cannot delete a `resource_branches` row: the cascade into
+/// `resource_intents` runs as the table owner, around the intents' row
+/// security, and could remove another organization's or a NULL-owner intent
+/// that hangs off the branch. Organization deletion must still clear the
+/// organization's branches before its tenant row (neither `owner_org_id`
+/// foreign key has an `ON DELETE` action), so it goes through this
+/// SECURITY DEFINER function, whose owner (the NOLOGIN schema owner) gets:
+///
+/// * on `resource_branches`: SELECT and DELETE, plus UPDATE of `last_seen`
+///   only, which `SELECT … FOR UPDATE` needs to lock the branches against a
+///   concurrent intent. It reaches only the signed organization's rows,
+///   through the PUBLIC tenant policy;
+/// * on `resource_intents`: SELECT, and the SELECT-only
+///   [`ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY`], which shows it
+///   every intent attached to one of the signed organization's own branches,
+///   whoever owns it.
+///
+/// Both relations must already have converged in this transaction (their
+/// helper drops every policy and revokes the complete ACL), so this runs after
+/// them on every run. `schema`, `security_schema`, `owner`, `request`,
+/// `intents_table` and `branches_table` must already be quoted identifiers
+/// (the tables schema-qualified).
+async fn converge_org_resource_ledger_clear(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    security_schema: &str,
+    owner: &str,
+    request: &str,
+    intents_table: &str,
+    branches_table: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(&format!(
+        "CREATE POLICY {policy} ON {intents_table} FOR SELECT TO {owner} USING ({using}); \
+         GRANT SELECT ON TABLE {intents_table} TO {owner}; \
+         GRANT SELECT, DELETE ON TABLE {branches_table} TO {owner}; \
+         GRANT UPDATE (last_seen) ON TABLE {branches_table} TO {owner}",
+        policy = ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY,
+        using = ah_local_db::hosted_org_resource_ledger_clear_policy_using(security_schema),
+    ))
+    .execute(&mut *connection)
+    .await?;
+    let body = ah_local_db::hosted_org_resource_ledger_clear_body(security_schema);
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        request,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION,
+            parameters: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_RESULT,
+            search_path: ah_local_db::HOSTED_ORG_RESOURCE_LEDGER_CLEAR_SEARCH_PATH,
+            body: &body,
+            language: "plpgsql",
+            volatility: "VOLATILE",
         },
     )
     .await
@@ -1199,6 +1276,8 @@ async fn converge_executor_gateway_control_plane(
             result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
             search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
             body: &body,
+            language: "sql",
+            volatility: "STABLE",
         },
     )
     .await
@@ -1607,6 +1686,20 @@ async fn converge_session_delivery_policy(
                      GRANT SELECT ON TABLE {resource_branches_table} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
+                .await?;
+                // Organization deletion clears an organization's branches
+                // (their intents go by cascade) only through the SECURITY
+                // DEFINER clearing function, which proves the cascade removes
+                // nothing but the organization's own terminated intents.
+                converge_org_resource_ledger_clear(
+                    transaction.as_mut(),
+                    &schema,
+                    &security_schema,
+                    &owner,
+                    &request,
+                    &resource_intents_table,
+                    &resource_branches_table,
+                )
                 .await?;
 
                 // `workspaces` is read and moved between teams only by the

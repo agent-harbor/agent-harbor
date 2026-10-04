@@ -444,6 +444,81 @@ impl<'a> LeaseStore<'a> {
         Ok(())
     }
 
+    /// Record that **no substrate resource exists, or may ever be created,**
+    /// under `params.lease_id`, by inserting a terminal lease row for it:
+    /// `state = terminated`, `desired = terminated`, no substrate identity.
+    /// Returns `true` when this call inserted the row, `false` when a lease
+    /// with that id already exists (in any organization). Nothing is written
+    /// in the `false` case.
+    ///
+    /// This is the repair for an executor record whose provisioning never
+    /// reached its lease intent (I1): the caller may conclude "no host was
+    /// ever created" from a `true` result only, because
+    ///
+    /// - `lease_id` is the relation's primary key, and a uniqueness check sees
+    ///   every row whatever row-level security hides from the caller, so a
+    ///   successful insert proves that no lease of **any** organization holds
+    ///   the id. (Absence from the caller's own view proves nothing:
+    ///   `specs/Hosted-Tenant-Isolation.md`, design rule 9.)
+    /// - a substrate create runs only after a committed [`Self::intend`] for
+    ///   the same id, and no serving principal can delete a lease, so a lease
+    ///   id no row holds has never had a create issued for it;
+    /// - the inserted row fences out a create still in flight: its later
+    ///   `intend` is an idempotent no-op on this row, and the provisioner
+    ///   must refuse to create on a lease that is not
+    ///   `creating`/`desired=running` (the platform orchestrator does).
+    ///
+    /// On an organization-scoped store the row must name the store's
+    /// organization, exactly as for [`Self::intend`].
+    pub async fn withdraw_unprovisioned(&self, params: &IntendParams) -> LeaseResult<bool> {
+        if self.org_id().is_some_and(|org_id| params.org_id != org_id) {
+            return Err(LeaseError::TenantContext(format!(
+                "withdrawal of lease {:?} names another organization than the store's",
+                params.lease_id
+            )));
+        }
+        let mut tx = self.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        // `ON CONFLICT DO NOTHING` (rather than a plain INSERT) keeps a lost
+        // race from aborting the caller's transaction on PostgreSQL; the
+        // affected-row count is what distinguishes the two outcomes.
+        let sql = portable_conn(
+            &mut tx,
+            r#"
+            INSERT INTO instance_leases
+                (lease_id, org_id, session_id, session_group_id,
+                 orchestrator, lease_kind, state, desired,
+                 region, team_id, shard_id, attributes,
+                 created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'terminated', 'terminated', ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(lease_id) DO NOTHING
+            "#,
+        );
+        let inserted = sqlx::query(&sql)
+            .bind(&params.lease_id)
+            .bind(&params.org_id)
+            .bind(&params.session_id)
+            .bind(&params.session_group_id)
+            .bind(&params.orchestrator)
+            .bind(params.lease_kind.as_str())
+            .bind(&params.region)
+            .bind(&params.team_id)
+            .bind(&params.shard_id)
+            .bind(&params.attributes)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if inserted != 1 {
+            // A lease already holds the id; dropping the transaction rolls
+            // back (there is nothing to roll back, but nothing is committed).
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Record the substrate identity once the create returns it. Idempotent:
     /// safe to call repeatedly with the same values. Only fills the identity
     /// columns; it does not advance `state` (that is `mark_running`'s job).
@@ -1318,6 +1393,68 @@ mod tests {
             )
         );
         assert!(org_a.list_active().await.unwrap().is_empty());
+    }
+
+    /// `withdraw_unprovisioned` claims a lease id only when no lease of any
+    /// organization holds it, and the terminal row it writes survives a late
+    /// `intend` for the same id (the intent is an idempotent no-op on it), so
+    /// a provisioner that checks the lease after its intent sees it withdrawn.
+    #[tokio::test]
+    async fn withdraw_unprovisioned_claims_only_an_unheld_lease_id() {
+        let db = fresh_db().await;
+        let context = UnprovenSqliteContext;
+        let org_a = LeaseStore::for_org(db.pool(), &context, "org-a");
+        let org_b = LeaseStore::for_org(db.pool(), &context, "org-b");
+        let unscoped = LeaseStore::new(db.pool());
+
+        // An id no lease holds is claimed, as a terminal row of the store's org.
+        assert!(org_a.withdraw_unprovisioned(&host_params("lease-free", "org-a")).await.unwrap());
+        let lease = unscoped.get("lease-free").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                lease.org_id.as_str(),
+                lease.state,
+                lease.desired,
+                lease.vm_id
+            ),
+            (
+                "org-a",
+                LeaseState::Terminated,
+                DesiredState::Terminated,
+                None
+            )
+        );
+        assert!(org_a.list_active().await.unwrap().is_empty());
+
+        // A second claim, by the same or another org, finds the id held.
+        assert!(!org_a.withdraw_unprovisioned(&host_params("lease-free", "org-a")).await.unwrap());
+        assert!(!org_b.withdraw_unprovisioned(&host_params("lease-free", "org-b")).await.unwrap());
+
+        // A late intent for the withdrawn id leaves the terminal row in place.
+        org_a.intend(&host_params("lease-free", "org-a")).await.unwrap();
+        let lease = unscoped.get("lease-free").await.unwrap().unwrap();
+        assert_eq!(
+            (lease.state, lease.desired),
+            (LeaseState::Terminated, DesiredState::Terminated)
+        );
+
+        // An id another organization holds (hidden from this store) is never
+        // claimed, and that lease is left untouched.
+        org_b.intend(&host_params("lease-b", "org-b")).await.unwrap();
+        assert!(!org_a.withdraw_unprovisioned(&host_params("lease-b", "org-a")).await.unwrap());
+        let lease = unscoped.get("lease-b").await.unwrap().unwrap();
+        assert_eq!(
+            (lease.org_id.as_str(), lease.state, lease.desired),
+            ("org-b", LeaseState::Creating, DesiredState::Running)
+        );
+
+        // A withdrawal naming another organization is refused outright.
+        let forged = org_a.withdraw_unprovisioned(&host_params("lease-x", "org-b")).await;
+        assert!(
+            matches!(forged, Err(LeaseError::TenantContext(_))),
+            "a withdrawal naming another org must be refused, got {forged:?}"
+        );
+        assert_eq!(unscoped.count("lease-x").await.unwrap(), 0);
     }
 
     /// I2: the shared tag-stamping helper produces the lease_id +

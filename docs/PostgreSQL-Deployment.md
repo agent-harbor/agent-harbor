@@ -73,7 +73,13 @@ the request role, the worker URL as the product-owned
 non-owner JIT login. The delivery login inherits the audited `ah_worker` role
 so existing platform schedulers remain compatible, while the platform role is
 not granted membership in the delivery role and therefore gains no authority
-over the product journal. Migration creates the LOGIN role with every privileged
+over the product journal. The platform's hosted cell opens the same worker URL
+a second time, with `SET ROLE ah_worker` on every connection, for the
+organization-deletion sweeper: it reads the open deletion jobs of every
+organization there (and nothing else, through a SELECT-only policy), then
+drives each job on the request login signed for that job's organization. The
+boot refuses a worker URL that is the request or maintenance login, or that
+cannot become `ah_worker`. Migration creates the LOGIN role with every privileged
 bit disabled, rejects an existing role with any elevated bit, and converges its
 LOGIN/INHERIT attributes and exact operational membership without requiring the
 constrained migration principal to administer superuser-only role attributes.

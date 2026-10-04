@@ -3828,16 +3828,23 @@ async fn migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables() 
 /// and request SELECT, INSERT and UPDATE (the hosted branch ledger commits,
 /// records and terminates intents; nothing hosted deletes one). The text id
 /// has no sequence, and no worker principal holds anything: no hosted
-/// reconciler or reaper consumes the table.
+/// reconciler or reaper consumes the table. The schema owner holds SELECT and
+/// its SELECT-only `ah_owner_org_resource_ledger_clear` policy, for the
+/// resource-ledger clearing function.
 fn expected_resource_intents_posture(names: &PgNames) -> String {
     let mut acl = vec![
         format!("{}:SELECT", names.maintenance),
         format!("{}:INSERT", names.request),
         format!("{}:SELECT", names.request),
         format!("{}:UPDATE", names.request),
+        format!("{}:SELECT", names.owner),
     ];
     acl.sort();
-    let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
+    let policies = [
+        "ah_maintenance_read",
+        "ah_owner_org_resource_ledger_clear",
+        "ah_tenant_isolation",
+    ];
     format!(
         "resource_intents: enabled=true forced=true policies={policies:?} \
          tenant_policy_exact=true acl={acl:?} request=[\"SELECT\", \"INSERT\", \"UPDATE\"] \
@@ -3868,8 +3875,20 @@ async fn owner_keyed_policies(pool: &PgPool, table: &str) -> Vec<String> {
     .unwrap_or_else(|error| panic!("inspect {table} policies: {error}"))
 }
 
+/// The two owner-keyed policies of `resource_intents` plus the schema owner's
+/// SELECT-only policy for the resource-ledger clearing function: every intent
+/// on one of the signed organization's own branches, whoever owns it.
 fn expected_resource_intents_policies(names: &PgNames) -> Vec<String> {
-    expected_owner_keyed_policies(names)
+    let mut policies = expected_owner_keyed_policies(names);
+    policies.push(format!(
+        "ah_owner_org_resource_ledger_clear|r|{owner}|(branch_id IN ( SELECT branch.id\n   \
+         FROM resource_branches branch\n  WHERE ((branch.owner_org_id)::text = \
+         {sec}.current_org_id())))|<null>",
+        owner = names.owner,
+        sec = names.sec_schema,
+    ));
+    policies.sort();
+    policies
 }
 
 /// The two policies of a relation converged on the nullable `owner_org_id`
@@ -3960,12 +3979,16 @@ async fn relation_column_acl(pool: &PgPool, relation: &str) -> Vec<String> {
 /// at table level plus UPDATE of `last_seen` only (the hosted ledger creates a
 /// branch, refreshes it, and row-locks it with a no-op `last_seen` update; it
 /// never renames, re-owns or deletes one). The text id has no sequence and no
-/// worker principal holds anything.
+/// worker principal holds anything. The schema owner holds SELECT, DELETE and
+/// UPDATE of `last_seen` only, for the resource-ledger clearing function
+/// (organization deletion's one path that deletes a branch).
 fn expected_resource_branches_posture(names: &PgNames) -> (String, Vec<String>) {
     let mut acl = vec![
         format!("{}:SELECT", names.maintenance),
         format!("{}:INSERT", names.request),
         format!("{}:SELECT", names.request),
+        format!("{}:DELETE", names.owner),
+        format!("{}:SELECT", names.owner),
     ];
     acl.sort();
     let policies = ["ah_maintenance_read", "ah_tenant_isolation"];
@@ -3975,7 +3998,14 @@ fn expected_resource_branches_posture(names: &PgNames) -> (String, Vec<String>) 
              tenant_policy_exact=true acl={acl:?} request=[\"SELECT\", \"INSERT\"] \
              column_access=true sequences=[]"
         ),
-        vec![format!("{}:last_seen:UPDATE", names.request)],
+        {
+            let mut columns = vec![
+                format!("{}:last_seen:UPDATE", names.request),
+                format!("{}:last_seen:UPDATE", names.owner),
+            ];
+            columns.sort();
+            columns
+        },
     )
 }
 
@@ -4709,7 +4739,7 @@ async fn migrator_forces_tenant_isolation_on_resource_branches() {
         intents_repaired,
         (
             expected_resource_intents_posture(&names),
-            expected_owner_keyed_policies(&names)
+            expected_resource_intents_policies(&names)
         ),
         "the ownership backfill must leave resource_intents at its exact converged posture"
     );
@@ -8467,10 +8497,6 @@ async fn instance_leases_forced_rls_through_the_request_login() {
 /// Kept sorted by table name; each reason is the one-line blocker.
 const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
     (
-        "org_deletion_jobs",
-        "platform org-deletion saga, deliberately unregistered; cross-org sweeper",
-    ),
-    (
         "vault_devices",
         "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
     ),
@@ -8839,4 +8865,421 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
         violations.len(),
         violations.join("\n")
     );
+}
+
+/// The exact converged posture of the resource-ledger clearing function:
+/// `single|definer|owner|language|volatility|search_path|args|result|acl`.
+async fn org_resource_ledger_clear_posture(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::text || '|' || \
+                COALESCE(bool_and(routine.prosecdef)::text, '') || '|' || \
+                COALESCE(string_agg(pg_get_userbyid(routine.proowner)::text, ','), '') || '|' || \
+                COALESCE(string_agg(language.lanname::text, ','), '') || '|' || \
+                COALESCE(string_agg(routine.provolatile::text, ','), '') || '|' || \
+                COALESCE(string_agg(array_to_string(routine.proconfig, ';'), ','), '') || '|' || \
+                COALESCE(string_agg(pg_get_function_arguments(routine.oid), ','), '') || '|' || \
+                COALESCE(string_agg(pg_get_function_result(routine.oid), ','), '') || '|' || \
+                COALESCE(string_agg((SELECT string_agg( \
+                    CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                         ELSE pg_get_userbyid(privilege.grantee)::text END \
+                    || ':' || privilege.privilege_type, ',') \
+                  FROM aclexplode(COALESCE(routine.proacl, \
+                    acldefault('f', routine.proowner))) privilege \
+                  WHERE privilege.grantee <> routine.proowner), ','), '') \
+         FROM pg_catalog.pg_proc routine \
+         JOIN pg_catalog.pg_language language ON language.oid = routine.prolang \
+         WHERE routine.pronamespace = 'public'::regnamespace \
+           AND routine.proname = 'org_resource_ledger_clear'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("inspect the resource-ledger clearing function")
+}
+
+fn expected_org_resource_ledger_clear_posture(names: &PgNames) -> String {
+    format!(
+        "1|true|{owner}|plpgsql|v|search_path=pg_catalog, public|p_clear boolean|\
+         TABLE(blocking bigint, cleared bigint)|{request}:EXECUTE",
+        owner = names.owner,
+        request = names.request,
+    )
+}
+
+/// `id:state:owner` of every resource intent, and `id:owner` of every resource
+/// branch, read as the superuser.
+async fn resource_ledger_rows(admin: &PgPool) -> (Vec<String>, Vec<String>) {
+    let branches: Vec<String> = sqlx::query_scalar(
+        "SELECT id || ':' || COALESCE(owner_org_id::text, 'NULL') FROM resource_branches \
+         ORDER BY 1",
+    )
+    .fetch_all(admin)
+    .await
+    .expect("read resource branches");
+    let intents: Vec<String> = sqlx::query_scalar(
+        "SELECT id || ':' || state || ':' || COALESCE(owner_org_id::text, 'NULL') \
+         FROM resource_intents ORDER BY 1",
+    )
+    .fetch_all(admin)
+    .await
+    .expect("read resource intents");
+    (branches, intents)
+}
+
+/// Hosted-Tenant-Isolation M4: **organization deletion clears the
+/// organization's resource ledger before its tenant row, or fails closed.**
+///
+/// `resource_branches.owner_org_id` and `resource_intents.owner_org_id` have
+/// no `ON DELETE` action, and the request login holds no DELETE on
+/// `resource_branches` (the cascade into intents runs as the table owner,
+/// around their row security). In the production catalog, through the real
+/// request login, the platform saga:
+///
+/// - refuses to leave executor termination (billing stays open, the org
+///   active) while one of the org's intents is live, and while another
+///   principal's intent hangs off one of the org's branches, a row the org's
+///   own view cannot see;
+/// - once nothing blocks, clears exactly the org's branches (and their
+///   intents by cascade) before the soft delete, leaving another org's and a
+///   NULL-owner (local) ledger untouched;
+/// - stays at `purging` when an intent went live after the executor step, and
+///   completes once it is terminated.
+///
+/// The clearing function is converged exactly (a VOLATILE PL/pgSQL SECURITY
+/// DEFINER owned by the schema owner, EXECUTE for the request role only) and
+/// re-converged after drift; it refuses an unsigned call, and a signed call
+/// reaches only its own organization's branches.
+#[tokio::test]
+async fn org_deletion_clears_the_resource_ledger_or_fails_closed() {
+    use ah_platform_api::org_deletion::{self, DeletionState, SagaDriver, SagaProgress};
+
+    let mut log = TestLog::new("org_deletion_clears_the_resource_ledger_or_fails_closed");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_ledger_clear_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let drift_role = format!("ahmigrate_ledger_clear_drift_{}", uniq());
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+    run_migration(migration())
+        .await
+        .expect("full-current migration converges the resource-ledger clearing function");
+    assert_no_migrator_sessions(&url).await;
+    let admin = admin_pool(&url).await;
+
+    // ---- exact posture, and repair of drift ----
+    let converged = org_resource_ledger_clear_posture(&admin).await;
+    assert_eq!(
+        converged,
+        expected_org_resource_ledger_clear_posture(&names)
+    );
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {drift_role} NOLOGIN; \
+         GRANT EXECUTE ON FUNCTION public.org_resource_ledger_clear(boolean) TO PUBLIC; \
+         GRANT EXECUTE ON FUNCTION public.org_resource_ledger_clear(boolean) TO {drift_role}; \
+         ALTER FUNCTION public.org_resource_ledger_clear(boolean) RESET search_path; \
+         DROP POLICY ah_owner_org_resource_ledger_clear ON resource_intents; \
+         CREATE POLICY ah_owner_org_resource_ledger_clear ON resource_intents \
+           FOR SELECT TO {owner} USING (true); \
+         REVOKE DELETE ON resource_branches FROM {owner}; \
+         CREATE FUNCTION public.org_resource_ledger_clear(p_clear integer) \
+           RETURNS integer LANGUAGE sql AS 'SELECT 0'",
+        owner = names.owner,
+    ))
+    .execute(&admin)
+    .await
+    .expect("seed resource-ledger clearing drift");
+    let drifted = org_resource_ledger_clear_posture(&admin).await;
+    run_migration(migration())
+        .await
+        .expect("re-run the migration over the drifted clearing function");
+    assert_no_migrator_sessions(&url).await;
+    let repaired = org_resource_ledger_clear_posture(&admin).await;
+    let intents_policies = owner_keyed_policies(&admin, "resource_intents").await;
+    log.record(format!(
+        "converged={converged}\ndrifted={drifted}\nrepaired={repaired}\n\
+         intents_policies={intents_policies:#?}"
+    ));
+    assert_ne!(drifted, converged, "the drift was seeded");
+    assert_eq!(
+        repaired, converged,
+        "convergence repairs the function exactly"
+    );
+    assert_eq!(intents_policies, expected_resource_intents_policies(&names));
+    assert_eq!(
+        resource_branches_posture(&admin, &names).await,
+        (
+            expected_resource_branches_posture(&names),
+            expected_owner_keyed_policies(&names)
+        ),
+        "convergence restores the owner's DELETE on resource_branches"
+    );
+
+    // ---- seed three organizations' ledgers and a local one ----
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let org_c = uuid::Uuid::new_v4().to_string();
+    let suffix = uniq();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug, status) VALUES \
+           ('{org_a}', 'ledger-a', 'ledger-a-{suffix}', 'active'), \
+           ('{org_b}', 'ledger-b', 'ledger-b-{suffix}', 'active'), \
+           ('{org_c}', 'ledger-c', 'ledger-c-{suffix}', 'active'); \
+         INSERT INTO resource_branches (id, created_at, last_seen, owner_org_id) VALUES \
+           ('branch-a-done', 't', 't', '{org_a}'), ('branch-a-live', 't', 't', '{org_a}'), \
+           ('branch-a-shared', 't', 't', '{org_a}'), ('branch-b', 't', 't', '{org_b}'), \
+           ('branch-c', 't', 't', '{org_c}'), ('branch-local', 't', 't', NULL); \
+         INSERT INTO resource_intents (id, branch_id, provider, resource_kind, planned_name, \
+             idempotency_token, state, created_at, last_seen, owner_org_id) VALUES \
+           ('intent-a-done', 'branch-a-done', 'zfs', 'clone', 'p1', 't1', 'terminated', \
+            't', 't', '{org_a}'), \
+           ('intent-a-live', 'branch-a-live', 'zfs', 'clone', 'p2', 't2', 'running', \
+            't', 't', '{org_a}'), \
+           ('intent-b-on-a', 'branch-a-shared', 'zfs', 'clone', 'p3', 't3', 'terminated', \
+            't', 't', '{org_b}'), \
+           ('intent-b', 'branch-b', 'zfs', 'clone', 'p4', 't4', 'running', 't', 't', '{org_b}'), \
+           ('intent-c', 'branch-c', 'zfs', 'clone', 'p5', 't5', 'terminated', \
+            't', 't', '{org_c}'), \
+           ('intent-local', 'branch-local', 'zfs', 'clone', 'p6', 't6', 'running', \
+            't', 't', NULL), \
+           ('intent-null-on-a', 'branch-a-done', 'zfs', 'clone', 'p7', 't7', 'terminated', \
+            't', 't', NULL)"
+    ))
+    .execute(&admin)
+    .await
+    .expect("seed the resource ledgers");
+
+    // The saga runs on the real request login, exactly as hosted serving does.
+    let request = request_login_pool(&admin, &url, &names).await;
+    let mut login_url = url::Url::parse(&url).expect("valid database URL");
+    login_url.set_username(&names.request).expect("set request login user");
+    login_url
+        .set_password(Some(REQUEST_LOGIN_PASSWORD))
+        .expect("set request login password");
+    let request_store =
+        ah_local_db::Database::connect_existing_postgres(login_url.as_str(), &Default::default())
+            .await
+            .expect("connect the request login as the saga's pool");
+    let pool = request_store.pool();
+    let signer = ah_platform_api::test_support::org_context_signer_for_names(&names);
+    let orchestrator = ah_platform_api::executor_orchestrator::Orchestrator::default();
+    let run = |org: String, job: String| {
+        let signer = signer.clone();
+        let orchestrator = orchestrator.clone();
+        async move {
+            org_deletion::run(
+                pool,
+                &signer,
+                &orchestrator,
+                &org,
+                &job,
+                SagaDriver::Request,
+            )
+            .await
+            .expect("the saga runs")
+        }
+    };
+    let enqueue = |org: String| {
+        let signer = signer.clone();
+        async move {
+            org_deletion::enqueue(pool, &signer, &org, "ledger", "ledger-requester")
+                .await
+                .expect("enqueue the deletion")
+                .job_id()
+                .to_string()
+        }
+    };
+    let org_status = |org: String| {
+        let admin = admin.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM orgs WHERE id = $1::uuid")
+                .bind(org)
+                .fetch_one(&admin)
+                .await
+                .expect("read org status")
+        }
+    };
+
+    // ---- the request login itself cannot clear or reach another org ----
+    let mut unsigned = request.begin().await.expect("begin unsigned probe");
+    let refused = probe_outcome(
+        sqlx::query_scalar::<_, i64>("SELECT cleared FROM org_resource_ledger_clear(true)")
+            .fetch_one(&mut *unsigned)
+            .await,
+    );
+    unsigned.rollback().await.expect("rollback unsigned probe");
+    let mut signed_a = signed_login_transaction(&request, &admin, &names, &org_a).await;
+    let direct_delete = probe_outcome(
+        sqlx::query("DELETE FROM resource_branches WHERE id = 'branch-a-done'")
+            .execute(&mut *signed_a)
+            .await
+            .map(|done| done.rows_affected()),
+    );
+    signed_a.rollback().await.expect("rollback direct delete probe");
+    let mut signed_b = signed_login_transaction(&request, &admin, &names, &org_b).await;
+    let b_clear: (i64, i64) =
+        sqlx::query_as("SELECT blocking, cleared FROM org_resource_ledger_clear(true)")
+            .fetch_one(&mut *signed_b)
+            .await
+            .expect("org B clears its own ledger");
+    signed_b.rollback().await.expect("rollback org B probe");
+    log.record(format!(
+        "unsigned={refused} direct_delete={direct_delete} b_clear={b_clear:?}"
+    ));
+    assert!(
+        refused.contains("signed organization context"),
+        "an unsigned call is refused: {refused}"
+    );
+    assert_eq!(direct_delete, "permission-denied");
+    assert_eq!(
+        b_clear,
+        (1, 0),
+        "org B's own live intent blocks it, and it never counts org A's branches"
+    );
+
+    // ---- org A: blocked by a live intent, then by a foreign one ----
+    let job_a = enqueue(org_a.clone()).await;
+    assert_eq!(
+        run(org_a.clone(), job_a.clone()).await,
+        SagaProgress::Blocked(DeletionState::TerminatingExecutors)
+    );
+    let status = org_deletion::read_status(pool, &signer, &org_a, &job_a)
+        .await
+        .expect("read org A's job");
+    assert_eq!(status.failures.len(), 1, "{:?}", status.failures);
+    assert!(
+        status.failures[0].message.contains("resource ledger"),
+        "{:?}",
+        status.failures
+    );
+    assert_eq!(
+        org_status(org_a.clone()).await,
+        "active",
+        "billing stays open"
+    );
+
+    sqlx::query("UPDATE resource_intents SET state = 'terminated' WHERE id = 'intent-a-live'")
+        .execute(&admin)
+        .await
+        .expect("the org terminates its live intent");
+    assert_eq!(
+        run(org_a.clone(), job_a.clone()).await,
+        SagaProgress::Blocked(DeletionState::TerminatingExecutors),
+        "org B's intent on org A's branch still blocks: the cascade must not take it"
+    );
+    assert_eq!(
+        resource_ledger_rows(&admin).await.0.len(),
+        6,
+        "nothing was cleared while blocked"
+    );
+
+    sqlx::query("UPDATE resource_intents SET branch_id = 'branch-b' WHERE id = 'intent-b-on-a'")
+        .execute(&admin)
+        .await
+        .expect("move org B's intent to org B's own branch");
+    assert_eq!(
+        run(org_a.clone(), job_a.clone()).await,
+        SagaProgress::Blocked(DeletionState::TerminatingExecutors),
+        "a NULL-owner (local) intent on org A's branch, terminated or not, still blocks"
+    );
+    assert_eq!(
+        resource_ledger_rows(&admin).await.0.len(),
+        6,
+        "nothing was cleared while the NULL-owner intent blocked"
+    );
+
+    sqlx::query(
+        "UPDATE resource_intents SET branch_id = 'branch-local' WHERE id = 'intent-null-on-a'",
+    )
+    .execute(&admin)
+    .await
+    .expect("move the NULL-owner intent to the local branch");
+    assert_eq!(
+        run(org_a.clone(), job_a.clone()).await,
+        SagaProgress::Completed
+    );
+    assert_eq!(org_status(org_a.clone()).await, "deleted");
+    let (branches, intents) = resource_ledger_rows(&admin).await;
+    log.record(format!(
+        "after org A: branches={branches:?} intents={intents:?}"
+    ));
+    assert_eq!(
+        branches,
+        vec![
+            format!("branch-b:{org_b}"),
+            format!("branch-c:{org_c}"),
+            "branch-local:NULL".to_string(),
+        ],
+        "exactly org A's branches are cleared"
+    );
+    assert_eq!(
+        intents,
+        vec![
+            format!("intent-b-on-a:terminated:{org_b}"),
+            format!("intent-b:running:{org_b}"),
+            format!("intent-c:terminated:{org_c}"),
+            "intent-local:running:NULL".to_string(),
+            "intent-null-on-a:terminated:NULL".to_string(),
+        ],
+        "exactly org A's intents went with them"
+    );
+
+    // ---- org C: an intent that went live after the executor step blocks the
+    //      purge, which stays at `purging` until it is terminated ----
+    let job_c = enqueue(org_c.clone()).await;
+    sqlx::query("UPDATE org_deletion_jobs SET state = 'purging', cutover_at = NOW() WHERE id = $1")
+        .bind(&job_c)
+        .execute(&admin)
+        .await
+        .expect("stage org C's job past the cutover");
+    sqlx::query("UPDATE resource_intents SET state = 'running' WHERE id = 'intent-c'")
+        .execute(&admin)
+        .await
+        .expect("an intent of org C goes live");
+    assert_eq!(
+        run(org_c.clone(), job_c.clone()).await,
+        SagaProgress::Blocked(DeletionState::Purging)
+    );
+    let status = org_deletion::read_status(pool, &signer, &org_c, &job_c)
+        .await
+        .expect("read org C's job");
+    assert_eq!(status.state, "purging");
+    assert!(
+        status
+            .failures
+            .iter()
+            .any(|failure| failure.step == "purging" && failure.message.contains("resource ledger")),
+        "{:?}",
+        status.failures
+    );
+    assert_ne!(org_status(org_c.clone()).await, "deleted");
+    sqlx::query("UPDATE resource_intents SET state = 'terminated' WHERE id = 'intent-c'")
+        .execute(&admin)
+        .await
+        .expect("org C's intent is terminated");
+    assert_eq!(
+        run(org_c.clone(), job_c.clone()).await,
+        SagaProgress::Completed
+    );
+    assert_eq!(org_status(org_c.clone()).await, "deleted");
+    let (branches, _) = resource_ledger_rows(&admin).await;
+    assert_eq!(
+        branches,
+        vec![format!("branch-b:{org_b}"), "branch-local:NULL".to_string()]
+    );
+
+    request_store.pool().close().await;
+    request.close().await;
+    admin.close().await;
+    fixture.release().await;
 }

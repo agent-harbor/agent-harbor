@@ -160,8 +160,13 @@ pub use quarantine::{ObservedUnknown, QuarantineRecord, QuarantineStore};
 /// [`TenantResourceIntentStore`] is one organization's signed, owner-stamped
 /// view of the same ledger for hosted request paths.
 pub use resource_intents::{
-    BranchRecord, PERSISTENT_RESOURCE_KIND_PREFIX, ResourceIntent, ResourceIntentPlan,
-    ResourceIntentState, ResourceIntentStore, ResourceProvider, TenantResourceIntentStore,
+    BranchRecord, HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENT_TYPES,
+    HOSTED_ORG_RESOURCE_LEDGER_CLEAR_ARGUMENTS, HOSTED_ORG_RESOURCE_LEDGER_CLEAR_FUNCTION,
+    HOSTED_ORG_RESOURCE_LEDGER_CLEAR_POLICY, HOSTED_ORG_RESOURCE_LEDGER_CLEAR_RESULT,
+    HOSTED_ORG_RESOURCE_LEDGER_CLEAR_SEARCH_PATH, PERSISTENT_RESOURCE_KIND_PREFIX, ResourceIntent,
+    ResourceIntentPlan, ResourceIntentState, ResourceIntentStore, ResourceProvider,
+    TenantResourceIntentStore, hosted_org_resource_ledger_clear_body,
+    hosted_org_resource_ledger_clear_policy_using,
 };
 
 /// Where a persistent branch's working copy lives: the durable locator

@@ -1239,6 +1239,9 @@ async fn hosted_server_refuses_drifted_resource_intents_relation() {
 
     let request = &names.request;
     let worker = &names.worker;
+    let owner = &names.owner;
+    let owner_ledger_policy =
+        ah_local_db::hosted_org_resource_ledger_clear_policy_using(&names.sec_schema);
     let owner_predicate = format!("owner_org_id::text = {}.current_org_id()", names.sec_schema);
     let exact_policy = format!(
         "DROP POLICY ah_tenant_isolation ON public.resource_intents; \
@@ -1282,6 +1285,28 @@ async fn hosted_server_refuses_drifted_resource_intents_relation() {
                    USING (owner_org_id IS NULL) WITH CHECK (owner_org_id IS NULL)"
             ),
             "DROP POLICY ah_null_owner_reaper ON public.resource_intents".to_string(),
+        ),
+        // The resource-ledger clearing function's owner policy: widened to
+        // every intent, dropped, and the owner given a write grant.
+        (
+            "ALTER POLICY ah_owner_org_resource_ledger_clear ON public.resource_intents \
+               USING (true)"
+                .to_string(),
+            format!(
+                "ALTER POLICY ah_owner_org_resource_ledger_clear ON public.resource_intents \
+                   USING ({owner_ledger_policy})"
+            ),
+        ),
+        (
+            "DROP POLICY ah_owner_org_resource_ledger_clear ON public.resource_intents".to_string(),
+            format!(
+                "CREATE POLICY ah_owner_org_resource_ledger_clear ON public.resource_intents \
+                   FOR SELECT TO {owner} USING ({owner_ledger_policy})"
+            ),
+        ),
+        (
+            format!("GRANT UPDATE ON TABLE public.resource_intents TO {owner}"),
+            format!("REVOKE UPDATE ON TABLE public.resource_intents FROM {owner}"),
         ),
     ];
     let mut refusals = Vec::new();
@@ -1366,6 +1391,7 @@ async fn hosted_server_refuses_drifted_resource_branches_relation() {
 
     let request = &names.request;
     let worker = &names.worker;
+    let owner = &names.owner;
     let table = "public.resource_branches";
     let owner_predicate = format!("owner_org_id::text = {}.current_org_id()", names.sec_schema);
     let exact_policy = format!(
@@ -1432,6 +1458,23 @@ async fn hosted_server_refuses_drifted_resource_branches_relation() {
             ),
             format!("DROP POLICY ah_null_owner_reaper ON {table}"),
         ),
+        // The resource-ledger clearing function's owner: its DELETE taken
+        // away, a table-wide UPDATE, and an INSERT.
+        (
+            format!("REVOKE DELETE ON TABLE {table} FROM {owner}"),
+            format!("GRANT DELETE ON TABLE {table} TO {owner}"),
+        ),
+        (
+            format!("GRANT UPDATE ON TABLE {table} TO {owner}"),
+            format!(
+                "REVOKE UPDATE ON TABLE {table} FROM {owner}; \
+                 GRANT UPDATE (last_seen) ON TABLE {table} TO {owner}"
+            ),
+        ),
+        (
+            format!("GRANT INSERT ON TABLE {table} TO {owner}"),
+            format!("REVOKE INSERT ON TABLE {table} FROM {owner}"),
+        ),
     ];
     let mut refusals = Vec::new();
     for (drift, revert) in &drifts {
@@ -1483,6 +1526,125 @@ async fn hosted_server_refuses_drifted_resource_branches_relation() {
     assert_eq!(
         restored_error, None,
         "the undrifted (reverted) resource_branches catalog must boot"
+    );
+}
+
+/// The resource-ledger clearing function `org_resource_ledger_clear` is the
+/// one path that deletes a `resource_branches` row (organization deletion),
+/// so its SECURITY DEFINER hardening is checked at boot like the resolvers'.
+/// Independent drifts, one at a time, each reverted exactly: a body that no
+/// longer counts NULL-owner intents on the org's branches as blocking (so the
+/// cascade would remove them), SECURITY INVOKER, STABLE instead of VOLATILE,
+/// the pinned `search_path` removed, EXECUTE for PUBLIC, EXECUTE for the
+/// platform worker. Each must refuse the real hosted
+/// boot naming the function; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_org_resource_ledger_clear_function() {
+    let mut log = FailureLog::new("org-resource-ledger-clear-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_ledger_clear_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let function = "public.org_resource_ledger_clear(boolean)";
+    let worker = &names.worker;
+    let definition = |body: &str| {
+        format!(
+            "CREATE OR REPLACE FUNCTION public.org_resource_ledger_clear(p_clear boolean) \
+             RETURNS TABLE(blocking bigint, cleared bigint) LANGUAGE plpgsql VOLATILE \
+             SECURITY DEFINER SET search_path = pg_catalog, public \
+             AS $ledger${body}$ledger$"
+        )
+    };
+    // ah-migrate writes the body with the quoted security schema; the boot
+    // check compares the body exactly, so the revert must too.
+    let quoted_security_schema = ah_platform_api::hosted_boot::quote_ident(&names.sec_schema)
+        .expect("the fixture security schema is a safe identifier");
+    let body = ah_local_db::hosted_org_resource_ledger_clear_body(&quoted_security_schema);
+    let clears_foreign_intents = body.replace("OR intent.owner_org_id IS NULL", "OR false");
+    assert_ne!(
+        clears_foreign_intents, body,
+        "the body drift must actually drop the NULL-owner predicate"
+    );
+    // (drift, exact revert)
+    let drifts = [
+        (definition(&clears_foreign_intents), definition(&body)),
+        (
+            format!("ALTER FUNCTION {function} SECURITY INVOKER"),
+            format!("ALTER FUNCTION {function} SECURITY DEFINER"),
+        ),
+        (
+            format!("ALTER FUNCTION {function} STABLE"),
+            format!("ALTER FUNCTION {function} VOLATILE"),
+        ),
+        (
+            format!("ALTER FUNCTION {function} RESET search_path"),
+            format!("ALTER FUNCTION {function} SET search_path = pg_catalog, public"),
+        ),
+        (
+            format!("GRANT EXECUTE ON FUNCTION {function} TO PUBLIC"),
+            format!("REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC"),
+        ),
+        (
+            format!("GRANT EXECUTE ON FUNCTION {function} TO {worker}"),
+            format!("REVOKE EXECUTE ON FUNCTION {function} FROM {worker}"),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| {
+            panic!("drift `{drift}` on the resource-ledger clearing function must refuse startup")
+        });
+        assert!(
+            error.contains("resource-ledger clearing function `org_resource_ledger_clear`")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name the clearing function: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) catalog must boot"
     );
 }
 

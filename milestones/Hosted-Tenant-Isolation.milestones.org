@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :spec: Hosted-Tenant-Isolation.md
-  :next_steps: M2 (Batch 9, vault split) and M4 (Batch 13, org_deletion_jobs) are the open gaps; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 needs an owner decision before any code.
-  :last_updated: 2026-10-03
+  :next_steps: M2 (Batch 9, vault split) is the last open gap; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 and M10 need owner decisions before any code.
+  :last_updated: 2026-10-04
   :current_milestone: M2
-  :executive_summary: 78 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); instance_leases in the platform registry with a signed orchestrator and a fail-closed org-deletion step (B10); open: vault x3 (B9), org_deletion_jobs (B13), catalog-scan boot refusal (B14), access_epoch decision.
+  :executive_summary: 79 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); instance_leases in the platform registry with a signed orchestrator and a fail-closed org-deletion step (B10); org_deletion_jobs org-scoped with a worker-scanned sweeper, and org deletion clears the resource ledger and resolves lease-less executors (B13); open: vault x3 (B9), catalog-scan boot refusal (B14), access_epoch and blocked-deletion decisions.
   :END:
 
 * Introduction
@@ -110,7 +110,7 @@
 
 *** Verification
     - test_name: every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap
-      description: after full-current every public relation with an org_id/owner_org_id/tenant_id/tenant column is forced with ah_tenant_isolation, a proven no-request-access relation, or on the shrink-only known-gap list (now vault x3, org_deletion_jobs)
+      description: after full-current every public relation with an org_id/owner_org_id/tenant_id/tenant column is forced with ah_tenant_isolation, a proven no-request-access relation, or on the shrink-only known-gap list (now vault x3; org_deletion_jobs left it in Batch 13)
       status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
       file: crates/ah-migrate/tests/migration_pg.rs
     - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
@@ -283,7 +283,7 @@
       file: crates/ah-migrate/tests/migration_pg.rs
       impl: instance_leases_forced_rls_through_the_request_login in crates/ah-migrate/tests/migration_pg.rs (posture, request-login probes, orchestrator lifecycle on the request login); the sweeper half is test_org_deletion_fails_closed_on_hidden_or_live_lease_pg in platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
     - test_name: test_org_deletion_fails_closed_on_hidden_or_live_lease_pg
-      description: a lease hidden from the deleting organization, or a host the substrate has not confirmed gone, blocks deletion at terminating_executors without closing billing or touching the other organization's lease; the sweeper on the request pool completes the confirmable job, and the re-homed lease then completes too
+      description: a lease hidden from the deleting organization, or a host the substrate has not confirmed gone, blocks deletion at terminating_executors without closing billing or touching the other organization's lease; the sweeper completes the confirmable job (its scan on the worker pool since Batch 13), and the re-homed lease then completes too
       status: passing
       file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
     - test_name: test_auto_stop_crosses_orgs_only_through_its_intended_principals
@@ -301,29 +301,91 @@
 
 ** M4: org_deletion_jobs under an org policy with a worker-pool sweeper (Batch 13)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
-   :complexity: medium
+   :complexity: large
    :END:
 
    Target design:
    [[file:../platform/specs/Platform-Commercial.md][Platform-Commercial.md §Organization deletion is a saga]].
+   Every accessor of the relation was classified in both repositories: the
+   platform's =org_deletion= module (enqueue, status, =requested_by=, every
+   saga step), the two =org_handlers= endpoints and the sweeper. Nothing in
+   the product reads or writes it.
 
 *** Deliverables
-    - [ ] Enqueue and status run in a transaction signed for the path's org;
-      =org_deletion_jobs= gets the standard forced tenant policy.
-    - [ ] The sweeper moves to the worker pool with a named worker-only
-      cross-org policy, registered in the platform worker registry. The
-      request login loses cross-org read and DELETE.
-    - [ ] Org deletion clears the org's =resource_branches= (and their intents
-      by cascade) before the org row; the owner foreign keys have no
-      =ON DELETE= action.
-    - [ ] =org_deletion_jobs= leaves =KNOWN_TENANT_RLS_GAPS=.
+    - [X] =org_deletion_jobs= is in the platform's =TENANT_SCOPED_TABLES= with
+      the standard forced floor (=rls.sql=). Every job statement runs in a
+      transaction signed for the job's organization, with the =org_id=
+      predicate too: enqueue, status, =requested_by= and each state
+      transition. The request role keeps SELECT, INSERT and UPDATE; DELETE
+      and TRUNCATE are withheld (=REQUEST_REVOKED_TABLE_PRIVILEGES=, refused
+      at boot).
+    - [X] The sweeper's scan runs on the worker pool through the SELECT-only
+      =ah_worker_org_deletion_sweep= policy (=state <> 'completed'=), the one
+      entry of the new read-only worker registry
+      (=WORKER_CROSS_ORG_READ_POLICIES=), audited exactly at boot. Each job is
+      then driven on the request pool, signed for its organization. The
+      prepared serving boot takes a required =worker_url= (the access point's
+      new =AH_WORKER_DATABASE_URL=, =ah-rest-server='s existing one), opens it
+      with =SET ROLE ah_worker= and refuses a login of another plane.
+    - [X] Org deletion clears the org's =resource_branches= (and their intents
+      by cascade) before the org row, through the product's SECURITY DEFINER
+      =org_resource_ledger_clear=, and fails closed: a live intent of the
+      org, or an intent another owner hung off one of its branches, keeps the
+      saga at =terminating_executors= (or at =purging= if it went live after
+      the cutover). The schema owner gets exactly SELECT, DELETE and
+      =UPDATE (last_seen)= on =resource_branches= and a SELECT-only policy on
+      =resource_intents= for it, converged by =ah-migrate= and checked at boot.
+    - [X] =org_deletion_jobs= leaves =KNOWN_TENANT_RLS_GAPS=.
+    - [X] Follow-ups from the Batch 10 review: a repeated DELETE of an
+      organization whose deletion is open returns that job (the enqueue takes
+      the org row as a guard and finds it); the run that completes a job,
+      the sweeper included, writes the one =org_delete_completed= audit entry;
+      an executor no lease of any organization records no longer blocks
+      deletion forever (its host's lease id is withdrawn through the primary
+      key, and the provisioner refuses to create on a withdrawn lease). The
+      issue =2026-10-03-org-deletion-blocks-indefinitely-on-a-lease-less-executor-row-with-no-operator-path.md=
+      is closed; the deletions that still block with no release (a hidden
+      lease, a host never confirmed gone) are M10.
 
 *** Verification
     - test_name: org_deletion_jobs_org_scoped_and_swept_by_worker_pg
-      description: org B cannot read or cancel org A's deletion job; status stays readable by the org after its other rows are purged; the worker sweeper completes a stranded job; the request pool cannot scan other orgs' jobs
-      status: pending
+      description: org B cannot read, complete or forge org A's deletion job and gets 404 for it; no org deletes or truncates a job; unsigned sees none; the request login cannot sweep, the worker reads only open jobs and writes none, and the worker-scanned sweep completes both; status stays readable by the requester after purge
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+    - test_name: org_deletion_jobs_boot_assertion_refuses_drift_pg
+      description: FORCE off, a widened tenant policy, an extra policy, a request DELETE or TRUNCATE grant, the worker policy dropped, widened or shared, and a worker write grant each refuse the boot assertion; re-running the RLS layer repairs them
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m0b_schema_security.rs
+    - test_name: prepared_serving_requires_a_dedicated_worker_login_pg
+      description: the prepared boot refuses the request login and a login that cannot become the worker as the worker DSN, closing its pools, and boots with the dedicated worker login
+      status: passing
+      file: platform/crates/ah-platform-access-point/tests/prepared_serving_pg.rs
+    - test_name: org_deletion_clears_the_resource_ledger_or_fails_closed
+      description: through the real request login in the production catalog, a live intent, another org's intent and a NULL-owner intent on the org's branches each block deletion before billing closes; then exactly the org's branches and intents are cleared; a late live intent holds the job at purging; the clearing function is converged exactly, repaired after drift, refuses unsigned calls and reaches only its own org
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: hosted_server_refuses_drifted_org_resource_ledger_clear_function
+      description: a weakened body, SECURITY INVOKER, STABLE, an unpinned search_path, PUBLIC or worker EXECUTE each refuse the real hosted boot; the reverted catalog boots
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+    - test_name: repeated_delete_of_an_open_deletion_returns_the_same_job_pg
+      description: sequential and concurrent DELETEs of a blocked deletion return one job and audit the request once; two racing enqueues create exactly one
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+    - test_name: test_sweep_pending_completes_crashed_deletion_job_pg
+      description: the worker-scanned sweep completes a stranded job and writes exactly one org_delete_completed entry naming the requester and the sweeper; a later pass or run adds none
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+    - test_name: concurrent_runners_complete_and_audit_a_deletion_once_pg
+      description: two request runs, a sweeper run and two sweeps driving the same jobs at once complete each job with exactly one org_delete_completed entry and no second job; eight racing enqueues create one job and one org_delete_requested entry
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+    - test_name: lease_less_executor_is_withdrawn_and_its_provisioning_fenced_pg
+      description: an executor with no lease in any organization no longer blocks org deletion or answers 409 to its org's own DELETE; a late provision for it is refused before the substrate create
+      status: passing
+      file: platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
 
 ** M5: Catalog-scan boot refusal and enforcement hardening (Batch 14)
    :PROPERTIES:
@@ -581,10 +643,49 @@
     - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]
     - [ ] [[file:../issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.md][Managed-executor terminate trusts a missing substrate id and stamps unconfirmed hosts terminated]]
       (Batch 10)
-    - [ ] [[file:../issues/2026-10-03-org-deletion-blocks-indefinitely-on-a-lease-less-executor-row-with-no-operator-path.md][Organization deletion blocks indefinitely on a lease-less executor row, with no operator path]]
-      (Batch 10)
+    - [X] Organization deletion blocked indefinitely on a lease-less executor
+      row, with no operator path (Batch 10; fixed in Batch 13, M4: the issue
+      file is deleted)
+    - [ ] [[file:../issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.md][Managed-executor auto-stop has no production caller]]
+      (Batch 10 review; re-recorded in Batch 13)
 
 *** Verification
     - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
       description: stable under load once the local executor loop no longer picks up hosted BYO sessions (currently flakes on permission denied for event_append_log)
+      status: pending
+
+** M10: Owner decision on resolving a blocked organization deletion
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: M4
+   :END:
+
+   Blocked on an owner decision recorded in
+   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md §Open decisions]].
+   Organization deletion fails closed (design rule 9): it holds a job at
+   executor termination while one of the organization's host leases is held
+   under another organization, or while the substrate never confirms a host
+   gone. The resource ledger holds a job the same way once the organization
+   cannot clear it itself: at =purging= (the organization is suspended past
+   the cutover), or on an intent another organization or no organization owns
+   on one of its branches. Batch 13 resolved the one case that is provably
+   safe without anyone's judgement (an executor no lease of any organization
+   records). The rest have
+   no release: the organization cannot see the hidden lease, the maintenance
+   plane is SELECT-only, and the operator write path that
+   Platform-Commercial.md specifies (=ah_operator_mutation= through
+   =ah_security.set_operator_context=, two-person approval, JIT elevation) is
+   not built; the admin plane's =terminate_fleet_executors= approval records
+   a consumed gate with no writer hand-off.
+
+*** Deliverables
+    - [ ] Decide who may release such a job and on what evidence (for example,
+      two operators attesting a substrate listing by the lease's
+      =ah-owner= / =ah-lease-id= tags, executed by the saga as the gate's
+      writer, or a hosted lease reconciler under M7 that proves it), then
+      plan the implementation and the Platform-Support-Runbook procedure.
+
+*** Verification
+    - test_name: blocked_org_deletion_released_only_through_the_decided_path
+      description: a deletion held by a hidden lease, an unconfirmed host or a resource-ledger intent the organization can no longer clear is released only through the decided, audited path, and never by the deleting organization's own view
       status: pending

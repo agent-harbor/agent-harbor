@@ -169,6 +169,11 @@ export function deletionHeadline(job: OrgDeletionJob): string {
   if (job.completed) {
     return 'Organization deletion complete';
   }
+  if (isBlockedOnFollowUps(job)) {
+    return job.pastCutover
+      ? 'Deletion paused past the point of no return — follow-up required'
+      : 'Deletion paused — follow-up required before billing can close';
+  }
   if (job.pastCutover) {
     return 'Deletion in progress — past the point of no return';
   }
@@ -199,12 +204,29 @@ export function cutoverMessage(job: OrgDeletionJob): string | null {
 
 /**
  * Whether the saga recorded any operator-action follow-ups. A non-empty list
- * means an operator must finish something manually (e.g. a billing close that
- * errored). Most follow-ups do not stop the cutover/purge, but one recorded at
- * `terminating_executors` (a host not confirmed gone) holds the job there.
+ * means something must be finished manually (e.g. a billing close that
+ * errored). Most follow-ups do not stop the cutover/purge, but two kinds hold
+ * the job where it is (see {@link isBlockedOnFollowUps}): one recorded at
+ * `terminating_executors` (a host not confirmed gone, or a resource of the
+ * organization still live) and one recorded at `purging` (a resource that went
+ * live after the cutover). The server re-drives a held job on its own, and a
+ * repeated delete request returns the same job rather than starting another.
  */
 export function hasOperatorFollowUps(job: OrgDeletionJob): boolean {
   return Array.isArray(job.failures) && job.failures.length > 0;
+}
+
+/**
+ * Whether the job is held at its current step by a follow-up recorded there:
+ * it will not advance until that follow-up is resolved, so the UI must not
+ * present it as ordinary progress.
+ */
+export function isBlockedOnFollowUps(job: OrgDeletionJob): boolean {
+  return (
+    !job.completed &&
+    Array.isArray(job.failures) &&
+    job.failures.some((failure: { step: string }) => failure.step === job.state)
+  );
 }
 
 /** A human label for a retained evidence category. */

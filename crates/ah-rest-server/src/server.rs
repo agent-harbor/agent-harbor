@@ -2914,9 +2914,20 @@ async fn boot_real_hosted_cell(
             )
         })?;
 
+    // The background-worker login (`ah_session_delivery_worker`, a member of
+    // the platform worker role with SET): the platform's organization-deletion
+    // sweeper finds open deletion jobs across organizations on it.
+    let worker_url = config.platform.worker_database_url.clone().ok_or_else(|| {
+        ServerError::Internal(
+            "real-hosted boot reached without AH_WORKER_DATABASE_URL (validation invariant violated)"
+                .to_string(),
+        )
+    })?;
+
     let params = PreparedHostedServingParams {
         serving_url,
         maintenance_url,
+        worker_url,
         org_context_hmac_key: config
             .platform
             .org_context_signer

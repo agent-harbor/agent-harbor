@@ -1589,9 +1589,11 @@ async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
     let admin = admin_pool(url).await;
     let serving_url = test_support::prepare_request_login(&admin, url, names).await;
     let maintenance_url = test_support::prepare_maintenance_login(&admin, url, names).await;
+    let worker_url = prepare_product_worker_login(&admin, url, names).await;
     let params = PreparedHostedServingParams {
         serving_url,
         maintenance_url,
+        worker_url,
         org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
         jwt_config: trusted_jwt(),
         sso_kek: test_sso_kek(),
@@ -1694,6 +1696,7 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     let wrong_key_error = match boot_prepared_hosted_serving_cell(PreparedHostedServingParams {
         serving_url: request_url.clone(),
         maintenance_url: maintenance_url.clone(),
+        worker_url: worker_url.clone(),
         org_context_hmac_key: vec![0x7f; 32],
         jwt_config: trusted_jwt(),
         sso_kek: test_sso_kek(),
@@ -9305,10 +9308,12 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
     .expect("prepare the product catalog and platform roles");
     let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
     let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+    let worker_url = prepare_product_worker_login(&admin, &url, &names).await;
     let boot = || async {
         match boot_prepared_hosted_serving_cell(PreparedHostedServingParams {
             serving_url: request_url.clone(),
             maintenance_url: maintenance_url.clone(),
+            worker_url: worker_url.clone(),
             org_context_hmac_key: test_support::TEST_ORG_CONTEXT_KEY.to_vec(),
             jwt_config: trusted_jwt(),
             sso_kek: test_sso_kek(),
