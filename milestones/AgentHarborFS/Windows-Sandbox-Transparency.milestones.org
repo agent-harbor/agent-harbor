@@ -451,6 +451,14 @@
       (=STATUS_DLL_NOT_FOUND= for the first process whenever a carve-out or
       blacklist root is on another drive than the workspace).
 
+    Follow-up (2026-10-03, after M6): the two-drive issue is fixed — every
+    drive the § 5.8 map redirects is served as itself
+    (=<mount>\branches\<id>@<L>=, =Local-Sandboxing-on-Windows.md= § 5.8) —
+    and =e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives=
+    runs the M5 alias test with the blacklist, carve-out and read-only roots
+    on a second drive, on both transports, so the alias chain above is
+    covered end to end.
+
 ** M6: Retire the interim note and gate regressions
    :PROPERTIES:
    :status: completed

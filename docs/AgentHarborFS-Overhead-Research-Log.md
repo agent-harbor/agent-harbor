@@ -4483,3 +4483,58 @@ targets the map cannot express).
   — all passing.
 - **Not measured.** No cost was re-measured for M6; it changes no code. The
   per-change costs are in the M3–M5 entries above.
+
+### 2026-10-03 — A session whose roots span two drives starts: every redirected drive is served as itself
+
+A session whose workspace is on one drive and whose `--mount-rw` or
+`--blacklist` root is on another could not start any process — not even
+`cmd.exe` — on either transport: the first process died in the loader with
+`STATUS_DLL_NOT_FOUND` (`0xC0000135`). Found by the M5 entry above; confirmed on
+`agents` @ `b74688ae9` in all five two-drive rows of the issue, the
+single-drive row running.
+
+- **Cause.** The § 5.8 map redirects every drive a policy root is on, so the
+  adapter enforces those roots for every bound process. `build_winfsp_overlay_device_map`
+  pointed all of them at the branch root, `<mount>\branches\<id>`. The branch
+  root is shaped like the **workspace's** drive — off the workspace prefix,
+  the WinFsp host passes a path through to the root of the drive the branch's
+  workspace is on (`branch_drive_root`). The launcher's log for the
+  `D:`-workspace, `C:`-carve-out row named both `D:` and `C:` → the same
+  `…\branches\02d82b4200000000`, so the child's `C:\Windows\System32\<dll>`
+  was looked up as `D:\Windows\System32\<dll>`. A branch has one drive
+  shape; the map needs a target per drive.
+- **Fix.** Each drive other than the workspace's is pointed at the branch's
+  view of that drive, `<mount>\branches\<id>@<L>`. The WinFsp host resolves a
+  path under it as passthrough on `<L>:` itself (`PassthroughDrive::Other`),
+  through the same classification as passthrough on the workspace's drive —
+  carve-out writable, blacklist denied, the rest read-only. `@` cannot occur
+  in a branch id; a view of the workspace's own drive, or of a branch that does
+  not exist, resolves to nothing (the former would serve the host workspace
+  past the overlay). `Local-Sandboxing-on-Windows.md` § 5.8 "Every redirected
+  drive is served as itself"; `AgentHarborFS-Per-process-FS-mounts.md`
+  § "Drive-Shaped Branch Layout".
+- **Proof.** `e2e_windows_sandbox_roots_on_two_drives_run_like_one` runs the
+  issue's rows — workspace on `D:` with the roots on `C:` (interpose with the
+  map on, and WinFsp), workspace on `C:` with the roots on `D:`, and
+  `--blacklist` alone with `cmd.exe` as the top-level program — and checks
+  each class on the second drive. With the launcher's map reverted to the
+  single target (everything else unchanged) every two-drive session of both
+  tests — six — exits `-1073741515`, while the M5 test's one-drive layouts
+  still pass; with the fix all pass.
+  `e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives`
+  runs the M5 alias test with the alias targets on a second drive, on both
+  transports, which could not run before. It is a separate test rather than
+  two more sessions of the M5 one: with four sessions that test overran the
+  suite's 360 s per-test budget in a full, loaded run (each session took
+  81–113 s there; ~30 s unloaded).
+- **What it costs.** Nothing on a single-drive session: the map, the host's
+  resolution of `\branches\<id>\…` and the classification are unchanged. On a
+  two-drive session the extra drive is served through the adapter exactly as
+  the workspace's drive already was — before the fix it was not served at all.
+  Measured in passing (one unloaded run, not a benchmark): the M5 alias
+  script's WinFsp session took ~58 s with its roots on `C:` against ~30 s with
+  them on the workspace's drive, the interpose session ~29 s against ~30 s.
+  Where the WinFsp session's extra time goes was not measured.
+  The § 5.10 respelling, where enabled, already used the pre-redirect volume
+  identity the launcher publishes for every redirected drive. Not
+  benchmarked: no bench workload has roots on a second drive.

@@ -177,6 +177,28 @@ Each branch carries its OWN prefix, so a single shared WinFsp host
 process can serve overlays for many different workspaces concurrently
 without the per-host-prefix limitation that an earlier design hit.
 
+Off the prefix chain, a path under `<mount>\branches\<id>\` is the host
+object at the same drive-relative path on the **workspace's** drive,
+passed through under the branch's path policy
+(`Local-Sandboxing-on-Windows.md` § 5.2). A session whose policy roots
+(`--mount-rw`, `--overlay`, `--blacklist`) are on other drives has those
+drives redirected as well, each to the branch's view of that drive:
+
+| `<mount>` path                            | Resolves to                                     |
+| ----------------------------------------- | ----------------------------------------------- |
+| `<mount>\branches\<id>@C\`                | `C:\`, passed through under the branch's policy |
+| `<mount>\branches\<id>@C\Windows\…\x.dll` | `C:\Windows\…\x.dll`, read-only passthrough     |
+
+The launcher points `C:` at `<mount>\branches\<id>@C`, never at the
+branch root: the branch root passes through to the workspace's drive,
+so `C:\Windows\System32\…` would become `D:\Windows\System32\…` and no
+process could start (the defect before 2026-10-03). `@` cannot occur in
+a branch id, so the two kinds of names never collide; a view of the
+workspace's own drive, or of a branch that does not exist, resolves to
+nothing. The name is composed and parsed by
+`agentharborfs_core::config::other_drive_view_name` /
+`parse_other_drive_view_name`.
+
 ##### The device map must be bound per process, not per sandbox
 
 `NtSetInformationProcess(ProcessDeviceMap)` binds the map to **exactly one

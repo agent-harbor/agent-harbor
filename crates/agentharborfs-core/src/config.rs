@@ -715,6 +715,95 @@ pub fn workspace_prefix_for_path(root: &Path) -> String {
     if out.is_empty() { "/".to_string() } else { out }
 }
 
+/// Separator between a branch id and a drive letter in the name of a
+/// branch's **view of another drive**: `<mount>\branches\<id>@<L>`.
+///
+/// A branch's own directory, `<mount>\branches\<id>`, is shaped like the
+/// drive its workspace is on (`specs/AgentHarborFS/AgentHarborFS-Per-process-FS-mounts.md`
+/// § "Drive-Shaped Branch Layout"): everything off the workspace prefix
+/// passes through to **that** drive. A session whose `--mount-rw`,
+/// `--overlay` or `--blacklist` roots are on a second drive has that drive
+/// redirected too (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8),
+/// and it needs a target that passes through to the second drive, not to
+/// the workspace's — `<id>@<L>` is it. Every path under it is a host path on
+/// `<L>:`, classified by the branch's policy like any other passthrough.
+///
+/// `@` cannot occur in a canonical branch id (16 lower-case hex digits), so
+/// the two names never collide.
+pub const OTHER_DRIVE_VIEW_SEPARATOR: char = '@';
+
+/// The directory name, under `<mount>\branches\`, of branch
+/// `branch_dir_name`'s view of drive `letter` — `"<id>@<L>"`, letter upper
+/// case. `None` when `letter` is not an ASCII letter.
+///
+/// The inverse is [`parse_other_drive_view_name`]; the launcher composes
+/// with this and the WinFsp host parses with that, so the two cannot
+/// disagree about the spelling.
+pub fn other_drive_view_name(branch_dir_name: &str, letter: char) -> Option<String> {
+    letter.is_ascii_alphabetic().then(|| {
+        format!(
+            "{branch_dir_name}{OTHER_DRIVE_VIEW_SEPARATOR}{}",
+            letter.to_ascii_uppercase()
+        )
+    })
+}
+
+/// Split a `<mount>\branches\` entry name of the form `"<id>@<L>"` into the
+/// branch id's spelling and the upper-case drive letter. `None` for any
+/// other name — including a plain branch id, an empty id, and a suffix that
+/// is not exactly one ASCII letter.
+///
+/// The id half is returned unparsed: the caller validates it as a branch id
+/// with the same parser it uses for `<mount>\branches\<id>`.
+pub fn parse_other_drive_view_name(name: &str) -> Option<(&str, char)> {
+    let (id, letter) = name.rsplit_once(OTHER_DRIVE_VIEW_SEPARATOR)?;
+    let mut chars = letter.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() && !id.is_empty() => {
+            Some((id, c.to_ascii_uppercase()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod other_drive_view_name_tests {
+    use super::{other_drive_view_name, parse_other_drive_view_name};
+
+    #[test]
+    fn composes_and_parses_back() {
+        let name = other_drive_view_name("00000000000000ab", 'c').expect("letter");
+        assert_eq!(name, "00000000000000ab@C");
+        assert_eq!(
+            parse_other_drive_view_name(&name),
+            Some(("00000000000000ab", 'C'))
+        );
+    }
+
+    #[test]
+    fn rejects_everything_that_is_not_one_id_and_one_letter() {
+        assert_eq!(other_drive_view_name("00000000000000ab", '1'), None);
+        assert_eq!(other_drive_view_name("00000000000000ab", ':'), None);
+        for name in [
+            "00000000000000ab",
+            "00000000000000ab@",
+            "00000000000000ab@CD",
+            "00000000000000ab@1",
+            "00000000000000ab@:",
+            "@C",
+            "",
+        ] {
+            assert_eq!(parse_other_drive_view_name(name), None, "{name:?}");
+        }
+        // Lower case is accepted and normalised: drive letters are
+        // case-insensitive on Windows.
+        assert_eq!(
+            parse_other_drive_view_name("00000000000000ab@d"),
+            Some(("00000000000000ab", 'D'))
+        );
+    }
+}
+
 #[cfg(test)]
 mod workspace_prefix_tests {
     use super::workspace_prefix_for_path;

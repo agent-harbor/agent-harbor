@@ -251,14 +251,61 @@ enum ResolvedPath {
     /// to the real host object, every write is denied with
     /// `STATUS_ACCESS_DENIED`.
     ///
-    /// The payload is the **drive-relative** path (`/blocksense-dev-deps/…`);
-    /// the host path is reconstructed by joining it onto the branch's
-    /// drive root — see `AgentHarborFsWinFsp::branch_drive_root`.
-    BranchPassthrough(BranchId, PathBuf),
+    /// The payload names the drive and the **drive-relative** path
+    /// (`/blocksense-dev-deps/…`); the host path is reconstructed by
+    /// joining the path onto that drive's root — see
+    /// `AgentHarborFsWinFsp::passthrough_drive_root`.
+    ///
+    /// The drive is the workspace's own for a path under
+    /// `<mount>\branches\<id>\`, and another drive for a path under
+    /// `<mount>\branches\<id>@<L>\` — the branch's view of a second drive a
+    /// session's roots span ([`PassthroughDrive`]).
+    BranchPassthrough(BranchId, PassthroughPath),
     ControlDir,
     ControlFile,
     WorkspacePath(PathBuf),
     NotFound,
+}
+
+/// Which host drive a [`ResolvedPath::BranchPassthrough`] path is on.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassthroughDrive {
+    /// The drive the branch's workspace is on: a path under
+    /// `<mount>\branches\<id>\` that is off the workspace prefix.
+    Workspace,
+    /// Another drive (upper-case letter): a path under
+    /// `<mount>\branches\<id>@<L>\`.
+    ///
+    /// The sandbox redirects every drive a session's `--mount-rw`,
+    /// `--overlay` or `--blacklist` roots are on, not only the workspace's
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8). Until
+    /// 2026-10-03 every such drive pointed at `<mount>\branches\<id>` too,
+    /// so its paths passed through to the **workspace's** drive: with the
+    /// workspace on `D:` and a carve-out on `C:`, `C:\Windows\System32\…`
+    /// resolved to `D:\Windows\System32\…`, and no process could start
+    /// (`STATUS_DLL_NOT_FOUND`).
+    Other(char),
+}
+
+/// A drive and a drive-relative path on it — the payload of
+/// [`ResolvedPath::BranchPassthrough`].
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PassthroughPath {
+    drive: PassthroughDrive,
+    /// Drive-relative, `/`-rooted (`/Windows/System32/cmd.exe`).
+    rel: PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+impl PassthroughPath {
+    fn on_workspace_drive(rel: PathBuf) -> Self {
+        Self {
+            drive: PassthroughDrive::Workspace,
+            rel,
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -608,6 +655,37 @@ fn join_drive_relative(drive_root: &Path, rel: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The root of drive `letter` (`C:\`) as seen by a branch whose workspace
+/// is on the drive rooted at `workspace_drive_root` — or `None` when
+/// `letter` IS that drive.
+///
+/// A branch's view of its workspace's own drive is `<mount>\branches\<id>`,
+/// where the workspace subtree is the overlay. Serving the same drive again
+/// through `<id>@<L>` would hand out the **host** workspace — the branch's
+/// lower layer — as passthrough, past the overlay, so that spelling is
+/// refused rather than answered. The launcher never composes it
+/// (`build_winfsp_overlay_device_map` in `crates/ah-cli/src/sandbox.rs`
+/// redirects the workspace's drive to the branch root itself).
+#[cfg(target_os = "windows")]
+fn other_drive_root(workspace_drive_root: &Path, letter: char) -> Option<PathBuf> {
+    use std::path::Prefix;
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    let letter = letter.to_ascii_uppercase();
+    let workspace_letter = match workspace_drive_root.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(l) | Prefix::VerbatimDisk(l) => Some(char::from(l).to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if workspace_letter == Some(letter) {
+        return None;
+    }
+    Some(PathBuf::from(format!(r"{letter}:\")))
+}
+
 /// Copy a host object's self-relative security descriptor into
 /// `buffer`, returning its size in bytes (0 when it cannot be read).
 ///
@@ -729,6 +807,33 @@ fn resolve_winfsp_path(
             None => return ResolvedPath::NotFound,
         };
 
+        // `<id>@<L>`: the branch's view of drive `<L>:`, another drive than
+        // its workspace's. The whole view is passthrough — its root is the
+        // drive root — so it has no ghost chain and no overlay; whether the
+        // branch may have such a view at all is decided where the drive
+        // root is derived (`AgentHarborFsWinFsp::passthrough_drive_root`).
+        if let Some((id_str, letter)) =
+            agentharborfs_core::config::parse_other_drive_view_name(branch_str)
+        {
+            let Ok(branch_id) = id_str.parse::<BranchId>() else {
+                return ResolvedPath::NotFound;
+            };
+            let mut rel = PathBuf::from("/");
+            for component in &components[(start + 2)..] {
+                match component {
+                    Component::Normal(s) => rel.push(s),
+                    _ => return ResolvedPath::NotFound,
+                }
+            }
+            return ResolvedPath::BranchPassthrough(
+                branch_id,
+                PassthroughPath {
+                    drive: PassthroughDrive::Other(letter),
+                    rel,
+                },
+            );
+        }
+
         let branch_id = match branch_str.parse::<BranchId>() {
             Ok(id) => id,
             Err(_) => return ResolvedPath::NotFound,
@@ -798,7 +903,10 @@ fn resolve_winfsp_path(
                 // whole drive disappear except the workspace, which is
                 // why a genuinely-live device map could not be shipped.
                 return match drive_relative() {
-                    Some(rel) => ResolvedPath::BranchPassthrough(branch_id, rel),
+                    Some(rel) => ResolvedPath::BranchPassthrough(
+                        branch_id,
+                        PassthroughPath::on_workspace_drive(rel),
+                    ),
                     None => ResolvedPath::NotFound,
                 };
             }
@@ -1002,12 +1110,41 @@ impl AgentHarborFsWinFsp {
         drive_root_from_lower_root(&lower_root, &prefix)
     }
 
+    /// The host root of the drive a [`ResolvedPath::BranchPassthrough`]
+    /// path is on, or `None` — no passthrough at all — when the branch may
+    /// not see that drive.
+    ///
+    /// * [`PassthroughDrive::Workspace`] — [`Self::branch_drive_root`].
+    /// * [`PassthroughDrive::Other`] — see [`other_drive_root`]. The branch
+    ///   must itself be drive-shaped (a sandbox branch whose workspace's
+    ///   drive root is known) — the same fail-closed condition the
+    ///   workspace's drive has — so a made-up `<id>@<L>` of a branch that
+    ///   does not exist resolves to nothing.
+    fn passthrough_drive_root(
+        &self,
+        branch_id: BranchId,
+        drive: PassthroughDrive,
+    ) -> Option<PathBuf> {
+        let workspace_drive_root = self.branch_drive_root(branch_id)?;
+        match drive {
+            PassthroughDrive::Workspace => Some(workspace_drive_root),
+            PassthroughDrive::Other(letter) => other_drive_root(&workspace_drive_root, letter),
+        }
+    }
+
     /// Absolute host path for a [`ResolvedPath::BranchPassthrough`]
     /// target, or `None` when the drive root cannot be derived.
     ///
-    /// `rel` is the drive-relative path (`/blocksense-dev-deps/gcc.exe`).
-    fn passthrough_host_path(&self, branch_id: BranchId, rel: &Path) -> Option<PathBuf> {
-        join_drive_relative(&self.branch_drive_root(branch_id)?, rel)
+    /// `path.rel` is the drive-relative path (`/blocksense-dev-deps/gcc.exe`).
+    fn passthrough_host_path(
+        &self,
+        branch_id: BranchId,
+        path: &PassthroughPath,
+    ) -> Option<PathBuf> {
+        join_drive_relative(
+            &self.passthrough_drive_root(branch_id, path.drive)?,
+            &path.rel,
+        )
     }
 
     /// Whether a passthrough target may be **written**.
@@ -1040,7 +1177,7 @@ impl AgentHarborFsWinFsp {
     /// (`9d5735213`): before that a carve-out write issued by anything
     /// other than the directly launched child resolved the drive letter to
     /// the host volume and never reached this adapter.
-    fn passthrough_is_writable_carveout(&self, branch_id: BranchId, rel: &Path) -> bool {
+    fn passthrough_is_writable_carveout(&self, branch_id: BranchId, rel: &PassthroughPath) -> bool {
         match self.passthrough_host_path(branch_id, rel) {
             Some(host) => passthrough_write_allowed(self.classify_for_branch(branch_id, &host)),
             None => false,
@@ -1172,9 +1309,9 @@ impl AgentHarborFsWinFsp {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 self.core.branch_path_crosses_link(*branch_id, branch_path)
             }
-            ResolvedPath::BranchPassthrough(branch_id, rel) => self
-                .branch_drive_root(*branch_id)
-                .is_some_and(|root| reparse::path_crosses_host_link(&root, rel)),
+            ResolvedPath::BranchPassthrough(branch_id, path) => self
+                .passthrough_drive_root(*branch_id, path.drive)
+                .is_some_and(|root| reparse::path_crosses_host_link(&root, &path.rel)),
             _ => false,
         }
     }
@@ -1861,7 +1998,7 @@ impl AgentHarborFsWinFsp {
             // Handled above, before the zero-config bypass — the early
             // return covers both the allow (row 4 carve-out) and the deny
             // (row 3) case, so this arm is unreachable.
-            ResolvedPath::BranchPassthrough(_, _) => {
+            ResolvedPath::BranchPassthrough(..) => {
                 return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
             }
             ResolvedPath::Root
@@ -2355,18 +2492,16 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             op_counters::Op::GetSecurityByName,
             op_counters::Op::GetSecurityByNamePassthrough,
             op_counters::Op::GetSecurityByNameOverlay,
-            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+            matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
         // Attribute this callback's *time* to the same class, not just
         // its count -- see `OpTimer::attribute`.
         if let Some(t) = &_t {
-            t.attribute(
-                if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
-                    op_counters::Op::GetSecurityByNamePassthrough
-                } else {
-                    op_counters::Op::GetSecurityByNameOverlay
-                },
-            );
+            t.attribute(if matches!(resolved, ResolvedPath::BranchPassthrough(..)) {
+                op_counters::Op::GetSecurityByNamePassthrough
+            } else {
+                op_counters::Op::GetSecurityByNameOverlay
+            });
         }
         // Escape census: attribute this operation to the object it named,
         // so the § 5.8 device map's pass-through traffic is enumerable by
@@ -2375,7 +2510,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         op_counters::census::record_named(
             op_counters::census::CensusOp::GetSecurityByName,
             &path,
-            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+            matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
         // Windows-Sandbox-Transparency M4: a path that passes THROUGH a link
         // is answered with `STATUS_REPARSE` (winfsp.h, `GetSecurityByName`),
@@ -2490,24 +2625,22 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             op_counters::Op::Open,
             op_counters::Op::OpenPassthrough,
             op_counters::Op::OpenOverlay,
-            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+            matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
         // Attribute this callback's *time* to the same class, not just
         // its count -- see `OpTimer::attribute`.
         if let Some(t) = &_t {
-            t.attribute(
-                if matches!(resolved, ResolvedPath::BranchPassthrough(_, _)) {
-                    op_counters::Op::OpenPassthrough
-                } else {
-                    op_counters::Op::OpenOverlay
-                },
-            );
+            t.attribute(if matches!(resolved, ResolvedPath::BranchPassthrough(..)) {
+                op_counters::Op::OpenPassthrough
+            } else {
+                op_counters::Op::OpenOverlay
+            });
         }
         op_counters::record_watched(op_counters::Op::OpenWatched, &path.to_string_lossy());
         op_counters::census::record_named(
             op_counters::census::CensusOp::Open,
             &path,
-            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+            matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
         // M3: Blacklisted read-time enforcement.  We deny unconditionally
         // (regardless of read/write intent — see M3 brief) so no handle to
@@ -2756,7 +2889,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         op_counters::census::record_named(
             op_counters::census::CensusOp::Create,
             &path,
-            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+            matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
 
         // M4: WinFsp's `create` handler is only invoked for write-
@@ -3278,7 +3411,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             ResolvedPath::BranchPrefixGhost(branch_id, depth) => {
                 self.list_branch_prefix_ghost(branch_id, depth, marker, buffer)
             }
-            ResolvedPath::BranchPassthrough(_, _) => {
+            ResolvedPath::BranchPassthrough(..) => {
                 let pt = context
                     .passthrough
                     .as_ref()
@@ -3570,7 +3703,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         op_counters::census::record_named(
             op_counters::census::CensusOp::GetDirInfoByName,
             &path,
-            matches!(resolved, ResolvedPath::BranchPassthrough(_, _)),
+            matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
         // M3: Blacklisted read-time enforcement.  Deny before populating
         // any DirInfo fields — otherwise a probing agent could infer
@@ -3764,7 +3897,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
         }
         match resolved {
-            ResolvedPath::BranchPassthrough(_, _) => {
+            ResolvedPath::BranchPassthrough(..) => {
                 let pt = context
                     .passthrough
                     .as_ref()
@@ -3820,7 +3953,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         let resolved = self.resolve_context_path(&context.path);
         self.deny_if_readonly_write(&resolved)?;
         match resolved {
-            ResolvedPath::BranchPassthrough(_, _) => {
+            ResolvedPath::BranchPassthrough(..) => {
                 let pt = context
                     .passthrough
                     .as_ref()
@@ -4835,7 +4968,10 @@ mod resolve_winfsp_path_tests {
         let path = p(&format!(r"\branches\{:016x}\bar", id.0));
         assert_eq!(
             resolve_winfsp_path(&path, const_prefix(&["ah", "dev"])),
-            ResolvedPath::BranchPassthrough(id, PathBuf::from("/bar"))
+            ResolvedPath::BranchPassthrough(
+                id,
+                PassthroughPath::on_workspace_drive(PathBuf::from("/bar"))
+            )
         );
     }
 
@@ -4848,8 +4984,70 @@ mod resolve_winfsp_path_tests {
         let path = p(&format!(r"\branches\{:016x}\ah\other\thing.txt", id.0));
         assert_eq!(
             resolve_winfsp_path(&path, const_prefix(&["ah", "dev", "agent-harbor"])),
-            ResolvedPath::BranchPassthrough(id, PathBuf::from("/ah/other/thing.txt"))
+            ResolvedPath::BranchPassthrough(
+                id,
+                PassthroughPath::on_workspace_drive(PathBuf::from("/ah/other/thing.txt"))
+            )
         );
+    }
+
+    /// `<id>@<L>` is the branch's view of drive `<L>:` (a drive other than
+    /// its workspace's, redirected because a session root is on it): the
+    /// view's root is that drive's root, and everything under it is
+    /// passthrough on THAT drive — never the workspace prefix walk, whatever
+    /// the prefix is.  Before 2026-10-03 the launcher pointed such a drive at
+    /// `<id>` itself, so `C:\Windows\System32\…` resolved through the
+    /// workspace's drive; see `PassthroughDrive::Other`.
+    #[test]
+    fn other_drive_view_is_passthrough_on_that_drive() {
+        let id = bid(0xab);
+        let other = |rel: &str| {
+            ResolvedPath::BranchPassthrough(
+                id,
+                PassthroughPath {
+                    drive: PassthroughDrive::Other('C'),
+                    rel: PathBuf::from(rel),
+                },
+            )
+        };
+        let lookup = || const_prefix(&["ah", "dev"]);
+        assert_eq!(
+            resolve_winfsp_path(&p(r"\branches\00000000000000ab@C"), lookup()),
+            other("/")
+        );
+        assert_eq!(
+            resolve_winfsp_path(
+                &p(r"\branches\00000000000000ab@c\Windows\System32\cmd.exe"),
+                lookup()
+            ),
+            other("/Windows/System32/cmd.exe")
+        );
+        // A path that spells the workspace prefix is still just a path on
+        // the other drive.
+        assert_eq!(
+            resolve_winfsp_path(&p(r"\branches\00000000000000ab@C\ah\dev\x"), lookup()),
+            other("/ah/dev/x")
+        );
+    }
+
+    /// Only `<canonical id>@<one letter>` is a drive view; anything else
+    /// under `\branches\` that is not a canonical id stays `NotFound`.
+    #[test]
+    fn malformed_other_drive_views_are_not_found() {
+        for name in [
+            r"\branches\00000000000000ab@",
+            r"\branches\00000000000000ab@CD",
+            r"\branches\00000000000000ab@1",
+            r"\branches\00000000000000AB@C",
+            r"\branches\ab@C",
+            r"\branches\@C",
+        ] {
+            assert_eq!(
+                resolve_winfsp_path(&p(name), const_prefix(&["ah"])),
+                ResolvedPath::NotFound,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -4900,7 +5098,10 @@ mod resolve_winfsp_path_tests {
 /// root.
 #[cfg(all(test, target_os = "windows"))]
 mod passthrough_path_tests {
-    use super::{drive_root_from_lower_root, drive_root_from_workspace_roots, join_drive_relative};
+    use super::{
+        drive_root_from_lower_root, drive_root_from_workspace_roots, join_drive_relative,
+        other_drive_root,
+    };
     use std::path::{Path, PathBuf};
 
     fn prefix(components: &[&str]) -> Vec<String> {
@@ -5072,6 +5273,38 @@ mod passthrough_path_tests {
             join_drive_relative(&root, Path::new("/a/./b")),
             Some(PathBuf::from(r"D:\a\b"))
         );
+    }
+
+    /// A branch's view of another drive passes through to THAT drive's root,
+    /// and joins like the workspace's: `C:\` + `/Windows/System32/cmd.exe`.
+    #[test]
+    fn another_drive_resolves_to_its_own_root() {
+        let root = other_drive_root(Path::new(r"D:\"), 'c').expect("C: is not D:");
+        assert_eq!(root, PathBuf::from(r"C:\"));
+        assert_eq!(
+            join_drive_relative(&root, Path::new("/Windows/System32/cmd.exe")),
+            Some(PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+        );
+        assert_eq!(
+            join_drive_relative(&root, Path::new("/")),
+            Some(root.clone())
+        );
+        // A verbatim workspace drive root is recognised too.
+        assert_eq!(
+            other_drive_root(Path::new(r"\\?\D:\"), 'C'),
+            Some(PathBuf::from(r"C:\"))
+        );
+    }
+
+    /// The view of the workspace's OWN drive through `<id>@<L>` is refused:
+    /// it would serve the host workspace — the branch's lower layer — as
+    /// passthrough, past the overlay.
+    #[test]
+    fn the_workspace_drive_has_no_second_view() {
+        assert_eq!(other_drive_root(Path::new(r"D:\"), 'D'), None);
+        assert_eq!(other_drive_root(Path::new(r"D:\"), 'd'), None);
+        assert_eq!(other_drive_root(Path::new(r"\\?\D:\"), 'D'), None);
+        assert_eq!(other_drive_root(Path::new(r"D:\"), '1'), None);
     }
 }
 
@@ -5767,6 +6000,144 @@ mod short_name_enforcement_tests {
             PathCategory::ReadOnlyPassthrough,
             "an ordinary outside path must stay read-only passthrough"
         );
+    }
+}
+
+/// A branch's view of a **second drive** (`<mount>\branches\<id>@<L>`): the
+/// target the launcher gives every drive it redirects other than the
+/// workspace's (`Local-Sandboxing-on-Windows.md` § 5.8). Its paths are host
+/// paths on `<L>:` — not on the workspace's drive — classified by the branch's
+/// policy exactly as passthrough on the workspace's drive is.
+///
+/// Before 2026-10-03 the launcher pointed such a drive at the branch root,
+/// whose passthrough goes to the workspace's drive, and no process could
+/// start in a session whose roots spanned two drives
+/// (`e2e_windows_sandbox_roots_on_two_drives_run_like_one`).
+#[cfg(all(test, target_os = "windows"))]
+mod other_drive_view_tests {
+    use super::*;
+    use agentharborfs_core::FsConfig;
+
+    /// A drive-letter directory under a per-user temp root on a drive other
+    /// than `other_than`'s, created here and removed on drop; `None` on a
+    /// single-drive host.
+    fn scratch_off_drive(other_than: &Path) -> Option<tempfile::TempDir> {
+        let letter = |p: &Path| match p.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(l) | std::path::Prefix::VerbatimDisk(l) => {
+                    Some(l.to_ascii_uppercase())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut bases = vec![std::env::temp_dir()];
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            bases.push(PathBuf::from(local).join("Temp"));
+        }
+        bases
+            .into_iter()
+            .filter(|b| letter(b).is_some() && letter(b) != letter(other_than))
+            .find_map(|b| tempfile::Builder::new().prefix("ah-other-drive-").tempdir_in(b).ok())
+    }
+
+    #[test]
+    fn a_second_drive_is_passed_through_to_itself_under_the_branch_policy() {
+        let workspace_scratch = tempfile::tempdir().expect("workspace scratch");
+        let workspace = workspace_scratch.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let Some(second) = scratch_off_drive(&workspace) else {
+            #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+            {
+                eprintln!("[skip] no temp directory on a second drive; one-drive host");
+            }
+            return;
+        };
+        let blacklisted = second.path().join("blacklisted");
+        let carveout = second.path().join("carveout");
+        let ordinary = second.path().join("ordinary");
+        for (dir, file) in [
+            (&blacklisted, "secret.txt"),
+            (&carveout, "c.txt"),
+            (&ordinary, "o.txt"),
+        ] {
+            std::fs::create_dir_all(dir).expect("fixture dir");
+            std::fs::write(dir.join(file), b"payload").expect("fixture file");
+        }
+
+        let core = FsCore::new(FsConfig::default()).expect("FsCore::new");
+        let policy = PathPolicyConfig {
+            workspace_roots: vec![workspace.clone()],
+            writable_carveouts: vec![carveout.clone()],
+            blacklisted_paths: vec![blacklisted.clone()],
+            ..PathPolicyConfig::default()
+        };
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let prefix = agentharborfs_core::config::workspace_prefix_for_path(&workspace);
+        let branch = core
+            .branch_create_from_snapshot_with_policy(snapshot, None, Some(prefix), Some(policy))
+            .expect("branch");
+        let host = AgentHarborFsWinFsp::new(Arc::new(core));
+
+        let drive_of = |p: &Path| p.to_string_lossy().chars().next().expect("drive letter");
+        let (ws_letter, second_letter) = (drive_of(&workspace), drive_of(second.path()));
+        // `X:\a\b` → `\branches\<id>@X\a\b`, as the device map turns it.
+        let view = |letter: char, host_path: &Path| {
+            let s = host_path.to_string_lossy();
+            let (_, rest) = s.split_once(':').expect("drive-letter path");
+            let name = agentharborfs_core::config::other_drive_view_name(
+                &format!("{:016x}", branch.0),
+                letter,
+            )
+            .expect("letter");
+            format!(r"\branches\{name}{rest}")
+        };
+        let host_path_of =
+            |virtual_path: &str| match resolve_winfsp_path(Path::new(virtual_path), |id| {
+                host.branch_prefix_components(id)
+            }) {
+                ResolvedPath::BranchPassthrough(id, path) => host.passthrough_host_path(id, &path),
+                other => panic!("{virtual_path} resolved to {other:?}, not passthrough"),
+            };
+        let denied = |r: WinFspResult<()>| matches!(r, Err(FspError::NTSTATUS(status)) if status == STATUS_ACCESS_DENIED);
+
+        // The view passes through to the second drive itself.
+        for file in [ordinary.join("o.txt"), carveout.join("c.txt")] {
+            let path = view(second_letter, &file);
+            assert_eq!(
+                host_path_of(&path).as_deref(),
+                Some(file.as_path()),
+                "{path} must name the host file on its own drive"
+            );
+        }
+        let root = view(second_letter, Path::new(&format!("{second_letter}:")));
+        assert_eq!(
+            host_path_of(&root),
+            Some(PathBuf::from(format!(r"{second_letter}:\"))),
+            "the view's root is the drive's root"
+        );
+
+        // Classes: ordinary is read-only passthrough, the carve-out is
+        // writable, the blacklist is denied both ways.
+        let ordinary_file = view(second_letter, &ordinary.join("o.txt"));
+        assert!(host.deny_if_blacklisted_by_context_path(&ordinary_file).is_ok());
+        assert!(denied(
+            host.deny_if_readonly_write_by_context_path(&ordinary_file)
+        ));
+        let carve_file = view(second_letter, &carveout.join("c.txt"));
+        assert!(host.deny_if_readonly_write_by_context_path(&carve_file).is_ok());
+        let secret = view(second_letter, &blacklisted.join("secret.txt"));
+        assert!(denied(host.deny_if_blacklisted_by_context_path(&secret)));
+        assert!(denied(host.deny_if_readonly_write_by_context_path(&secret)));
+
+        // No second view of the workspace's own drive (it would serve the
+        // host workspace past the overlay), and no view for a branch that
+        // does not exist.
+        let own = view(ws_letter, &workspace.join("README.md"));
+        assert_eq!(host_path_of(&own), None, "{own}");
+        assert!(denied(host.deny_if_readonly_write_by_context_path(&own)));
+        let stranger = format!(r"\branches\00000000deadbeef@{second_letter}\x");
+        assert_eq!(host_path_of(&stranger), None, "{stranger}");
     }
 }
 

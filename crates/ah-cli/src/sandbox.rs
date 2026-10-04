@@ -6732,6 +6732,25 @@ fn workspace_drive_letter(p: &std::path::Path) -> Option<String> {
     }
 }
 
+/// The branch's view of drive `drive` (`"C:"`), a sibling of the branch root
+/// named by [`agentharborfs_core::config::other_drive_view_name`]:
+/// `<mount>\branches\<id>` → `<mount>\branches\<id>@C`.
+///
+/// `None` when `branch_root` is not `<mount>\branches\<id>` or `drive` is
+/// not a drive spelling — the WinFsp host only resolves the view under
+/// `\branches\` (`resolve_winfsp_path` in `agentharborfs-winfsp-host`).
+#[cfg(target_os = "windows")]
+fn other_drive_view_root(branch_root: &std::path::Path, drive: &str) -> Option<std::path::PathBuf> {
+    let branches = branch_root.parent()?;
+    if !branches.file_name()?.to_str()?.eq_ignore_ascii_case("branches") {
+        return None;
+    }
+    let id = branch_root.file_name()?.to_str()?;
+    let letter = drive.strip_suffix(':').filter(|l| l.len() == 1)?.chars().next()?;
+    let name = agentharborfs_core::config::other_drive_view_name(id, letter)?;
+    Some(branches.join(name))
+}
+
 /// Build the per-process WinFsp overlay device-map plan for an AgentHarborFS
 /// WinFsp sandbox launch.
 ///
@@ -6833,13 +6852,22 @@ fn build_winfsp_overlay_device_map(
     let session_id = format!("winfsp-overlay-{sanitized_token}-{}", std::process::id());
 
     // Build the drive map.  The workspace drive is first
-    // (conventionally — order is not semantic).  Every additional
-    // drive surfaced by the spec §5.2 path classes (`--mount-rw`,
-    // `--overlay`, `--blacklist`) gets its own symlink in the device
-    // map so the kernel's recursive `\??\<path>` resolution finds the
-    // target's underlying NT volume.  All drives point at the same
-    // branch root — per-path policy enforcement happens inside the
-    // AgentHarborFS branch via `agentharborfs_core::PathPolicyConfig`.
+    // (conventionally — order is not semantic) and points at the branch
+    // root, which is shaped like that drive.  Every additional drive
+    // surfaced by the spec §5.2 path classes (`--mount-rw`, `--overlay`,
+    // `--blacklist`) is redirected too, so its policy entries are enforced
+    // by the AgentHarborFS branch (via `agentharborfs_core::PathPolicyConfig`)
+    // for every process, hooked or not — but each to the branch's view of
+    // **that** drive, `<mount>\branches\<id>@<L>`
+    // (`agentharborfs_core::config::other_drive_view_name`), whose paths
+    // pass through to `<L>:` itself.
+    //
+    // Pointing them at the branch root as well — as this did until
+    // 2026-10-03 — passes a second drive's paths through to the
+    // WORKSPACE's drive: with the workspace on `D:` and a carve-out on
+    // `C:`, `C:\Windows\System32\…` became `D:\Windows\System32\…`, and
+    // no process could start (`STATUS_DLL_NOT_FOUND`).  Regression:
+    // `e2e_windows_sandbox_roots_on_two_drives_run_like_one`.
     let mut drives: Vec<ah_sandbox_windows::WinFspOverlayDriveRedirect> = Vec::new();
     drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
         drive: drive.clone(),
@@ -6850,9 +6878,25 @@ fn build_winfsp_overlay_device_map(
     for path in extra_policy_paths {
         if let Some(d) = workspace_drive_letter(path) {
             if seen.insert(d.clone()) {
+                let Some(view) = other_drive_view_root(&branch_root, &d) else {
+                    // Only reachable if the branch root is not
+                    // `<mount>\branches\<id>`; then there is no view to
+                    // point the drive at, and pointing it anywhere else is
+                    // the defect above.  No map rather than a wrong one —
+                    // the same answer as an underivable branch root.
+                    tracing::warn!(
+                        target: "ah::sandbox::agentharborfs",
+                        branch_root = %branch_root.display(),
+                        drive = %d,
+                        "Cannot derive the branch's view of a second drive: the branch \
+                         root is not `<mount>\\branches\\<id>`.  Skipping overlay \
+                         device map."
+                    );
+                    return None;
+                };
                 drives.push(ah_sandbox_windows::WinFspOverlayDriveRedirect {
                     drive: d,
-                    overlay_target: overlay_target.clone(),
+                    overlay_target: ah_sandbox_windows::nt_device_target_for_win32_path(&view),
                 });
             }
         }
@@ -7460,6 +7504,69 @@ mod tests {
         // predicate must NOT report `None` as disabled or the two callers could
         // not have opposite defaults from one helper.
         assert!(!env_value_is_disabled(&None));
+    }
+
+    /// Every drive the § 5.8 map redirects gets a target that passes through
+    /// to THAT drive: the workspace's drive the branch root, every other
+    /// drive a policy root is on the branch's view of it
+    /// (`<mount>\branches\<id>@<L>`). Until 2026-10-03 every drive got the
+    /// branch root, whose passthrough goes to the workspace's drive, and a
+    /// session with roots on two drives could not start a process
+    /// (`e2e_windows_sandbox_roots_on_two_drives_run_like_one`).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn every_redirected_drive_is_pointed_at_a_view_of_itself() {
+        let mount = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentharborfs");
+        let id = "00000000000000ab";
+        let branch_root = mount.join("branches").join(id);
+        let exec = branch_root.join("ah").join("ws");
+        let plan = build_winfsp_overlay_device_map(
+            Path::new(r"D:\ah\ws"),
+            &exec,
+            "agentharborfs:fuse:00000000000000ab:C:\\mount",
+            &[
+                PathBuf::from(r"C:\carve"),
+                PathBuf::from(r"c:\blacklisted"),
+                PathBuf::from(r"D:\elsewhere-on-the-workspace-drive"),
+                PathBuf::from(r"E:\overlay"),
+            ],
+        )
+        .expect("plan for a drive-letter workspace");
+        let targets: Vec<(String, String)> = plan
+            .drives
+            .iter()
+            .map(|d| (d.drive.clone(), d.overlay_target.clone()))
+            .collect();
+        let target_of = |p: PathBuf| ah_sandbox_windows::nt_device_target_for_win32_path(&p);
+        assert_eq!(
+            targets,
+            vec![
+                ("D:".to_string(), target_of(branch_root.clone())),
+                (
+                    "C:".to_string(),
+                    target_of(mount.join("branches").join(format!("{id}@C")))
+                ),
+                (
+                    "E:".to_string(),
+                    target_of(mount.join("branches").join(format!("{id}@E")))
+                ),
+            ],
+            "one redirect per drive, each to a view of that drive"
+        );
+        assert!(targets[1].1.ends_with(r"\branches\00000000000000ab@C"));
+        assert!(targets[0].1.ends_with(r"\branches\00000000000000ab"));
+
+        // A branch root that is not `<mount>\branches\<id>` has no view of a
+        // second drive to offer, and no map is better than a wrong one.
+        assert!(
+            build_winfsp_overlay_device_map(
+                Path::new(r"D:\ah\ws"),
+                &mount.join("elsewhere").join(id).join("ah").join("ws"),
+                "token",
+                &[PathBuf::from(r"C:\carve")],
+            )
+            .is_none()
+        );
     }
 
     #[cfg(target_os = "windows")]

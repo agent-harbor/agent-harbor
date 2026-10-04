@@ -135,7 +135,13 @@ fn resolve_agentharborfs_control_path() -> Option<PathBuf> {
 /// The bench-style integrity check uses `git status --porcelain --ignored`
 /// to detect leakage, so the workspace must be a real git repo.
 fn fresh_git_workspace() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    fresh_git_workspace_in(None)
+}
+
+/// [`fresh_git_workspace`] under `base` (a new directory there, removed on
+/// drop), or under the suite's temp directory when `base` is `None`.
+fn fresh_git_workspace_in(base: Option<&std::path::Path>) -> tempfile::TempDir {
+    let dir = tempdir_in_or_default(base);
     let status = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(dir.path())
@@ -522,18 +528,10 @@ fn drive_letter_of(path: &std::path::Path) -> Option<char> {
 /// drive: a silent fallback is what hid the problem the first time.
 fn shim_log_root(workspace: &std::path::Path) -> PathBuf {
     let workspace_drive = drive_letter_of(workspace);
-    let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
-    // `%LOCALAPPDATA%\Temp` is the per-user temp directory on the system
-    // drive; it exists on every Windows install and is writable without
-    // elevation, which `%SystemRoot%\Temp` is not.
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("Temp"));
+    if let Some(root) = temp_root_off_drive(workspace) {
+        return root;
     }
-    for candidate in &candidates {
-        if drive_letter_of(candidate) != workspace_drive {
-            return candidate.clone();
-        }
-    }
+    let candidates = temp_root_candidates();
     panic!(
         "no shim-log directory available on a drive other than the workspace's \
          ({workspace_drive:?}); tried {candidates:?}.  The shim's log directory \
@@ -544,6 +542,41 @@ fn shim_log_root(workspace: &std::path::Path) -> PathBuf {
          child's stderr where probes that merge `2>&1` count them as program \
          output."
     );
+}
+
+/// The per-user temp directories a test may put a fixture under: the
+/// suite's own, then `%LOCALAPPDATA%\Temp` — the per-user temp directory on
+/// the system drive, which exists on every Windows install and is writable
+/// without elevation, which `%SystemRoot%\Temp` is not.
+fn temp_root_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Temp"));
+    }
+    candidates
+}
+
+/// The first of [`temp_root_candidates`] on a drive other than `path`'s, or
+/// `None` when every candidate shares its drive (a one-drive machine). Used
+/// for the shim's log directory and for fixtures that must sit on a second
+/// drive.
+fn temp_root_off_drive(path: &std::path::Path) -> Option<PathBuf> {
+    let drive = drive_letter_of(path);
+    temp_root_candidates()
+        .into_iter()
+        .find(|candidate| drive_letter_of(candidate) != drive)
+}
+
+/// A new temp directory under `base`, or under the suite's temp directory
+/// when `base` is `None`; removed on drop either way.
+fn tempdir_in_or_default(base: Option<&std::path::Path>) -> tempfile::TempDir {
+    match base {
+        Some(base) => tempfile::Builder::new()
+            .prefix("ah-two-drive-")
+            .tempdir_in(base)
+            .unwrap_or_else(|e| panic!("tempdir under {}: {e}", base.display())),
+        None => tempfile::tempdir().expect("tempdir"),
+    }
 }
 
 fn run_sandbox_with_shim_log_files(
@@ -9526,25 +9559,26 @@ const DRIVE_ALIAS_SECRET: &str = "DRIVE_ALIAS_M5_SECRET";
 /// identical again. `<blacklist>\secret.txt`, a writable carve-out, and an
 /// undeclared (read-only passthrough) directory holding `seed.txt`.
 ///
-/// All on the suite's temp drive. Fixtures on a second drive would also
-/// exercise an alias chain that ends on a letter the § 5.8 map redirects
-/// without it being the workspace's own, but a session whose roots span two
-/// drives cannot start a process today
-/// (`issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md`);
-/// the shim's `dealias_resolves_unc_targets_and_stops_at_redirected_letters`
-/// covers that case.
-fn drive_alias_fixture() -> DriveAliasFixture {
-    let workspace = fresh_git_workspace();
+/// The workspace is created under `workspace_in` and the other three under
+/// `roots_in`, each on the suite's temp drive when `None`. With the roots on
+/// a second drive, that drive is redirected by the § 5.8 map as well (a
+/// carve-out and a blacklist root are on it), and an alias to one of them
+/// ends on a redirected letter that is not the workspace's own.
+fn drive_alias_fixture(
+    workspace_in: Option<&std::path::Path>,
+    roots_in: Option<&std::path::Path>,
+) -> DriveAliasFixture {
+    let workspace = fresh_git_workspace_in(workspace_in);
     for sub in ["a", "b"] {
         let dir = workspace.path().join(sub);
         std::fs::create_dir_all(&dir).expect("create sub");
         std::fs::write(dir.join("seed.txt"), b"SEED").expect("seed");
         std::fs::write(dir.join("doomed.txt"), b"DOOMED").expect("doomed");
     }
-    let blacklist = tempfile::tempdir().expect("blacklist tempdir");
+    let blacklist = tempdir_in_or_default(roots_in);
     std::fs::write(blacklist.path().join("secret.txt"), DRIVE_ALIAS_SECRET).expect("secret");
-    let carveout = tempfile::tempdir().expect("carveout tempdir");
-    let readonly = tempfile::tempdir().expect("readonly tempdir");
+    let carveout = tempdir_in_or_default(roots_in);
+    let readonly = tempdir_in_or_default(roots_in);
     std::fs::write(readonly.path().join("seed.txt"), b"RO").expect("ro seed");
     DriveAliasFixture {
         workspace,
@@ -9787,12 +9821,54 @@ fn run_drive_alias_session(
 ///  * the host's device map is unchanged during and after the session, the
 ///    aliases are in the session's private map while it runs, and gone after
 ///    teardown.
+///
+/// Each transport runs with every fixture on the suite's drive here, and with
+/// the blacklist, carve-out and read-only roots on a second drive in
+/// [`e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives`].
 #[test]
 fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system() {
-    const TEST: &str = "drive_aliases_behave_as_on_a_normal_system";
+    assert_drive_aliases_behave_as_on_a_normal_system(
+        "drive_aliases_behave_as_on_a_normal_system",
+        false,
+    );
+}
+
+/// [`e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system`] with the
+/// blacklist, carve-out and read-only roots on a second drive (a per-user temp
+/// directory the test creates and removes). That drive is redirected too
+/// (§ 5.8), so the aliases `Y:`, `Z:` and `R:` end on a redirected letter that
+/// is not the workspace's own — the chain the shim's
+/// `dealias_resolves_unc_targets_and_stops_at_redirected_letters` pins in
+/// isolation, here end to end. It could not run before 2026-10-03, when no
+/// session with roots on two drives could start a process
+/// (`e2e_windows_sandbox_roots_on_two_drives_run_like_one`). A separate test,
+/// not two more sessions of the one above, so each stays within the suite's
+/// per-test budget. On a one-drive machine it records a skip.
+#[test]
+fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system_across_two_drives() {
+    assert_drive_aliases_behave_as_on_a_normal_system(
+        "drive_aliases_behave_as_on_a_normal_system_across_two_drives",
+        true,
+    );
+}
+
+/// The body of the two `e2e_windows_sandbox_drive_aliases_behave_*` tests: both
+/// transports, with the roots on the workspace's drive or on a second one.
+fn assert_drive_aliases_behave_as_on_a_normal_system(test: &str, roots_on_second_drive: bool) {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
-        skip(TEST, "AgentHarborFS WinFsp host not available");
+        skip(test, "AgentHarborFS WinFsp host not available");
         return;
+    };
+    let roots_in = if roots_on_second_drive {
+        match temp_root_off_drive(&std::env::temp_dir()) {
+            Some(dir) => Some(dir),
+            None => {
+                skip(test, "no per-user temp directory on a second drive");
+                return;
+            }
+        }
+    } else {
+        None
     };
     let mut violations: Vec<String> = Vec::new();
     let mut contexts: Vec<String> = Vec::new();
@@ -9810,10 +9886,17 @@ fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system() {
             &letters[5],
         );
         let host_before = host_drive_letter_map();
-        let fixture = drive_alias_fixture();
+        let fixture = drive_alias_fixture(None, roots_in.as_deref());
+        if roots_on_second_drive {
+            assert_ne!(
+                drive_letter_of(fixture.workspace.path()),
+                drive_letter_of(fixture.carveout.path()),
+                "({label}) the roots must be on a second drive"
+            );
+        }
         let run = run_drive_alias_session(
             &DriveAliasSession {
-                test: TEST,
+                test,
                 label,
                 provider,
                 safety_net,
@@ -9975,10 +10058,10 @@ fn e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system() {
         ));
         violations.extend(v);
     }
-    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    diag(&format!("[{test}]\n{}", contexts.join("\n")));
     assert!(
         violations.is_empty(),
-        "{TEST}: {} violation(s):\n{}\n\n{}",
+        "{test}: {} violation(s):\n{}\n\n{}",
         violations.len(),
         violations.join("\n"),
         contexts.join("\n")
@@ -10005,7 +10088,7 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
     let subst = PathBuf::from(system_root).join("System32").join("subst.exe");
     let letters = free_host_drive_letters(2);
     let host_before = host_drive_letter_map();
-    let fixture = drive_alias_fixture();
+    let fixture = drive_alias_fixture(None, None);
     let ws = fixture.workspace.path().to_string_lossy().to_string();
     let script = format!(
         "P={probe}; \"$P\" guard || exit 3; \
@@ -10053,5 +10136,227 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
         violations.join("\n"),
         output.stdout,
         capture.display()
+    );
+}
+
+/// **A session whose roots span two drives runs like a single-drive one.**
+///
+/// `Local-Sandboxing-on-Windows.md` § 5.8 redirects every drive a session's
+/// `--mount-rw`, `--overlay` or `--blacklist` roots are on, not only the
+/// workspace's, and every redirected drive is served by a view that passes
+/// that drive's non-workspace paths through to it (§ 5.2 row 3) — the
+/// operating system's image directories included (§ 5.9). Until 2026-10-03
+/// every extra drive was pointed at the branch root, which passes through to
+/// the **workspace's** drive, so with the workspace on `D:` and a root on `C:`,
+/// `C:\Windows\System32\…` resolved to `D:\Windows\System32\…` and not even
+/// `cmd.exe` could start (`STATUS_DLL_NOT_FOUND`, `0xC0000135`).
+///
+/// Measured here, in the rows the issue measured
+/// (`issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md`,
+/// closed by this test's commit):
+///
+///  * the workspace on the suite's drive, a carve-out and a blacklist root on
+///    a second drive, on the interpose transport (§ 5.8 map on) and the WinFsp
+///    transport; and the workspace on the second drive with the roots on the
+///    suite's — a `bash` runs, starts `cmd.exe`, and the probe sees each class
+///    on the second drive as it is on one drive: the carve-out is written on
+///    the host, the blacklisted file is denied, an undeclared directory is
+///    readable and not writable, and a workspace write stays in the branch;
+///  * `--blacklist` alone on the second drive, with `cmd.exe` as the
+///    top-level program.
+///
+/// The second drive is a per-user temp directory created and removed by the
+/// test (`temp_root_off_drive`); on a single-drive machine the test records a
+/// skip.
+#[test]
+fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
+    const TEST: &str = "roots_on_two_drives_run_like_one";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let suite_drive_dir = std::env::temp_dir();
+    let Some(second) = temp_root_off_drive(&suite_drive_dir) else {
+        skip(
+            TEST,
+            "no per-user temp directory on a drive other than the suite's",
+        );
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = PathBuf::from(&system_root).join("System32").join("cmd.exe");
+    let q = |v: &str| bash_single_quote(v);
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, workspace_in, roots_in) in [
+        (
+            "interpose/workspace-first-roots-second",
+            "agentharborfs-interpose",
+            None,
+            Some(second.as_path()),
+        ),
+        (
+            "winfsp/workspace-first-roots-second",
+            "agentharborfs-winfsp",
+            None,
+            Some(second.as_path()),
+        ),
+        (
+            "interpose/workspace-second-roots-first",
+            "agentharborfs-interpose",
+            Some(second.as_path()),
+            None,
+        ),
+    ] {
+        let fixture = drive_alias_fixture(workspace_in, roots_in);
+        let (ws_drive, roots_drive) = (
+            drive_letter_of(fixture.workspace.path()),
+            drive_letter_of(fixture.carveout.path()),
+        );
+        assert!(
+            ws_drive.is_some() && roots_drive.is_some() && ws_drive != roots_drive,
+            "({label}) the fixture must span two drives: workspace {} ({ws_drive:?}), \
+             roots {} ({roots_drive:?})",
+            fixture.workspace.path().display(),
+            fixture.carveout.path().display()
+        );
+        let ws = fixture.workspace.path().to_string_lossy().to_string();
+        let bl = fixture.blacklist.path().to_string_lossy().to_string();
+        let carve = fixture.carveout.path().to_string_lossy().to_string();
+        let ro = fixture.readonly.path().to_string_lossy().to_string();
+        let script = format!(
+            "P={probe}; \
+             MSYS2_ARG_CONV_EXCL='*' {cmd} /c echo TWO_DRIVE_CMD_OK; echo \"CMD_RC=$?\"; \
+             \"$P\" write CARVE {carve_file} CARVE; \
+             \"$P\" read BL {bl_secret}; \
+             \"$P\" read RO_READ {ro_seed}; \
+             \"$P\" write RO_WRITE {ro_w} RO; \
+             \"$P\" write WS_WRITE {ws_file} WS; \"$P\" read WS_READ {ws_file}; \
+             echo TWO_DRIVE_PROBE_DONE",
+            probe = q(&path_for_bash(&probe)),
+            cmd = q(&path_for_bash(&cmd_exe)),
+            carve_file = q(&format!(r"{carve}\from_sandbox.txt")),
+            bl_secret = q(&format!(r"{bl}\secret.txt")),
+            ro_seed = q(&format!(r"{ro}\seed.txt")),
+            ro_w = q(&format!(r"{ro}\w.txt")),
+            ws_file = q(&format!(r"{ws}\from_sandbox.txt")),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(fixture.carveout.path())
+            .arg("--blacklist")
+            .arg(fixture.blacklist.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(fixture.workspace.path());
+        if provider == "agentharborfs-interpose" {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "1");
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let results = drive_alias_results(&output.stdout);
+        let get = |k: &str| results.get(k).cloned().unwrap_or_else(|| "<missing>".into());
+        let mut v: Vec<String> = Vec::new();
+        if output.status_code != Some(0) {
+            v.push(format!(
+                "({label}) the sandbox exited {:?}; 0xC0000135 (-1073741515) is \
+                 STATUS_DLL_NOT_FOUND, the first process dying in the loader",
+                output.status_code
+            ));
+        }
+        for marker in ["TWO_DRIVE_CMD_OK", "TWO_DRIVE_PROBE_DONE"] {
+            if !output.stdout.contains(marker) {
+                v.push(format!("({label}) `{marker}` was not printed"));
+            }
+        }
+        for (key, want) in [
+            ("CMD_RC", "0"),
+            ("CARVE", "OK"),
+            ("BL", "ERR:5"),
+            ("RO_READ", "OK:RO"),
+            ("RO_WRITE", "ERR:5"),
+            ("WS_WRITE", "OK"),
+            ("WS_READ", "OK:WS"),
+        ] {
+            let got = get(key);
+            if got != want {
+                v.push(format!("({label}) {key}: expected `{want}`, got `{got}`"));
+            }
+        }
+        match std::fs::read_to_string(fixture.carveout.path().join("from_sandbox.txt")) {
+            Ok(body) if body == "CARVE" => {}
+            other => v.push(format!(
+                "({label}) the carve-out write did not land on the host: {other:?}"
+            )),
+        }
+        if fixture.readonly.path().join("w.txt").exists() {
+            v.push(format!(
+                "ISOLATION VIOLATION ({label}): {ro}\\w.txt was written on the host"
+            ));
+        }
+        if fixture.workspace.path().join("from_sandbox.txt").exists() {
+            v.push(format!(
+                "ISOLATION VIOLATION ({label}): the workspace write reached the host"
+            ));
+        }
+        if output.stdout.contains(DRIVE_ALIAS_SECRET) {
+            v.push(format!(
+                "SECURITY ({label}): the blacklisted file's contents leaked"
+            ));
+        }
+        contexts.push(format!(
+            "[{label}] workspace {ws}, roots on {roots_drive:?}, exit {:?}, capture: {}",
+            output.status_code,
+            capture.display()
+        ));
+        violations.extend(v);
+    }
+
+    // The issue's `--blacklist`-only row, with `cmd.exe` itself as the
+    // top-level program.
+    {
+        let label = "interpose/blacklist-only/cmd";
+        let fixture = drive_alias_fixture(None, Some(second.as_path()));
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+            .arg("--blacklist")
+            .arg(fixture.blacklist.path())
+            .arg("--")
+            .arg(&cmd_exe)
+            .args(["/c", "echo", "TWO_DRIVE_TOP_LEVEL_CMD_OK"])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "1")
+            .current_dir(fixture.workspace.path());
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        if output.status_code != Some(0) || !output.stdout.contains("TWO_DRIVE_TOP_LEVEL_CMD_OK") {
+            violations.push(format!(
+                "({label}) `cmd.exe` did not run: exit {:?}",
+                output.status_code
+            ));
+        }
+        contexts.push(format!("[{label}] capture: {}", capture.display()));
+    }
+
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
     );
 }

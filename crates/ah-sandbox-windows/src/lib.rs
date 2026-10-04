@@ -189,20 +189,24 @@ pub fn safety_net_unreachable_target(session_id: &str) -> String {
 /// live at `<mount>\branches\<id>\ah\dev\agent-harbor\...`.
 ///
 /// This plan installs a per-process device map on the launched child
-/// that redirects one or more drive letters into the branch root in
-/// NT-object form (`\??\<mount>\branches\<id>`), so the child sees its
-/// CWD at the original host path and every drive in scope of the spec
-/// §5.2 path-policy classes routes through the AgentHarborFS overlay.  The
-/// per-drive policy enforcement (workspace CoW / overlay-cache / RO
-/// passthrough / blacklisted / persistent carve-out) is consulted at
-/// the AgentHarborFS layer; the device map just makes the right drive
-/// letters point at the policy-aware overlay.
+/// that redirects one or more drive letters into the AgentHarborFS mount
+/// in NT-object form, so the child sees its CWD at the original host path
+/// and every drive in scope of the spec §5.2 path-policy classes routes
+/// through the AgentHarborFS adapter.  The per-drive policy enforcement
+/// (workspace CoW / overlay-cache / RO passthrough / blacklisted /
+/// persistent carve-out) is consulted at the AgentHarborFS layer; the
+/// device map just makes the right drive letters point at it.
 ///
-/// `drives` MUST contain at least the workspace's drive letter.  For
-/// multi-drive scope (paths under `--mount-rw`, `--overlay`, or
-/// `--blacklist` that live on other drives) the sandbox adds those
-/// drives too; otherwise the per-process device map's recursive
-/// `\??\C:\…` resolution wouldn't find the target's host volume.
+/// `drives` MUST contain at least the workspace's drive letter, pointed at
+/// the branch root (`<mount>\branches\<id>`), which is shaped like that
+/// drive.  For multi-drive scope (paths under `--mount-rw`, `--overlay`,
+/// or `--blacklist` that live on other drives) the sandbox adds those
+/// drives too, each pointed at the branch's view of **that** drive,
+/// `<mount>\branches\<id>@<L>`, whose paths pass through to `<L>:` itself.
+/// Pointing a second drive at the branch root instead sends its paths to
+/// the workspace's drive, and no process can start
+/// (`Local-Sandboxing-on-Windows.md` § 5.8, "Every redirected drive is
+/// served as itself"; `build_winfsp_overlay_device_map` in `ah-cli`).
 ///
 /// The plan is per-process; the device map is installed before
 /// `ResumeThread` and lives only as long as the child process.  It
@@ -226,7 +230,8 @@ pub struct WinFspOverlayDriveRedirect {
     /// `:`.  Validated by `device_map_per_process::validate_drive`.
     pub drive: String,
     /// NT object path the drive redirects to, in the form
-    /// `\??\<absolute Windows path>` — typically the branch root.
+    /// `\??\<absolute Windows path>` — the branch root for the workspace's
+    /// drive, the branch's view of the drive (`<id>@<L>`) for any other.
     /// Use [`nt_symbolic_link_target_for_win32_path`] to construct.
     pub overlay_target: String,
 }
