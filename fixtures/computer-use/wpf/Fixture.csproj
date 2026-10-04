@@ -1,10 +1,56 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!--
+    WPF test fixture for computer-use accessibility testing (Windows).
+
+    TargetFramework: net10.0-windows, not net8.0-windows.
+    ======================================================
+    This was `net8.0-windows` from the day the fixture was written until the
+    day it was first compiled, which are not the same day: nothing had ever
+    built it.  The Windows toolchain this repository pins is declared in
+    `repro.nim`, and the `dotnet-sdk` package it resolves ships exactly one
+    runtime band.  Measured on the win-arm64 guest with that pinned SDK
+    (10.0.300) and nothing else installed, a net8.0-windows build compiles and
+    then refuses to start:
+
+        You must install or update .NET to run this application.
+        Framework: 'Microsoft.NETCore.App', version '8.0.0' (arm64)
+        The following frameworks were found:
+          10.0.8 at [...\shared\Microsoft.NETCore.App]
+
+    A framework-dependent app does not roll forward across a major version by
+    default, so the fixture would need a .NET 8 desktop runtime *in addition*
+    to the pinned SDK — a second, undeclared dependency, which is the class of
+    thing `repro.nim` exists to eliminate.  Targeting the band the pinned SDK
+    ships makes the toolchain declaration sufficient on its own.
+
+    No RuntimeIdentifier, deliberately.
+    ===================================
+    WPF on ARM64 needs `Microsoft.WindowsDesktop.App` built for arm64, which
+    is the detail worth checking rather than assuming.  The pinned SDK archive
+    carries it (`shared\Microsoft.WindowsDesktop.App\10.0.8`, arm64) together
+    with the matching `packs\Microsoft.WindowsDesktop.App.Ref`, so the build
+    needs no NuGet download for it and the result runs natively.
+
+    Given that, pinning `<RuntimeIdentifier>win-arm64</RuntimeIdentifier>`
+    would be a regression, not a fix: the SDK already derives a native apphost
+    from its own RID (the launch error above reports `Architecture: arm64`
+    from an unpinned build), and hardcoding one would make the same fixture
+    unbuildable-as-intended on the x64 Windows runners M4 also targets.
+  -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <RootNamespace>AgentHarbor.Fixture.Wpf</RootNamespace>
+
+    <!-- The fixture is launched as `Fixture.exe`; say so rather than relying
+         on the apphost defaulting to on. -->
+    <UseAppHost>true</UseAppHost>
+
+    <!-- Nothing about this fixture is version-stamped, and a build that
+         differs by machine is a worse artifact to compare trees against. -->
+    <Deterministic>true</Deterministic>
   </PropertyGroup>
 
 </Project>

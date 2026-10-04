@@ -183,9 +183,10 @@
     - =fixtures/computer-use/electron/= — Electron fixture (main.js, index.html, package.json, golden-contract.json)
     - =fixtures/computer-use/gtk/= — GTK fixture (fixture.py, golden-contract.json)
     - =fixtures/computer-use/appkit/= — AppKit fixture (fixture.m, Info.plist, golden-contract.json)
-    - =fixtures/computer-use/wpf/= — WPF fixture (Fixture.csproj, MainWindow.xaml, MainWindow.xaml.cs, golden-contract.json)
+    - =fixtures/computer-use/wpf/= — WPF fixture (Fixture.csproj, App.xaml, App.xaml.cs, MainWindow.xaml, MainWindow.xaml.cs, golden-contract.json)
+    - =scripts/build-computer-use-wpf-fixture.sh= — WPF fixture build (Windows)
     - =tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh= — smoke test
-    - =Justfile= — =computer-use-fixtures-smoke= target
+    - =Justfile= — =computer-use-fixtures-smoke=, =computer-use-wpf-fixture-build= targets
 
 ** M0.b: Linux substrate and Linux doctor --json
    :PROPERTIES:
@@ -4386,7 +4387,114 @@
 
 *** Implementation Details
 
+**** The WPF fixture had never been compiled
+
+     Every test in this milestone asserts against
+     =fixtures/computer-use/wpf/=, and until this work nothing had ever built
+     it. It was source, not an application: no =.sln=, no CI job, no
+     =Justfile= recipe, and the fixture smoke suite checked only that the
+     files existed and that =golden-contract.json= parsed. Three defects had
+     therefore never had the chance to be noticed, and a fourth was found on
+     the way.
+
+     1. *No entry point.* There was no =App.xaml=, no =App.xaml.cs=, no
+        =Program=/=Main=. An SDK-style WPF =WinExe= gets its =Main= from the
+        markup compiler, which emits one only for the project's
+        =ApplicationDefinition= — the =App.xaml= that Microsoft.NET.Sdk's
+        default item globs pick up by filename. Measured with the pinned SDK
+        on the win-arm64 guest, the pristine fixture failed with =error
+        CS5001: Program does not contain a static 'Main' method suitable for
+        an entry point=. Fixed by adding =App.xaml= (=StartupUri= to
+        =MainWindow.xaml=) and its code-behind.
+
+     2. *Ctrl+S was dead.* =MainWindow.xaml= bound the accelerator to
+        ={Binding SaveCommand}= against a window with no =DataContext=, and
+        no =SaveCommand= existed anywhere in the fixture. WPF resolves such a
+        binding to null and swallows it: no build error, no warning, no
+        runtime message — the key simply did nothing. Since
+        =e2e_windows_current_user_form_fill_and_shortcut= drives Ctrl+S
+        through the production input path and then reads the status back,
+        this had to become real behaviour. Fixed with a =CommandBinding= on
+        the framework command =ApplicationCommands.Save= plus an =Executed=
+        handler, which needs no view model, no =ICommand= implementation and
+        no =DataContext=, and adds no node to the exposed UIA tree (a menu
+        would have). The handler sets =Status: Saved=, which is what the
+        AppKit fixture's =saveAction= sets — this is behaviour, not a
+        fixture-side test hook: it is reachable only through the keyboard and
+        exposes no API for a test to call.
+
+     3. *=RuntimeIdentifier= — refuted as a defect, but the adjacent runtime
+        problem was real.* An unpinned build already produces a native arm64
+        apphost, because the SDK derives the RID from its own; pinning
+        =win-arm64= would instead make the fixture unbuildable-as-intended on
+        the x64 Windows runners M4 also targets, so none was added. What
+        *was* broken is that the fixture targeted =net8.0-windows= while the
+        toolchain the repository can pin ships a single, later runtime band.
+        A framework-dependent app does not roll forward across a major
+        version, so the =net8.0= build compiled and then refused to start:
+        "You must install or update .NET to run this application. Framework:
+        'Microsoft.NETCore.App', version '8.0.0' (arm64)". The fixture now
+        targets =net10.0-windows=, the band the pinned SDK provides. WPF on
+        ARM64 needs =Microsoft.WindowsDesktop.App= built for arm64 rather
+        than only the base runtime; the pinned archive was checked and
+        carries both it and the matching
+        =packs\Microsoft.WindowsDesktop.App.Ref=, so the fixture builds with
+        =--source= pointed at a nonexistent directory — no NuGet fetch.
+
+     4. *The status label could not satisfy its own contract.* The label
+        carried a constant =AutomationProperties.Name="Status"=, while
+        =golden-contract.json= freezes ={ "role": "label", "name": "Status:
+        Ready" }=. No reader could reconcile the two. The name is now set in
+        code-behind and tracks the displayed text, which is exactly what the
+        AppKit fixture's =setStatusText:= does.
+
+**** Closing the toolchain gap
+
+     The guest had no .NET SDK and no .NET runtime at all. The toolchain was
+     added where the repository keeps its Windows toolchain — =repro.nim=,
+     which =just='s =windows-shell= activates via =repro exec= — as
+     ="dotnet-sdk >=10"=. The Reprobuild catalog already carries that package
+     with a content-addressed win-arm64 realization, so the declaration pins
+     the artifact rather than describing an installation. An ad-hoc installer
+     on the runner was rejected for the same reason the repository rejects
+     =appium driver install mac2=: it pins nothing and is not reproducible.
+
+     The build itself is =scripts/build-computer-use-wpf-fixture.sh=, driven
+     by =just computer-use-wpf-fixture-build= and by the fixture smoke suite,
+     so there is one build path rather than one per caller. It refuses to run
+     off Windows and refuses to install anything when =dotnet= is absent;
+     output and intermediates go to =target/= so =fixtures/= stays source.
+
+**** Measured on the guest (win-arm64, Windows 11 Pro 10.0.26200)
+
+     - =dotnet build= of the fixed fixture succeeds, and fails with the
+       CS5001 above the moment =App.xaml= is removed.
+     - The built =Fixture.exe= launches in the interactive session, stays up,
+       and enumerates as =MainWindowTitle = 'Agent Harbor Test Fixture'=.
+     - Its UIA subtree contains every node the golden contract names:
+       =Edit "Username"= and =Edit "Password"= (enabled, focusable), =Button
+       "Login"= (enabled, focusable), =Button "Disabled Action"=
+       (=IsEnabled=False=), and =Text "Status: Ready"=.
+     - Real keyboard input (=SendKeys ^s=, and independently =keybd_event=
+       with VK_CONTROL + 'S') moves that node from =Status: Ready= to
+       =Status: Saved=.
+     - =CloseMainWindow= exits the process with code 0.
+
+     This is groundwork for M4.a, not M4.a: no Appium/NovaWindows path, no
+     =desktop_get_tree=, and no production input path is involved yet — the
+     keyboard injection above is a hand-rolled probe used to prove the
+     fixture responds, and the milestone's own tests must drive the public
+     desktop API instead.
+
 *** Key Source Files
+    - =fixtures/computer-use/wpf/= — =App.xaml=, =App.xaml.cs=,
+      =MainWindow.xaml=, =MainWindow.xaml.cs=, =Fixture.csproj=,
+      =golden-contract.json=
+    - =scripts/build-computer-use-wpf-fixture.sh= — the single build path
+    - =repro.nim= — ="dotnet-sdk >=10"=, the pinned Windows toolchain entry
+    - =tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh=
+      — WPF build check on Windows; Ctrl+S wiring, cross-fixture Save-status
+      parity and contract/label-text checks on every host
 
 *** Outstanding Tasks
     - [ ] Keep the public contract independent of which Appium Windows driver implementation is active.
