@@ -871,3 +871,266 @@ fn a_branch_path_crosses_a_link_only_through_a_component_before_the_last() {
     assert!(!core.branch_path_crosses_link(branch, p("/a/other/x")));
     assert!(!core.branch_path_crosses_link(branch, p("/")));
 }
+
+// ── Links already in the workspace: the branch's lower layer ─────────────
+//
+// A junction or symbolic link that is in the host workspace before the
+// session is in the overlay's lower layer, not a node of the branch.  § 1.2
+// asks the same of it as of a link the session creates: a path through it
+// is followed through the session's own view and classified where it
+// leads, so the link's path and its target's path name one branch object.
+// Until 2026-10-05 the host kernel followed it to the HOST target, and a
+// write through it copied the file up a second time under the link's path.
+#[cfg(windows)]
+mod lower_layer_links {
+    use super::*;
+    use crate::config::CopyUpMode;
+    use agentharborfs_proto::messages::{IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK};
+
+    /// `mklink /J link target` on the host — no privilege needed.
+    fn host_junction(link: &Path, target: &Path) {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let output = std::process::Command::new(Path::new(&system_root).join(r"System32\cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(output.status.success(), "mklink /J: {output:?}");
+    }
+
+    /// Relative host symbolic links — `dir_link` to the directory
+    /// `dir_target`, `file_link` to the file `file_target` — when the host
+    /// lets this user create them (developer mode or the privilege);
+    /// `false` when it does not.
+    fn host_symlinks(
+        dir_link: &Path,
+        dir_target: &str,
+        file_link: &Path,
+        file_target: &str,
+    ) -> bool {
+        std::os::windows::fs::symlink_dir(dir_target, dir_link).is_ok()
+            && std::os::windows::fs::symlink_file(file_target, file_link).is_ok()
+    }
+
+    fn write(path: &Path, content: &str) {
+        std::fs::write(path, content).expect("write the served object");
+    }
+
+    #[test]
+    fn a_path_through_a_lower_junction_and_its_targets_path_are_one_file() {
+        let s = Session::new();
+        host_junction(&s.ws("l_hostjunc"), &s.ws("tdir"));
+
+        // Written through the target's path, read through the link's.
+        write(
+            &s.create(&s.ws("tdir").join("inner.txt")).unwrap(),
+            "CHANGED",
+        );
+        let through = s.open(&s.ws("l_hostjunc").join("inner.txt"), O_RDONLY).unwrap();
+        assert_eq!(through.path, s.bs("tdir").join("inner.txt"));
+        assert_eq!(
+            s.read(&s.ws("l_hostjunc").join("inner.txt")).unwrap(),
+            "CHANGED"
+        );
+
+        // Created through the link, seen under the target's name.
+        let landed = s.create(&s.ws("l_hostjunc").join("new.txt")).expect("create through link");
+        assert_eq!(landed, s.bs("tdir").join("new.txt"));
+        write(&landed, "NEW");
+        assert_eq!(s.read(&s.ws("tdir").join("new.txt")).unwrap(), "NEW");
+        let stat = s.core.stat(&s.pid, &s.ws("l_hostjunc").join("new.txt")).expect("stat");
+        assert_eq!(stat.st_size, 3);
+
+        // Nothing under the link's own name, nothing on the host.
+        assert!(
+            !s.bs("l_hostjunc").exists(),
+            "no second copy under the link's path"
+        );
+        assert_eq!(
+            std::fs::read_to_string(s.ws("tdir").join("inner.txt")).unwrap(),
+            "INNER"
+        );
+        assert!(!s.ws("tdir").join("new.txt").exists());
+    }
+
+    #[test]
+    fn a_lower_junction_opened_itself_is_reported_as_the_host_reports_it() {
+        let s = Session::new();
+        host_junction(&s.ws("l_hostjunc"), &s.ws("tdir"));
+        let stored = format!(r"\??\{}", s.ws("tdir").display());
+
+        // The answer to FSCTL_GET_REPARSE_POINT: the SubstituteName as the
+        // host stores it, and a junction (not a directory symbolic link).
+        assert_eq!(
+            s.core.link_query(&s.pid, &s.ws("l_hostjunc")).expect("query"),
+            (stored.clone(), LinkKind::Junction)
+        );
+        let link = s.open(&s.ws("l_hostjunc"), O_RDONLY | O_NOFOLLOW).expect("open the junction");
+        assert_eq!(link.reparse_tag, IO_REPARSE_TAG_MOUNT_POINT);
+        assert!(link.path.is_dir(), "a directory-shaped placeholder");
+        assert!(
+            !s.backstore_has_link_at("l_hostjunc"),
+            "never a reparse point in the backstore"
+        );
+        // Still the link after being opened itself, and still followed.
+        assert_eq!(
+            s.core.link_query(&s.pid, &s.ws("l_hostjunc")).unwrap(),
+            (stored, LinkKind::Junction)
+        );
+        assert_eq!(
+            s.read(&s.ws("l_hostjunc").join("inner.txt")).unwrap(),
+            "INNER"
+        );
+
+        let lstat = s.core.lstat(&s.pid, &s.ws("l_hostjunc")).expect("lstat");
+        assert_eq!(
+            lstat.st_mode & crate::platform::S_IFMT,
+            crate::platform::S_IFLNK
+        );
+        let stat = s.core.stat(&s.pid, &s.ws("l_hostjunc")).expect("stat");
+        assert_eq!(
+            stat.st_mode & crate::platform::S_IFMT,
+            crate::platform::S_IFDIR
+        );
+    }
+
+    #[test]
+    fn a_lower_junction_is_listed_as_a_junction() {
+        let s = Session::new();
+        host_junction(&s.ws("l_hostjunc"), &s.ws("tdir"));
+        let entries = s.core.readdir_plus(&s.pid, s.ws.path()).expect("list the workspace");
+        let entry = entries.iter().find(|(entry, _)| entry.name == "l_hostjunc").expect("listed");
+        assert_eq!(entry.0.link_kind, Some(LinkKind::Junction));
+    }
+
+    #[test]
+    fn lower_symbolic_links_are_followed_relative_to_their_directory() {
+        let s = Session::new();
+        if !host_symlinks(&s.ws("l_symdir"), "tdir", &s.ws("l_symfile"), "tfile.txt") {
+            tracing::warn!("skipped: this user cannot create host symbolic links");
+            return;
+        }
+        write(
+            &s.create(&s.ws("tdir").join("inner.txt")).unwrap(),
+            "CHANGED",
+        );
+        assert_eq!(
+            s.read(&s.ws("l_symdir").join("inner.txt")).unwrap(),
+            "CHANGED"
+        );
+        assert_eq!(s.read(&s.ws("l_symfile")).unwrap(), "TFILE");
+        // A write through the file link lands in the branch copy of its target.
+        let landed = s.create(&s.ws("l_symfile")).expect("write through the file link");
+        assert_eq!(landed, s.bs("tfile.txt"));
+        assert_eq!(
+            s.core.link_query(&s.pid, &s.ws("l_symdir")).unwrap(),
+            ("tdir".to_string(), LinkKind::DirectorySymlink)
+        );
+        let link = s.open(&s.ws("l_symfile"), O_RDONLY | O_NOFOLLOW).unwrap();
+        assert_eq!(link.reparse_tag, IO_REPARSE_TAG_SYMLINK);
+        assert_eq!(std::fs::read_to_string(s.ws("tfile.txt")).unwrap(), "TFILE");
+    }
+
+    #[test]
+    fn a_lower_link_out_of_the_workspace_is_classified_by_its_target() {
+        let s = Session::new();
+        host_junction(&s.ws("l_out"), s.out.path());
+        host_junction(&s.ws("l_secret"), s.secret.path());
+
+        let read = s.open(&s.ws("l_out").join("outside.txt"), O_RDONLY).unwrap();
+        assert_eq!(read.path, s.out.path().join("outside.txt"));
+        match s.create(&s.ws("l_out").join("via.txt")) {
+            Err(FsError::AccessDenied) => {}
+            other => panic!("a write to a read-only directory through a link, got {other:?}"),
+        }
+        assert!(!s.out.path().join("via.txt").exists());
+        match s.open(&s.ws("l_secret").join("key"), O_RDONLY) {
+            Err(FsError::AccessDenied) => {}
+            other => panic!("a blacklisted target must stay denied through a link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_removed_lower_junction_is_gone_and_its_target_stays() {
+        let s = Session::new();
+        host_junction(&s.ws("l_hostjunc"), &s.ws("tdir"));
+        assert_eq!(
+            s.read(&s.ws("l_hostjunc").join("inner.txt")).unwrap(),
+            "INNER"
+        );
+
+        s.core
+            .rmdir(&s.pid, &s.ws("l_hostjunc"))
+            .expect("rmdir removes the link itself");
+        assert!(matches!(
+            s.open(&s.ws("l_hostjunc").join("inner.txt"), O_RDONLY),
+            Err(FsError::NotFound)
+        ));
+        assert_eq!(s.read(&s.ws("tdir").join("inner.txt")).unwrap(), "INNER");
+        assert!(
+            s.ws("l_hostjunc").join("inner.txt").exists(),
+            "the host keeps its link"
+        );
+
+        // A directory made in its place is a plain directory of the branch.
+        s.core.mkdir(&s.pid, &s.ws("l_hostjunc"), 0o755).expect("mkdir");
+        let made = s.create(&s.ws("l_hostjunc").join("x.txt")).expect("create");
+        assert_eq!(made, s.bs("l_hostjunc").join("x.txt"));
+    }
+
+    /// The WinFsp adapter's entry points (branch-explicit, VFS paths) report
+    /// a lower-layer link as a link and see a path through it as crossing
+    /// one — Windows-Sandbox-Transparency M4 left it reported as a plain
+    /// object.
+    #[test]
+    fn the_branch_explicit_entry_points_report_and_cross_a_lower_link() {
+        let ws = tempfile::tempdir().expect("workspace");
+        std::fs::create_dir_all(ws.path().join("tdir")).unwrap();
+        std::fs::write(ws.path().join("tdir").join("inner.txt"), "INNER").unwrap();
+        std::fs::create_dir_all(ws.path().join("plain")).unwrap();
+        host_junction(&ws.path().join("l_hostjunc"), &ws.path().join("tdir"));
+        let core = FsCore::new(FsConfig {
+            case_sensitivity: crate::config::CaseSensitivity::InsensitivePreserving,
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(ws.path().to_path_buf()),
+                copyup_mode: CopyUpMode::Lazy,
+                ..OverlayConfig::default()
+            },
+            ..FsConfig::default()
+        })
+        .expect("FsCore::new");
+        let pid = core.register_process_identity_simple(PID, 0, 0);
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let branch = core.branch_create_from_snapshot(snapshot, None).expect("branch");
+        let p = Path::new;
+
+        assert_eq!(
+            core.link_query_in_branch(branch, &pid, p("/l_hostjunc")).expect("a link"),
+            (
+                format!(r"\??\{}", ws.path().join("tdir").display()),
+                LinkKind::Junction
+            )
+        );
+        assert!(matches!(
+            core.link_query_in_branch(branch, &pid, p("/plain")),
+            Err(FsError::InvalidArgument)
+        ));
+        assert!(matches!(
+            core.link_query_in_branch(branch, &pid, p("/missing")),
+            Err(FsError::NotFound)
+        ));
+        assert!(core.branch_path_crosses_link(branch, p("/l_hostjunc/inner.txt")));
+        assert!(
+            core.branch_path_crosses_link(branch, p("/L_HOSTJUNC/inner.txt")),
+            "case-insensitive"
+        );
+        assert!(
+            !core.branch_path_crosses_link(branch, p("/l_hostjunc")),
+            "the link itself"
+        );
+        assert!(!core.branch_path_crosses_link(branch, p("/plain/x")));
+        assert!(!core.branch_path_crosses_link(branch, p("/tdir/inner.txt")));
+    }
+}

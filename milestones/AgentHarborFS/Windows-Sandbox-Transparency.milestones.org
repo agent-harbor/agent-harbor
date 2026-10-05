@@ -338,6 +338,13 @@
     Left as is: a link in the *lower layer* of a branch the adapter serves (a
     host-workspace link seen through WinFsp) is not reported as a link —
     unreachable today, since workspace paths go to the daemon.
+    Resolved 2026-10-05 with the same cause in the daemon, where it was
+    reachable: =FsCore= followed and reported only the branch's link nodes,
+    so a link already in the host workspace was left to the host and the
+    file behind it was copied up twice. Lower-layer links are now followed,
+    reported and crossed like link nodes, in the daemon and the adapter
+    alike (=Local-Sandboxing-on-Windows.md= § 5.11, "Links already in the
+    workspace").
 
 ** M5: Session-owned drive aliases
    :PROPERTIES:

@@ -50,15 +50,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo,
-    GetFileInformationByHandleEx, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+    GetFileInformationByHandleEx,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
-use windows_sys::Win32::System::Ioctl::{
-    FSCTL_DELETE_REPARSE_POINT, FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT,
-};
-
-/// `ERROR_NOT_A_REPARSE_POINT`.
-const ERROR_NOT_A_REPARSE_POINT: i32 = 4390;
+use windows_sys::Win32::System::Ioctl::{FSCTL_DELETE_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 
 /// Open the host object at `path` itself — a link is not followed — for
 /// reading its attributes (`write == false`) or for setting / deleting its
@@ -164,19 +159,11 @@ pub(crate) fn link_tag_of(attributes: u32, reparse_tag: u32) -> u32 {
 
 /// The reparse data (`REPARSE_DATA_BUFFER`) of the host link at `path`, not
 /// followed; `Ok(None)` when the object is not a link (no reparse point, or
-/// one with a tag [`host_link_tag`] does not report).
+/// one with a tag [`host_link_tag`] does not report).  The core reads the
+/// same data for a link in the overlay's lower layer, so it owns the query
+/// (`agentharborfs_core::win_host_object::link_reparse_data`).
 pub(crate) fn host_link_reparse_data(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    let file = open_link_itself(path, false)?;
-    let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
-    match fsctl(&file, FSCTL_GET_REPARSE_POINT, &[], &mut buf) {
-        Ok(n) => {
-            buf.truncate(n as usize);
-            let tag = agentharborfs_proto::reparse::reparse_tag_of(&buf).unwrap_or(0);
-            Ok(is_link_tag(tag).then_some(buf))
-        }
-        Err(e) if e.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT) => Ok(None),
-        Err(e) => Err(e),
-    }
+    agentharborfs_core::win_host_object::link_reparse_data(path)
 }
 
 /// `FSCTL_SET_REPARSE_POINT` with `data` on the host object at `path` — NTFS

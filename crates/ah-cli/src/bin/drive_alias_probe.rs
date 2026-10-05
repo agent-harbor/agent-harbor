@@ -84,6 +84,10 @@
 //!   the file is still the one it was (`Local-Sandboxing-on-Windows.md`
 //!   § 1.2; WinFsp's `Overwrite`). Run once on the host and once in the
 //!   sandbox on identical files, the outputs must agree.
+//! * `link <key> <path>` — how the link `path` is reported — its
+//!   `FindFirstFileW` entry, `FileAttributeTagInfo` and
+//!   `FSCTL_GET_REPARSE_POINT` on the link itself — and what a
+//!   `FileIdBothDirectoryInfo` listing through it returns.
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -2097,6 +2101,164 @@ mod win {
         print_result(&format!("{key}_SAME"), same);
     }
 
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileAttributeTagInfo`.
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
+    const FILE_FLAG_OPEN_REPARSE_POINT_: u32 = 0x0020_0000;
+    const FSCTL_GET_REPARSE_POINT_: u32 = 0x0009_00A8;
+    /// The two attribute bits that say what kind of object a name is.
+    const KIND_ATTRIBUTES: u32 = 0x10 /* DIRECTORY */ | 0x400 /* REPARSE_POINT */;
+
+    /// The SubstituteName of a `REPARSE_DATA_BUFFER` for a mount point or a
+    /// symbolic link (MS-FSCC 2.1.2.4 / 2.1.2.5): offsets are relative to
+    /// the path buffer, which follows a 4-byte (mount point) or 8-byte
+    /// (symbolic link, after its `Flags`) header past the 8-byte common one.
+    fn substitute_name(buf: &[u8]) -> Option<String> {
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        let path_buffer = match u32_at(buf, 0) {
+            IO_REPARSE_TAG_MOUNT_POINT => 16,
+            IO_REPARSE_TAG_SYMLINK => 20,
+            _ => return None,
+        };
+        let offset = u16::from_le_bytes([*buf.get(8)?, *buf.get(9)?]) as usize;
+        let len = u16::from_le_bytes([*buf.get(10)?, *buf.get(11)?]) as usize;
+        let start = path_buffer + offset;
+        buf.get(start..start + len)?;
+        Some(utf16_at(buf, start, len))
+    }
+
+    /// The names a `FileIdBothDirectoryInfo` listing of `dir` returns
+    /// (without `.` / `..`), sorted — the `NtQueryDirectoryFile` route.
+    fn list_nt(dir: &str) -> Result<Vec<String>, u32> {
+        with_handle(
+            dir,
+            FILE_LIST_DIRECTORY_ | SYNCHRONIZE_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+            |h| {
+                let mut names = Vec::new();
+                let mut buf = vec![0u64; 8192];
+                let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+                loop {
+                    // SAFETY: `buf` is writable for its byte length.
+                    let ok = unsafe {
+                        GetFileInformationByHandleEx(
+                            h,
+                            class,
+                            buf.as_mut_ptr().cast(),
+                            (buf.len() * 8) as u32,
+                        )
+                    };
+                    if ok == 0 {
+                        let err = last_error();
+                        if err == 18 {
+                            // ERROR_NO_MORE_FILES
+                            break;
+                        }
+                        return Err(err);
+                    }
+                    class = FILE_ID_BOTH_DIRECTORY_INFO_CLASS;
+                    // SAFETY: plain bytes of the `u64` storage.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8)
+                    };
+                    let mut at = 0usize;
+                    loop {
+                        let next = u32_at(bytes, at) as usize;
+                        let name = utf16_at(bytes, at + 104, u32_at(bytes, at + 60) as usize);
+                        if name != "." && name != ".." {
+                            names.push(name);
+                        }
+                        if next == 0 {
+                            break;
+                        }
+                        at += next;
+                    }
+                }
+                names.sort();
+                Ok(names)
+            },
+        )
+    }
+
+    /// `link <key> <path>` — how `path`, a link, is reported, and what a
+    /// listing through it returns (`Local-Sandboxing-on-Windows.md` § 1.2:
+    /// a link in the workspace is reported and followed as on the host):
+    ///
+    /// * `_FIND` — its `FindFirstFileW` entry: `kind=<attributes & (DIRECTORY
+    ///   | REPARSE_POINT)>:tag=<dwReserved0>`;
+    /// * `_TAG` — `FileAttributeTagInfo` on the link itself
+    ///   (`FILE_FLAG_OPEN_REPARSE_POINT`), in the same form;
+    /// * `_REPARSE` — `FSCTL_GET_REPARSE_POINT` on it: `tag=<tag>:target=<SubstituteName>`;
+    /// * `_THROUGH` — the names a `FileIdBothDirectoryInfo` listing of the
+    ///   directory it leads to returns, joined with `|`.
+    fn link(key: &str, path: &str) {
+        let wide = to_wide(path);
+        // SAFETY: an all-zero WIN32_FIND_DATAW is a valid output buffer.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated; `data` is writable.
+        let h = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if h == INVALID_HANDLE_VALUE {
+            println!("{key}_FIND=ERR:{}", last_error());
+        } else {
+            println!(
+                "{key}_FIND=OK:kind={:#x}:tag={:#x}",
+                data.dwFileAttributes & KIND_ATTRIBUTES,
+                data.dwReserved0
+            );
+            // SAFETY: closes the find handle opened above.
+            unsafe { FindClose(h) };
+        }
+        let itself = |f: &dyn Fn(HANDLE) -> Result<String, u32>| {
+            with_handle(
+                path,
+                FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_ | FILE_FLAG_OPEN_REPARSE_POINT_,
+                f,
+            )
+        };
+        print_result(
+            &format!("{key}_TAG"),
+            itself(&|h| {
+                // FILE_ATTRIBUTE_TAG_INFO: FileAttributes, ReparseTag.
+                let mut info = [0u32; 2];
+                // SAFETY: `info` is writable for 8 bytes.
+                if unsafe {
+                    GetFileInformationByHandleEx(
+                        h,
+                        FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                        info.as_mut_ptr().cast(),
+                        8,
+                    )
+                } == 0
+                {
+                    return Err(last_error());
+                }
+                Ok(format!(
+                    "kind={:#x}:tag={:#x}",
+                    info[0] & KIND_ATTRIBUTES,
+                    info[1]
+                ))
+            }),
+        );
+        print_result(
+            &format!("{key}_REPARSE"),
+            itself(&|h| {
+                let buf = fsctl(h, FSCTL_GET_REPARSE_POINT_, &[], 16 * 1024)?;
+                Ok(format!(
+                    "tag={:#x}:target={}",
+                    u32_at(&buf, 0),
+                    substitute_name(&buf).unwrap_or_else(|| "<unparsed>".into())
+                ))
+            }),
+        );
+        print_result(
+            &format!("{key}_THROUGH"),
+            list_nt(path).map(|names| names.join("|")),
+        );
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -2152,6 +2314,10 @@ mod win {
             }
             "identity" => {
                 identity(&arg(2), args.get(3..).unwrap_or_default());
+                std::process::ExitCode::SUCCESS
+            }
+            "link" => {
+                link(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "read" => {

@@ -40,10 +40,11 @@ use std::path::Path;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileAttributesW,
+    GetFileInformationByHandleEx, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, SYNCHRONIZE,
 };
 
 /// What [`query`] reads about a host object. Times are `FILETIME`s (100 ns
@@ -317,6 +318,108 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<HostDirEntry>> {
     Ok(entries)
 }
 
+/// The attributes of the host object at `path` — `GetFileAttributesW`, one
+/// query and no handle of the caller's. A link in the middle of `path` is
+/// followed by the host, a final one is not: a link reports its own
+/// attributes, `FILE_ATTRIBUTE_REPARSE_POINT` among them.
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfileattributesw>
+pub fn attributes(path: &Path) -> std::io::Result<u32> {
+    let name = wide(path);
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let attributes = unsafe { GetFileAttributesW(name.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(attributes)
+}
+
+/// `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` (16 KiB).
+const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+/// `FSCTL_GET_REPARSE_POINT` — `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42,
+/// METHOD_BUFFERED, FILE_ANY_ACCESS)`.
+/// <https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_get_reparse_point>
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+/// `ERROR_NOT_A_REPARSE_POINT`.
+const ERROR_NOT_A_REPARSE_POINT: i32 = 4390;
+
+// Declared as `crate::reflink` declares it (the device handle as `usize`):
+// one crate may not declare one foreign function two ways.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn DeviceIoControl(
+        device: usize,
+        code: u32,
+        input: *const core::ffi::c_void,
+        input_len: u32,
+        output: *mut core::ffi::c_void,
+        output_len: u32,
+        returned: *mut u32,
+        overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+/// The reparse data (`REPARSE_DATA_BUFFER`) of the host link at `path`, not
+/// followed — read with `FSCTL_GET_REPARSE_POINT` — or `Ok(None)` when the
+/// object is no link: no reparse point, or one whose tag is not a symbolic
+/// link's or a mount point's (`agentharborfs_proto::reparse::is_link_tag`:
+/// those the I/O manager follows by itself, every other tag needs a
+/// file-system filter).
+pub fn link_reparse_data(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let handle = open(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    let mut returned = 0u32;
+    // SAFETY: `handle` is open for the call, `buf` is writable for its
+    // length, `returned` is a live out-parameter; no OVERLAPPED (the handle
+    // is synchronous).
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0 as usize,
+            FSCTL_GET_REPARSE_POINT,
+            std::ptr::null(),
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NOT_A_REPARSE_POINT) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    buf.truncate(returned as usize);
+    let tag = agentharborfs_proto::reparse::reparse_tag_of(&buf).unwrap_or(0);
+    Ok(agentharborfs_proto::reparse::is_link_tag(tag).then_some(buf))
+}
+
+/// The host link at `path`, not followed: its target as stored (the
+/// SubstituteName, MS-FSCC 2.1.2.4 / 2.1.2.5 — `\??\C:\dir` for a junction
+/// or an absolute symbolic link, the relative text of a relative one) and
+/// its kind; `Ok(None)` when the object is no link (see
+/// [`link_reparse_data`]). Unlike `std::fs::read_link`, which respells
+/// `\??\` as `\?\` and cannot tell a junction from a directory symbolic
+/// link, this is exactly what the host would report.
+pub fn link(path: &Path) -> std::io::Result<Option<(String, crate::LinkKind)>> {
+    let Some(data) = link_reparse_data(path)? else {
+        return Ok(None);
+    };
+    let tag = agentharborfs_proto::reparse::reparse_tag_of(&data).unwrap_or(0);
+    let Some(target) = agentharborfs_proto::reparse::reparse_substitute_name(&data) else {
+        return Err(std::io::Error::from_raw_os_error(
+            4392, // ERROR_INVALID_REPARSE_DATA
+        ));
+    };
+    let is_dir = attributes(path)? & FILE_ATTRIBUTE_DIRECTORY != 0;
+    Ok(crate::LinkKind::of_reparse_tag(tag, is_dir).map(|kind| (target, kind)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +514,55 @@ mod tests {
         assert_eq!(
             listed.iter().find(|e| e.name == "target").unwrap().reparse_tag,
             0
+        );
+    }
+
+    /// A host link is read as the host stores it — the SubstituteName with
+    /// its `\??\` prefix, a junction as a junction, a relative symbolic
+    /// link's target as written — and a plain object is no link.
+    #[test]
+    fn a_link_reports_its_stored_target_and_kind() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let junction = dir.path().join("junction");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let status = std::process::Command::new(Path::new(&system_root).join(r"System32\cmd.exe"))
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .expect("mklink");
+        assert!(status.status.success(), "{status:?}");
+        assert_eq!(
+            link(&junction).expect("link"),
+            Some((
+                format!(r"\??\{}", target.display()),
+                crate::LinkKind::Junction
+            ))
+        );
+        assert_eq!(attributes(&junction).expect("attributes") & 0x410, 0x410);
+        assert_eq!(link(&target).expect("plain directory"), None);
+        assert!(link_reparse_data(&target).expect("plain directory").is_none());
+        // Relative symbolic links need developer mode or the privilege.
+        let dir_link = dir.path().join("dir_link");
+        let file_link = dir.path().join("file_link");
+        std::fs::write(dir.path().join("f.txt"), "F").unwrap();
+        if std::os::windows::fs::symlink_dir("target", &dir_link).is_ok()
+            && std::os::windows::fs::symlink_file("f.txt", &file_link).is_ok()
+        {
+            assert_eq!(
+                link(&dir_link).expect("link"),
+                Some(("target".to_string(), crate::LinkKind::DirectorySymlink))
+            );
+            assert_eq!(
+                link(&file_link).expect("link"),
+                Some(("f.txt".to_string(), crate::LinkKind::Symlink))
+            );
+        }
+        assert_eq!(
+            attributes(&dir.path().join("missing")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
         );
     }
 

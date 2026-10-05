@@ -75,6 +75,12 @@ use agentharborfs_proto::messages::{StatData, StatfsData, TimespecData};
 const MAX_LINK_HOPS: u32 = 63;
 #[cfg(not(windows))]
 const MAX_LINK_HOPS: u32 = 40;
+
+/// How many lower-layer directories [`FsCore`] remembers as plain
+/// directories (`lower_plain_dirs`) before it forgets them all and starts
+/// over — a bound on memory for a workspace with very many directories,
+/// paid for with one host query per directory when it is reached again.
+const LOWER_DIR_CACHE_LIMIT: usize = 64 * 1024;
 use tracing::{debug, info, warn};
 
 /// Environment override for BumpAllocator backing files created without an
@@ -493,6 +499,16 @@ pub struct FsCore {
     /// operation that can cross a link; this flag keeps that walk off the
     /// hot path of every session that never creates one.
     link_nodes_exist: std::sync::atomic::AtomicBool,
+    /// Lower-layer directories a path walk has found to be plain
+    /// directories, not links, by case-folded host path
+    /// ([`Self::lower_link_at`]).  Every path an interpose operation names
+    /// crosses the lower-layer directories above it, and each would cost a
+    /// host query per operation; this keeps that to one query per directory
+    /// per session.  The lower layer is the host workspace, which the
+    /// session never changes; a directory the host replaces with a link
+    /// during the session is seen as a directory until the session ends.
+    /// Bounded by [`LOWER_DIR_CACHE_LIMIT`].
+    lower_plain_dirs: Mutex<std::collections::HashSet<String>>,
 }
 
 impl FsCore {
@@ -556,6 +572,7 @@ impl FsCore {
             next_node_id: std::sync::atomic::AtomicU64::new(3),
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
+            lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()), // No processes initially bound
@@ -647,6 +664,7 @@ impl FsCore {
             next_node_id: std::sync::atomic::AtomicU64::new(3),
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
+            lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()),
@@ -1620,6 +1638,29 @@ impl FsCore {
         // names, which keep showing the host object while this name becomes
         // a separate file (§ 5.8 "File identity"; `Node::host_identity`).
         let host_identity = Self::pinned_host_identity(lower_fs.as_ref(), path, attrs.is_dir);
+
+        // A link is copied up as the link it is — a link node with the
+        // target and kind the host stores (`LowerFs::lookup`), as eager
+        // materialization copies one — never as a copy of what it points
+        // to, which reading it would follow to.
+        if attrs.is_symlink {
+            if let Ok(crate::LowerObject::Link { target, kind }) = lower_fs.lookup(path) {
+                let link_id = self.create_symlink_node(target, kind)?;
+                {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    if let Some(node) = nodes.get_mut(&link_id) {
+                        node.uid = effective_uid;
+                        node.gid = effective_gid;
+                        node.times = attrs.times;
+                        node.stable_ino = Some(stable_ino);
+                        node.host_identity = host_identity;
+                    }
+                }
+                self.link_child_into_parent(parent_id, entry_name, link_id)?;
+                self.clear_whiteout(pid, path);
+                return Ok(());
+            }
+        }
 
         if attrs.is_dir {
             let dir_id = self.create_directory_node()?;
@@ -3000,14 +3041,26 @@ impl FsCore {
     /// walked so far ([`Self::link_target_path`]) and the walk restarts on
     /// the result.  It stops, returning the path reached, when the path
     /// leaves the workspace (the host resolves its own links there, and
-    /// classifying the result is the caller's job), at a component that is
-    /// not in the branch (it can only be in the lower layer, whose links the
-    /// host kernel resolves), or when nothing is left to follow.  Crossing
-    /// more than [`MAX_LINK_HOPS`] links is `FsError::TooManySymlinks`.
+    /// classifying the result is the caller's job), or when nothing is left
+    /// to follow.  Crossing more than [`MAX_LINK_HOPS`] links is
+    /// `FsError::TooManySymlinks`.
+    ///
+    /// Where the walk leaves the branch's own tree — a name the branch has
+    /// no node for — the rest of the path is in the lower layer, the host
+    /// workspace, and a link there is followed the same way
+    /// ([`Self::lower_link_at`]): a junction or symbolic link that was in
+    /// the workspace before the session leads through the session's view of
+    /// its target, so a path through it and the target's own path reach one
+    /// branch object.  Until 2026-10-05 the host kernel followed such a link
+    /// to the HOST target when the object was read, and the copy-up a write
+    /// makes then put a second copy under the link's path, which diverged
+    /// from the first.
     ///
     /// Returns the path reached and the number of links crossed.  Interpose
     /// mode only — FUSE, FSKit and WinFsp hand FsCore paths their kernel
-    /// already resolved — and free until some link node exists.
+    /// already resolved — and free until some link node exists or the
+    /// branch has a lower layer whose links are followed
+    /// ([`Self::lower_links_followed`]).
     fn expand_branch_links_counted(
         &self,
         branch_id: BranchId,
@@ -3015,10 +3068,11 @@ impl FsCore {
         follow_final: bool,
     ) -> FsResult<(PathBuf, u32)> {
         use std::path::Component;
-        if !self.config.interpose.enabled
-            || !self.link_nodes_exist.load(std::sync::atomic::Ordering::Relaxed)
-            || !path.is_absolute()
-        {
+        if !self.config.interpose.enabled || !path.is_absolute() {
+            return Ok((path.to_path_buf(), 0));
+        }
+        let lower_links = self.lower_links_followed(branch_id);
+        if !lower_links && !self.link_nodes_exist.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok((path.to_path_buf(), 0));
         }
         let Some(lower_root) = self.config.overlay.lower_root.as_ref() else {
@@ -3046,10 +3100,14 @@ impl FsCore {
                     _ => None,
                 })
                 .collect();
-            let link = {
+            // The branch's own tree first: a node shadows the lower layer.
+            // `left_branch_at` is the first name the branch has no node for,
+            // under a directory node — where the lower layer takes over.
+            let (link, left_branch_at) = {
                 let nodes = self.nodes.lock().unwrap();
                 let mut node_id = root_id;
                 let mut link = None;
+                let mut left_branch_at = None;
                 for (index, name) in names.iter().enumerate() {
                     let Some(NodeKind::Directory { children }) =
                         nodes.get(&node_id).map(|n| &n.kind)
@@ -3057,6 +3115,7 @@ impl FsCore {
                         break;
                     };
                     let Some(child_id) = crate::casefold::get(children, name, cs) else {
+                        left_branch_at = Some(index);
                         break;
                     };
                     let Some(child) = nodes.get(child_id) else {
@@ -3070,7 +3129,19 @@ impl FsCore {
                     }
                     node_id = *child_id;
                 }
-                link
+                (link, left_branch_at)
+            };
+            let link = match (link, left_branch_at) {
+                (Some(link), _) => Some(link),
+                (None, Some(from)) if lower_links => {
+                    let last = if follow_final {
+                        names.len()
+                    } else {
+                        names.len() - 1
+                    };
+                    self.lower_link_at(branch_id, &lower_root, &names, from, last)?
+                }
+                _ => None,
             };
             let Some((index, target)) = link else {
                 return Ok((current, hops));
@@ -3093,6 +3164,76 @@ impl FsCore {
             let resolved = self.long_spelling_of_link_target(branch_id, &resolved);
             current = Self::respell_under(&lower_root, &resolved, cs).unwrap_or(resolved);
         }
+    }
+
+    /// Are the links of `branch_id`'s lower layer followed by FsCore
+    /// ([`Self::expand_branch_links_counted`], [`Self::branch_path_crosses_link`],
+    /// [`Self::link_query_in_branch`])?  On Windows, for a branch that falls
+    /// back to a lower layer (not sealed): `Local-Sandboxing-on-Windows.md`
+    /// § 1.2 makes a link in the workspace one the session's view follows,
+    /// and the host workspace is the lower layer.  The Linux and macOS
+    /// interpose daemons keep letting the host resolve lower-layer links —
+    /// no spec of theirs decides it.
+    fn lower_links_followed(&self, branch_id: BranchId) -> bool {
+        cfg!(windows)
+            && self.lower_fs.is_some()
+            && self.should_fallback_to_lower_for_branch(branch_id)
+    }
+
+    /// The first link of the lower layer among `names[from..last]`, the
+    /// components below `base` (the lower root's host path, or `/` for a
+    /// VFS path) that the branch has no node for: its index and its target
+    /// as stored.  `names[..from]` are directories of the branch, so the
+    /// walk starts at `from`; it stops at a name that is no directory
+    /// (nothing below it can be a link) and at a name the lower layer does
+    /// not have.  A whited-out name — deleted in the branch, a link removed
+    /// with `RemoveDirectoryW` among them — ends it too, and with
+    /// `FsError::NotFound` when names follow it: nothing is below a deleted
+    /// object, though the host still has what was there.  A plain directory
+    /// is remembered (`lower_plain_dirs`), so a later walk through it asks
+    /// the host nothing.
+    fn lower_link_at(
+        &self,
+        branch_id: BranchId,
+        base: &Path,
+        names: &[String],
+        from: usize,
+        last: usize,
+    ) -> FsResult<Option<(usize, String)>> {
+        let Some(lower_fs) = self.lower_fs.as_ref() else {
+            return Ok(None);
+        };
+        let cs = self.case_sensitivity();
+        let mut prefix = base.to_path_buf();
+        for name in &names[..from] {
+            prefix.push(name);
+        }
+        for (index, name) in names.iter().enumerate().take(last).skip(from) {
+            prefix.push(name);
+            if self.is_whiteout_in_branch(branch_id, &prefix) {
+                return if index + 1 < names.len() {
+                    Err(FsError::NotFound)
+                } else {
+                    Ok(None)
+                };
+            }
+            let key = crate::casefold::fold_key(&prefix.to_string_lossy(), cs);
+            if self.lower_plain_dirs.lock().unwrap().contains(&key) {
+                continue;
+            }
+            match lower_fs.lookup(&prefix) {
+                Ok(crate::LowerObject::Directory) => {
+                    let mut known = self.lower_plain_dirs.lock().unwrap();
+                    if known.len() >= LOWER_DIR_CACHE_LIMIT {
+                        known.clear();
+                    }
+                    known.insert(key);
+                }
+                Ok(crate::LowerObject::Link { target, .. }) => return Ok(Some((index, target))),
+                Ok(crate::LowerObject::Other) | Err(_) => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     /// `target` — the absolute host path a link leads to — with every 8.3
@@ -3168,31 +3309,20 @@ impl FsCore {
     }
 
     /// The target and kind of a host link (a lower-layer or out-of-workspace
-    /// one, which FsCore does not own); `InvalidArgument` for an object that
-    /// is not a link.  Rust's `FileType::is_symlink` covers every
-    /// name-surrogate reparse point on Windows, junctions included.
+    /// one, which FsCore does not own) as the host reports them — the
+    /// SubstituteName as stored, a junction as a junction
+    /// (`crate::overlay::host_link`); `InvalidArgument` for an object that
+    /// is not a link.
     fn host_link_info(path: &Path) -> FsResult<(String, LinkKind)> {
-        let metadata = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => FsError::NotFound,
-            io::ErrorKind::PermissionDenied => FsError::AccessDenied,
-            _ => FsError::Io(e),
-        })?;
-        if !metadata.file_type().is_symlink() {
-            return Err(FsError::InvalidArgument);
+        match crate::overlay::host_link(path) {
+            Ok(Some(link)) => Ok(link),
+            Ok(None) => Err(FsError::InvalidArgument),
+            Err(e) => Err(match e.kind() {
+                io::ErrorKind::NotFound => FsError::NotFound,
+                io::ErrorKind::PermissionDenied => FsError::AccessDenied,
+                _ => FsError::Io(e),
+            }),
         }
-        let target = std::fs::read_link(path).map_err(FsError::Io)?;
-        Ok((
-            target.to_string_lossy().into_owned(),
-            Self::host_link_kind(&metadata),
-        ))
-    }
-
-    /// Which `LinkKind` a host link is.  A host junction is reported as a
-    /// directory symbolic link: both are directories with a reparse point,
-    /// and telling them apart needs the reparse tag, which std does not
-    /// expose.
-    fn host_link_kind(metadata: &std::fs::Metadata) -> LinkKind {
-        LinkKind::of_host_file_type(&metadata.file_type()).unwrap_or_default()
     }
 
     /// The kind of a link node, `None` for any other node — what a directory
@@ -8700,6 +8830,25 @@ impl FsCore {
                             if create && excl {
                                 return Err(FsError::AlreadyExists);
                             }
+                            // A link of the lower layer, opened itself
+                            // (`O_NOFOLLOW`; a followed one was expanded
+                            // away by the caller): copied up as the link
+                            // node it is, then served as a link node is — an
+                            // empty placeholder the caller reports as the
+                            // link (`reparse_tag`).  Copying its bytes would
+                            // follow it on the host.
+                            if attrs.is_symlink {
+                                self.copy_up_from_lower(&pid_struct, path)?;
+                                if self.resolve_path(&pid_struct, path).is_ok() {
+                                    return self.fd_open_windows_resolve_expanded(
+                                        pid,
+                                        path,
+                                        flags,
+                                        links_crossed,
+                                    );
+                                }
+                                return Err(FsError::NotFound);
+                            }
                             // M3.7: directories must NOT be copy-up'd via
                             // `std::fs::copy` (which only works on regular
                             // files — Win32 returns Access Denied otherwise).
@@ -10238,7 +10387,12 @@ impl FsCore {
                 if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         if let Ok(attrs) = lower_fs.stat(path) {
-                            if attrs.is_dir {
+                            // A directory link of the lower layer is removed
+                            // itself, as `RemoveDirectoryW` removes a link
+                            // node above — never its target.
+                            if attrs.is_dir
+                                || (attrs.is_symlink && self.lower_link_kind(path).is_directory())
+                            {
                                 self.record_whiteout(pid, path);
                                 return Ok(());
                             }
@@ -13815,15 +13969,12 @@ impl FsCore {
     }
 
     /// Which `LinkKind` the lower-layer link at VFS path `lower_path` is
-    /// (see [`Self::host_link_kind`]).
+    /// ([`LowerFs::lookup`]: a junction is a junction).
     fn lower_link_kind(&self, lower_path: &Path) -> LinkKind {
-        let Some(lower_root) = &self.config.overlay.lower_root else {
-            return LinkKind::Symlink;
-        };
-        let host = lower_root.join(lower_path.strip_prefix("/").unwrap_or(lower_path));
-        std::fs::symlink_metadata(&host)
-            .map(|m| Self::host_link_kind(&m))
-            .unwrap_or_default()
+        match self.lower_fs.as_ref().map(|lower| lower.lookup(lower_path)) {
+            Some(Ok(crate::LowerObject::Link { kind, .. })) => kind,
+            _ => LinkKind::default(),
+        }
     }
 
     /// Create a new link node of `kind` at `linkpath`.
@@ -14470,7 +14621,12 @@ impl FsCore {
     /// (not followed) — what the WinFsp adapter reports for
     /// `FSCTL_GET_REPARSE_POINT` and the reparse-point attribute of a link in
     /// the branch (Windows-Sandbox-Transparency M4).  `InvalidArgument` when
-    /// the node is no link, `NotFound` when the branch has no node there.
+    /// the node is no link, `NotFound` when nothing is there.
+    ///
+    /// A name the branch has no node for is the lower layer's: a link there
+    /// (one already in the workspace before the session) is reported as the
+    /// host stores it ([`LowerFs::lookup`]) — M4 left it reported as a plain
+    /// object.
     ///
     /// No link in `path` is followed: WinFsp hands its file system paths
     /// whose links it has already resolved (`ResolveReparsePoints`), which is
@@ -14482,7 +14638,20 @@ impl FsCore {
         path: &Path,
     ) -> FsResult<(String, LinkKind)> {
         let user_opt = self.user_for_process(pid);
-        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        let node_id = match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => node_id,
+            Err(FsError::NotFound)
+                if self.lower_links_followed(branch)
+                    && !self.is_whiteout_in_branch(branch, path) =>
+            {
+                let lower = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+                return match lower.lookup(path)? {
+                    crate::LowerObject::Link { target, kind } => Ok((target, kind)),
+                    _ => Err(FsError::InvalidArgument),
+                };
+            }
+            Err(e) => return Err(e),
+        };
         let nodes = self.nodes.lock().unwrap();
         match nodes.get(&node_id).map(|n| &n.kind) {
             Some(NodeKind::Symlink { target, kind }) => Ok((target.clone(), *kind)),
@@ -14531,8 +14700,10 @@ impl FsCore {
         self.clear_link_on_node(node_id)
     }
 
-    /// Does `path` in `branch` pass THROUGH a link node — a link at any
-    /// component but the last?  Free (no lookup) until some link node exists.
+    /// Does `path` in `branch` pass THROUGH a link — a link node, or a link of
+    /// the lower layer where the branch has no node ([`Self::lower_link_at`])
+    /// — at any component but the last?  Free (no lookup) until some link
+    /// node exists or the branch has a lower layer whose links are followed.
     ///
     /// The WinFsp adapter answers `STATUS_REPARSE` for such a path so WinFsp
     /// resolves the link before the access (`GetSecurityByName`, winfsp.h:
@@ -14541,7 +14712,8 @@ impl FsCore {
     /// points anywhere but the final path component").
     pub fn branch_path_crosses_link(&self, branch: BranchId, path: &Path) -> bool {
         use std::path::Component;
-        if !self.link_nodes_exist.load(std::sync::atomic::Ordering::Relaxed) {
+        let lower_links = self.lower_links_followed(branch);
+        if !lower_links && !self.link_nodes_exist.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
         let names: Vec<String> = path
@@ -14562,23 +14734,33 @@ impl FsCore {
             }
         };
         let cs = self.case_sensitivity();
-        let nodes = self.nodes.lock().unwrap();
-        let mut node_id = root_id;
-        for name in intermediate {
-            let Some(NodeKind::Directory { children }) = nodes.get(&node_id).map(|n| &n.kind)
-            else {
-                return false;
-            };
-            let Some(child_id) = crate::casefold::get(children, name, cs) else {
-                return false;
-            };
-            match nodes.get(child_id).map(|n| &n.kind) {
-                Some(NodeKind::Symlink { .. }) => return true,
-                Some(_) => node_id = *child_id,
-                None => return false,
+        let left_branch_at = {
+            let nodes = self.nodes.lock().unwrap();
+            let mut node_id = root_id;
+            let mut left_branch_at = None;
+            for (index, name) in intermediate.iter().enumerate() {
+                let Some(NodeKind::Directory { children }) = nodes.get(&node_id).map(|n| &n.kind)
+                else {
+                    return false;
+                };
+                let Some(child_id) = crate::casefold::get(children, name, cs) else {
+                    left_branch_at = Some(index);
+                    break;
+                };
+                match nodes.get(child_id).map(|n| &n.kind) {
+                    Some(NodeKind::Symlink { .. }) => return true,
+                    Some(_) => node_id = *child_id,
+                    None => return false,
+                }
             }
+            left_branch_at
+        };
+        match left_branch_at {
+            Some(from) if lower_links => self
+                .lower_link_at(branch, Path::new("/"), &names, from, intermediate.len())
+                .is_ok_and(|link| link.is_some()),
+            _ => false,
         }
-        false
     }
 
     /// Set file times in a specific branch

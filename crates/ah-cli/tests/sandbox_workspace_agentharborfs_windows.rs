@@ -10507,22 +10507,20 @@ fn identity_fixture_dir(dir: &std::path::Path, host_junction: bool) {
 }
 
 /// The `label=path` arguments of `drive_alias_probe identity` for `dir`.
-/// In the workspace the file is reached through `branch-link`, a junction the
-/// session creates in the branch, instead of through a host junction, and
-/// `NEW` names a file the session creates there (see
+/// In the workspace the file is also reached as `BLINKED3`, through
+/// `branch-link`, a junction the session creates in the branch, and `NEW`
+/// names a file the session creates there (see
 /// [`e2e_windows_sandbox_file_identity_is_the_objects`]).
 fn identity_items(dir: &std::path::Path, workspace: bool) -> Vec<String> {
     let mut items: Vec<String> = IDENTITY_LABELS
         .iter()
-        .map(|(label, rel)| {
-            if workspace && *label == "LINKED3" {
-                format!(r"{label}={}", dir.join(r"branch-link\three.txt").display())
-            } else {
-                format!("{label}={}", dir.join(rel).display())
-            }
-        })
+        .map(|(label, rel)| format!("{label}={}", dir.join(rel).display()))
         .collect();
     if workspace {
+        items.push(format!(
+            "BLINKED3={}",
+            dir.join(r"branch-link\three.txt").display()
+        ));
         items.push(format!("NEW={}", dir.join(IDENTITY_NEW_FILE).display()));
     }
     items
@@ -10593,8 +10591,8 @@ fn identity_pair<'a>(
 ///    transports), distinct objects have distinct identities — the two names
 ///    of a host hard link included once one of them has been written (the
 ///    overlay has then made them two files) — a file reached through a
-///    junction the session made in the branch has the identity of the file
-///    reached directly, `FileInternalInformation` names the index
+///    junction — one already in the workspace, and one the session made in
+///    the branch — has the identity of the file reached directly, `FileInternalInformation` names the index
 ///    `GetFileInformationByHandle` does, an identity survives a write, both
 ///    serial numbers are the host volume's, and no identity is a passthrough
 ///    object's;
@@ -10610,8 +10608,7 @@ fn identity_pair<'a>(
 ///    this test's commit every workspace listing `FileId` was 0 and every
 ///    handle reported its backstore copy's index
 ///    (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`,
-///    closed by that commit). The workspace fixture has no host junction
-///    (`issues/2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch.md`).
+///    closed by that commit).
 #[test]
 fn e2e_windows_sandbox_file_identity_is_the_objects() {
     const TEST: &str = "file_identity_is_the_objects";
@@ -10648,8 +10645,8 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         if let Some(c2) = &carveout2 {
             dirs.push(("CARVE2", c2.path().to_path_buf(), true));
         }
-        for (_, dir, passthrough) in &dirs {
-            identity_fixture_dir(dir, *passthrough);
+        for (_, dir, _) in &dirs {
+            identity_fixture_dir(dir, true);
         }
         let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
         let identity_calls = |phase: &str| -> String {
@@ -10725,9 +10722,8 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         }
         let mut lines = Vec::new();
         // The host's answers, after the session: a passthrough object is the
-        // host's own. In the
-        // workspace the host has no `branch-link` (it is the branch's), so its
-        // `LINKED3` is absent there.
+        // host's own. In the workspace the host has no `branch-link` (it is
+        // the branch's), so its `BLINKED3` is absent there.
         let mut host = std::collections::BTreeMap::new();
         for (key, dir, passthrough) in &dirs {
             let mut args: Vec<std::ffi::OsString> =
@@ -10786,7 +10782,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         };
         let (host_ws_serial, host_ws_serial_128) = (host_serial("INFO"), host_serial("ID128"));
         // The host object's index of a workspace fixture object (`LINKED3`
-        // is `SUB3` reached through the branch's junction).
+        // is `SUB3` reached through the host junction).
         let host_index = |obj: &str| {
             let obj = if obj == "LINKED3" { "SUB3" } else { obj };
             host.get(&format!("HOST_WS_{obj}_INFO"))
@@ -10909,12 +10905,14 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
                     }
                 }
             }
-            if ws(phase, "LINKED3") != ws(phase, "SUB3") {
-                violations.push(format!(
-                    "({label}) WS_{phase}: sub\\three.txt reports {:?}, the same file through a junction {:?}",
-                    ws(phase, "SUB3"),
-                    ws(phase, "LINKED3")
-                ));
+            for through in ["LINKED3", "BLINKED3"] {
+                if ws(phase, through) != ws(phase, "SUB3") {
+                    violations.push(format!(
+                        "({label}) WS_{phase}: sub\\three.txt reports {:?}, the same file through a junction ({through}) {:?}",
+                        ws(phase, "SUB3"),
+                        ws(phase, through)
+                    ));
+                }
             }
         }
         // An identity is the object's for its life: writing (copying up) a
@@ -10933,6 +10931,242 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         }
         contexts.push(format!(
             "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// **A link that was already in the workspace before the session is followed
+/// in the branch: a path through it and the path of its target are one file**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 — within the boundary the software
+/// sees an ordinary Windows system; a link in the workspace is "followed
+/// through the session's own view, and the resolved target is classified
+/// (§ 5.2)").
+///
+/// The host workspace holds `sub\three.txt` and, made before the session,
+/// `linked` (a junction to `sub`, absolute target) and — where the host lets
+/// an unprivileged user make symbolic links — `dlinked` (a relative directory
+/// symbolic link to `sub`) and `flinked.txt` (a relative file symbolic link to
+/// `sub\three.txt`). On the interpose transport (§ 5.8 map on) and the WinFsp
+/// transport the session:
+///
+///  * reports each link as the host does — its `FindFirstFileW` entry, its
+///    `FileAttributeTagInfo` and `FSCTL_GET_REPARSE_POINT` on the link itself
+///    — and lists the directory a directory link leads to through it;
+///  * writes `sub\three.txt` and reads the new content through every link;
+///    creates `linked\four.txt` and reads it as `sub\four.txt`; writes through
+///    the file link and reads the target;
+///  * sees one file identity for the file through every path.
+///
+/// The host workspace is unchanged afterwards. Until this test's commit the
+/// file behind a link was copied up a second time under the link's path and
+/// the copies diverged, and the link was not reported as one
+/// (`issues/2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch.md`,
+/// closed by this test's commit).
+#[test]
+fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch() {
+    const TEST: &str = "a_link_already_in_the_workspace_is_followed_in_the_branch";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("hj");
+        std::fs::create_dir_all(dir.join("sub")).expect("sub");
+        std::fs::write(dir.join("sub").join("three.txt"), b"THREE").expect("three");
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+        let mut mklink = Command::new(&cmd_exe);
+        mklink.args(["/c", "mklink", "/J"]).arg(dir.join("linked")).arg(dir.join("sub"));
+        let made = bounded_command::output_bounded(mklink);
+        assert!(
+            dir.join("linked").join("three.txt").exists(),
+            "mklink /J failed: {} {}",
+            made.stdout,
+            made.stderr
+        );
+        // Symbolic links need SeCreateSymbolicLinkPrivilege or developer
+        // mode; without either the junction cells still run.
+        let symlinks = std::os::windows::fs::symlink_dir("sub", dir.join("dlinked")).is_ok()
+            && std::os::windows::fs::symlink_file(r"sub\three.txt", dir.join("flinked.txt"))
+                .is_ok();
+        let mut links = vec![("J", "linked")];
+        if symlinks {
+            links.extend([("D", "dlinked"), ("F", "flinked.txt")]);
+        }
+        let q = |rel: &str| bash_single_quote(&dir.join(rel).to_string_lossy());
+
+        // The host's own answers, before the session.
+        let mut host = std::collections::BTreeMap::new();
+        for (key, rel) in &links {
+            let path = dir.join(rel);
+            host.extend(host_probe_report(&[
+                std::ffi::OsStr::new("link"),
+                std::ffi::OsStr::new(&format!("L_{key}")),
+                path.as_os_str(),
+            ]));
+        }
+
+        let link_calls: String = links
+            .iter()
+            .map(|(key, rel)| format!("\"$P\" link L_{key} {}; ", q(rel)))
+            .collect();
+        let mut identity_items = vec![
+            format!("SUB3={}", dir.join(r"sub\three.txt").display()),
+            format!("J3={}", dir.join(r"linked\three.txt").display()),
+        ];
+        let mut symlink_calls = String::new();
+        if symlinks {
+            identity_items.push(format!("D3={}", dir.join(r"dlinked\three.txt").display()));
+            identity_items.push(format!("F={}", dir.join("flinked.txt").display()));
+            symlink_calls = format!(
+                "\"$P\" read R_D {d3}; \"$P\" read R_F {f}; \
+                 \"$P\" write W_F {f} VIAFILE; \"$P\" read R_SUB3_F {sub3}; ",
+                d3 = q(r"dlinked\three.txt"),
+                f = q("flinked.txt"),
+                sub3 = q(r"sub\three.txt"),
+            );
+        }
+        let identity_args: Vec<String> =
+            identity_items.iter().map(|i| bash_single_quote(i)).collect();
+        // Links are inspected before any write, so the listing through a
+        // directory link is the host's; then a write through each path is
+        // read back through the other.
+        let script = format!(
+            "P={probe}; {link_calls}\
+             \"$P\" read R0_J {j3}; \
+             \"$P\" write W_SUB {sub3} CHANGED; \"$P\" read R_J {j3}; \
+             \"$P\" write W_J {j4} FOUR; \"$P\" read R_SUB4 {sub4}; \
+             {symlink_calls}\
+             \"$P\" identity ID {ids}; echo LINK_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            j3 = q(r"linked\three.txt"),
+            j4 = q(r"linked\four.txt"),
+            sub3 = q(r"sub\three.txt"),
+            sub4 = q(r"sub\four.txt"),
+            ids = identity_args.join(" "),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let cell = |key: &str| got.get(key).map(String::as_str).unwrap_or("<missing>");
+        let mut lines = Vec::new();
+        if !output.stdout.contains("LINK_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+
+        // Reported as the host reports it.
+        for (key, _) in &links {
+            for class in ["FIND", "TAG", "REPARSE", "THROUGH"] {
+                let name = format!("L_{key}_{class}");
+                let want = host.get(&name).map(String::as_str).unwrap_or("<missing>");
+                lines.push(format!("  {name}: host={want} sandbox={}", cell(&name)));
+                if cell(&name) != want {
+                    violations.push(format!(
+                        "({label}) {name}: the sandbox reports `{}`, the host `{want}`",
+                        cell(&name)
+                    ));
+                }
+            }
+        }
+
+        // One file through every path.
+        let mut expected = vec![
+            ("R0_J", "OK:THREE"),
+            ("W_SUB", "OK"),
+            ("R_J", "OK:CHANGED"),
+            ("W_J", "OK"),
+            ("R_SUB4", "OK:FOUR"),
+        ];
+        if symlinks {
+            expected.extend([
+                ("R_D", "OK:CHANGED"),
+                ("R_F", "OK:CHANGED"),
+                ("W_F", "OK"),
+                ("R_SUB3_F", "OK:VIAFILE"),
+            ]);
+        }
+        for (key, want) in expected {
+            lines.push(format!("  {key}={}", cell(key)));
+            if cell(key) != want {
+                violations.push(format!("({label}) {key}={}, expected {want}", cell(key)));
+            }
+        }
+        let sub3 = got.get("ID_SUB3_INFO").filter(|v| v.starts_with("OK:"));
+        lines.push(format!("  ID_SUB3_INFO={}", cell("ID_SUB3_INFO")));
+        if sub3.is_none() {
+            violations.push(format!(
+                "({label}) sub\\three.txt reports no identity: {}",
+                cell("ID_SUB3_INFO")
+            ));
+        }
+        let through: &[&str] = if symlinks {
+            &["J3", "D3", "F"]
+        } else {
+            &["J3"]
+        };
+        for item in through {
+            let name = format!("ID_{item}_INFO");
+            lines.push(format!("  {name}={}", cell(&name)));
+            if got.get(&name) != sub3 {
+                violations.push(format!(
+                    "({label}) {name}={}: the file through a link is not sub\\three.txt ({})",
+                    cell(&name),
+                    cell("ID_SUB3_INFO")
+                ));
+            }
+        }
+
+        // Nothing reached the host workspace.
+        let host_three = std::fs::read_to_string(dir.join("sub").join("three.txt"));
+        if host_three.as_deref().ok() != Some("THREE") {
+            violations.push(format!(
+                "({label}) the host's sub\\three.txt changed: {host_three:?}"
+            ));
+        }
+        if dir.join("sub").join("four.txt").exists() {
+            violations.push(format!("({label}) sub\\four.txt reached the host"));
+        }
+        contexts.push(format!(
+            "[{label}] symlinks={symlinks} exit {:?}, capture: {}\n{}",
             output.status_code,
             capture.display(),
             lines.join("\n")

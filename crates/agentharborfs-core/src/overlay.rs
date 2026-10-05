@@ -7,7 +7,7 @@
 //! as an overlay on top of an existing filesystem, with copy-on-write semantics.
 
 use crate::error::{FsError, FsResult};
-use crate::{Attributes, DirEntry, LowerFs};
+use crate::{Attributes, DirEntry, LinkKind, LowerFs, LowerObject};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -48,6 +48,39 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
         }
     } else {
         normalized
+    }
+}
+
+/// A host I/O error as the core reports it: `NotFound` for a missing
+/// object, the error itself otherwise.
+fn host_error(e: std::io::Error) -> FsError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        FsError::NotFound
+    } else {
+        FsError::Io(e)
+    }
+}
+
+/// The host link at `path`, not followed: its target as stored and its kind,
+/// or `Ok(None)` for an object that is no link.  On Windows this reads the
+/// reparse data itself ([`crate::win_host_object::link`]) — the exact
+/// SubstituteName, and a junction told apart from a directory symbolic link,
+/// neither of which `std::fs::read_link` gives; elsewhere it is `readlink`.
+pub(crate) fn host_link(path: &Path) -> std::io::Result<Option<(String, LinkKind)>> {
+    #[cfg(windows)]
+    {
+        crate::win_host_object::link(path)
+    }
+    #[cfg(not(windows))]
+    {
+        if !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Ok(None);
+        }
+        let target = std::fs::read_link(path)?;
+        Ok(Some((
+            target.to_string_lossy().into_owned(),
+            LinkKind::Symlink,
+        )))
     }
 }
 
@@ -190,12 +223,23 @@ impl LowerFs for HostLowerFs {
             let file_name = entry.file_name().to_string_lossy().to_string();
             let metadata = entry.metadata()?;
 
+            // A link's kind from its reparse tag where the host has one: a
+            // junction is listed as a junction, as the host lists it.
+            let link_kind = if metadata.is_symlink() {
+                host_link(&entry.path())
+                    .ok()
+                    .flatten()
+                    .map(|(_, kind)| kind)
+                    .or_else(|| LinkKind::of_host_file_type(&metadata.file_type()))
+            } else {
+                None
+            };
             result.push(DirEntry {
                 name: file_name,
                 is_dir: metadata.is_dir(),
                 is_symlink: metadata.is_symlink(),
                 len: metadata.len(),
-                link_kind: crate::LinkKind::of_host_file_type(&metadata.file_type()),
+                link_kind,
             });
         }
 
@@ -237,6 +281,41 @@ impl LowerFs for HostLowerFs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FsError::NotFound),
             Err(e) => Err(FsError::Io(e)),
         }
+    }
+
+    /// One attribute query on Windows decides every name that is no
+    /// reparse point — the common case — and only a reparse point pays for
+    /// reading its reparse data.
+    fn lookup(&self, abs_path: &Path) -> FsResult<LowerObject> {
+        let host_path = self.to_host_path(abs_path);
+        #[cfg(windows)]
+        let is_dir = {
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            let attributes = crate::win_host_object::attributes(&host_path).map_err(host_error)?;
+            if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                if let Some((target, kind)) = host_link(&host_path).map_err(host_error)? {
+                    return Ok(LowerObject::Link { target, kind });
+                }
+            }
+            attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        };
+        #[cfg(not(windows))]
+        let is_dir = {
+            let metadata = std::fs::symlink_metadata(&host_path).map_err(host_error)?;
+            if metadata.file_type().is_symlink() {
+                if let Some((target, kind)) = host_link(&host_path).map_err(host_error)? {
+                    return Ok(LowerObject::Link { target, kind });
+                }
+            }
+            metadata.is_dir()
+        };
+        Ok(if is_dir {
+            LowerObject::Directory
+        } else {
+            LowerObject::Other
+        })
     }
 
     fn readlink(&self, abs_path: &Path) -> FsResult<PathBuf> {

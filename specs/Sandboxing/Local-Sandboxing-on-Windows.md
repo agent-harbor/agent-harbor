@@ -72,6 +72,7 @@ it.**
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Create, write, rename or delete a file or directory in the workspace | A change in the branch (overlay), never in the host workspace.                                                                                                                                   |
 | Create a symbolic link, junction or mount point in the workspace     | A link stored in the branch. Following it resolves through the session's own view, and the resolved target is classified (§ 5.2) like any other path.                                            |
+| Follow a link that was in the workspace before the session           | The same as one created in it: followed through the session's own view, the resolved target classified (§ 5.2), so the link's path and its target's path name one object of the branch (§ 5.11). |
 | Define a drive-letter alias (`subst`, `DefineDosDevice`)             | An entry in the session's private device map (§ 5.8), owned by the session for its lifetime and visible only to the sandboxed process tree. Paths through it are resolved before classification. |
 | Create a link inside a writable host carve-out                       | Created on the host — the carve-out is host state by declaration — with every access through it classified by its resolved target.                                                               |
 
@@ -1009,9 +1010,11 @@ entries. Now:
   the **target's**: a workspace target is served from the branch, a
   blacklisted one is denied, a read-only passthrough one is read from the host
   and a write to it is denied with `ERROR_ACCESS_DENIED` — what a direct write
-  gets. It stops where the path leaves the branch; the host resolves its own
-  links there, and the existing `canonicalize` step of `classify_path` sees the
-  result.
+  gets. It stops where the path leaves the workspace; the host resolves its
+  own links there, and the existing `canonicalize` step of `classify_path`
+  sees the result. Where the path leaves the branch's own tree it goes on in
+  the lower layer, whose links are followed the same way (see "Links already
+  in the workspace" below).
 - **Reporting.** An open with `FILE_FLAG_OPEN_REPARSE_POINT` /
   `FILE_OPEN_REPARSE_POINT` (sent as `O_NOFOLLOW`) of a link is served on an
   empty placeholder of the link's type in the backstore, and the daemon returns
@@ -1206,6 +1209,67 @@ and off and under WinFsp) and the tightened
 `e2e_windows_sandbox_interpose_drive_alias_and_junction_cannot_escape` (the
 control junction must now be created in both postures) — each proven to fail on
 the pre-M4 adapter.
+
+**Links already in the workspace (2026-10-05).** A junction or symbolic link
+that is in the host workspace before the session is in the branch's lower
+layer, not a link node, and § 1.2 asks the same of it: following it resolves
+through the session's own view and the target is classified there. Until this
+change `expand_branch_links` walked only the branch's nodes and left the rest of
+a path to the host: with `linked` a host junction to `sub`, a read of
+`linked\three.txt` was served from the host's `sub\three.txt`, the copy-up a
+write makes put a second copy under `linked\three.txt`, and a write through
+either path was invisible through the other — on both transports, since
+workspace opens go through the shim and the daemon on both. The junction itself
+was reported as a plain object, and a listing through it failed
+`ERROR_IO_DEVICE`. Now:
+
+- **Resolution.** Where the walk leaves the branch's tree — a name the branch
+  has no node for, under a directory node — it goes on in the lower layer
+  (`FsCore::lower_link_at`): each remaining component is asked what it is on the
+  host (`LowerFs::lookup`: one `GetFileAttributesW`, and only a reparse point
+  pays for `FSCTL_GET_REPARSE_POINT`), a symbolic link or mount point is
+  followed exactly as a link node is, and a whited-out name (deleted in the
+  branch), a non-directory or a missing name ends the walk. A node of the branch
+  shadows the lower layer, so a link the session deleted, or replaced with a
+  directory, is no longer followed. Every entry point that follows link nodes
+  follows these (the list under "Links created in the workspace" above). Cost:
+  a plain lower directory is remembered for the session (`lower_plain_dirs`,
+  bounded at 64 Ki entries), so after the first walk through it a path costs no
+  host query; the final component of a path that follows links costs one
+  attribute query while it is not in the branch. Trade-off: a directory the
+  host replaces with a link while the session runs is seen as a directory
+  until the session ends — the lower layer is the host workspace, which the
+  session itself never changes. Windows only (`lower_links_followed`): the
+  Linux and macOS interpose daemons still let the host resolve lower-layer
+  links, which their specs do not decide.
+- **Reporting.** A lower link is reported as the host stores it: `LinkQuery`
+  (`FSCTL_GET_REPARSE_POINT`) returns its SubstituteName and kind read from the
+  reparse data (`win_host_object::link`) — a junction as a junction, its target
+  as `\??\C:\…`, not `std::fs::read_link`'s directory symbolic link with a
+  `\\?\` respelling — and a listing reports the same kind. Opened itself
+  (`O_NOFOLLOW`), it is copied up as a link node with that target and kind
+  (`copy_up_from_lower`, which until then copied a link as a file) and served on
+  a placeholder as a link node is. `RemoveDirectoryW` removes a lower directory
+  link itself, never its target.
+- **WinFsp adapter.** `link_query_in_branch` and `branch_path_crosses_link`
+  consult the lower layer the same way, so a lower link the adapter serves is
+  reported with `FILE_ATTRIBUTE_REPARSE_POINT` and its tag, its reparse data is
+  the host's, and a path through it is handed to WinFsp to resolve — the gap M4
+  left. Its `host_link_reparse_data` now shares the core's query.
+
+Regression coverage: `FsCore` tests in `tests/windows_links.rs`
+(`lower_layer_links`: one file through a lower junction and through its
+target's path; the junction opened itself, queried, `lstat`ed and listed as a
+junction; relative directory and file symbolic links; targets outside the
+workspace and in the blacklist classified where they lead; a removed lower
+junction; the branch-explicit entry points), `win_host_object` tests, the
+adapter's `a_link_in_the_lower_layer_of_a_branch_is_reported_and_crossed_as_a_link`;
+end-to-end, `e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch`
+(a host junction and, where the host allows them, host symbolic links in the
+workspace: each reported as the host reports it, a write through one path read
+through every other, one file identity) and
+`e2e_windows_sandbox_file_identity_is_the_objects`, whose workspace fixture has
+its host junction back — each proven to fail before this change.
 
 ---
 

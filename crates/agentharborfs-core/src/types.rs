@@ -621,6 +621,21 @@ impl LinkKind {
         }
         Some(LinkKind::Symlink)
     }
+
+    /// Which kind a host object with reparse tag `tag` is — a mount point
+    /// is a junction, a symbolic link is a directory or a file one as the
+    /// object is (`is_dir`, its `FILE_ATTRIBUTE_DIRECTORY`) — or `None` for
+    /// any other tag, which names no link (MS-FSCC 2.1.2.1,
+    /// <https://learn.microsoft.com/openspecs/windows_protocols/ms-fscc/c8e77b37-3909-4fe6-a4ea-2b9d423b1ee4>).
+    pub fn of_reparse_tag(tag: u32, is_dir: bool) -> Option<Self> {
+        use agentharborfs_proto::messages as m;
+        match tag {
+            m::IO_REPARSE_TAG_MOUNT_POINT => Some(LinkKind::Junction),
+            m::IO_REPARSE_TAG_SYMLINK if is_dir => Some(LinkKind::DirectorySymlink),
+            m::IO_REPARSE_TAG_SYMLINK => Some(LinkKind::Symlink),
+            _ => None,
+        }
+    }
 }
 
 /// Where a Windows interpose open is served from
@@ -832,6 +847,18 @@ pub struct LowerIdentity {
     pub links: u32,
 }
 
+/// What a name in the lower layer is to a path walk
+/// ([`LowerFs::lookup`]): a final link is not followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LowerObject {
+    /// A directory (not a link to one).
+    Directory,
+    /// A link: its target as stored and its kind.
+    Link { target: String, kind: LinkKind },
+    /// Anything else — a file, a device, a reparse point that names no link.
+    Other,
+}
+
 /// Lower filesystem provider trait for overlay mode
 /// This trait defines the interface to read from the underlying ("lower") filesystem
 /// when no upper entry exists in the overlay branch.
@@ -867,6 +894,26 @@ pub trait LowerFs: Send + Sync {
         abs_path: &std::path::Path,
     ) -> crate::error::FsResult<Option<LowerIdentity>> {
         self.stat(abs_path).map(|_| None)
+    }
+
+    /// What the name `abs_path` is, a final link not followed — the question
+    /// a path walk asks of each component (`FsCore::expand_branch_links`).
+    /// `FsError::NotFound` when nothing has that name.  The default asks
+    /// [`Self::stat`] and, for a link, [`Self::readlink`].
+    fn lookup(&self, abs_path: &std::path::Path) -> crate::error::FsResult<LowerObject> {
+        let attrs = self.stat(abs_path)?;
+        if attrs.is_symlink {
+            let target = self.readlink(abs_path)?;
+            return Ok(LowerObject::Link {
+                target: target.to_string_lossy().into_owned(),
+                kind: LinkKind::Symlink,
+            });
+        }
+        Ok(if attrs.is_dir {
+            LowerObject::Directory
+        } else {
+            LowerObject::Other
+        })
     }
 
     /// The host identities of the entries of the directory at `abs_dir`, by

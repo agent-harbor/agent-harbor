@@ -7082,6 +7082,12 @@ mod reparse_point_tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_lower_layer(false)
+    }
+
+    /// [`fixture`], with the workspace as the branch's lower layer when
+    /// `lower` — the host workspace a session's branch is made over.
+    fn fixture_with_lower_layer(lower: bool) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         // The long spelling, so the lexical policy roots match what the
         // host reports.
@@ -7095,7 +7101,20 @@ mod reparse_point_tests {
         }
         std::fs::write(carveout.join("ctarget").join("c.txt"), "CARVE").expect("seed");
         std::fs::write(blacklist.join("secret.txt"), "SECRET").expect("seed");
-        let core = FsCore::new(FsConfig::default()).expect("FsCore::new");
+        let config = if lower {
+            FsConfig {
+                overlay: agentharborfs_core::config::OverlayConfig {
+                    enabled: true,
+                    lower_root: Some(workspace.clone()),
+                    copyup_mode: agentharborfs_core::config::CopyUpMode::Lazy,
+                    ..Default::default()
+                },
+                ..FsConfig::default()
+            }
+        } else {
+            FsConfig::default()
+        };
+        let core = FsCore::new(config).expect("FsCore::new");
         let policy = PathPolicyConfig {
             workspace_roots: vec![workspace.clone()],
             writable_carveouts: vec![carveout.clone()],
@@ -7413,6 +7432,49 @@ mod reparse_point_tests {
                 &delete_header(IO_REPARSE_TAG_MOUNT_POINT)
             )),
             STATUS_NOT_A_REPARSE_POINT
+        );
+    }
+
+    /// A link that was in the workspace before the session — in the
+    /// branch's lower layer, not a link node — is reported as the junction it
+    /// is, its reparse data is the host's, and a path through it is handed
+    /// to WinFsp.  M4 left it reported as a plain object
+    /// (`Windows-Sandbox-Transparency.milestones.org` M4, "Left as is").
+    #[test]
+    fn a_link_in_the_lower_layer_of_a_branch_is_reported_and_crossed_as_a_link() {
+        let f = fixture_with_lower_layer(true);
+        std::fs::create_dir_all(f.workspace.join("tdir")).expect("tdir");
+        std::fs::write(f.workspace.join("tdir").join("inner.txt"), "INNER").expect("seed");
+        let link = f.workspace.join("l_hostjunc");
+        assert!(mklink_junction(&link, &f.workspace.join("tdir")));
+
+        assert_eq!(f.attributes(&link).expect("attributes"), DIRECTORY_LINK);
+        let handle = FileContext {
+            handle_id: None,
+            path: f.virtual_name(&link),
+            is_dir: true,
+            pending_delete: Mutex::new(false),
+            link_node: true,
+            passthrough: None,
+            index_number: 0,
+            listing_index_numbers: Default::default(),
+        };
+        let mut out = vec![0u8; 16 * 1024];
+        let n = f.host.get_reparse_point(&handle, &wide(&handle.path), &mut out).expect("get");
+        let data = &out[..n as usize];
+        assert_eq!(
+            agentharborfs_proto::reparse::reparse_tag_of(data),
+            Some(IO_REPARSE_TAG_MOUNT_POINT)
+        );
+        assert_eq!(
+            agentharborfs_proto::reparse::reparse_substitute_name(data),
+            Some(nt(&f.workspace.join("tdir")))
+        );
+        assert!(f.reparses(&link.join("inner.txt")).expect("handed to WinFsp"));
+        assert_eq!(
+            f.attributes(&f.workspace.join("tdir")).expect("attributes"),
+            FILE_ATTRIBUTE_DIRECTORY,
+            "the target is a plain directory"
         );
     }
 
