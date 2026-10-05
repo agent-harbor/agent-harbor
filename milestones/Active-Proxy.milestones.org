@@ -4,7 +4,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 stays in_progress for one task (M2 Outstanding Tasks): the independent verification of the WebSocket bypass-end fix (2026-10-04) found that, in normal decoding mode, a WebSocket terminal event within =max_frame_bytes= but over =max_json_depth= or =max_json_tokens= is an undecodable frame that does not end its response, so =is_finished()= routes the next response of the connection into the same assembler; it needs a new author and a separate review. The bypass-end defect the independent M2c review found (a WebSocket response whose stream failed never ended) is fixed, verified and landed (M2 "WebSocket response end after a stream failure"). Otherwise M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; reviewed 2026-10-04) deliver every M2 deliverable and verification item. The blocked-item terminal error is an M6 Outstanding Task: M6 is the first milestone that runs a block-capable mode in the live proxy.
+  :next_steps: M0 stays in_progress for exactly one Active Proxy task (M0 Outstanding Tasks): make =assert_recorded_children_reaped= in crates/ah-active-proxy-bench/tests/m0_acceptance.rs verify child liveness on macOS, and make its Linux =/proc/<pid>= branch immune to PID reuse, each with a positive live-process control and mutation evidence. Per-platform cost qualification (a macOS arm64 baseline, and native Linux x86-64 in place of the WSL2-only report) is M14 release qualification per specs/Active-Proxy.md §M0 cost budgets and is tracked under M14 Outstanding Tasks, not as an M0 prerequisite. The repo-wide stabilization queue (SQLx, WinFsp, QEMU, native loaders, whole-ROOT gates, Group 5 commit maps) is retired to the M0 Notes subsection per Active-Proxy-Campaign.plan.org and is not an M0 prerequisite. M2 stays in_progress for one task (M2 Outstanding Tasks): two landed-test gaps the independent verification of the undecodable-terminal fix found by mutation (an =UndecodedTerminal= with no response id is never asserted, and no landed payload has a whitespace-padded =type= key); they need a new author and a separate review, after which M2 is completed. The fix itself, a WebSocket response ending at every message the shared terminal predicate reads as terminal (decoded, bypassed or undecodable) with a typed =UndecodedTerminal= record of what was not decoded, is independently verified (M2 "WebSocket response end at an undecodable terminal event" and its independent verification, 2026-10-04); its landing waits for a fix of the Windows-only hook clippy failure in review-harness that =agents= =7d347a313= introduced. The bypass-end defect the independent M2c review found (a WebSocket response whose stream failed never ended) is fixed, verified and landed (M2 "WebSocket response end after a stream failure"). M2a (logical items, item-scoped JSON/SSE assembler, parallel keying, typed limits; reviewed 2026-10-01), M2b (CorrectionPlugin, item transactions, lossless fast path, re-encoder; reviewed 2026-10-02/03) and M2c (HTTP/2 and WebSocket frame sources and sinks, upstream-cancellation and downstream-disconnect propagation with item/cancel; reviewed 2026-10-04) deliver every M2 deliverable and verification item. The blocked-item terminal error is an M6 Outstanding Task: M6 is the first milestone that runs a block-capable mode in the live proxy.
   :last_updated: 2026-10-04
   :current_milestone: M0
   :executive_summary: The M0 architecture, subprocess ADR, threat model, benchmark harness and pinned budgets are done. Dev had the plans and retained evidence but not the harness itself; on 2026-09-29 crates/ah-active-proxy-bench, its mutation runner and both Just recipes were ported from the old checkout. On 2026-09-30 its timing-flaky deadline and CLI tests were made load-robust (setup moved out of the timed region; a stall-marker ordering oracle and an in-process CLI argument oracle replace wall-clock kills). On native Windows the package passes 26/26 in 16 of 16 loaded runs (6 with the final test file), and the M0 mutation gate passes: 261 mutants, 227 caught, 0 missed, 0 timed out, 34 unviable. Retained evidence meets the 5 ms p95 / 20 ms p99 64-KiB warm no-op budget on Windows x86-64 (1.090/1.108 ms) and WSL2 Linux x86-64 (0.221/0.261 ms); macOS arm64 is unmeasured, and that cross-platform qualification belongs to M14 per specs/Active-Proxy.md §M0 cost budgets. M0 stays in_progress only because the =assert_recorded_children_reaped= liveness task (macOS liveness, Linux PID-reuse hardening) is open.
@@ -8907,7 +8907,7 @@
 
 ** M2: Provider-neutral logical-item transaction seam
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :complexity: large
    :depends_on: M0
    :END:
@@ -8919,7 +8919,7 @@
     - [X] Define the internal asynchronous =CorrectionPlugin= interface and one
       host-owned decision pipeline used by built-in, subprocess, and any future
       Python, JavaScript, Lua, or Wasm adapter.
-    - [ ] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
+    - [X] Add an item-scoped assembler for JSON, SSE, HTTP/2 streams, and
       WebSockets. Buffer every repeated representation of an eligible item but
       continue streaming unrelated text and completed items when ordering allows.
     - [X] Key parallel calls independently by provider item ID and call ID; apply
@@ -10325,6 +10325,851 @@
       response-end gap in normal decoding mode (M2 Outstanding Tasks), so
       deliverable 3 stays unticked and M2 stays =in_progress=. Deliverables
       1, 2 and 4-7 and all seven verification entries hold as recorded.
+      (Resolved: "WebSocket response end at an undecodable terminal event"
+      below.)
+*** Implementation Details — WebSocket response end at an undecodable terminal event, 2026-10-04
+    - Defect (found by the independent verification of the bypass-end fix;
+      until now the M2 Outstanding Task). A WebSocket text or binary message
+      within =max_frame_bytes= but over =max_json_depth= or
+      =max_json_tokens= went through =process_block=, where =decode_payload=
+      refused it as a limit: an =Undecodable= frame, every open item failed
+      =LimitExceeded=, no lifecycle event, and the mode stayed =Decoding=.
+      When that message was the response's terminal event, the response did
+      not end, so =is_finished()= routed the next response of the
+      connection into the same assembler: the first response's end was
+      lost, two responses became one transaction, and a run of such
+      responses never ended until a close (repeated identifiers then
+      conflicting).
+    - Who. A new implementation agent on branch =ap-m2-overlimit-20261005=
+      (uncommitted), for verification and landing by a separate reviewer.
+    - Design (spec citations are =specs/Active-Proxy.md=).
+      - "Provider protocol decoder" owns "WebSocket frame parsing" and
+        "response and item lifecycle state"; "Complete logical item buffer"
+        makes the JSON nesting and token limits mandatory and says exceeding
+        one "produces a typed decision ... It never truncates and then
+        corrects an item"; "Modes and failure behavior" requires that a
+        "decoder failure ... emits a typed event. There is no silent
+        fallback". So the over-limit terminal stays undecoded (the limit is
+        not lifted), its open items fail typed, and the end of the response
+        and what was lost are a typed event.
+      - One end rule on every path. The end is decided by the predicate the
+        bypass already uses (=wire::websocket_terminal_event= →
+        =openai_responses::terminal_event_type=, the visitor over
+        =TERMINAL_EVENT_TYPES=, renamed from =ends_websocket_response= /
+        =is_terminal_event= and now returning which terminal type it read).
+        =push_message= consults it for every text or binary message the
+        decoder refuses, whatever the cause. A decoded message ends at a
+        terminal lifecycle (the decoder dispatches on the same list), a
+        bypassed one (over =max_frame_bytes=, transport mismatch) at the
+        predicate, and now a refused one at the predicate too: a WebSocket
+        response always ends at a message the predicate reads as terminal,
+        whatever the decode outcome. The predicate applies no depth or token
+        limit, by design: it is the one-pass walk that builds no document
+        (the previous verification measured at most 2.0x the payload).
+      - Emitted for an undecodable terminal message, in order: its =Frame=
+        (=FrameKind::Undecodable=, the payload verbatim, carrying nothing);
+        an =ItemFailed= for every item still open, typed as before
+        (=LimitExceeded= with the exact violation, detected at that frame);
+        and the new =AssemblyEvent::UndecodedTerminal= (frame, event type,
+        response id, cause). Then =is_finished()= is true and the proxy's
+        routing starts a fresh assembler for the next response, so no
+        identifier or item carries over.
+      - No synthesized lifecycle "response ended" event. A =LifecycleEvent=
+        is decoded from its frame: the terminal kind's status or error
+        detail, =Usage=, the restated response id and the check of the
+        output echoes against completed items all come from decoding the
+        event. A =ResponseCompleted= without them would present an
+        undecoded event as decoded. =UndecodedTerminal= records the loss
+        instead: which terminal type ended the response (completed,
+        incomplete, failed or error, as the predicate read it), the response
+        id decoded earlier (=response.created=; =None= if none was decoded),
+        and the typed cause. Its documentation lists what was not reported.
+      - =UndecodableCause= (=Limit(LimitViolation)= or =Malformed= with the
+        parser's reason) is the private =Undecodable= enum made public for
+        that record.
+        =FrameKind::Undecodable.reason=, the item failures, and the JSON
+        body's =LimitExceeded= stream failure are unchanged (proved below).
+        No stream failure and no bypass: the response is over, and nothing
+        later belongs to it.
+    - Every undecodable cause in decoding mode (=decode_payload=: the shape
+      meter, then UTF-8, then =serde_json=) and its handling:
+      - =Limit(JsonDepth)= or =Limit(JsonTokens)= on a terminal event (all
+        four types, text or binary): ends the response (new).
+      - =Limit= on anything the predicate does not read as terminal (a
+        non-terminal type, =response.queued=, a key that only starts with
+        =type=, a terminal type only nested or in an array, a form feed
+        before the event, trailing bytes): open items fail =LimitExceeded=
+        and the response continues, as over SSE (unchanged).
+      - =Limit= masking malformed JSON (a trailing comma, invalid UTF-8,
+        =1e400=, a lone surrogate, nesting past serde_json's 128 levels):
+        the predicate parses the whole payload and rejects it, so the
+        response continues.
+      - =Malformed= within the limits (not UTF-8, or not one JSON document,
+        including nesting past 128): the predicate is consulted as well but
+        never reads such a payload as terminal: it succeeds only if
+        =serde_json= parses the whole payload as an object, which requires
+        valid UTF-8 (every string is validated and any other non-ASCII byte
+        is a syntax error) and the same syntax, number-range, escape and
+        recursion checks the decoder's =from_str= into a =Value= applies;
+        so a payload the decoder found malformed is never terminal. Open
+        items fail =UndecodableFrame= and the response continues
+        (unchanged). The hand mutant N09 below is equivalent for this
+        reason. (False as written: the decoder's =serde_json::Value= honored
+        serde_json's raw-value key and the predicate did not, so
+        ={"$serde_json::private::RawValue":"1","type":"error"}= was malformed
+        to the decoder and terminal to the predicate. True again, with a
+        corrected argument, after "serde_json raw-value key" below.)
+      - Already covered before: a message over =max_frame_bytes= and a
+        transport mismatch (stream failure, then the bypass ends at the same
+        predicate), and any message after the end (the next assembler's).
+        =[DONE]= is a sentinel, never an object.
+      - Boundary (not a defect): a terminal event nested deeper than
+        serde_json's 128 levels is read as terminal by neither the decoder
+        (even with unlimited limits) nor the predicate, so its response
+        ends at the close. No Responses event nests anywhere near that
+        (tool arguments are strings).
+    - SSE, JSON and HTTP/2 are unaffected.
+      - By construction: the new branch is in =push_message= only, after its
+        transport check. An SSE or JSON assembler first fails a message as
+        =TransportMismatch= and passes it to =bypass_message=, which ends
+        nothing for non-message input. =process_blocks= ignores the new
+        return value of =process_block=, and =decode_json_body= only
+        renames the cause type.
+      - By transcript (probe, not landed): every event of the eleven
+        fixtures, three over-limit Responses terminals as SSE events and as
+        JSON bodies, under seven limit sets (default, depth 3 and 6, tokens
+        40, 400 and 1,000, frame 512), whole, in 7-byte and 1-byte chunks,
+        as 5-byte HTTP/2 DATA frames through =Http2ResponseSource=, and with
+        a stray over-limit WebSocket message mid body: 567 sections, 40,995,112
+        bytes of =Debug= output, SHA-256 =B4A23DB7...= on the base sources
+        and on the changed sources (byte-identical). The WebSocket
+        transcript (28 sections) differs only where a fixture's
+        =response.completed= is over the limit (depth 3, depth 6, tokens
+        40): the =UndecodedTerminal= record, and the following close then
+        reaching a finished assembler.
+      - By a landed test (below).
+
+    - Tests (=tests/m2c_review_adversarial.rs=; =tests/item_cancellation.rs=
+      now also rejects an =UndecodedTerminal= in its fixture assembly, as it
+      rejects every other failure event):
+      - =over_limit_websocket_terminal_event_ends_its_response=: each of the
+        four terminal types, over the default depth limit (nested 70 deep)
+        and over a token limit lowered to 1,000 (an array of 1,001 numbers),
+        as text and as binary, both in the middle of the first tool call
+        and after every item completed; each payload is checked to be a
+        terminal event the decoder ends at within the limits and to fit the
+        frame limit. Asserted exactly: the response ends; the events are the
+        verbatim =Undecodable= frame (reason = the violation), the open
+        call's =LimitExceeded= with the exact violation at that frame (item
+        and call id), and the =UndecodedTerminal= (frame, type, the
+        fixture's response id, =Limit= with the violation), nothing else; the
+        failed call never completes; a release gate releases no frame of it
+        while its failure is unresolved and every byte unchanged once it is;
+        the next response, which repeats every identifier, has exactly the
+        events of the same messages on a connection of its own (a fresh
+        assembler; no =IdentifierConflict=). 32 runs.
+      - =run_of_over_limit_websocket_terminal_events_ends_every_response=:
+        four responses on one connection with identical identifiers, each
+        ending at another over-limit terminal type (text and binary in
+        turn), under both limits: each ends exactly at its terminal event,
+        in its own assembler, with the same four completed items, no failure
+        and exactly one =UndecodedTerminal=; a decodable response afterwards
+        ends at its own =response.completed=.
+      - =undecodable_websocket_messages_end_a_response_only_at_a_terminal_event=:
+        19 undecodable payloads, text and binary, with a tool call open:
+        over the limit and not terminal (non-terminal type,
+        =response.queued=, a =type\u0000= key, a nested-only type, an array,
+        a form feed, trailing bytes), over the limit and malformed (trailing
+        comma, invalid UTF-8, =1e400=, a lone surrogate, nesting 200 deep),
+        and malformed within the limits (a trailing comma, invalid UTF-8,
+        =1e400=, a lone surrogate, a byte-order mark, a trailing form feed,
+        truncation). Each is one verbatim =Undecodable=
+        frame, fails the call typed (=LimitExceeded= of the right limit, or
+        =UndecodableFrame= naming the frame), reports no =UndecodedTerminal=
+        and leaves the response decoding to its own =response.completed=. An
+        over-limit Responses terminal does not end a Chat, Anthropic or
+        Gemini WebSocket response.
+      - =over_limit_terminal_event_over_sse_json_and_http2_keeps_its_behavior=:
+        the same eight over-limit terminals as an SSE event: one
+        =Undecodable= frame and the call's =LimitExceeded=, no
+        =UndecodedTerminal= and no stream failure, not finished until
+        =finish=; the identical events from 7-byte HTTP/2 DATA frames, ended
+        only by =END_STREAM=; a JSON body over the limit: exactly the
+        =Undecodable= frame and a =LimitExceeded= stream failure at offset
+        0; a stray over-limit WebSocket message in an SSE or JSON body: a
+        transport mismatch that does not end it.
+      - =bypassed_terminal_detection_agrees_with_the_decoder= (extended): the
+        verification's three gaps get explicit payloads, each with
+        neighbors — =type\u0000=, =types= and =typ= keys (H01); a form feed
+        before and after, a vertical tab and a no-break space (H04);
+        =response.queued=, =.created=, =.in_progress=, =.cancelled= and a
+        message =output_item.done= (H10). The 153 fixture events now carry
+        explicit expectations (=FIXTURE_TERMINALS=: 95 events with only index
+        94 terminal, 58 with only index 57), not the decoder's verdict. Two
+        verdicts join the decoder and both bypasses: a decoding assembler
+        that refuses every payload with an object or array (depth 0) and one
+        that refuses every payload of more than one token, so the new
+        undecodable end path is checked on every payload (each must pass
+        through as one verbatim frame, report =UndecodedTerminal= exactly
+        when it ends, and every terminal payload must end through that
+        path). 206 payloads, 5 verdicts each.
+    - Mutation testing (serial; sources SHA-256-identical to the pre-run
+      digests after every run: =assembler.rs= =0b3025f5...=,
+      =openai_responses.rs= =0e10eeaf...=, =wire/mod.rs= =e836ef98...=).
+      - cargo-mutants 27.1.0, =--in-diff= of this change's =src/= diff
+        against =agents= =a71950cf5=, whole package, nextest =single= with
+        =--fail-fast=, 300 s deadline, =--jobs 2=, =CARGO_TARGET_DIR= unset
+        so every tree copy builds into its own target: 27 mutants, 20
+        caught, 7 unviable (each a real =E0277=: no =Default= for
+        =AssemblyEvent=, =FrameId=, =UndecodableCause=, =EventHead= or
+        =Walked=), 0 missed, 0 timed out, no =0xc0000142= crash.
+      - Hand mutants (in place, the whole package per mutant, each restored
+        and SHA-256-verified in the same step; the no-change control
+        passed): 25 mutants, 23 caught, 2 equivalent.
+        - The new end path, caught: the base behavior (no undecoded end,
+          N01), the record without the end (N02), the end without the record
+          (N03), an end at any undecodable message (N04), no response id
+          (N05), a fixed event type (N06), a wrong frame id (N07),
+          =process_block= reporting nothing (N08), open items not failed at
+          an undecodable frame (N10) or failed untyped (N11), other formats
+          reading Responses terminals (N12), the bypass end inverted (N14).
+        - The predicate, caught: the verification's three survivors, now by
+          their new payloads (H01 as G01, a key prefix match: the =type\u0000=
+          and =types= keys; H04 as G02, ASCII trimming: the form feed before
+          and after; H10 as G03, =response.queued= in the list: the
+          =response.queued= payload), and a terminal-type prefix match
+          (G04), the first =type= sticking (G05), any prefix of =type= as the
+          key (G06), a case-insensitive type (G07), any object terminal
+          (G08), any key with a terminal value (G09), the wrong list entry
+          returned (G10, caught only through =UndecodedTerminal.event_type=),
+          and a non-terminal =type= not clearing an earlier one (G11).
+        - Equivalent: N09, reporting only =Limit= causes (a =Malformed=
+          payload is never terminal to the predicate; see the cause list
+          above). N13, failing open items as truncated before pushing the
+          record: an undecodable frame has already failed every open item,
+          so the truncation emits nothing.
+    - Evidence (native Windows x86-64, Repro dev environment, on =agents=
+      =a71950cf5= plus this change, uncommitted):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 83 run, 83 passed, 0 skipped (the 79 on =agents= and
+        the 4 new tests).
+      - Strict =cargo clippy --locked -p ah-active-proxy --tests
+        --all-targets --all-features --no-deps -- -D warnings= and =just
+        fmt-rust-check= pass, and so does the hook-exact workspace clippy
+        (=--locked --workspace --exclude agent-client-protocol --tests
+        --all-targets --all-features --no-deps -- -D warnings=; a whole-workspace
+        build in this worktree's target, no finding).
+      - =ah lint=, =ah lint --check-tests= and =ah lint --status-gate= on
+        this file report no issues; =prek run --files= over every changed file
+        passes.
+      - Logs: =M:/campaign-test-logs-archive/ap-m2-overlimit-20261005/=
+        (gate logs, =hand/= for the hand mutants, =cargo-mutants/=, and the
+        per-test logs).
+    - M2 status. Deliverable 3 now holds over every transport, so it is
+      ticked; deliverables 1, 2 and 4-7 and all seven verification entries
+      hold as recorded, so M2 is =completed=, subject to the separate
+      review of this change before it lands (corrected by the independent
+      verification below: two landed-test gaps keep M2 =in_progress=).
+*** Implementation Details — Independent verification of the undecodable-terminal end, 2026-10-04
+    - Scope. A separate reviewer verified the uncommitted change above
+      (branch =ap-m2-overlimit-20261005= on =agents= =a71950cf5=), applied
+      byte-identically to the =agents= tip =7d347a313= (whose
+      =crates/ah-active-proxy= and this file equal =a71950cf5='s), for
+      landing. Native Windows x86-64, Repro dev environment.
+    - Defect reproduced on the base with a reviewer probe (base API only):
+      three copies of =openai_responses_tools.sse= on one connection, routed
+      by =is_finished()=, each ending at an over-limit =response.completed=
+      (nested 70 deep under default limits; 1,500 numbers under
+      =max_json_tokens= = 1,000). Base: never finished, one assembler, no
+      =ResponseCompleted=, 4 of 12 items completed and 160
+      =RepresentationConflict= events. With the change: three assemblers,
+      12 items, no conflict or failure, three =UndecodedTerminal= records.
+    - Reviewer adversarial probe (not landed; the reviewer does not land
+      its own gating tests), all passing:
+      - 34 over-limit payloads, text and binary, mid tool call, against
+        the decoder with no limits as oracle: terminal-looking strings in
+        non-=type= members (a delta value, =kind=, =Type=, ="type "=,
+        =" type"=, a swapped key and value), non-terminal types
+        (=response.created=, =.in_progress=, =.done=, =.cancelled=,
+        =errors=, =error.delta=, =output_item.done=), terminal values that
+        are not the string (trailing space, capitalised, a NUL suffix, an
+        array, an object), a terminal =type= only nested, a later
+        non-terminal or null =type=, a top-level array, trailing bytes, two
+        documents, a trailing comma, invalid UTF-8 and nesting 200 deep end
+        nothing; =type= after the deep member, the last of duplicate
+        =type= members, escaped key and value, a deep =error= body,
+        surrounding JSON whitespace and nesting 120 deep end the response
+        with exactly the frame, the call's =LimitExceeded= and the record,
+        whose =event_type= is the one read.
+      - 18 malformed payloads within the limits (truncation, trailing
+        brace or comma, BOM before or after, a raw control character,
+        invalid UTF-8 in a value or a key, =1e400=, a lone surrogate, a bad
+        escape, a leading zero, =NaN=, single quotes, an unquoted key, a
+        trailing form feed or NUL, nesting 140 deep under a raised depth
+        limit), text and binary: never an end, the call fails
+        =UndecodableFrame=, and the response still ends at its own
+        =response.completed=.
+      - At every prefix of both Responses fixtures (153 cuts), the items
+        failed (and completed) at an over-limit terminal are exactly those
+        a decodable empty =response.completed= at the same point fails (and
+        completes): no item completes at the undecodable end.
+      - Depth 55 to 74 and tokens 10 to 39 numbers under a limit of 50: every
+        terminal ends, through a decoded lifecycle exactly when the frame
+        decodes and through =UndecodedTerminal= exactly when it does not; a
+        terminal that is the first message has no response id.
+      - After an over-limit non-terminal message failed the call and a
+        ping, an over-limit =response.incomplete= ends the response with
+        only its frame and the record (no second failure).
+    - Equivalences (B). N09 (only =Limit= causes reported) is equivalent: a
+      =Malformed= payload never satisfies the predicate, which accepts only
+      what =serde_json= parses as one object with the same UTF-8, syntax,
+      escape, number-range and recursion checks the decoder's =from_str=
+      into a =Value= applies (the malformed probe above checks it from the
+      payload side). (False as written, see the correction in the note
+      above; re-justified in "serde_json raw-value key" below.) N13 (truncation before the record) is equivalent:
+      when the record is pushed, =process_block= has already failed every
+      open slot (=Open= and =AwaitingConfirmation=) at that frame, and
+      nothing between reopens one, so the truncation emits nothing; when
+      there is no record its position is irrelevant.
+    - Non-regression (C). By construction as above (=process_blocks=
+      ignores the new return value; =decode_json_body= only renames the
+      cause; the =Display= of =UndecodableCause= reproduces the old frame
+      reasons). By transcript: the author's probe, extended with depth-0
+      and token-1 limit sets and two malformed Responses terminals over
+      SSE, run on the base sources and on the changed sources in the same
+      tree: the SSE, JSON and HTTP/2 transcript (819 sections, 49,283,995
+      bytes of =Debug= output) is byte-identical (SHA-256 =188EB255...= on
+      both). The WebSocket
+      transcript (36 sections) differs in exactly the 18 sections whose
+      =response.completed= is over the limit (depth 0, 3 and 6, tokens 1
+      and 40): each gains one =UndecodedTerminal=, and the following close
+      reaches a finished assembler (a =Bypass= frame instead of =Control=).
+    - API (D). =git grep= finds no use of =ends_websocket_response=,
+      =is_terminal_event= or the old =Undecodable= enum outside this file's
+      history (one stale comment mention in the decoder was renamed by the
+      reviewer); no workspace crate depends on =ah-active-proxy=, and every
+      exhaustive =AssemblyEvent= match in its tests compiles.
+    - Mutation testing (E), serial, sources SHA-256-verified after every run.
+      - cargo-mutants 27.1.0 =--in-diff= of the =src/= diff against
+        =7d347a313=, whole package (landed tests only), nextest =single=
+        with =--fail-fast=, =CARGO_TARGET_DIR= unset for the tree copies,
+        900 s test deadline (a first attempt with 300 s timed out the
+        unmutated baseline on a loaded host, so no mutant was tested): 28
+        mutants (the author's 27 plus =decode_event= replaced by
+        =Default::default()=, because the reviewer's comment edit puts that
+        function in the diff), 20 caught, 8 unviable (each a real =E0277=:
+        no =Default= for =AssemblyEvent=, =FrameId=, =UndecodableCause=,
+        =FrameKind=, =EventHead= or =Walked=), 0 missed, 0 timed out.
+      - Reviewer hand mutants (own set, in place, whole package, landed
+        tests only, each restored and SHA-256-verified; the no-change
+        control passed): 13 mutants: 10 caught, 1 equivalent, 2 survivors that are landed-test
+        gaps. Caught: the undecodable path reading Responses terminals for
+        every format (V01), a binary undecodable terminal never ending
+        (V02), the cause retyped as =Malformed= (V03), a prefixed =Limit= or
+        =Malformed= reason (V04, V05), the record before the item failures
+        (V06), a predicate decoding UTF-8 lossily (V08), UTF-8 checked
+        before the shape meter (V09), =error= not ending on the undecodable
+        path (V10), open items failed only for a =Limit= cause (V11).
+        Equivalent: V12, =self.response_id.take()= for the record (nothing
+        reads the identifier after the end). Survivors: V07 (=Some("")= for
+        a missing response id) and V13 (a trimmed =type= key); both are
+        killed by the reviewer's probe (=zz_boundaries_always_end=,
+        =zz_no_early_end_and_every_terminal_ends=) and are an M2
+        Outstanding Task.
+    - Completeness (F). Every M2 deliverable and verification item was
+      re-checked against its full description, and every deferral recorded
+      in M2a, M2b and M2c: the blocked-item terminal error and the
+      rewritten body's =Content-Length= are M6 Outstanding Tasks, the proxy
+      wiring notes are an M5 Outstanding Task, observers, final
+      validators, applicability filters and write-set ownership are M4
+      deliverables, stage deadlines and circuits come with M3's
+      ah-plugin-host adoption, and Cursor's
+      Connect/protobuf and Amp's RivetKit wires are M10's native protocol
+      adapters. All seven verification tests exist, none is ignored or
+      platform-gated, and all pass. With this fix deliverable 3 holds and
+      stays ticked, but the two landed-test gaps above are open (M2
+      Outstanding Tasks), so M2 stays =in_progress= rather than the
+      =completed= the note above set.
+    - Corrections to the note above: the =*** Key Source Files= heading had
+      been joined to the last line of the note (restored), and the depth
+      boundary is wider than "its response ends at the close": a terminal
+      event nested past serde_json's limit is not an end for the decoder or
+      the predicate, so that response and every later one on the
+      connection share one assembler until the close. Default limits refuse
+      such an event as =JsonDepth= first; only a provider event echoing a
+      structure more than about 126 levels deep (for example a request's
+      tool or response-format JSON Schema) reaches it.
+    - Gates on =agents= =7d347a313= plus this change: =just
+      test-rust-package-focused ah-active-proxy --no-fail-fast --retries 0=
+      83 run, 83 passed, 0 skipped; =just fmt-rust-check= passes; =ah lint=,
+      =--check-tests= and =--status-gate= report no issues. The hook-exact
+      workspace clippy fails on Windows only in
+      =tests/e2e-tests/review-harness/src/review_run.rs:845= (an =unused_mut=
+      whose only mutation is =#[cfg(unix)]=), introduced by =7d347a313=,
+      which no file of this change reaches; with =--exclude review-harness=
+      it passes. Landing waits for that fix on =agents=.
+    - Logs: =M:/campaign-test-logs-archive/ap-m2-overlimit-verify-20261005/=.
+*** Implementation Details — Landed tests for the V07 and V13 survivors, 2026-10-04
+    - Who. A new implementation agent, on branch =ap-m2-final-20261006=
+      from =agents= =7d347a313= with the verified change above applied
+      unchanged (=git apply --index=, clean; the staged diff's SHA-256 equals
+      the verified =1dcf03b5...=), for verification and landing by a
+      separate reviewer. No =src/= file of =crates/ah-active-proxy= changed:
+      every source SHA-256 equals the verified tree's.
+    - V07 (=UndecodedTerminal.response_id= made =Some("")= when no id was
+      decoded). New test
+      =undecoded_terminal_reports_a_response_id_only_once_one_was_decoded=
+      in =tests/m2c_review_adversarial.rs=: every over-limit terminal event
+      type (depth and token limit), text and binary, ends the response with
+      exactly its verbatim =Undecodable= frame and an =UndecodedTerminal=
+      equal to the expected record, whose =response_id= is =None= as the
+      response's first message, after a decoded =response.created= that
+      names no id, and after an over-limit =response.created= whose id was
+      never decoded; and is the fixture's id after the fixture's own
+      =response.created=. So both values are pinned.
+    - V13 (the predicate's =type= key compared after =trim()=). Five
+      payloads with a whitespace-padded =type= key, with explicit expected
+      values, in =bypassed_terminal_detection_agrees_with_the_decoder=
+      (judged by the decoder, under depth-0 and token-1 limits, and bypassed
+      after a frame-limit failure and a transport mismatch): ="type "=,
+      =" type"= and ="\ttype\n"= naming a terminal type, and a padded key
+      naming a terminal type after a real non-terminal =type=, end nothing;
+      a padded key naming a non-terminal type after a real terminal =type=
+      ends the response (the padded key does not override the real one).
+      Three over-limit payloads with a padded =type= key (trailing space and
+      leading space over the depth limit, and tab-padded after a non-terminal
+      type over the token limit), text and binary, in
+      =undecodable_websocket_messages_end_a_response_only_at_a_terminal_event=:
+      the open call fails =LimitExceeded=, no =UndecodedTerminal= is
+      reported, and the response decodes on to its own =response.completed=.
+    - Mutant-kill proof (the verification's hand-mutant script, retargeted,
+      whole package, in place, restored after each run; the full SHA-256 of
+      every =src/= file matched the pre-run list afterwards): the no-change
+      control passed (84 tests); V07 caught by
+      =undecoded_terminal_reports_a_response_id_only_once_one_was_decoded=
+      only (=response_id: Some("")= for the first message); V13 caught by
+      =bypassed_terminal_detection_agrees_with_the_decoder= (all five padded
+      payloads disagree with the decoder on every non-decoder path) and
+      =undecodable_websocket_messages_end_a_response_only_at_a_terminal_event=
+      (the trailing-space over-limit payload ended the response).
+    - Windows workspace clippy. =7d347a313= declared =let mut permissions=
+      in =tests/e2e-tests/review-harness/src/review_run.rs= but mutated it
+      only under =#[cfg(unix)]=, so =-D warnings= failed on Windows
+      (=unused_mut=). The binding is now immutable and is rebound mutably
+      only under =#[cfg(unix)]=, so it is mutated wherever it is mutable;
+      behavior is unchanged on every platform (unix sets mode =0o555=,
+      elsewhere the permissions are re-applied unchanged). It touches no
+      M2 deliverable or verification test.
+    - M2 status. With both gaps closed, every deliverable and all seven
+      verification entries hold as recorded and every M2a/M2b/M2c deferral
+      is recorded in its owning milestone (independent verification above),
+      so M2 is =completed=, subject to the separate review of this change.
+      (Superseded: that review found the raw-value-key defect below, so M2
+      stays =in_progress=.)
+    - Logs: =M:/campaign-test-logs-archive/ap-m2-final-20261006/=.
+*** Implementation Details — serde_json raw-value key: plain JSON on every path, 2026-10-05
+    - Who. A new implementation agent, on branch =ap-m2-final-20261006=
+      (uncommitted, on top of the change above: the staged diff unchanged,
+      SHA-256 =1dcf03b5...=), for verification and landing by a separate
+      reviewer.
+    - Defect (found by the independent review of the V07/V13 change:
+      probe =zz_reviewer_probe2.rs=, log =P2-raw-value-token-probe.log=, in
+      =M:/campaign-test-logs-archive/ap-m2-final-review-20261004/=).
+      =crates/ah-active-proxy= enables serde_json's =raw_value= feature (for
+      the exact byte spans of =json_span=), and Cargo feature unification
+      enables it workspace-wide anyway. With it, =serde_json::Value='s own
+      =Deserialize= reads an object whose first key is
+      =$serde_json::private::RawValue= (compared after unescaping) as a
+      serialized =RawValue=: it parses that member's string as a second JSON
+      document and returns that document in place of the object (serde_json
+      1.0.150 =value/de.rs=, =KeyClass::RawValue=). The decoder parsed every
+      payload with =serde_json::from_str= into a =Value=, so:
+      1. ={"$serde_json::private::RawValue":"1","type":"error"}= was refused
+         as malformed (a raw value must be the object's only member), even
+         with unlimited limits, yet the undecodable-terminal path's predicate
+         read its =type= and ended the response with
+         =UndecodedTerminal(error, Malformed)=. So "a payload the decoder
+         found malformed is never terminal" (the N09 equivalence above, R15
+         in the review) was false. New in the staged change.
+      2. ={"$serde_json::private::RawValue":"{\"type\":\"response.completed\"}"}=
+         decoded as =response.completed= and ended the response, but after a
+         frame-limit failure the bypass predicate (which reads every key as
+         an ordinary key) found no =type= and did not end it. Pre-existing.
+      3. The document inside the key's string never passed the JSON shape
+         meter, which counts a string as one token: a 10,000-token document
+         decoded under =max_json_tokens= 1,000 and a 101-deep one under the
+         default =max_json_depth= 64 (deliverable 4). Pre-existing. The same
+         parse built tool-argument values (=JsonArguments::new=, metered only
+         as the argument text), validated proposals (=transaction.rs=), and
+         backed the derived =Deserialize= of =JsonArguments.value= and
+         =UsageReport.provider_fields=.
+    - Design: plain RFC 8259 JSON wherever a payload is judged (option (a)
+      of the review). New =src/plain_json.rs=: =from_str= builds the same
+      =serde_json::Value= through a visitor whose =visit_map= reads every key
+      with =next_key::<String>()= and stores it with =Map::insert=, so no key
+      changes how the bytes are read. Everything else is serde_json's
+      deserializer, unchanged: syntax, UTF-8, escapes, number range, the
+      128-level recursion limit, the error messages, =u64= / =i64= / =f64=
+      numbers and the last duplicate winning. The visitor implements exactly
+      the calls serde_json's =deserialize_any= makes (bool, =u64=, =i64=,
+      =f64=, str, unit, seq, map).
+      - Why not option (b) (any payload with the key as a first key is
+        malformed): the key is legal JSON that a provider event or a model's
+        tool arguments may carry. Refusing it would make the proxy change how
+        bytes are understood (a valid event becomes undecodable and its open
+        items fail), and it needs a second classifier kept in step with the
+        decoder, the meter and the predicate. With (a) there is one
+        judgement: =decode_payload= (meter, UTF-8, plain parse) is the
+        decoder's, and the predicate's =EventHead= walk already read every
+        key as an ordinary key, so the two now read the same document.
+      - =raw_value= stays enabled: =json_span= needs =&RawValue= byte
+        spans. Its targets (=&RawValue=, =HashMap<String, &RawValue>=,
+        =Vec<&RawValue>=) are typed, so serde_json captures raw text because
+        of the target type and never because of an input key.
+      - Call sites changed: =assembler::decode_payload=,
+        =JsonArguments::new=, proposal validation in =transaction.rs= (and
+        its =minify_json= unit test), =#[serde(default, deserialize_with)]=
+        on =JsonArguments.value= (=default= keeps a missing field =None=, as
+        the derive did) and =#[serde(deserialize_with)]= on
+        =UsageReport.provider_fields=. Doc comments of =decode_payload= and
+        =terminal_event_type= say so. Edits to files of the staged diff
+        (unstaged, on top of it): =assembler.rs= (the =decode_payload= parse
+        line, its doc comment and one =use=), =lib.rs= (one =mod=),
+        =openai_responses.rs= (the predicate's doc comment only),
+        =tests/m2c_review_adversarial.rs= (imports, module doc, the decoder
+        column of the differential test, new payloads and the new tests
+        below) and this file. No staged code changes behavior.
+      - Every parsed byte is metered: a frame by =meter_document= before the
+        plain parse; a tool-argument document by its slot's meter (fed the
+        argument text) before =JsonArguments::new=; a proposal by
+        =meter_document= before validation. Nothing parses inside a JSON
+        string any more except a =JsonString= argument document, which is
+        metered as its own text.
+    - Audit: every place in =crates/ah-active-proxy= that turns bytes into a
+      =serde_json::Value= or relies on one.
+      - =assembler::decode_payload=: every SSE event of Chat, Responses,
+        Anthropic and Gemini, every WebSocket text or binary message, every
+        JSON body. Was =Value= (key honored). Fixed: =plain_json::from_str=.
+      - The four decoders (=wire/openai_chat.rs=, =openai_responses.rs=,
+        =anthropic.rs=, =gemini.rs=): read only the =&Value= from
+        =decode_payload= (=str_field=, =get=, =pointer=) and =raw_text=
+        spans; no parse of their own. Fixed through =decode_payload=.
+      - =openai_responses::terminal_event_type= (=EventHead= / =Walked=):
+        WebSocket payloads in bypass and on the undecodable path; its own
+        visitor already read every key as an ordinary key. Unchanged (doc
+        comment updated); it now agrees with the decoder.
+      - =http2.rs= (=Http2ResponseSource=), =sse.rs=, =websocket.rs=:
+        framing only; every payload reaches =decode_payload=. Covered.
+      - =item::JsonArguments::new=: tool arguments of all four formats at
+        item completion, proposals, digest tests. Was =Value= (key honored,
+        inner document unmetered). Fixed.
+      - Derived =Deserialize= of =JsonArguments.value= and
+        =UsageReport.provider_fields= (serialized items and events). Was
+        =Value=. Fixed with =deserialize_with=.
+      - =transaction::replace= (=Replacement::ToolArguments= validation):
+        plugin proposals. Was =Value=. Fixed.
+      - =json_span::value_span= / =value_text= (=span_of=, =raw_text=, the
+        encoder's splice): typed =&RawValue= targets, the key never
+        consulted. Unchanged; the pointers it resolves now come from a
+        =Value= shaped like the bytes (before, a raw-value-key payload's
+        pointers could name members absent from the bytes).
+      - =limits::JsonShapeMeter= / =meter_document=: lexical, builds no
+        =Value=. Unchanged; it now bounds every parsed byte.
+      - =encoder.rs= (splice re-encoder): =serde_json::to_string= of a
+        =&str= and =json_span= spans; no =Value= parse. Unchanged.
+      - =rewriter.rs=, =release.rs=, =cancel.rs=, =pipeline.rs=, =event.rs=,
+        =digest.rs= (hashes =arguments.text()=): no JSON parse. None needed.
+      - Request bodies: the crate decodes responses only and has no
+        request-body parse. None needed.
+      A unit test (=no_other_source_builds_a_value_from_json_text=) fails if
+      any =src/= file other than =plain_json.rs= calls =serde_json::from_*=
+      for anything but the four typed targets (the three =json_span= ones
+      and =EventHead=), =Value::deserialize= or =from_value=. It cannot see a
+      newly derived =Deserialize= on a =Value= field; the two existing ones
+      are pinned by round-trip tests.
+    - Verdicts now, identical on every path (decoded, refused under depth-0
+      and token-1 limits, bypassed after a frame-limit failure and after a
+      transport mismatch): case 1 is a provider =error= event, decoded
+      (=ProviderError=), and ends the response everywhere; case 2 has no
+      =type= member, an unknown event that ends nothing; case 3's inner
+      documents are only strings: one unknown-event frame, inert. The
+      escaped spelling ="$serde_json::private::Raw\u0056alue"= is the same
+      key once unescaped, which is all serde_json's key classifier saw, so
+      it gets exactly the same verdicts (tested). The reviewer's probe, run
+      once on the fix and then deleted (=P2-reviewer-probe-on-fix.log=):
+      decoder (default and unbounded limits) and bypass agree, A ends on
+      every path and B on none, D and E are unknown events; its final tuple
+      encoded =Value='s reading, so it fails by design.
+    - N09 / R15 re-justified. With the fix the claim holds, for a corrected
+      reason. Within the frame limit the decoder refuses a payload as
+      =Malformed= exactly when it is not UTF-8 or serde_json's deserializer
+      rejects it as one document under =PlainVisitor=, which accepts every
+      value kind and never errors itself. The predicate is
+      =serde_json::from_slice::<EventHead>=, the same deserializer with a
+      visitor that also never errors on a value inside an object (only a
+      non-object top level, which is never terminal). Invalid UTF-8 inside a
+      string fails both; outside one it is a syntax error for both. So a
+      payload the predicate reads as terminal is one the decoder parses, and
+      is never =Malformed=: R15 (only =Limit= causes reported) is
+      equivalent. The differential test now checks this per payload (below)
+      rather than relying on the argument.
+    - Tests (=tests/m2c_review_adversarial.rs= unless noted; plain
+      =#[test]=, none ignored or platform-gated):
+      - =src/plain_json.rs= unit tests:
+        =serde_json_value_reinterprets_the_raw_value_key= (the hazard exists
+        in this build, so the other tests are not vacuous: the key replaces
+        the object, escaped or not, rejects a second member, and lets a
+        130-level document through); =plain_json_reads_every_key_as_an_ordinary_key=
+        (first, escaped, nested, not first, wrapping a non-string; also the
+        =arbitrary_precision= number key, and =7= as a number, which fails
+        if that feature is ever enabled); =plain_json_equals_serde_json_value_without_the_raw_value_key=
+        (46 documents plus nesting 1, 64, 127, 128, 129 and 200: equal values
+        or identical error messages); =no_other_source_builds_a_value_from_json_text=.
+      - =bypassed_terminal_detection_agrees_with_the_decoder= (extended):
+        19 payloads with explicit verdicts, each as text and as binary (38
+        entries; 249 in all): the raw-value key first then a terminal type
+        (ends); wrapping a terminal event, a 10,000-token one and a 101-deep
+        one (none ends); wrapping a non-string then a terminal type (ends);
+        nested, wrapping malformed JSON, beside another member, in an array
+        (end); nested wrapping a terminal event (does not); not first, after
+        a terminal type (ends) and wrapping one (does not); the escaped key,
+        wrapping a terminal event (does not) and first then a terminal type
+        (ends); the =arbitrary_precision= key then a terminal type (ends);
+        R06: =Type=, =TYPE=, =tYpE= (none ends), =Type= after a non-terminal
+        type (does not), =TYPE= after a terminal type (ends). The decoder
+        verdict now also requires that, within the limits, no payload the
+        decoder refuses ends the response.
+      - =undecodable_websocket_messages_end_a_response_only_at_a_terminal_event=
+        (extended): six over-limit payloads that end nothing: =Type= and
+        =TYPE= keys, =Type= after a non-terminal type (token limit), the
+        raw-value key wrapping a terminal event (plain, escaped under the
+        token limit, nested).
+      - =over_limit_terminal_event_with_unusual_keys_ends_its_response=
+        (new): five over-limit terminal events, over the depth and the token
+        limit, text and binary, mid tool call, with the raw-value key first,
+        escaped, nested around malformed JSON, or not first, or a =Type= /
+        =TYPE= key after the real =type=: each is checked to end decoded
+        within the limits, and over them ends with exactly the =Undecodable=
+        frame, the call's =LimitExceeded= and the =UndecodedTerminal= of its
+        real type (R06 on the over-limit path).
+      - =raw_value_key_never_lets_a_websocket_message_reinterpret_itself=
+        (new; the reviewer's probe with exact expectations): cases 1 and 2
+        with the plain and the escaped key, text and binary, under default
+        and unbounded limits and both bypasses; case 3 (10,000 tokens, 101
+        deep), each refused alone, is one unknown-event frame fresh and mid
+        tool call, after which the response assembles the fixture's four
+        items with no failure.
+      - =raw_value_key_cannot_carry_a_document_past_the_json_limits= (new):
+        every event of all seven SSE fixtures of the four formats and all
+        four JSON fixture bodies, padded over the depth limit or a 1,000-token
+        limit (each refused alone), then put in the string of the raw-value
+        key: over HTTP/1.1 SSE, HTTP/2 (7-byte DATA frames, identical events)
+        and as JSON bodies, no item, usage or conflict is decoded from inside
+        the key, and the events equal, apart from raw bytes, those of the
+        same bodies with an ordinary key of equal length.
+      - =tool_arguments_and_proposals_read_the_raw_value_key_as_an_ordinary_key=
+        (new): =JsonArguments= of both carriers around a 100-deep document
+        keep the plain object as their value and are not equivalent to the
+        inner document; a complete Anthropic =tool_use= stream with that input
+        completes with the plain value, while the inner document as input
+        fails =JsonDepth=; proposals wrapping =[1]=, a string and the deep
+        document are accepted and stored as the plain object (=[1]= was
+        rejected before as "not a JSON object"); =JsonArguments= (with a
+        value, malformed, and with no =value= field) and =UsageReport=
+        round-trip through serde_json.
+    - Mutation testing (=M:/campaign-test-logs-archive/ap-m2-rawvalue-fix/rvfix_hm.py=:
+      the reviewer's =rv_hm.py= mutants R00-R17 retargeted to this worktree,
+      plus P01-P19 for the new code; serial, in place, the whole package per
+      mutant, each restored and the SHA-256 of all 32 =src/= and =tests/=
+      files compared with =hand/pre-run-sha256.txt= before the next; a
+      build failure would count as unviable, never as caught):
+      37 mutants, 33 killed, 4 survived, none unviable, none restored
+      wrongly (=hand/hand-mutants-summary.log=, one log per mutant,
+      =hand/pre-run-sha256.txt= and =hand/post-run-sha256.txt= identical).
+      - Survived: R00, the no-change control (92 passed); R15 (only =Limit=
+        causes reported) and R16 (=self.response_id.take()= for the record),
+        equivalent as argued above and as V12 in the verification above
+        (nothing reads the identifier after the end); P19 (=PlainVisitor::expecting=
+        body replaced), equivalent: serde formats =expecting= only for an
+        invalid-type or invalid-value error, and serde_json's
+        =deserialize_any= calls only visitor methods =PlainVisitor=
+        implements (or whose defaults forward to them), so no such error is
+        ever produced.
+      - Killed, reviewer set: R01-R14 and R17, including R06 (the
+        case-insensitive =type= key, which survived the review), now killed
+        by =bypassed_terminal_detection_agrees_with_the_decoder=,
+        =over_limit_terminal_event_with_unusual_keys_ends_its_response= and
+        =undecodable_websocket_messages_end_a_response_only_at_a_terminal_event=.
+      - Killed, new code: P01, the decoder back on =serde_json::Value= (the
+        defect: four behavioral tests fail, the differential, both new
+        raw-value-key WebSocket tests and the over-limit unusual-keys test,
+        besides the source guard); P02 and P03 (arguments and proposals on
+        =Value=: the tool-arguments test and the guard); P04-P06 (the
+        =deserialize_with= attributes and =default= removed: the round
+        trips); P07 (=plain_json::from_str= itself on =Value=: six tests);
+        P08 (first duplicate wins), P09 (members dropped), P10 (=f64= as
+        null), P11 / P12 (=i64= / =u64= cross-cast), P13 (=bool= negated),
+        P14 (strings emptied), P15 (=null= as =false=), P16 (array elements
+        dropped), P17 / P18 (=deserialize_option= / =deserialize= discarding
+        the value).
+    - Gates on the final bytes (native Windows x86-64, Repro dev environment,
+      =agents= =7d347a313= plus the staged and unstaged changes):
+      - =just test-rust-package-focused ah-active-proxy --no-fail-fast
+        --retries 0=: 92 run, 92 passed, 0 skipped (the 84 before, 4
+        =plain_json= unit tests and 4 new integration tests).
+      - =just fmt-rust-check= passes; the hook-exact workspace clippy
+        (=--locked --workspace --exclude agent-client-protocol --tests
+        --all-targets --all-features --no-deps -- -D warnings=) passes
+        (this worktree's target; only =ah-active-proxy= changed since the
+        previous whole-workspace check, so only it was rechecked).
+      - =prek run --files= over every changed file, =ah lint=,
+        =ah lint --check-tests= and =ah lint --status-gate= on this file:
+        pass (=G4= to =G6c= logs).
+    - M2 status. With this fix every deliverable and all seven verification
+      entries hold as far as this author verified, and deliverable 4 holds
+      for documents inside JSON strings too. M2 stayed =in_progress= until a
+      separate reviewer accepted this change (accepted by the independent
+      review below; M2 is =completed=).
+    - Logs: =M:/campaign-test-logs-archive/ap-m2-rawvalue-fix/= (=pre-*.diff=
+      and their SHA-256, gate logs =G*=, =hand/= for the mutants, the probe
+      log, and the final diffs).
+*** Implementation Details — Independent review of the raw-value-key fix, 2026-10-05
+    - Scope. A separate reviewer (not an author of any M2 change) verified,
+      on branch =ap-m2-final-20261006= from =agents= =7d347a313=, the staged
+      WebSocket undecodable-terminal change (SHA-256 =1dcf03b5...=, never
+      before accepted by an independent review), the V07/V13 tests, the
+      Windows =unused_mut= fix and the raw-value-key fix (unstaged, SHA-256
+      =392d22cf...=), both hashes recomputed before any change. Native
+      Windows x86-64, Repro dev environment.
+    - Plain JSON fidelity (=src/plain_json.rs=), against serde_json 1.0.150
+      =value/de.rs=. =PlainVisitor= is =ValueVisitor= with =KeyClassifier=
+      replaced by =next_key::<String>()=: the same =Map::insert= (last
+      duplicate wins; position kept under =preserve_order=, which the
+      workspace build unifies on, identically for both), the same
+      =visit_f64= (=Number::from_f64= or =null=), recursion through =Plain=
+      for array elements and member values. =arbitrary_precision= is off in
+      the package and workspace feature sets (=cargo tree -e features=; the
+      unit test's plain =7= fails if it is ever on); =unbounded_depth= is on
+      in the workspace build but only adds the opt-in
+      =disable_recursion_limit=, which nothing calls. Not equivalent outside
+      JSON: =PlainVisitor= lacks =visit_none=, =visit_some=, =visit_i128= and
+      =visit_u128=, which serde_json's own deserializers never call from
+      =deserialize_any= (text or =Value=) but another self-describing format
+      may; the module documents it as JSON-only and nothing deserializes
+      these types from another format.
+    - Reviewer probe (not landed; saved as =zz_rawvalue_review_probe.rs= in
+      the log directory), all passing:
+      - Agreement of the decoder (unbounded limits), the undecodable path
+        (depth-0 and token-1 limits) and both bypasses (frame limit,
+        transport mismatch), text and binary, on the previous review's 84
+        payloads, 62 raw-value-key payloads (the plain key and three escaped
+        spellings, =\u0024...=, =Raw\u0056alue=, =RawValu\u0065=, first, not
+        first, nested, duplicated, wrapping malformed, deep or terminal
+        documents, beside a terminal =type=) and 4,000 generated events
+        (random keys including =Type=, ="type "= and an escaped =type=,
+        terminal and near-terminal values, edge numbers and escapes, nesting
+        past 128, one in three byte-mutated): no disagreement; the decoder
+        never ends at a payload it refuses. With the decoder back on
+        =serde_json::Value= (P01) it reports 224 disagreements.
+      - =plain_json= equals =serde_json::Value= on 6,124 documents without
+        the key (edge numbers, escapes and lone surrogates, nesting 1 to 300
+        through arrays and objects, duplicates, syntax errors, 6,000
+        generated, one in three mutated): equal =JsonArguments::new= values,
+        decoder refusal reasons equal to =Value='s error text (message,
+        line and column), and the =deserialize_with= paths of
+        =JsonArguments= and =UsageReport= through =from_str=, =from_slice=,
+        =from_reader= and =from_value= equal to a derived =Option<Value>= /
+        =Value= field, errors included. The raw-value key is an ordinary key
+        on all four paths; =UndecodedTerminal= round-trips through serde_json
+        with both causes.
+    - Limits. Every =plain_json= parse is metered first: =decode_payload=
+      meters the whole frame (every SSE event of all formats, HTTP/2 through
+      the same SSE/JSON input, every WebSocket message, every JSON body);
+      tool arguments are fed to their slot's meter as they accumulate
+      (=metered()= is fixed at allocation; every content write feeds it)
+      before =complete_index= builds =JsonArguments=; a proposal is metered
+      before validation. =json_span= re-reads spans of an already metered
+      frame into typed =&RawValue= targets. The WebSocket terminal predicate
+      walks a payload without the meter by design (it builds no document;
+      above). No other crate uses =ah-active-proxy= (the M0 bench parses only
+      its own fixture JSON).
+    - Findings, all in tests (no production defect):
+      - Two tests claimed the escaped key but used the plain one:
+        =raw_value_key_never_lets_a_websocket_message_reinterpret_itself=
+        iterated =[RAW_VALUE_KEY, r"$serde_json::private::RawValue"]= and the
+        "escaped raw-value key first" case of
+        =over_limit_terminal_event_with_unusual_keys_ends_its_response= was
+        unescaped. The reviewer changed both to =Raw\u0056alue=; both pass,
+        and the note above is now true as written.
+      - The source guard missed a =Value= parse spelled =parse::<Value>()=,
+        =Value::from_str=, =serde_json::Deserializer= or an unqualified
+        =use serde_json::{from_str, ...}=. The reviewer added those patterns
+        (checked against a scratch source with each spelling: all five
+        flagged, the allowed =EventHead= parse not) and documents what a
+        lexical guard cannot see (an inferred =.parse()=, a new derive).
+    - Staged change, reviewed independently: =process_block= reports the
+      cause only for a text or binary payload; the record is pushed after
+      the frame and the typed item failures, so the truncation that follows
+      emits nothing (N13); =UndecodableCause= displays the old frame reasons;
+      its =kind= tag does not clash with =LimitViolation='s fields; nothing
+      reads =self.response_id= after =Mode::Finished= (every decoding path is
+      gated on =Mode::Decoding=), so R16/V12 are equivalent; =process_blocks=
+      ignores the new return value. The =review_run.rs= fix rebinds the
+      permissions mutably only under =#[cfg(unix)]= and calls
+      =set_permissions= with the same value on every platform.
+    - Mutation testing (serial; every =src/= and =tests/= SHA-256 compared
+      with the pre-run list after each run, and before the commits).
+      - cargo-mutants 27.1.0, =--in-diff= of the whole =src/= diff against
+        =7d347a313=, =--file= scoped to =plain_json.rs=, =assembler.rs=,
+        =wire/openai_responses.rs=, =wire/mod.rs=, =item.rs= and
+        =transaction.rs=, whole package, =--jobs 1=, =CARGO_TARGET_DIR= unset
+        (a first attempt was stopped by the host for low memory after 15
+        mutants and rerun from scratch): 43 mutants, 31 caught, 10 unviable
+        (each a real =E0277=: no =Default= for =AssemblyEvent=, =FrameId=,
+        =UndecodableCause=, =FrameKind=, =ItemBody=, =Plain=, =EventHead= or
+        =Walked=), 2 missed, 0 timed out. Both missed are equivalent:
+        =PlainVisitor::visit_unit= replaced with =Ok(Default::default())=
+        returns =Value::default()=, which is =Value::Null=, exactly what it
+        returns; =PlainVisitor::expecting= replaced is P19 (serde formats
+        =expecting= only for a type error that no JSON input produces).
+      - Hand mutants (=review_hm.py=: =rvfix_hm.py= unchanged, i.e. the
+        previous review's R00-R17, with V07 as R01 and V13 as R03, and the
+        author's P01-P19, plus the reviewer's Q01-Q06; in place, whole
+        package, each restored and verified): 43 mutants, 39 caught, 4
+        survived, none unviable. Survivors: R00 (the no-change control, 92
+        passed), R15, R16 and P19, equivalent as argued above. Caught as
+        before: R01 (V07), R03 (V13), R06, P01 and the rest. Reviewer's
+        mutants, all caught: array elements (Q01) or member values (Q02)
+        read through serde_json's =Value= (nested raw-value key honored),
+        the meter after the parse in =decode_payload= (Q03), =null= read as
+        =Some(Value::Null)= for =JsonArguments.value= (Q04), =deserialize_map=
+        in place of =deserialize_any= (Q05), and the record's event type
+        fixed to =response.completed= (Q06).
+    - Statements above re-checked: the 46-document corpus, the 19 (38) new
+      payloads and 249 entries of the differential test (its log), the
+      named tests (plain =#[test]=, none ignored or platform-gated), the
+      evidence paths, and the audit list against a grep of every
+      =serde_json= use in =src/=. R15/N09 equivalence holds as re-argued
+      (and per payload in the probe); P19 holds for JSON input.
+    - Landing. The four commits were rebased onto =agents= =6adfdcbfd=
+      (JavaScript and the =platform= pin =1af2522= only; =git submodule update=
+      checked out the pin; this change never touches the gitlink), and the
+      crate's sources were then byte-identical to the reviewed ones. Gates on
+      the rebased tree with this file final: =just test-rust-package-focused
+      ah-active-proxy --no-fail-fast --retries 0= 92 run, 92 passed, 0
+      skipped; =just fmt-rust-check= passes; the hook-exact workspace clippy
+      (=--locked --workspace --exclude agent-client-protocol --tests
+      --all-targets --all-features --no-deps -- -D warnings=) passes on a
+      whole-workspace build; =ah= rebuilt (=cargo build -p ah-cli=), and
+      =ah lint=, =ah lint --check-tests= and =ah lint --status-gate= on this
+      file report no issues; =prek run --files= over every changed file
+      passes; every commit's own hooks passed.
+    - M2 status. Every deliverable and all seven verification entries hold
+      (each verification test passes, plain, in the run above), every
+      M2a/M2b/M2c deferral is recorded in its owning milestone (independent
+      verification above), the two equivalence classes of survivors are
+      argued, and no production defect was found, so M2 is =completed=.
+    - Logs: =M:/campaign-test-logs-archive/ap-m2-rawvalue-review/=.
 *** Key Source Files
     - =crates/ah-active-proxy/src/item.rs= — logical item, identity, input,
       file-write, lifecycle and usage types.
@@ -10337,6 +11182,10 @@
       Gemini decoders and usage normalization.
     - =crates/ah-active-proxy/src/limits.rs= — =AssemblyLimits=,
       =JsonShapeMeter=.
+    - =crates/ah-active-proxy/src/plain_json.rs= — plain RFC 8259 JSON
+      values: the one parse of provider and plugin JSON text into a
+      =serde_json::Value=, with serde_json's raw-value key read as an
+      ordinary key.
     - =crates/ah-active-proxy/src/release.rs= — =ReleaseGate=.
     - =crates/ah-active-proxy/src/pipeline.rs= — =CorrectionPlugin=,
       =DecisionPipeline=, decision vocabulary and =ItemDecision=.
@@ -10379,45 +11228,6 @@
       =just test-active-proxy-m2-mutations= — the M2 mutation gate.
 
 *** Outstanding Tasks
-    - WebSocket response end at an over-limit terminal event in normal
-      decoding mode (independent verification of the bypass-end fix,
-      2026-10-04). A text or binary message within =max_frame_bytes= but
-      over =max_json_depth= (default 64) or =max_json_tokens= goes through
-      =process_block=, where =decode_payload= returns
-      =Undecodable::Limit=: the frame is =FrameKind::Undecodable=, every
-      open item fails as =LimitExceeded=, no lifecycle event is emitted and
-      the mode stays =Decoding=. The stream does not fail, so the bypass
-      terminal detection never sees the message, although it would read it
-      as terminal (it applies no depth or token limit). =push_message= does
-      not end the response, and =is_finished()= routes the connection's
-      next response into the same assembler.
-      - Observed (reviewer probe, both Responses fixtures, a
-        =response.completed= nested 70 deep under default limits, and one of
-        2,000 numbers under =max_json_tokens= = 1000): the next response is
-        decoded in the old assembler (its 4 items complete, no bypass) and
-        ends the merged response at its own terminal event. Response 1's
-        =ResponseCompleted=, usage and response id are lost, and two
-        responses become one transaction. When every response ends over the
-        limit, three responses in a row never finish until the close.
-        Identifiers repeated across those responses would then conflict
-        (=IdentifierConflict=). The same terminal over SSE is harmless: the
-        body end ends it.
-      - Same class as the bypass-end defect (a WebSocket response that does
-        not end at its terminal event), but milder: Active Proxy keeps
-        decoding later responses instead of passing them through. Default
-        limits make it unlikely (Responses terminal events are shallow, and
-        arguments are one string token), but M1 policy may lower the limits,
-        and a =response.completed= echoing every output item is the largest
-        frame of a response.
-      - To fix (new author, separate review): end the response when a
-        WebSocket text or binary message is undecodable for a limit and
-        =ends_websocket_response= reads it as terminal. Add a regression
-        test for depth and tokens, with text and binary, and with the next
-        response then assembling in a fresh assembler. Also add the three
-        payloads the verification's survivors need: a key that only starts
-        with =type=, a form feed around the event, and a =response.queued=
-        event.
-      - Deliverable 3 is ticked when this lands.
     - The blocked-item terminal error moved to M6 Outstanding Tasks and the
       proxy-integration notes to M5 Outstanding Tasks (independent review
       below).
