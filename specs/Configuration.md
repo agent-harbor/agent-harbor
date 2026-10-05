@@ -88,6 +88,54 @@ are what enforce policy (an org admin pins a value developers cannot change; a
 developer pins a value their agents cannot change), independent of who wins the
 ordinary merge. See [Non-overridable pins](#non-overridable-pins-generalized).
 
+### A layer that does not load
+
+A configuration layer is **all-or-nothing**: a file that does not parse as TOML,
+or that does not validate against the configuration schema, contributes nothing
+rather than contributing the half of itself that was well-formed. That follows
+from the merge operating on whole documents, and it is not going to change
+cheaply — but it makes the diagnostic load-bearing, because the user's own
+belief about their configuration is now wrong in a way nothing about the
+resolved values reveals.
+
+Two policies, by **who chose the file**:
+
+- **A discovered layer** (system, user, repo, repo-user) is **loaded if it can
+  be, skipped with a warning if it cannot.** The warning names the scope, the
+  absolute path, and the **failing key or the failing line**, and goes to
+  standard error on every invocation that resolves configuration — not to the
+  log, because the log level is itself a configuration key and logging is
+  initialized after the merge. It never quotes a **value** from the file: a
+  configuration value is as likely as not a secret.
+
+  Refusing the command outright was weighed and rejected here. The system
+  layer is not writable by the user whose CLI it would break; a repository's
+  `.agents/config.toml` is untrusted input, so one committed typo would be a
+  denial of service against everyone who checks the repository out; and the
+  command that repairs the file is `ah config`, which resolves configuration
+  itself.
+
+- **An explicitly named layer** (`--config <path>`) is **refused**, whether it is
+  missing, unreadable, or invalid, with the same file-and-key diagnostic. The
+  caller named that file for that invocation: nothing else is lost by refusing,
+  dropping the flag restores the CLI immediately, and a per-invocation layer
+  that silently resolves to nothing is indistinguishable from the flag never
+  having been passed.
+
+Why the warning is mandatory rather than advisory: the keys whose entire purpose
+is restraint are in this file. Losing the `[sandbox]` profile, its `rw-paths`,
+`allow-network`, the `[secret-shielding]` mode or the `[credentials]` scope
+**fails open while looking configured** — the
+session runs with whatever the remaining layers (or the defaults) permit, which
+is exactly the direction
+[Agent-Harbor-Sandboxing-Strategies.md §5) Networking](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
+rules out when it requires "**Egress off by default** (policy‑controlled) with
+simple **opt‑in** to enable": the _policy_ that controls it is this file, and a
+policy that was discarded is not a policy. Under a third-party grant the
+[launch gate refuses](#security-critical-keys-and-the-monotonic-policy-floor)
+rather than warning, because the floor cannot certify a configuration it never
+saw. `ah config --explain-security` reports each layer's load outcome.
+
 ### Security-critical keys and the monotonic policy floor
 
 The precedence order above (CLI > `--config` > ENV > repo-user > repo > user > system)
@@ -539,7 +587,21 @@ Examples:
   is an `AgentChoice` (`{ agent = { software, version }, model, count }`); the
   flat `{ software, model, count }` spelling in
   [TUI-PRD.md](TUI-PRD.md)'s example is read as well, for the `software` field
-  the resolution needs. `ah session new` takes the **first entry whose agent CLI
+  the resolution needs. `software` is the agent's name **as the command line
+  spells it** (`claude`, `codex`, `claude-code`) or its exact variant name
+  (`Claude`) — the same alias set `--agent` accepts, with one difference that
+  only a file needs: here the **exact variant name wins**, so `Cursor` (the GUI
+  integration) is not read as `cursor` (the CLI) and `AntiGravity` (the CLI) is
+  not read as `antigravity` (the GUI launcher). `--agent` keeps the alias set's
+  own answer for those two spellings, because it is the reader every agent
+  argument in the CLI shares; a configuration document needs the tie-break
+  because `ah` writes these files as well as reading them, and a key that
+  changes meaning on a round trip renames the agent a session runs.
+  `version` defaults to `latest` and `count` to `1`. **`model` is optional**: it
+  defaults to empty, because `ah session new` resolves only the agent _software_
+  from this key and lets the agent's own CLI pick its model, so an entry that
+  names nothing but the software is a complete entry. `ah session new` takes the
+  **first entry whose agent CLI
   is installed on this host** — availability is consulted because the array
   lists several, so "the first one" is only a choice if something decides
   between them. With the key unset or empty it refuses rather than defaulting to

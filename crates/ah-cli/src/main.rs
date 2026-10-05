@@ -770,8 +770,14 @@ async fn run() -> Result<()> {
         }
         Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {
-            ah_cli::session_cmd::handle_session_command(subcommand, &config_result.config, cli.json)
-                .await
+            ah_cli::session_cmd::handle_session_command(
+                subcommand,
+                &config_result.config,
+                cli.json,
+                cli.repo.as_deref(),
+                cli.config.as_deref(),
+            )
+            .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,

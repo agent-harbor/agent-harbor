@@ -592,6 +592,32 @@ impl AgentSoftware {
         AGENT_SOFTWARE_ALIASES
     }
 
+    /// Parse the spelling a **configuration file** may use for an agent.
+    ///
+    /// `specs/Configuration.md` §Keys (`default-agents`) and
+    /// `specs/TUI-PRD.md` §Configuration both spell the key's `software` field
+    /// the way the command line does — `software = "claude"` — while
+    /// [`AgentSoftware`]'s derived `Deserialize` accepts only the exact variant
+    /// name (`"Claude"`), which is the REST wire format. This is the one
+    /// function that reads both, so a configuration file and a wire payload do
+    /// not need two readers.
+    ///
+    /// **The exact variant name is tried first, and that order is
+    /// load-bearing rather than cosmetic.** [`AgentSoftware::Cursor`]
+    /// serializes as `"Cursor"`, whose *normalized* spelling
+    /// [`Self::from_str_flexible`] maps to [`AgentSoftware::CursorCli`] — a
+    /// different agent — and `AntiGravity`/`Antigravity` collide the same way.
+    /// Consulting the alias registry first would silently rewrite those two
+    /// variants on every round trip through a configuration document.
+    pub fn from_config_spelling(spelling: &str) -> Option<Self> {
+        if let Ok(exact) =
+            serde_json::from_value::<Self>(serde_json::Value::String(spelling.to_string()))
+        {
+            return Some(exact);
+        }
+        Self::from_str_flexible(spelling)
+    }
+
     /// Get all available agent software variants.
     pub fn all() -> &'static [AgentSoftware] {
         &[
@@ -1459,7 +1485,7 @@ pub struct AgentSoftwareBuild {
 
 /// Agent configuration for task execution
 ///
-/// Supports two JSON formats for deserialization:
+/// Supports three JSON/TOML shapes for deserialization:
 ///
 /// **Native (Rust) format:**
 /// ```json
@@ -1470,7 +1496,39 @@ pub struct AgentSoftwareBuild {
 /// ```json
 /// { "type": "opencode", "version": "latest", "settings": { "model": "sonnet" } }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema, validator::Validate)]
+///
+/// **Flat (configuration-file) format** — the spelling
+/// `specs/Configuration.md` §Keys (`default-agents`) says "is read as well"
+/// and the one `specs/TUI-PRD.md` §Configuration's own example writes:
+/// ```json
+/// { "software": "claude", "model": "sonnet", "count": 1 }
+/// ```
+///
+/// `model` defaults to the empty string in all three shapes, as do `version`
+/// (`latest`) and `count` (`1`).
+//
+// `model`'s default: an entry without one is meaningful. `ah session new`
+// resolves only the agent *software* from `default-agents`
+// (`choose_session_agent`) and lets the agent's own CLI pick its default model,
+// so requiring a model there would make a caller invent a value nothing reads.
+// The TypeScript shape has always produced `""` for a payload whose `settings`
+// carries no `model`, so this is the other two shapes agreeing with it rather
+// than a new in-band value.
+//
+// # Why the schema is generated from the deserializer
+//
+// `schemars::JsonSchema` for this type delegates to `AgentChoiceHelper`, the
+// **same** definition `Deserialize` uses. It used to be a separate `derive` on
+// the fields below, and the two drifted: the derived schema required `agent`
+// and `model` and enumerated `AgentSoftware`'s PascalCase variant names, so
+// every documented `default-agents` spelling failed `config_core`'s layer
+// validation and — before `config_core::LayerLoadError` was reported — took the
+// entire configuration file silently with it.
+//
+// Kept out of the doc comment because that text is published as this type's
+// OpenAPI `description` (`ah_rest_api_contract::openapi_schema`), where
+// implementation rationale does not belong.
+#[derive(Debug, Clone, PartialEq, Serialize, validator::Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AgentChoice {
     /// The agent software and version
@@ -1507,15 +1565,99 @@ pub struct AgentChoice {
     pub tier: Option<String>,
 }
 
+/// The agent-software spelling a **configuration document** may use, still
+/// unresolved.
+///
+/// Deliberately a `String` here and resolved by
+/// [`AgentSoftware::from_config_spelling`] in [`AgentChoice::deserialize`]
+/// rather than in this type's own `Deserialize`, for the diagnostic.
+/// `AgentChoiceHelper` is `#[serde(untagged)]`, and serde replaces a variant's
+/// own error with `data did not match any variant of untagged enum …`. Deciding
+/// the *shape* structurally (does it carry `agent`, `type`, or `software`?) and
+/// the *spelling* afterwards is what lets a typo answer
+/// `unknown agent software: 'clade'` instead.
+///
+/// Its [`JsonSchema`](schemars::JsonSchema) is a plain described string, and
+/// that is deliberate rather than lazy. `AgentSoftware`'s derived schema
+/// enumerated the PascalCase variant names while its flexible parser accepts
+/// the case-insensitive, punctuation-insensitive alias registry; a JSON Schema
+/// `enum` cannot express that set without restating the registry, and a
+/// restatement is the drift that made every documented `default-agents`
+/// spelling invalid in the first place. The spelling therefore has exactly one
+/// authority — the registry, read by `from_config_spelling` — and an unknown
+/// spelling is refused where it is interpreted rather than by voiding the whole
+/// layer that carries it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+struct AgentSoftwareSpelling(String);
+
+impl schemars::JsonSchema for AgentSoftwareSpelling {
+    fn schema_name() -> String {
+        "AgentSoftwareSpelling".to_string()
+    }
+
+    fn json_schema(_generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            metadata: Some(Box::new(schemars::schema::Metadata {
+                description: Some(
+                    "An agent's name as the command line spells it (`claude`, `codex`, \
+                     `claude-code`, …) or its exact variant name (`Claude`). Matching is the \
+                     alias registry's: case-insensitive and insensitive to `-`/`_`."
+                        .to_string(),
+                ),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+impl AgentSoftwareSpelling {
+    /// Resolve the spelling, or say which spelling could not be read.
+    fn resolve<E: serde::de::Error>(&self) -> Result<AgentSoftware, E> {
+        AgentSoftware::from_config_spelling(&self.0).ok_or_else(|| {
+            serde::de::Error::custom(format!("unknown agent software: '{}'", self.0))
+        })
+    }
+}
+
+/// [`AgentSoftwareBuild`] read with the configuration spelling of `software`.
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ConfigAgentSoftwareBuild {
+    /// The software type
+    software: AgentSoftwareSpelling,
+    /// Version string (e.g., "latest", "1.0.0", "sonnet", "gpt-5")
+    #[serde(default = "default_version")]
+    version: String,
+}
+
+impl ConfigAgentSoftwareBuild {
+    fn resolve<E: serde::de::Error>(self) -> Result<AgentSoftwareBuild, E> {
+        Ok(AgentSoftwareBuild {
+            software: self.software.resolve()?,
+            version: self.version,
+        })
+    }
+}
+
 /// Helper enum for deserializing AgentChoice from multiple JSON formats.
 ///
 /// Uses `#[serde(untagged)]` to try each variant in order.
-#[derive(Deserialize)]
+///
+/// This is also where [`AgentChoice`]'s JSON Schema comes from — see that
+/// type's "Why the schema is generated from the deserializer" comment. Keep the two
+/// derives together on this one definition: a shape added here must become a
+/// shape the schema admits in the same edit, which is what the previous
+/// arrangement could not guarantee.
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum AgentChoiceHelper {
     /// Native Rust format: `{ "agent": { ... }, "model": "...", ... }`
     Native {
-        agent: AgentSoftwareBuild,
+        agent: ConfigAgentSoftwareBuild,
+        #[serde(default)]
         model: String,
         #[serde(default = "default_count")]
         count: usize,
@@ -1543,6 +1685,38 @@ enum AgentChoiceHelper {
         #[serde(default)]
         tier: Option<String>,
     },
+    /// Flat configuration-file format: `{ "software": "claude", "model": "sonnet", "count": 1 }`.
+    ///
+    /// Last, so a document carrying `agent` or `type` is read as the shape it
+    /// names even if it also carries a stray `software` key.
+    Flat {
+        software: AgentSoftwareSpelling,
+        #[serde(default = "default_version")]
+        version: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default = "default_count")]
+        count: usize,
+        #[serde(default)]
+        settings: std::collections::HashMap<String, serde_json::Value>,
+        display_name: Option<String>,
+        #[serde(default)]
+        acp_stdio_launch_command: Option<AcpLaunchCommand>,
+        #[serde(default)]
+        tier: Option<String>,
+    },
+}
+
+impl schemars::JsonSchema for AgentChoice {
+    fn schema_name() -> String {
+        "AgentChoice".to_string()
+    }
+
+    fn json_schema(generator: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        // Delegated, not restated: see this type's
+        // "Why the schema is generated from the deserializer" comment.
+        <AgentChoiceHelper as schemars::JsonSchema>::json_schema(generator)
+    }
 }
 
 impl<'de> Deserialize<'de> for AgentChoice {
@@ -1561,7 +1735,28 @@ impl<'de> Deserialize<'de> for AgentChoice {
                 acp_stdio_launch_command,
                 tier,
             } => Ok(AgentChoice {
-                agent,
+                agent: agent.resolve()?,
+                model,
+                count,
+                settings,
+                display_name,
+                acp_stdio_launch_command,
+                tier,
+            }),
+            AgentChoiceHelper::Flat {
+                software,
+                version,
+                model,
+                count,
+                settings,
+                display_name,
+                acp_stdio_launch_command,
+                tier,
+            } => Ok(AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: software.resolve()?,
+                    version,
+                },
                 model,
                 count,
                 settings,
@@ -2538,6 +2733,168 @@ mod tests {
         assert_eq!(choice.agent.version, "latest");
         assert_eq!(choice.model, "");
         assert_eq!(choice.count, 1);
+    }
+
+    /// Every `default-agents` shape `specs/Configuration.md` §Keys and
+    /// `specs/TUI-PRD.md` §Configuration document deserializes, with `model`,
+    /// `version` and `count` all optional.
+    ///
+    /// The flat shape — the one `specs/Configuration.md` says "is read as well"
+    /// — was **not** read: there was no helper arm for it, so `{ software =
+    /// "claude", model = "sonnet", count = 1 }` failed every arm. And the
+    /// command-line spelling of `software` failed the nested shape too, because
+    /// `AgentSoftwareBuild`'s derived `Deserialize` takes only the exact variant
+    /// name.
+    ///
+    /// @tag ah-domain-types
+    /// @tag unit
+    #[test]
+    fn every_documented_default_agents_shape_deserializes() {
+        // `specs/TUI-PRD.md` §Configuration's own example.
+        let flat: AgentChoice =
+            serde_json::from_str(r#"{ "software": "claude", "model": "sonnet", "count": 1 }"#)
+                .expect("the flat configuration shape");
+        assert_eq!(flat.agent.software, AgentSoftware::Claude);
+        assert_eq!(flat.agent.version, "latest");
+        assert_eq!(flat.model, "sonnet");
+        assert_eq!(flat.count, 1);
+
+        // Flat, software only: `model` defaults, because `ah session new`
+        // resolves only the software from this key.
+        let bare: AgentChoice = serde_json::from_str(r#"{ "software": "claude-code" }"#)
+            .expect("the flat shape with nothing but the software");
+        assert_eq!(bare.agent.software, AgentSoftware::Claude);
+        assert_eq!(bare.model, "");
+        assert_eq!(bare.count, 1);
+
+        // `specs/Configuration.md` §Keys' nested shape, in the command-line
+        // spelling.
+        let nested: AgentChoice = serde_json::from_str(
+            r#"{ "agent": { "software": "claude", "version": "latest" }, "model": "sonnet" }"#,
+        )
+        .expect("the nested shape in the command-line spelling");
+        assert_eq!(nested.agent.software, AgentSoftware::Claude);
+        assert_eq!(nested.model, "sonnet");
+
+        // Nested, software only.
+        let nested_bare: AgentChoice =
+            serde_json::from_str(r#"{ "agent": { "software": "claude" } }"#)
+                .expect("the nested shape with nothing but the software");
+        assert_eq!(nested_bare.agent.software, AgentSoftware::Claude);
+        assert_eq!(nested_bare.agent.version, "latest");
+        assert_eq!(nested_bare.model, "");
+
+        // A flat entry naming no software at all is refused rather than read as
+        // some agent: it is the one shape that cannot be completed.
+        assert!(
+            serde_json::from_str::<AgentChoice>(r#"{ "model": "sonnet" }"#).is_err(),
+            "an entry naming no agent must not deserialize"
+        );
+        let error = serde_json::from_str::<AgentChoice>(r#"{ "software": "clade" }"#)
+            .expect_err("an unknown spelling must not deserialize");
+        assert!(
+            error.to_string().contains("clade"),
+            "the refusal must name the spelling it could not read: {error}"
+        );
+    }
+
+    /// The **exact variant name wins** over the alias registry, which is what
+    /// keeps `Cursor` and `AntiGravity` round-tripping.
+    ///
+    /// `AgentSoftware::Cursor` serializes as `"Cursor"`, whose *normalized*
+    /// spelling the alias registry maps to `CursorCli` — a different agent —
+    /// and `AntiGravity`/`Antigravity` collide the same way. A configuration
+    /// reader that consulted the registry first would rewrite those two
+    /// variants every time a document was read back.
+    ///
+    /// @tag ah-domain-types
+    /// @tag unit
+    #[test]
+    fn the_exact_variant_name_wins_over_the_alias_registry() {
+        // PREMISE: these two really are the collisions this ordering is for.
+        // Without this, the assertions below pass under either ordering.
+        assert_eq!(
+            AgentSoftware::from_str_flexible("Cursor"),
+            Some(AgentSoftware::CursorCli),
+            "the premise failed: `Cursor` no longer collides in the registry"
+        );
+        assert_eq!(
+            AgentSoftware::from_str_flexible("AntiGravity"),
+            Some(AgentSoftware::Antigravity),
+            "the premise failed: `AntiGravity` no longer collides in the registry"
+        );
+
+        assert_eq!(
+            AgentSoftware::from_config_spelling("Cursor"),
+            Some(AgentSoftware::Cursor)
+        );
+        assert_eq!(
+            AgentSoftware::from_config_spelling("AntiGravity"),
+            Some(AgentSoftware::AntiGravity)
+        );
+        // And the lowercase spellings still mean what the command line means.
+        assert_eq!(
+            AgentSoftware::from_config_spelling("cursor"),
+            Some(AgentSoftware::CursorCli)
+        );
+        assert_eq!(
+            AgentSoftware::from_config_spelling("antigravity"),
+            Some(AgentSoftware::Antigravity)
+        );
+
+        // Every variant round-trips through its own serialized name, so no
+        // agent can be renamed by being written to a file and read back.
+        for software in AgentSoftware::all() {
+            let serialized = serde_json::to_value(software).expect("serialize");
+            let name = serialized.as_str().expect("a string");
+            assert_eq!(
+                AgentSoftware::from_config_spelling(name),
+                Some(*software),
+                "`{name}` did not read back as itself"
+            );
+        }
+    }
+
+    /// `AgentChoice`'s JSON Schema admits exactly the shapes its
+    /// `Deserialize` admits, because it is **generated from the same
+    /// definition**.
+    ///
+    /// The drift this replaces is the whole defect: the derived schema required
+    /// `agent` and `model` and enumerated the PascalCase variant names, so
+    /// `config_core` rejected every documented `default-agents` spelling and
+    /// discarded the configuration file carrying it. Asserted structurally —
+    /// against the helper's own schema — so the two cannot be changed apart.
+    ///
+    /// @tag ah-domain-types
+    /// @tag unit
+    #[test]
+    fn the_schema_is_generated_from_the_deserializer() {
+        let generator = &mut schemars::gen::SchemaGenerator::default();
+        let from_choice = serde_json::to_value(<AgentChoice as schemars::JsonSchema>::json_schema(
+            generator,
+        ))
+        .expect("schema to JSON");
+        let from_helper = serde_json::to_value(
+            <AgentChoiceHelper as schemars::JsonSchema>::json_schema(generator),
+        )
+        .expect("schema to JSON");
+        assert_eq!(
+            from_choice, from_helper,
+            "AgentChoice's schema must be the deserializer's own, not a restatement"
+        );
+
+        // And the restatement that used to be there is really gone: the schema
+        // must require neither `agent` nor `model`, and must not enumerate the
+        // variant names.
+        let rendered = from_choice.to_string();
+        assert!(
+            !rendered.contains("\"required\":[\"agent\",\"model\"]"),
+            "the schema still requires the two keys the documented shapes omit: {rendered}"
+        );
+        assert!(
+            !rendered.contains("\"CloudCopilot\""),
+            "the schema still enumerates PascalCase variant names: {rendered}"
+        );
     }
 
     #[test]

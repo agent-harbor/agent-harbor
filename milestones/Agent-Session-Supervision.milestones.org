@@ -3669,7 +3669,7 @@
       status: passing
 
     - test_name: test_strict_file_policy_rejects_invalid_layers_without_exposing_values
-      description: Strict preparation policy rejects malformed/schema-invalid/unreadable layers and missing explicit config while allowing missing optional layers, preserving legacy load behavior and precedence, and excluding secret values from diagnostics. N8Spk6 exposed invalid purported-valid fixture ui=electron; corrected to webui and passed naKVpx. CLI preallocation wiring remains a separate required gate.
+      description: Strict preparation policy rejects malformed/schema-invalid/unreadable layers and missing explicit config while allowing missing optional layers, preserving legacy load behavior and precedence for the four DISCOVERED scopes, and excluding secret values from diagnostics. N8Spk6 exposed invalid purported-valid fixture ui=electron; corrected to webui and passed naKVpx. CLI preallocation wiring remains a separate required gate. The Scope::CliConfig row's lenient expectation was changed deliberately by the 2026-10-01 agentic-UX campaign's M8 (specs/Configuration.md "A layer that does not load"): it asserted that an invalid --config layer still resolved ui="tui" under the legacy ignore policy -- i.e. that an explicitly named layer could silently resolve to nothing, which is indistinguishable from the flag never having been passed -- and now asserts the refusal, naming the file and leaking no value. The four discovered scopes' lenient assertions are untouched, because refusing those bricks a CLI over a file the user may not own.
       file: crates/config-core/src/lib.rs
       status: passing
 

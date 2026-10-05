@@ -3,7 +3,7 @@
 
 //! TOML loading and JSON validation functionality
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value as J;
 use std::path::Path;
 
@@ -20,8 +20,8 @@ fn toml_to_json(t: toml::Value) -> J {
     serde_json::to_value(t).expect("TOML->JSON conversion should not fail")
 }
 
-/// Validate JSON against the configuration schema
-pub fn validate_against_schema(v: &J) -> Result<()> {
+/// The compiled configuration schema, built once per process.
+fn compiled_schema() -> &'static jsonschema::JSONSchema {
     use jsonschema::{Draft, JSONSchema};
     use std::sync::OnceLock;
 
@@ -32,20 +32,85 @@ pub fn validate_against_schema(v: &J) -> Result<()> {
     });
 
     static VALIDATOR: OnceLock<JSONSchema> = OnceLock::new();
-    let validator = VALIDATOR.get_or_init(|| {
+    VALIDATOR.get_or_init(|| {
         JSONSchema::options()
             .with_draft(Draft::Draft202012)
             .compile(schema)
             .expect("Schema compilation should not fail")
-    });
+    })
+}
 
-    let validation_result = validator.validate(v);
+/// Validate JSON against the configuration schema
+pub fn validate_against_schema(v: &J) -> Result<()> {
+    let validation_result = compiled_schema().validate(v);
     if let Err(errors) = validation_result {
         let error_msg = errors.map(|e| e.to_string()).collect::<Vec<_>>().join("\n  - ");
         anyhow::bail!("Config schema validation failed:\n  - {}", error_msg);
     }
 
     Ok(())
+}
+
+/// Validate against the configuration schema, describing each failure as a
+/// [`crate::LayerFault`] that names its **key** and never its value.
+///
+/// `jsonschema`'s own `Display` is "`12345` is not of types "null", "string"":
+/// it quotes the offending value and does not say which key carried it, which
+/// is the wrong half of the information in both directions. A configuration
+/// value is as likely as not a secret, and the key is what an operator has to
+/// edit. So the key comes from `ValidationError::instance_path` and the reason
+/// from `ValidationError::kind` — a schema-derived description, never the
+/// instance.
+pub fn schema_faults(v: &J) -> Vec<crate::LayerFault> {
+    let Err(errors) = compiled_schema().validate(v) else {
+        return Vec::new();
+    };
+    errors
+        .map(|error| crate::LayerFault::Key {
+            key: dotted_instance_path(&error.instance_path),
+            problem: redacted_schema_problem(&error.kind),
+        })
+        .collect()
+}
+
+/// `/default-agents/0/agent/software` → `default-agents.0.agent.software`.
+///
+/// The empty pointer is the document itself, which is what a failure of a
+/// root-level keyword (`required`, `type`) reports.
+fn dotted_instance_path(path: &jsonschema::paths::JSONPointer) -> String {
+    let dotted = path.to_string().trim_start_matches('/').replace('/', ".");
+    if dotted.is_empty() {
+        "(the file's top level)".to_string()
+    } else {
+        dotted
+    }
+}
+
+/// A value-free description of one schema failure.
+///
+/// Every arm quotes only **schema**-sourced text (a required property's name,
+/// the permitted `enum` options, an unexpected key's name). The instance is
+/// never read, because that is where a secret would be.
+fn redacted_schema_problem(kind: &jsonschema::error::ValidationErrorKind) -> String {
+    use jsonschema::error::ValidationErrorKind as K;
+    match kind {
+        K::Required { property } => {
+            format!("missing required key {property}")
+        }
+        K::AdditionalProperties { unexpected } => {
+            format!("unexpected key(s): {}", unexpected.join(", "))
+        }
+        K::Type { .. } => "the value has the wrong type".to_string(),
+        K::Enum { options } => format!("the value is not one of {options}"),
+        K::Constant { expected_value } => format!("the value must be {expected_value}"),
+        K::OneOfNotValid | K::OneOfMultipleValid | K::AnyOf => {
+            "the value matches none of the permitted shapes".to_string()
+        }
+        K::FalseSchema => "no value is permitted here".to_string(),
+        K::Pattern { pattern } => format!("the value does not match {pattern}"),
+        K::Format { format } => format!("the value is not a valid {format}"),
+        _ => "the value does not validate".to_string(),
+    }
 }
 
 /// Represents a loaded configuration layer
@@ -56,13 +121,53 @@ pub struct Layer {
 }
 
 /// Load and validate a configuration layer from file
+///
+/// The error deliberately carries no value from the file; use
+/// [`read_layer`] when the **faults** (the keys or the line) are wanted.
 pub fn read_layer_from_file(path: &Path, scope: crate::Scope) -> Result<Layer> {
-    let content =
-        std::fs::read_to_string(path).with_context(|| format!("reading config file {:?}", path))?;
+    read_layer(path, scope).map_err(|failure| match failure {
+        LayerReadFailure::Unreadable(error) => {
+            anyhow::Error::new(error).context(format!("reading config file {path:?}"))
+        }
+        LayerReadFailure::Invalid(faults) => {
+            anyhow::anyhow!("{}", crate::LayerFault::join(&faults))
+        }
+    })
+}
 
-    let mut json = parse_toml_to_json(&content)?;
+/// Why [`read_layer`] could not produce a layer.
+#[derive(Debug)]
+pub enum LayerReadFailure {
+    /// The bytes could not be obtained at all.
+    Unreadable(std::io::Error),
+    /// The bytes were read and are not a valid configuration layer. Carries the
+    /// **value-free** faults: a TOML position, or the keys the schema rejected.
+    Invalid(Vec<crate::LayerFault>),
+}
+
+/// Load and validate a configuration layer from file, describing a failure as
+/// [`crate::LayerFault`]s that name the file's **keys and positions** and never
+/// its values.
+///
+/// This is the one place that turns a `toml` or `jsonschema` error — both of
+/// which quote the offending value in their `Display` — into something that can
+/// be printed to an operator's terminal. See
+/// [`crate::LayerLoadError`] for why the distinction between *unreadable* and
+/// *invalid* is kept, and [`schema_faults`] for why the key rather than the
+/// value is the useful half.
+pub fn read_layer(path: &Path, scope: crate::Scope) -> Result<Layer, LayerReadFailure> {
+    let content = std::fs::read_to_string(path).map_err(LayerReadFailure::Unreadable)?;
+
+    let toml = content.parse::<toml::Value>().map_err(|error| {
+        LayerReadFailure::Invalid(vec![crate::LayerFault::from_toml_error(&content, &error)])
+    })?;
+    let mut json = toml_to_json(toml);
     flatten_general_section(&mut json);
-    validate_against_schema(&json)?;
+
+    let faults = schema_faults(&json);
+    if !faults.is_empty() {
+        return Err(LayerReadFailure::Invalid(faults));
+    }
 
     Ok(Layer { scope, json })
 }

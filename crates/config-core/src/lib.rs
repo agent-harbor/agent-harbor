@@ -61,9 +61,15 @@ pub struct Resolved {
 
 /// A configuration layer that was present and could not be used.
 ///
-/// Carries the scope and the path and **never the contents**: a TOML or schema error
-/// can quote the offending value, and the offending value in a configuration file is
-/// as likely as not a secret.
+/// Carries the scope, the path, and the **location** of each fault — a key or a
+/// line — and **never a value from the file**: a TOML or schema error quotes the
+/// offending value in its own `Display`, and the offending value in a
+/// configuration file is as likely as not a secret.
+///
+/// The locations are not decoration. "Your configuration file did not load" with
+/// no position is a diagnostic an operator answers by bisecting the file by
+/// hand, which is close enough to no diagnostic that the first version of this
+/// type carried none at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerLoadError {
     /// The precedence position the layer would have occupied.
@@ -72,6 +78,94 @@ pub struct LayerLoadError {
     pub path: std::path::PathBuf,
     /// Which of the two failures it was.
     pub kind: LayerLoadErrorKind,
+    /// Where in the file the fault is, named without quoting any value.
+    /// Empty for [`LayerLoadErrorKind::Unreadable`], which has no position
+    /// inside a file it never opened.
+    pub faults: Vec<LayerFault>,
+}
+
+/// Where a configuration layer's fault is, named **without any value from the
+/// file**.
+///
+/// Two arms because they are two different edits: a TOML syntax error has a
+/// position and no key (the parser never got as far as one), and a schema
+/// failure has a key and no useful position (the document has been through
+/// TOML→JSON by then and the span is gone).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerFault {
+    /// The TOML would not parse, at a 1-based line and column.
+    ///
+    /// `problem` is `toml::de::Error::message()` — the parser's own expectation
+    /// (`expected `.`, `=``) and not its `Display`, which renders the offending
+    /// source line underneath a caret.
+    Syntax {
+        /// 1-based line.
+        line: usize,
+        /// 1-based column.
+        column: usize,
+        /// What the parser expected.
+        problem: String,
+    },
+    /// A key the schema rejected, as a dotted path (`default-agents.0.model`),
+    /// with a schema-sourced reason.
+    Key {
+        /// The dotted key path.
+        key: String,
+        /// Why, described from the schema and never from the instance.
+        problem: String,
+    },
+}
+
+impl std::fmt::Display for LayerFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax {
+                line,
+                column,
+                problem,
+            } => write!(f, "line {line}, column {column}: {problem}"),
+            Self::Key { key, problem } => write!(f, "{key}: {problem}"),
+        }
+    }
+}
+
+impl LayerFault {
+    /// Upper bound on the faults quoted in one message. A file that disagrees
+    /// with the schema in fifty places is answered by the first few plus a
+    /// count, not by a wall of text in front of the command the operator ran.
+    pub const MAX_REPORTED: usize = 5;
+
+    /// Render up to [`Self::MAX_REPORTED`] faults as one `; `-separated clause,
+    /// with a count of whatever is left over.
+    pub fn join(faults: &[Self]) -> String {
+        let shown = faults
+            .iter()
+            .take(Self::MAX_REPORTED)
+            .map(Self::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
+        match faults.len().checked_sub(Self::MAX_REPORTED) {
+            Some(rest) if rest > 0 => format!("{shown} (and {rest} more)"),
+            _ => shown,
+        }
+    }
+
+    /// The 1-based line/column of a `toml` parse error.
+    ///
+    /// `toml::de::Error::span()` is a byte range into the source, so the
+    /// line/column are counted here rather than taken from the error's
+    /// `Display`, which embeds the offending source line.
+    pub fn from_toml_error(source: &str, error: &toml::de::Error) -> Self {
+        let offset = error.span().map(|span| span.start).unwrap_or(0).min(source.len());
+        let before = &source[..offset];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map(|last| last.chars().count()).unwrap_or(0) + 1;
+        Self::Syntax {
+            line,
+            column,
+            problem: error.message().to_string(),
+        }
+    }
 }
 
 /// Which way a layer failed.
@@ -80,7 +174,7 @@ pub struct LayerLoadError {
 /// a permission or filesystem problem, and an invalid one is an editing problem.
 /// Collapsing them into one message is what made the `EACCES` case indistinguishable
 /// from an absent file in the first place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LayerLoadErrorKind {
     /// The path could not even be inspected — `EACCES`, `ELOOP`, an IO error.
     ///
@@ -128,11 +222,81 @@ impl std::fmt::Display for LayerLoadError {
             self.id(),
             self.scope,
             self.path.display()
-        )
+        )?;
+        if !self.faults.is_empty() {
+            write!(f, " — {}", LayerFault::join(&self.faults))?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for LayerLoadError {}
+
+/// Write one `warning:` block to standard error for every layer that was
+/// present and did not load, **once per process per (path, kind)**.
+///
+/// # Why this is printed from inside the loader, and to `stderr`
+///
+/// The whole-layer drop under [`FileLayerPolicy::IgnoreInvalid`] was already
+/// *recorded* — see [`Resolved::layer_errors`] — and two consumers read the
+/// record: `ah config --explain-security` reports it, and the third-party launch
+/// gate refuses on it. Neither is the path an ordinary invocation takes, so a
+/// user with one typo in `config.toml` was told nothing by anything they would
+/// normally run. The measured behaviour was that `ah config get editor`
+/// answered `Configuration key 'editor' not found` for a file whose first line
+/// set `editor`, at every log level.
+///
+/// It is **`stderr` and not `tracing`** because `ah` resolves its configuration
+/// *before* it initializes logging — the log level itself is a configuration key
+/// (`main.rs` calls `config::load_config` and only then
+/// `init_with_default_level`), so a `tracing::warn!` here has no subscriber and
+/// is discarded. That ordering is why `AH_LOG_LEVEL=debug` could never have
+/// surfaced this.
+///
+/// It is **called here, at the end of resolution**, rather than at each
+/// consumer: there are eight production call sites of this engine across
+/// `ah-cli`, `ah-tui` and `ah-access-pointd`, and a diagnostic each of them has
+/// to remember is a diagnostic the ninth will not have.
+///
+/// The dedupe is per `(path, kind)` because a single command resolves
+/// configuration more than once (`ah agent start`'s policy-floor gate loads it
+/// again with a repository root), and the same broken file reported three times
+/// reads like three broken files.
+pub fn warn_about_unloaded_layers(errors: &[LayerLoadError]) {
+    use std::io::Write as _;
+
+    static REPORTED: std::sync::Mutex<
+        Option<std::collections::BTreeSet<(std::path::PathBuf, LayerLoadErrorKind)>>,
+    > = std::sync::Mutex::new(None);
+
+    let fresh: Vec<&LayerLoadError> = {
+        // A poisoned lock must not take the diagnostic down with it: the point
+        // of this function is to be audible, and a lost dedupe is a repeated
+        // warning rather than a silent one.
+        let mut guard = match REPORTED.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seen = guard.get_or_insert_with(Default::default);
+        errors
+            .iter()
+            .filter(|error| seen.insert((error.path.clone(), error.kind)))
+            .collect()
+    };
+
+    let mut stderr = std::io::stderr().lock();
+    for error in fresh {
+        // Ignored deliberately: a closed stderr must not fail configuration
+        // loading, and there is nowhere left to report the failure to report.
+        let _ = writeln!(stderr, "warning: {error}");
+        let _ = writeln!(
+            stderr,
+            "warning: every setting in that file is being ignored, including any that \
+             restricts what a session may do. Run `ah config --explain-security` to see \
+             each layer's load outcome."
+        );
+    }
+}
 
 /// A recorded configuration conflict surfaced as a **warning** during
 /// resolution (Configuration.md §"Conflict warnings (database repo vs in-tree
@@ -324,7 +488,17 @@ fn load_file_layer(
     policy: FileLayerPolicy,
     errors: &mut Vec<LayerLoadError>,
 ) -> Result<Option<loader::Layer>> {
-    if policy == FileLayerPolicy::IgnoreInvalid {
+    // An **explicitly named** layer is refused rather than warned about, at
+    // either policy. `--config <path>` is this invocation's own statement that
+    // this file is wanted: nothing else is lost by refusing it, dropping the flag
+    // restores the CLI immediately, and a per-invocation layer that silently
+    // resolves to nothing is indistinguishable from the flag not being passed.
+    // The bricking argument that makes a *discovered* layer a warning — `/etc`'s
+    // file is not writable by the user whose CLI it would break, a repository's
+    // is untrusted input, and `ah config` loads configuration itself — does not
+    // apply to a path the caller just typed.
+    let explicitly_named = scope == Scope::CliConfig;
+    if policy == FileLayerPolicy::IgnoreInvalid && !explicitly_named {
         match path.try_exists() {
             Ok(false) => return Ok(None),
             Ok(true) => {}
@@ -333,20 +507,30 @@ fn load_file_layer(
                     scope,
                     path: path.to_path_buf(),
                     kind: LayerLoadErrorKind::Unreadable,
+                    faults: Vec::new(),
                 });
                 return Ok(None);
             }
         }
-        // The error is dropped deliberately and the *fact* of it is kept: a TOML or
-        // schema error can quote the offending value, and quoting a configuration
-        // value into a diagnostic is how a secret reaches a log.
-        return match loader::read_layer_from_file(path, scope) {
+        // The faults name the failing key or the failing line and nothing else:
+        // a TOML or schema error can quote the offending *value*, and quoting a
+        // configuration value into a diagnostic is how a secret reaches a log.
+        return match loader::read_layer(path, scope) {
             Ok(layer) => Ok(Some(layer)),
-            Err(_) => {
+            Err(failure) => {
+                let (kind, faults) = match failure {
+                    loader::LayerReadFailure::Unreadable(_) => {
+                        (LayerLoadErrorKind::Unreadable, Vec::new())
+                    }
+                    loader::LayerReadFailure::Invalid(faults) => {
+                        (LayerLoadErrorKind::Invalid, faults)
+                    }
+                };
                 errors.push(LayerLoadError {
                     scope,
                     path: path.to_path_buf(),
-                    kind: LayerLoadErrorKind::Invalid,
+                    kind,
+                    faults,
                 });
                 Ok(None)
             }
@@ -367,10 +551,19 @@ fn load_file_layer(
         return Ok(None);
     }
     // TOML/schema errors can quote the source value. Do not attach that error
-    // chain to this pre-allocation validation diagnostic.
-    loader::read_layer_from_file(path, scope).map(Some).map_err(|_| {
+    // chain to this pre-allocation validation diagnostic — but do name the
+    // failing key or line, which is the half an operator can act on and the
+    // half that carries no value from the file.
+    loader::read_layer(path, scope).map(Some).map_err(|failure| {
+        let detail = match failure {
+            loader::LayerReadFailure::Unreadable(_) => String::new(),
+            loader::LayerReadFailure::Invalid(faults) if faults.is_empty() => String::new(),
+            loader::LayerReadFailure::Invalid(faults) => {
+                format!(" — {}", LayerFault::join(&faults))
+            }
+        };
         anyhow::anyhow!(
-            "unreadable or invalid {scope:?} configuration layer at {}",
+            "unreadable or invalid {scope:?} configuration layer at {}{detail}",
             path.display()
         )
     })
@@ -533,6 +726,22 @@ pub fn load_all_with_policy(
             }
         }
     }
+
+    // Decided policy for a layer that will not parse: **resolve the layers that
+    // did, and say so out loud.** The alternative — refusing the command — was
+    // weighed and rejected for the discovered scopes, because `/etc`'s layer is
+    // not writable by the user whose CLI it would brick, a repository's
+    // `.agents/config.toml` is untrusted input (so one committed typo would be a
+    // denial of service against every developer who checks it out), and the
+    // command needed to repair the file is `ah config`, which loads
+    // configuration itself. What is not negotiable is the silence: a user who is
+    // not told has a configuration they believe in and do not have.
+    //
+    // The explicitly selected `--config` layer is the one case where refusing is
+    // right, and `load_file_layer` refuses it at either policy — there the caller
+    // named this file for this invocation, nothing else is lost by refusing, and
+    // dropping the flag restores the CLI immediately.
+    warn_about_unloaded_layers(&layer_errors);
 
     Ok(Resolved {
         json,
@@ -910,11 +1119,35 @@ mod tests {
                     !diagnostic.contains("private-token")
                         && !diagnostic.contains("private-invalid-token")
                 );
-                assert_eq!(
-                    load_all(&paths, Some(&flags))?.json["ui"],
-                    "tui",
-                    "legacy ignore policy changed"
-                );
+                if scope == Scope::CliConfig {
+                    // **Deliberate contract change** (`specs/Configuration.md`
+                    // §"A layer that does not load"): an *explicitly named*
+                    // layer is now refused under the lenient policy too. This
+                    // row used to assert that `load_all` resolved `ui = "tui"`
+                    // regardless — i.e. that `--config <path>` could silently
+                    // resolve to nothing, which is indistinguishable from the
+                    // flag never having been passed. The discovered scopes keep
+                    // the lenient behaviour below, because refusing those
+                    // bricks a CLI over a file the user may not own.
+                    let lenient = load_all(&paths, Some(&flags))
+                        .expect_err("an invalid --config layer must be refused, not skipped");
+                    let lenient = format!("{lenient:#}");
+                    assert!(
+                        lenient.contains(&path.display().to_string()),
+                        "the refusal must name the file: {lenient}"
+                    );
+                    assert!(
+                        !lenient.contains("private-token")
+                            && !lenient.contains("private-invalid-token"),
+                        "a value from the file reached the refusal: {lenient}"
+                    );
+                } else {
+                    assert_eq!(
+                        load_all(&paths, Some(&flags))?.json["ui"],
+                        "tui",
+                        "legacy ignore policy changed"
+                    );
+                }
             }
             std::fs::remove_file(&path)?;
             std::fs::create_dir(&path)?;

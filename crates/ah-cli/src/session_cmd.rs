@@ -824,10 +824,17 @@ pub async fn handle_session_command(
     cmd: SessionCommands,
     config: &Config,
     json: bool,
+    // The global `ah --repo` / `ah --config` values. Threaded in rather than
+    // re-discovered because `ah session new`'s agent resolution reads
+    // `default-agents` out of the layered configuration, and two of those layers
+    // exist only if somebody passes their coordinates — see
+    // [`resolve_session_new_agent`].
+    repo_path: Option<&str>,
+    cli_config: Option<&str>,
 ) -> Result<()> {
     match cmd {
         SessionCommands::New(args) => {
-            let agent = resolve_session_new_agent(args.agent.as_deref())?;
+            let agent = resolve_session_new_agent(args.agent.as_deref(), repo_path, cli_config)?;
             crate::agent_launchers::AgentLaunch {
                 agent,
                 prompt: args.prompt,
@@ -2988,13 +2995,54 @@ impl std::fmt::Display for NoSessionAgent {
     }
 }
 
-/// Parse one `TYPE[@VERSION]` selector.
+/// Which authority reads an agent's spelling, because the two surfaces this
+/// resolution has are **not** the same document.
+///
+/// `--agent` is the command line, whose spelling is the alias registry's
+/// (`AgentSoftware::from_str_flexible`) — the same reader every other agent
+/// argument in the CLI uses, so moving it here would move it for all of them.
+/// `default-agents[].software` is a *file*, and a file is written by `ah` as
+/// often as by a person: `AgentSoftware::Cursor` serializes as `"Cursor"`,
+/// whose *normalized* spelling the registry maps to `CursorCli` — a different
+/// agent — and `AntiGravity`/`Antigravity` collide the same way, so reading a
+/// configuration document with the registry first silently renames two agents
+/// on every round trip. `specs/Configuration.md` §Keys (`default-agents`)
+/// states the file's rule: the same alias set `--agent` accepts, "with one
+/// difference that only a file needs: here the **exact variant name wins**".
+///
+/// Named rather than inlined so the distinction is a value the one parser takes
+/// instead of two parsers that can come to disagree — which is the state this
+/// replaced, where `AgentChoice`'s deserializer resolved the file's spelling
+/// with `AgentSoftware::from_config_spelling` and this resolution, reading the
+/// same key, did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectorSpelling {
+    /// `--agent <TYPE>`: the alias registry, as every launcher reads it.
+    CommandLine,
+    /// `default-agents[].software`: the exact variant name first, then the
+    /// registry ([`AgentSoftware::from_config_spelling`]).
+    Configuration,
+}
+
+impl SelectorSpelling {
+    fn resolve(self, software: &str) -> Option<AgentSoftware> {
+        match self {
+            Self::CommandLine => AgentSoftware::from_str_flexible(software),
+            Self::Configuration => AgentSoftware::from_config_spelling(software),
+        }
+    }
+}
+
+/// Parse one `TYPE[@VERSION]` selector, in the spelling its surface uses.
 ///
 /// A version is *accepted* only where it means "whatever is installed"
 /// (`latest`, or empty), and refused otherwise rather than ignored: silently
 /// dropping `@0.4.1` would hand the caller an agent it did not ask for and no
 /// way to notice.
-fn parse_agent_selector(value: &str) -> Result<AgentSoftware, NoSessionAgent> {
+fn parse_agent_selector(
+    value: &str,
+    spelling: SelectorSpelling,
+) -> Result<AgentSoftware, NoSessionAgent> {
     let (software, version) = match value.split_once('@') {
         Some((software, version)) => (software, Some(version)),
         None => (value, None),
@@ -3008,7 +3056,7 @@ fn parse_agent_selector(value: &str) -> Result<AgentSoftware, NoSessionAgent> {
             });
         }
     }
-    AgentSoftware::from_str_flexible(software.trim()).ok_or_else(|| NoSessionAgent::Unknown {
+    spelling.resolve(software.trim()).ok_or_else(|| NoSessionAgent::Unknown {
         value: value.to_string(),
     })
 }
@@ -3055,7 +3103,9 @@ fn default_agent_selectors(config: &serde_json::Value) -> Vec<String> {
 /// 2. Otherwise the configuration chooses, and chooses *in order*: the first
 ///    `default-agents` entry that is installed. Availability is consulted here
 ///    precisely because the configuration lists several — "the first one" is
-///    only a choice if something decides between them.
+///    only a choice if something decides between them. The entry's spelling is
+///    read as a **file's** spelling and not as the command line's — see
+///    [`SelectorSpelling`], which is the one place that distinction lives.
 /// 3. No configuration is **not** a hard-coded fallback. `ah task` defaults to
 ///    `codex` when nothing is configured; doing that here would be the
 ///    deliverable's own failure mode ("the agent-agnostic entry point
@@ -3067,7 +3117,7 @@ pub fn choose_session_agent(
     is_available: &dyn Fn(AgentSoftware) -> bool,
 ) -> std::result::Result<AgentSoftware, NoSessionAgent> {
     if let Some(explicit) = explicit {
-        return parse_agent_selector(explicit);
+        return parse_agent_selector(explicit, SelectorSpelling::CommandLine);
     }
     let selectors = default_agent_selectors(config);
     if selectors.is_empty() {
@@ -3077,7 +3127,7 @@ pub fn choose_session_agent(
     }
     let mut configured = Vec::new();
     for selector in &selectors {
-        let agent = parse_agent_selector(selector)?;
+        let agent = parse_agent_selector(selector, SelectorSpelling::Configuration)?;
         configured.push(agent.cli_arg().to_string());
         if is_available(agent) {
             return Ok(agent);
@@ -3109,9 +3159,25 @@ fn agent_binary_is_installed(agent: AgentSoftware) -> bool {
     ah_core::agent_binary::AgentBinary::from_agent_type(&agent).is_some()
 }
 
-/// [`choose_session_agent`] against this host.
-fn resolve_session_new_agent(explicit: Option<&str>) -> Result<AgentSoftware> {
-    let merged = crate::config::load_config(None, None, None)
+/// [`choose_session_agent`] against this host, over **every** configuration
+/// layer this invocation has.
+///
+/// `repo_path` and `cli_config` are the two layers the first version of this
+/// function did not pass (`load_config(None, None, None)`), and leaving them out
+/// was not a nuance: `config_core` reads `<repo>/.agents/config.toml` at the
+/// path it is handed and does no discovery of its own, so a `None` repository
+/// means the repository layer is **not read at all** — and `--config <path>`,
+/// the layer `crates/ah-cli/tests/repo_init_integration.rs` proves
+/// `default-agents` parses in, was likewise never consulted. They are the global
+/// `ah --repo` / `ah --config` values, the same pair `main.rs` passes to its own
+/// `load_config`, so `ah session new` resolves its agent from the same document
+/// every other command does.
+fn resolve_session_new_agent(
+    explicit: Option<&str>,
+    repo_path: Option<&str>,
+    cli_config: Option<&str>,
+) -> Result<AgentSoftware> {
+    let merged = crate::config::load_config(repo_path, cli_config, None)
         .map(|resolved| resolved.resolved_json)
         .unwrap_or(serde_json::Value::Null);
     choose_session_agent(explicit, &merged, &agent_binary_is_installed)
@@ -3784,6 +3850,91 @@ mod tests {
             "{pinned:?}"
         );
         assert!(pinned.to_string().contains("0.4.1"), "{pinned}");
+    }
+
+    /// A `default-agents` entry's `software` is read as a **file's** spelling —
+    /// exact variant name first — and not as the command line's.
+    ///
+    /// `AgentSoftware::Cursor` serializes as `"Cursor"`, whose *normalized*
+    /// spelling the alias registry maps to `CursorCli`, a different agent;
+    /// `AntiGravity` (the CLI) and `Antigravity` (the GUI launcher) collide the
+    /// same way. Reading the configuration with the registry first therefore
+    /// renames two agents silently, and the user's own evidence of it is a
+    /// refusal naming an agent they did not write
+    /// (measured: `software = "AntiGravity"` answered "`default-agents` names
+    /// antigravity, and none of them is installed" on a host where `agy` — the
+    /// agent actually named — *was* installed).
+    ///
+    /// `--agent` is asserted **unchanged** in the same cell, because that is
+    /// the half that must not move: its spelling is the alias registry's across
+    /// every launcher, and quietly making `--agent Cursor` mean the other
+    /// Cursor would be the same defect pointed the other way.
+    /// `specs/Configuration.md` §Keys (`default-agents`).
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn a_configured_spelling_is_read_as_a_files_spelling_and_not_the_command_lines() {
+        let everything = |_: AgentSoftware| true;
+
+        // PREMISE: these two spellings really do collide in the registry.
+        // Without this the assertions below pass under either authority.
+        for (serialized, registry_answer) in [
+            ("Cursor", AgentSoftware::CursorCli),
+            ("AntiGravity", AgentSoftware::Antigravity),
+        ] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(serialized),
+                Some(registry_answer),
+                "the premise failed: `{serialized}` no longer collides in the registry"
+            );
+        }
+
+        // The configuration's own spelling: the exact variant name wins, so an
+        // agent written to a file reads back as itself.
+        for software in AgentSoftware::all() {
+            let serialized = serde_json::to_value(software).expect("serialize");
+            let name = serialized.as_str().expect("a string");
+            let config = serde_json::json!({
+                "default-agents": [{ "software": name }],
+            });
+            assert_eq!(
+                choose_session_agent(None, &config, &everything).expect(name),
+                *software,
+                "`{name}` in default-agents did not resolve back to itself"
+            );
+        }
+
+        // The nested shape goes through the same authority.
+        let nested = serde_json::json!({
+            "default-agents": [{ "agent": { "software": "Cursor", "version": "latest" } }],
+        });
+        assert_eq!(
+            choose_session_agent(None, &nested, &everything).expect("nested"),
+            AgentSoftware::Cursor,
+        );
+
+        // And the command-line spellings still mean what the command line
+        // means, from a file as well as from the flag.
+        let lower = serde_json::json!({
+            "default-agents": [{ "software": "cursor" }],
+        });
+        assert_eq!(
+            choose_session_agent(None, &lower, &everything).expect("lowercase"),
+            AgentSoftware::CursorCli,
+        );
+
+        // `--agent` is untouched: the registry, as every launcher reads it.
+        let bare = serde_json::json!({});
+        assert_eq!(
+            choose_session_agent(Some("Cursor"), &bare, &everything).expect("explicit"),
+            AgentSoftware::CursorCli,
+        );
+        assert_eq!(
+            choose_session_agent(Some("AntiGravity"), &bare, &everything).expect("explicit"),
+            AgentSoftware::Antigravity,
+        );
     }
 
     /// `ah session new` exists as a subcommand and carries the launcher macro's
