@@ -31,6 +31,12 @@
 //!   connection assembles in a fresh assembler; no other undecodable
 //!   message ends a response, and the same event over SSE, JSON and HTTP/2
 //!   keeps its existing behavior.
+//! * serde_json's private raw-value key (`$serde_json::private::RawValue`,
+//!   which `serde_json::Value` with the `raw_value` feature replaces by the
+//!   document in its string) is an ordinary key on every path: a message
+//!   cannot make itself mean another one, a document inside the key's
+//!   string never passes the JSON depth or token limits, and tool
+//!   arguments, proposals and serialized items read it as an ordinary key.
 
 use std::error::Error;
 use std::fs::File;
@@ -45,14 +51,16 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ah_active_proxy::{
-    AbortCause, AssemblyEvent, AssemblyLimits, CancelNotice, CancelSignal, CorrectionPlugin,
-    DecisionKind, DecisionPipeline, DigestKey, Disposition, EvaluationRequest, FrameCarrier,
-    FrameKind, FrameRecord, HostFailure, Http2End, Http2Frame, Http2ResponseSink,
-    Http2ResponseSource, ItemAssembler, ItemBody, ItemDecision, ItemFailure, ItemFailureKind,
-    ItemSelection, LifecycleEvent, LifecycleKind, LimitKind, LimitViolation, LogicalItem,
-    MessageKind, PipelineMode, PipelineOutcome, PipelineStage, PluginFuture, Proposal, ReleaseGate,
-    ReleasedFrame, Replacement, ResponseRewriter, RuleRevision, StageDecision, StageResult,
-    StreamFailureKind, ToolInput, Transport, UndecodableCause, UndecodedTerminal, WireFormat,
+    AbortCause, ArgumentCarrier, AssemblyEvent, AssemblyLimits, CancelNotice, CancelSignal,
+    CorrectionPlugin, DecisionKind, DecisionPipeline, DigestKey, Disposition, EvaluationRequest,
+    FrameCarrier, FrameId, FrameKind, FrameRecord, HostFailure, Http2End, Http2Frame,
+    Http2ResponseSink, Http2ResponseSource, ItemAssembler, ItemBody, ItemDecision, ItemFailure,
+    ItemFailureKind, ItemIdentity, ItemPosition, ItemRef, ItemSelection, ItemTransaction,
+    JsonArguments, LifecycleEvent, LifecycleKind, LimitKind, LimitViolation, LogicalItem,
+    MessageKind, NormalizedUsage, PipelineMode, PipelineOutcome, PipelineStage, PluginFuture,
+    Proposal, ReleaseGate, ReleasedFrame, Replacement, ResponseRewriter, RuleRevision,
+    StageDecision, StageOrdinal, StageResult, StreamFailureKind, ToolCallItem, ToolInput,
+    Transport, UndecodableCause, UndecodedTerminal, UsageReport, WireFormat,
 };
 use ah_domain_types::active_proxy::FallbackPolicy;
 use bytes::Bytes;
@@ -1392,6 +1400,18 @@ fn decoding_verdict(
     Ok((assembler.is_finished(), refused))
 }
 
+/// `{"$serde_json::private::RawValue": <document as a JSON string>}`: the
+/// object serde_json's `Value` (with the `raw_value` feature) would replace
+/// by `document`.
+fn raw_value_wrapper(document: &str) -> Vec<u8> {
+    let mut wrapper = serde_json::Map::new();
+    wrapper.insert(
+        "$serde_json::private::RawValue".to_owned(),
+        serde_json::Value::from(document),
+    );
+    serde_json::to_vec(&serde_json::Value::Object(wrapper)).expect("serializable")
+}
+
 /// Each Responses fixture with its exact event count and the indices of its
 /// terminal events (its last event, `response.completed`), stated here
 /// rather than taken from the decoder.
@@ -1411,11 +1431,18 @@ const FIXTURE_TERMINALS: [(&str, &[u8], usize, &[usize]); 2] = [
 /// whether the message is decoded, bypassed after a stream failure (frame
 /// limit or transport mismatch), or refused by the decoder as over the depth
 /// or token limit. An array or a string holding a terminal type, a later
-/// non-terminal `type` member, a key that only starts with `type`, a
-/// non-terminal `response.*` type such as `response.queued`, a form feed or
+/// non-terminal `type` member, a key that only starts with `type`, a `type`
+/// key padded with whitespace inside its quotes (which also does not
+/// override the real `type` member), a `Type`, `TYPE` or `tYpE` key, a
+/// terminal event only inside the string of serde_json's raw-value key
+/// (first, nested, after another member, or escaped), a non-terminal
+/// `response.*` type such as `response.queued`, a form feed or
 /// other non-JSON whitespace around the event, invalid UTF-8, an
 /// out-of-range number or a lone surrogate in an unrelated member, nesting
-/// past serde_json's 128 levels, and trailing bytes end none of them. Every
+/// past serde_json's 128 levels, and trailing bytes end none of them; a
+/// terminal `type` member beside the raw-value key, or beside a `TYPE` key,
+/// ends all of them, decoded (within the limits no payload the decoder
+/// refuses ends the response). Every
 /// OpenAI Responses fixture event agrees too, against expectations stated
 /// per event.
 #[test]
@@ -1606,6 +1633,35 @@ fn bypassed_terminal_detection_agrees_with_the_decoder() {
                 ),
                 ("key types", text(br#"{"types":"error"}"#), false),
                 ("key typ", text(br#"{"typ":"response.failed"}"#), false),
+                // A `type` key padded with whitespace inside its quotes is
+                // another key to the decoder (`str_field(data, "type")`):
+                // trimming the key would end at the first four, and would
+                // let the padded key override the real one in the last.
+                (
+                    "key type, trailing space",
+                    text(br#"{"type ":"response.completed"}"#),
+                    false,
+                ),
+                (
+                    "key type, leading space",
+                    text(br#"{" type":"error"}"#),
+                    false,
+                ),
+                (
+                    "key type, tab and line feed around it",
+                    text(br#"{"\ttype\n":"response.failed"}"#),
+                    false,
+                ),
+                (
+                    "key type padded, after a non-terminal type",
+                    text(br#"{"type":"response.output_text.delta"," type ":"response.incomplete"}"#),
+                    false,
+                ),
+                (
+                    "key type padded, after a terminal type",
+                    text(br#"{"type":"response.completed","type ":"response.output_text.delta"}"#),
+                    true,
+                ),
                 // Non-JSON whitespace around the event: trimming before
                 // parsing would end at these (JSON whitespace is only space,
                 // tab, line feed and carriage return).
@@ -1659,6 +1715,117 @@ fn bypassed_terminal_detection_agrees_with_the_decoder() {
                     false,
                 ),
             ];
+            // serde_json's `raw_value` key and case variants of `type`, as
+            // text and as binary. Every key is an ordinary key to the
+            // decoder (plain JSON) and to the predicate: the raw-value key
+            // never replaces an object by the document in its string, first
+            // or not, nested or not, and escaped or not (serde_json compares
+            // keys after unescaping, so the escaped spelling is the same
+            // key). A payload that carries a terminal `type` member ends
+            // the response, decoded; one whose `type` is only inside the
+            // string, or that has only a `Type` or `TYPE` key, does not.
+            for (label, payload, expected) in [
+                (
+                    "raw-value key first, then a terminal type",
+                    br#"{"$serde_json::private::RawValue":"1","type":"error"}"#.to_vec(),
+                    true,
+                ),
+                (
+                    "raw-value key wrapping a terminal event",
+                    br#"{"$serde_json::private::RawValue":"{\"type\":\"response.completed\"}"}"#
+                        .to_vec(),
+                    false,
+                ),
+                (
+                    "raw-value key wrapping a 10,000-token terminal event",
+                    raw_value_wrapper(&format!(
+                        r#"{{"type":"response.completed","x":[{}0]}}"#,
+                        "0,".repeat(5_000)
+                    )),
+                    false,
+                ),
+                (
+                    "raw-value key wrapping a 101-deep terminal event",
+                    raw_value_wrapper(&format!(
+                        r#"{{"type":"response.completed","x":{}0{}}}"#,
+                        "[".repeat(100),
+                        "]".repeat(100)
+                    )),
+                    false,
+                ),
+                (
+                    "raw-value key wrapping a non-string, then a terminal type",
+                    br#"{"$serde_json::private::RawValue":{"type":"x"},"type":"response.failed"}"#
+                        .to_vec(),
+                    true,
+                ),
+                (
+                    "raw-value key nested, wrapping malformed JSON",
+                    br#"{"type":"response.completed","response":{"$serde_json::private::RawValue":"{"}}"#
+                        .to_vec(),
+                    true,
+                ),
+                (
+                    "raw-value key nested, beside another member",
+                    br#"{"type":"error","e":{"$serde_json::private::RawValue":"1","x":2}}"#.to_vec(),
+                    true,
+                ),
+                (
+                    "raw-value key nested in an array",
+                    br#"{"type":"response.incomplete","a":[{"$serde_json::private::RawValue":"[]"}]}"#
+                        .to_vec(),
+                    true,
+                ),
+                (
+                    "raw-value key nested, wrapping a terminal event",
+                    br#"{"response":{"$serde_json::private::RawValue":"{\"type\":\"error\"}"}}"#
+                        .to_vec(),
+                    false,
+                ),
+                (
+                    "raw-value key not first, after a terminal type",
+                    br#"{"type":"response.completed","$serde_json::private::RawValue":"{}"}"#.to_vec(),
+                    true,
+                ),
+                (
+                    "raw-value key not first, wrapping a terminal event",
+                    br#"{"a":1,"$serde_json::private::RawValue":"{\"type\":\"error\"}"}"#.to_vec(),
+                    false,
+                ),
+                (
+                    "escaped raw-value key wrapping a terminal event",
+                    br#"{"$serde_json::private::Raw\u0056alue":"{\"type\":\"response.completed\"}"}"#
+                        .to_vec(),
+                    false,
+                ),
+                (
+                    "escaped raw-value key first, then a terminal type",
+                    br#"{"$serde_json::private::Raw\u0056alue":"1","type":"error"}"#.to_vec(),
+                    true,
+                ),
+                (
+                    "arbitrary-precision number key first, then a terminal type",
+                    br#"{"$serde_json::private::Number":"1","type":"response.failed"}"#.to_vec(),
+                    true,
+                ),
+                ("key Type", br#"{"Type":"error"}"#.to_vec(), false),
+                ("key TYPE", br#"{"TYPE":"response.completed"}"#.to_vec(), false),
+                ("key tYpE", br#"{"tYpE":"response.failed"}"#.to_vec(), false),
+                (
+                    "key Type, after a non-terminal type",
+                    br#"{"type":"response.output_text.delta","Type":"error"}"#.to_vec(),
+                    false,
+                ),
+                (
+                    "key TYPE, after a terminal type",
+                    br#"{"type":"response.completed","TYPE":"response.output_text.delta"}"#.to_vec(),
+                    true,
+                ),
+            ] {
+                for kind in [MessageKind::Text, MessageKind::Binary] {
+                    corpus.push((label, (kind, payload.clone()), expected));
+                }
+            }
             for (name, fixture, count, terminals) in FIXTURE_TERMINALS {
                 let payloads = sse_payloads(fixture);
                 if payloads.len() != count {
@@ -1683,7 +1850,15 @@ fn bypassed_terminal_detection_agrees_with_the_decoder() {
             let mut disagreements = Vec::new();
             let mut refused_ends = 0;
             for (label, (kind, payload), expected) in &corpus {
-                let mut verdicts = vec![("decoder", decoder_ends(*kind, payload, now))];
+                // Within the limits a payload the decoder refuses (as
+                // malformed) never ends the response.
+                let (decoder_ends, malformed) =
+                    decoding_verdict(*kind, payload, unbounded_limits(), now)
+                        .map_err(|error| format!("{label} decoder: {error}"))?;
+                if malformed && decoder_ends {
+                    return Err(format!("{label} {kind:?}: malformed, yet it ended").into());
+                }
+                let mut verdicts = vec![("decoder", decoder_ends)];
                 for (name, limits) in [("over depth", over_depth), ("over tokens", over_tokens)] {
                     let (ends, refused) = decoding_verdict(*kind, payload, limits, now)
                         .map_err(|error| format!("{label} {name}: {error}"))?;
@@ -1704,10 +1879,10 @@ fn bypassed_terminal_detection_agrees_with_the_decoder() {
                     }
                     verdicts.push((name, assembler.is_finished()));
                 }
-                writeln!(log, "{label}: expected {expected}, {verdicts:?}")?;
+                writeln!(log, "{label} {kind:?}: expected {expected}, {verdicts:?}")?;
                 if verdicts.iter().any(|(_, ends)| ends != expected) {
                     disagreements.push(format!(
-                        "{label} ({}): expected {expected}, got {verdicts:?}",
+                        "{label} {kind:?} ({}): expected {expected}, got {verdicts:?}",
                         String::from_utf8_lossy(&payload[..payload.len().min(80)])
                     ));
                 }
@@ -2132,11 +2307,114 @@ fn run_of_over_limit_websocket_terminal_events_ends_every_response() {
     );
 }
 
+/// An `UndecodedTerminal` reports the response identifier only once a
+/// decoded event of the response named it, and reports no identifier (not
+/// an empty one) otherwise. Every over-limit terminal event type, as text
+/// and as binary, ends the response as one verbatim `Undecodable` frame and
+/// the end record and nothing else: with `response_id` `None` as the
+/// response's first message, after a decoded `response.created` that names
+/// no identifier, and after an over-limit `response.created` whose
+/// identifier was never decoded; and with the fixture's identifier after the
+/// fixture's own `response.created`.
+#[test]
+fn undecoded_terminal_reports_a_response_id_only_once_one_was_decoded() {
+    run_logged(
+        "undecoded_terminal_reports_a_response_id_only_once_one_was_decoded",
+        |log| {
+            let now = Instant::now();
+            let events = sse_payloads(RESPONSES_SSE);
+            let created = events.first().ok_or("the fixture has no events")?;
+            if !created.starts_with(r#"{"type":"response.created""#)
+                || !created.contains(FIXTURE_RESPONSE_ID)
+            {
+                return Err(
+                    format!("the fixture does not start at response.created: {created}").into(),
+                );
+            }
+            for over in [Over::Depth, Over::Tokens] {
+                let limits = over.limits();
+                let violation = over.violation();
+                let filler = over.filler();
+                let undecoded_created = format!(
+                    r#"{{"type":"response.created","sequence_number":0,"response":{{"id":"resp_never_decoded","status":"in_progress","metadata":{{"x":{filler}}}}}}}"#
+                );
+                // What precedes the terminal event, and the identifier its
+                // end record must carry.
+                let leads: [(&str, Vec<String>, Option<&str>); 4] = [
+                    ("first message", Vec::new(), None),
+                    (
+                        "after a response.created without an id",
+                        vec![
+                            r#"{"type":"response.created","sequence_number":0,"response":{"status":"in_progress","output":[]}}"#
+                                .to_owned(),
+                        ],
+                        None,
+                    ),
+                    (
+                        "after an over-limit response.created",
+                        vec![undecoded_created],
+                        None,
+                    ),
+                    (
+                        "after the fixture's response.created",
+                        vec![created.clone()],
+                        Some(FIXTURE_RESPONSE_ID),
+                    ),
+                ];
+                for (event_type, terminal) in over_limit_terminals(&filler) {
+                    for kind in [MessageKind::Text, MessageKind::Binary] {
+                        for (lead, before, response_id) in &leads {
+                            let label = format!("{over:?} {event_type} {kind:?} {lead}");
+                            let mut assembler = responses_assembler(Transport::WebSocket, limits);
+                            for payload in before {
+                                assembler.push_message(kind, payload.as_bytes(), now);
+                            }
+                            if assembler.is_finished() {
+                                return Err(format!("{label}: ended early").into());
+                            }
+                            let got = assembler.push_message(kind, terminal.as_bytes(), now);
+                            let [AssemblyEvent::Frame(frame), last] = got.as_slice() else {
+                                return Err(format!("{label}: events {got:?}").into());
+                            };
+                            let end = AssemblyEvent::UndecodedTerminal(UndecodedTerminal {
+                                frame: frame.id,
+                                event_type: event_type.to_owned(),
+                                response_id: response_id.map(str::to_owned),
+                                cause: UndecodableCause::Limit(violation),
+                            });
+                            if frame.kind
+                                != (FrameKind::Undecodable {
+                                    reason: violation.to_string(),
+                                })
+                                || &*frame.raw != terminal.as_bytes()
+                                || frame.carrier != FrameCarrier::Message(kind)
+                                || *last != end
+                                || !assembler.is_finished()
+                            {
+                                return Err(format!(
+                                    "{label}: expected {end:?}, got {last:?}, finished {}",
+                                    assembler.is_finished()
+                                )
+                                .into());
+                            }
+                            writeln!(log, "{label}: ended, response_id {response_id:?}")?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
 /// Every other way a WebSocket text or binary message can be undecodable
 /// in decoding mode leaves its response open: over the depth or token
 /// limit without being a terminal event (a non-terminal type,
-/// `response.queued`, a key that only starts with `type`, a terminal type
-/// only nested or in an array, a form feed before it, trailing bytes), over a
+/// `response.queued`, a key that only starts with `type`, a `type` key
+/// padded with whitespace inside its quotes, a `Type` or `TYPE` key, a
+/// terminal event only inside the string of serde_json's raw-value key, a
+/// terminal type only nested or in an array, a form feed before it,
+/// trailing bytes), over a
 /// limit and malformed too (a trailing comma, invalid UTF-8, an
 /// out-of-range number, a lone surrogate, nesting past 128 levels), and
 /// malformed within the limits. Each passes through as one verbatim
@@ -2176,6 +2454,60 @@ fn undecodable_websocket_messages_end_a_response_only_at_a_terminal_event() {
                     "over limit, key type NUL",
                     Over::Depth,
                     format!(r#"{{"type\u0000":"response.completed","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, key type with a trailing space",
+                    Over::Depth,
+                    format!(r#"{{"type ":"response.completed","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, key type with a leading space",
+                    Over::Depth,
+                    format!(r#"{{" type":"error","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over token limit, key type padded after a non-terminal type",
+                    Over::Tokens,
+                    format!(r#"{{"type":"response.output_text.delta","\ttype ":"response.failed","x":{wide}}}"#).into_bytes(),
+                    Some(LimitKind::JsonTokens),
+                ),
+                (
+                    "over limit, key Type",
+                    Over::Depth,
+                    format!(r#"{{"Type":"error","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, key TYPE",
+                    Over::Depth,
+                    format!(r#"{{"TYPE":"response.completed","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over token limit, key Type after a non-terminal type",
+                    Over::Tokens,
+                    format!(r#"{{"type":"response.output_text.delta","Type":"response.failed","x":{wide}}}"#).into_bytes(),
+                    Some(LimitKind::JsonTokens),
+                ),
+                (
+                    "over limit, raw-value key wrapping a terminal event",
+                    Over::Depth,
+                    format!(r#"{{"$serde_json::private::RawValue":"{{\"type\":\"response.completed\"}}","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over token limit, escaped raw-value key wrapping a terminal event",
+                    Over::Tokens,
+                    format!(r#"{{"$serde_json::private::Raw\u0056alue":"{{\"type\":\"error\"}}","x":{wide}}}"#).into_bytes(),
+                    Some(LimitKind::JsonTokens),
+                ),
+                (
+                    "over limit, raw-value key nested, wrapping a terminal event",
+                    Over::Depth,
+                    format!(r#"{{"response":{{"$serde_json::private::RawValue":"{{\"type\":\"response.failed\"}}"}},"x":{deep}}}"#).into_bytes(),
                     depth,
                 ),
                 (
@@ -2477,6 +2809,680 @@ fn over_limit_terminal_event_over_sse_json_and_http2_keeps_its_behavior() {
                     writeln!(log, "{label}: SSE, HTTP/2 and JSON unchanged")?;
                 }
             }
+            Ok(())
+        },
+    );
+}
+
+// ------------------------------------------- serde_json's raw-value key
+
+/// serde_json's private `RawValue` key. With the `raw_value` feature on
+/// (this crate enables it), `serde_json::Value` replaces an object whose
+/// first key is this by the JSON document in its string.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+/// An ordinary key of the same length, so a payload with it frames,
+/// meters and spans exactly as the raw-value payload does.
+const ORDINARY_KEY: &str = "$serde_json::private::RawValuE";
+
+/// `document` with `filler` as its first member (an object) or element (an
+/// array), so it alone exceeds the limit `filler` was built for.
+fn padded(document: &str, filler: &str) -> String {
+    let document = document.trim_start();
+    let (open, rest) = document.split_at(1);
+    let rest = rest.trim_start();
+    let separator = if rest.starts_with(['}', ']']) {
+        ""
+    } else {
+        ","
+    };
+    match open {
+        "{" => format!(r#"{{"zz_pad":{filler}{separator}{rest}"#),
+        "[" => format!("[{filler}{separator}{rest}"),
+        _ => panic!("not an object or array: {document}"),
+    }
+}
+
+/// `{key: document as a JSON string}`.
+fn wrapped(key: &str, document: &str) -> String {
+    let mut wrapper = serde_json::Map::new();
+    wrapper.insert(key.to_owned(), serde_json::Value::from(document));
+    serde_json::Value::Object(wrapper).to_string()
+}
+
+/// `body` with every SSE `data:` payload but `[DONE]` replaced by
+/// `rewrite(payload)`; every other line is kept.
+fn rewrite_sse(body: &[u8], rewrite: impl Fn(&str) -> String) -> String {
+    std::str::from_utf8(body)
+        .expect("UTF-8 fixture")
+        .split_inclusive('\n')
+        .map(|line| match line.strip_prefix("data: ") {
+            Some(rest) => {
+                let payload = rest.trim_end_matches(['\r', '\n']);
+                let end = &rest[payload.len()..];
+                if payload == "[DONE]" {
+                    line.to_owned()
+                } else {
+                    format!("data: {}{end}", rewrite(payload))
+                }
+            }
+            None => line.to_owned(),
+        })
+        .collect()
+}
+
+/// `events` with every frame's raw bytes dropped: two bodies that differ
+/// only in the spelling of one key of equal length compare equal exactly
+/// when they were assembled alike.
+fn without_raw(events: &[AssemblyEvent]) -> Vec<AssemblyEvent> {
+    events
+        .iter()
+        .map(|event| match event {
+            AssemblyEvent::Frame(frame) => AssemblyEvent::Frame(FrameRecord {
+                raw: Arc::from(&[][..]),
+                ..frame.clone()
+            }),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Events that only a decoded item, usage or conflict produces.
+fn item_or_usage_events(events: &[AssemblyEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                AssemblyEvent::ItemCompleted(_)
+                    | AssemblyEvent::ItemFailed(_)
+                    | AssemblyEvent::RepresentationConflict { .. }
+                    | AssemblyEvent::Usage(_)
+            )
+        })
+        .count()
+}
+
+fn assemble(
+    format: WireFormat,
+    transport: Transport,
+    limits: AssemblyLimits,
+    body: &[u8],
+    now: Instant,
+) -> (Vec<AssemblyEvent>, bool) {
+    let mut assembler = ItemAssembler::new(format, transport, limits, ItemSelection::ALL);
+    let mut events = assembler.push(body, now);
+    events.extend(assembler.finish(now));
+    (events, assembler.is_finished())
+}
+
+/// A wire format, its SSE fixture bodies and its JSON fixture body.
+type FormatFixtures = (WireFormat, &'static [&'static [u8]], &'static [u8]);
+
+fn unknown_event_frame(events: &[AssemblyEvent], payload: &[u8], kind: MessageKind) -> bool {
+    matches!(events, [AssemblyEvent::Frame(frame)]
+        if frame.kind == (FrameKind::UnknownEvent { event: None, data_type: None })
+            && &*frame.raw == payload
+            && frame.carrier == FrameCarrier::Message(kind)
+            && frame.carries.is_empty())
+}
+
+/// A WebSocket message cannot make itself mean another message through
+/// serde_json's raw-value key (the independent review's probe, landed with
+/// exact expectations). `{"<raw-value key>":"1","type":"error"}` is a
+/// provider `error` event: decoded (not refused as malformed, which
+/// `serde_json::Value` would do), it ends the response with its
+/// `ProviderError` lifecycle and no `UndecodedTerminal`, and the bypass ends
+/// at it too. `{"<raw-value key>":"{\"type\":\"response.completed\"}"}` has
+/// no `type` member: an unknown event that ends nothing, decoded or
+/// bypassed. The same holds for the escaped spelling of the key. A
+/// `response.output_text.delta` of 10,000 tokens and a `response.completed`
+/// nested 101 deep, each refused alone by the token or depth limit, are
+/// inert inside the key's string: one unknown-event frame, in the middle of
+/// a tool call too, after which the response assembles exactly as without
+/// it.
+#[test]
+fn raw_value_key_never_lets_a_websocket_message_reinterpret_itself() {
+    run_logged(
+        "raw_value_key_never_lets_a_websocket_message_reinterpret_itself",
+        |log| {
+            let now = Instant::now();
+            let tokens = AssemblyLimits {
+                max_json_tokens: 1_000,
+                ..AssemblyLimits::default()
+            };
+            for key in [RAW_VALUE_KEY, r"$serde_json::private::Raw\u0056alue"] {
+                let error = format!(r#"{{"{key}":"1","type":"error"}}"#);
+                let completed = format!(r#"{{"{key}":"{{\"type\":\"response.completed\"}}"}}"#);
+                for kind in [MessageKind::Text, MessageKind::Binary] {
+                    let label = format!("{key} {kind:?}");
+                    for limits in [AssemblyLimits::default(), unbounded_limits()] {
+                        let mut assembler = responses_assembler(Transport::WebSocket, limits);
+                        let got = assembler.push_message(kind, error.as_bytes(), now);
+                        let decoded = match got.as_slice() {
+                            [
+                                AssemblyEvent::Frame(frame),
+                                AssemblyEvent::Lifecycle(lifecycle),
+                            ] => {
+                                frame.kind
+                                    == FrameKind::Event {
+                                        event: None,
+                                        data_type: "error".to_owned(),
+                                    }
+                                    && &*frame.raw == error.as_bytes()
+                                    && *lifecycle
+                                        == LifecycleEvent {
+                                            frame: frame.id,
+                                            kind: LifecycleKind::ProviderError,
+                                            response_id: None,
+                                            detail: Some("error".to_owned()),
+                                        }
+                            }
+                            _ => false,
+                        };
+                        if !decoded || !assembler.is_finished() {
+                            return Err(format!("{label}: error event {got:?}").into());
+                        }
+                        let mut assembler = responses_assembler(Transport::WebSocket, limits);
+                        let got = assembler.push_message(kind, completed.as_bytes(), now);
+                        if !unknown_event_frame(&got, completed.as_bytes(), kind)
+                            || assembler.is_finished()
+                        {
+                            return Err(format!("{label}: wrapped completed {got:?}").into());
+                        }
+                    }
+                    for failure in [Failure::Limit, Failure::Mismatch] {
+                        for (payload, ends) in [(&error, true), (&completed, false)] {
+                            let mut assembler =
+                                bypassed(WireFormat::OpenAiResponses, failure, now)?;
+                            let got = assembler.push_message(kind, payload.as_bytes(), now);
+                            if !passed_through(&got, kind, payload.as_bytes())
+                                || assembler.is_finished() != ends
+                            {
+                                return Err(
+                                    format!("{label} {failure:?}: {payload} {got:?}").into()
+                                );
+                            }
+                        }
+                    }
+                    writeln!(
+                        log,
+                        "{label}: error ends decoded, wrapped completed is inert"
+                    )?;
+                }
+            }
+            // Inner documents over the token and the depth limit.
+            let events = sse_payloads(RESPONSES_SSE);
+            let delta = format!(
+                r#"{{"type":"response.output_text.delta","item_id":"x","output_index":0,"content_index":0,"delta":"y","x":[{}0]}}"#,
+                "0,".repeat(5_000)
+            );
+            let deep = format!(
+                r#"{{"type":"response.completed","x":{}0{}}}"#,
+                "[".repeat(100),
+                "]".repeat(100)
+            );
+            for (name, limits, inner, limit) in [
+                ("10,000 tokens", tokens, delta, LimitKind::JsonTokens),
+                (
+                    "101 deep",
+                    AssemblyLimits::default(),
+                    deep,
+                    LimitKind::JsonDepth,
+                ),
+            ] {
+                for kind in [MessageKind::Text, MessageKind::Binary] {
+                    let label = format!("{name} {kind:?}");
+                    let mut inner_alone = responses_assembler(Transport::WebSocket, limits);
+                    let got = inner_alone.push_message(kind, inner.as_bytes(), now);
+                    let refused = matches!(frames(&got).as_slice(), [frame]
+                        if matches!(&frame.kind, FrameKind::Undecodable { reason }
+                            if reason.starts_with(&format!("{limit:?} limit exceeded"))));
+                    if !refused {
+                        return Err(format!("{label}: the inner document alone {got:?}").into());
+                    }
+                    let outer = wrapped(RAW_VALUE_KEY, &inner);
+                    let mut fresh = responses_assembler(Transport::WebSocket, limits);
+                    let got = fresh.push_message(kind, outer.as_bytes(), now);
+                    if !unknown_event_frame(&got, outer.as_bytes(), kind) || fresh.is_finished() {
+                        return Err(format!("{label}: fresh {got:?}").into());
+                    }
+                    // In the middle of the first tool call: nothing fails,
+                    // and the response assembles exactly as without it.
+                    let mut assembler = responses_assembler(Transport::WebSocket, limits);
+                    let mut all = Vec::new();
+                    for event in &events[..MID_FIRST_CALL] {
+                        all.extend(assembler.push_message(kind, event.as_bytes(), now));
+                    }
+                    let got = assembler.push_message(kind, outer.as_bytes(), now);
+                    if !unknown_event_frame(&got, outer.as_bytes(), kind) {
+                        return Err(format!("{label}: mid call {got:?}").into());
+                    }
+                    for event in &events[MID_FIRST_CALL..] {
+                        all.extend(assembler.push_message(kind, event.as_bytes(), now));
+                    }
+                    let (reference, _) = alone(limits, kind, &events, now);
+                    let (items, expected) = (completed(&all), completed(&reference));
+                    if !assembler.is_finished()
+                        || items.len() != 4
+                        || expected.len() != 4
+                        || items.iter().zip(&expected).any(|(item, other)| !item.equivalent(other))
+                        || !failures(&all).is_empty()
+                    {
+                        return Err(format!("{label}: the response did not assemble").into());
+                    }
+                    writeln!(log, "{label}: inert inside the raw-value key")?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The raw-value key cannot carry a document past the JSON depth and token
+/// limits on any decode path, and is an ordinary key to every decoder.
+/// Every event of every SSE fixture of the four wire formats and every JSON
+/// fixture body is padded to exceed the depth limit (70 nested arrays) or a
+/// token limit of 1,000 (2,003 tokens) — alone, each is refused — and then
+/// placed in the string of a raw-value key. Assembled over HTTP/1.1 SSE,
+/// HTTP/2 DATA frames (7 bytes each) and as a JSON body, the result decodes
+/// no item, usage or conflict from the inner documents and equals, apart
+/// from the raw bytes, the assembly of the same body with an ordinary key of
+/// the same length.
+#[test]
+fn raw_value_key_cannot_carry_a_document_past_the_json_limits() {
+    run_logged(
+        "raw_value_key_cannot_carry_a_document_past_the_json_limits",
+        |log| {
+            let now = Instant::now();
+            let formats: [FormatFixtures; 4] = [
+                (
+                    WireFormat::OpenAiChatCompletions,
+                    &[
+                        include_bytes!("fixtures/openai_chat_tools.sse"),
+                        include_bytes!("fixtures/openai_chat_interleaved.sse"),
+                    ],
+                    include_bytes!("fixtures/openai_chat_tools.json"),
+                ),
+                (
+                    WireFormat::OpenAiResponses,
+                    &[
+                        RESPONSES_SSE,
+                        include_bytes!("fixtures/openai_responses_interleaved.sse"),
+                    ],
+                    include_bytes!("fixtures/openai_responses_tools.json"),
+                ),
+                (
+                    WireFormat::AnthropicMessages,
+                    &[
+                        include_bytes!("fixtures/anthropic_messages_tools.sse"),
+                        include_bytes!("fixtures/anthropic_messages_max_tokens.sse"),
+                    ],
+                    include_bytes!("fixtures/anthropic_messages_tools.json"),
+                ),
+                (
+                    WireFormat::GeminiGenerateContent,
+                    &[include_bytes!("fixtures/gemini_generate_content_tools.sse")],
+                    include_bytes!("fixtures/gemini_generate_content_tools.json"),
+                ),
+            ];
+            for over in [Over::Depth, Over::Tokens] {
+                let limits = over.limits();
+                let violation = over.violation();
+                let filler = over.filler();
+                for (format, sse_bodies, json_body) in formats {
+                    for (n, body) in sse_bodies.iter().enumerate() {
+                        let label = format!("{over:?} {format:?} SSE fixture {n}");
+                        // Each padded event alone is over the limit.
+                        let over_body = rewrite_sse(body, |payload| padded(payload, &filler));
+                        let (events, _) =
+                            assemble(format, Transport::Sse, limits, over_body.as_bytes(), now);
+                        let decoded = frames(&events)
+                            .iter()
+                            .filter(|frame| {
+                                frame.kind
+                                    != FrameKind::Undecodable {
+                                        reason: violation.to_string(),
+                                    }
+                                    && frame.kind != FrameKind::DoneSentinel
+                            })
+                            .count();
+                        if decoded != 0 || frames(&events).len() < 4 {
+                            return Err(format!("{label}: {decoded} padded events decoded").into());
+                        }
+                        let magic = rewrite_sse(body, |payload| {
+                            wrapped(RAW_VALUE_KEY, &padded(payload, &filler))
+                        });
+                        let ordinary = rewrite_sse(body, |payload| {
+                            wrapped(ORDINARY_KEY, &padded(payload, &filler))
+                        });
+                        let (magic_events, magic_finished) =
+                            assemble(format, Transport::Sse, limits, magic.as_bytes(), now);
+                        let (ordinary_events, _) =
+                            assemble(format, Transport::Sse, limits, ordinary.as_bytes(), now);
+                        if without_raw(&magic_events) != without_raw(&ordinary_events)
+                            || item_or_usage_events(&magic_events) != 0
+                            || !magic_finished
+                        {
+                            return Err(format!("{label}: {magic_events:?}").into());
+                        }
+                        // HTTP/2 DATA frames: the identical events.
+                        let mut h2 = Http2ResponseSource::new(ItemAssembler::new(
+                            format,
+                            Transport::Sse,
+                            limits,
+                            ItemSelection::ALL,
+                        ));
+                        let mut h2_events = Vec::new();
+                        for chunk in magic.as_bytes().chunks(7) {
+                            h2_events.extend(h2.data(chunk, false, now)?);
+                        }
+                        h2_events.extend(h2.data(&[], true, now)?);
+                        if h2_events != magic_events {
+                            return Err(format!("{label}: HTTP/2 differs").into());
+                        }
+                        writeln!(
+                            log,
+                            "{label}: {} frames, nothing decoded from inside the key",
+                            frames(&magic_events).len()
+                        )?;
+                    }
+                    let label = format!("{over:?} {format:?} JSON body");
+                    let body = std::str::from_utf8(json_body)?;
+                    let over_body = padded(body, &filler);
+                    let (events, _) =
+                        assemble(format, Transport::Json, limits, over_body.as_bytes(), now);
+                    let refused = matches!(events.as_slice(), [
+                        AssemblyEvent::Frame(frame),
+                        AssemblyEvent::StreamFailed(failed),
+                    ] if frame.kind == (FrameKind::Undecodable { reason: violation.to_string() })
+                        && failed.kind == StreamFailureKind::LimitExceeded(violation));
+                    if !refused {
+                        return Err(format!("{label}: the padded body {events:?}").into());
+                    }
+                    let magic = wrapped(RAW_VALUE_KEY, &over_body);
+                    let ordinary = wrapped(ORDINARY_KEY, &over_body);
+                    let (magic_events, _) =
+                        assemble(format, Transport::Json, limits, magic.as_bytes(), now);
+                    let (ordinary_events, _) =
+                        assemble(format, Transport::Json, limits, ordinary.as_bytes(), now);
+                    let json_body_frame = matches!(frames(&magic_events).as_slice(),
+                        [frame] if frame.kind == FrameKind::JsonBody);
+                    if without_raw(&magic_events) != without_raw(&ordinary_events)
+                        || item_or_usage_events(&magic_events) != 0
+                        || !json_body_frame
+                    {
+                        return Err(format!("{label}: {magic_events:?}").into());
+                    }
+                    writeln!(log, "{label}: nothing decoded from inside the key")?;
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A WebSocket terminal event over the depth or token limit that carries
+/// the raw-value key (first, escaped, or nested) or a `Type` / `TYPE` key
+/// beside its real `type` member still ends its response at exactly its
+/// `type`: the verbatim `Undecodable` frame, the open call's typed
+/// `LimitExceeded`, and the `UndecodedTerminal` naming that type. Each is
+/// first checked to be a terminal event the decoder ends at, decoded,
+/// within the limits.
+#[test]
+fn over_limit_terminal_event_with_unusual_keys_ends_its_response() {
+    run_logged(
+        "over_limit_terminal_event_with_unusual_keys_ends_its_response",
+        |log| {
+            let now = Instant::now();
+            let events = sse_payloads(RESPONSES_SSE);
+            for over in [Over::Depth, Over::Tokens] {
+                let limits = over.limits();
+                let violation = over.violation();
+                let f = over.filler();
+                let cases = [
+                    (
+                        "raw-value key first",
+                        "error",
+                        format!(r#"{{"{RAW_VALUE_KEY}":"1","type":"error","param":{f}}}"#),
+                    ),
+                    (
+                        "escaped raw-value key first",
+                        "response.failed",
+                        format!(
+                            r#"{{"$serde_json::private::Raw\u0056alue":"1","type":"response.failed","x":{f}}}"#
+                        ),
+                    ),
+                    (
+                        "raw-value key nested, wrapping malformed JSON",
+                        "response.incomplete",
+                        format!(
+                            r#"{{"type":"response.incomplete","response":{{"{RAW_VALUE_KEY}":"{{"}},"x":{f}}}"#
+                        ),
+                    ),
+                    (
+                        "key TYPE after the terminal type",
+                        "response.completed",
+                        format!(
+                            r#"{{"type":"response.completed","TYPE":"response.output_text.delta","x":{f}}}"#
+                        ),
+                    ),
+                    (
+                        "key Type after the terminal type, raw-value key not first",
+                        "error",
+                        format!(
+                            r#"{{"type":"error","Type":"response.output_text.delta","e":{{"a":1,"{RAW_VALUE_KEY}":"x"}},"x":{f}}}"#
+                        ),
+                    ),
+                ];
+                for (name, event_type, terminal) in &cases {
+                    let within = decoding_verdict(
+                        MessageKind::Text,
+                        terminal.as_bytes(),
+                        unbounded_limits(),
+                        now,
+                    )?;
+                    if within != (true, false) {
+                        return Err(format!("{over:?} {name}: within the limits {within:?}").into());
+                    }
+                    for kind in [MessageKind::Text, MessageKind::Binary] {
+                        let label = format!("{over:?} {name} {kind:?}");
+                        let mut assembler = responses_assembler(Transport::WebSocket, limits);
+                        for event in &events[..MID_FIRST_CALL] {
+                            assembler.push_message(kind, event.as_bytes(), now);
+                        }
+                        let got = assembler.push_message(kind, terminal.as_bytes(), now);
+                        let exact = match got.as_slice() {
+                            [
+                                AssemblyEvent::Frame(frame),
+                                AssemblyEvent::ItemFailed(failure),
+                                AssemblyEvent::UndecodedTerminal(end),
+                            ] => {
+                                frame.kind
+                                    == (FrameKind::Undecodable {
+                                        reason: violation.to_string(),
+                                    })
+                                    && &*frame.raw == terminal.as_bytes()
+                                    && failure.kind == ItemFailureKind::LimitExceeded(violation)
+                                    && is_first_call(failure, frame)
+                                    && *end
+                                        == UndecodedTerminal {
+                                            frame: frame.id,
+                                            event_type: (*event_type).to_owned(),
+                                            response_id: Some(FIXTURE_RESPONSE_ID.to_owned()),
+                                            cause: UndecodableCause::Limit(violation),
+                                        }
+                            }
+                            _ => false,
+                        };
+                        if !exact || !assembler.is_finished() {
+                            return Err(format!("{label}: {got:?}").into());
+                        }
+                        writeln!(log, "{label}: ended at {event_type}")?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Tool-argument documents, proposals and the serialized item types read
+/// JSON as plain JSON too. Arguments whose text is a raw-value-key object
+/// keep that object as their value (not the document in its string, which
+/// here nests 100 deep and would escape the argument depth limit), also
+/// through a complete Anthropic `tool_use` stream; they are not equivalent
+/// to arguments holding the inner document. A proposal of such an object is
+/// a JSON object, so it is accepted and stored as itself. `JsonArguments`
+/// and `UsageReport` round-trip through serde_json unchanged.
+#[test]
+fn tool_arguments_and_proposals_read_the_raw_value_key_as_an_ordinary_key() {
+    run_logged(
+        "tool_arguments_and_proposals_read_the_raw_value_key_as_an_ordinary_key",
+        |log| {
+            let now = Instant::now();
+            let deep = format!("{}0{}", "[".repeat(100), "]".repeat(100));
+            let plain_object = |inner: &str| {
+                let mut map = serde_json::Map::new();
+                map.insert(RAW_VALUE_KEY.to_owned(), serde_json::Value::from(inner));
+                serde_json::Value::Object(map)
+            };
+            let text = wrapped(RAW_VALUE_KEY, &deep);
+            for carrier in [ArgumentCarrier::JsonString, ArgumentCarrier::JsonValue] {
+                let arguments = JsonArguments::new(text.clone(), carrier);
+                if arguments.value() != Some(&plain_object(&deep)) {
+                    return Err(format!("{carrier:?}: value {:?}", arguments.value()).into());
+                }
+                let inner = JsonArguments::new(deep.clone(), carrier);
+                if arguments.equivalent(&inner) || inner.equivalent(&arguments) {
+                    return Err(format!("{carrier:?}: equivalent to the inner document").into());
+                }
+                let round_trip: JsonArguments =
+                    serde_json::from_str(&serde_json::to_string(&arguments)?)?;
+                if round_trip != arguments {
+                    return Err(format!("{carrier:?}: round trip {round_trip:?}").into());
+                }
+            }
+            // Malformed arguments have no value, and a serialized form
+            // without one deserializes as none, as before.
+            let malformed = JsonArguments::new("{\"a\":".to_owned(), ArgumentCarrier::JsonString);
+            let round_trip: JsonArguments =
+                serde_json::from_str(&serde_json::to_string(&malformed)?)?;
+            let missing: JsonArguments =
+                serde_json::from_str(r#"{"text":"{}","carrier":"json_string"}"#)?;
+            if malformed.value().is_some() || round_trip != malformed || missing.value().is_some() {
+                return Err(format!("no value: {round_trip:?} / {missing:?}").into());
+            }
+            let usage = UsageReport {
+                frame: FrameId(3),
+                provider_fields: plain_object("{\"input_tokens\":1}"),
+                normalized: NormalizedUsage::default(),
+            };
+            let round_trip: UsageReport = serde_json::from_str(&serde_json::to_string(&usage)?)?;
+            if round_trip != usage {
+                return Err(format!("usage round trip {round_trip:?}").into());
+            }
+            // A complete Anthropic tool call whose input is that object.
+            let partial = serde_json::Value::from(text.as_str()).to_string();
+            let stream = [
+                r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"m","stop_reason":null,"usage":{"input_tokens":1,"output_tokens":1}}}"#.to_owned(),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"shell","input":{}}}"#.to_owned(),
+                format!(r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"input_json_delta","partial_json":{partial}}}}}"#),
+                r#"{"type":"content_block_stop","index":0}"#.to_owned(),
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#.to_owned(),
+                r#"{"type":"message_stop"}"#.to_owned(),
+            ];
+            let body: String = stream.iter().map(|data| format!("data: {data}\n\n")).collect();
+            let (events, _) = assemble(
+                WireFormat::AnthropicMessages,
+                Transport::Sse,
+                AssemblyLimits::default(),
+                body.as_bytes(),
+                now,
+            );
+            let items = completed(&events);
+            let input = match items.as_slice() {
+                [item] => item.tool_call().map(|call| call.input.clone()),
+                _ => None,
+            };
+            match input {
+                Some(ToolInput::Json(arguments))
+                    if arguments.text() == text
+                        && arguments.value() == Some(&plain_object(&deep)) => {}
+                other => return Err(format!("Anthropic tool call: {other:?} / {events:?}").into()),
+            }
+            if !failures(&events).is_empty() {
+                return Err(format!("Anthropic tool call failed: {events:?}").into());
+            }
+            // The inner document as the input fails the depth limit.
+            let inner_partial = serde_json::Value::from(deep.as_str()).to_string();
+            let inner_body = body.replace(&partial, &inner_partial);
+            let (inner_events, _) = assemble(
+                WireFormat::AnthropicMessages,
+                Transport::Sse,
+                AssemblyLimits::default(),
+                inner_body.as_bytes(),
+                now,
+            );
+            let depth_failure = failures(&inner_events).iter().any(|kind| {
+                matches!(kind, ItemFailureKind::LimitExceeded(violation)
+                    if violation.limit == LimitKind::JsonDepth)
+            });
+            if !depth_failure || !completed(&inner_events).is_empty() {
+                return Err(format!("the inner input: {inner_events:?}").into());
+            }
+            // Proposals.
+            let original = Arc::new(LogicalItem {
+                item_ref: ItemRef(0),
+                format: WireFormat::OpenAiResponses,
+                transport: Transport::Sse,
+                identity: ItemIdentity {
+                    response_id: Some("resp_1".to_owned()),
+                    item_id: Some("fc_1".to_owned()),
+                    call_id: Some("call_1".to_owned()),
+                    position: ItemPosition::default(),
+                },
+                body: ItemBody::ToolCall(ToolCallItem {
+                    name: "shell".to_owned(),
+                    input: ToolInput::Json(JsonArguments::new(
+                        "{}".to_owned(),
+                        ArgumentCarrier::JsonString,
+                    )),
+                }),
+                representations: Vec::new(),
+                buffered_bytes: 0,
+            });
+            let rule = RuleRevision::new("plain", "rev-1");
+            for inner in ["[1]", "\"x\"", deep.as_str()] {
+                let proposed = wrapped(RAW_VALUE_KEY, inner);
+                let mut tx = ItemTransaction::begin(
+                    original.clone(),
+                    DigestKey::new(KEY),
+                    AssemblyLimits::default(),
+                );
+                let proposal = Proposal {
+                    rule: rule.clone(),
+                    input_revision: tx.candidate().revision,
+                    precondition_digest: tx.candidate().digest,
+                    replacement: Replacement::ToolArguments {
+                        text: proposed.clone(),
+                    },
+                };
+                let applied = tx.apply(StageOrdinal(0), std::slice::from_ref(&rule), proposal);
+                let stored = match &*tx.candidate().body {
+                    ItemBody::ToolCall(ToolCallItem {
+                        input: ToolInput::Json(arguments),
+                        ..
+                    }) => arguments.clone(),
+                    other => return Err(format!("candidate {other:?}").into()),
+                };
+                if !matches!(applied, Ok(Some(_)))
+                    || stored.text() != proposed
+                    || stored.value() != Some(&plain_object(inner))
+                {
+                    return Err(format!("proposal around {inner}: {applied:?} {stored:?}").into());
+                }
+            }
+            writeln!(log, "arguments, proposals and round trips are plain JSON")?;
             Ok(())
         },
     );
