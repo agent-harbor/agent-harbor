@@ -219,6 +219,13 @@ pub struct FdState {
     /// is an empty backstore placeholder, so the handle-query hooks use
     /// this to report it as the link (see `super::links`).
     pub reparse_tag: u32,
+    /// Non-zero when the object the handle names reports another identity
+    /// than the handle's own: the file index the daemon reported for it
+    /// (`FdOpenWindowsResponse::file_index`) — a workspace object's, which
+    /// its backstore copy does not report.  The handle-query hooks report it
+    /// in every reply that carries a file identity (see
+    /// `super::file_identity`).
+    pub file_index: u64,
 }
 
 /// One buffered directory entry (see [`FdState::pending_dir_entries`]).
@@ -235,6 +242,8 @@ pub struct PendingDirEntry {
     pub len: u64,
     /// A link's `LINK_KIND_*` wire code, `0` for any other entry.
     pub link_kind: u8,
+    /// The file index of the object the entry names (`DirEntry::file_index`).
+    pub file_index: u64,
 }
 
 /// A read-only view of a `HandleEntry` reconstructed from the
@@ -263,6 +272,8 @@ pub struct HandleEntry {
     pub fd_id: u64,
     /// See [`FdState::reparse_tag`].
     pub reparse_tag: u32,
+    /// See [`FdState::file_index`].
+    pub file_index: u64,
 }
 
 /// Result of `unregister(handle)`.  Reports whether this drop was the
@@ -427,6 +438,7 @@ impl HandleMap {
                 pending_delete: false,
                 pending_dir_entries: Vec::new(),
                 reparse_tag: 0,
+                file_index: 0,
             })),
         );
     }
@@ -449,6 +461,30 @@ impl HandleMap {
     /// `0` for any handle that does not name a link itself.
     pub fn reparse_tag(&self, handle: HANDLE) -> u32 {
         self.lookup(handle).map(|entry| entry.reparse_tag).unwrap_or(0)
+    }
+
+    /// Record what the daemon reported about the object an open of
+    /// `handle` named, beyond the handle itself: the reparse tag of a link
+    /// opened itself ([`FdState::reparse_tag`]) and the object's file index
+    /// ([`FdState::file_index`]).  A no-op for an unregistered handle;
+    /// returns whether it was registered.
+    pub fn record_open_reply(&self, handle: HANDLE, reparse_tag: u32, file_index: u64) -> bool {
+        let Some(fd_id) = self.lookup_fd_id(handle) else {
+            return false;
+        };
+        let Some(state_arc) = self.lookup_state(fd_id) else {
+            return false;
+        };
+        let mut state = state_arc.lock().expect("FdState mutex poisoned");
+        state.reparse_tag = reparse_tag;
+        state.file_index = file_index;
+        true
+    }
+
+    /// The file index recorded for `handle` by [`Self::record_open_reply`];
+    /// `0` for a handle whose own identity is its object's.
+    pub fn file_index(&self, handle: HANDLE) -> u64 {
+        self.lookup(handle).map(|entry| entry.file_index).unwrap_or(0)
     }
 
     /// Take (and clear) the directory entries buffered for `fd_id` by a
@@ -536,6 +572,7 @@ impl HandleMap {
             kind: state.kind,
             fd_id: state.fd_id,
             reparse_tag: state.reparse_tag,
+            file_index: state.file_index,
         })
     }
 
@@ -683,12 +720,14 @@ impl HandleMap {
             Some(arc) => Arc::clone(arc),
             None => return false,
         };
-        let (path, kind, pending_delete) = {
+        let (path, kind, pending_delete, reparse_tag, file_index) = {
             let mut state = old_arc.lock().expect("FdState mutex poisoned");
             let snapshot = (
                 state.original_path.clone(),
                 state.kind,
                 state.pending_delete,
+                state.reparse_tag,
+                state.file_index,
             );
             state.refcount = state.refcount.saturating_sub(1);
             snapshot
@@ -725,7 +764,10 @@ impl HandleMap {
                     refcount: 1,
                     pending_delete,
                     pending_dir_entries: Vec::new(),
-                    reparse_tag: 0,
+                    // The handle still names the same object: a restarted
+                    // scan changes the daemon's stream, not the directory.
+                    reparse_tag,
+                    file_index,
                 })),
             );
         }
@@ -1246,12 +1288,14 @@ mod tests {
                 is_dir: false,
                 len: 5,
                 link_kind: 0,
+                file_index: 0x6000_0000_0000_0001,
             },
             PendingDirEntry {
                 name_utf16: "sub".encode_utf16().collect(),
                 is_dir: true,
                 len: 0,
                 link_kind: 0,
+                file_index: 0x8000_0000_0002,
             },
         ];
         map.set_pending_dir_entries(7, surplus.clone());

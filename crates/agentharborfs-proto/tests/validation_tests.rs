@@ -153,13 +153,13 @@ fn test_fd_open_windows_response_wire_format() {
 
     // Structural assertions: 1 selector byte + 8 bytes (handle) + 8 bytes
     // (fd_id) + 4 bytes (reparse_tag, appended by Windows-Sandbox-
-    // Transparency M2).
-    let payload_len = std::mem::size_of::<u64>() * 2 + std::mem::size_of::<u32>();
+    // Transparency M2) + 8 bytes (file_index, appended 2026-10-05).
+    let payload_len = std::mem::size_of::<u64>() * 3 + std::mem::size_of::<u32>();
     assert_eq!(
         bytes.len(),
         1 + payload_len,
-        "FdOpenWindows wire format should be 1 selector byte + 20 payload bytes \
-         (handle u64 + fd_id u64 + reparse_tag u32)"
+        "FdOpenWindows wire format should be 1 selector byte + 28 payload bytes \
+         (handle u64 + fd_id u64 + reparse_tag u32 + file_index u64)"
     );
 
     // Pin the byte layout: handle is the first 8 bytes (little-endian),
@@ -187,6 +187,11 @@ fn test_fd_open_windows_response_wire_format() {
         &[0u8; 4],
         "no reparse tag for an ordinary open"
     );
+    assert_eq!(
+        &bytes[21..29],
+        &[0u8; 8],
+        "no identity of its own for an open built without one"
+    );
 
     let decoded = Response::from_ssz_bytes(&bytes)
         .expect("Response::FdOpenWindows should round-trip via SSZ");
@@ -195,6 +200,7 @@ fn test_fd_open_windows_response_wire_format() {
             assert_eq!(r.handle, 0x0000_0000_DEAD_BEEFu64);
             assert_eq!(r.fd_id, 0x1122_3344_5566_7788u64);
             assert_eq!(r.reparse_tag, 0);
+            assert_eq!(r.file_index, 0);
         }
         other => panic!("expected FdOpenWindows, got {:?}", other),
     }
@@ -208,7 +214,7 @@ fn test_fd_open_windows_response_carries_a_link_reparse_tag() {
     use agentharborfs_proto::messages::IO_REPARSE_TAG_MOUNT_POINT;
     let response = Response::fd_open_windows_link(7, 9, IO_REPARSE_TAG_MOUNT_POINT);
     let bytes = response.as_ssz_bytes();
-    assert_eq!(bytes.len(), 1 + 20);
+    assert_eq!(bytes.len(), 1 + 28);
     assert_eq!(u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 7);
     assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 9);
     assert_eq!(
@@ -529,9 +535,9 @@ fn test_fd_open_windows_response_legacy_constructor_zeros_fd_id() {
 
     assert_eq!(
         bytes.len(),
-        1 + 20,
-        "legacy fd_open_windows() should produce the 21-byte \
-         (selector + handle + zero fd_id + zero reparse_tag) form"
+        1 + 28,
+        "legacy fd_open_windows() should produce the 29-byte \
+         (selector + handle + zero fd_id + zero reparse_tag + zero file_index) form"
     );
     // Bytes [9..17] are the fd_id field; legacy constructor MUST zero it.
     assert_eq!(
@@ -548,5 +554,54 @@ fn test_fd_open_windows_response_legacy_constructor_zeros_fd_id() {
             assert_eq!(r.fd_id, 0);
         }
         other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "File identity": an open reports
+/// the object's file index AFTER `handle`, `fd_id` and `reparse_tag`, whose
+/// bytes stay where they were.
+#[test]
+fn test_fd_open_windows_response_carries_the_objects_file_index() {
+    let index = 0x0000_8000_0000_002au64;
+    let response = Response::fd_open_windows_object(7, 9, 0, index);
+    let bytes = response.as_ssz_bytes();
+    assert_eq!(bytes.len(), 1 + 28);
+    assert_eq!(u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 7);
+    assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 9);
+    assert_eq!(u32::from_le_bytes(bytes[17..21].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(bytes[21..29].try_into().unwrap()), index);
+    match Response::from_ssz_bytes(&bytes).expect("round-trip") {
+        Response::FdOpenWindows(r) => assert_eq!(r.file_index, index),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+    // The constructors that predate it report no identity of their own.
+    match Response::fd_open_windows_link(7, 9, 0) {
+        Response::FdOpenWindows(r) => assert_eq!(r.file_index, 0),
+        other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+/// A directory read asks for identities or not, and each entry carries one.
+#[test]
+fn test_dir_read_carries_identities_on_request() {
+    for (request, want) in [
+        (Request::dir_read(5), false),
+        (Request::dir_read_with_identities(5), true),
+    ] {
+        match Request::from_ssz_bytes(&request.as_ssz_bytes()).expect("round-trip") {
+            Request::DirRead((_, r)) => {
+                assert_eq!(r.handle, 5);
+                assert_eq!(r.with_identities, want);
+            }
+            other => panic!("expected DirRead, got {:?}", other),
+        }
+    }
+    let mut entry = agentharborfs_proto::messages::DirEntry::file("a.txt".to_string());
+    assert_eq!(entry.file_index, 0);
+    entry.file_index = 0x6000_0000_565b_b6f1;
+    let response = Response::dir_read(vec![entry.clone()]);
+    match Response::from_ssz_bytes(&response.as_ssz_bytes()).expect("round-trip") {
+        Response::DirRead(r) => assert_eq!(r.entries, vec![entry]),
+        other => panic!("expected DirRead, got {:?}", other),
     }
 }

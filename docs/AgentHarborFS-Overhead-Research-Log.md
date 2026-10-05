@@ -4769,3 +4769,48 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   of `ERROR_ALREADY_EXISTS` and `FILE_OPENED` instead of `FILE_SUPERSEDED`
   (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`,
   `issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+
+### 2026-10-05 — A workspace object reports the overlay's identity, in a listing and on a handle
+
+- **Measured.** With `drive_alias_probe identity` extended by `_LISTED128`
+  (the 128-bit `FileId` of `FileIdExtdDirectoryInformation`) and a file the
+  session creates, on 9f1dbaff9, both transports: every entry of a workspace
+  listing reported `FileId` 0; `FileIdExtdDirectoryInformation` failed
+  `ERROR_INVALID_PARAMETER` (the shim answered `STATUS_INVALID_INFO_CLASS`);
+  and an open reported its backstore copy's identity — an unmodified file
+  `6000000003b6180a` where the host file is `6000000002b617fc`, `FileIdInfo`
+  the copy's ReFS identifier, a file created in the branch a backstore index
+  indistinguishable from a host object's. 128 violations of the extended
+  `e2e_windows_sandbox_file_identity_is_the_objects`, all in the workspace
+  (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`).
+- **The rule.** The shim's listings and handles follow the rule the adapter
+  follows (§ 5.8 "File identity", `FsCore::object_identity_in_branch`). The
+  daemon returns the object's index with an open
+  (`FdOpenWindowsResponse::file_index`) and with each listed entry
+  (`DirEntry::file_index`, on `Request::dir_read_with_identities`;
+  `FsCore::readdir_all_with_identities` uses `child_identities_in_branch`,
+  one lower listing per directory); the shim writes it into every reply that
+  carries an identity and lists the two extended classes, the 128-bit form
+  the index zero-extended. The interposed copy-up an open makes now pins the
+  host identity on the node as `copy_up_from_lower` does
+  (`register_lower_copyup_node`), so an unmodified file reports its host
+  file's index before and after it is opened and written; a created file and
+  an opened hard-link name report a branch node's.
+- **Proof.** After the change (same run shape): `WS_A_ONE` listing, open and
+  `FileInternalInformation` all `6000000002b622b7`, the host file's; `NEW`
+  `0000800000000007` in every class; the e2e test passes on both transports.
+  Unit tests: `FsCore`'s `an_interposed_open_and_listing_report_the_objects_identity`,
+  the daemon's `test_daemon_windows_open_and_listing_report_each_objects_identity`,
+  the shim's `file_identity::tests` and
+  `write_dir_entries_to_buffer_reports_the_file_id_of_each_entry`, the proto's
+  wire pins.
+- **Not reproduced.** A ReFS host's 128-bit identifiers (`FileIdInfo` of the
+  host file `…b622b7` is `0000000000b622b7_0000000000000002`, not the
+  zero-extended 64-bit index); the overlay keeps the 64-bit index only, and
+  in the sandbox every class names the same object. A handle the shim did
+  not open (inherited, duplicated into another process) still reports its
+  copy's index.
+- **What it costs.** One extra enumeration of the lower directory per
+  `NtQueryDirectoryFile` listing of a workspace directory with entries not
+  yet in the branch; `FindFirstFileW` listings do not ask for identities.
+  Not benchmarked.

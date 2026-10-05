@@ -607,9 +607,10 @@ unsafe fn fd_open_via_daemon(
                 super::handle_map::kind_for_daemon_open(false, resp.fd_id),
                 resp.fd_id,
             );
-            if resp.reparse_tag != 0 {
-                super::handle_map::get().set_reparse_tag(handle, resp.reparse_tag);
-            }
+            // What the open's object reports beyond the handle: a link's
+            // reparse tag, a workspace object's identity (§ 5.8 "File
+            // identity"; `super::file_identity`).
+            super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
             FdOpenOutcome::Handle(handle)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {

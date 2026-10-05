@@ -24,6 +24,7 @@ pub mod alias_broker;
 pub mod backstore_names;
 pub mod connection;
 pub mod error_map;
+pub mod file_identity;
 pub mod handle_hooks;
 pub mod handle_map;
 pub mod hooks;

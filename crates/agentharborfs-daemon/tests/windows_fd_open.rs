@@ -300,6 +300,8 @@ mod o {
     pub const O_RDONLY: u32 = 0;
     pub const O_WRONLY: u32 = 1;
     pub const O_RDWR: u32 = 2;
+    pub const O_CREAT: u32 = 0o100;
+    pub const O_TRUNC: u32 = 0o1000;
 }
 
 /// Read the entire contents of a HANDLE using ReadFile.
@@ -1221,4 +1223,158 @@ fn test_daemon_dispatcher_survives_handler_error_and_serves_next_request() {
         Response::Stat(_) => {}
         other => panic!("expected Stat response for present path, got {:?}", other),
     }
+}
+
+/// Send any request and read the structured Response.
+fn send_request(stream: &mut SyncNamedPipeStream, req: &Request) -> Result<Response, String> {
+    let bytes = req.as_ssz_bytes();
+    let len = (bytes.len() as u32).to_le_bytes();
+    stream.write_all(&len).map_err(|e| format!("write request len: {}", e))?;
+    stream.write_all(&bytes).map_err(|e| format!("write request body: {}", e))?;
+    stream.flush().map_err(|e| format!("flush request: {}", e))?;
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read response len: {}", e))?;
+    let mut resp_buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+    stream
+        .read_exact(&mut resp_buf)
+        .map_err(|e| format!("read response body: {}", e))?;
+    Response::from_ssz_bytes(&resp_buf).map_err(|e| format!("decode response: {:?}", e))
+}
+
+/// The host's 64-bit file index of `path` (`GetFileInformationByHandle`).
+fn host_file_index(path: &Path) -> u64 {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .expect("open host object");
+    // SAFETY: plain-data out structure, filled by the call below.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is live for the call and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    assert_ne!(ok, 0, "GetFileInformationByHandle({})", path.display());
+    (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)
+}
+
+/// The `FdOpenWindows` reply to opening `path`; its HANDLE is closed.
+fn fd_open_reply(
+    stream: &mut SyncNamedPipeStream,
+    path: &Path,
+    flags: u32,
+) -> FdOpenWindowsResponse {
+    match send_fd_open(stream, &path.to_string_lossy(), flags, 0o644).expect("FdOpen round-trip") {
+        Response::FdOpenWindows(reply) => {
+            // SAFETY: the daemon duplicated the HANDLE into this process.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(reply.handle as _) };
+            reply
+        }
+        other => panic!(
+            "expected FdOpenWindows for {}, got {:?}",
+            path.display(),
+            other
+        ),
+    }
+}
+
+/// Every entry of the directory `dir` from a fresh `FdOpen` dir stream, by
+/// name: its `file_index`.
+fn dir_read_indexes(
+    stream: &mut SyncNamedPipeStream,
+    dir: &Path,
+    with_identities: bool,
+) -> std::collections::HashMap<String, u64> {
+    let fd_id = fd_open_reply(stream, dir, o::O_RDONLY).fd_id;
+    assert_ne!(fd_id, 0, "a directory open allocates a dir stream");
+    let request = if with_identities {
+        Request::dir_read_with_identities(fd_id)
+    } else {
+        Request::dir_read(fd_id)
+    };
+    match send_request(stream, &request).expect("DirRead round-trip") {
+        Response::DirRead(reply) => reply
+            .entries
+            .into_iter()
+            .map(|e| (String::from_utf8_lossy(&e.name).into_owned(), e.file_index))
+            .collect(),
+        other => panic!("expected DirRead, got {:?}", other),
+    }
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "File identity": the daemon
+/// reports, with an open and with each entry of a listing that asks for
+/// identities, the identity of the workspace object — which the backstore
+/// copy the forwarded HANDLE is on does not report itself: the host
+/// object's index for a lower-layer object, opened (so copied up) or not,
+/// and a branch node's (bit 47 set, top 16 bits zero) for a file created in
+/// the branch; a listing of an entry reports what an open of it reports.
+/// Until 2026-10-05 neither carried an identity: the shim reported the
+/// backstore copy's index for a handle and 0 for every listed entry.
+#[test]
+fn test_daemon_windows_open_and_listing_report_each_objects_identity() {
+    const TEST: &str = "test_daemon_windows_open_and_listing_report_each_objects_identity";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    std::fs::create_dir(lower.path().join("sub")).expect("seed sub");
+    std::fs::write(lower.path().join("a.txt"), b"A").expect("seed a.txt");
+    let host_a = host_file_index(&lower.path().join("a.txt"));
+    let host_sub = host_file_index(&lower.path().join("sub"));
+
+    let Some((_daemon, pipe_path)) = start_daemon(&daemon_bin, lower.path(), backstore.path())
+    else {
+        skip(TEST, "agentharborfs-daemon failed to start");
+        return;
+    };
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+
+    let listed = dir_read_indexes(&mut stream, lower.path(), true);
+    assert_eq!(listed.get("a.txt"), Some(&host_a), "{listed:?}");
+    assert_eq!(listed.get("sub"), Some(&host_sub), "{listed:?}");
+
+    let a = lower.path().join("a.txt");
+    assert_eq!(
+        fd_open_reply(&mut stream, &a, o::O_RDONLY).file_index,
+        host_a
+    );
+    assert_eq!(
+        fd_open_reply(&mut stream, &a, o::O_WRONLY | o::O_TRUNC).file_index,
+        host_a,
+        "the copy-up keeps the identity"
+    );
+    let new = fd_open_reply(
+        &mut stream,
+        &lower.path().join("new.txt"),
+        o::O_WRONLY | o::O_CREAT | o::O_TRUNC,
+    )
+    .file_index;
+    assert!(
+        new >> 48 == 0 && new & (1 << 47) != 0,
+        "a file created in the branch is a branch node: {new:#x}"
+    );
+
+    let listed = dir_read_indexes(&mut stream, lower.path(), true);
+    assert_eq!(listed.get("a.txt"), Some(&host_a), "{listed:?}");
+    assert_eq!(listed.get("new.txt"), Some(&new), "{listed:?}");
+    assert_eq!(listed.get("sub"), Some(&host_sub), "{listed:?}");
+
+    // A caller that reports no identities does not pay for them.
+    let plain = dir_read_indexes(&mut stream, lower.path(), false);
+    assert!(plain.values().all(|index| *index == 0), "{plain:?}");
+    assert_eq!(plain.len(), listed.len());
 }

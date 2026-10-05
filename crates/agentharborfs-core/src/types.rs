@@ -634,6 +634,15 @@ pub struct WindowsOpenTarget {
     /// reparse tag it reports.  `path` is then an empty placeholder of the
     /// link's type — a link is never materialised as a reparse point.
     pub reparse_tag: u32,
+    /// The file index of the workspace object the open names
+    /// ([`ObjectIdentity::file_index`] of
+    /// [`FsCore::object_identity_in_branch`](crate::FsCore::object_identity_in_branch)),
+    /// which `path` — the object's copy in the backstore — does not report
+    /// itself (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity"). `0`
+    /// when `path` is the host object itself (a carve-out or a read-only
+    /// passthrough), whose own identity is the object's, and for an object
+    /// with none.
+    pub file_index: u64,
 }
 
 /// Directory entry information

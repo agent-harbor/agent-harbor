@@ -904,9 +904,10 @@ unsafe fn nt_fd_open_via_daemon(
                 kind,
                 resp.fd_id,
             );
-            if resp.reparse_tag != 0 {
-                super::handle_map::get().set_reparse_tag(handle, resp.reparse_tag);
-            }
+            // What the open's object reports beyond the handle: a link's
+            // reparse tag, a workspace object's identity (§ 5.8 "File
+            // identity"; `super::file_identity`).
+            super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
             // FILE_OPENED / FILE_CREATED / FILE_OVERWRITTEN are signalled
             // via `IoStatusBlock.Information`. We don't currently know
             // from the daemon which one happened, so we report FILE_OPENED
@@ -1936,6 +1937,26 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // A workspace object's handle is on its backstore copy; report the
+        // object's own identity (§ 5.8 "File identity"). A
+        // `STATUS_BUFFER_OVERFLOW` reply (a name longer than the buffer) has
+        // its fixed part, `FileAllInformation`'s index included, filled.
+        if was_daemon_handle
+            && (status >= 0 || status == STATUS_BUFFER_OVERFLOW)
+            && !FileInformation.is_null()
+        {
+            let file_index = super::handle_map::get().file_index(FileHandle);
+            if file_index != 0 {
+                let reply = unsafe {
+                    std::slice::from_raw_parts_mut(FileInformation as *mut u8, Length as usize)
+                };
+                super::file_identity::patch_query_information_reply(
+                    FileInformationClass,
+                    reply,
+                    file_index,
+                );
+            }
+        }
         // A daemon handle IS a backstore object, so the name classes would
         // answer with the backstore's name (`GetFileInformationByHandleEx`
         // `FileNameInfo` / `FileNormalizedNameInfo` land here too). Rewrite
@@ -2010,6 +2031,8 @@ mod dir_info_class {
     pub const FILE_NAMES_INFORMATION: u32 = 12;
     pub const FILE_ID_BOTH_DIRECTORY_INFORMATION: u32 = 37;
     pub const FILE_ID_FULL_DIRECTORY_INFORMATION: u32 = 38;
+    pub const FILE_ID_EXTD_DIRECTORY_INFORMATION: u32 = 60;
+    pub const FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION: u32 = 63;
 }
 
 /// Fixed-size prefix of `FILE_DIRECTORY_INFORMATION`.  The variable-
@@ -2108,6 +2131,51 @@ struct FILE_ID_FULL_DIRECTORY_INFORMATION_HEADER {
     // followed by FileName: [u16; FileNameLength/2]
 }
 
+/// `FILE_ID_EXTD_DIR_INFORMATION`: the full-directory layout with a reparse
+/// tag of its own and a 128-bit `FILE_ID_128` file ID.
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_ID_EXTD_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    EaSize: u32,
+    ReparsePointTag: u32,
+    FileId: [u8; 16],
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
+/// `FILE_ID_EXTD_BOTH_DIR_INFORMATION`: [`FILE_ID_EXTD_DIRECTORY_INFORMATION_HEADER`]
+/// with the 8.3 short name.
+#[repr(C)]
+#[allow(non_snake_case)]
+struct FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION_HEADER {
+    NextEntryOffset: u32,
+    FileIndex: u32,
+    CreationTime: i64,
+    LastAccessTime: i64,
+    LastWriteTime: i64,
+    ChangeTime: i64,
+    EndOfFile: i64,
+    AllocationSize: i64,
+    FileAttributes: u32,
+    FileNameLength: u32,
+    EaSize: u32,
+    ReparsePointTag: u32,
+    FileId: [u8; 16],
+    ShortNameLength: i8,
+    Reserved: u8,
+    ShortName: [u16; 12],
+    // followed by FileName: [u16; FileNameLength/2]
+}
+
 #[repr(C)]
 #[allow(non_snake_case)]
 struct FILE_NAMES_INFORMATION_HEADER {
@@ -2138,6 +2206,11 @@ pub(crate) struct DirEntryView {
     /// `FILE_ATTRIBUTE_REPARSE_POINT` and its reparse tag
     /// (Windows-Sandbox-Transparency M3).
     pub link_kind: u8,
+    /// The file index of the object the entry names, as an open of it
+    /// reports it (`DirEntry::file_index`): the `FileId` of the classes that
+    /// carry one (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity";
+    /// `super::file_identity`).  `0` for an entry with no identity.
+    pub file_index: u64,
 }
 
 impl From<PendingDirEntry> for DirEntryView {
@@ -2147,6 +2220,7 @@ impl From<PendingDirEntry> for DirEntryView {
             is_dir: e.is_dir,
             len: e.len,
             link_kind: e.link_kind,
+            file_index: e.file_index,
         }
     }
 }
@@ -2158,6 +2232,7 @@ impl From<&DirEntryView> for PendingDirEntry {
             is_dir: e.is_dir,
             len: e.len,
             link_kind: e.link_kind,
+            file_index: e.file_index,
         }
     }
 }
@@ -2177,6 +2252,8 @@ fn dir_info_file_name_offset(class: u32) -> Option<usize> {
         FILE_BOTH_DIRECTORY_INFORMATION => 94,
         FILE_ID_BOTH_DIRECTORY_INFORMATION => 104,
         FILE_ID_FULL_DIRECTORY_INFORMATION => 80,
+        FILE_ID_EXTD_DIRECTORY_INFORMATION => 88,
+        FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION => 114,
         FILE_NAMES_INFORMATION => 12,
         _ => return None,
     })
@@ -2300,7 +2377,7 @@ pub(crate) unsafe fn write_one_entry(
                 (*h).FileNameLength = name_bytes as u32;
                 (*h).EaSize = ea_size;
                 (*h).ShortNameLength = 0;
-                (*h).FileId = 0;
+                (*h).FileId = entry.file_index as i64;
             }
         }
         FILE_ID_FULL_DIRECTORY_INFORMATION => {
@@ -2313,7 +2390,37 @@ pub(crate) unsafe fn write_one_entry(
                 (*h).FileAttributes = attrs;
                 (*h).FileNameLength = name_bytes as u32;
                 (*h).EaSize = ea_size;
-                (*h).FileId = 0;
+                (*h).FileId = entry.file_index as i64;
+            }
+        }
+        // The extended classes carry the reparse tag in a field of its own
+        // (`EaSize` is then the extended attributes' size, which the
+        // overlay does not keep) and the 128-bit form of the file ID.
+        FILE_ID_EXTD_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_ID_EXTD_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+                (*h).ReparsePointTag = ea_size;
+                (*h).FileId = super::file_identity::file_id_128(entry.file_index);
+            }
+        }
+        FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION => {
+            let h = entry_ptr as *mut FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION_HEADER;
+            unsafe {
+                (*h).NextEntryOffset = next_offset;
+                (*h).FileIndex = 0;
+                (*h).EndOfFile = end_of_file;
+                (*h).AllocationSize = allocation_size;
+                (*h).FileAttributes = attrs;
+                (*h).FileNameLength = name_bytes as u32;
+                (*h).ReparsePointTag = ea_size;
+                (*h).FileId = super::file_identity::file_id_128(entry.file_index);
+                (*h).ShortNameLength = 0;
             }
         }
         FILE_NAMES_INFORMATION => {
@@ -2531,7 +2638,11 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
     // stream non-terminating.
     const MAX_ENTRIES: usize = 65536;
     for _ in 0..MAX_ENTRIES {
-        let request = Request::dir_read(fd_id);
+        // Always with identities (§ 5.8 "File identity"): the classes that
+        // carry a `FileId` report each entry's, and the entries this call
+        // cannot take are served from the surplus buffer to a later call,
+        // whatever class that one asks for.
+        let request = Request::dir_read_with_identities(fd_id);
         match send_daemon_request(request) {
             Some(Ok(Response::DirRead(resp))) => {
                 if resp.entries.is_empty() {
@@ -2546,6 +2657,7 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
                         is_dir,
                         len: e.len,
                         link_kind: e.link_kind,
+                        file_index: e.file_index,
                     });
                 }
             }
@@ -4193,6 +4305,7 @@ mod tests {
             is_dir,
             len,
             link_kind: 0,
+            file_index: 0,
         }
     }
 
@@ -4541,6 +4654,95 @@ mod tests {
         }
         .expect("write should succeed");
         assert_eq!(attrs_at(&buf, 0), 0x410);
+    }
+
+    /// `Local-Sandboxing-on-Windows.md` § 5.8 "File identity": every class
+    /// with a file ID reports the entry's — the index an open of the entry
+    /// reports — in its 64-bit form, or zero-extended in the 128-bit
+    /// `FILE_ID_128` of the extended classes, with the name where the C
+    /// layout puts it. Until 2026-10-05 every entry's `FileId` was 0 and the
+    /// extended classes failed `STATUS_INVALID_INFO_CLASS`.
+    #[test]
+    fn write_dir_entries_to_buffer_reports_the_file_id_of_each_entry() {
+        use agentharborfs_proto::messages::{IO_REPARSE_TAG_MOUNT_POINT, LINK_KIND_JUNCTION};
+        let mut one = fake_entry_with_len("one.txt", false, 3);
+        one.file_index = 0x6000_0000_565b_b6f1;
+        let mut new = fake_entry("new.txt", false);
+        new.file_index = 0x0000_8000_0000_002a;
+        let mut link = fake_entry("link", false);
+        link.link_kind = LINK_KIND_JUNCTION;
+        link.file_index = 0x0000_8000_0000_0031;
+        let entries = vec![one.clone(), new.clone(), link.clone()];
+        let u64_at =
+            |buf: &[u8], at: usize| u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+        let u32_at =
+            |buf: &[u8], at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+        // (class, FileId offset, 128-bit?, FileName offset)
+        for (class, id_at, wide, name_at) in [
+            (
+                dir_info_class::FILE_ID_BOTH_DIRECTORY_INFORMATION,
+                96usize,
+                false,
+                104usize,
+            ),
+            (
+                dir_info_class::FILE_ID_FULL_DIRECTORY_INFORMATION,
+                72,
+                false,
+                80,
+            ),
+            (
+                dir_info_class::FILE_ID_EXTD_DIRECTORY_INFORMATION,
+                72,
+                true,
+                88,
+            ),
+            (
+                dir_info_class::FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION,
+                72,
+                true,
+                114,
+            ),
+        ] {
+            let mut buf = vec![0u8; 2048];
+            let (_, count) = unsafe {
+                write_dir_entries_to_buffer_counted(
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &entries,
+                    class,
+                    false,
+                )
+            }
+            .expect("write should succeed");
+            assert_eq!(count, entries.len(), "class {class}");
+            let mut at = 0usize;
+            for entry in &entries {
+                assert_eq!(u64_at(&buf, at + id_at), entry.file_index, "class {class}");
+                if wide {
+                    assert_eq!(
+                        u64_at(&buf, at + id_at + 8),
+                        0,
+                        "class {class}: zero-extended"
+                    );
+                    // The reparse tag has a field of its own; `EaSize` is 0.
+                    let tag = if entry.link_kind != 0 {
+                        IO_REPARSE_TAG_MOUNT_POINT
+                    } else {
+                        0
+                    };
+                    assert_eq!(u32_at(&buf, at + 68), tag, "class {class}: ReparsePointTag");
+                    assert_eq!(u32_at(&buf, at + 64), 0, "class {class}: EaSize");
+                }
+                let name_len = u32_at(&buf, at + 60) as usize;
+                let name: Vec<u16> = buf[at + name_at..at + name_at + name_len]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                assert_eq!(name, entry.name_utf16, "class {class}: name at {name_at}");
+                at += next_offset_at(&buf, at) as usize;
+            }
+        }
     }
 
     #[test]

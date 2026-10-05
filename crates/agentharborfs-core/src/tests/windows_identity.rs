@@ -185,3 +185,103 @@ fn a_listing_reports_each_entrys_identity() {
     );
     assert_eq!(listed[4], None);
 }
+
+// ── Interpose mode: the daemon's forwarded opens and listings ──────────────
+
+use super::windows_links::Session;
+use crate::platform::{O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
+use std::collections::HashMap;
+
+/// The file index an interposed open of `path` reports
+/// (`WindowsOpenTarget::file_index`, which the shim reports instead of the
+/// backstore copy's own).
+fn open_index(s: &Session, path: &Path, flags: u32) -> u64 {
+    s.open(path, flags).expect("open").file_index
+}
+
+/// What an interposed listing of `dir` reports for each entry, by name.
+fn listed(s: &Session, dir: &Path) -> HashMap<String, u64> {
+    let h = s.core.opendir(&s.pid, dir).expect("opendir");
+    let entries = s.core.readdir_all_with_identities(&s.pid, h).expect("listing");
+    s.core.closedir(&s.pid, h).expect("closedir");
+    entries
+        .into_iter()
+        .map(|(entry, id)| (entry.name, id.map_or(0, ObjectIdentity::file_index)))
+        .collect()
+}
+
+fn is_node_index(index: u64) -> bool {
+    index >> 48 == 0 && index & ObjectIdentity::NODE_INDEX_TAG != 0
+}
+
+/// In interpose mode every open copies the object up into the backstore and
+/// the program's handle is on that copy, so the identity it reports is the
+/// one the daemon gives with the open, and a listing reports the same one
+/// for each entry: a workspace object's host index before and after the
+/// open's copy-up and a write, a node's for a file created in the branch and
+/// for the copy of a hard-link name, and none (the handle's own) for a
+/// passthrough object. Until 2026-10-05 the open's copy-up made a node with
+/// its own identity and every listed identity was 0.
+#[test]
+fn an_interposed_open_and_listing_report_the_objects_identity() {
+    let s = Session::new();
+    std::fs::write(s.ws("hl-a.txt"), "HL").unwrap();
+    std::fs::hard_link(s.ws("hl-a.txt"), s.ws("hl-b.txt")).unwrap();
+    let host = |rel: &str| host_index(&s.ws(rel));
+    let inner = host_index(&s.ws("tdir").join("inner.txt"));
+
+    // Before any open, a listing names the host objects.
+    let before = listed(&s, s.ws.path());
+    assert_eq!(before["tfile.txt"], host("tfile.txt"));
+    assert_eq!(before["tdir"], host("tdir"));
+    assert_eq!(before["hl-a.txt"], host("hl-a.txt"));
+    assert_eq!(
+        before["hl-b.txt"],
+        host("hl-a.txt"),
+        "two names of one file"
+    );
+
+    // An open copies the object up and reports what the listing did, and a
+    // write keeps it.
+    assert_eq!(
+        open_index(&s, &s.ws("tfile.txt"), O_RDONLY),
+        host("tfile.txt")
+    );
+    assert_eq!(
+        open_index(&s, &s.ws("tfile.txt"), O_WRONLY | O_TRUNC),
+        host("tfile.txt")
+    );
+    assert_eq!(open_index(&s, &s.ws("tdir"), O_RDONLY), host("tdir"));
+    assert_eq!(
+        open_index(&s, &s.ws("tdir").join("inner.txt"), O_RDONLY),
+        inner
+    );
+    assert_eq!(
+        open_index(&s, s.ws.path(), O_RDONLY),
+        host_index(s.ws.path())
+    );
+
+    // The copy of a hard-link name is a new file; a created file is a node.
+    let hla = open_index(&s, &s.ws("hl-a.txt"), O_RDONLY);
+    assert!(is_node_index(hla), "{hla:#x}");
+    let new = open_index(&s, &s.ws("new.txt"), O_WRONLY | O_CREAT | O_TRUNC);
+    assert!(is_node_index(new), "{new:#x}");
+    assert_ne!(hla, new);
+    assert_eq!(open_index(&s, &s.ws("new.txt"), O_RDONLY), new, "stable");
+
+    // A listing now reports what the opens report.
+    let after = listed(&s, s.ws.path());
+    assert_eq!(after["tfile.txt"], host("tfile.txt"));
+    assert_eq!(after["tdir"], host("tdir"));
+    assert_eq!(after["hl-a.txt"], hla);
+    assert_eq!(after["hl-b.txt"], host("hl-a.txt"));
+    assert_eq!(after["new.txt"], new);
+    assert_eq!(listed(&s, &s.ws("tdir"))["inner.txt"], inner);
+
+    // A passthrough open is the host object itself: no identity to report
+    // over the handle's own.
+    assert_eq!(
+        open_index(&s, &s.out.path().join("outside.txt"), O_RDONLY),
+        0
+    );
+}

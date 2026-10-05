@@ -293,6 +293,11 @@ pub(crate) enum HandleType {
     Directory {
         position: usize,        // Index into directory entries
         entries: Vec<DirEntry>, // Cached directory entries
+        /// The directory of the branch the entries are listed from, for the
+        /// identities of the objects they name
+        /// ([`FsCore::readdir_all_with_identities`]); `None` for a listing
+        /// of a host directory outside the workspace.
+        listed: Option<(BranchId, PathBuf)>,
     },
 }
 
@@ -1159,12 +1164,64 @@ impl FsCore {
     /// `host_path` is the original host filesystem path (used for resolve_path which
     /// does its own interpose normalization). `vfs_path` is the VFS-relative path
     /// (used for lower_fs lookups and file name extraction).
+    ///
+    /// For an entry with no lower-layer object behind it (a file created in
+    /// the branch, an upper entry found on disk); one copied up from the
+    /// lower layer is [`Self::register_lower_copyup_node`].
     fn register_fd_copyup_node(
         &self,
         pid: &PID,
         host_path: &Path,
         vfs_path: &Path,
         attrs: &Attributes,
+    ) -> FsResult<()> {
+        self.register_fd_node(pid, host_path, vfs_path, attrs, None)
+    }
+
+    /// [`Self::register_fd_copyup_node`] for the copy of the lower-layer
+    /// object at `vfs_path`: the node keeps that object's host identity
+    /// ([`Self::pinned_host_identity`]), as a copy-up through
+    /// [`Self::copy_up_from_lower`] does — so an open in interpose mode,
+    /// which always copies up, leaves the object's identity as it was
+    /// (§ 5.8 "File identity").
+    fn register_lower_copyup_node(
+        &self,
+        pid: &PID,
+        host_path: &Path,
+        vfs_path: &Path,
+        attrs: &Attributes,
+    ) -> FsResult<()> {
+        let host_identity = self
+            .lower_fs
+            .as_deref()
+            .and_then(|lower_fs| Self::pinned_host_identity(lower_fs, vfs_path, attrs.is_dir));
+        self.register_fd_node(pid, host_path, vfs_path, attrs, host_identity)
+    }
+
+    /// The host identity a node copied up from the lower-layer object at
+    /// `path` keeps ([`Node::host_identity`]): that object's file index —
+    /// the node is the object the program has been looking at — unless it
+    /// is a file with other names, which keep showing the host object while
+    /// this name becomes a separate file (§ 5.8 "File identity"). `None`
+    /// where the lower layer reports no identity (everywhere but Windows).
+    fn pinned_host_identity(lower_fs: &dyn LowerFs, path: &Path, is_dir: bool) -> Option<u64> {
+        lower_fs
+            .identity(path)
+            .ok()
+            .flatten()
+            .filter(|id| is_dir || id.links <= 1)
+            .map(|id| id.file_index)
+    }
+
+    /// The body of [`Self::register_fd_copyup_node`] and
+    /// [`Self::register_lower_copyup_node`]: a new node keeps `host_identity`.
+    fn register_fd_node(
+        &self,
+        pid: &PID,
+        host_path: &Path,
+        vfs_path: &Path,
+        attrs: &Attributes,
+        host_identity: Option<u64>,
     ) -> FsResult<()> {
         // Ensure parent directories exist in VFS
         if let Some(host_parent) = host_path.parent() {
@@ -1178,7 +1235,7 @@ impl FsCore {
                     if let Some(lower_fs) = &self.lower_fs {
                         if let Ok(parent_attrs) = lower_fs.stat(vfs_parent) {
                             if parent_attrs.is_dir {
-                                self.register_fd_copyup_node(
+                                self.register_lower_copyup_node(
                                     pid,
                                     host_parent,
                                     vfs_parent,
@@ -1288,7 +1345,7 @@ impl FsCore {
                 flags: 0,
                 nlink: 2,
                 stable_ino,
-                host_identity: None,
+                host_identity,
                 #[cfg(unix)]
                 passthrough_fd: None,
             }
@@ -1308,7 +1365,7 @@ impl FsCore {
                 flags: 0,
                 nlink: 1,
                 stable_ino,
-                host_identity: None,
+                host_identity,
                 #[cfg(unix)]
                 passthrough_fd: None,
             }
@@ -1562,12 +1619,7 @@ impl FsCore {
         // it keeps that object's host identity — unless the object has other
         // names, which keep showing the host object while this name becomes
         // a separate file (§ 5.8 "File identity"; `Node::host_identity`).
-        let host_identity = lower_fs
-            .identity(path)
-            .ok()
-            .flatten()
-            .filter(|id| attrs.is_dir || id.links <= 1)
-            .map(|id| id.file_index);
+        let host_identity = Self::pinned_host_identity(lower_fs.as_ref(), path, attrs.is_dir);
 
         if attrs.is_dir {
             let dir_id = self.create_directory_node()?;
@@ -7460,7 +7512,7 @@ impl FsCore {
                                         // `AlreadyExists` is also success here: concurrent readers
                                         // can race to copy up the same lower file, and the loser
                                         // should open the upper file the winner materialized.
-                                        if let Err(e) = self.register_fd_copyup_node(
+                                        if let Err(e) = self.register_lower_copyup_node(
                                             &pid_struct,
                                             path,
                                             vfs_path,
@@ -7668,7 +7720,7 @@ impl FsCore {
                                                 "Parent directory does not exist".to_string()
                                             );
                                         };
-                                        if let Err(e) = self.register_fd_copyup_node(
+                                        if let Err(e) = self.register_lower_copyup_node(
                                             &pid_struct,
                                             parent_host_path,
                                             parent_vfs,
@@ -8375,10 +8427,37 @@ impl FsCore {
                 Err(_) => 0,
             }
         };
+        // Taken after the open's copy-up, which a workspace object's
+        // identity survives (`register_lower_copyup_node`).
+        let file_index = self
+            .workspace_object_identity(branch_id, &PID::new(pid), &expanded)
+            .map_or(0, ObjectIdentity::file_index);
         Ok(WindowsOpenTarget {
             path: backstore_path,
             reparse_tag,
+            file_index,
         })
+    }
+
+    /// The identity of the workspace object `path` names in `branch`
+    /// ([`Self::object_identity_in_branch`]), `path` as an interposed process
+    /// names it (a host path in the workspace; links of the branch already
+    /// followed). `None` for a path outside the workspace — a carve-out or a
+    /// read-only passthrough is the host object itself, with the host's own
+    /// identity — and for an object with no identity.
+    fn workspace_object_identity(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> Option<ObjectIdentity> {
+        if self.config.interpose.enabled
+            && self.classify_path(branch, path) != PathCategory::Workspace
+        {
+            return None;
+        }
+        let vfs_path = self.effective_vfs_path(path).ok()?;
+        self.object_identity_in_branch(branch, pid, &vfs_path).ok().flatten()
     }
 
     /// The body of [`Self::fd_open_windows_resolve_target`], on a path whose
@@ -8635,7 +8714,7 @@ impl FsCore {
                             if attrs.is_dir {
                                 ensure_parent(&upper_path)?;
                                 std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
-                                let _ = self.register_fd_copyup_node(
+                                let _ = self.register_lower_copyup_node(
                                     &pid_struct,
                                     path,
                                     vfs_rel,
@@ -8663,7 +8742,7 @@ impl FsCore {
                             // best-effort; the file is already materialized
                             // on disk either way.
                             let _ =
-                                self.register_fd_copyup_node(&pid_struct, path, vfs_rel, &attrs);
+                                self.register_lower_copyup_node(&pid_struct, path, vfs_rel, &attrs);
                             Ok(upper_path)
                         }
                         Err(_) => {
@@ -10500,6 +10579,7 @@ impl FsCore {
                         kind: HandleType::Directory {
                             position: 0,
                             entries,
+                            listed: None,
                         },
                     };
 
@@ -10565,6 +10645,10 @@ impl FsCore {
             kind: HandleType::Directory {
                 position: 0,
                 entries: entries.into_iter().map(|(entry, _)| entry).collect(),
+                listed: self
+                    .effective_vfs_path(path)
+                    .ok()
+                    .map(|dir| (self.branch_for_process(pid), dir)),
             },
         };
 
@@ -10578,7 +10662,9 @@ impl FsCore {
         let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
 
         match &mut handle.kind {
-            HandleType::Directory { position, entries } => {
+            HandleType::Directory {
+                position, entries, ..
+            } => {
                 if *position >= entries.len() {
                     Ok(None) // End of directory
                 } else {
@@ -10609,7 +10695,9 @@ impl FsCore {
         let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
 
         match &mut handle.kind {
-            HandleType::Directory { position, entries } => {
+            HandleType::Directory {
+                position, entries, ..
+            } => {
                 if *position >= entries.len() {
                     return Ok(Vec::new());
                 }
@@ -10619,6 +10707,38 @@ impl FsCore {
             }
             HandleType::File { .. } => Err(FsError::InvalidArgument),
         }
+    }
+
+    /// [`Self::readdir_all`], with the identity of the object each entry
+    /// names, as an open of it reports it ([`Self::object_identity_in_branch`];
+    /// `Local-Sandboxing-on-Windows.md` § 5.8 "File identity") — what a
+    /// Windows listing of an identity-bearing class reports as the entry's
+    /// `FileId`. Taken now, not when the directory was opened, so an entry
+    /// opened (and so copied up) since reports what an open of it reports
+    /// now. `None` for an entry with no identity, and for every entry of a
+    /// listing outside the workspace. The lower-layer entries' identities
+    /// come from one listing of the lower directory.
+    pub fn readdir_all_with_identities(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+    ) -> FsResult<Vec<(DirEntry, Option<ObjectIdentity>)>> {
+        let listed = {
+            let handles = self.handles.lock().unwrap();
+            match &handles.get(&handle_id).ok_or(FsError::InvalidArgument)?.kind {
+                HandleType::Directory { listed, .. } => listed.clone(),
+                HandleType::File { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+        let entries = self.readdir_all(pid, handle_id)?;
+        let identities = match &listed {
+            Some((branch, dir)) if !entries.is_empty() => {
+                let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+                self.child_identities_in_branch(*branch, pid, dir, &names)
+            }
+            _ => vec![None; entries.len()],
+        };
+        Ok(entries.into_iter().zip(identities).collect())
     }
 
     /// Every entry of a directory handle's listing, **without** moving its
@@ -14880,6 +15000,7 @@ impl FsCore {
             kind: HandleType::Directory {
                 position: 0,
                 entries,
+                listed: Some((branch, path.to_path_buf())),
             },
         };
 

@@ -766,6 +766,17 @@ pub struct FdOpenWindowsResponse {
     /// Appended at the END (Windows-Sandbox-Transparency M2) for the same
     /// byte-stability reason as `fd_id`.
     pub reparse_tag: u32,
+    /// The file index the opened object reports, when it is not the
+    /// HANDLE's own: for a workspace object the HANDLE is on the object's
+    /// copy in the session backstore, and the object's identity is the one
+    /// the overlay gives it (`FsCore::object_identity_in_branch` — the host
+    /// object's index for an object the branch has not made a new file of,
+    /// a branch node's otherwise; `Local-Sandboxing-on-Windows.md` § 5.8
+    /// "File identity").  The shim reports it in every reply that carries a
+    /// file identity.  `0` when the HANDLE's own identity is the object's (a
+    /// carve-out or read-only passthrough opens the host object itself).
+    /// Appended at the END for the same byte-stability reason as `fd_id`.
+    pub file_index: u64,
 }
 
 /// Wire code of a link node's kind (see [`LinkCreateRequest::kind`]): a
@@ -988,6 +999,14 @@ pub struct DirOpenResponse {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct DirReadRequest {
     pub handle: u64,
+    /// Whether each entry should carry the identity of the object it names
+    /// ([`DirEntry::file_index`]) — what a Windows listing of an
+    /// identity-bearing class (`FileIdBothDirectoryInformation` and the
+    /// like) reports as the entry's `FileId`.  Finding it costs a listing of
+    /// the lower directory, so a caller that reports no identities (POSIX
+    /// `readdir`, `FindFirstFileW`) leaves it off.  Appended at the END so
+    /// `handle` keeps its wire offset.
+    pub with_identities: bool,
 }
 
 /// DirRead response payload with directory entries
@@ -1798,6 +1817,11 @@ pub struct DirEntry {
     /// a link whose kind is unknown.  Appended at the END so the earlier
     /// fields keep their wire offsets.
     pub link_kind: u8,
+    /// The file index of the object the entry names, as an open of it
+    /// reports it ([`FdOpenWindowsResponse::file_index`]), when the request
+    /// asked for identities ([`DirReadRequest::with_identities`]); `0`
+    /// otherwise, and for an entry with no identity.  Appended at the END.
+    pub file_index: u64,
 }
 
 /// Empty struct for queries without parameters
@@ -2326,7 +2350,25 @@ impl Request {
     }
 
     pub fn dir_read(handle: u64) -> Self {
-        Self::DirRead((b"1".to_vec(), DirReadRequest { handle }))
+        Self::DirRead((
+            b"1".to_vec(),
+            DirReadRequest {
+                handle,
+                with_identities: false,
+            },
+        ))
+    }
+
+    /// [`Self::dir_read`] whose entries carry the identities of the objects
+    /// they name ([`DirReadRequest::with_identities`]).
+    pub fn dir_read_with_identities(handle: u64) -> Self {
+        Self::DirRead((
+            b"1".to_vec(),
+            DirReadRequest {
+                handle,
+                with_identities: true,
+            },
+        ))
     }
 
     pub fn dir_close(handle: u64) -> Self {
@@ -3032,6 +3074,7 @@ impl Response {
             handle,
             fd_id: 0,
             reparse_tag: 0,
+            file_index: 0,
         })
     }
 
@@ -3052,10 +3095,22 @@ impl Response {
     /// link node itself: `reparse_tag` is non-zero exactly then (see
     /// [`FdOpenWindowsResponse::reparse_tag`]).
     pub fn fd_open_windows_link(handle: u64, fd_id: u64, reparse_tag: u32) -> Self {
+        Self::fd_open_windows_object(handle, fd_id, reparse_tag, 0)
+    }
+
+    /// [`Self::fd_open_windows_link`] for an object whose identity is not
+    /// the HANDLE's own ([`FdOpenWindowsResponse::file_index`]).
+    pub fn fd_open_windows_object(
+        handle: u64,
+        fd_id: u64,
+        reparse_tag: u32,
+        file_index: u64,
+    ) -> Self {
         Self::FdOpenWindows(FdOpenWindowsResponse {
             handle,
             fd_id,
             reparse_tag,
+            file_index,
         })
     }
 
@@ -3496,6 +3551,7 @@ impl DirEntry {
             kind,
             len,
             link_kind: 0,
+            file_index: 0,
         }
     }
 

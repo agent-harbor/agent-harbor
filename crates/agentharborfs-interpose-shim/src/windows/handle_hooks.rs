@@ -402,6 +402,18 @@ stackable_hooks::hook! {
             let reply = unsafe { std::slice::from_raw_parts_mut(lpFileInformation as *mut u8, 52) };
             super::links::patch_by_handle_file_information(reply);
         }
+        // A workspace object reports its own identity, not its backstore
+        // copy's (§ 5.8 "File identity"). The `NtQueryInformationFile` this
+        // lowers to is patched too; this covers a kernelbase that answers
+        // from another class.
+        if ok != 0 && was_daemon_handle && !lpFileInformation.is_null() {
+            let file_index = super::handle_map::get().file_index(hFile);
+            if file_index != 0 {
+                let reply =
+                    unsafe { std::slice::from_raw_parts_mut(lpFileInformation as *mut u8, 52) };
+                super::file_identity::patch_by_handle_file_information(reply, file_index);
+            }
+        }
         ok
     }
 }
@@ -436,6 +448,17 @@ stackable_hooks::hook! {
                     FileInformationClass,
                     reply,
                     reparse_tag,
+                );
+            }
+            let file_index = super::handle_map::get().file_index(hFile);
+            if file_index != 0 {
+                let reply = unsafe {
+                    std::slice::from_raw_parts_mut(lpFileInformation as *mut u8, dwBufferSize as usize)
+                };
+                super::file_identity::patch_file_information_ex_reply(
+                    FileInformationClass,
+                    reply,
+                    file_index,
                 );
             }
         }

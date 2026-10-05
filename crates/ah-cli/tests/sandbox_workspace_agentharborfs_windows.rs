@@ -10508,10 +10508,11 @@ fn identity_fixture_dir(dir: &std::path::Path, host_junction: bool) {
 
 /// The `label=path` arguments of `drive_alias_probe identity` for `dir`.
 /// In the workspace the file is reached through `branch-link`, a junction the
-/// session creates in the branch, instead of through a host junction (see
+/// session creates in the branch, instead of through a host junction, and
+/// `NEW` names a file the session creates there (see
 /// [`e2e_windows_sandbox_file_identity_is_the_objects`]).
 fn identity_items(dir: &std::path::Path, workspace: bool) -> Vec<String> {
-    IDENTITY_LABELS
+    let mut items: Vec<String> = IDENTITY_LABELS
         .iter()
         .map(|(label, rel)| {
             if workspace && *label == "LINKED3" {
@@ -10520,7 +10521,27 @@ fn identity_items(dir: &std::path::Path, workspace: bool) -> Vec<String> {
                 format!("{label}={}", dir.join(rel).display())
             }
         })
-        .collect()
+        .collect();
+    if workspace {
+        items.push(format!("NEW={}", dir.join(IDENTITY_NEW_FILE).display()));
+    }
+    items
+}
+
+/// The file the session creates in the workspace fixture directory: an
+/// object of the branch with no host object behind it.
+const IDENTITY_NEW_FILE: &str = "new.txt";
+
+/// Whether `index` is in the range of the identities the overlay gives its
+/// own nodes (`ObjectIdentity::NODE_INDEX_TAG`: bit 47 set, top 16 bits
+/// zero), which no NTFS/ReFS object's index is in.
+fn is_branch_node_index(index: u64) -> bool {
+    index >> 48 == 0 && index & (1 << 47) != 0
+}
+
+/// The file index of a `<serial>:<index>` pair.
+fn pair_index(pair: &str) -> Option<u64> {
+    u64::from_str_radix(pair.split_once(':')?.1, 16).ok()
 }
 
 /// The identity classes `drive_alias_probe identity` reports per object.
@@ -10556,9 +10577,12 @@ fn identity_pair<'a>(
 /// probe reads, for each object of a fixture in the workspace, a carve-out
 /// and a read-only directory (all on the workspace's drive) and, when the
 /// machine has one, a carve-out on a second drive: the parent listing's
-/// `FileId`, `GetFileInformationByHandle`, `FileIdInfo` and
-/// `FileInternalInformation`; then it writes three workspace files and
-/// reads them all again. Required:
+/// `FileId` (`FileIdBothDirectoryInfo`, taken before the object is opened)
+/// and 128-bit `FileId` (`FileIdExtdDirectoryInfo`),
+/// `GetFileInformationByHandle`, `FileIdInfo` and `FileInternalInformation`;
+/// then it writes three workspace files and reads them all again. The
+/// workspace fixture also has a file the session creates before the first
+/// read. Required:
 ///
 ///  * a passthrough object (carve-out, read-only directory — served by the
 ///    WinFsp adapter on both transports) reports exactly the host's identity
@@ -10573,10 +10597,20 @@ fn identity_pair<'a>(
 ///    reached directly, `FileInternalInformation` names the index
 ///    `GetFileInformationByHandle` does, an identity survives a write, both
 ///    serial numbers are the host volume's, and no identity is a passthrough
-///    object's. The workspace's listing `FileId`s are printed but not
-///    required
-///    (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`),
-///    and its fixture has no host junction
+///    object's;
+///  * in the workspace, each object reports the identity the overlay gives
+///    it (§ 5.8 "File identity"), in every class alike: an unmodified file or
+///    directory, and one written (copied up), the host object's index; a
+///    file created in the branch, and a name of a host hard link once an open
+///    has copied it (the copy is a new file), an index in the range of the
+///    branch's own nodes; the 128-bit forms are that index zero-extended.
+///    The listing `FileId` is the index the open then reports — except for
+///    the first read of a hard-link name, whose listing, taken before the
+///    open copies it, names the host object both names still share. Until
+///    this test's commit every workspace listing `FileId` was 0 and every
+///    handle reported its backstore copy's index
+///    (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`,
+///    closed by that commit). The workspace fixture has no host junction
 ///    (`issues/2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch.md`).
 #[test]
 fn e2e_windows_sandbox_file_identity_is_the_objects() {
@@ -10632,13 +10666,13 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
         let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
         // The session first makes `branch-link`, a junction in the branch, to the
-        // workspace's `sub`. Phase A reads every identity; the writes then
-        // copy three workspace files up (one of them a hard-link name); phase
-        // B reads them all again.
+        // workspace's `sub`, and creates `new.txt`. Phase A reads every
+        // identity; the writes then copy three workspace files up (one of
+        // them a hard-link name); phase B reads them all again.
         // MSYS2 rewrites an argument starting with `/`, hence the exclusion.
         let script = format!(
             "P={probe}; MSYS2_ARG_CONV_EXCL='*' {cmd} /c mklink /J {branch_link} {sub} >/dev/null; \
-             echo \"BRANCH_LINK_RC=$?\"; \
+             echo \"BRANCH_LINK_RC=$?\"; \"$P\" write W_NEW {ws_new} NEW; \
              {a}\"$P\" write W_ONE {ws_one} CHANGED; \"$P\" write W_HLA {ws_hla} CHANGED; \
              \"$P\" write W_SUB3 {ws_sub3} CHANGED; \
              {b}echo IDENTITY_PROBE_DONE",
@@ -10648,6 +10682,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
             sub = q(&ws_dir.join("sub")),
             a = identity_calls("A"),
             b = identity_calls("B"),
+            ws_new = q(&ws_dir.join(IDENTITY_NEW_FILE)),
             ws_one = q(&ws_dir.join("one.txt")),
             ws_hla = q(&ws_dir.join("hl-a.txt")),
             ws_sub3 = q(&ws_dir.join("sub").join("three.txt")),
@@ -10683,7 +10718,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
                 sandboxed.get("BRANCH_LINK_RC")
             ));
         }
-        for write in ["W_ONE", "W_HLA", "W_SUB3"] {
+        for write in ["W_NEW", "W_ONE", "W_HLA", "W_SUB3"] {
             if sandboxed.get(write).map(String::as_str) != Some("OK") {
                 violations.push(format!("({label}) {write}={:?}", sandboxed.get(write)));
             }
@@ -10715,14 +10750,8 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
                             .unwrap_or("<missing>");
                         lines.push(format!("  {name}: host={want} sandbox={got}"));
                         if !passthrough {
-                            // A workspace listing is the interpose shim's,
-                            // synthesized from the daemon's entries, on both
-                            // transports
-                            // (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`);
-                            // only printed here.
-                            if class != "LISTED" && !got.starts_with("OK:") {
-                                violations.push(format!("({label}) {name} failed: {got}"));
-                            }
+                            // What each class must report in the workspace is
+                            // checked below, per object.
                             continue;
                         }
                         // `FileIdInfo` on an object the WinFsp volume serves
@@ -10756,46 +10785,119 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
                 .to_string()
         };
         let (host_ws_serial, host_ws_serial_128) = (host_serial("INFO"), host_serial("ID128"));
+        // The host object's index of a workspace fixture object (`LINKED3`
+        // is `SUB3` reached through the branch's junction).
+        let host_index = |obj: &str| {
+            let obj = if obj == "LINKED3" { "SUB3" } else { obj };
+            host.get(&format!("HOST_WS_{obj}_INFO"))
+                .and_then(|v| v.strip_prefix("OK:"))
+                .and_then(pair_index)
+        };
+        let ws_objects: Vec<&str> =
+            IDENTITY_LABELS.iter().map(|(obj, _)| *obj).chain(["NEW"]).collect();
         for phase in ["A", "B"] {
-            for (obj, _) in IDENTITY_LABELS {
+            for obj in &ws_objects {
+                let obj = *obj;
+                let key = format!("WS_{phase}_{obj}");
+                for class in ["LISTED", "LISTED128", "INFO", "ID128", "INTERNAL"] {
+                    let name = format!("{key}_{class}");
+                    let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+                    if obj == "NEW" || class == "LISTED128" {
+                        lines.push(format!("  {name}: sandbox={got}"));
+                    }
+                    if !got.starts_with("OK:") {
+                        violations.push(format!("({label}) {name} failed: {got}"));
+                    }
+                }
                 let Some(pair) = ws(phase, obj) else {
                     continue;
                 };
                 let (serial, index) = pair.split_once(':').unwrap_or((pair, ""));
                 if serial != host_ws_serial {
                     violations.push(format!(
-                        "({label}) WS_{phase}_{obj}: volume serial {serial}, the host's is {host_ws_serial}"
+                        "({label}) {key}: volume serial {serial}, the host's is {host_ws_serial}"
                     ));
                 }
                 if passthrough_pairs.contains(pair) {
                     violations.push(format!(
-                        "({label}) WS_{phase}_{obj}: identity {pair} is also a passthrough object's"
+                        "({label}) {key}: identity {pair} is also a passthrough object's"
                     ));
                 }
-                let name = format!("WS_{phase}_{obj}_INTERNAL");
-                if let Some(got) = sandboxed.get(&name).and_then(|v| v.strip_prefix("OK:")) {
+                let class_value = |class: &str| {
+                    sandboxed.get(&format!("{key}_{class}")).and_then(|v| v.strip_prefix("OK:"))
+                };
+                if let Some(got) = class_value("INTERNAL") {
                     if got != index {
                         violations.push(format!(
-                            "({label}) {name}={got} differs from the handle's file index {index}"
+                            "({label}) {key}_INTERNAL={got} differs from the handle's file index {index}"
                         ));
                     }
                 }
-                let name = format!("WS_{phase}_{obj}_ID128");
-                if let Some(got) = sandboxed.get(&name).and_then(|v| v.strip_prefix("OK:")) {
-                    if got.split(':').next() != Some(host_ws_serial_128.as_str()) {
+                // The 128-bit forms are the index zero-extended (§ 5.8 "File
+                // identity"), with the host volume's serial.
+                let id128 = format!("{:016x}{index}", 0);
+                if let Some(got) = class_value("ID128") {
+                    let (serial_128, id) = got.split_once(':').unwrap_or((got, ""));
+                    if serial_128 != host_ws_serial_128 {
                         violations.push(format!(
-                            "({label}) {name}={got}: the host volume's serial is {host_ws_serial_128}"
+                            "({label}) {key}_ID128={got}: the host volume's serial is {host_ws_serial_128}"
                         ));
+                    }
+                    if id != id128 {
+                        violations.push(format!(
+                            "({label}) {key}_ID128={got}: the 128-bit form of the file index {index} is {id128}"
+                        ));
+                    }
+                }
+                // The listing reports what the open then reports, in both
+                // widths — except on the first read of a hard-link name,
+                // whose listing (taken before the open) names the host object
+                // the two names share; the open then copies the name into a
+                // new file.
+                let first_read_of_a_hard_link = phase == "A" && obj.starts_with("HL");
+                let listed_want = if first_read_of_a_hard_link {
+                    host_index("HLA").map(|i| format!("{i:016x}"))
+                } else {
+                    Some(index.to_string())
+                };
+                let listed_want_128 = listed_want.as_ref().map(|i| format!("{:016x}{i}", 0));
+                for (class, want) in [("LISTED", &listed_want), ("LISTED128", &listed_want_128)] {
+                    if let Some(got) = class_value(class) {
+                        if Some(got) != want.as_deref() {
+                            violations.push(format!(
+                                "({label}) {key}_{class}={got}: want {want:?} (the open reports {index})"
+                            ));
+                        }
+                    }
+                }
+                // Whose identity it is.
+                match (obj, pair_index(pair)) {
+                    // Created in the branch, or a hard-link name its open
+                    // copied into a new file: one of the branch's own nodes.
+                    ("NEW" | "HLA" | "HLB", Some(i)) => {
+                        if !is_branch_node_index(i) {
+                            violations.push(format!(
+                                "({label}) {key}: index {index} is not a branch node's (bit 47 set, top 16 bits zero)"
+                            ));
+                        }
+                    }
+                    // Unmodified, or written (copied up): the host object's.
+                    (_, Some(i)) => {
+                        if Some(i) != host_index(obj) {
+                            violations.push(format!(
+                                "({label}) {key}: index {index}, the host object's is {:?}",
+                                host_index(obj).map(|h| format!("{h:016x}"))
+                            ));
+                        }
+                    }
+                    (_, None) => {
+                        violations.push(format!("({label}) {key}: no file index in {pair}"));
                     }
                 }
             }
             // Distinct objects, distinct identities; the junction in the
             // branch reaches the same object as the direct path.
-            let distinct: &[&str] = if phase == "A" {
-                &["ONE", "TWO", "SUB3", "SUB"]
-            } else {
-                &["ONE", "TWO", "HLA", "HLB", "SUB3", "SUB"]
-            };
+            let distinct: &[&str] = &["ONE", "TWO", "HLA", "HLB", "SUB3", "SUB", "NEW"];
             for (i, a) in distinct.iter().enumerate() {
                 for b in &distinct[i + 1..] {
                     if let (Some(x), Some(y)) = (ws(phase, a), ws(phase, b)) {
@@ -10817,7 +10919,7 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
         }
         // An identity is the object's for its life: writing (copying up) a
         // file does not change it.
-        for (obj, _) in IDENTITY_LABELS {
+        for obj in &ws_objects {
             if obj.starts_with("HL") {
                 continue;
             }

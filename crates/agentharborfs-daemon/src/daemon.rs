@@ -1526,10 +1526,16 @@ impl AgentHarborFsDaemon {
     /// famously unhelpful `A device attached to the system is not
     /// functioning.` — the only symptom the Nim bootstrap bench ever
     /// showed for a stale directory-stream id.
+    /// Every remaining entry of the directory stream `handle`. With
+    /// `with_identities`, each entry carries the file index of the object it
+    /// names as an open of it reports it (`DirEntry::file_index`;
+    /// `FsCore::readdir_all_with_identities`) — the `FileId` a Windows listing
+    /// reports (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity").
     pub fn handle_dir_read(
         &mut self,
         handle: u64,
         client_pid: u32,
+        with_identities: bool,
     ) -> Result<Vec<DirEntry>, (String, u32)> {
         debug!(
             component = COMPONENT,
@@ -1555,7 +1561,16 @@ impl AgentHarborFsDaemon {
         //
         // Use `readdir_all` so a single dir_read RPC returns the full
         // remaining entry list at once.
-        match self.core.lock().unwrap().readdir_all(&pid, handle_id) {
+        let listing = {
+            let core = self.core.lock().unwrap();
+            if with_identities {
+                core.readdir_all_with_identities(&pid, handle_id)
+            } else {
+                core.readdir_all(&pid, handle_id)
+                    .map(|entries| entries.into_iter().map(|entry| (entry, None)).collect())
+            }
+        };
+        match listing {
             Ok(entries) => {
                 debug!(
                     component = COMPONENT,
@@ -1564,7 +1579,7 @@ impl AgentHarborFsDaemon {
                 );
                 let proto_entries: Vec<DirEntry> = entries
                     .into_iter()
-                    .map(|entry| DirEntry {
+                    .map(|(entry, identity)| DirEntry {
                         name: entry.name.into_bytes(),
                         kind: if entry.is_dir {
                             1 // directory
@@ -1578,6 +1593,8 @@ impl AgentHarborFsDaemon {
                         // reports it as NTFS does (Windows-Sandbox-
                         // Transparency M3).
                         link_kind: entry.link_kind.map_or(0, |kind| kind.wire_code()),
+                        file_index: identity
+                            .map_or(0, agentharborfs_core::ObjectIdentity::file_index),
                     })
                     .collect();
                 Ok(proto_entries)
@@ -3654,7 +3671,11 @@ pub fn handle_client_connection_with_options(
                                     "AgentHarborFsDaemon: dir_read(handle={})", handle
                                 );
                                 let mut daemon = daemon.lock().unwrap();
-                                match daemon.handle_dir_read(handle, client_pid) {
+                                match daemon.handle_dir_read(
+                                    handle,
+                                    client_pid,
+                                    dir_read_req.with_identities,
+                                ) {
                                     Ok(entries) => {
                                         debug!(
                                             component = COMPONENT,
@@ -5811,8 +5832,8 @@ pub(crate) fn windows_fd_open(
         let core_guard = daemon_guard.core.lock().unwrap();
         core_guard.fd_open_windows_resolve_target(caller_pid, &host_path, flags)
     };
-    let (backstore_path, reparse_tag) = match open_target {
-        Ok(target) => (target.path, target.reparse_tag),
+    let (backstore_path, reparse_tag, file_index) = match open_target {
+        Ok(target) => (target.path, target.reparse_tag, target.file_index),
         Err(e) => {
             use agentharborfs_core::error::FsError;
             // Translate the structured FsError into the same POSIX errno the
@@ -6056,8 +6077,15 @@ pub(crate) fn windows_fd_open(
 
     // 7. Return the raw HANDLE value as a u64 — the shim casts it back to
     //    HANDLE in its own process — along with the directory-stream
-    //    fd_id (zero for non-directory opens).
-    Response::fd_open_windows_link(duplicated_handle as usize as u64, fd_id, reparse_tag)
+    //    fd_id (zero for non-directory opens) and the identity the object
+    //    reports, which the backstore copy the HANDLE is on does not
+    //    (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity").
+    Response::fd_open_windows_object(
+        duplicated_handle as usize as u64,
+        fd_id,
+        reparse_tag,
+        file_index,
+    )
 }
 
 // ─── Error-translation tests ────────────────────────────────────────────────

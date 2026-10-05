@@ -42,17 +42,18 @@ const PID: u32 = 4242;
 /// `tdir\inner.txt` = `INNER` and `tfile.txt` = `TFILE`), a HostFs backstore
 /// `bs`, an out-of-workspace read-only passthrough directory `out` (with
 /// `outside.txt`), and a blacklisted directory `secret` (with `key`).
-struct Session {
-    ws: tempfile::TempDir,
+/// Also the session of the interpose tests in `windows_identity`.
+pub(super) struct Session {
+    pub(super) ws: tempfile::TempDir,
     bs: tempfile::TempDir,
-    out: tempfile::TempDir,
+    pub(super) out: tempfile::TempDir,
     secret: tempfile::TempDir,
-    core: FsCore,
-    pid: PID,
+    pub(super) core: FsCore,
+    pub(super) pid: PID,
 }
 
 impl Session {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::new_in(None)
     }
 
@@ -116,7 +117,7 @@ impl Session {
         }
     }
 
-    fn ws(&self, rel: &str) -> PathBuf {
+    pub(super) fn ws(&self, rel: &str) -> PathBuf {
         self.ws.path().join(rel)
     }
 
@@ -124,7 +125,7 @@ impl Session {
         self.bs.path().join(rel)
     }
 
-    fn open(&self, path: &Path, flags: u32) -> Result<WindowsOpenTarget, FsError> {
+    pub(super) fn open(&self, path: &Path, flags: u32) -> Result<WindowsOpenTarget, FsError> {
         self.core.fd_open_windows_resolve_target(PID, path, flags)
     }
 

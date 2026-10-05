@@ -71,7 +71,9 @@
 //!   for the object each path names (`Local-Sandboxing-on-Windows.md` § 5.8
 //!   "File identity"): `<key>_<label>_LISTED` (the `FileId` of the parent
 //!   directory's `FileIdBothDirectoryInfo` listing, read before the object
-//!   is opened), and on one handle `_INFO` (`GetFileInformationByHandle`:
+//!   is opened), `_LISTED128` (the 128-bit `FileId` of its
+//!   `FileIdExtdDirectoryInfo` listing), and on one handle `_INFO`
+//!   (`GetFileInformationByHandle`:
 //!   `<volume serial>:<file index>`), `_ID128` (`FileIdInfo`:
 //!   `<volume serial>:<128-bit id>`) and `_INTERNAL`
 //!   (`FileInternalInformation`).
@@ -1729,6 +1731,10 @@ mod win {
     /// form.
     const FILE_ID_BOTH_DIRECTORY_INFO_CLASS: u32 = 0x0a;
     const FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS: u32 = 0x0b;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdExtdDirectoryInfo` and its restart
+    /// form: the listing with each entry's 128-bit `FILE_ID_128`.
+    const FILE_ID_EXTD_DIRECTORY_INFO_CLASS: u32 = 0x13;
+    const FILE_ID_EXTD_DIRECTORY_RESTART_INFO_CLASS: u32 = 0x14;
     /// `FILE_INFORMATION_CLASS::FileInternalInformation`.
     const FILE_INTERNAL_INFORMATION_CLASS: u32 = 6;
     const FILE_READ_ATTRIBUTES_: u32 = 0x80;
@@ -1805,6 +1811,48 @@ mod win {
     /// reports for `path`'s last component (MSYS2/Cygwin's `readdir` takes
     /// `d_ino` from it), matched case-insensitively.
     fn identity_listed(path: &str) -> Result<String, u32> {
+        // FILE_ID_BOTH_DIR_INFO: FileNameLength @60, FileId @96 (8 bytes),
+        // FileName @104.
+        let id = listed_file_id(
+            path,
+            (
+                FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS,
+                FILE_ID_BOTH_DIRECTORY_INFO_CLASS,
+            ),
+            96,
+            104,
+        )?;
+        Ok(format!("{:016x}", u64_at(&id, 0)))
+    }
+
+    /// The 128-bit `FileId` the parent directory's `FileIdExtdDirectoryInfo`
+    /// listing reports for `path`'s last component, printed as `FileIdInfo`
+    /// prints it (high half first).
+    fn identity_listed_128(path: &str) -> Result<String, u32> {
+        // FILE_ID_EXTD_DIR_INFO: FileNameLength @60, FileId @72 (16 bytes),
+        // FileName @88.
+        let id = listed_file_id(
+            path,
+            (
+                FILE_ID_EXTD_DIRECTORY_RESTART_INFO_CLASS,
+                FILE_ID_EXTD_DIRECTORY_INFO_CLASS,
+            ),
+            72,
+            88,
+        )?;
+        Ok(format!("{:016x}{:016x}", u64_at(&id, 8), u64_at(&id, 0)))
+    }
+
+    /// The 16 bytes at `id_at` of the entry for `path`'s last component in
+    /// its parent's listing of the class pair `(restart, next)`, whose
+    /// entries have `NextEntryOffset` @0, `FileNameLength` @60 and the name
+    /// at `name_at`; the bytes after an 8-byte id are the next field's.
+    fn listed_file_id(
+        path: &str,
+        (restart, next): (u32, u32),
+        id_at: usize,
+        name_at: usize,
+    ) -> Result<[u8; 16], u32> {
         let (dir, name) = path.rsplit_once('\\').ok_or(87u32)?;
         let dir = if dir.ends_with(':') {
             format!(r"{dir}\")
@@ -1818,7 +1866,7 @@ mod win {
             FILE_FLAG_BACKUP_SEMANTICS_,
             |h| {
                 let mut buf = vec![0u64; 8192];
-                let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+                let mut class = restart;
                 loop {
                     // SAFETY: `buf` is writable for its byte length.
                     let ok = unsafe {
@@ -1832,25 +1880,27 @@ mod win {
                     if ok == 0 {
                         return Err(last_error());
                     }
-                    class = FILE_ID_BOTH_DIRECTORY_INFO_CLASS;
+                    class = next;
                     // SAFETY: plain bytes of the `u64` storage.
                     let bytes = unsafe {
                         std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8)
                     };
-                    // FILE_ID_BOTH_DIR_INFO: NextEntryOffset @0, FileNameLength
-                    // @60, FileId @96, FileName @104.
                     let mut at = 0usize;
                     loop {
-                        let next = u32_at(bytes, at) as usize;
+                        let next_entry = u32_at(bytes, at) as usize;
                         let name_len = u32_at(bytes, at + 60) as usize;
-                        let entry = utf16_at(bytes, at + 104, name_len);
+                        let entry = utf16_at(bytes, at + name_at, name_len);
                         if entry.eq_ignore_ascii_case(name) {
-                            return Ok(format!("{:016x}", u64_at(bytes, at + 96)));
+                            let mut id = [0u8; 16];
+                            id.copy_from_slice(
+                                bytes.get(at + id_at..at + id_at + 16).ok_or(87u32)?,
+                            );
+                            return Ok(id);
                         }
-                        if next == 0 {
+                        if next_entry == 0 {
                             break;
                         }
-                        at += next;
+                        at += next_entry;
                     }
                 }
             },
@@ -1869,6 +1919,7 @@ mod win {
             };
             let k = format!("{key}_{label}");
             print_result(&format!("{k}_LISTED"), identity_listed(path));
+            print_result(&format!("{k}_LISTED128"), identity_listed_128(path));
             match open_with(
                 path,
                 FILE_READ_ATTRIBUTES_,
