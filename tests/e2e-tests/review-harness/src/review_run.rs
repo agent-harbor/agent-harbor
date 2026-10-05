@@ -842,9 +842,16 @@ pub fn run_scripted_review(options: &ScriptedReviewOptions<'_>) -> Result<Script
     if options.fail_the_archive {
         let archive = run_dir.join("reports");
         fs::create_dir_all(&archive).context("create the archive directory")?;
-        let mut permissions = fs::metadata(&archive)?.permissions();
+        let permissions = fs::metadata(&archive)?.permissions();
+        // Only unix has a mode to clear the write bits from, so only there
+        // is the binding mutated; elsewhere the permissions are re-applied
+        // unchanged.
         #[cfg(unix)]
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+        let permissions = {
+            let mut permissions = permissions;
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o555);
+            permissions
+        };
         fs::set_permissions(&archive, permissions).context("seal the archive directory")?;
     }
     let ledger = caller_home.path().join("daemon.sqlite");
