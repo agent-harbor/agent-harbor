@@ -185,6 +185,9 @@ pub enum Op {
     GetFileInfoWatched,
     ReadWatched,
     WriteWatched,
+    /// WinFsp's `Overwrite`: an open that replaces an existing file
+    /// (`FILE_SUPERSEDE`, `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`).
+    Overwrite,
 }
 
 /// Field name emitted for each [`Op`], in `Op` declaration order.
@@ -228,15 +231,16 @@ const OP_NAMES: &[&str] = &[
     "get_file_info_watched",
     "read_watched",
     "write_watched",
+    "overwrite",
 ];
 
 const OP_COUNT: usize = OP_NAMES.len();
 
-// `Op::WriteWatched` is the last declared variant; if a variant is added
+// `Op::Overwrite` is the last declared variant; if a variant is added
 // without extending `OP_NAMES` (or vice versa) this fails to compile
 // rather than silently mislabelling every counter after the insertion
 // point.
-const _: () = assert!(Op::WriteWatched as usize + 1 == OP_COUNT);
+const _: () = assert!(Op::Overwrite as usize + 1 == OP_COUNT);
 
 /// Set once at startup from [`COUNTERS_PATH_ENV`].  Read (relaxed) on
 /// every callback; see the "Cost when disabled" section above.

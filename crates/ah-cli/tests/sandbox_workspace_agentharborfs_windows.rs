@@ -4987,6 +4987,7 @@ fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() 
         "control",
         "get_security",
         "set_security",
+        "overwrite",
     ];
     fn total_ops(s: &OpCounterSnapshot) -> u64 {
         TOP_LEVEL_OPS.iter().map(|k| s.get(k)).sum()
@@ -11057,6 +11058,417 @@ fn e2e_windows_sandbox_roots_on_two_drives_run_like_one() {
         contexts.push(format!("[{label}] capture: {}", capture.display()));
     }
 
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// One file [`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`]
+/// replaces: its probe label and name, the attributes it starts with (beyond
+/// `FILE_ATTRIBUTE_ARCHIVE`, which a written file has), how it is replaced
+/// (a `drive_alias_probe replace` disposition) and the attributes the
+/// replacing open names.
+struct ReplaceCase {
+    label: &'static str,
+    name: &'static str,
+    initial: u32,
+    how: &'static str,
+    requested: u32,
+}
+
+const ATTR_HIDDEN: u32 = 0x2;
+const ATTR_ARCHIVE: u32 = 0x20;
+const ATTR_NORMAL: u32 = 0x80;
+const ATTR_TEMPORARY: u32 = 0x100;
+const ATTR_NOT_CONTENT_INDEXED: u32 = 0x2000;
+
+/// Every overwriting disposition, the replace-or-merge attribute rule
+/// (`FILE_SUPERSEDE` replaces, `FILE_OVERWRITE{,_IF}` merge) and the refusal
+/// to replace a hidden file with an open that does not name it hidden.
+const REPLACE_CASES: [ReplaceCase; 7] = [
+    ReplaceCase {
+        label: "CA",
+        name: "ca.txt",
+        initial: 0,
+        how: "CREATE_ALWAYS",
+        requested: ATTR_NORMAL,
+    },
+    ReplaceCase {
+        label: "TE",
+        name: "te.txt",
+        initial: 0,
+        how: "TRUNCATE_EXISTING",
+        requested: ATTR_NORMAL,
+    },
+    ReplaceCase {
+        label: "SS",
+        name: "ss.txt",
+        initial: 0,
+        how: "SUPERSEDE",
+        requested: ATTR_NORMAL,
+    },
+    ReplaceCase {
+        label: "MERGE",
+        name: "merge.txt",
+        initial: ATTR_NOT_CONTENT_INDEXED,
+        how: "CREATE_ALWAYS",
+        requested: ATTR_TEMPORARY,
+    },
+    ReplaceCase {
+        label: "REPLACE",
+        name: "replace.txt",
+        initial: ATTR_NOT_CONTENT_INDEXED,
+        how: "SUPERSEDE",
+        requested: ATTR_TEMPORARY,
+    },
+    ReplaceCase {
+        label: "HIDDEN",
+        name: "hidden.txt",
+        initial: ATTR_HIDDEN,
+        how: "CREATE_ALWAYS",
+        requested: ATTR_NORMAL,
+    },
+    ReplaceCase {
+        label: "HIDDEN_NAMED",
+        name: "hidden-named.txt",
+        initial: ATTR_HIDDEN,
+        how: "CREATE_ALWAYS",
+        requested: ATTR_HIDDEN,
+    },
+];
+
+/// What every replaced file holds before the replacement: longer than what
+/// replaces it, so a replacement that does not truncate shows.
+const REPLACE_OLD: &str = "OLD-CONTENT-LONGER-THAN-ITS-REPLACEMENT";
+
+/// `GetFileAttributesW`, or `None` when it fails.
+fn host_attributes(path: &std::path::Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    (attrs != INVALID_FILE_ATTRIBUTES).then_some(attrs)
+}
+
+/// Populate `dir` with every [`REPLACE_CASES`] file and `cmd.txt`, each
+/// holding [`REPLACE_OLD`] with its initial attributes.
+fn replace_fixture_dir(dir: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+    std::fs::create_dir_all(dir).expect("replace fixture dir");
+    std::fs::write(dir.join("cmd.txt"), REPLACE_OLD).expect("seed cmd.txt");
+    for case in &REPLACE_CASES {
+        let path = dir.join(case.name);
+        std::fs::write(&path, REPLACE_OLD).expect("seed");
+        if case.initial != 0 {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
+            let ok = unsafe { SetFileAttributesW(wide.as_ptr(), case.initial | ATTR_ARCHIVE) };
+            assert_ne!(ok, 0, "SetFileAttributesW {}", path.display());
+        }
+    }
+}
+
+/// The part of a workspace replacement's probe answer
+/// [`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`] compares
+/// with the host's, or `None` when none is. A workspace object is a
+/// forwarded handle on the backstore copy, opened by the interpose shim — the
+/// WinFsp adapter never sees it — and two of its answers differ from the
+/// host's for reasons of their own:
+///
+///  * the open's detail: `CREATE_ALWAYS` does not report
+///    `ERROR_ALREADY_EXISTS` and `FILE_SUPERSEDE` reports `FILE_OPENED`, so
+///    only success or failure is compared
+///    (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`);
+///  * a workspace file has no hidden attribute to protect it (every one
+///    reports `FILE_ATTRIBUTE_NORMAL`), so the hidden file replaced without
+///    naming it hidden is not compared
+///    (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+fn workspace_replace_compared<'a>(
+    case: &ReplaceCase,
+    suffix: &str,
+    answer: &'a str,
+) -> Option<&'a str> {
+    if case.initial & ATTR_HIDDEN != 0 && case.requested & ATTR_HIDDEN == 0 {
+        return None;
+    }
+    if suffix.is_empty() {
+        return answer.split(':').next();
+    }
+    Some(answer)
+}
+
+/// `cmd.exe /c "echo CMD> <file>"` on the host: the redirection replaces the
+/// existing file with `CREATE_ALWAYS`.
+fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Option<i32> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(cmd_exe);
+    cmd.raw_arg(format!("/c \"echo CMD> {}\"", file.display()));
+    bounded_command::output_bounded(cmd).status_code
+}
+
+/// **Replacing an existing file in the sandbox behaves as it does on the
+/// host** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.2).
+///
+/// An open of an existing file with an overwriting disposition —
+/// `CreateFileW`'s `CREATE_ALWAYS` (which `cmd`'s `>` uses) and
+/// `TRUNCATE_EXISTING`, `NtCreateFile`'s `FILE_SUPERSEDE` — is served by the
+/// WinFsp adapter as `Open` followed by `Overwrite`. The adapter implemented
+/// no `Overwrite`, so every such open of a file it served failed
+/// `ERROR_INVALID_FUNCTION` ("Incorrect function.")
+/// (`issues/2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function.md`,
+/// closed by this test's commit).
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
+/// probe replaces each [`REPLACE_CASES`] file, and runs `cmd /c "echo CMD>
+/// cmd.txt"`, in a workspace directory, a `--mount-rw` carve-out and a
+/// read-only directory; the host does the same to an identical directory.
+/// Required:
+///
+///  * workspace and carve-out: each replacement reports what the host's
+///    reports — the open's result (`ERROR_ALREADY_EXISTS` for
+///    `CREATE_ALWAYS`, `FILE_SUPERSEDED`, the refusal of a hidden file
+///    replaced without naming it hidden), the content left and that the file
+///    is still the one it was; `cmd`'s redirection succeeds and leaves what
+///    it leaves on the host. A workspace object is the shim's, not the
+///    adapter's, and two of its answers are compared only in part
+///    ([`workspace_replace_compared`]);
+///  * the carve-out's host files end as the host's own replaced files do,
+///    attributes included (replace or merge);
+///  * read-only directory: every replacement is denied (`ERROR_ACCESS_DENIED`,
+///    `STATUS_ACCESS_DENIED` for `NtCreateFile`), and the host files are
+///    untouched, as are the workspace's.
+///
+/// The attributes the sandbox reports for a replaced file are printed, not
+/// compared: a passthrough object reports its class's attributes rather than
+/// the host's, and a workspace object `FILE_ATTRIBUTE_NORMAL`
+/// (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+///
+/// Measured before the fix (9f1dbaff9, both transports): in the
+/// carve-out `CREATE_ALWAYS` and `cmd`'s `>` failed `ERROR_INVALID_FUNCTION`
+/// and `FILE_SUPERSEDE` `STATUS_INVALID_DEVICE_REQUEST`, leaving every file
+/// unchanged; `TRUNCATE_EXISTING` worked; the read-only directory denied
+/// every replacement and the workspace replaced its files.
+#[test]
+fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
+    const TEST: &str = "replacing_a_file_behaves_as_on_the_host";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+
+    // The host's answers, from an identical directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("rp");
+    replace_fixture_dir(&host_dir);
+    let mut host = std::collections::BTreeMap::new();
+    for case in &REPLACE_CASES {
+        let path = host_dir.join(case.name);
+        let key = format!("HOST_{}", case.label);
+        let requested = format!("{:x}", case.requested);
+        let args: [&std::ffi::OsStr; 6] = [
+            "replace".as_ref(),
+            key.as_ref(),
+            path.as_os_str(),
+            case.how.as_ref(),
+            requested.as_ref(),
+            "NEW".as_ref(),
+        ];
+        host.extend(host_probe_report(&args));
+        host.insert(
+            format!("HOST_{}_FINAL_ATTRS", case.label),
+            format!("{:?}", host_attributes(&path)),
+        );
+    }
+    let host_cmd_rc = host_cmd_echo_into(&cmd_exe, &host_dir.join("cmd.txt"));
+    let host_cmd_data = std::fs::read_to_string(host_dir.join("cmd.txt")).unwrap_or_default();
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let carveout = tempfile::tempdir().expect("carve-out");
+        let readonly = tempfile::tempdir().expect("read-only dir");
+        // (key, directory, does the class replace as the host does?)
+        let dirs: [(&str, PathBuf, bool); 3] = [
+            ("WS", workspace.path().join("rp"), true),
+            ("CARVE", carveout.path().join("rp"), true),
+            ("RO", readonly.path().join("rp"), false),
+        ];
+        for (_, dir, _) in &dirs {
+            replace_fixture_dir(dir);
+        }
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let mut script = format!(
+            "P={probe}; C={cmd}; ",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            cmd = bash_single_quote(&path_for_bash(&cmd_exe)),
+        );
+        for (key, dir, _) in &dirs {
+            for case in &REPLACE_CASES {
+                script.push_str(&format!(
+                    "\"$P\" replace {key}_{label} {path} {how} {requested:x} NEW; ",
+                    label = case.label,
+                    path = q(&dir.join(case.name)),
+                    how = case.how,
+                    requested = case.requested,
+                ));
+            }
+            // MSYS2 rewrites an argument starting with `/`, hence the
+            // exclusion; `cmd` strips the quotes MSYS2 puts around the
+            // command.
+            script.push_str(&format!(
+                "MSYS2_ARG_CONV_EXCL='*' \"$C\" /c {echo}; echo \"{key}_CMD_RC=$?\"; \
+                 \"$P\" read {key}_CMD_DATA {path}; ",
+                echo = bash_single_quote(&format!("echo CMD> {}", dir.join("cmd.txt").display())),
+                path = q(&dir.join("cmd.txt")),
+            ));
+        }
+        script.push_str("echo REPLACE_PROBE_DONE");
+
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("REPLACE_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let got = |name: &str| sandboxed.get(name).map(String::as_str).unwrap_or("<missing>");
+        let mut lines = Vec::new();
+        for (key, dir, as_on_host) in &dirs {
+            for case in &REPLACE_CASES {
+                for suffix in ["", "_WRITE", "_DATA", "_SAME", "_ATTRS"] {
+                    let name = format!("{key}_{}{suffix}", case.label);
+                    let want = host
+                        .get(&format!("HOST_{}{suffix}", case.label))
+                        .map(String::as_str)
+                        .unwrap_or("<missing>");
+                    lines.push(format!("  {name}: host={want} sandbox={}", got(&name)));
+                    if suffix == "_ATTRS" {
+                        continue;
+                    }
+                    if *as_on_host {
+                        let (sandbox_part, host_part) = if *key == "WS" {
+                            match (
+                                workspace_replace_compared(case, suffix, got(&name)),
+                                workspace_replace_compared(case, suffix, want),
+                            ) {
+                                (Some(s), Some(h)) => (s, h),
+                                _ => continue,
+                            }
+                        } else {
+                            (got(&name), want)
+                        };
+                        if sandbox_part != host_part {
+                            violations.push(format!(
+                                "({label}) {name}: the sandbox reports `{}`, the host `{want}`",
+                                got(&name)
+                            ));
+                        }
+                        continue;
+                    }
+                    // Read-only: denied, and nothing changed.
+                    let ok = match suffix {
+                        "" => matches!(got(&name), "ERR:5" | "ERR:0xc0000022"),
+                        "_DATA" => got(&name) == format!("OK:{REPLACE_OLD}"),
+                        _ => true,
+                    };
+                    if !ok {
+                        violations.push(format!(
+                            "({label}) {name}: a read-only object reports `{}`",
+                            got(&name)
+                        ));
+                    }
+                }
+                // What is left on the host.
+                let path = dir.join(case.name);
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                let attrs = format!("{:?}", host_attributes(&path));
+                let (want_content, want_attrs) = if *key == "CARVE" {
+                    (
+                        std::fs::read_to_string(host_dir.join(case.name)).unwrap_or_default(),
+                        host.get(&format!("HOST_{}_FINAL_ATTRS", case.label))
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        REPLACE_OLD.to_string(),
+                        format!("{:?}", Some(case.initial | ATTR_ARCHIVE)),
+                    )
+                };
+                if (content.as_str(), attrs.as_str())
+                    != (want_content.as_str(), want_attrs.as_str())
+                {
+                    violations.push(format!(
+                        "({label}) {key} {}: the host file holds {content:?} with attributes \
+                         {attrs}, expected {want_content:?} with {want_attrs}",
+                        case.name
+                    ));
+                }
+            }
+            // `cmd`'s redirection.
+            let rc = got(&format!("{key}_CMD_RC")).to_string();
+            let data = got(&format!("{key}_CMD_DATA")).to_string();
+            lines.push(format!(
+                "  {key}_CMD: host rc={host_cmd_rc:?} data={host_cmd_data:?}; sandbox rc={rc} data={data}"
+            ));
+            let (want_rc, want_data) = if *as_on_host {
+                (
+                    host_cmd_rc.map_or_else(|| "<none>".to_string(), |c| c.to_string()),
+                    format!("OK:{}", host_cmd_data.trim_end()),
+                )
+            } else {
+                ("1".to_string(), format!("OK:{REPLACE_OLD}"))
+            };
+            if (rc.as_str(), data.as_str()) != (want_rc.as_str(), want_data.as_str()) {
+                violations.push(format!(
+                    "({label}) {key}_CMD: `cmd /c \"echo CMD> cmd.txt\"` exited {rc} leaving \
+                     `{data}`; expected {want_rc} leaving `{want_data}`"
+                ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
     diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
     assert!(
         violations.is_empty(),

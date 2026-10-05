@@ -75,6 +75,13 @@
 //!   `<volume serial>:<file index>`), `_ID128` (`FileIdInfo`:
 //!   `<volume serial>:<128-bit id>`) and `_INTERNAL`
 //!   (`FileInternalInformation`).
+//! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
+//!   <attributes-hex> <payload>` — replace the existing file `path` with an
+//!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
+//!   `payload`, and report the open, the content, the attributes and whether
+//!   the file is still the one it was (`Local-Sandboxing-on-Windows.md`
+//!   § 1.2; WinFsp's `Overwrite`). Run once on the host and once in the
+//!   sandbox on identical files, the outputs must agree.
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -1884,6 +1891,161 @@ mod win {
         }
     }
 
+    // ── Replacing an existing file (`replace`) ──────────────────────────
+
+    const TRUNCATE_EXISTING: u32 = 5;
+    /// `NtCreateFile` dispositions and options (`wdm.h`): `FILE_SUPERSEDE`,
+    /// which no Win32 disposition maps to.
+    const FILE_SUPERSEDE: u32 = 0;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    const DELETE_: u32 = 0x0001_0000;
+    const OBJ_CASE_INSENSITIVE_: u32 = 0x40;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            handle: *mut HANDLE,
+            access: u32,
+            object_attributes: *mut ObjectAttributes,
+            iosb: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            ea: *const core::ffi::c_void,
+            ea_length: u32,
+        ) -> i32;
+    }
+
+    /// Open the existing file `path` with the overwriting disposition `how`
+    /// and the attributes `attributes`: `CREATE_ALWAYS` (`FILE_OVERWRITE_IF`,
+    /// what `cmd`'s `>` uses) and `TRUNCATE_EXISTING` (`FILE_OVERWRITE`)
+    /// through `CreateFileW`, `SUPERSEDE` (`FILE_SUPERSEDE`) through
+    /// `NtCreateFile`. On success, the detail is what the call reports about
+    /// the replaced file: `CREATE_ALWAYS`'s last error (183,
+    /// `ERROR_ALREADY_EXISTS`) and `NtCreateFile`'s `Information`
+    /// (`FILE_SUPERSEDED` = 0). A failure is a Win32 code, or an `NTSTATUS`
+    /// in hex for `SUPERSEDE`.
+    fn open_replacing(path: &str, how: &str, attributes: u32) -> Result<(HANDLE, String), String> {
+        let disposition = match how {
+            "CREATE_ALWAYS" => CREATE_ALWAYS,
+            "TRUNCATE_EXISTING" => TRUNCATE_EXISTING,
+            "SUPERSEDE" => {
+                let mut name: Vec<u16> = format!(r"\??\{path}").encode_utf16().collect();
+                let mut name_us = UnicodeString {
+                    length: (name.len() * 2) as u16,
+                    maximum_length: (name.len() * 2) as u16,
+                    buffer: name.as_mut_ptr(),
+                };
+                let mut object = ObjectAttributes {
+                    length: std::mem::size_of::<ObjectAttributes>() as u32,
+                    root_directory: std::ptr::null_mut(),
+                    object_name: &mut name_us,
+                    attributes: OBJ_CASE_INSENSITIVE_,
+                    security_descriptor: std::ptr::null_mut(),
+                    security_quality_of_service: std::ptr::null_mut(),
+                };
+                let mut iosb = IoStatusBlock {
+                    status: 0,
+                    information: 0,
+                };
+                let mut handle: HANDLE = std::ptr::null_mut();
+                // SAFETY: every pointer is live for the call.
+                let status = unsafe {
+                    NtCreateFile(
+                        &mut handle,
+                        GENERIC_READ | GENERIC_WRITE | DELETE_ | SYNCHRONIZE_,
+                        &mut object,
+                        &mut iosb,
+                        std::ptr::null(),
+                        attributes,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_SUPERSEDE,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                return if status < 0 {
+                    Err(format!("{:#010x}", status as u32))
+                } else {
+                    Ok((handle, format!("{}", iosb.information)))
+                };
+            }
+            other => return Err(format!("unknown disposition {other}")),
+        };
+        let h = open_with(path, GENERIC_READ | GENERIC_WRITE, disposition, attributes)
+            .map_err(|code| code.to_string())?;
+        let detail = if disposition == CREATE_ALWAYS {
+            last_error().to_string()
+        } else {
+            String::new()
+        };
+        Ok((h, detail))
+    }
+
+    /// `replace <key> <path> <how> <attributes-hex> <payload>`: replace the
+    /// existing file `path` ([`open_replacing`]) and write `payload` into it,
+    /// then report what is left: `<key>` (the open), `<key>_WRITE`,
+    /// `<key>_DATA` (the file's content), `<key>_ATTRS`
+    /// (`GetFileAttributesW`, hex) and `<key>_SAME` (`yes` when
+    /// `GetFileInformationByHandle` names the file it named before the
+    /// replacement — an overwrite empties a file, it does not make a new
+    /// one).
+    fn replace(key: &str, path: &str, how: &str, requested: u32, payload: &[u8]) {
+        let identity = || {
+            open_with(
+                path,
+                FILE_READ_ATTRIBUTES_,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            )
+            .and_then(|h| {
+                let id = identity_by_handle(h);
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                id
+            })
+        };
+        let before = identity();
+        match open_replacing(path, how, requested) {
+            Ok((h, detail)) => {
+                println!("{key}=OK:{detail}");
+                let mut written = 0u32;
+                // SAFETY: `h` is live; the payload is readable for its length.
+                let ok = unsafe {
+                    WriteFile(
+                        h,
+                        payload.as_ptr(),
+                        payload.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    )
+                };
+                print_result(&format!("{key}_WRITE"), bool_result(ok));
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+            }
+            Err(e) => println!("{key}=ERR:{e}"),
+        }
+        print_result(&format!("{key}_DATA"), read_file(path));
+        print_result(
+            &format!("{key}_ATTRS"),
+            attributes(path).map(|a| format!("{a:#x}")),
+        );
+        let same = match (before, identity()) {
+            (Ok(a), Ok(b)) => Ok(if a == b {
+                "yes".to_string()
+            } else {
+                format!("no:{a}->{b}")
+            }),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        };
+        print_result(&format!("{key}_SAME"), same);
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -1943,6 +2105,12 @@ mod win {
             }
             "read" => {
                 print_result(&arg(2), read_file(&arg(3)));
+                std::process::ExitCode::SUCCESS
+            }
+            "replace" => {
+                let attributes =
+                    u32::from_str_radix(arg(5).trim_start_matches("0x"), 16).unwrap_or(0);
+                replace(&arg(2), &arg(3), &arg(4), attributes, arg(6).as_bytes());
                 std::process::ExitCode::SUCCESS
             }
             "write" => {

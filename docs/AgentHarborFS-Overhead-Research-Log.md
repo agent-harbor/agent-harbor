@@ -4726,3 +4726,46 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   (`CREATE_ALWAYS`, `cmd`'s `>`) fails with "Incorrect function" — no
   `Overwrite` callback. Open by file ID stays unadvertised: WinFsp has no
   open-by-ID path, so correct indexes do not make it work.
+
+### 2026-10-05 — Replacing a file the WinFsp adapter serves works as on the host
+
+- **Measured.** A new probe, `drive_alias_probe replace`, replaces an
+  existing file with `CreateFileW(CREATE_ALWAYS)`, `TRUNCATE_EXISTING` and
+  `NtCreateFile(FILE_SUPERSEDE)` (plain files, files with attributes to merge
+  or replace, a hidden file with and without `FILE_ATTRIBUTE_HIDDEN` named),
+  writes into it and reads back the content, the attributes and whether it
+  is still the same file; the test also runs `cmd /c "echo CMD> f"`. On
+  9f1dbaff9, on both transports, in a `--mount-rw` carve-out
+  `CREATE_ALWAYS` and `cmd`'s `>` failed `ERROR_INVALID_FUNCTION`
+  ("Incorrect function.") and `FILE_SUPERSEDE` `STATUS_INVALID_DEVICE_REQUEST`,
+  leaving every file unchanged; `TRUNCATE_EXISTING` worked. The read-only
+  directory denied every replacement, as it must; the workspace (forwarded
+  handles, never the adapter) replaced its files.
+- **Cause.** WinFsp serves an overwriting open of an existing file as `Open`
+  followed by `Overwrite`, and the adapter implemented no `Overwrite`: the
+  `winfsp` crate registers `OverwriteEx`, whose default answers
+  `STATUS_INVALID_DEVICE_REQUEST`.
+- **The rule.** `Overwrite` empties the object in place (its identity is
+  kept) and is refused wherever a write is (read-only passthrough,
+  blacklisted). A carve-out file is truncated on the host through a handle
+  reopened with write access — a `FILE_SUPERSEDE` open is granted `DELETE`,
+  not `FILE_WRITE_DATA` — and gets `FileAttributes` (supersede) or its own
+  attributes or-ed with them (overwrite), plus `FILE_ATTRIBUTE_ARCHIVE`; a
+  hidden or system file is refused unless the open names those attributes,
+  as NTFS refuses it. A branch object is truncated in the branch's upper
+  layer; it stores no Windows attributes.
+- **Proof.** `e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`
+  failed on 9f1dbaff9 (the carve-out rows above, on both transports) and
+  passes with the fix: the carve-out answers what the host answers
+  (`ERROR_ALREADY_EXISTS`, `FILE_SUPERSEDED`, the hidden-file refusal, the
+  content, the same file) and its host files end with the host's
+  attributes. The adapter's `overwrite_tests` fail with `Overwrite` answering
+  as the default did (4 of 5) and with the hidden/system refusal removed
+  (1 of 5).
+- **Found on the way, filed.** What a sandboxed program reads back as a
+  file's attributes is its class's, not the object's (passthrough `0x20`,
+  workspace `0x80`), so a workspace hidden file is replaced where the host
+  refuses; and a workspace replacement reports `GetLastError() = 0` instead
+  of `ERROR_ALREADY_EXISTS` and `FILE_OPENED` instead of `FILE_SUPERSEDED`
+  (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`,
+  `issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).

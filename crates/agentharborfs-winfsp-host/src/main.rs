@@ -72,13 +72,15 @@ use {
 use windows_sys::Win32::{
     Foundation::{
         STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DIRECTORY_NOT_EMPTY,
-        STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY,
-        STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST,
+        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
+        STATUS_OBJECT_NAME_NOT_FOUND,
     },
     Storage::FileSystem::{
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_DATA,
     },
 };
 
@@ -775,6 +777,116 @@ fn passthrough_write_allowed(category: PathCategory) -> bool {
         | PathCategory::OverlayBackedCache
         | PathCategory::Workspace => false,
     }
+}
+
+/// The `FILE_ATTRIBUTE_*` bits a file system lets a caller set
+/// (`FILE_ATTRIBUTE_VALID_SET_FLAGS`, `ntifs.h`): read-only, hidden, system,
+/// archive, normal, temporary, offline and not-content-indexed. The others
+/// (directory, reparse point, compressed, sparse, encrypted, …) describe how
+/// an object is stored and are never taken from an open's attributes.
+#[cfg(target_os = "windows")]
+const FILE_ATTRIBUTE_VALID_SET_FLAGS: u32 = 0x0000_31a7;
+
+/// The attributes a file is left with when an open with `requested`
+/// attributes overwrites it while it has `current` ones — WinFsp's
+/// `Overwrite` contract (`replace` is its `ReplaceFileAttributes`, set for
+/// `FILE_SUPERSEDE`; `FILE_OVERWRITE` and `FILE_OVERWRITE_IF`, which
+/// `CreateFileW`'s `TRUNCATE_EXISTING` and `CREATE_ALWAYS` are, merge):
+/// <https://winfsp.dev/apiref/struct_f_s_p___f_i_l_e___s_y_s_t_e_m___i_n_t_e_r_f_a_c_e/>.
+///
+/// Only the settable bits take part. `FILE_ATTRIBUTE_ARCHIVE` is always set —
+/// the overwrite modified the file, and NTFS and FAT set it then (as WinFsp's
+/// `memfs` does) — so the result is never 0 and never needs
+/// `FILE_ATTRIBUTE_NORMAL`, which is only valid alone.
+#[cfg(target_os = "windows")]
+fn overwritten_attributes(current: u32, requested: u32, replace: bool) -> u32 {
+    let settable = FILE_ATTRIBUTE_VALID_SET_FLAGS & !FILE_ATTRIBUTE_NORMAL;
+    let requested = requested & settable;
+    let kept = if replace { 0 } else { current & settable };
+    kept | requested | FILE_ATTRIBUTE_ARCHIVE
+}
+
+/// Whether an open that overwrites a file with `current` attributes must be
+/// refused because it asked for `requested` ones: a hidden or system file is
+/// replaced only by an open that names those attributes too. `CreateFileW`
+/// documents it for `CREATE_ALWAYS` ("fails … if the file exists and has the
+/// `FILE_ATTRIBUTE_HIDDEN` or `FILE_ATTRIBUTE_SYSTEM` attribute. To avoid the
+/// error, specify the same attributes as the existing file",
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>),
+/// and the file system enforces it for every overwriting disposition, which
+/// is why the adapter must: WinFsp's own check sees the attributes
+/// `GetSecurityByName` reported, and a passthrough object reports its
+/// class's attributes, not the host's.
+#[cfg(target_os = "windows")]
+fn overwrite_hides_attributes(current: u32, requested: u32) -> bool {
+    let guarded = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    current & guarded & !requested != 0
+}
+
+/// Overwrite the host file `file` (open with write access) as WinFsp's
+/// `Overwrite` asks: refuse it as [`overwrite_hides_attributes`] says, else
+/// truncate it to nothing and give it the attributes
+/// [`overwritten_attributes`] computes. Its identity is untouched — it is
+/// the same host file, emptied (NTFS's own overwrite keeps the file record
+/// too).
+///
+/// The times are left to the file system: the truncation updates the last
+/// write and change times, and `FILE_BASIC_INFO` times of 0 mean "unchanged"
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_basic_info>).
+#[cfg(target_os = "windows")]
+fn overwrite_host_file(file: &std::fs::File, requested: u32, replace: bool) -> WinFspResult<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    };
+    let handle = file.as_raw_handle();
+    let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+    // SAFETY: plain-data structure, filled by the call below.
+    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` is the live handle `file` owns; `basic` is writable
+    // for `size` bytes.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            size,
+        )
+    } == 0
+    {
+        return Err(AgentHarborFsWinFsp::host_io_error(
+            &std::io::Error::last_os_error(),
+        ));
+    }
+    let current = basic.FileAttributes;
+    if overwrite_hides_attributes(current, requested) {
+        return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+    }
+    file.set_len(0).map_err(|e| AgentHarborFsWinFsp::host_io_error(&e))?;
+    let attributes = overwritten_attributes(current, requested, replace);
+    if attributes != (current & FILE_ATTRIBUTE_VALID_SET_FLAGS) {
+        let update = FILE_BASIC_INFO {
+            FileAttributes: attributes,
+            ..
+            // SAFETY: plain data; zero times leave every time unchanged.
+            unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: as above; `update` is readable for `size` bytes.
+        if unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileBasicInfo,
+                (&update as *const FILE_BASIC_INFO).cast(),
+                size,
+            )
+        } == 0
+        {
+            return Err(AgentHarborFsWinFsp::host_io_error(
+                &std::io::Error::last_os_error(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -2993,12 +3105,13 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             matches!(resolved, ResolvedPath::BranchPassthrough(..)),
         );
 
-        // M4: WinFsp's `create` handler is only invoked for write-
-        // creating dispositions (`FILE_CREATE`, `FILE_OPEN_IF` where the
-        // target doesn't exist, `FILE_OVERWRITE_IF`, `FILE_OVERWRITE`,
-        // `FILE_SUPERSEDE`) — the FSD dispatches read-existing opens to
-        // `open` instead.  So every `create` invocation is
-        // unconditionally a WRITE and gets the ReadOnlyPassthrough deny.
+        // M4: WinFsp's `create` handler is only invoked for an open that
+        // creates the target (`FILE_CREATE`, and `FILE_OPEN_IF`,
+        // `FILE_OVERWRITE_IF` or `FILE_SUPERSEDE` when it does not exist) —
+        // the FSD dispatches an open of an existing target to `open`, and
+        // an overwriting one to `open` followed by `overwrite`.  So every
+        // `create` invocation is unconditionally a WRITE and gets the
+        // ReadOnlyPassthrough deny.
         self.deny_if_readonly_write(&resolved)?;
 
         match resolved {
@@ -3089,9 +3202,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     std::fs::create_dir(&host).map_err(|e| Self::passthrough_io_error(&e))?;
                     None
                 } else {
-                    // `create` is dispatched for FILE_CREATE /
-                    // FILE_OVERWRITE{,_IF} / FILE_SUPERSEDE, all of which
-                    // mean "the resulting file starts empty", so truncate.
+                    // `create` is dispatched only for a target that does not
+                    // exist, so the resulting file starts empty; truncating
+                    // covers a host file another process created since
+                    // (an existing one is `overwrite`'s).
                     Some(
                         std::fs::OpenOptions::new()
                             .read(true)
@@ -3122,6 +3236,109 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
+    }
+
+    /// Overwrite the existing file `context` is open on: truncate it and set
+    /// its attributes, as WinFsp's `Overwrite` asks
+    /// (<https://winfsp.dev/apiref/struct_f_s_p___f_i_l_e___s_y_s_t_e_m___i_n_t_e_r_f_a_c_e/>).
+    ///
+    /// WinFsp serves an open of an EXISTING file with an overwriting
+    /// disposition — `FILE_SUPERSEDE`, `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`,
+    /// i.e. `CreateFileW`'s `CREATE_ALWAYS` and `TRUNCATE_EXISTING` and
+    /// `cmd`'s `>` — as an `Open` followed by this call; `Create` only ever
+    /// sees a file that does not exist yet. The `winfsp` crate registers
+    /// `OverwriteEx`, whose default answers `STATUS_INVALID_DEVICE_REQUEST`,
+    /// so until 2026-10-05 every such open failed `ERROR_INVALID_FUNCTION`
+    /// ("Incorrect function.") on every file the adapter served
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2).
+    ///
+    /// The object keeps its identity — an overwrite empties a file, it does
+    /// not make a new one — and its class decides what happens, as for
+    /// every other write (§ 5.2):
+    ///
+    ///  * a writable carve-out (row 4): the host file itself, through a
+    ///    handle with write access ([`overwrite_host_file`]), with the
+    ///    replace-or-merge attribute rule and NTFS's refusal to replace a
+    ///    hidden or system file with an open that does not name those
+    ///    attributes;
+    ///  * read-only passthrough (row 3) and blacklisted (row 5) objects:
+    ///    `STATUS_ACCESS_DENIED`, the error every other write there gets.
+    ///    An overwriting open normally fails earlier, in `Open`, because
+    ///    WinFsp grants it `FILE_WRITE_DATA`; a `FILE_SUPERSEDE` open is
+    ///    granted `DELETE` instead and arrives here;
+    ///  * a branch object (row 1): truncated in the branch's upper layer
+    ///    (the open has already copied it up). A branch object has no
+    ///    stored attributes — it reports `FILE_ATTRIBUTE_ARCHIVE`, as
+    ///    `Create` and `SetBasicInfo` treat it — so the attribute rule has
+    ///    nothing to replace or merge; a link node opened as itself has no
+    ///    data, and is left as it is.
+    ///
+    /// `AllocationSize` is advisory and not applied (WinFsp's `passthrough`
+    /// sample does the same); extended attributes (`extra_buffer`, the
+    /// `OverwriteEx` EA buffer) are not supported on this volume, as in
+    /// `Create`.
+    fn overwrite(
+        &self,
+        context: &Self::FileContext,
+        file_attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        replace_file_attributes: bool,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        file_info: &mut FileInfo,
+    ) -> WinFspResult<()> {
+        let _t = op_counters::timed(op_counters::Op::Overwrite);
+        op_counters::record(op_counters::Op::Overwrite);
+        // § 5.2: an overwrite is a write. Read-only passthrough and
+        // blacklisted objects are refused before anything is touched.
+        self.deny_if_readonly_write_by_context_path(&context.path)?;
+        if context.is_dir {
+            return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY));
+        }
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            {
+                let mut slot = pt
+                    .file
+                    .lock()
+                    .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                // The open asked the host only for the access the caller was
+                // granted, which for `FILE_SUPERSEDE` is `DELETE`, not
+                // `FILE_WRITE_DATA`; the carve-out's policy allows writing,
+                // so this handle is reopened with write access (and keeps
+                // it — WinFsp still checks every later request against the
+                // caller's granted access). `FILE_FLAG_OPEN_REPARSE_POINT`:
+                // a link is opened as itself, as `Open` opened it.
+                use std::os::windows::fs::OpenOptionsExt;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&pt.host_path)
+                    .map_err(|e| Self::passthrough_io_error(&e))?;
+                overwrite_host_file(&file, file_attributes, replace_file_attributes)?;
+                *slot = Some(file);
+            }
+            return self.get_file_info(context, file_info);
+        }
+        if !context.link_node {
+            let pid = self.get_client_pid();
+            match self.resolve_context_path(&context.path) {
+                ResolvedPath::BranchPath(branch_id, branch_path) => self
+                    .core
+                    .truncate_in_branch(branch_id, &pid, &branch_path, 0)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?,
+                ResolvedPath::WorkspacePath(ws_path) => self
+                    .core
+                    .truncate(&pid, &ws_path, 0)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?,
+                // The control file and the virtual containers hold no data
+                // an open could replace.
+                _ => return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
+            }
+        }
+        self.get_file_info(context, file_info)
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
@@ -7593,5 +7810,299 @@ mod file_identity_tests {
                 ("w.txt".to_string(), lower_index)
             ]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod overwrite_tests {
+    //! WinFsp's `Overwrite` (an open of an existing file with `FILE_SUPERSEDE`,
+    //! `FILE_OVERWRITE` or `FILE_OVERWRITE_IF`): the object is emptied and keeps
+    //! its identity, its attributes are replaced or merged, and its § 5.2 class
+    //! decides whether it may be. Until 2026-10-05 the adapter had no
+    //! `Overwrite` and every such open failed `STATUS_INVALID_DEVICE_REQUEST`
+    //! (`issues/2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function.md`).
+    use super::*;
+    use agentharborfs_core::FsConfig;
+    use agentharborfs_core::config::{CopyUpMode, OverlayConfig};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_TEMPORARY, GetFileAttributesW,
+        SetFileAttributesW,
+    };
+    use winfsp::U16CString;
+
+    /// `DELETE`: what WinFsp grants a `FILE_SUPERSEDE` open in place of
+    /// `FILE_WRITE_DATA` (`FspFileSystemOverwriteCheck`).
+    const DELETE_ACCESS: FILE_ACCESS_RIGHTS = 0x0001_0000;
+    const OLD: &str = "OLD-CONTENT";
+
+    /// A workspace (the overlay's lower layer) holding `w.txt`, a writable
+    /// carve-out and a read-only directory each holding `f.txt`, and a host
+    /// serving a branch over them.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        workspace: PathBuf,
+        carveout: PathBuf,
+        outside: PathBuf,
+        host: AgentHarborFsWinFsp,
+        branch_dir: String,
+    }
+
+    fn fixture() -> Fixture {
+        // `Open` reads the share mask from WinFsp's operation context, which
+        // needs the WinFsp DLL loaded.
+        let _init = winfsp_init().expect("WinFsp is installed");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = resolve_reparse_target(dir.path()).unwrap_or_else(|| dir.path().to_path_buf());
+        let workspace = root.join("ws");
+        let carveout = root.join("carve");
+        let outside = root.join("outside");
+        for d in [&workspace, &carveout, &outside] {
+            std::fs::create_dir_all(d).expect("fixture dir");
+            std::fs::write(d.join("f.txt"), OLD).expect("seed");
+        }
+        std::fs::write(workspace.join("w.txt"), OLD).expect("seed");
+        let core = FsCore::new(FsConfig {
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(workspace.clone()),
+                copyup_mode: CopyUpMode::Lazy,
+                ..OverlayConfig::default()
+            },
+            ..FsConfig::default()
+        })
+        .expect("FsCore::new");
+        let policy = PathPolicyConfig {
+            workspace_roots: vec![workspace.clone()],
+            writable_carveouts: vec![carveout.clone()],
+            ..PathPolicyConfig::default()
+        };
+        let snapshot = core.snapshot_create(None).expect("snapshot");
+        let prefix = agentharborfs_core::config::workspace_prefix_for_path(&workspace);
+        let branch = core
+            .branch_create_from_snapshot_with_policy(snapshot, None, Some(prefix), Some(policy))
+            .expect("branch");
+        Fixture {
+            _dir: dir,
+            workspace,
+            carveout,
+            outside,
+            host: AgentHarborFsWinFsp::new(Arc::new(core)),
+            branch_dir: format!(r"\branches\{:016x}", branch.0),
+        }
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn attributes(path: &Path) -> u32 {
+        // SAFETY: NUL-terminated and live for the call.
+        unsafe { GetFileAttributesW(wide(path).as_ptr()) }
+    }
+
+    fn set_attributes(path: &Path, attributes: u32) {
+        // SAFETY: NUL-terminated and live for the call.
+        let ok = unsafe { SetFileAttributesW(wide(path).as_ptr(), attributes) };
+        assert_ne!(ok, 0, "SetFileAttributesW {}", path.display());
+    }
+
+    impl Fixture {
+        /// `Open` of the host path `host` with `access`, as WinFsp hands it
+        /// to the adapter: the handle and the `FileInfo` the open reported.
+        fn open(&self, host: &Path, access: FILE_ACCESS_RIGHTS) -> WinFspResult<FileContext> {
+            /// `OpenFileInfo`'s layout (`#[repr(C)]` in the `winfsp` crate),
+            /// which has no public constructor.
+            #[repr(C)]
+            struct RawOpenFileInfo {
+                file_info: FileInfo,
+                normalized_name: *mut u16,
+                normalized_name_len: u16,
+            }
+            let mut name_buffer = vec![0u16; 4096];
+            let raw = RawOpenFileInfo {
+                file_info: FileInfo::default(),
+                normalized_name: name_buffer.as_mut_ptr(),
+                normalized_name_len: (name_buffer.len() * 2) as u16,
+            };
+            // SAFETY: the same `#[repr(C)]` layout; the name buffer outlives
+            // the call that writes to it.
+            let mut info: OpenFileInfo = unsafe { std::mem::transmute(raw) };
+            let s = host.to_string_lossy();
+            let (_, rest) = s.split_once(':').expect("drive-letter path");
+            let name = U16CString::from_str(format!("{}{rest}", self.branch_dir)).expect("no NUL");
+            let context = self.host.open(&name, 0, access, &mut info);
+            drop(name_buffer);
+            context
+        }
+
+        fn overwrite(
+            &self,
+            context: &FileContext,
+            attributes: u32,
+            replace: bool,
+        ) -> WinFspResult<FileInfo> {
+            let mut info = FileInfo::default();
+            self.host
+                .overwrite(context, attributes, replace, 0, None, &mut info)
+                .map(|()| info)
+        }
+    }
+
+    fn denied(result: WinFspResult<FileInfo>) -> bool {
+        matches!(result, Err(FspError::NTSTATUS(status)) if status == STATUS_ACCESS_DENIED)
+    }
+
+    #[test]
+    fn an_overwrite_keeps_or_replaces_attributes_and_hidden_or_system_ones_must_be_named() {
+        let (archive, hidden, system) = (
+            FILE_ATTRIBUTE_ARCHIVE,
+            FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_SYSTEM,
+        );
+        let (nci, temporary) = (FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_TEMPORARY);
+        // FILE_OVERWRITE{,_IF} merge, FILE_SUPERSEDE replaces; archive always.
+        assert_eq!(
+            overwritten_attributes(nci | archive, temporary, false),
+            nci | temporary | archive
+        );
+        assert_eq!(
+            overwritten_attributes(nci | archive, temporary, true),
+            temporary | archive
+        );
+        // NORMAL is only valid alone, and storage bits are never taken.
+        assert_eq!(
+            overwritten_attributes(0, FILE_ATTRIBUTE_NORMAL, true),
+            archive
+        );
+        assert_eq!(
+            overwritten_attributes(
+                FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                0,
+                false
+            ),
+            archive
+        );
+        // A hidden or system file is replaced only by an open naming that.
+        assert!(overwrite_hides_attributes(
+            hidden | archive,
+            FILE_ATTRIBUTE_NORMAL
+        ));
+        assert!(overwrite_hides_attributes(system, hidden));
+        assert!(!overwrite_hides_attributes(
+            hidden | system,
+            hidden | system
+        ));
+        assert!(!overwrite_hides_attributes(nci | archive, 0));
+    }
+
+    #[test]
+    fn a_carveout_file_is_emptied_in_place_with_its_attributes_merged_or_replaced() {
+        let f = fixture();
+        let file = f.carveout.join("f.txt");
+        let index = win_host_object::query(&file).expect("host").file_index;
+        for (replace, want) in [
+            (
+                false,
+                FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+                    | FILE_ATTRIBUTE_TEMPORARY
+                    | FILE_ATTRIBUTE_ARCHIVE,
+            ),
+            (true, FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_ARCHIVE),
+        ] {
+            std::fs::write(&file, OLD).expect("reseed");
+            set_attributes(
+                &file,
+                FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_ATTRIBUTE_ARCHIVE,
+            );
+            // `FILE_OVERWRITE{,_IF}` is granted `FILE_WRITE_DATA`,
+            // `FILE_SUPERSEDE` `DELETE` only.
+            let access = if replace {
+                DELETE_ACCESS
+            } else {
+                FILE_READ_DATA | FILE_WRITE_DATA
+            };
+            let context = f.open(&file, access).expect("open");
+            let info = f
+                .overwrite(&context, FILE_ATTRIBUTE_TEMPORARY, replace)
+                .expect("a carve-out file is the host's to overwrite");
+            assert_eq!(info.file_size, 0, "replace={replace}");
+            assert_eq!(info.index_number, index, "the same file, emptied");
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), "");
+            assert_eq!(attributes(&file), want, "replace={replace}");
+            assert_eq!(
+                win_host_object::query(&file).expect("host").file_index,
+                index
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_carveout_file_is_overwritten_only_by_an_open_that_names_it_hidden() {
+        let f = fixture();
+        let file = f.carveout.join("f.txt");
+        set_attributes(&file, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+        let context = f.open(&file, FILE_READ_DATA | FILE_WRITE_DATA).expect("open");
+        assert!(denied(f.overwrite(&context, FILE_ATTRIBUTE_NORMAL, false)));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            OLD,
+            "refused untouched"
+        );
+        f.overwrite(&context, FILE_ATTRIBUTE_HIDDEN, false).expect("named hidden");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), "");
+        assert_eq!(
+            attributes(&file),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE
+        );
+    }
+
+    #[test]
+    fn a_read_only_passthrough_file_cannot_be_overwritten() {
+        let f = fixture();
+        let file = f.outside.join("f.txt");
+        // An overwriting open granted `FILE_WRITE_DATA` is refused at `Open`;
+        // a superseding one, granted `DELETE`, reaches `Overwrite`.
+        assert!(matches!(
+            f.open(&file, FILE_READ_DATA | FILE_WRITE_DATA),
+            Err(FspError::NTSTATUS(status)) if status == STATUS_ACCESS_DENIED
+        ));
+        let context = f.open(&file, DELETE_ACCESS).expect("open");
+        assert!(denied(f.overwrite(&context, 0, true)));
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), OLD);
+    }
+
+    #[test]
+    fn a_branch_file_is_emptied_in_the_branch_and_keeps_its_identity() {
+        let f = fixture();
+        let lower = f.workspace.join("w.txt");
+        let lower_index = win_host_object::query(&lower).expect("host").file_index;
+        for (access, replace) in [
+            (FILE_READ_DATA | FILE_WRITE_DATA, false),
+            (DELETE_ACCESS, true),
+        ] {
+            let context = f.open(&lower, access).expect("open");
+            let info = f
+                .overwrite(&context, FILE_ATTRIBUTE_TEMPORARY, replace)
+                .expect("a workspace file is the branch's to overwrite");
+            assert_eq!(info.file_size, 0);
+            assert_eq!(
+                info.index_number, lower_index,
+                "the open copied it up, keeping it"
+            );
+            assert_eq!(
+                info.file_attributes, FILE_ATTRIBUTE_ARCHIVE,
+                "no stored attributes"
+            );
+            let mut again = FileInfo::default();
+            f.host.get_file_info(&context, &mut again).expect("GetFileInfo");
+            assert_eq!((again.file_size, again.index_number), (0, lower_index));
+            assert_eq!(
+                std::fs::read_to_string(&lower).expect("read"),
+                OLD,
+                "the host workspace is the lower layer, never written"
+            );
+            f.host.close(context);
+        }
     }
 }

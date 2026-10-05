@@ -44,9 +44,13 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
   - `FsCore::open(path, &OpenOptions)` → `HandleId`; store in `FileContext`.
   - Fill `FileInfo` via `FsCore::getattr(path)`.
 
-- Overwrite(FileSystem, FileContext, FileAttributes, ReplaceFileAttributes, AllocationSize, FileInfo)
-  - If truncate: `FsCore::truncate(h, 0)` or set new length; update basic attributes via `set_times`/mode mapping.
-  - Fill `FileInfo` post‑operation.
+- Overwrite(FileSystem, FileContext, FileAttributes, ReplaceFileAttributes, AllocationSize, FileInfo) (implemented 2026-10-05)
+  - WinFsp serves an open of an **existing** file with an overwriting disposition — `FILE_SUPERSEDE`, `FILE_OVERWRITE`, `FILE_OVERWRITE_IF` (`CreateFileW`'s `CREATE_ALWAYS`, `cmd`'s `>`) — as `Open` followed by `Overwrite`; `Create` only sees a file that does not exist. The `winfsp` crate registers `OverwriteEx`, whose default answers `STATUS_INVALID_DEVICE_REQUEST`, so until it was implemented every such open failed `ERROR_INVALID_FUNCTION` ("Incorrect function.") on every file the adapter served.
+  - The object is emptied and keeps its identity (`IndexNumber`); it is refused (`STATUS_ACCESS_DENIED`) wherever a write is: read-only passthrough and blacklisted objects ([Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 5.2). An overwriting open is normally refused in `Open` already, being granted `FILE_WRITE_DATA`; a `FILE_SUPERSEDE` open is granted `DELETE` instead (`FspFileSystemOverwriteCheck`) and is refused here.
+  - Writable carve-out: the host file, through a handle reopened with write access (the open asked the host only for what the caller was granted). A hidden or system file is refused unless the open names those attributes too, as NTFS refuses it (WinFsp's own check sees the attributes `GetSecurityByName` reported, which for a passthrough object are its class's). The file is truncated and its attributes become `FileAttributes` (`ReplaceFileAttributes`, i.e. `FILE_SUPERSEDE`) or the existing ones or-ed with them (`FILE_OVERWRITE{,_IF}`), restricted to the settable bits, plus `FILE_ATTRIBUTE_ARCHIVE`.
+  - Branch object: `FsCore::truncate_in_branch(path, 0)` (the open has already copied it up). A branch object stores no Windows attributes — it reports `FILE_ATTRIBUTE_ARCHIVE`, as `Create` and `SetBasicInfo` treat it — so there is nothing to replace or merge. A link node opened as itself has no data and is left as it is.
+  - `AllocationSize` is advisory and not applied; EAs (`OverwriteEx`'s buffer) are not supported, as in `Create`. Fill `FileInfo` post‑operation (`GetFileInfo`).
+  - Coverage: the adapter's `overwrite_tests`; `e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host` (both transports, workspace / carve-out / read-only, against the same calls on the host).
 
 - Cleanup(FileSystem, FileContext, FileName, Flags)
   - If `Flags & FspCleanupDelete`: perform delete‑on‑close semantics:
