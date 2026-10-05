@@ -63,10 +63,14 @@ pub const BUILT_IN_ROLES: &[&str] = &[
 
 /// How the role's instructions are meant to travel, per the specification's
 /// "System Prompt Modes & Delivery Channels" table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Auto` is the default: a configuration that states no mode resolves it from
+/// the adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SystemPromptMode {
     /// Pick from the adapter's capabilities: append, else replace, else
     /// assemble.
+    #[default]
     Auto,
     /// Append to the agent's built-in system prompt.
     Lite,
@@ -108,12 +112,6 @@ impl SystemPromptMode {
             RolePromptDelivery::Replace => "full",
             RolePromptDelivery::Append | RolePromptDelivery::Assembly => "lite",
         }
-    }
-}
-
-impl Default for SystemPromptMode {
-    fn default() -> Self {
-        Self::Auto
     }
 }
 

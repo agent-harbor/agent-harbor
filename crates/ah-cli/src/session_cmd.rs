@@ -43,7 +43,13 @@ pub enum SessionCommands {
     /// Every flag is the per-agent launchers' (`ah claude`, `ah codex`, …),
     /// flattened from the same `clap` structs, and the body is the same
     /// `AgentLaunch`, so the two forms cannot drift apart.
-    New(SessionNewArgs),
+    //
+    // Boxed because it flattens the whole launcher flag surface and is several
+    // times the size of every other variant (clippy::large_enum_variant); clap
+    // parses a boxed `Args` struct identically, as `ah task create` and
+    // `ah agent start` do. A plain comment, not `///`, so it stays out of
+    // `ah session new --help`.
+    New(Box<SessionNewArgs>),
     /// List sessions from the REST server.
     List(SessionListArgs),
     /// Show one session from the REST server.
@@ -834,6 +840,7 @@ pub async fn handle_session_command(
 ) -> Result<()> {
     match cmd {
         SessionCommands::New(args) => {
+            let args = *args;
             let agent = resolve_session_new_agent(args.agent.as_deref(), repo_path, cli_config)?;
             crate::agent_launchers::AgentLaunch {
                 agent,
