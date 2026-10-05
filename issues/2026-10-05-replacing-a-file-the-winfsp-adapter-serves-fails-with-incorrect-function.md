@@ -2,7 +2,7 @@
 
 |             |                                                |
 | ----------- | ---------------------------------------------- |
-| Status      | open                                           |
+| Status      | in-progress (agent-harbor `agents`)            |
 | Recorded    | 2026-10-05                                     |
 | Observed in | agent-harbor @ 838b6c5ef (`agents`)            |
 | Area        | `crates/agentharborfs-winfsp-host/src/main.rs` |
@@ -10,8 +10,7 @@
 ## Observed
 
 An open that replaces an existing file — `CreateFileW` with `CREATE_ALWAYS`,
-`cmd`'s `>` redirection (and, inferred from the code below rather than
-measured, `TRUNCATE_EXISTING`) — fails with
+`cmd`'s `>` redirection and `NtCreateFile(FILE_SUPERSEDE)` — fails with
 `ERROR_INVALID_FUNCTION` (1) on a file the WinFsp volume serves. In a
 `--mount-rw` carve-out holding `one.txt`, inside the sandbox, on the
 interpose transport (§ 5.8 map on) and the WinFsp transport alike:
@@ -26,8 +25,32 @@ The file is unchanged. Creating a new file there works, and so does bash's
 truncates afterwards).
 
 The adapter implements no `Overwrite` callback, so WinFsp answers
-`STATUS_INVALID_DEVICE_REQUEST` for every `FILE_OVERWRITE`,
-`FILE_OVERWRITE_IF` and `FILE_SUPERSEDE` open of an existing file.
+`STATUS_INVALID_DEVICE_REQUEST` for an overwriting open of an existing file
+that reaches it. `CreateFileW(TRUNCATE_EXISTING)` was measured to work (table
+below); the `CREATE_ALWAYS` and `FILE_SUPERSEDE` opens fail.
+
+### Measured on 9f1dbaff9, by path class
+
+`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host` (probe
+`drive_alias_probe replace`), interpose (§ 5.8 map on) and WinFsp transports
+alike, each fixture file holding 38 bytes, compared with the same operation
+on an identical host directory:
+
+| Operation                                    | Host                                    | Carve-out (`--mount-rw`, adapter)              | Read-only directory (adapter) | Workspace (shim, forwarded handle)  |
+| -------------------------------------------- | --------------------------------------- | ---------------------------------------------- | ----------------------------- | ----------------------------------- |
+| `CREATE_ALWAYS` (`FILE_OVERWRITE_IF`)        | OK, `183`                               | `ERR:1` (`ERROR_INVALID_FUNCTION`)             | `ERR:5`                       | OK, last error `0`                  |
+| `TRUNCATE_EXISTING` (`FILE_OVERWRITE`)       | OK                                      | OK — **not** affected                          | `ERR:5`                       | OK                                  |
+| `NtCreateFile(FILE_SUPERSEDE)`               | OK, `Information=0` (`FILE_SUPERSEDED`) | `0xc0000010` (`STATUS_INVALID_DEVICE_REQUEST`) | `0xc0000022`                  | OK, `Information=1` (`FILE_OPENED`) |
+| `CREATE_ALWAYS`, hidden file, `NORMAL` asked | `ERR:5`                                 | `ERR:1`                                        | `ERR:5`                       | OK — the file is replaced           |
+| `CREATE_ALWAYS`, hidden file, `HIDDEN` asked | OK, `183`                               | `ERR:1`                                        | `ERR:5`                       | OK, last error `0`                  |
+| `cmd /c "echo CMD> f"`                       | exit 0, `CMD`                           | exit 1, "Incorrect function."                  | exit 1                        | exit 0, `CMD`                       |
+
+Every failed carve-out replacement left the file unchanged; the read-only
+directory denied every replacement and its files were untouched. The
+workspace is not served by the adapter (its objects are forwarded handles on
+the backstore), so its differences are not this defect: they are recorded in
+`2026-10-05-replacing-a-workspace-file-reports-a-new-file.md` and
+`2026-10-05-sandboxed-files-report-synthetic-attributes.md`.
 
 ## Expected
 
