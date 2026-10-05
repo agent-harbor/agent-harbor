@@ -362,6 +362,10 @@ ah-executor-control-proto = { workspace = true }
 # EX3: Extension model (`ExtensionRef` parsing + privilege classification) for the
 # layered-defaults resolver and the monotonic policy floor.
 ah-extensions = { workspace = true }
+# M8 `--role`: the `ah-lib://` / `ah-db://` file-reference scheme, so a
+# configured `[prompts.roles.*]` prompt reference gets that scheme's traversal
+# guard rather than a second string match.
+ah-file-ref = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }

@@ -608,6 +608,7 @@ mod tests {
             },
             task_manager_socket: None,
             skill_files: Vec::new(),
+            system_prompt: None,
         }
     }
 

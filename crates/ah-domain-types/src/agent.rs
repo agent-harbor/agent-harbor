@@ -450,6 +450,31 @@ impl AgentSoftware {
         )
     }
 
+    /// Whether this agent's CLI can **append** to its built-in system prompt.
+    ///
+    /// `specs/Configuration.md` § "System Prompt Modes & Delivery Channels"
+    /// calls this `Capability::AppendSystemPrompt` and names the flag
+    /// (`--append-system-prompt <file|text>`); it is what the `lite` mode
+    /// needs, and what `auto` prefers. An agent that answers `false` here is
+    /// not unusable with `--role` — the spec's universal `assembly` fallback
+    /// still applies — but it cannot carry a role prompt into a session that
+    /// runs **no initial turn**, because assembly has no turn to prepend to.
+    ///
+    /// Conservative by construction: an agent is listed only once its adapter
+    /// actually passes the flag, because claiming the capability without
+    /// passing it is exactly the "parsed, printed and never delivered" failure
+    /// the role flag exists to avoid.
+    pub fn supports_append_system_prompt(&self) -> bool {
+        matches!(self, AgentSoftware::Claude)
+    }
+
+    /// Whether this agent's CLI can **replace** its system prompt, the
+    /// `Capability::ReplaceSystemPrompt` of the same specification table
+    /// (`--system-prompt <file|text>`), which the `full` mode needs.
+    pub fn supports_replace_system_prompt(&self) -> bool {
+        matches!(self, AgentSoftware::Claude)
+    }
+
     /// Get the agent type identifier for the LLM API Proxy.
     ///
     /// The proxy uses this to understand which agent it's serving and adjust

@@ -103,6 +103,31 @@ pub struct AgentLaunchConfig {
 
     /// Skill files to install for the agent
     pub skill_files: Vec<SkillConfig>,
+
+    /// A **system prompt** to deliver through the agent's own dedicated
+    /// channel, rather than by prepending to the first user turn.
+    ///
+    /// `specs/Configuration.md` § "System Prompt Modes & Delivery Channels"
+    /// names the two channels and their flags; this is the resolved text plus
+    /// which of them carries it. `None` is the universal `assembly` case, where
+    /// the caller has already folded the instructions into [`Self::prompt`].
+    ///
+    /// An adapter that cannot carry one **ignores this field**, and
+    /// `AgentSoftware::supports_append_system_prompt` /
+    /// `supports_replace_system_prompt` are how a caller finds that out
+    /// *before* launching — so a role prompt is never handed to an adapter that
+    /// would silently drop it.
+    pub system_prompt: Option<AgentSystemPrompt>,
+}
+
+/// A system prompt and the channel it travels on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSystemPrompt {
+    /// The instruction text.
+    pub text: String,
+    /// `true` to append to the agent's built-in system prompt (`lite`),
+    /// `false` to replace it (`full`).
+    pub append: bool,
 }
 
 fn should_pipe_exec_stdio(agent_name: &str, config: &AgentLaunchConfig) -> bool {
@@ -569,7 +594,17 @@ impl AgentLaunchConfig {
             output_config: AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: Vec::new(),
+            system_prompt: None,
         }
+    }
+
+    /// Deliver `text` as the agent's system prompt, appended or replacing.
+    pub fn system_prompt(mut self, text: impl Into<String>, append: bool) -> Self {
+        self.system_prompt = Some(AgentSystemPrompt {
+            text: text.into(),
+            append,
+        });
+        self
     }
 
     pub fn prompt(mut self, prompt: impl Into<String>) -> Self {

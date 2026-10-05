@@ -13,6 +13,11 @@ name = "acp_client_runs_scenario"
 path = "src/lib.rs"
 
 [[test]]
+name = "role_prompt_delivery"
+path = "tests/role_prompt_delivery.rs"
+harness = true
+
+[[test]]
 name = "handshake"
 path = "tests/handshake.rs"
 harness = true

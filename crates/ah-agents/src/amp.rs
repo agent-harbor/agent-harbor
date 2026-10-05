@@ -887,6 +887,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         }
     }
 

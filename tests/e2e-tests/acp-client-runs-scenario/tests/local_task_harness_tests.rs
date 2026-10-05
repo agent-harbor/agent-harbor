@@ -171,6 +171,121 @@ async fn test_local_task_harness_send_prompt_round_trip() -> Result<()> {
     Ok(())
 }
 
+/// Two successive prompts to a session started **empty** behave as they would
+/// to a session started with work.
+///
+/// M8's sixth deliverable: `ah session prompt <id>` drives a session started
+/// empty "exactly as it drives any other, with no special case for how the
+/// session began". The harness launches with no prompt at all — its
+/// `TaskLaunchParams` carries none — so the session under test has run no turn
+/// when the first prompt arrives, which is precisely the shape an empty start
+/// produces.
+///
+/// The comparison is between the **first** prompt and the **second**, because
+/// the first is the one a first-turn special case would treat differently. Both
+/// are asserted to reach the agent and come back with the same *kinds* of
+/// event, so a path that accepted the opening prompt and then refused (or that
+/// silently swallowed the second) fails here.
+///
+/// What this cell pins and what it does not: the delivery path, over the
+/// production `GenericLocalTaskManager` → reverse socket →
+/// `AcpAgentSession::send_prompt` chain, for a session with no first turn. It
+/// does **not** pin the `--non-interactive` half of an empty start, because
+/// `TaskLaunchParams` has no `non_interactive` and this harness therefore
+/// launches interactively; that half is pinned at the unit layer by
+/// `direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber`
+/// and recorded under the milestone's *Known testing limitations*.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[tokio::test]
+#[serial]
+async fn test_session_prompt_drives_an_empty_session_with_no_special_case() -> Result<()> {
+    let mut log = FailureLog::new("session-prompt-drives-an-empty-session");
+    init_logging();
+    info!("Test: test_session_prompt_drives_an_empty_session_with_no_special_case");
+
+    let temp_dir = TempDir::new()?;
+    let scenario_path = scenarios_dir().join("event-types").join("llm-response-text.yaml");
+    assert!(
+        scenario_path.exists(),
+        "scenario file should exist: {}",
+        scenario_path.display()
+    );
+
+    let mut harness = LocalTaskHarnessBuilder::new(scenario_path)
+        .working_dir(temp_dir.path().to_path_buf())
+        // The sibling round-trip cell's budget, so this cell is a known
+        // quantity in this suite rather than a new one: the launch is the slow
+        // part and each turn is bounded by the idle timeout.
+        .timeout(Duration::from_secs(15))
+        .idle_timeout(Duration::from_secs(2))
+        .build()
+        .await?;
+
+    // The premise: the session exists and has run nothing. The harness's launch
+    // carries no prompt, so "no turn yet" is a property of the fixture rather
+    // than a claim — and the first prompt below is therefore the opening turn.
+    let first = harness.send_prompt("Read the auth crate and summarize it.").await?;
+    let _ = writeln!(log.file, "first={first:#?}");
+    assert!(
+        !first.is_empty(),
+        "the opening prompt to a session that has run no turn is delivered, not refused"
+    );
+    let first_kinds = kinds(&first);
+    assert!(
+        first_kinds.contains(&"text".to_string()),
+        "…and the agent replied with content, not merely a status: {first_kinds:?}"
+    );
+
+    // The second prompt: an ordinary follow-up. If the opening one had needed a
+    // path of its own, this is where the difference would show.
+    let second = harness.send_prompt("Now write a failing test for the expiry boundary.").await?;
+    let _ = writeln!(log.file, "second={second:#?}");
+    assert!(
+        !second.is_empty(),
+        "the second prompt is delivered too, so the session is a conversation and not one \
+         turn with an opening special case"
+    );
+    let second_kinds = kinds(&second);
+    assert!(
+        second_kinds.contains(&"text".to_string()),
+        "…with content of its own, which is what distinguishes a delivered prompt from one \
+         that was accepted and ignored: {second_kinds:?}"
+    );
+    // The *kinds* rather than the sequence, measured rather than assumed: this
+    // harness subscribes to the event stream at launch, so the launch's own
+    // `Status::Running` and the scenario's replay land in the FIRST
+    // collection — the two turns legitimately differ in length and order
+    // (9 events against 4 in one measured run). What must not differ is the
+    // kind of answer: a turn that was handled specially would come back
+    // without the agent's content, or with a kind the other turn never
+    // produced.
+    assert_eq!(
+        distinct(&first_kinds),
+        distinct(&second_kinds),
+        "the two turns produced the same kinds of event; a first turn with a path of its own \
+         would differ here\nfirst={first_kinds:?}\nsecond={second_kinds:?}"
+    );
+
+    harness.cleanup().await?;
+    Ok(())
+}
+
+/// The event kinds of one turn, in order.
+fn kinds(events: &[acp_client_runs_scenario::test_harness::TestEvent]) -> Vec<String> {
+    events.iter().map(|event| event.event_type().to_string()).collect()
+}
+
+/// The distinct kinds, sorted — what the two turns are compared on.
+fn distinct(kinds: &[String]) -> Vec<String> {
+    let mut distinct: Vec<String> = kinds.to_vec();
+    distinct.sort();
+    distinct.dedup();
+    distinct
+}
+
 /// Explicit harness cleanup must travel through the task manager's cancellation
 /// protocol before the owned process tree is reaped. Otherwise the recorder
 /// observes only EOF/nonzero and truthfully reports a spurious task failure.

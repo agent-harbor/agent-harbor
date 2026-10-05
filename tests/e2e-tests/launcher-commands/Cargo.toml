@@ -45,6 +45,11 @@ name = "launcher_detach"
 path = "tests/launcher_detach.rs"
 harness = true
 
+[[test]]
+name = "launcher_empty_start"
+path = "tests/launcher_empty_start.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }

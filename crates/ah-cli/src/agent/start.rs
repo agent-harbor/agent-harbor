@@ -359,8 +359,14 @@ where
 /// A one-turn direct ACP launch has no follow-up phase after its terminal
 /// status. Only interactive launches may advertise the reverse prompt channel
 /// that the dispatch loop below consumes.
-fn direct_acp_structured_prompt_enabled(non_interactive: bool) -> bool {
-    !non_interactive
+fn direct_acp_structured_prompt_enabled(non_interactive: bool, has_initial_prompt: bool) -> bool {
+    // An **empty start** is the second case, and M8's whole point: a
+    // `--non-interactive` launch with no prompt has no first turn to be
+    // terminal after, and its only turns are follow-ups. Refusing it the
+    // reverse channel would leave `ah session prompt <id>` answering "no live
+    // prompt subscriber" for exactly the session shape that exists to be
+    // prompted.
+    !non_interactive || !has_initial_prompt
 }
 
 /// Bound the launcher's second-stage write into ACP stdio. The task manager's
@@ -1484,8 +1490,24 @@ pub struct AgentStartArgs {
     /// When enabled, the agent will not wait for follow-up prompts after
     /// completing its first turn. This is equivalent to `codex exec`,
     /// `claude -p`, `cursor-agent -p`, etc. for third-party agents.
+    ///
+    /// **With no prompt this is an empty start** rather than an error: the
+    /// session is live, has an id and has run no turn. See
+    /// [`crate::common_agent_flags::empty_start_refusal`] for the combinations
+    /// that cannot wait for one.
     #[arg(long)]
     pub non_interactive: bool,
+
+    /// Attach to an existing branch created by `ah branch create` instead of
+    /// provisioning a workspace of this launch's own
+    /// (`crate::common_agent_flags::CommonAgentFlags::branch`).
+    #[arg(long = "branch", value_name = "BRANCH")]
+    pub branch: Option<String>,
+
+    /// Select this role's system prompt from the registry
+    /// ([`crate::role_prompt`]).
+    #[arg(long = "role", value_name = "NAME")]
+    pub role: Option<String>,
 
     /// Agent UI style: native (default) or ah
     ///
@@ -4307,6 +4329,76 @@ impl AgentStartArgs {
         crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
     }
 
+    // ---------------------------------------------------------------------
+    // `--role <name>` (M8)
+    // ---------------------------------------------------------------------
+
+    /// Resolve `--role` into the prompt text and the channel that carries it,
+    /// or `None` when no role was selected.
+    ///
+    /// **The** resolution: both delivery sites call this, so the registry
+    /// lookup, the three-layer configuration precedence, the refusal of an
+    /// unknown role and the channel choice happen once as a rule even though
+    /// they are applied at two points in a launch.
+    ///
+    /// The agent passed to the channel resolution is the **effective** agent,
+    /// which is what actually runs. Under `--acp` that is
+    /// [`AgentSoftware::Acp`], a bridge with no system-prompt flag of its own,
+    /// so an ACP launch resolves to `assembly` — correctly, because handing the
+    /// text to a flag the bridge does not pass is the "parsed, printed and
+    /// never delivered" failure this flag exists to avoid.
+    pub(crate) fn resolve_role_prompt(
+        &self,
+    ) -> anyhow::Result<Option<crate::role_prompt::LoadedRolePrompt>> {
+        let Some(role) = self.role.as_deref() else {
+            return Ok(None);
+        };
+        let merged =
+            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)
+                .map(|resolved| resolved.resolved_json)
+                .unwrap_or_else(|_| serde_json::Value::Null);
+        let selection = crate::role_prompt::resolve_role(role, &merged)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        selection.load(self.agent, &self.ah_lib).map(Some)
+    }
+
+    /// Prepend a pending role preamble to `text`, **taking** it so the role is
+    /// stated once rather than on every turn.
+    ///
+    /// A free-standing rule rather than two lines inside the ACP dispatch loop,
+    /// because that loop is three hundred lines of `tokio::select!` inside a
+    /// method that needs a live agent to reach: mutating the prepend there, and
+    /// mutating the `take()` to a `clone()`, each killed nothing. Here both are
+    /// one assertion.
+    pub(crate) fn prepend_role_preamble(preamble: &mut Option<String>, text: &str) -> String {
+        match preamble.take() {
+            Some(preamble) => format!("{preamble}\n\n{text}"),
+            None => text.to_string(),
+        }
+    }
+
+    /// The role prompt an **empty start** has to deliver with its first
+    /// follow-up, because it had no initial turn to prepend to and its agent
+    /// has no system-prompt channel.
+    ///
+    /// `None` whenever the role was already delivered at launch (an appended or
+    /// replaced system prompt), whenever there was an initial prompt to prepend
+    /// to, or whenever no role was selected. So the preamble rides exactly the
+    /// turn the specification calls "the initial user turn" — which for a
+    /// session started empty is the first thing anybody says to it.
+    pub(crate) fn role_preamble_for_first_follow_up(&self) -> anyhow::Result<Option<String>> {
+        if self.prompt.is_some() {
+            return Ok(None);
+        }
+        Ok(self.resolve_role_prompt()?.and_then(|role| {
+            matches!(
+                role.delivery,
+                crate::role_prompt::RolePromptDelivery::Assembly
+            )
+            .then_some(role.text)
+        }))
+    }
+
     /// Resolve the model string for the remote `AgentChoice`.
     ///
     /// Mirrors the agent-specific model precedence used on the local launch
@@ -4745,7 +4837,7 @@ impl AgentStartArgs {
     }
 
     /// Run the agent start command.
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(mut self) -> anyhow::Result<()> {
         // TPWI M17: the third-party-grant policy floor is resolved BEFORE any
         // side effect — including the remote dispatch immediately below, which
         // sends the task to a server. See `enforce_third_party_policy_floor`.
@@ -4769,6 +4861,19 @@ impl AgentStartArgs {
         // lose or duplicate. The inner invocation consumes the private scope
         // marker here and carries this root through to sandbox construction.
         self.validate_args()?;
+
+        // `--branch <id>`: run **in** a branch `ah branch create` already made,
+        // rather than provisioning a workspace of this launch's own. Resolved
+        // here — after validation, before the cgroup scope, credentials or
+        // workspace preparation — because everything below reads the branch
+        // context out of the environment, and `--cwd` has to be the branch
+        // before the workspace preparation decides whether it is already
+        // isolated.
+        if let Some(branch) = self.branch.clone() {
+            let exec_path = crate::rest_branch_cmd::attach_to_branch(&branch).await?;
+            self.cwd = Some(exec_path);
+        }
+
         #[cfg(target_os = "linux")]
         let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
             Some(crate::sandbox::acquire_delegated_cgroup_root()?)
@@ -6813,14 +6918,37 @@ impl AgentStartArgs {
 
     /// Validate command-line arguments
     fn validate_args(&self) -> anyhow::Result<()> {
-        // --non-interactive requires --prompt
-        if self.non_interactive && self.prompt.is_none() {
-            return Err(anyhow::anyhow!(
-                "The --prompt parameter is required when --non-interactive is specified.\n\
-                 In non-interactive mode, the agent needs a prompt to execute.\n\
-                 Use --prompt \"your task description\" or remove --non-interactive."
-            ));
+        // `--non-interactive` with no prompt is an **empty start**: a live
+        // session with an id that has run no turn, waiting for
+        // `ah session prompt`. It used to be refused outright here, which is
+        // what forced an agent caller to decide its whole task up front.
+        //
+        // The decision is not re-derived: it is
+        // `crate::common_agent_flags::empty_start_refusal`, the same pure rule
+        // `AgentLaunch::empty_start` reaches, so `ah agent start` and the
+        // fourteen per-agent launchers cannot come to disagree about which empty
+        // starts are supported. What remains refused is the set of
+        // combinations that leave nothing to wait in or no channel to wait on.
+        if let Some(refusal) =
+            crate::common_agent_flags::empty_start_refusal(crate::common_agent_flags::EmptyStart {
+                non_interactive: self.non_interactive,
+                has_prompt: self.prompt.is_some(),
+                cloud: false,
+                remote: self.direct_remote_base_url().is_some(),
+                no_monitoring: self.no_monitoring,
+                agent_supports_acp: self.agent.supports_acp() || self.agent == AgentSoftware::Acp,
+            })
+        {
+            return Err(anyhow::anyhow!("{refusal}"));
         }
+
+        // `--role`: resolved HERE, among the cheap refusals, and not where it
+        // is delivered. Delivery happens in `build_launch_config`, which runs
+        // after credentials and workspace preparation — so an unknown role
+        // resolved there would be reported only once a workspace had been
+        // provisioned, if the provisioning succeeded at all. A name that is not
+        // a role is a typo, and a typo must cost nothing.
+        self.resolve_role_prompt()?;
 
         // Validate task executor configuration
         let task_executor_config = self.build_task_executor_config()?;
@@ -7612,6 +7740,33 @@ impl AgentStartArgs {
         // Set prompt if provided
         if let Some(prompt) = &self.prompt {
             config = config.prompt(prompt.clone());
+        }
+
+        // `--role <name>`: the registry's system prompt for that role, on
+        // whichever channel this agent has. Applied AFTER the prompt, because
+        // the universal `assembly` channel prepends to it.
+        if let Some(role) = self.resolve_role_prompt()? {
+            match role.delivery {
+                crate::role_prompt::RolePromptDelivery::Append => {
+                    config = config.system_prompt(role.text, true);
+                }
+                crate::role_prompt::RolePromptDelivery::Replace => {
+                    config = config.system_prompt(role.text, false);
+                }
+                crate::role_prompt::RolePromptDelivery::Assembly => {
+                    // The specification's universal fallback: "prepends the
+                    // instructions to the initial user turn". For a launch that
+                    // HAS an initial turn, that is here. For an empty start it
+                    // is the first `ah session prompt`, which the ACP dispatch
+                    // loop does with the same text from the same resolution —
+                    // and an empty start reaching this arm with no channel is
+                    // why `role_preamble_for_first_follow_up` exists rather
+                    // than this silently dropping the role.
+                    if let Some(prompt) = config.prompt.take() {
+                        config.prompt = Some(format!("{}\n\n{prompt}", role.text));
+                    }
+                }
+            }
         }
 
         // Set interactive mode based on --non-interactive flag
@@ -9796,7 +9951,10 @@ impl AgentStartArgs {
 
         let (prompt_tx, mut prompt_rx) =
             tokio::sync::mpsc::channel::<DirectSocketPrompt>(ACP_PROMPT_QUEUE_CAPACITY);
-        let socket_reader_task = if direct_acp_structured_prompt_enabled(self.non_interactive) {
+        let socket_reader_task = if direct_acp_structured_prompt_enabled(
+            self.non_interactive,
+            self.prompt.is_some(),
+        ) {
             // Structured follow-up prompts travel on a dedicated reverse channel.
             // Register only after the ACP session has started: registration is the
             // readiness signal observed by the task manager, so it must not be
@@ -9995,6 +10153,14 @@ impl AgentStartArgs {
             None
         };
 
+        // An **empty start**'s role prompt rides its first follow-up. The
+        // specification's `assembly` channel prepends the role's instructions
+        // "to the initial user turn"; a session started empty has not had one
+        // yet, so its initial user turn is the first `ah session prompt`. Taken
+        // once — `take()` — so the second prompt is an ordinary prompt and the
+        // role is not restated on every turn.
+        let mut role_preamble = self.role_preamble_for_first_follow_up()?;
+
         // Drive the session until it ends, while concurrently dispatching any
         // SendPrompt frames that arrive from the task manager.
         let prompt_channel_open = socket_reader_task.is_some();
@@ -10003,7 +10169,11 @@ impl AgentStartArgs {
                 biased;
                 prompt = prompt_rx.recv(), if prompt_channel_open => {
                     match prompt {
-                        Some(prompt) => {
+                        Some(mut prompt) => {
+                            prompt.text = Self::prepend_role_preamble(
+                                &mut role_preamble,
+                                &prompt.text,
+                            );
                             if let Err(error) = dispatch_direct_socket_prompt(&mut session, prompt).await {
                                 tracing::error!(
                                     session_id = %session_id,
@@ -14636,19 +14806,112 @@ mod tests {
         );
     }
 
+    /// A one-turn non-interactive launch does not advertise the reverse prompt
+    /// channel; an **empty start** does.
+    ///
+    /// The original two rows are unchanged: a `--non-interactive` launch *with
+    /// a prompt* is terminal after its turn and must not look like a live
+    /// consumer, and an interactive launch advertises. The third row is M8's:
+    /// `--non-interactive` with **no** prompt is a session whose only turns are
+    /// follow-ups, so refusing it the channel would make
+    /// `ah session prompt <id>` answer "no live prompt subscriber" for the one
+    /// session shape that exists in order to be prompted.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
     #[test]
     fn direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber() {
         let log = create_test_log("direct-noninteractive-acp-no-prompt-subscriber");
         let _failure_log = FailureLog(log.clone());
-        let noninteractive = direct_acp_structured_prompt_enabled(true);
-        let interactive = direct_acp_structured_prompt_enabled(false);
+        let noninteractive = direct_acp_structured_prompt_enabled(true, true);
+        let interactive = direct_acp_structured_prompt_enabled(false, true);
+        let empty_start = direct_acp_structured_prompt_enabled(true, false);
         append_test_log(
             &log,
-            &format!("noninteractive={noninteractive} interactive={interactive}"),
+            &format!(
+                "noninteractive={noninteractive} interactive={interactive} \
+                 empty_start={empty_start}"
+            ),
         );
 
         assert!(!noninteractive);
         assert!(interactive);
+        assert!(
+            empty_start,
+            "an empty start's only turns are follow-ups, so it must advertise the reverse \
+             prompt channel"
+        );
+        // And an interactive launch with no prompt keeps advertising, so the
+        // new clause widened the predicate rather than replacing a case.
+        assert!(direct_acp_structured_prompt_enabled(false, false));
+    }
+
+    /// An empty start's role prompt is resolved for its **first follow-up**,
+    /// and is stated on that turn only.
+    ///
+    /// The delivery an empty start actually gets. An empty start is an ACP
+    /// launch, and the ACP bridge has no system-prompt flag of its own, so the
+    /// role takes the specification's universal `assembly` route — and a
+    /// session that has run no turn has no initial turn to prepend to, so the
+    /// turn in question is the first `ah session prompt`.
+    ///
+    /// Four rows for the decision and two for the take-once rule, because
+    /// mutating either in place killed nothing: no cell passes `--role` to the
+    /// harness that drives follow-ups, and the cell that does drive `--role`
+    /// end to end is a *prompted* launch on the agent's own channel.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_an_empty_starts_role_prompt_rides_its_first_follow_up_once() {
+        let mut args = AgentStartArgs::default_for_vm_provisioning();
+        args.role = Some("reviewer".to_string());
+        args.prompt = None;
+        // An ACP launch: the bridge carries no system prompt, so `assembly`.
+        args.agent = AgentSoftware::Acp;
+        let preamble = args
+            .role_preamble_for_first_follow_up()
+            .expect("the reviewer role resolves")
+            .expect("an ACP empty start has nowhere else to put it");
+        assert!(
+            preamble.contains("Adversarial Code Reviewer"),
+            "the reviewer role's own prompt: {}",
+            &preamble[..preamble.len().min(120)]
+        );
+
+        // An agent whose CLI *can* carry a system prompt delivers at launch
+        // instead, so there is nothing left for the follow-up.
+        args.agent = AgentSoftware::Claude;
+        assert!(
+            args.role_preamble_for_first_follow_up().expect("resolves").is_none(),
+            "a channel at launch means no preamble on the first turn"
+        );
+
+        // A prompted launch prepends to the prompt instead.
+        args.agent = AgentSoftware::Acp;
+        args.prompt = Some("work".to_string());
+        assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+
+        // And no `--role` resolves to nothing, which keeps every existing
+        // launch unchanged.
+        args.prompt = None;
+        args.role = None;
+        assert!(args.role_preamble_for_first_follow_up().expect("resolves").is_none());
+
+        // Once, not on every turn.
+        let mut pending = Some("ROLE PROMPT".to_string());
+        assert_eq!(
+            AgentStartArgs::prepend_role_preamble(&mut pending, "the first thing I say"),
+            "ROLE PROMPT\n\nthe first thing I say"
+        );
+        assert_eq!(pending, None, "taken, so the next turn is an ordinary turn");
+        assert_eq!(
+            AgentStartArgs::prepend_role_preamble(&mut pending, "the next thing"),
+            "the next thing",
+            "a role restated on every turn would be a different defect"
+        );
     }
 
     /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.
@@ -18912,6 +19175,8 @@ trust_level = "trusted"
             account: None,
             accounts_strategy: None,
             non_interactive: false,
+            branch: None,
+            role: None,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             strict_output_spec: false,
@@ -19029,6 +19294,8 @@ trust_level = "trusted"
             account: None,
             accounts_strategy: None,
             non_interactive: false,
+            branch: None,
+            role: None,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             strict_output_spec: false,
@@ -21629,6 +21896,8 @@ trust_level = "trusted"
             account: None,
             accounts_strategy: None,
             non_interactive: false,
+            branch: None,
+            role: None,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             strict_output_spec: false,

@@ -64,11 +64,40 @@ GUI-CLASS AGENTS
   in a pre-existing project's context.
 
 ARGUMENTS
-  PROMPT              Task prompt (optional in interactive mode, required with --non-interactive)
+  PROMPT              Task prompt. Optional in interactive mode, and optional
+                      with `--non-interactive` as well — see "Starting empty"
+                      below.
 
 COMMON OPTIONS
   --model <MODEL>         Model to use
   --prompt <TEXT>          Prompt text (alternative to positional PROMPT)
+  --branch <BRANCH>       Run IN a branch `ah branch create` already made,
+                           instead of provisioning a workspace of this
+                           launch's own. Takes the branch id (`branch-…`) or
+                           the `--name` it was created with, and resolves it
+                           through the same resolution `ah branch exec`,
+                           `ah branch enter` and bare `ah branch` use — so an
+                           unknown, deleted, reclaimed or un-enterable branch is
+                           refused in the same words by all four. The launch
+                           then runs with the branch context exported
+                           (`AH_BRANCH_ID`, `AH_BRANCH_PATH`, … — see
+                           [Composable-Branch-Agent-Workflow.md](../Composable-Branch-Agent-Workflow.md)),
+                           which is how the sandbox and the snapshot hooks
+                           already learn not to build a second workspace inside
+                           the branch.
+  --role <NAME>           Select this role's system prompt from the registry
+                           (`ah-lib/roles/<name>/`, overridable per role under
+                           `[prompts.roles.<name>]` — see
+                           [Configuration.md](../Configuration.md) §"`[prompts]`
+                           Section"). An unknown role is REFUSED, naming every
+                           role this host knows; a role that resolved to nothing
+                           would be indistinguishable from a working session
+                           until its output was wrong.
+                           Which channel carries it is that section's own
+                           `auto` rule over the adapter's capabilities: the
+                           agent's append flag where it has one, its replace
+                           flag otherwise, and the universal `assembly`
+                           fallback when it has neither.
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
@@ -181,7 +210,58 @@ EXAMPLES
 
   # Give the reviewer role its own Extension for this launch
   ah claude --role-with reviewer:spec-review "Implement and review the change"
+
+  # A branch of its own, an agent in it, and no prompt yet
+  branch=$(ah branch create --name auth-refactor --json | jq -r .branch_id)
+  session=$(ah claude --branch "$branch" --role implementation --non-interactive)
+  ah session prompt "$session" "Read the auth crate and summarize it."
 ```
+
+### Starting empty
+
+`--non-interactive` with **no prompt** is a supported state and not an error
+path: the session is live, has an id, has run no turn, and waits for
+[`ah session prompt <id> "…"`](session.md#ah-session-listshowlogsprompt). It is
+the shape a person already gets by launching the agent bare in a checkout, and
+the shape an agent caller needs — because deciding the whole task up front is
+the opposite of how an agent works. It wants a workspace first and a
+conversation second.
+
+Two consequences, both deliberate:
+
+- **An empty start is an ACP launch.** The reverse channel `ah session prompt`
+  is delivered over is the ACP session's, so the `--acp` flavour is selected for
+  an agent that has one, and an agent with no ACP flavour is refused rather than
+  launched into a live session nothing could drive. One consequence for
+  `--role`: the effective agent of an ACP launch is the bridge, which has no
+  system-prompt flag, so an empty start's role prompt always takes the
+  `assembly` route and rides the first `ah session prompt` (see
+  [Configuration.md](../Configuration.md) §"`[prompts]` Section").
+- **`auto` differs for this one shape.** A _prompted_ direct launcher keeps the
+  foreground under `auto`, because Agent Harbor launches agents by invoking
+  these very commands inside an `IN_AGENT_SHELL` shell. An empty start may read
+  that signal, because **every launch Agent Harbor makes carries work** — `ah
+review` always passes `--prompt-file` — so `--non-interactive` with no prompt
+  at all is never Agent Harbor launching an agent. It is a caller asking for a
+  session to drive. So in an agent shell an empty start prints the session id
+  and returns; outside one it holds the foreground, which is the interactive
+  path a person gets. That is the _only_ decision the person-versus-agent split
+  is, and it is taken as the `auto` parameter
+  [Auto-Daemonization.md](../Auto-Daemonization.md) already makes each command
+  supply.
+
+A prompt counts as given when it is **named**, by argument or by
+`--prompt-file`; whether the file can be read is a separate question, answered
+where the prompt is used. So `ah review`, which gives every reviewer a
+`--prompt-file`, is never on this path.
+
+What is still refused, because each leaves nothing to wait in or no channel to
+wait on: `--cloud` (the agent is a vendor's hosted product driven through
+browser automation, so there is no local session to prompt), a Direct API base
+URL (the launch creates a task on a _server_, whose contract rejects an empty
+prompt), `--no-monitoring` (it is exactly what leaves the task-manager socket
+unallocated, so nothing would register a prompt subscriber), and an agent with
+no ACP flavour.
 
 ## 20a) Provisional Implemented Command Inventory
 

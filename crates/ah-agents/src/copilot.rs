@@ -835,6 +835,7 @@ mod tests {
             mcp_servers: vec![],
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         }
     }
 
@@ -1705,6 +1706,7 @@ mod tests {
             mcp_servers,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1826,6 +1828,7 @@ mod tests {
             mcp_servers,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1876,6 +1879,7 @@ mod tests {
             mcp_servers: vec![], // No MCP servers
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let result = agent.prepare_launch(config).await;

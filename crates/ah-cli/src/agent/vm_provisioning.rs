@@ -260,6 +260,8 @@ impl AgentStartArgs {
             accounts_strategy: None,
             output_format: ah_domain_types::OutputFormat::Text,
             non_interactive: true,
+            branch: None,
+            role: None,
             agent_ui_style: ah_domain_types::AgentUiStyle::Native,
             strict_output_spec: false,
             llm_api: None,

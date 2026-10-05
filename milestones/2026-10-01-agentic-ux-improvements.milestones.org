@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the last leg, and it is now closed too: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrived and nothing was published -- measured as an A/B on one fixture and filed. The fix is a **socket rather than a path**: `ah agent start`, which built the sandbox, is outside it, still holds the supervisor's coordinates and lives exactly as long as the launch, so it binds an append-only endpoint (`AH_SUPERVISOR_NOTIFY_SOCKET`), bind-mounts the socket's private directory the way the task-manager socket's already is, and re-adds the variable after the allowlist the way `AH_SESSION_ID` already is. The allowlist is deliberately **unchanged**, and a unit cell now asserts it still drops the pair, because a database path is a read-write handle to the supervisor's entire ledger where the channel needs "append one event" -- and in static mode that write is default-denied anyway. The endpoint fixes its recipient, database, organization, confirming session and workspace at bind time, admits no request field that could change any of them, and runs `verify_confirmation` on the substrate's own side of the boundary, so a request is a claim and never an event. A sibling endpoint rather than a verb on `AH_NOTIFICATION_SOCKET` for a measured reason: that socket's *name* is on the allowlist but the recorder allocates it under the OS temp directory and the sandbox mounts a private `/tmp`, so from inside a default launch the name arrives and the socket is not there — re-measured (the private `/tmp` holds the sandbox's own two DNS stubs and nothing else, and nothing bind-mounts the socket's directory), and filed as a defect in that socket rather than left as a fact about this one. `AH_SUPERVISOR_DAEMON_DB_PATH` is narrowed rather than retired -- the endpoint is built out of it, so it stays the carrier inside the substrate's own launch chain, and an untrusted agent sees it only under `--no-sandbox`, where the process that would host an endpoint `exec`s the agent and cannot outlive it. The notification suite is a two-by-two over the two axes that break different things (launch shape, sandbox posture) plus a retraction cell, mutation-measured: dropping the endpoint from the sandbox environment, never binding one, or making `ah agent issue confirmed` ignore it kills both sandboxed publish cells and nothing else; dropping `ah review`'s export kills both reviewer cells and nothing else. The sandbox is asserted to have really engaged rather than assumed — measured from inside the agent: four namespaces different from the host's, `/` a fresh tmpfs, `/tmp` private with four entries against the host's 5267, `/etc/shadow` unreadable, and the endpoint's socket directory its own bind mount in `mountinfo` — because a cell named "sandboxed" that degraded to a pass-through would prove the opposite of what it claims, and there is no fallback to degrade to. That fix's own verification pass then found three things it had claimed rather than measured, and they are the honest residue of this deliverable. **Seven sites were unpinned, not one**: `ah agent issue withdrawn`'s route, the `reports_dir` half of the containment rule, the protocol check, the size bound, the one-request-per-connection rule and `workspace_root_for`'s repository walk all killed nothing — the first because `ah agent issue` has two commands choosing their route separately, the second because `reports_dir` *is* a reviewer report's whole address, so the rule held on one field and left the host-wide probe on the other. Six now have cells, each verified to fail with its site mutated back, and only the bind mount remains unpinned. **The endpoint had a liveness defect no mutation would find**: a peer that connected and sent nothing was inside every size bound there is, and the accept loop read it inline, so one connection wedged the channel for the rest of the launch while `ah agent issue` blocked forever rather than failing — each connection is now read on its own task under a deadline, with the answers still serialized. And **the narrowing of `AH_SUPERVISOR_DAEMON_DB_PATH` was stated two ways that do not hold**: the boundary is the Linux local sandbox's rather than a flag's (several Linux no-sandbox shapes do outlive the agent, and macOS and Windows hand the pair to a *sandboxed* agent because neither arm filters the environment and neither binds an endpoint — filed), and "the two routes are never both live" needed a fix rather than a claim, because a nested unsandboxed launch inherited its parent's endpoint and had its confirmation refused; the endpoint's name is now scrubbed by `INTERNAL_ENV_VARS` on every arm. The general rule the two un-tickings earned: **if a flag changes which code path runs, the default value of that flag needs a cell of its own** — and the rule this pass earned: **a mutation table measures the rows it lists and says nothing about the rows nobody wrote down.** The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 is complete. M7 is complete too, and it closed two thirds of the defect it is named for. The run that reported `succeeded: 3 reviewers, 3 passed, 0 failed` while its last printed line was an error had a shape no narrower test could see: the reviewer *phase* failed -- a nudge that could not be delivered -- with all three reviewers' passing reports already on disk, so the roll-up from verdicts was honest and complete and the error reached neither the stored report nor the published event. A review run now has **six** phases rather than three booleans, a phase that has not resolved is not a success, and a phase that errored fails the run whatever its workers said; `RunStep`'s own documentation was already the rule ("a fan-out has parts that can fail with every worker reporting success"), and the reviewer phase was the one part that had no step. The deliverable about terminal state was done two ways, because it has a guard half and a behaviour half: `finish_run_with_phases` refuses a terminal parent over a pending phase, at the one method that writes that status and for the reason M2 put the children ordering there; and the report write and the `session.finished` publish moved from *before* the archive and the teardown to *after* them, which nothing was lost by -- every narrative is already in memory by then -- and which bought a deterministic proof of the ordering rather than a sampled one, because a `finished` report *written by the fan-out* always carries a resource disposition and so a disposition-less one is the signature of the move being undone -- scoped to the fan-out because the in-place shape has no post-reviewer phase and its backstop writer states no disposition. Retries are first-class in both surfaces from one ledger, counted *before* each nudge is awaited because the filed run failed on delivery and a count carried in the gate's return value would have read zero for exactly it. Phase is legible by **pull**, never by push: the channel's own § 2 lists phase transitions among the things it does not carry, and that stands. The verification pass is where the work was. **Four sites were unpinned, not one**: the phase-recording call sites (the plan's `review_loop_modes` entry calls the writer directly, so it pins the writer and not the caller), the retry accounting on `run_single_reviewer` -- the gate site a caller reaches by passing *no flags at all* -- the publish/report ordering, and `wait_for_parallel_reviewers`'s accounting, whose runner is chosen by stdout being a terminal and so is unreachable end to end. Each now has a cell, and three of them are cells the plan did not have. The in-place cell also **found the precondition for its own deliverable**: `start_report` was reached only from `run_prepared_reviewers` and the detached launcher, so a foreground in-place single-reviewer run -- `ah review`'s default shape -- stored *no session report at all*, and the single advertised retrieval interface answered "no report for <id>" for the default invocation. A third unpinned site was found and closed by M7's own verification pass, together with one defect: `record_report_progress`'s write of the retry ledger onto a *live* report was read by nothing, and `ah session show` printed a `Retries:` line for every gated child while `ah session report` filtered the ones that needed no nudge -- two projections of one record disagreeing, which is the deliverable's own failure condition. The pass also established by A/B that M7's reporting works in the **default sandboxed** configuration and that only the fixture's own `FAKE_CLAUDE_BEHAVIOR` knob fails to cross the allowlist, which is the confusion that un-ticked M6 twice. Two sites remain unpinned and are named rather than implied: the `collection`/`merge`/`post-completion` predicates (equally unpinned before M7, and closing them needs a shim that knows which reviewer it is so two branches can really conflict) and the call site passing the pending-phase list, which is observationally identical to `&[]` while production resolves every phase before settling. The filed issue is **narrowed rather than deleted**: the recording daemon's shutdown runs *after* the event, the report and the session row are all terminal -- measured at ten seconds of a twenty-seven-second run -- and `finish_review_invocation` folds its failure into the exit status, so the original title restates itself at a site whose fix is a location problem rather than a predicate. M8 and M9 remain the highest-value entry points for an agent caller.
-  :last_updated: 2026-10-04
+  :next_steps: M1-M5 have landed, and M6 all but its third deliverable. The slice that makes a fan-out visible and truthful is complete -- parentage is recorded at the one spawn point, `ah session children|tree` reads it, and a child whose agent has exited says so without lying about its workspace -- and so is the slice that makes a launch returnable: one resolver, one `clap` struct, one mechanism, twelve commands, with each command's `auto` declared and argued in `LAUNCHING_COMMANDS`. Both residuals M3 handed to M4 are closed: the detach handoff settles on every failing path of its own, structurally rather than by each caller remembering to, and the recording-daemon settlement now has the run-directory seam it needed and an entry. M8 and M9 remain the highest-value entry points, because they are what an agent needs before it can use Agent Harbor at all rather than merely observe it more clearly; M8 in particular unblocks the distributable skill in `ah-lib/skills/`. M5 has landed: `ProgressChannel::attach` now resolves its recipient from two sources through one function, an enclosing `AH_SESSION_ID` still winning and the run's own registered session as the fallback, so a run launched from a plain shell publishes to a queue that resolves instead of publishing nothing. The precedence is the one the filed issue asked for rather than the one M5's own deliverable sentence described, and the milestone records why: M4 made every detached child hold a registration of its own, so preferring the registration would have redirected twelve commands' `session.finished` away from the agent waiting on it. M5's verification pass added the one layer its plan did not have: an end-to-end cell that runs the real `ah review --detach` with `AH_SESSION_ID` removed, because a resolver test cannot tell whether a *call site* passed the registration or `None`, and with all four sites mutated to `None` thirty-three cells across the notification suites stayed green. M6 is one leg short of complete. `issue.confirmed` exists and the gate in front of it is in the type system -- `verify_confirmation` reads the artifact off disk and is the only way to obtain the `VerifiedConfirmation` the publisher accepts, so no signature anywhere turns an agent's assertion into a `Trust::Substrate` event. `ah agent issue confirmed|withdrawn|show` exist, the event's `follow_up` runs verbatim, deleting the issue file retracts it, and a re-confirmation costs one line. The third deliverable -- the sentence the milestone is named after -- was un-ticked by M6's verification pass and is now **two thirds** closed: a reviewer that `ah review` launched reaches its supervisor unaided **when the sandbox is off**, which is not the default. The diagnosis is the valuable part, because the defect was two independent breaks with one shape. `AH_SESSION_ID` had been made to carry two different facts -- *which session am I*, which a recorded sub-session genuinely needs and which the launcher rightly overwrites with its own recording id, and *which session is waiting on me*, which M5 made the winning source for notification recipients -- so the overwrite silently destroyed the second. And naming the right session was only half: `ah review` repoints a reviewer's `AH_HOME`/`AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` and a direct launcher *scrubs* both before the agent starts, so a child resolved a database no supervisor monitor has open -- measured from the agent's own environment dump, where both read `<unset>`. The fix is one variable per fact, travelling as a pair: `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`, exported together by one helper from the two components that break a child's inheritance, with the database resolved there because the child's view of it has already been taken away, and the override honoured only when the supervising session named the recipient. M5's precedence is refined rather than reversed -- an enclosing session still outranks the run's own registration; what changed is which variable names it -- and M5's deliverable and the resolver cell record that, with M5's four combinations asserted unchanged. Mutation-measured one site at a time: the launcher's export is killed by the new direct-launcher e2e cell and the launcher unit cell, `ah review`'s export by the new reviewer e2e cell and nothing else, the database override and the resolver branch by both e2e cells; the forwarding branch's database half is pinned by the unit cell only, because a reviewer's own process still carries the pair from the coordinator. Three things the plan did not name: the producer's "nothing was published" line asserted a cause it had not established (it blamed the recipient when `attach` also answers `None` for an unopenable database -- exactly the half that was failing) and now names both requirements; `ah --config <path> claude ...` cannot be recorded at all, because `build_no_record_command_from_args` inserts `--no-record` at position 1 of a rebuilt argv on the assumption that position holds the subcommand, so a preceding `--config` is separated from its value (and making that flag `global` does not fix it); and `a_detached_run_outside_any_session_publishes_to_its_own_queue` has a second read-before-write race of its own (the run's report is written before its session row is settled), measured at 1/6 failures at HEAD against 2/6 with this tree -- and re-measured by the fix's own verification pass at 0/6 and 1/6 -- and recorded on the existing issue rather than attributed to this work. The verification pass of the fix then found the last leg, and it is now closed too: the Linux local sandbox builds the agent's environment from a closed allowlist that neither new variable is on, so in the default (sandboxed) configuration the pair never arrived and nothing was published -- measured as an A/B on one fixture and filed. The fix is a **socket rather than a path**: `ah agent start`, which built the sandbox, is outside it, still holds the supervisor's coordinates and lives exactly as long as the launch, so it binds an append-only endpoint (`AH_SUPERVISOR_NOTIFY_SOCKET`), bind-mounts the socket's private directory the way the task-manager socket's already is, and re-adds the variable after the allowlist the way `AH_SESSION_ID` already is. The allowlist is deliberately **unchanged**, and a unit cell now asserts it still drops the pair, because a database path is a read-write handle to the supervisor's entire ledger where the channel needs "append one event" -- and in static mode that write is default-denied anyway. The endpoint fixes its recipient, database, organization, confirming session and workspace at bind time, admits no request field that could change any of them, and runs `verify_confirmation` on the substrate's own side of the boundary, so a request is a claim and never an event. A sibling endpoint rather than a verb on `AH_NOTIFICATION_SOCKET` for a measured reason: that socket's *name* is on the allowlist but the recorder allocates it under the OS temp directory and the sandbox mounts a private `/tmp`, so from inside a default launch the name arrives and the socket is not there — re-measured (the private `/tmp` holds the sandbox's own two DNS stubs and nothing else, and nothing bind-mounts the socket's directory), and filed as a defect in that socket rather than left as a fact about this one. `AH_SUPERVISOR_DAEMON_DB_PATH` is narrowed rather than retired -- the endpoint is built out of it, so it stays the carrier inside the substrate's own launch chain, and an untrusted agent sees it only under `--no-sandbox`, where the process that would host an endpoint `exec`s the agent and cannot outlive it. The notification suite is a two-by-two over the two axes that break different things (launch shape, sandbox posture) plus a retraction cell, mutation-measured: dropping the endpoint from the sandbox environment, never binding one, or making `ah agent issue confirmed` ignore it kills both sandboxed publish cells and nothing else; dropping `ah review`'s export kills both reviewer cells and nothing else. The sandbox is asserted to have really engaged rather than assumed — measured from inside the agent: four namespaces different from the host's, `/` a fresh tmpfs, `/tmp` private with four entries against the host's 5267, `/etc/shadow` unreadable, and the endpoint's socket directory its own bind mount in `mountinfo` — because a cell named "sandboxed" that degraded to a pass-through would prove the opposite of what it claims, and there is no fallback to degrade to. That fix's own verification pass then found three things it had claimed rather than measured, and they are the honest residue of this deliverable. **Seven sites were unpinned, not one**: `ah agent issue withdrawn`'s route, the `reports_dir` half of the containment rule, the protocol check, the size bound, the one-request-per-connection rule and `workspace_root_for`'s repository walk all killed nothing — the first because `ah agent issue` has two commands choosing their route separately, the second because `reports_dir` *is* a reviewer report's whole address, so the rule held on one field and left the host-wide probe on the other. Six now have cells, each verified to fail with its site mutated back, and only the bind mount remains unpinned. **The endpoint had a liveness defect no mutation would find**: a peer that connected and sent nothing was inside every size bound there is, and the accept loop read it inline, so one connection wedged the channel for the rest of the launch while `ah agent issue` blocked forever rather than failing — each connection is now read on its own task under a deadline, with the answers still serialized. And **the narrowing of `AH_SUPERVISOR_DAEMON_DB_PATH` was stated two ways that do not hold**: the boundary is the Linux local sandbox's rather than a flag's (several Linux no-sandbox shapes do outlive the agent, and macOS and Windows hand the pair to a *sandboxed* agent because neither arm filters the environment and neither binds an endpoint — filed), and "the two routes are never both live" needed a fix rather than a claim, because a nested unsandboxed launch inherited its parent's endpoint and had its confirmation refused; the endpoint's name is now scrubbed by `INTERNAL_ENV_VARS` on every arm. The general rule the two un-tickings earned: **if a flag changes which code path runs, the default value of that flag needs a cell of its own** — and the rule this pass earned: **a mutation table measures the rows it lists and says nothing about the rows nobody wrote down.** The earlier M6 findings stand: the issue *filename* is agent-chosen and is validated as a name over `[A-Za-z0-9._-]`; the `:executive_summary:` deliverable contradicted a sentence of the spec and the spec is amended with the reasoning, narrowed because the gate is the *presence* of a property every milestones file carries; and the producer's blank-confirming-session gate now has a cell. M6 is complete. M7 is complete too, and it closed two thirds of the defect it is named for. The run that reported `succeeded: 3 reviewers, 3 passed, 0 failed` while its last printed line was an error had a shape no narrower test could see: the reviewer *phase* failed -- a nudge that could not be delivered -- with all three reviewers' passing reports already on disk, so the roll-up from verdicts was honest and complete and the error reached neither the stored report nor the published event. A review run now has **six** phases rather than three booleans, a phase that has not resolved is not a success, and a phase that errored fails the run whatever its workers said; `RunStep`'s own documentation was already the rule ("a fan-out has parts that can fail with every worker reporting success"), and the reviewer phase was the one part that had no step. The deliverable about terminal state was done two ways, because it has a guard half and a behaviour half: `finish_run_with_phases` refuses a terminal parent over a pending phase, at the one method that writes that status and for the reason M2 put the children ordering there; and the report write and the `session.finished` publish moved from *before* the archive and the teardown to *after* them, which nothing was lost by -- every narrative is already in memory by then -- and which bought a deterministic proof of the ordering rather than a sampled one, because a `finished` report *written by the fan-out* always carries a resource disposition and so a disposition-less one is the signature of the move being undone -- scoped to the fan-out because the in-place shape has no post-reviewer phase and its backstop writer states no disposition. Retries are first-class in both surfaces from one ledger, counted *before* each nudge is awaited because the filed run failed on delivery and a count carried in the gate's return value would have read zero for exactly it. Phase is legible by **pull**, never by push: the channel's own § 2 lists phase transitions among the things it does not carry, and that stands. The verification pass is where the work was. **Four sites were unpinned, not one**: the phase-recording call sites (the plan's `review_loop_modes` entry calls the writer directly, so it pins the writer and not the caller), the retry accounting on `run_single_reviewer` -- the gate site a caller reaches by passing *no flags at all* -- the publish/report ordering, and `wait_for_parallel_reviewers`'s accounting, whose runner is chosen by stdout being a terminal and so is unreachable end to end. Each now has a cell, and three of them are cells the plan did not have. The in-place cell also **found the precondition for its own deliverable**: `start_report` was reached only from `run_prepared_reviewers` and the detached launcher, so a foreground in-place single-reviewer run -- `ah review`'s default shape -- stored *no session report at all*, and the single advertised retrieval interface answered "no report for <id>" for the default invocation. A third unpinned site was found and closed by M7's own verification pass, together with one defect: `record_report_progress`'s write of the retry ledger onto a *live* report was read by nothing, and `ah session show` printed a `Retries:` line for every gated child while `ah session report` filtered the ones that needed no nudge -- two projections of one record disagreeing, which is the deliverable's own failure condition. The pass also established by A/B that M7's reporting works in the **default sandboxed** configuration and that only the fixture's own `FAKE_CLAUDE_BEHAVIOR` knob fails to cross the allowlist, which is the confusion that un-ticked M6 twice. Two sites remain unpinned and are named rather than implied: the `collection`/`merge`/`post-completion` predicates (equally unpinned before M7, and closing them needs a shim that knows which reviewer it is so two branches can really conflict) and the call site passing the pending-phase list, which is observationally identical to `&[]` while production resolves every phase before settling. The filed issue is **narrowed rather than deleted**: the recording daemon's shutdown runs *after* the event, the report and the session row are all terminal -- measured at ten seconds of a twenty-seven-second run -- and `finish_review_invocation` folds its failure into the exit status, so the original title restates itself at a site whose fix is a location problem rather than a predicate. M8 is **one deliverable short** after its verification pass, and is otherwise the first milestone in this campaign that an agent caller can *use* rather than observe. The surface is the one the plan named and the implementation is narrower in some places and wider in others. Narrower: the macro's prompt argument was already `Option<String>`, so the human path already started empty, and the single refusal that stood in the agent's way was `AgentStartArgs::validate_args`'s "The --prompt parameter is required when --non-interactive is specified". Wider: that refusal was only half of it. The *second* gate is the finding of this milestone, and no part of the plan predicted it — `direct_acp_structured_prompt_enabled` was `!non_interactive`, documented "a one-turn direct ACP launch has no follow-up phase after its terminal status", which is true of a prompted non-interactive launch and the exact opposite of a session started empty, whose only turns are follow-ups. An empty session would have been live and permanently unaddressable, with every flag test green. It is now `!non_interactive || !has_initial_prompt`, the prompted row unchanged. The person-versus-agent split is M4's `auto` parameter and nothing new: `LaunchingCommand::agent_launcher_empty_start` beside `agent_launcher`, one cell different, and M4's finding is respected rather than reversed — a prompted `ah claude` keeps `DetachAuto::Explicit`, because an `ah claude` that detached on `IN_AGENT_SHELL` would detach every reviewer of every review, and the empty start may read that signal only because **every launch Agent Harbor makes carries work** (`ah review` through `build_launcher_args_with_account`'s unconditional `--prompt-file`, the detached re-exec through the argv it replays), which is measurable rather than asserted. `LAUNCHING_COMMANDS` is unchanged. `--branch` is an export plus a working directory rather than a new isolation mechanism, through the same `prepare_branch_launch` `ah branch exec`, `enter` and bare `ah branch` already share — four commands now, and an unknown branch is refused in those commands' own words. `--role` turned out to be the largest piece, because the registry's assets and its specification both pre-dated the campaign and **nothing read them**: no `PromptsConfig`, no `Capability::AppendSystemPrompt`, and `grep -rn 'prompts\.roles'` hitting only `specs/` and `milestones/`. `crate::role_prompt` is the reader, the three configuration layers are all consulted, the refusal lists the built-ins *and* whatever `[prompts.roles.*]` adds, and a capability is declared only where the adapter actually passes the flag — Claude Code's `--append-system-prompt`, now in its `prepare_launch`, proved end to end by a real agent's request through the proxy against a control launch without the flag. `ah session new` shares the launcher macro's flags by flattening the same structs *and* its body by moving the macro's three hundred lines into `AgentLaunch`, because flags that agree while bodies diverge are the same drift one level down; its agent resolution refuses rather than defaulting, which is the deliverable's own failure clause. Three things the plan did not have: the `--no-record` re-exec inserted the flag at a hard-coded position 1, which is right for every existing one-word caller and makes `ah session new` into `ah session --no-record new` — the same shape as the filed `ah --config <path> claude` defect; `ah session prompt <id> "…"`, the spelling this milestone, the session spec, `specs/Auto-Daemonization.md` and the skill all write, answered "unexpected argument" until now (M4 had recorded that the documented line "reads well and does not run" and printed `--message` instead), so the message is now an optional positional with `--message` untouched; and the skill's own core loop was wrong in two ways that only running it exposes — `session=$(ah session new --branch …)` would have captured four lines of coordinate block rather than an id, and without `--non-interactive` an agent caller would have been handed a TUI. The honest residue is recorded under *Known testing limitations* and is about *reach*, not correctness: the reverse channel an empty session waits on is registered only by `run_acp_with_socket_forwarding`, which still wants `AH_TASK_MANAGER_DIRECT_SOCKET=1` and `--no-sandbox`, so the drive is proven through the harness and at the CLI boundary rather than in a default sandboxed configuration; `TaskLaunchParams` has no `non_interactive`, so no single cell is both empty and non-interactive end to end; a `--no-record` empty start outside a recorder has no channel and is deliberately not refused, because the recorder's own re-exec passes that flag *with* the socket set; and the role prompt's `Replace` channel and its ACP first-follow-up delivery are each pinned at one layer only. M8's verification pass un-ticked `ah session new`'s own leading clause, and the reason is the shape this campaign has now met thirteen times: *the rule is pinned and the reader is not*. `choose_session_agent` is correct and mutation-pinned, and `resolve_session_new_agent` calls `load_config(None, None, None)` — so it consults neither the repository layer nor the global `--config`, which is the one layer an existing fixture proves `default-agents` parses in, and the user layer it does consult was measured to **reject the key outright** (a file holding `editor` alone resolves; the same file with any `default-agents` entry makes the whole layer vanish, `editor` included). So `ah session new` is usable only with `--agent`, which is also why the skill's loop now passes it. The pass also found the distributed skill's core loop still did not run: `--non-interactive` does not return the caller's turn, because an empty start's `auto` is the `IN_AGENT_SHELL` clause and nothing marks the shell an agent reads the skill in — measured at 45 seconds in the foreground with no id printed, fixed with `--detach`, re-measured at 0 seconds. Two table rows were corrected rather than restated: the `--prompt-file` site was *not* pinned by nothing (M4's own chain cell kills it, at 24 of 108 pairs), and `attach_to_branch`'s provider path did not need a ZFS host after all — the *observation* did, the *rule* did not, so it is now one function with a two-row unit cell. M9 is next, and `ah executor list` / `show` is the one command in the skill's documented flow that still does not exist.
+  :last_updated: 2026-10-05
   :current_milestone: M8
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6), and a run now tells the truth about its own outcome: six phases rather than three booleans, a phase that has not resolved is not a success, and the exit status, the published `session.finished` and the stored report are three views of one run that agree -- with the retries a run spent, and the resources it did not give back, in the one interface a reader is told to use (M7, complete).
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6), and a run now tells the truth about its own outcome: six phases rather than three booleans, a phase that has not resolved is not a success, and the exit status, the published `session.finished` and the stored report are three views of one run that agree -- with the retries a run spent, and the resources it did not give back, in the one interface a reader is told to use (M7, complete). And M8 has landed all but one deliverable, which is the milestone an agent caller needs before it can use Agent Harbor at all: `ah claude --branch <id> --role implementation --non-interactive` with no prompt is a live session with an id that has run no turn, `ah session new` refuses rather than defaulting (its `default-agents` reader is the one un-ticked deliverable: the resolution is correct and the layers it reads are not), `ah session prompt <id> "…"` drives it with no special case for how it began, and the person-versus-agent split is M4's `auto` parameter rather than a second mechanism -- with the role prompt registry read for the first time since it was specified, and delivered into a real agent's upstream system prompt.
   :END:
 
 * Introduction
@@ -452,7 +452,183 @@
     genuinely survives -- in the narrowed issue above. Stated here because a
     reviewer checking the deliverable against its own words should find out that
     it was satisfied by a different route and why.
-
+  - *M8's empty session is driveable on the ACP path, and that path is
+    narrower than the default.* =run_acp_with_socket_forwarding= is the only
+    launcher-side registrar of a prompt subscriber
+    (=crates/ah-cli/src/agent/start.rs=), and =should_use_acp_socket_forwarding=
+    admits it only when the effective agent is =Acp=, a task-manager socket
+    exists, the sandbox is **off**, and =AH_TASK_MANAGER_DIRECT_SOCKET=1=. M8
+    opens the one gate that was *categorically* closed —
+    =direct_acp_structured_prompt_enabled= refused the channel to every
+    =--non-interactive= launch, so an empty session could not have registered one
+    whatever its environment — and leaves those three environmental conditions
+    exactly as they were. So =ah session prompt <id>= reaches an empty session
+    from =LocalTaskHarness= (which sets the variable) and from a =--no-sandbox=
+    ACP launch, and not from a default sandboxed one. This is the rule M6 earned
+    applied in reverse: the flag that changes which code path runs has a cell for
+    each of its values here (=direct_noninteractive_acp_launcher_does_not_advertise_prompt_subscriber=
+    covers the three rows), and what is *not* claimed is a default-configuration
+    end-to-end drive. Closing it is a change to when the direct-socket path is
+    selected, which is a decision of its own rather than a detail of this
+    milestone.
+  - *=TaskLaunchParams= has no =non_interactive=, so M8's harness cell launches
+    interactively.* =test_session_prompt_drives_an_empty_session_with_no_special_case=
+    drives a session that has run no turn — the harness's launch carries no
+    prompt, which is the substance of an empty start — but it cannot also carry
+    the =--non-interactive= half, because the multiplexer's launch parameters
+    have no field for it and threading one through is a change to that
+    launcher's contract. The =--non-interactive= half is pinned at the unit layer
+    (the predicate's three rows) and at the CLI boundary (a printed session id
+    that =ah session show= resolves), and not in one cell end to end.
+  - *An empty start under =--no-record= has no prompt channel and is not
+    refused.* The four refusals are =--cloud=, a Direct API base URL,
+    =--no-monitoring= and an agent with no ACP flavour. =--no-record= outside a
+    recorder leaves =AH_TASK_MANAGER_SOCKET= unset, which is the same "no
+    channel" condition =--no-monitoring= is refused for — but it is
+    *conditional on the ambient environment*, because the recorder's own re-exec
+    passes =--no-record= **with** the socket set. A flag-shaped rule would
+    therefore refuse the production re-exec, and an environment-shaped one would
+    be a fourth reader of a variable the launcher already reads twice. Left
+    unrefused rather than refused wrongly, and stated here so a caller that
+    starts empty with =--no-record= knows what it has.
+  - *The role prompt's =Replace= channel is pinned at the unit layer only.*
+    =auto= prefers appending and Claude Code has both flags, so
+    =--system-prompt= is reached only by an explicit
+    =[prompts.roles.<role>] system-prompt-mode = "full"=. The arm is asserted in
+    =test_the_delivery_channel_follows_the_adapters_capability=; no cell drives a
+    real agent through it, because that needs a configuration fixture whose only
+    difference from the =Append= cell is one TOML key, and the proxy capture
+    cannot tell an appended system prompt from a replacing one.
+  - *=--role= on an **ACP** launch is delivered with the first follow-up, and
+    **no end-to-end cell reaches that path.*** An ACP launch's effective agent
+    is =AgentSoftware::Acp=, a bridge with no system-prompt flag of its own, so
+    the channel resolves to =assembly= — and an empty start has no initial turn
+    to prepend to, so the preamble rides the first =ah session prompt= and is
+    =take()=n so it is not restated. =role_prompt_delivery.rs= drives the
+    =Append= channel on a prompted non-ACP launch, which is the one a proxy
+    capture can read. The first-follow-up path is pinned at the **unit** layer
+    only, and that was *measured rather than assumed*: dropping the resolution
+    and dropping the prepend each killed nothing, in both the harness suite
+    (which passes no =--role=) and the role suite (whose launch is prompted). So
+    both were extracted into reachable functions — =prepend_role_preamble= and
+    =role_preamble_for_first_follow_up= — and
+    =test_an_empty_starts_role_prompt_rides_its_first_follow_up_once= pins the
+    decision and the take-once rule. What remains unpinned is the single line in
+    the ACP dispatch loop that *calls* them, because reaching it needs a live
+    agent and a harness that can pass a role.
+  - *=@spec= is stated in this campaign's Verification preambles and is not an
+    attribute.* Recorded under M4 and restated here because M8 is the first
+    milestone to **act** on it: its entries carry =@tag= lines only, and the
+    specifications they would have named are named in the preamble's prose
+    instead.
+  - *Eight of M8's sites were pinned by nothing, and the mutation pass is what
+    found them.* Every one was closed; they are listed because the closures are
+    what several of M8's cells are *for*, and because the shape repeats. Five
+    were **"the rule is pinned and the reader is not"**: the handler that chose
+    between =ah session prompt='s two message spellings, the =ah-lib= loader's
+    tier interpolation, the reader of =AH_API_BASE_URL= behind the remote
+    refusal, the resolution of an empty start's role preamble, and the prepend
+    that delivers it — in each case a cell asserted the pure rule and nothing
+    asserted the call that supplies its input. Two were **"the same rule is
+    enforced twice, and only the late one was observed"**: the role refusal
+    among the launch's cheap refusals (also enforced at delivery, by which time
+    a workspace has been built) and the launcher's own empty-start refusal (also
+    enforced in =validate_args=, by which time an agent caller has been handed
+    coordinates for a session that will never be addressable). One was
+    **"nothing exercises the shape Agent Harbor itself uses"**: reading
+    =--prompt-file= as "no prompt" would have made every reviewer of every
+    review an empty start and detached it, which is the exact outcome M4's
+    finding exists to prevent. *That last row is corrected by M8's verification
+    pass and is the one claim in this table that was wrong*: it read "no cell
+    passed =--prompt-file= at all", and M4's own chain cell
+    (=test_every_launching_command_resolves_detach_through_one_helper=) passes
+    =--prompt-file /nonexistent/prompt.md= for six of its twelve commands, so
+    the site was pinned before M8 wrote a cell for it. Re-measured on a clean
+    binary: with the =prompt_file= clause dropped the chain cell reports *24 of
+    108 (command, chain row) pairs disagreed* and M8's own
+    =test_an_agent_caller_gets_an_id_and_a_person_gets_a_tui= fails with it. The
+    new cell is still worth its lines — it reads the shape positively, from a
+    prompt file that *exists* — but it closed a site that had a killer, and the
+    original row was almost certainly a reading of the contaminated binary the
+    next entry describes. The remaining unpinned site is **closed too**, and by
+    the remedy this same table used twice: =attach_to_branch= returning the
+    branch's *visible* path instead of its *provider* path is observationally
+    identical for a =worktree= branch, which is what the portable fixture
+    creates, so distinguishing them *end to end* does need a =cow-overlay=
+    branch bound over its source — but the *decision* does not need a
+    filesystem at all. It is now =branch_context::launcher_working_directory=,
+    one function over a =BranchView=, and
+    =test_a_launcher_attaching_to_a_branch_runs_at_the_provider_path= asserts
+    both rows — including the bound view, where the two paths are genuinely
+    different and the launcher must still get the provider's — with the site
+    mutated back verified to fail it. "It needs a special host" was true of the
+    *observation* and not of the *rule*, which is the same confusion the five
+    "the rule is pinned and the reader is not" rows are made of, read from the
+    other end. *A mutation table measures the rows it lists and says nothing
+    about the rows nobody wrote down*, and eight of these rows exist only
+    because the pass asked what else could break unnoticed — and one of them
+    says something false about a row it did list.
+  - *"Every launch Agent Harbor makes carries work" is the premise the empty
+    start's =auto= rests on, and it holds — but the rationale names two of the
+    four launch families, and the strongest argument for it is one the rationale
+    does not make.* M8's verification pass enumerated every path by which Agent
+    Harbor's own code invokes one of the commands whose =auto= this change
+    touches (the fourteen =define_agent_launcher!= commands, =ah code=, and
+    =ah session new= — the only callers of =AgentLaunch::run=, which is the only
+    =run_detachable= site the change affects). There are four families and ten
+    sites, and every one carries a prompt:
+    1. =ah review=, five sites — =run_single_reviewer=, the parallel fan-out's
+       plan, =run_one_reviewer_directly=, the nudge/retry relaunch and the
+       conflict resolver. All four of the first go through
+       =build_launcher_args{,_with_account}=, whose =prompt_file= is a
+       *required* =&Path= parameter pushed unconditionally; the nudge goes
+       through =args_with_prompt_file=, which replaces the flag's value or
+       appends the flag, so it cannot drop it.
+    2. =ah implement= and =ah spec=, two sites — both through
+       =implement::build_agentic_launch_args=, which takes =prompt_file: &str=
+       and pushes =--prompt-file= unconditionally alongside
+       =--non-interactive=. **This family is not named in
+       =EMPTY_START_RATIONALE= and is the larger of the two the rationale
+       omits.**
+    3. The detached re-exec — =hand_off_to_a_detached_child= replays
+       =std::env::args_os().skip(1)= verbatim, and the child is recognised by
+       =AH_DETACHED_SESSION_ID= so it cannot detach twice.
+    4. The recorder's =--no-record= re-exec — =build_no_record_command_at=
+       rebuilds this process's own argv.
+    Nothing outside =crates/= launches one: =ah-lib='s =runAh= shells out only
+    to =bundle=, =branch delete=, =milestone check= and =review
+    cleanup|merge|milestone=, and no script or template invokes a per-agent
+    launcher. =ah manager= launches =ah agent start --prompt <p>= and
+    =ah implement=, neither of which is a =run_detachable= site.
+    The argument the rationale does not make is the decisive one: there is
+    **exactly one writer of =IN_AGENT_SHELL= in the repository** —
+    =review.rs='s =review_recording_daemon_reviewer_env_for_reviewer_…=, which
+    pushes =IN_AGENT_SHELL=review= into every reviewer's environment. So family
+    2 could omit a prompt tomorrow and still not detach, because it does not
+    carry the signal; the premise has a second, structural leg. Recorded because
+    "every launch carries work" is a property of ten call sites that a future
+    launch site can break silently, whereas "one writer, and it is the one that
+    always passes =--prompt-file=" is a property one =grep= re-checks.
+  - *=platform_submodule_api_surface_stays_in_sync= fails, and the submodule
+    move is not why.* The cell compares the =platform= submodule's checked-out
+    HEAD against =flake.lock='s =platform= input rev. The root commit records
+    =ce82275ee8= and =flake.lock= pins =c6b744331d=, so they disagree; the
+    cell's own log shows it disagreeing *before* the move too, with the stale
+    =bd0164250c= checkout against the same =c6b744331d=. The drift is between
+    =flake.lock= and the gitlink the root already records, which predates this
+    work and is not resolvable by moving the submodule — =flake.lock= is the
+    side that is behind. No gitlink change is staged by this milestone.
+  - *A mutation campaign over this workspace has to touch the file after it
+    reverts it.* Measured the hard way during M8's verification pass: restoring
+    a file with =shutil.copy2= also restores its **mtime**, which cargo reads,
+    so a reverted mutation stayed in the compiled artifact and every subsequent
+    row of the table was measured against a contaminated binary. Seven rows had
+    to be re-measured, and two of them — the sites the table says are unpinned —
+    only showed as unpinned on the clean re-run. Recorded here because the next
+    milestone will run the same kind of campaign: bump the mtime on revert, and
+    rebuild the =ah= binary explicitly before any suite that drives the
+    prebuilt one, because =resolve_or_build_binary= will happily reuse a stale
+    build.
 * Milestones
 
 ** M1: One parentage path, taken by every spawn
@@ -2276,7 +2452,7 @@
 
 ** M8: `ah claude` / `ah session new` start empty in an existing branch
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :complexity: medium
    :END:
 
@@ -2306,83 +2482,383 @@
     agent works, since it wants a workspace first and a conversation second.
 
 *** Deliverables
-    - [ ] The launcher macro accepts =--branch <id>=, attaching to a branch created
+    - [X] The launcher macro accepts =--branch <id>=, attaching to a branch created
       by =ah branch create= instead of only provisioning its own. One change, every
-      per-agent launcher
-    - [ ] A non-interactive launch may omit the prompt. The session is live, has an
-      id, and waits. This is a supported state, not an error path
-    - [ ] =--role <name>= selects the system prompt from the existing registry
-      (=ah-lib/roles/=, =[prompts.roles.*]=). An unknown role fails listing the known
-      roles rather than silently running unconfigured
+      per-agent launcher. The flag lives on =CommonAgentFlags=, which the macro
+      flattens, so all fourteen generated launchers carry it (and =ah code= with
+      them) — and it is the *same resolution* =ah branch exec=, =ah branch enter=
+      and bare =ah branch= take, through =rest_branch_cmd::prepare_branch_launch=,
+      whose own documentation says it is shared "so the three cannot disagree about
+      which branches are enterable". Four commands now. Attaching is an **export
+      plus a working directory** rather than a new isolation mechanism:
+      =attach_to_branch= puts the branch context (=AH_BRANCH_ID=,
+      =AH_BRANCH_PATH=, …) into this process before credentials or workspace
+      preparation, which is how every layer below already learns not to build a
+      second workspace inside the branch — =ah agent sandbox= reads
+      =AH_BRANCH_PATH= and runs in the view, and
+      =AgentStartArgs::is_already_isolated_workspace= reads it to skip preparation.
+      The path handed to =--cwd= is the branch's **provider** path; a
+      =cow-overlay= branch's additional path-preserving *presentation* belongs to
+      a process about to be replaced by =exec=, which a launcher with a recorder, a
+      sandbox and an agent still to start cannot take
+    - [X] A non-interactive launch may omit the prompt. The session is live, has an
+      id, and waits. This is a supported state, not an error path. The refusal at
+      =AgentStartArgs::validate_args= ("The --prompt parameter is required when
+      --non-interactive is specified") is replaced by
+      =common_agent_flags::empty_start_refusal=, **one pure function** reached by
+      both =ah agent start='s validation and the launcher's own =empty_start()=, so
+      the two cannot come to disagree about which empty starts are supported. Four
+      things stay refused, each for a reason read off the code rather than guessed:
+      =--cloud= (the agent is a vendor's hosted product driven through browser
+      automation, so there is no local session to prompt), a Direct API base URL
+      (the launch creates a task on a server, and =start.rs= already says that
+      contract rejects an empty prompt), =--no-monitoring= (it is exactly what
+      makes =recording_task_manager_socket= answer =None=, and that socket is the
+      whole of the prompt channel) and an agent with no ACP flavour. **One
+      production gate had to move**, and it is the finding of this milestone:
+      =direct_acp_structured_prompt_enabled= was =!non_interactive=, documented "a
+      one-turn direct ACP launch has no follow-up phase after its terminal status"
+      — true of a *prompted* non-interactive launch and the exact opposite of an
+      empty start, whose only turns are follow-ups. It is now
+      =!non_interactive || !has_initial_prompt=, the prompted row unchanged, so an
+      empty session can register the subscriber =ah session prompt= needs
+    - [X] =--role <name>= selects the system prompt from the existing registry
+      (=ah-lib/roles/=, =[prompts.roles.*]=). An unknown role fails listing the
+      known roles rather than silently running unconfigured. The registry's assets
+      and its specification both pre-dated this milestone and **nothing read
+      them**: there was no =PromptsConfig=, no =Capability::AppendSystemPrompt=,
+      and =grep -rn 'prompts\.roles'= hit only =specs/= and =milestones/=.
+      =crate::role_prompt= is the reader, split so the deliverable's own sentence
+      is testable without a filesystem: =resolve_role= is **pure** over the merged
+      configuration document and answers the role, the mode and the asset
+      reference per tier, or refuses naming every role this host knows — the
+      built-ins *and* whatever =[prompts.roles.*]= adds, because reporting only
+      the built-ins would tell a deployment its own roles do not exist. The three
+      configuration layers the specification writes are all consulted
+      (=prompts.roles.<role>.<key>=, then =prompts.<key>=, then the built-in), and
+      a typo'd =system-prompt-mode= is "this layer said nothing" rather than a
+      refusal — the same trade =DetachPolicy::parse= makes. The refusal is raised
+      among =validate_args='s **cheap** refusals and not where the prompt is
+      delivered, because delivery happens after credentials and workspace
+      preparation and a typo must cost nothing. Delivery is the specification's
+      own channel table: =AgentLaunchConfig= gained a =system_prompt= field,
+      =AgentSoftware::supports_{append,replace}_system_prompt= declare the
+      capability **only where the adapter actually passes the flag** (Claude Code's
+      =--append-system-prompt= / =--system-prompt=, added to its =prepare_launch=),
+      and everything else takes the universal =assembly= fallback
     - [ ] =ah session new= exists as the agent-agnostic launcher, resolving the agent
       from =default-agents= and sharing the launcher macro's flags so the two forms
-      cannot drift apart
-    - [ ] The person-versus-agent split is the *one* decision the shared detach
+      cannot drift apart. **Un-ticked by M8's verification pass over its
+      =default-agents= half**, which is the clause this deliverable's own
+      sentence leads with. Everything else here is done and pinned —
+      =ah session new= exists, =--agent= wins and is honoured end to end (a
+      launch with =--agent claude --non-interactive --detach --json= returns a
+      =session_id= in under a second), a =@VERSION= other than =latest= is
+      refused, the flags are a set comparison against a generated launcher and
+      the body is one =AgentLaunch=, and =subcommand_words= is pinned by
+      =test_a_recorded_launch_re_execs_an_argv_its_own_command_can_parse=
+      (mutated to a hard-coded =1=, that cell and nothing else fails). What does
+      not work is the *reader*: =resolve_session_new_agent= calls
+      =crate::config::load_config(None, None, None)=, so it consults neither the
+      repository layer (=.agents/config.toml=, which needs =repo_path=) nor the
+      global =--config= layer (which needs =cli_config=) — and =--config= is the
+      one layer the existing =repo_init_integration= fixture proves
+      =default-agents= parses in. The remaining layer, the user file at
+      =$AH_HOME/config.toml=, was measured to **reject the key**: a file holding
+      only =editor = "…"= resolves through =ah config get editor=, and the same
+      file with any =default-agents= entry added — the array-of-tables shape
+      =repo_init_integration= writes, the flat =software= spelling, and an
+      inline-table array — makes the whole layer vanish, =editor= included. So
+      on this host there is no configuration a caller can write that makes
+      =ah session new= choose an agent, and the command is usable only with
+      =--agent=. =choose_session_agent= itself is correct and is pinned four ways
+      (=test_session_new_resolves_the_agent_from_configuration=; mutating
+      "nothing configured refuses" to "default to codex" kills it and nothing
+      else), which is exactly the shape this milestone's own table names five
+      times: *the rule is pinned and the reader is not*. Two separable fixes —
+      thread =repo_path= and the global =--config= into
+      =resolve_session_new_agent=, and find out why the user layer rejects
+      =default-agents= (it is not M8's code, and =ah task= and the TUI read the
+      same key, so the second half is a defect of its own and larger than this
+      milestone). The flags are shared by flattening the same
+      =CommonAgentFlags= and =DetachFlags= — asserted as a *set comparison* against
+      a generated launcher, so a flag added tomorrow is covered without an edit —
+      and the **body** is shared too, because flags that agree while the bodies
+      diverge are the same drift one level down: the macro's three hundred lines
+      moved into =AgentLaunch=, and each generated =run= is now a two-line
+      delegation into it. Resolution is =choose_session_agent=, pure in everything
+      that decides (the selector, the merged document, and a predicate saying what
+      is installed — a parameter, because a resolution gated on real availability
+      could only be asserted by accident on a host with the right agents). Three
+      rules: =--agent= wins and is *not* availability-gated, because refusing it
+      here would duplicate the launcher's own binary resolution; otherwise the
+      configuration chooses *in order*, the first entry whose CLI is installed;
+      and nothing configured **refuses**, naming both remedies, because defaulting
+      to an agent the way =ah task= defaults to =codex= is the deliverable's own
+      failure clause. A =@VERSION= other than =latest= is refused rather than
+      dropped. =AgentLaunch= also learned =subcommand_words=, because the
+      recorder's =--no-record= re-exec inserts the flag "after the subcommand" and
+      =ah session new= is two words where =ah claude= is one — at a hard-coded
+      position 1 it becomes =ah session --no-record new=, the same shape as the
+      filed =ah --config <path> claude= defect
+    - [X] The person-versus-agent split is the *one* decision the shared detach
       helper from M4 owns: a person gets an interactive TUI, an agent gets the
-      session id printed and the process returns
-    - [ ] =ah session prompt <id> "…"= drives a session started empty exactly as it
-      drives any other, with no special case for how the session began
-    - [ ] Documented in =specs/CLI.md= and matched against
+      session id printed and the process returns. Taken as the =auto= **parameter**
+      M4 made it — =LaunchingCommand::agent_launcher_empty_start= beside
+      =agent_launcher=, one cell different — and not as a second mechanism beside
+      the resolver. M4's finding is respected rather than reversed: a *prompted*
+      =ah claude= keeps =DetachAuto::Explicit=, because Agent Harbor launches
+      agents by invoking those commands inside an =IN_AGENT_SHELL= shell and an
+      =ah claude= that detached on that signal would detach every reviewer of every
+      review. The empty start may read the signal for a reason that is measurable
+      rather than asserted: **every launch Agent Harbor makes carries work** —
+      =ah review= through =build_launcher_args_with_account='s unconditional
+      =--prompt-file=, and the detached re-exec through the argv it replays — so
+      =--non-interactive= with no prompt at all is never Agent Harbor launching an
+      agent. =LAUNCHING_COMMANDS= is **unchanged**: the table enumerates the
+      commands the spec names, and this is a shape of those commands
+    - [X] =ah session prompt <id> "…"= drives a session started empty exactly as it
+      drives any other, with no special case for how the session began. Measured at
+      the layer where such a special case would live:
+      =GenericLocalTaskManager::send_prompt= is an unconditional delegation to the
+      subscriber registry, with no turn counter and no session-state check, and the
+      cell compares the first delivery to the second frame for frame. The
+      deliverable's own *spelling* needed a fix as well: =ah session prompt= took
+      the session id as its only positional and answered "unexpected argument" to
+      the message, which M4 had already recorded ("the spec's line reads well and
+      does not run") and worked around by printing =--message= in the coordinate.
+      The message is now an optional **positional** as well, mutually exclusive
+      with the two flags, so the line this milestone, =specs/CLI/session.md=,
+      =specs/Auto-Daemonization.md='s example and the =ah-lib= skill all write is
+      the line that runs. =--message= is untouched, and the coordinate's golden
+      with it
+    - [X] Documented in =specs/CLI.md= and matched against
       =ah-lib/skills/Agentic-Development-With-Agent-Harbor.md=, whose core loop is
-      written against this surface, so the documented flow is the tested flow
+      written against this surface, so the documented flow is the tested flow.
+      =specs/CLI/direct-launchers.md= gains =--branch=, =--role= and a
+      §"Starting empty" that states the two consequences (an empty start is an ACP
+      launch; =auto= differs for this one shape) and the four refusals;
+      =specs/CLI/session.md= gains =ah session new= and the positional message;
+      =specs/Configuration.md= records what =default-agents= now decides, that the
+      role registry is read, that a capability is declared only where the flag is
+      passed, and what "the initial turn" means for a session that has not had one.
+      The skill's own core loop was **wrong in four ways**, two found by
+      implementing M8 and two more by *running the corrected loop verbatim*,
+      which is the only thing that finds them: =session=$(ah session new
+      --branch …)= would have captured four lines of coordinate block, so it now
+      reads the =session_id= field out of =--json= (the contract M4 declared),
+      and it needs =--non-interactive=, because without it the launch is an
+      interactive empty start and an agent caller would be handed a TUI. The two
+      the verification pass found are both about step 2 **not returning**.
+      =--non-interactive= is not sufficient to get the caller's turn back: an
+      empty start's =auto= is the =IN_AGENT_SHELL= clause, and *nothing marks
+      the shell an agent reads this skill in* — only Agent Harbor's own reviewer
+      launches carry that variable. Measured in an unmarked shell with stdout a
+      pipe: the line printed no session id and still held the foreground when it
+      was killed at 45 seconds, which is the hour the skill's own prose keeps
+      warning about. The loop now passes =--detach=, which the skill already
+      recommended three paragraphs later for exactly this ("if you want the
+      coordinates whatever the shell"), and the corrected line returns a
+      =session_id= in **0 seconds** in the same unmarked shell. And the loop
+      named no agent, relying on the =default-agents= resolution that the
+      un-ticked deliverable above records as unreachable, so it passes
+      =--agent= with a note to drop it once that is fixed. A distributed skill
+      whose first two lines hang or refuse is worse than a documented gap, and
+      neither failure is visible to anything short of executing it. The
+      "Current gaps" list is down to =ah executor list= / =show= (M9)
 
 *** Verification
-    Catalog metadata: =@tag ah-cli=, =@tag cli= and
-    =@spec specs/CLI/direct-launchers.md=; the =ah session new= entries add
-    =@spec specs/CLI/session.md= and the configuration entry
-    =@spec specs/Configuration.md=. Determinism: the boundary entries extend
-    =tests/e2e-tests/launcher-commands/= and the LocalTaskHarness, so the agent
-    is =mock-agent= or a real binary behind the LLM API Proxy and never a live
-    model.
+    Catalog metadata: every entry carries =@tag ah-cli= and =@tag cli=; the unit
+    entries add =@tag unit= and the boundary entries =@tag e2e=. **No entry
+    carries =@spec=**, and the plan's preamble promising three =@spec= lines is
+    corrected rather than followed: =cargo-test-catalog='s =KNOWN_DIRECTIVES= are
+    =["tag", "owner", "ticket", "timeout"]=, so an =@spec= line is not a
+    filterable attribute and, being unrecognised, is not stripped either — it
+    survives verbatim inside the entry's =details_markdown=. This is recorded
+    under *Known testing limitations* for the campaign as a whole and is now
+    acted on rather than restated.
+
+    Determinism, corrected from the plan: the plan said the agent "is
+    =mock-agent= or a real binary behind the LLM API Proxy and never a live
+    model", and that is true of two of the three boundary files. The third,
+    =launcher_empty_start.rs=, runs **no agent at all** in two of its three
+    cells and a *deliberately absent* one in the third, because what is under
+    test there is a decision taken before any work starts and a launch's
+    bookkeeping:
+
+    - the =--branch= attachment cells run a fake =claude= through the production
+      =AH_CLAUDE_BINARY= override — the seam
+      =crates/ah-cli/tests/session_recording_directory_layout.rs= already uses —
+      which answers =--version= and writes its own =$PWD= and =$AH_BRANCH_ID= to
+      a file, so the observable is *where the agent ran*, which is the whole
+      claim, and the invocation finishes in milliseconds;
+    - the empty-start cells read the detached launch's own bookkeeping, which the
+      shared launch creates **before** it spawns anything (M4), so the
+      discriminator exists whether the child then lived or died — the same
+      property =launcher_detach.rs= is built on — and the child is reaped from
+      the pid the launch prints;
+    - a =claude-code-acp= that exits at once is put on =PATH= for those cells.
+      An empty start is an ACP launch, and without that shim the foreground
+      ("person") case starts a real agent and waits for a human for ever, which
+      is the correct behaviour and an unusable test. It is a property of the
+      fixture and is labelled as one.
+
+    =role_prompt_delivery.rs= does run a real agent behind the proxy, and its
+    **control invocation is load-bearing**: =extract_system_prompt= concatenates
+    every instruction block a request carries, so a =contains= against that
+    haystack would pass for a phrase the agent happened to use. The same launch
+    is driven twice, identical but for =--role=, and the assertion is a
+    *difference* — the role's own sentence present with the flag and absent
+    without it, plus a second phrase from the same file and a phrase from a
+    *different* role asserted absent. It needs its own =.config/nextest.toml=
+    override (two real Claude turns do not fit the 60s default), beside
+    =extras_live_launch='s and for the same reasons.
+
+    **Two things the verification pass found by running the neighbours, and
+    both are in the deliverables rather than only here.** First, the
+    empty-start decision must turn on whether a prompt was *named*, not on
+    whether it can be *read*: =empty_start()= originally resolved
+    =--prompt-file= before the detach decision, which made an unreadable prompt
+    file fail the whole invocation up front — and M4's
+    =test_every_launching_command_resolves_detach_through_one_helper= measured
+    the opposite for twenty-four of its hundred and eight pairs, because its
+    fixture names =/nonexistent/prompt.md= on purpose. The old behaviour is the
+    right one (=--detach= means "hand me coordinates and do the work over
+    there", and where that work fails is the detached run's business), so the
+    clause is now =self.prompt.is_some() || self.prompt_file.is_some()= and
+    M4's cell is untouched. Second, =launcher_empty_start.rs= had to isolate the
+    **daemon** and not only =AH_HOME=: =ah session show= resolves a live local
+    daemon before it opens a database, so beside =launcher_detach= in the same
+    package it found that binary's daemon and answered 404 for a session this
+    fixture really had registered. The cell passed alone and failed in the
+    package, which is the shape that makes such a leak expensive to find later;
+    =AH_DAEMON_PID_FILE=, =AH_DAEMON_CONTROL_SOCK= and =AH_SOCKET_DIR= now point
+    into the fixture, the way =LocalTaskHarness= already points them.
+
+    How the mutation table was measured, because the method had a defect of its
+    own and the result would otherwise be unreadable: every row rebuilds the
+    =ah= binary before any suite that drives the prebuilt one, and bumps each
+    reverted file's mtime. Without the second, restoring a file with
+    =shutil.copy2= restores its **mtime** as well, cargo reads mtimes, and a
+    reverted mutation stays in the compiled artifact — seven rows were measured
+    against a contaminated binary before this was noticed, and two of the sites
+    the table reports as unpinned only showed as unpinned on the clean re-run.
+    One row also had to be re-done because the mutation itself did not compile,
+    which measures nothing; the harness reports a failed build as such rather
+    than as a surviving mutation. The host mattered too: sixty-five orphaned
+    CPU-burn loops from an earlier session were holding the load average at 71,
+    which turned one launcher row into a timeout; they were cleared and the row
+    re-measured.
+
+    **Nine of the nineteen entries below are not in the plan's list**, and they
+    are there for two different reasons. Five close a site the mutation pass
+    measured as pinned by nothing — the =--no-record= insertion point (which
+    only a two-word subcommand can be wrong about, and every existing caller is
+    one word deep), the positional message (without which the deliverable's own
+    spelling does not run), the empty start's role preamble and its take-once
+    rule, and the recorded re-exec's argv shape, which is also the only cell
+    that drives =ah session new= itself. Four are *layer* cells the plan's
+    single entry per subject could not carry: the empty start's =auto= against
+    its prompted sibling's, which is the cell M4's finding demands; the role
+    registry's three configuration layers and its delivery-channel rule, below
+    the flag cell that drives them; the assertion that every role the refusal
+    recommends is a role the loader can load; and =ah session new='s flag
+    surface as a set difference against a generated launcher, so a flag added
+    tomorrow is covered without an edit.
 
     - test_name: test_the_launcher_macro_threads_branch_and_role_for_every_generated_agent
-      description: define_agent_launcher! produces --branch and --role on each generated command and maps both onto the same AgentStartArgs fields, asserted over the generated set. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
-      status: pending
+      description: define_agent_launcher! produces --branch and --role on each generated command and maps both onto the same AgentStartArgs fields, asserted over the generated set -- and the set is checked against the source, so a sixteenth launcher cannot be added without being covered. Three assertions per command, because a flag can fail in three places: it is declared, it parses into CommonAgentFlags, and it reaches AgentStartArgs. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
+      status: passing
       file: crates/ah-cli/src/agent_launchers.rs
 
     - test_name: test_a_non_interactive_launch_with_no_prompt_is_accepted_not_rejected
-      description: Flag validation accepts an absent prompt under --non-interactive when a branch or session is attachable, and still rejects the combinations that leave no workspace to wait in. Fails if an empty start remains a rejected error path, which is today's behaviour
-      status: pending
+      description: Flag validation accepts an absent prompt under --non-interactive when a branch or session is attachable, and still rejects the combinations that leave no workspace to wait in. Each refused row is the accepted row plus ONE field, so a refusal cannot pass because the fixture was incapable of acceptance; and the two shapes that are not empty starts (interactive, or prompted) are asserted unaffected by every refusing field, because this must not have become a general prompt requirement. Fails if an empty start remains a rejected error path, which is today's behaviour
+      status: passing
+      file: crates/ah-cli/src/common_agent_flags.rs
+
+    - test_name: test_an_empty_start_adopts_the_agent_shell_clause_and_a_prompted_launch_does_not
+      description: The one decision, from one identical environment: an empty start in an agent shell detaches and a PROMPTED launch of the same command does not. Not in the plan's list, and the cell M4's own finding demands -- adopting the agent-shell clause for the empty start is only safe if it provably does not leak into the prompted shape, which would detach every reviewer of every review out from under its recorder. Also asserts the empty start does NOT adopt the pipe clause, and that the explicit flags still win over both
+      status: passing
       file: crates/ah-cli/src/common_agent_flags.rs
 
     - test_name: test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly
-      description: --role reviewer applies that registry entry; --role nonsense fails naming the known roles. Fails if an unknown role silently yields an unconfigured session, which is indistinguishable from a working one until its output is wrong
-      status: pending
+      description: --role reviewer applies that registry entry; --role nonsense fails naming the known roles. Driven through the parsed flag to loaded prompt text and a resolved delivery channel, with the premise asserted first (the same construction with a known role resolves) and a second role asserted to resolve to DIFFERENT text, so the flag selects rather than merely succeeding. Fails if an unknown role silently yields an unconfigured session, which is indistinguishable from a working one until its output is wrong
+      status: passing
       file: crates/ah-cli/src/agent_launchers.rs
 
+    - test_name: test_the_role_registry_resolves_through_three_configuration_layers
+      description: The rule below the flag: a built-in role resolves with no configuration at all, [prompts.roles.<role>] overrides the mode and the asset AND makes a new role known, [prompts] supplies the default a role did not state, and an unknown role's refusal lists the built-ins and the configured ones together. Pure over the merged document, because a refusal worth testing is a refusal worth testing without a filesystem
+      status: passing
+      file: crates/ah-cli/src/role_prompt.rs
+
+    - test_name: test_the_delivery_channel_follows_the_adapters_capability
+      description: The channel is the configuration's own auto rule over the adapter's capabilities, and the three modes are three predicates. Fails if auto ignores what the agent can do, which is how a role gets parsed, printed and never delivered; and fails if an explicitly requested lite/full is honoured against an adapter that cannot carry it
+      status: passing
+      file: crates/ah-cli/src/role_prompt.rs
+
+    - test_name: test_every_built_in_role_has_both_tiers_on_disk
+      description: Every role the refusal message recommends is a role the loader can load, at both tiers, and two roles' prompts differ. Fails if BUILT_IN_ROLES names a role whose assets were renamed or removed -- a list that advertises a role nothing can load is worse than a short list, because the refusal recommends it
+      status: passing
+      file: crates/ah-cli/src/role_prompt.rs
+
     - test_name: test_session_new_resolves_the_agent_from_configuration
-      description: `ah session new` runs the agent named by default-agents, and --agent overrides it. Fails if the agent-agnostic entry point hard-codes a choice the configuration is supposed to own
-      status: pending
+      description: `ah session new` runs the agent named by default-agents, and --agent overrides it. Availability is a parameter, which is what makes "the first configured agent that is installed" assertable on any host: with the first entry absent the second is chosen, which is the cell that proves availability is consulted at all. The last row matters most -- with nothing configured this refuses rather than defaulting. Fails if the agent-agnostic entry point hard-codes a choice the configuration is supposed to own
+      status: passing
       file: crates/ah-cli/src/session_cmd.rs
 
+    - test_name: test_session_new_shares_the_launcher_flag_surface
+      description: `ah session new` carries every flag `ah claude` carries, asserted as a set DIFFERENCE against the generated launcher rather than by listing flags, so a flag added to CommonAgentFlags tomorrow is covered without an edit here -- and the only flag it adds is named rather than counted. Fails if the agent-agnostic form grows a parallel flag surface, which is the drift the deliverable is about
+      status: passing
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: test_session_prompt_takes_the_message_as_a_positional_or_a_flag
+      description: `ah session prompt <id> "..."` parses, --message still parses, and both at once is refused rather than given a silent precedence. Not in the plan's list: the deliverable's own spelling is the positional one, which until now answered "unexpected argument" -- the state M4 measured and worked around by printing --message in the coordinate
+      status: passing
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: test_the_no_record_reexec_respects_a_two_word_subcommand
+      description: --no-record lands after the WHOLE subcommand path, for a one-word subcommand and a two-word one, and a depth longer than the argv cannot push it past the end. Not in the plan's list, and no existing cell would notice: every existing caller of this rebuild is one word deep, so a hard-coded position 1 is only wrong for `ah session new`
+      status: passing
+      file: crates/ah-cli/src/agent_launchers.rs
+
     - test_name: test_a_session_started_empty_accepts_a_prompt_on_the_ordinary_path
-      description: The task manager delivers a prompt to a session that has run no turn through the same message as to any other session, with no empty-session branch in the delivery path. Fails if an empty session needs its own path, which is where the skill's documented flow would start branching
-      status: pending
+      description: The task manager delivers a prompt to a session that has run no turn through the same message as to any other session, with no empty-session branch in the delivery path -- asserted rather than read, by comparing the two deliveries frame for frame. The premise is asserted first (with nothing registered, delivery is refused), and TWO prompts are sent because the first is the one a first-turn special case would treat differently. Fails if an empty session needs its own path, which is where the skill's documented flow would start branching
+      status: passing
       file: crates/ah-core/src/local_task_manager.rs
 
     - test_name: test_a_non_interactive_launch_may_start_empty_in_an_existing_branch
-      description: `ah claude --branch <id>` with no prompt and --non-interactive yields a live session with an id that has run no turn. Fails if an empty start is still rejected, which is today's behaviour and the reason an agent must decide the whole task up front
-      status: pending
+      description: `ah claude --branch <id>` with no prompt and --non-interactive yields a live session with an id that has run no turn -- and the branch is really attached, measured from the agent's own $PWD and $AH_BRANCH_ID, asserted against the SOURCE path as well so a cell that cannot tell the branch from the source proves nothing. An unknown branch is refused in the shared branch resolution's own words. Fails if an empty start is still rejected, which is today's behaviour and the reason an agent must decide the whole task up front -- asserted directly, by looking for the refusal HEAD prints
+      status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
 
     - test_name: test_every_per_agent_launcher_accepts_branch_and_role
-      description: Each launcher generated by define_agent_launcher! accepts --branch and --role, asserted over the generated set rather than one command. Fails if the flags are bolted onto one launcher instead of the macro, which is how the surface drifts
-      status: pending
+      description: Each of the fourteen launchers generated by define_agent_launcher! accepts --branch and --role, asserted over the generated set rather than one command. Twenty-eight invocations stay cheap because the observable is a REFUSAL: a flag that reaches the code that refuses its value has been threaded all the way through, and no agent runs. The two probes are ordered so each refusal names the flag it is about -- the role probe passes a valid branch and the branch probe a valid role. Fails if the flags are bolted onto one launcher instead of the macro
+      status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
 
     - test_name: test_an_agent_caller_gets_an_id_and_a_person_gets_a_tui
-      description: With IN_AGENT_SHELL set the launch prints the session id and exits; without it a TUI is attached. Fails if the two callers diverge anywhere but the single decision the shared detach helper owns
-      status: pending
+      description: With IN_AGENT_SHELL set the launch prints the session id and exits; without it the launch takes the interactive path and says so. "A person gets a TUI" is MEASURED rather than inferred from the absence of the other branch -- the foreground launch reaches the interactive TUI session start on its way to failing against the fixture's absent ACP bridge. The third invocation is M4's finding: the same command with a PROMPT, in the same agent shell, must still hold the foreground. Fails if the two callers diverge anywhere but the single decision the shared detach helper owns
+      status: passing
       file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
 
     - test_name: test_session_prompt_drives_an_empty_session_with_no_special_case
-      description: Two successive prompts to a session started empty behave as they would to a session started with work. Fails if an empty session needs a different driving command, which would make the skill's documented flow branch on how the session began
-      status: pending
+      description: Two successive prompts to a session started empty behave as they would to a session started with work, over the production task-manager -> reverse socket -> AcpAgentSession::send_prompt chain. Compared on the KINDS of event rather than the sequence, measured rather than assumed: this harness subscribes at launch, so the launch's own events land in the first collection and the two turns legitimately differ in length (nine against four in one measured run). Fails if an empty session needs a different driving command, which would make the skill's documented flow branch on how the session began
+      status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/local_task_harness_tests.rs
 
+    - test_name: test_an_empty_starts_role_prompt_rides_its_first_follow_up_once
+      description: An empty start is an ACP launch and the bridge carries no system prompt, so its role prompt takes the universal assembly route -- and a session that has run no turn has no initial turn, so the turn is the first `ah session prompt`. Four rows for the decision and two for the take-once rule. Not in the plan's list: added because dropping the resolution and dropping the prepend each killed nothing, in the harness suite (which passes no --role) and in the role suite (whose launch is prompted), so both were extracted into functions a cell can reach
+      status: passing
+      file: crates/ah-cli/src/agent/start.rs
+
+    - test_name: test_a_recorded_launch_re_execs_an_argv_its_own_command_can_parse
+      description: A recorded launch re-execs an argv its own command can parse, for a one-word subcommand and a two-word one -- the only cell here that drives the recorded path, which is the default, and the one that makes `ah session new` a tested command rather than a documented one. The observable is positive: the fake agent writes a file, so a re-exec clap refuses fails by that file's absence. Not in the plan's list: mutating either call site's depth killed nothing, because every other invocation passes --no-record or has no second argv element to be wrong about
+      status: passing
+      file: tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs
+
     - test_name: test_the_selected_role_prompt_reaches_the_agent_as_its_system_prompt
-      description: A launch with --role puts that role's prompt in the request the agent sends upstream, read off the proxy's capture rather than off the launcher's argv. Fails if --role is parsed, printed and never delivered, which a flag test alone cannot catch
-      status: pending
+      description: A launch with --role puts that role's prompt in the request the agent sends upstream, read off the proxy's capture rather than off the launcher's argv -- and the same launch WITHOUT --role is driven as the control, so the assertion is a difference rather than a contains against an agent's own thousands of words of instructions. A phrase from a different role is asserted absent. Fails if --role is parsed, printed and never delivered, which a flag test alone cannot catch
+      status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/role_prompt_delivery.rs
 
 ** M9: Executors and their capabilities are discoverable, and usable as targets

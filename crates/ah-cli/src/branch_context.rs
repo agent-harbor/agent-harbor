@@ -296,6 +296,30 @@ pub fn plan_branch_view(exec_path: &Path, source_path: &Path, provider: &str) ->
     }
 }
 
+/// The path a **launcher** attaching to a branch must use as its working
+/// directory.
+///
+/// One function rather than a method call at the attachment site, because the
+/// decision is the whole of M8's first deliverable's last sentence ("The path
+/// handed to `--cwd` is the branch's **provider** path") and the attachment
+/// site is not reachable from a test: it loads the configuration, resolves the
+/// branch through `prepare_branch_launch` and mutates this process's
+/// environment. Mutating `view.provider_path()` to `view.visible_path()` there
+/// killed nothing, because the only portable fixture creates a `worktree`
+/// branch, for which [`BranchView::AtProviderPath`] makes the two accessors
+/// return the same path — so the site was pinned by nothing and the e2e layer
+/// cannot pin it without a ZFS or Btrfs `cow-overlay` branch bound over its
+/// source.
+///
+/// The rule: a launcher takes the provider's path even when a path-preserving
+/// presentation exists, because that presentation belongs to a process about
+/// to be replaced by `exec`, and a launcher with a recorder, a sandbox and an
+/// agent still to start cannot take it.
+#[must_use]
+pub fn launcher_working_directory(view: &BranchView) -> &Path {
+    view.provider_path()
+}
+
 /// Exit the way `status` says the command ended.
 ///
 /// A signal death is re-raised on ourselves rather than turned into an exit
@@ -610,6 +634,58 @@ mod tests {
             exec.as_os_str()
         );
         assert!(is_removed(&env, ENV_BRANCH_TASK_ID));
+    }
+
+    /// A launcher attaching to a branch takes the **provider** path, even when
+    /// a path-preserving presentation exists.
+    ///
+    /// M8's first deliverable ends on this sentence, and until this cell it was
+    /// the one part of it nothing asserted: `attach_to_branch` is reached only
+    /// after a configuration load, a branch resolution and an environment
+    /// mutation, and the only portable fixture creates a `worktree` branch —
+    /// for which [`BranchView::AtProviderPath`] makes `visible_path` and
+    /// `provider_path` the same path, so swapping them end to end is
+    /// observationally identical. Measured: mutating the attachment site to
+    /// `visible_path` killed nothing across the launcher e2e suites and the
+    /// `ah-cli` unit suite.
+    ///
+    /// Two rows, because one of them is the whole point: the bound view is the
+    /// shape where the two paths differ, and the launcher must still get the
+    /// provider's.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_a_launcher_attaching_to_a_branch_runs_at_the_provider_path() {
+        // The portable shape: one path, so this row says only that nothing
+        // invented a second one.
+        let at_provider = BranchView::AtProviderPath(PathBuf::from("/w/worktrees/branch-1"));
+        assert_eq!(
+            launcher_working_directory(&at_provider),
+            Path::new("/w/worktrees/branch-1")
+        );
+
+        // The shape that distinguishes them. A `cow-overlay` branch can be
+        // *presented* at the repository's own path inside a mount namespace,
+        // and a launcher cannot take that presentation: it has a recorder, a
+        // sandbox and an agent still to start, and the namespace belongs to a
+        // process about to be replaced by `exec`.
+        let bound = BranchView::BoundOverSourcePath {
+            exec_path: PathBuf::from("/tmp/ah-zfs-clones/clone/repo"),
+            source_path: PathBuf::from("/srv/repo"),
+        };
+        assert_eq!(
+            launcher_working_directory(&bound),
+            Path::new("/tmp/ah-zfs-clones/clone/repo"),
+            "a launcher runs where the working copy really is, not where it is presented"
+        );
+        assert_ne!(
+            launcher_working_directory(&bound),
+            bound.visible_path(),
+            "…and the two are genuinely different facts in this shape, so the row is not \
+             vacuous the way the worktree row alone would be"
+        );
     }
 
     /// `none` is not a provider name the spec lists, and exporting it would

@@ -534,7 +534,18 @@ Examples:
 - `default-split-mode`: enum — default split mode for TUI launches (`none`|`horizontal`|`vertical`|`auto`).
 - `editor-open-command`: string — click-to-open command template (`{file}`/`{line}`/`{col}`); see `[editor].open-command` in the [Example TOML](#example-toml-partial).
 - `editor-placement`: string — where the editor opens under a multiplexer.
-- `default-agents`: array — default agent selections for task creation.
+- `default-agents`: array — default agent selections for task creation, and
+  the agent [`ah session new`](CLI/session.md#ah-session-new) runs. Each entry
+  is an `AgentChoice` (`{ agent = { software, version }, model, count }`); the
+  flat `{ software, model, count }` spelling in
+  [TUI-PRD.md](TUI-PRD.md)'s example is read as well, for the `software` field
+  the resolution needs. `ah session new` takes the **first entry whose agent CLI
+  is installed on this host** — availability is consulted because the array
+  lists several, so "the first one" is only a choice if something decides
+  between them. With the key unset or empty it refuses rather than defaulting to
+  an agent, so the choice stays the configuration's. `ah task` reads the same
+  key, and differs deliberately: it takes every entry (a fan-out) and falls back
+  to `codex` when there is none.
 - `experimental-features`: array — experimental features to enable.
 - `tui-font-style`: string — TUI symbol style (values: `"nerdfont"` | `"unicode"` | `"ascii"`). Auto-detected based on terminal capabilities.
 - `tui-font`: string — TUI font name for advanced terminal font customization.
@@ -1041,6 +1052,18 @@ lite-prompt = "ah-lib://roles/planning/lite-prompt.md"
 
 #### Roles and Responsibilities
 
+The role names below are the ones the registry carries, and the registry is
+`ah-lib/roles/<role>/{lite,full}-prompt.md` resolved through the `ah-lib`
+overlay chain (so a project replaces a built-in prompt by dropping its own file
+into an overlay, with no configuration at all). `ah <agent> --role <name>` and
+`ah session new --role <name>` select one; `coordinator` below is the **old**
+name for `auditor` ([Coordinator-Agent.md](Coordinator-Agent.md) records the
+rename) and has no directory, so a deployment that wants it adds
+`[prompts.roles.coordinator]`. A role that is neither a built-in nor configured
+is **refused**, listing every role this host knows — a role that silently
+resolved to nothing would be indistinguishable from a working session until its
+output was wrong.
+
 - **`supervisor` / `manager`**: Drives campaign strategy, manages stateless session continuity, monitors loops, triages feedback, and performs heartbeats.
 - **`implementation`**: Autonomous milestone execution; implements deliverables, maintains tests against real boundaries, and invokes `ah milestone complete`.
 - **`reviewer`**: Multi-lens adversarial code review (security, correctness, architecture, test coverage, DRY, performance).
@@ -1057,6 +1080,23 @@ When an agent adapter is invoked:
    - If `lite` is requested and the adapter supports `AppendSystemPrompt`, the resolved `lite-prompt` file path is passed via the adapter's append flag.
    - If `full` is requested and the adapter supports `ReplaceSystemPrompt`, the resolved `full-prompt` file path is passed via the adapter's replace flag.
    - If the adapter lacks the requested capability (or if mode is explicitly `assembly`), Agent Harbor logs a debug notice (`"Agent adapter <name> does not support requested system-prompt mode; falling back to prompt assembly"`) and synthesizes the instructions into the prompt payload prepended to the initial turn.
+
+A capability is declared where the flag is actually passed, and nowhere else:
+`AgentSoftware::supports_append_system_prompt` / `supports_replace_system_prompt`
+answer for the adapters whose `prepare_launch` really passes
+`--append-system-prompt` / `--system-prompt`. Claiming one without passing it
+would produce the failure `--role` exists to prevent — a flag parsed, printed
+and never delivered.
+
+**What "the initial turn" is for a session started empty.** A session started
+with no prompt ([direct-launchers.md §"Starting
+empty"](CLI/direct-launchers.md#starting-empty)) has not had an initial turn
+yet, so for it the `assembly` fallback prepends the role's instructions to the
+**first `ah session prompt`** — once, and not on every turn. The session still
+runs no turn at launch, which is what makes an empty start an empty start; the
+role is configured from the moment it is launched and delivered the moment it is
+first spoken to. An `--acp` launch always resolves to `assembly`, because the
+bridge is the process that runs and it has no system-prompt flag of its own.
 
 ### `[rendezvous]` Section
 

@@ -1178,6 +1178,7 @@ dependencies = [
  "ah-enroll-config",
  "ah-executor-control-proto",
  "ah-extensions",
+ "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",

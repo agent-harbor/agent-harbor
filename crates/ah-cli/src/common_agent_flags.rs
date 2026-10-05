@@ -252,9 +252,39 @@ pub struct CommonAgentFlags {
     #[arg(long, value_name = "KEY")]
     pub llm_api_key: Option<String>,
 
-    /// Non-interactive mode: agent executes a single turn and exits
+    /// Non-interactive mode: agent executes a single turn and exits.
+    ///
+    /// **With no prompt this is an *empty start*** and not an error: the
+    /// session is live, has an id, has run no turn, and waits for
+    /// `ah session prompt <id>` — the shape a person gets by launching the
+    /// agent bare in a checkout. See
+    /// [`empty_start_refusal`] for the combinations that cannot wait, and
+    /// `specs/CLI/direct-launchers.md` § "Starting empty".
     #[arg(long)]
     pub non_interactive: bool,
+
+    /// Attach to an existing branch created by `ah branch create`, instead of
+    /// provisioning a workspace of this launch's own.
+    ///
+    /// Takes the branch id (`branch-…`) or the `--name` it was created with,
+    /// and resolves it through the same resolution `ah branch exec`,
+    /// `ah branch enter` and bare `ah branch` use, so the four cannot disagree
+    /// about which branches are enterable. The launch then runs **in** that
+    /// branch with the branch context exported (`AH_BRANCH_ID`,
+    /// `AH_BRANCH_PATH`, …), which is how every layer below — the sandbox, the
+    /// snapshot hooks, the workspace preparation — already recognises "we are
+    /// inside a branch, do not build a second workspace".
+    #[arg(long = "branch", value_name = "BRANCH")]
+    pub branch: Option<String>,
+
+    /// Select this role's system prompt from the registry
+    /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
+    ///
+    /// An unknown role is refused, naming every role this host knows; a role
+    /// that resolved to nothing would be indistinguishable from a working one
+    /// until its output was wrong. See [`crate::role_prompt`].
+    #[arg(long = "role", value_name = "NAME")]
+    pub role: Option<String>,
 
     /// Working directory for agent execution
     #[arg(long)]
@@ -627,6 +657,8 @@ impl CommonAgentFlags {
             accounts_strategy: self.accounts_strategy,
             output_format: self.output_format,
             non_interactive: self.non_interactive,
+            branch: self.branch,
+            role: self.role,
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
             llm_api: self.llm_api,
@@ -851,12 +883,192 @@ impl LaunchingCommand {
         }
     }
 
+    /// The entry for a direct agent launcher **starting empty**.
+    ///
+    /// The same command, one cell different: `auto` is the agent shell rather
+    /// than explicit, for the reason [`EMPTY_START_RATIONALE`] argues. A
+    /// constructor rather than a row in [`LAUNCHING_COMMANDS`] for the same
+    /// reason [`Self::agent_launcher`] is one — the table enumerates the
+    /// *commands* the specification names, and this is a shape of those
+    /// commands, not a new one.
+    #[must_use]
+    pub const fn agent_launcher_empty_start(name: &'static str) -> Self {
+        Self {
+            name,
+            auto: DetachAuto::AgentShell,
+            rationale: EMPTY_START_RATIONALE,
+        }
+    }
+
     /// The entry for `name`, or `None` if `name` is not in the spec's list.
     #[must_use]
     pub fn named(name: &str) -> Option<&'static Self> {
         LAUNCHING_COMMANDS.iter().find(|command| command.name == name)
     }
 }
+
+// ---------------------------------------------------------------------------
+// The one empty-start decision (M8)
+// ---------------------------------------------------------------------------
+
+/// Everything the empty-start validation needs, so the rule is one pure
+/// function.
+///
+/// A `--non-interactive` launch with **no prompt** is M8's supported state: the
+/// session is live, has an id, has run no turn, and waits. What this answers is
+/// the narrower question the deliverable's own test names — whether *this*
+/// invocation leaves something for the session to wait **in** and a channel to
+/// wait **on** — because a launch with neither is not an empty session, it is a
+/// process that exits having registered nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EmptyStart {
+    /// `--non-interactive` was passed.
+    pub non_interactive: bool,
+    /// A prompt was supplied, by argument or `--prompt-file`.
+    pub has_prompt: bool,
+    /// `--cloud`: the agent is a vendor's hosted product driven through
+    /// browser automation.
+    pub cloud: bool,
+    /// A REST base URL is in effect, so this launch creates a task on a
+    /// *server* rather than a session here.
+    pub remote: bool,
+    /// `--no-monitoring`.
+    pub no_monitoring: bool,
+    /// Whether the agent's own CLI has an ACP flavour, which is the session
+    /// shape that carries the reverse prompt channel.
+    pub agent_supports_acp: bool,
+}
+
+/// Whether a Direct API base URL is selected for this invocation.
+///
+/// The same source `ah agent start`'s own remote branch reads
+/// ([`crate::rest_cli::direct_api_base_url_for`], which honours the global
+/// `--api-base-url` flag through the `AH_API_BASE_URL` the startup path
+/// re-exports), so the empty-start refusal and the remote dispatch cannot
+/// disagree about whether a launch is remote.
+#[must_use]
+pub fn rest_base_url_is_configured() -> bool {
+    crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default()).is_some()
+}
+
+/// Why this empty start cannot wait for a prompt, or `None` if it can.
+///
+/// **Not** a general prompt-requirement check: a launch that is interactive, or
+/// that was given a prompt, is answered `None` immediately, because neither is
+/// an empty start and neither is this function's business.
+///
+/// The four refusals, each for a reason read off the code rather than guessed:
+///
+/// * `--cloud` maps the agent to its hosted variant
+///   ([`CommonAgentFlags::into_agent_start_args`]), which Agent Harbor drives
+///   through browser automation. There is no local agent process, so there is
+///   nothing for `ah session prompt` to reach.
+/// * A REST base URL makes this a *remote* start, and
+///   `crates/ah-cli/src/agent/start.rs` already refuses one without a prompt in
+///   so many words ("the REST contract rejects an empty prompt"). Answering it
+///   here as well means the empty-start caller is told *why* in the vocabulary
+///   of the thing it asked for.
+/// * `--no-monitoring` clears the task-manager socket
+///   (`recording_task_manager_socket` returns `None`), and that socket is the
+///   whole of the prompt channel: with no socket nothing registers a prompt
+///   subscriber, and `ah session prompt` answers "no live prompt subscriber"
+///   for ever. A session that can never be prompted is not a session that
+///   waits.
+/// * An agent with no ACP flavour has no reverse prompt channel at all. The
+///   channel is the ACP session's (`run_acp_with_socket_forwarding` is the only
+///   launcher-side registrar), so an empty start on, say, Gemini would produce
+///   a live process nothing could ever drive.
+#[must_use]
+pub fn empty_start_refusal(start: EmptyStart) -> Option<String> {
+    if !start.non_interactive || start.has_prompt {
+        return None;
+    }
+    if start.cloud {
+        return Some(
+            "--non-interactive with no prompt starts an empty session that waits for \
+             `ah session prompt`, and --cloud runs the vendor's hosted agent through browser \
+             automation, where there is no local session to prompt. Give the launch a prompt, \
+             or drop --cloud."
+                .to_string(),
+        );
+    }
+    if start.remote {
+        return Some(
+            "--non-interactive with no prompt starts an empty session on THIS host; a REST \
+             base URL makes this a remote task creation, and the REST contract rejects an \
+             empty prompt. Pass a prompt, or launch without --api-base-url."
+                .to_string(),
+        );
+    }
+    if start.no_monitoring {
+        return Some(
+            "--non-interactive with no prompt starts a session that waits on the task-manager \
+             socket, and --no-monitoring is exactly what leaves that socket unallocated \
+             — nothing would register a prompt subscriber, so `ah session prompt` could never \
+             reach the session. Drop --no-monitoring, or pass a prompt."
+                .to_string(),
+        );
+    }
+    if !start.agent_supports_acp {
+        return Some(
+            "--non-interactive with no prompt starts a session driven by `ah session prompt`, \
+             which is delivered over the ACP reverse prompt channel; this agent has no ACP \
+             flavour, so the session would be live and undriveable. Pass a prompt, or choose \
+             an agent with ACP support (codex, claude, opencode, goose, grok)."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Why an **empty start**'s `auto` is the agent shell even though a prompted
+/// launch of the same command's is not.
+///
+/// [`AGENT_LAUNCHER_RATIONALE`] is the reason the six per-agent launchers keep
+/// the foreground: Agent Harbor launches agents *by invoking those commands*
+/// inside an `IN_AGENT_SHELL` shell, so the signal cannot also mean "an agent
+/// caller wants a detached sub-session". That argument turns on a measurable
+/// property of Agent Harbor's own launches, and the empty start does not have
+/// it: **every launch Agent Harbor makes carries work**. Enumerated rather than
+/// asserted — ten sites in four families, every one of which carries a prompt:
+/// `ah review`'s five (`run_single_reviewer`, the parallel plan,
+/// `run_one_reviewer_directly` and the conflict resolver all through
+/// `build_launcher_args{,_with_account}`, whose `prompt_file` is a *required*
+/// parameter pushed unconditionally; the nudge through `args_with_prompt_file`,
+/// which replaces the flag's value or appends the flag); `ah implement` and
+/// `ah spec` through `crate::implement::build_agentic_launch_args`, which
+/// pushes `--prompt-file` unconditionally; the detached re-exec
+/// (`hand_off_to_a_detached_child` replays `args_os().skip(1)` verbatim); and
+/// the recorder's `--no-record` re-exec (`build_no_record_command_at` rebuilds
+/// this process's own argv). Nothing outside `crates/` launches one.
+///
+/// The premise has a **second, structural leg**, which is the one a future
+/// launch site cannot break by accident: there is exactly one writer of
+/// `IN_AGENT_SHELL` in the repository —
+/// `crate::review`'s reviewer environment — and it is the same launch that
+/// always passes `--prompt-file`. A launch site that forgot a prompt tomorrow
+/// would therefore still not detach, because it would not be carrying the
+/// signal. So a launch that is `--non-interactive` with no prompt at all is
+/// never Agent Harbor launching an agent — it is a caller asking for a session
+/// to drive, and `IN_AGENT_SHELL` distinguishes the two.
+///
+/// This is the *one* decision M8's person-versus-agent split is allowed to be,
+/// and it is taken where M4 put it: as the `auto` parameter the command
+/// supplies to the one resolver, not as a second mechanism beside it. A person
+/// running the same command gets the interactive path because `auto` with no
+/// agent shell is the foreground, which is the existing behaviour and not a new
+/// branch.
+pub const EMPTY_START_RATIONALE: &str = "an empty start (`--non-interactive` with no prompt) is never how Agent Harbor launches an \
+     agent, for two independent reasons. Every launch it makes carries work: `ah review`'s five \
+     sites through build_launcher_args_with_account's required `--prompt-file` (and the nudge \
+     through args_with_prompt_file, which replaces or appends it), `ah implement` and `ah spec` \
+     through build_agentic_launch_args's unconditional `--prompt-file`, and the detached and \
+     `--no-record` re-execs through the argv they replay. And only ONE site in the repository \
+     writes IN_AGENT_SHELL at all — `ah review`'s reviewer environment, which is exactly the \
+     one that always passes `--prompt-file` — so a launch site that forgot a prompt tomorrow \
+     still could not detach. So here IN_AGENT_SHELL does distinguish `an agent caller wants a \
+     session to drive` from `Agent Harbor is launching this agent`, and an agent caller gets \
+     the session id while a person gets the interactive path";
 
 /// Why every direct agent launcher's `auto` keeps the foreground.
 ///
@@ -1127,6 +1339,241 @@ mod tests {
     // -----------------------------------------------------------------------
     // The one detach decision (`specs/Auto-Daemonization.md` item 3)
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // The empty start (M8)
+    // -----------------------------------------------------------------------
+
+    /// A `--non-interactive` launch with no prompt is **accepted**, and the
+    /// combinations that leave nothing to wait in or no channel to wait on are
+    /// still refused.
+    ///
+    /// This is the deliverable's second sentence: "the session is live, has an
+    /// id, and waits. This is a supported state, not an error path." Until M8
+    /// it was an error path, and that is what forced an agent caller to decide
+    /// its whole task up front.
+    ///
+    /// The premise is asserted before the conclusion, in both directions: the
+    /// accepted row and each refused row differ from each other by exactly one
+    /// field, so a refusal cannot be passing because the fixture was incapable
+    /// of acceptance. And the two shapes that are *not* empty starts — an
+    /// interactive launch, and a launch with a prompt — are asserted to be
+    /// unaffected by every refusing field, because this function must not have
+    /// become a general prompt requirement.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_a_non_interactive_launch_with_no_prompt_is_accepted_not_rejected() {
+        // The supported state: non-interactive, no prompt, an ACP-capable
+        // agent, monitoring on, local, not cloud.
+        let accepted = EmptyStart {
+            non_interactive: true,
+            has_prompt: false,
+            cloud: false,
+            remote: false,
+            no_monitoring: false,
+            agent_supports_acp: true,
+        };
+        assert_eq!(
+            empty_start_refusal(accepted),
+            None,
+            "an empty start is a supported state, not an error path"
+        );
+
+        // Each refusal is the accepted row plus one field, so what each cell
+        // proves is that field and nothing else.
+        for (what, start) in [
+            (
+                "--cloud",
+                EmptyStart {
+                    cloud: true,
+                    ..accepted
+                },
+            ),
+            (
+                "a REST base URL",
+                EmptyStart {
+                    remote: true,
+                    ..accepted
+                },
+            ),
+            (
+                "--no-monitoring",
+                EmptyStart {
+                    no_monitoring: true,
+                    ..accepted
+                },
+            ),
+            (
+                "an agent with no ACP flavour",
+                EmptyStart {
+                    agent_supports_acp: false,
+                    ..accepted
+                },
+            ),
+        ] {
+            let refusal = empty_start_refusal(start)
+                .unwrap_or_else(|| panic!("{what} leaves nothing to wait on, so it is refused"));
+            // The refusal says what to do about it, because a caller that
+            // cannot tell which flag to drop reads this as "empty starts do
+            // not work".
+            assert!(
+                refusal.contains("prompt"),
+                "{what}'s refusal names the alternative: {refusal}"
+            );
+            assert!(
+                refusal.len() > 80,
+                "{what}'s refusal explains itself: {refusal}"
+            );
+        }
+
+        // Not a general prompt requirement. An interactive launch with no
+        // prompt is the oldest supported shape there is (`claude` bare in a
+        // checkout), and a launch WITH a prompt is every existing caller —
+        // neither may be refused by any of the fields above.
+        for start in [
+            EmptyStart {
+                non_interactive: false,
+                ..accepted
+            },
+            EmptyStart {
+                has_prompt: true,
+                ..accepted
+            },
+        ] {
+            for field in [
+                EmptyStart {
+                    cloud: true,
+                    ..start
+                },
+                EmptyStart {
+                    remote: true,
+                    ..start
+                },
+                EmptyStart {
+                    no_monitoring: true,
+                    ..start
+                },
+                EmptyStart {
+                    agent_supports_acp: false,
+                    ..start
+                },
+            ] {
+                assert_eq!(
+                    empty_start_refusal(field),
+                    None,
+                    "{field:?} is not an empty start, so this function has nothing to say \
+                     about it"
+                );
+            }
+        }
+
+        // And the default is the shape nobody asked anything of: no flags, no
+        // refusal.
+        assert_eq!(empty_start_refusal(EmptyStart::default()), None);
+    }
+
+    /// The person-versus-agent split is the `auto` parameter M4 made it, and
+    /// an empty start supplies a different one from a prompted launch of the
+    /// *same* command.
+    ///
+    /// The cell M4's own finding demands. `ah claude`'s `auto` keeps the
+    /// foreground because Agent Harbor launches agents by invoking that
+    /// command inside an `IN_AGENT_SHELL` shell, and an `ah claude` that
+    /// detached on that signal would detach every reviewer of every review.
+    /// The empty start may adopt the signal only because Agent Harbor's own
+    /// launches always carry work — so this asserts both halves at once: the
+    /// empty start detaches in an agent shell, and the prompted launch, from
+    /// the identical environment, does not.
+    ///
+    /// Fails if the empty start is given a detach mechanism of its own, or if
+    /// adopting the agent-shell clause for it leaks into the prompted shape and
+    /// takes the reviewers with it.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_an_empty_start_adopts_the_agent_shell_clause_and_a_prompted_launch_does_not() {
+        let in_an_agent_shell = DetachInputs {
+            in_agent_shell: true,
+            stdout_is_terminal: true,
+            ..DetachInputs::default()
+        };
+
+        let prompted = LaunchingCommand::agent_launcher("claude");
+        let empty = LaunchingCommand::agent_launcher_empty_start("claude");
+        assert_eq!(prompted.auto, DetachAuto::Explicit);
+        assert_eq!(empty.auto, DetachAuto::AgentShell);
+        assert_eq!(
+            empty.name, prompted.name,
+            "the same command, one cell apart"
+        );
+
+        assert!(
+            !resolve_detach(&in_an_agent_shell, prompted.auto),
+            "a prompted `ah claude` in an agent shell stays in the foreground, or every \
+             reviewer of every review detaches out from under its recorder: {}",
+            prompted.rationale
+        );
+        assert!(
+            resolve_detach(&in_an_agent_shell, empty.auto),
+            "an empty start in an agent shell hands the caller its coordinates: {}",
+            empty.rationale
+        );
+
+        // A person: the same empty start with no agent shell and a terminal
+        // keeps the foreground, which is how they get the interactive path.
+        assert!(!resolve_detach(
+            &DetachInputs {
+                in_agent_shell: false,
+                stdout_is_terminal: true,
+                ..DetachInputs::default()
+            },
+            empty.auto
+        ));
+
+        // And the empty start does NOT adopt the pipe clause, so a scripted
+        // `ah claude` whose stdout is captured is unchanged.
+        assert!(!resolve_detach(
+            &DetachInputs {
+                in_agent_shell: false,
+                stdout_is_terminal: false,
+                ..DetachInputs::default()
+            },
+            empty.auto
+        ));
+        assert_ne!(empty.auto, DetachAuto::AgentShellOrPipe);
+
+        // The explicit flags still win over both, in both directions, because
+        // this is one parameter to one resolver and not a second mechanism.
+        assert!(resolve_detach(
+            &DetachInputs {
+                flag_detach: true,
+                ..DetachInputs::default()
+            },
+            prompted.auto
+        ));
+        assert!(!resolve_detach(
+            &DetachInputs {
+                flag_no_detach: true,
+                in_agent_shell: true,
+                ..DetachInputs::default()
+            },
+            empty.auto
+        ));
+
+        assert!(
+            empty.rationale.len() > 40,
+            "an `auto` that differs from its sibling's argues for itself"
+        );
+        assert_ne!(
+            empty.rationale, prompted.rationale,
+            "two different choices cannot share one argument"
+        );
+    }
 
     /// Every layer of `specs/Auto-Daemonization.md` § "Choosing foreground or
     /// detached" resolves in [`resolve_detach`] and nowhere else, including the
@@ -1526,6 +1973,8 @@ mod tests {
             llm_api: None,
             llm_api_key: None,
             non_interactive: false,
+            branch: None,
+            role: None,
             cwd: None,
             collect_output_files: Vec::new(),
             web: false,

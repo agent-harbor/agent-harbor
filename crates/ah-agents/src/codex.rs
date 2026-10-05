@@ -2632,6 +2632,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2687,6 +2688,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3841,6 +3843,7 @@ exit 17
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

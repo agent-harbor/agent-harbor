@@ -61,6 +61,9 @@ ah branch create --executor <id>         # a workspace over there
 ah session new --branch <branch>         # an agent in it, driven as any other
 ```
 
+(`ah executor list` / `show` are the one part of this flow not implemented yet —
+see **Current gaps** at the end.)
+
 One branch per executor, one session per branch, the same prompt to each, then
 compare. Match capabilities before provisioning — asking for `cow-overlay` from an
 executor with no suitable provider fails up front and names the unmet requirement,
@@ -77,9 +80,15 @@ answers with opposite remedies.
 #    With --json the id comes back as "branch_id".
 branch=$(ah branch create --name auth-refactor --working-copy cow-overlay --json | jq -r .branch_id)
 
-# 2. An agent in it, with no prompt. The session is live and waiting, and the
-#    launch prints its session id.
-session=$(ah session new --branch "$branch" --role implementation)
+# 2. An agent in it, with no prompt. The session is live and waiting; the launch
+#    prints its coordinates and returns, and --json makes the id a field
+#    ("session_id") rather than something to parse out of four lines.
+#    --detach says "hand me the coordinates" unconditionally: without it the
+#    launch returns only in a shell Agent Harbor marked as an agent's, and in
+#    any other shell this line holds your turn until the session ends.
+#    --agent names the agent; drop it once `default-agents` is configured.
+session=$(ah session new --branch "$branch" --role implementation \
+            --agent claude --non-interactive --detach --json | jq -r .session_id)
 
 # 3. Talk to it. As many times as you like.
 ah session prompt "$session" "Read the auth crate and summarize the token refresh path."
@@ -88,6 +97,19 @@ ah session prompt "$session" "Now write a failing test for the expiry boundary."
 # 4. Learn when something happens, without polling.
 ah agent monitor --session "$session"
 ```
+
+`--non-interactive` in step 2 is not "one turn and done" — with no prompt it is
+how you say _"no terminal of mine is attached"_. It is the flag that
+distinguishes you from a person sitting at the same command, and the session it
+produces is a conversation, not a single turn.
+
+`--detach` is there because `--non-interactive` alone is not enough to get your
+turn back. The launch returns immediately when it can tell it was started by an
+agent, which it reads off the shell Agent Harbor marks when _it_ launches you —
+and nothing marks the shell you are reading this in. Measured: without
+`--detach`, step 2 in an unmarked shell never printed a session id and still
+held the foreground 45 seconds later, which is the hour this skill keeps warning
+you about. Pass `--detach` and the shell stops mattering.
 
 Your own subagent tools give you a _function call_: brief it completely, wait, get
 prose back. This is a _colleague with a workspace_. If you find yourself composing
@@ -121,9 +143,12 @@ configurable under `[prompts.roles.*]`. An unknown role fails and lists the know
 ones.
 
 **You get an id; a person gets a TUI.** Run by a person the same command attaches an
-interactive terminal. Run by you it prints the session id and returns, leaving your
+interactive terminal. Run by you — `--non-interactive`, no prompt, from a shell
+Agent Harbor marked as yours — it prints the session id and returns, leaving your
 turn free. Never try to attach a TUI — you cannot read it, and holding the
-foreground is how you lose an hour.
+foreground is how you lose an hour. If you want the coordinates whatever the
+shell, pass `--detach`; if you want to block whatever the shell, pass
+`--no-detach`.
 
 ---
 
@@ -240,13 +265,26 @@ will reclaim. Fork without hesitation; clean up on the way out.
 
 ## Current gaps
 
-Parts of the flow above are not implemented yet. If a command does not exist, that
-is a tracked gap rather than something you have done wrong: starting a session with
-no prompt as a non-interactive caller, `--branch` and `--role` on the launching
-commands, `ah session new`, the `finished` versus `reclaimed` distinction, and
-`ah executor list` / `show`. In the Agent Harbor repository these are
+One part of the flow above is not implemented yet: **`ah executor list` and
+`ah executor show`**, which is how you would discover other machines. Until they
+land you can only run sessions on this host, so treat the "Other machines are
+available" section as a plan rather than a capability. In the Agent Harbor
+repository the gap is tracked in
 `milestones/2026-10-01-agentic-ux-improvements.milestones.org`.
 
-Until they land, the working path is `ah task --prompt "…"`, which requires the
-whole task up front, and `ah review` for reviewer fan-out, which is the one command
-that already returns immediately to an agent caller.
+Two narrower limits worth knowing, because they are the shape of the thing
+rather than a missing command:
+
+- **An empty start needs an agent with an ACP flavour** (`codex`, `claude`,
+  `opencode`, `goose`, `grok`), because `ah session prompt` is delivered over
+  the ACP session's reverse channel. Asking for one with another agent is
+  refused up front and tells you so, rather than handing you a session nothing
+  can drive.
+- **`--role` reaches the model by one of two routes, and for a session started
+  empty it is always the second.** Where the agent's own CLI can carry a system
+  prompt, the role travels there at launch. An empty session is driven over ACP
+  and the ACP bridge has no such flag, so there the role arrives — once —
+  prepended to the first thing you say to it. Either way it arrives, and an
+  unknown role name is refused with the known ones listed. The practical
+  consequence is small but worth knowing: your first prompt to an empty session
+  is longer than you wrote it, and your second is not.

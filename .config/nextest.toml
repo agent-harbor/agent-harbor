@@ -1422,6 +1422,18 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # parallelism they race the access-point's per-upstream initialization or the
 # daemon's PID-file write. Cap concurrency to keep them deterministic.
 [[profile.default.overrides]]
+# M8 (`agentic-ux-improvements`): `role_prompt_delivery` drives the REAL
+# `ah claude` binary through the LLM API Proxy TWICE — once with `--role` and
+# once without it as the control — and reads the role prompt off the captured
+# request's system surface. Claude's headless turn alone runs tens of seconds,
+# so two of them need a budget well beyond the default 60s ceiling. Serialized
+# under acp-spawn-heavy for the same reason `extras_live_launch` is: each launch
+# forks a proxy and a real agent.
+filter = 'package(acp-client-runs-scenario) & binary(role_prompt_delivery)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # EX4b flagship: `extras_live_launch` drives the REAL `ah <agent>` binary
 # end-to-end (build `ah` + fixture MCP, then launch a real agent through the LLM
 # API Proxy) once per matrix cell (Codex / Claude Code / OpenCode) and TWICE per

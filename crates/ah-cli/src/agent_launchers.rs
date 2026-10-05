@@ -146,13 +146,25 @@ fn is_safe_recording_path_component(component: &str) -> bool {
 /// `--no-record` to prevent infinite recursion.
 ///
 /// Returns `(program, args)` suitable for `RecordArgs`.
-fn build_no_record_command() -> anyhow::Result<(String, Vec<String>)> {
-    build_no_record_command_from_args(std::env::args_os().collect(), std::env::var_os("AH_BIN"))
+/// Build a child command line from the current process's arguments for a
+/// command whose subcommand path is `subcommand_words` long.
+///
+/// `ah claude` is one word and `ah session new` is two, and `--no-record` has
+/// to land *after* the whole path: inserted at position 1 of
+/// `["session", "new", …]` it would produce `ah session --no-record new …`,
+/// which clap refuses on the `session` subcommand.
+fn build_no_record_command_at(subcommand_words: usize) -> anyhow::Result<(String, Vec<String>)> {
+    build_no_record_command_from_args_at(
+        std::env::args_os().collect(),
+        std::env::var_os("AH_BIN"),
+        subcommand_words,
+    )
 }
 
-fn build_no_record_command_from_args(
+fn build_no_record_command_from_args_at(
     mut env_args: Vec<OsString>,
     ah_bin: Option<OsString>,
+    subcommand_words: usize,
 ) -> anyhow::Result<(String, Vec<String>)> {
     if !env_args.is_empty() {
         env_args.remove(0);
@@ -172,13 +184,16 @@ fn build_no_record_command_from_args(
         .map(|(index, arg)| recorder_utf8_argument(arg, &format!("argument {index}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    // Insert --no-record right after the subcommand name.
-    // env_args[0] is the subcommand (e.g., "claude", "codex").
-    // We insert --no-record at position 1 (after the subcommand).
-    if !env_args.is_empty() {
-        env_args.insert(1, "--no-record".to_string());
-    } else {
+    // Insert --no-record right after the subcommand path.
+    // env_args[0..subcommand_words] is the subcommand (e.g., "claude", or
+    // "session" "new"), so the flag goes at `subcommand_words` — clamped,
+    // because an argv shorter than its own subcommand path can only mean the
+    // caller's argv is not the one this command was parsed from.
+    let at = subcommand_words.clamp(1, env_args.len());
+    if env_args.is_empty() {
         env_args.push("--no-record".to_string());
+    } else {
+        env_args.insert(at, "--no-record".to_string());
     }
 
     Ok((program, env_args))
@@ -1685,6 +1700,353 @@ where
 }
 
 /// Generate a direct-launcher Args struct for a specific agent.
+/// One agent launch, independent of which subcommand spelled it.
+///
+/// `define_agent_launcher!` generates fourteen `clap` structs so that every
+/// per-agent launcher really is a command of its own, with its own help and its
+/// own flags. It does **not** generate fourteen implementations: the behaviour
+/// below is one function, and the generated `run` is a two-line delegation into
+/// it. M8's deliverable asks `ah session new` to share "the launcher macro's
+/// flags so the two forms cannot drift apart", and the flags are shared by
+/// flattening the same [`CommonAgentFlags`] and
+/// [`crate::common_agent_flags::DetachFlags`] — but flags that agree while the
+/// bodies diverge would be the same drift one level down, so the body is shared
+/// too.
+pub struct AgentLaunch {
+    /// Which agent to run.
+    pub agent: AgentSoftware,
+    /// The prompt, if the caller gave one. `None` with
+    /// `CommonAgentFlags::non_interactive` is an **empty start**.
+    pub prompt: Option<String>,
+    /// `--prompt-file`.
+    pub prompt_file: Option<PathBuf>,
+    /// Everything shared with `ah code` and `ah agent start`.
+    pub common: CommonAgentFlags,
+    /// `--detach` / `--no-detach`.
+    pub detach: crate::common_agent_flags::DetachFlags,
+    /// Arguments after `--`, passed to the agent CLI.
+    pub extra_args: Vec<String>,
+    /// How many leading argv words name this command — `1` for `ah claude`,
+    /// `2` for `ah session new`.
+    ///
+    /// The recorder re-execs this process's own argv with `--no-record`
+    /// inserted, and the insertion point is "after the subcommand". With one
+    /// hard-coded position a two-word subcommand would get
+    /// `ah session --no-record new …`, which clap refuses — the same shape as
+    /// the filed `ah --config <path> claude` defect, where a *preceding* global
+    /// is separated from its value. The command states its own depth instead.
+    pub subcommand_words: usize,
+}
+
+impl AgentLaunch {
+    pub async fn run(mut self, json: bool) -> anyhow::Result<()> {
+        let agent = self.agent;
+        // The empty start is validated BEFORE anything else, and refused
+        // with its own reason rather than with the generic "a prompt is
+        // required". A combination that cannot wait for a prompt is not an
+        // empty session; saying which one it is, is the difference between
+        // a caller fixing its flags and a caller concluding that empty
+        // starts do not work.
+        let empty_start = self.empty_start()?;
+        if empty_start && agent.supports_acp() && !self.common.acp {
+            // The reverse prompt channel `ah session prompt` is delivered
+            // over is the ACP session's — `run_acp_with_socket_forwarding`
+            // is the only launcher-side registrar of a prompt subscriber.
+            // So an empty start IS an ACP launch; selecting it here rather
+            // than making the caller say `--acp` is what makes
+            // `ah session new --branch <b>` a session you can drive.
+            // `empty_start()` has already refused an agent with no ACP
+            // flavour, so this cannot silently change what a launch runs
+            // for an agent that would then fail.
+            self.common.acp = true;
+        }
+        // The detach decision, resolved through the one helper every
+        // launching command uses, before any work is done — so a
+        // detached launch costs the caller a liveness grace and not an
+        // agent run. The child re-execs this same argv with
+        // `AH_DETACHED_CHILD` set, which is what stops it detaching
+        // again.
+        let work = crate::review_detach::DetachableWork {
+            // The person-versus-agent split, and the ONLY place it is
+            // taken: `auto` is the parameter M4 made it, and an empty
+            // start supplies a different one. See
+            // `crate::common_agent_flags::EMPTY_START_RATIONALE`.
+            command: if empty_start {
+                crate::common_agent_flags::LaunchingCommand::agent_launcher_empty_start(
+                    agent.cli_arg(),
+                )
+            } else {
+                crate::common_agent_flags::LaunchingCommand::agent_launcher(agent.cli_arg())
+            },
+            flags: self.detach,
+            // `--cwd` when given, else this process's directory: the
+            // `agents.detach` layer has to resolve against the same
+            // repository for every launching command, or the shared
+            // chain is only shared in name.
+            repo_root: self.common.cwd.clone().or_else(|| std::env::current_dir().ok()),
+            summary: self.prompt.clone().unwrap_or_else(|| format!("{} session", agent.cli_arg())),
+            agent: Some(agent),
+            // The global `--json`. A per-agent launcher's own output is
+            // the agent's, so this is consumed by the detach branch
+            // only — which is the one place the flag was being
+            // dropped.
+            json,
+        };
+        crate::review_detach::run_detachable(work, self.run_in_this_process()).await
+    }
+
+    async fn run_in_this_process(self) -> anyhow::Result<()> {
+        let agent = self.agent;
+        // Check recording flags before consuming self
+        let should_record = !self.common.no_record;
+        let headless = self.common.recording_headless();
+        let prompt = self.resolve_prompt()?;
+
+        if should_record {
+            // Wrap execution with the recorder: re-invoke ourselves
+            // with --no-record as a child of RecordArgs.
+            return self.run_with_recording(headless, prompt).await;
+        }
+
+        // No recording — run the agent directly
+        let mut common = self.common;
+        // Resolve a `--llm-api <alias>` (a [[llm-provider]] preset name
+        // or a built-in alias) against the user's config before launch.
+        let presets = crate::config::load_config(None, None, None)
+            .map(|r| r.config.llm_provider().to_vec())
+            .unwrap_or_default();
+        common.resolve_llm_api_alias(&presets)?;
+        let mut args = common.into_agent_start_args(agent)?;
+        if let Some(p) = prompt {
+            args.prompt = Some(p);
+        }
+        if !self.extra_args.is_empty() {
+            let extra = self.extra_args.join(" ");
+            args.agent_flags = Some(match args.agent_flags {
+                Some(existing) => format!("{existing} {extra}"),
+                None => extra,
+            });
+        }
+        args.run().await
+    }
+
+    /// Whether this is an **empty start**, refusing the combinations
+    /// that cannot wait for a prompt.
+    ///
+    /// One call, through [`crate::common_agent_flags::empty_start_refusal`]
+    /// — the same pure rule `ah agent start`'s own validation reaches, so a
+    /// launcher and `ah agent start` cannot come to disagree about which
+    /// empty starts are supported.
+    fn empty_start(&self) -> anyhow::Result<bool> {
+        // Whether the caller **named** a prompt, not whether it can be read.
+        // Reading `--prompt-file` here would answer a different question and
+        // change behaviour unrelated to this decision: M4's chain cell measures
+        // a launch whose prompt file does not exist detaching first and failing
+        // in the child, which is right — `--detach` means "hand me coordinates
+        // and do the work over there", and where that work fails is the
+        // detached run's business. `--prompt-file` is also the spelling
+        // `ah review` uses for every reviewer, so this clause is what keeps a
+        // fan-out out of the empty-start path.
+        let has_prompt = self.prompt.is_some() || self.prompt_file.is_some();
+        let start = crate::common_agent_flags::EmptyStart {
+            non_interactive: self.common.non_interactive,
+            has_prompt,
+            cloud: self.common.cloud,
+            remote: crate::common_agent_flags::rest_base_url_is_configured(),
+            no_monitoring: self.common.no_monitoring,
+            agent_supports_acp: self.agent.supports_acp(),
+        };
+        if let Some(refusal) = crate::common_agent_flags::empty_start_refusal(start) {
+            anyhow::bail!("{refusal}");
+        }
+        Ok(self.common.non_interactive && !has_prompt)
+    }
+
+    fn resolve_prompt(&self) -> anyhow::Result<Option<String>> {
+        if let Some(path) = &self.prompt_file {
+            let prompt = std::fs::read_to_string(path).map_err(|error| {
+                anyhow::anyhow!("failed to read prompt file {}: {error}", path.display())
+            })?;
+            Ok(Some(prompt))
+        } else {
+            Ok(self.prompt.clone())
+        }
+    }
+
+    async fn run_with_recording(
+        self,
+        headless: bool,
+        prompt: Option<String>,
+    ) -> anyhow::Result<()> {
+        let agent = self.agent;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        // `subcommand_words`, not a hard-coded 1: `--no-record` has to land
+        // after the whole subcommand path, and `ah session new` is two
+        // words where `ah claude` is one.
+        let (mut command, mut args) = build_no_record_command_at(self.subcommand_words)?;
+        if let Some((wrapped_command, wrapped_args)) =
+            wrap_no_record_command_for_review_report_acceptance(&command, &args)
+        {
+            command = wrapped_command;
+            args = wrapped_args;
+        }
+        let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
+            .map(PathBuf::from)
+            .or_else(|| compute_ahr_path(Some(&session_id)));
+        let repo = self.common.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string());
+
+        // Agents with native hook support (PostToolUse, plugins) provide
+        // precise snapshot timing. When hooks are available, suppress
+        // shim-triggered snapshots to avoid duplicates.
+        let monitoring_enabled = !self.common.no_monitoring;
+        let hooks_available = monitoring_enabled && agent.has_snapshot_hooks();
+        let initial_input = std::env::var("AH_RECORD_INITIAL_INPUT").ok();
+        let recording_backend =
+            recording_backend_for(headless, hooks_available, initial_input.as_deref());
+        let notification_socket =
+            monitoring_enabled.then(|| recording_notification_socket(&session_id));
+        let agent_model = self.common.model.clone();
+        let task_prompt = recording_task_prompt(prompt);
+        let workspace_provider = recording_workspace_provider();
+        let remote_starting_point = recording_remote_starting_point();
+
+        let mut env_vars = recording_env_vars_for_agent(agent);
+        env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
+        if let Some(socket) = notification_socket.as_ref() {
+            // The direct launcher records an `ah <agent> --no-record`
+            // child. `recording_infrastructure_env_vars` forwards the
+            // complete transparent-capture contract to that final hop;
+            // the same notification socket is also used by unrelated
+            // config-override monitoring, so socket presence alone must
+            // not force capture.
+            env_vars.push(format!("AH_NOTIFICATION_SOCKET={socket}"));
+        }
+
+        // Outbound Secret Shielding activation: turn the EFFECTIVE
+        // config (the layered `[secret-shielding]` manifest merged with
+        // the per-invocation `--secret-shield*` CLI override) into the
+        // `AH_SECRET_SHIELD_*` env the recorder session carries, so the
+        // wrapped `raw-tls-mitm-launch` proxy runs with the matching
+        // `--secret-shield-*` flags. This is config-manifest-driven:
+        // declaring secrets in `[secret-shielding]` activates shielding
+        // with NO CLI flags; CLI flags merge on top (CLI wins per scalar,
+        // sources accumulate).
+        for (key, value) in secret_shielding_env_exports_for_launch(
+            self.common.secret_shielding_override()?,
+            self.common.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
+        )? {
+            env_vars.push(format!("{key}={value}"));
+        }
+
+        let mut record_args = ah_tui::record::RecordArgs {
+            command,
+            args,
+            env_vars,
+            out_file,
+            brotli_q: 4,
+            repo,
+            cols: None,
+            session_id: Some(session_id),
+            agent_software: Some(agent.cli_arg().to_string()),
+            agent_model,
+            rows: None,
+            headless,
+            overlay_key: 2,
+            gutter: ah_tui::record::CliGutterPosition::Left,
+            line_numbers: false,
+            agent_activity_ui: false,
+            hooks_available,
+            no_monitoring: !monitoring_enabled,
+            task_manager_socket: recording_task_manager_socket(monitoring_enabled),
+            passthrough: false,
+            cmd: None,
+            session_socket: None,
+            parent_recorder_socket: None,
+            runner_manifest: None,
+            notification_socket,
+            initial_input,
+            initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(750),
+            initial_input_submit_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(500),
+            task_prompt,
+            workspace_provider,
+            // Native-TUI question pipe (Agent-Question-Automation M12):
+            // unattended auto-answer is opt-in via env for background /
+            // `--auto-answer` runs; otherwise the recorder still parks +
+            // surfaces a rendered question for a human to answer.
+            native_tui_auto_answer: std::env::var("AH_RECORD_NATIVE_TUI_AUTO_ANSWER")
+                .ok()
+                .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false),
+            remote_starting_point,
+        };
+
+        if recording_backend == RecordingBackend::PassthroughApi {
+            // Simple headless mode: use the passthrough API when the
+            // run does not need recorder-owned IPC or PTY injection.
+            //
+            // When we default to PassthroughApi purely to work around the
+            // Windows ConPTY headless-child limitation
+            // (see `recording_backend_for`), no ambient daemon is wired
+            // — the caller only expected local AHR file recording. Clear
+            // the auto-derived task-manager socket so
+            // `execute_with_passthrough_api` does not try to open a
+            // `DaemonSessionClient` against a socket path that resolves
+            // to a daemon that was never spawned. `close()` on that
+            // client uses the 120 s daemon-discovery budget and would
+            // hang the whole recording session for the full launch
+            // timeout otherwise (see
+            // `ah_server::recorder::DaemonSessionClient::close`).
+            if std::env::var("AH_TASK_MANAGER_SOCKET")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .is_none()
+            {
+                record_args.task_manager_socket = None;
+            }
+            await_direct_launcher_owned_recorded_child(
+                ah_tui::record::execute_with_passthrough_api(record_args),
+            )
+            .await
+        } else {
+            // Full recorder mode: need TuiDependencies.
+            // Use the headless recording dependencies to avoid the
+            // expensive full TUI dependency chain (multiplexer, task
+            // manager, etc.) that requires a running dashboard.
+            // The recorder creates its own lightweight TUI when a
+            // viewer is requested, and keeps hook IPC available in
+            // headless mode.
+            // Debug: trace that we're about to call execute
+            if let Ok(trace_path) = std::env::var("AH_SNAPSHOT_TRACE_LOG") {
+                use std::io::Write;
+                if let Ok(mut f) =
+                    std::fs::OpenOptions::new().create(true).append(true).open(&trace_path)
+                {
+                    let _ = writeln!(
+                        f,
+                        "[launcher] run_with_recording: about to call execute(), headless={}",
+                        headless
+                    );
+                }
+            }
+            let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
+                None,               // repo
+                None,               // experimental_features
+                None,               // repositories config
+                Default::default(), // tui config
+            )
+            .await?;
+            await_direct_launcher_owned_recorded_child(ah_tui::record::execute(deps, record_args))
+                .await
+        }
+    }
+}
+
 macro_rules! define_agent_launcher {
     ($struct_name:ident, $agent:expr, $doc:literal) => {
         #[doc = $doc]
@@ -1723,261 +2085,20 @@ macro_rules! define_agent_launcher {
 
         impl $struct_name {
             pub async fn run(self, json: bool) -> anyhow::Result<()> {
-                // The detach decision, resolved through the one helper every
-                // launching command uses, before any work is done — so a
-                // detached launch costs the caller a liveness grace and not an
-                // agent run. The child re-execs this same argv with
-                // `AH_DETACHED_CHILD` set, which is what stops it detaching
-                // again.
-                let work = crate::review_detach::DetachableWork {
-                    command: crate::common_agent_flags::LaunchingCommand::agent_launcher(
-                        $agent.cli_arg(),
-                    ),
-                    flags: self.detach,
-                    // `--cwd` when given, else this process's directory: the
-                    // `agents.detach` layer has to resolve against the same
-                    // repository for every launching command, or the shared
-                    // chain is only shared in name.
-                    repo_root: self
-                        .common
-                        .cwd
-                        .clone()
-                        .or_else(|| std::env::current_dir().ok()),
-                    summary: self
-                        .prompt
-                        .clone()
-                        .unwrap_or_else(|| format!("{} session", $agent.cli_arg())),
-                    agent: Some($agent),
-                    // The global `--json`. A per-agent launcher's own output is
-                    // the agent's, so this is consumed by the detach branch
-                    // only — which is the one place the flag was being
-                    // dropped.
-                    json,
-                };
-                crate::review_detach::run_detachable(work, self.run_in_this_process()).await
-            }
-
-            async fn run_in_this_process(self) -> anyhow::Result<()> {
-                // Check recording flags before consuming self
-                let should_record = !self.common.no_record;
-                let headless = self.common.recording_headless();
-                let prompt = self.resolve_prompt()?;
-
-                if should_record {
-                    // Wrap execution with the recorder: re-invoke ourselves
-                    // with --no-record as a child of RecordArgs.
-                    return self.run_with_recording(headless, prompt).await;
+                // Two lines, and deliberately only two: everything a launch
+                // does lives in `AgentLaunch`, so `ah session new` runs the
+                // same code rather than a parallel copy of it.
+                crate::agent_launchers::AgentLaunch {
+                    agent: $agent,
+                    prompt: self.prompt,
+                    prompt_file: self.prompt_file,
+                    common: self.common,
+                    detach: self.detach,
+                    extra_args: self.extra_args,
+                    subcommand_words: 1,
                 }
-
-                // No recording — run the agent directly
-                let mut common = self.common;
-                // Resolve a `--llm-api <alias>` (a [[llm-provider]] preset name
-                // or a built-in alias) against the user's config before launch.
-                let presets = crate::config::load_config(None, None, None)
-                    .map(|r| r.config.llm_provider().to_vec())
-                    .unwrap_or_default();
-                common.resolve_llm_api_alias(&presets)?;
-                let mut args = common.into_agent_start_args($agent)?;
-                if let Some(p) = prompt {
-                    args.prompt = Some(p);
-                }
-                if !self.extra_args.is_empty() {
-                    let extra = self.extra_args.join(" ");
-                    args.agent_flags = Some(match args.agent_flags {
-                        Some(existing) => format!("{existing} {extra}"),
-                        None => extra,
-                    });
-                }
-                args.run().await
-            }
-
-            fn resolve_prompt(&self) -> anyhow::Result<Option<String>> {
-                if let Some(path) = &self.prompt_file {
-                    let prompt = std::fs::read_to_string(path).map_err(|error| {
-                        anyhow::anyhow!(
-                            "failed to read prompt file {}: {error}",
-                            path.display()
-                        )
-                    })?;
-                    Ok(Some(prompt))
-                } else {
-                    Ok(self.prompt.clone())
-                }
-            }
-
-            async fn run_with_recording(
-                self,
-                headless: bool,
-                prompt: Option<String>,
-            ) -> anyhow::Result<()> {
-                let session_id = uuid::Uuid::new_v4().to_string();
-                let (mut command, mut args) = build_no_record_command()?;
-                if let Some((wrapped_command, wrapped_args)) =
-                    wrap_no_record_command_for_review_report_acceptance(&command, &args)
-                {
-                    command = wrapped_command;
-                    args = wrapped_args;
-                }
-                let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
-                    .map(PathBuf::from)
-                    .or_else(|| compute_ahr_path(Some(&session_id)));
-                let repo = self
-                    .common
-                    .cwd
-                    .as_ref()
-                    .map(|cwd| cwd.to_string_lossy().to_string());
-
-                // Agents with native hook support (PostToolUse, plugins) provide
-                // precise snapshot timing. When hooks are available, suppress
-                // shim-triggered snapshots to avoid duplicates.
-                let monitoring_enabled = !self.common.no_monitoring;
-                let hooks_available = monitoring_enabled && $agent.has_snapshot_hooks();
-                let initial_input = std::env::var("AH_RECORD_INITIAL_INPUT").ok();
-                let recording_backend =
-                    recording_backend_for(headless, hooks_available, initial_input.as_deref());
-        let notification_socket =
-            monitoring_enabled.then(|| recording_notification_socket(&session_id));
-                let agent_model = self.common.model.clone();
-                let task_prompt = recording_task_prompt(prompt);
-                let workspace_provider = recording_workspace_provider();
-                let remote_starting_point = recording_remote_starting_point();
-
-                let mut env_vars = recording_env_vars_for_agent($agent);
-                env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
-                if let Some(socket) = notification_socket.as_ref() {
-                    // The direct launcher records an `ah <agent> --no-record`
-                    // child. `recording_infrastructure_env_vars` forwards the
-                    // complete transparent-capture contract to that final hop;
-                    // the same notification socket is also used by unrelated
-                    // config-override monitoring, so socket presence alone must
-                    // not force capture.
-                    env_vars.push(format!("AH_NOTIFICATION_SOCKET={socket}"));
-                }
-
-                // Outbound Secret Shielding activation: turn the EFFECTIVE
-                // config (the layered `[secret-shielding]` manifest merged with
-                // the per-invocation `--secret-shield*` CLI override) into the
-                // `AH_SECRET_SHIELD_*` env the recorder session carries, so the
-                // wrapped `raw-tls-mitm-launch` proxy runs with the matching
-                // `--secret-shield-*` flags. This is config-manifest-driven:
-                // declaring secrets in `[secret-shielding]` activates shielding
-                // with NO CLI flags; CLI flags merge on top (CLI wins per scalar,
-                // sources accumulate).
-                for (key, value) in secret_shielding_env_exports_for_launch(
-                    self.common.secret_shielding_override()?,
-                    self.common.cwd.as_ref().map(|cwd| cwd.to_string_lossy().to_string()).as_deref(),
-                )? {
-                    env_vars.push(format!("{key}={value}"));
-                }
-
-                let mut record_args = ah_tui::record::RecordArgs {
-                    command,
-                    args,
-                    env_vars,
-                    out_file,
-                    brotli_q: 4,
-                    repo,
-                    cols: None,
-                    session_id: Some(session_id),
-                    agent_software: Some($agent.cli_arg().to_string()),
-                    agent_model,
-                    rows: None,
-                    headless,
-                    overlay_key: 2,
-                    gutter: ah_tui::record::CliGutterPosition::Left,
-                    line_numbers: false,
-                    agent_activity_ui: false,
-                    hooks_available,
-                    no_monitoring: !monitoring_enabled,
-                    task_manager_socket: recording_task_manager_socket(monitoring_enabled),
-                    passthrough: false,
-                    cmd: None,
-                    session_socket: None,
-                    parent_recorder_socket: None,
-                    runner_manifest: None,
-                    notification_socket,
-                    initial_input,
-                    initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")
-                        .ok()
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .unwrap_or(750),
-                    initial_input_submit_delay_ms: std::env::var(
-                        "AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS",
-                    )
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(500),
-                    task_prompt,
-                    workspace_provider,
-                    // Native-TUI question pipe (Agent-Question-Automation M12):
-                    // unattended auto-answer is opt-in via env for background /
-                    // `--auto-answer` runs; otherwise the recorder still parks +
-                    // surfaces a rendered question for a human to answer.
-                    native_tui_auto_answer: std::env::var("AH_RECORD_NATIVE_TUI_AUTO_ANSWER")
-                        .ok()
-                        .map(|value| {
-                            matches!(value.trim(), "1" | "true" | "yes" | "on")
-                        })
-                        .unwrap_or(false),
-                    remote_starting_point,
-                };
-
-                if recording_backend == RecordingBackend::PassthroughApi {
-                    // Simple headless mode: use the passthrough API when the
-                    // run does not need recorder-owned IPC or PTY injection.
-                    //
-                    // When we default to PassthroughApi purely to work around the
-                    // Windows ConPTY headless-child limitation
-                    // (see `recording_backend_for`), no ambient daemon is wired
-                    // — the caller only expected local AHR file recording. Clear
-                    // the auto-derived task-manager socket so
-                    // `execute_with_passthrough_api` does not try to open a
-                    // `DaemonSessionClient` against a socket path that resolves
-                    // to a daemon that was never spawned. `close()` on that
-                    // client uses the 120 s daemon-discovery budget and would
-                    // hang the whole recording session for the full launch
-                    // timeout otherwise (see
-                    // `ah_server::recorder::DaemonSessionClient::close`).
-                    if std::env::var("AH_TASK_MANAGER_SOCKET")
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                        .is_none()
-                    {
-                        record_args.task_manager_socket = None;
-                    }
-                    await_direct_launcher_owned_recorded_child(
-                        ah_tui::record::execute_with_passthrough_api(record_args),
-                    )
-                    .await
-                } else {
-                    // Full recorder mode: need TuiDependencies.
-                    // Use the headless recording dependencies to avoid the
-                    // expensive full TUI dependency chain (multiplexer, task
-                    // manager, etc.) that requires a running dashboard.
-                    // The recorder creates its own lightweight TUI when a
-                    // viewer is requested, and keeps hook IPC available in
-                    // headless mode.
-                    // Debug: trace that we're about to call execute
-                    if let Ok(trace_path) = std::env::var("AH_SNAPSHOT_TRACE_LOG") {
-                        use std::io::Write;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true).append(true).open(&trace_path)
-                        {
-                            let _ = writeln!(f, "[launcher] run_with_recording: about to call execute(), headless={}", headless);
-                        }
-                    }
-                    let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
-                        None,               // repo
-                        None,               // experimental_features
-                        None,               // repositories config
-                        Default::default(), // tui config
-                    )
-                    .await?;
-                    await_direct_launcher_owned_recorded_child(
-                        ah_tui::record::execute(deps, record_args),
-                    )
-                    .await
-                }
+                .run(json)
+                .await
             }
         }
     };
@@ -2055,6 +2176,287 @@ define_agent_launcher!(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    /// `define_agent_launcher!` produces `--branch` and `--role` on **every**
+    /// generated command and maps both onto the same `AgentStartArgs` fields.
+    ///
+    /// Asserted over the generated set rather than over one launcher, and the
+    /// set is checked against the source: the number of rows below has to equal
+    /// the number of `define_agent_launcher!` invocations in this file, so a
+    /// sixteenth launcher cannot be added without being covered here. That is
+    /// the whole point of the deliverable — "one change, every per-agent
+    /// launcher" — and the failure mode it guards against is the flags being
+    /// bolted onto `ah claude` while `ah goose` quietly lacks them.
+    ///
+    /// Three things per command, because a flag can fail at three different
+    /// places: it is declared (clap knows the long), it parses into
+    /// `CommonAgentFlags`, and it reaches `AgentStartArgs`. A test that stopped
+    /// at the first would pass for a flag that is accepted and discarded.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_the_launcher_macro_threads_branch_and_role_for_every_generated_agent() {
+        /// One (command spelling, generated type, agent) row, asserted in full.
+        macro_rules! assert_threads_branch_and_role {
+            ($($name:literal => $type:ty, $agent:expr;)*) => {{
+                let mut covered: Vec<&'static str> = Vec::new();
+                $({
+                    let declared = <$type as clap::Args>::augment_args(
+                        clap::Command::new("probe"),
+                    );
+                    let longs: Vec<String> = declared
+                        .get_arguments()
+                        .filter_map(|arg| arg.get_long().map(str::to_string))
+                        .collect();
+                    for flag in ["branch", "role"] {
+                        assert!(
+                            longs.contains(&flag.to_string()),
+                            "`ah {}` does not declare --{flag}; the macro is where it belongs, \
+                             not one launcher: {longs:?}",
+                            $name,
+                        );
+                    }
+
+                    let matches = <$type as clap::Args>::augment_args(clap::Command::new("probe"))
+                        .try_get_matches_from([
+                            "probe",
+                            "--branch",
+                            "branch-77",
+                            "--role",
+                            "reviewer",
+                        ])
+                        .unwrap_or_else(|error| panic!("`ah {}`: {error}", $name));
+                    let parsed = <$type as clap::FromArgMatches>::from_arg_matches(&matches)
+                        .unwrap_or_else(|error| panic!("`ah {}`: {error}", $name));
+                    assert_eq!(
+                        parsed.common.branch.as_deref(),
+                        Some("branch-77"),
+                        "`ah {}` parsed --branch into the shared struct",
+                        $name,
+                    );
+                    assert_eq!(
+                        parsed.common.role.as_deref(),
+                        Some("reviewer"),
+                        "`ah {}` parsed --role into the shared struct",
+                        $name,
+                    );
+
+                    let start = parsed
+                        .common
+                        .into_agent_start_args($agent)
+                        .unwrap_or_else(|error| panic!("`ah {}`: {error}", $name));
+                    assert_eq!(
+                        start.branch.as_deref(),
+                        Some("branch-77"),
+                        "`ah {}` carried --branch onto AgentStartArgs; a flag that parses and \
+                         is then dropped is worse than one that does not exist",
+                        $name,
+                    );
+                    assert_eq!(
+                        start.role.as_deref(),
+                        Some("reviewer"),
+                        "`ah {}` carried --role onto AgentStartArgs",
+                        $name,
+                    );
+                    covered.push($name);
+                })*
+                covered
+            }};
+        }
+
+        let covered = assert_threads_branch_and_role! {
+            "codex" => CodexArgs, AgentSoftware::Codex;
+            "claude" => ClaudeArgs, AgentSoftware::Claude;
+            "copilot" => CopilotArgs, AgentSoftware::Copilot;
+            "gemini" => GeminiArgs, AgentSoftware::Gemini;
+            "goose" => GooseArgs, AgentSoftware::Goose;
+            "amp" => AmpArgs, AgentSoftware::Amp;
+            "cursor" => CursorArgs, AgentSoftware::CursorCli;
+            "cursor-gui" => CursorGuiArgs, AgentSoftware::Cursor;
+            "cursor-agent" => CursorAgentArgs, AgentSoftware::CursorCli;
+            "opencode" => OpencodeArgs, AgentSoftware::Opencode;
+            "qwen" => QwenArgs, AgentSoftware::Qwen;
+            "grok" => GrokArgs, AgentSoftware::Grok;
+            "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
+            "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
+        };
+
+        // The set is the generated one, measured from the source rather than
+        // trusted: a launcher added to the macro's invocation list and not to
+        // the table above fails here instead of shipping without the flags.
+        let generated =
+            include_str!("agent_launchers.rs").matches("\ndefine_agent_launcher!(").count();
+        assert_eq!(
+            covered.len(),
+            generated,
+            "{} launchers are generated and {} are asserted ({covered:?}); every launcher the \
+             macro defines gets these flags, so every launcher is checked for them",
+            generated,
+            covered.len(),
+        );
+    }
+
+    /// `--role reviewer` applies that registry entry; `--role nonsense` fails
+    /// naming the known roles.
+    ///
+    /// The flag's own cell, above
+    /// `role_prompt::tests::test_the_role_registry_resolves_through_three_configuration_layers`
+    /// which pins the resolution rule: here the path runs from the parsed flag
+    /// through `AgentStartArgs::resolve_role_prompt` to loaded prompt text and
+    /// a delivery channel, which is what a caller actually gets.
+    ///
+    /// Fails if an unknown role silently yields an unconfigured session, which
+    /// is indistinguishable from a working one until its output is wrong — and
+    /// fails too if a *known* role resolves to nothing, which would be the same
+    /// defect wearing a valid name.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly() {
+        let parse = |role: &str| {
+            let matches = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
+                .try_get_matches_from(["probe", "--role", role])
+                .expect("--role parses");
+            <ClaudeArgs as clap::FromArgMatches>::from_arg_matches(&matches).expect("ClaudeArgs")
+        };
+
+        // Premise: the same construction with a KNOWN role resolves, so the
+        // refusal below is about the name and not about this harness.
+        let reviewer = parse("reviewer")
+            .common
+            .into_agent_start_args(AgentSoftware::Claude)
+            .expect("mapped");
+        let resolved = reviewer
+            .resolve_role_prompt()
+            .expect("a built-in role resolves")
+            .expect("--role was given, so a prompt comes back");
+        assert_eq!(resolved.role, "reviewer");
+        assert!(
+            resolved.text.to_ascii_lowercase().contains("review"),
+            "the reviewer role's own prompt, not some other role's: {}",
+            &resolved.text[..resolved.text.len().min(200)]
+        );
+        // Claude has an append flag, so `auto` resolves to the dedicated
+        // channel rather than to assembly. This is the difference between the
+        // role reaching the model's system prompt and riding in a user turn.
+        assert_eq!(
+            resolved.delivery,
+            crate::role_prompt::RolePromptDelivery::Append
+        );
+
+        // A second role resolves to different text, so the flag selects rather
+        // than merely succeeding.
+        let implementation = parse("implementation")
+            .common
+            .into_agent_start_args(AgentSoftware::Claude)
+            .expect("mapped")
+            .resolve_role_prompt()
+            .expect("implementation is a built-in role")
+            .expect("a prompt");
+        assert_ne!(implementation.text, resolved.text);
+
+        // And no `--role` at all resolves to nothing, which is what keeps every
+        // existing launch unchanged.
+        let bare = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
+            .try_get_matches_from(["probe"])
+            .expect("no flags parses");
+        let bare = <ClaudeArgs as clap::FromArgMatches>::from_arg_matches(&bare)
+            .expect("ClaudeArgs")
+            .common
+            .into_agent_start_args(AgentSoftware::Claude)
+            .expect("mapped");
+        assert!(bare.resolve_role_prompt().expect("no role resolves").is_none());
+
+        // The refusal, which is the deliverable's own sentence.
+        let error = parse("nonsense")
+            .common
+            .into_agent_start_args(AgentSoftware::Claude)
+            .expect("mapped")
+            .resolve_role_prompt()
+            .expect_err("an unknown role is refused");
+        let message = error.to_string();
+        for role in crate::role_prompt::BUILT_IN_ROLES {
+            assert!(
+                message.contains(role),
+                "the refusal lists {role}, so a caller can fix the flag: {message}"
+            );
+        }
+        assert!(
+            message.contains("nonsense"),
+            "and names what was asked: {message}"
+        );
+    }
+
+    /// `--no-record` lands after the whole subcommand path, for a one-word
+    /// subcommand and a two-word one.
+    ///
+    /// `ah session new` shares `AgentLaunch` with the per-agent launchers, and
+    /// the recorder re-execs this process's own argv with `--no-record`
+    /// inserted. Inserted at a hard-coded position 1 a two-word subcommand
+    /// becomes `ah session --no-record new …`, which clap refuses on the
+    /// `session` subcommand — the same shape as the filed
+    /// `ah --config <path> claude` defect, where a preceding global is
+    /// separated from its value.
+    ///
+    /// Fails if the insertion point stops being the command's own business,
+    /// which no existing cell would notice because every existing caller is one
+    /// word deep.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_the_no_record_reexec_respects_a_two_word_subcommand() {
+        let (_program, args) = build_no_record_command_from_args_at(
+            vec!["ah".into(), "claude".into(), "--non-interactive".into()],
+            Some(OsString::from("/tmp/ah")),
+            1,
+        )
+        .expect("one-word subcommand");
+        assert_eq!(
+            args,
+            vec![
+                "claude".to_string(),
+                "--no-record".to_string(),
+                "--non-interactive".to_string()
+            ],
+        );
+
+        let (_program, args) = build_no_record_command_from_args_at(
+            vec![
+                "ah".into(),
+                "session".into(),
+                "new".into(),
+                "--non-interactive".into(),
+            ],
+            Some(OsString::from("/tmp/ah")),
+            2,
+        )
+        .expect("two-word subcommand");
+        assert_eq!(
+            args,
+            vec![
+                "session".to_string(),
+                "new".to_string(),
+                "--no-record".to_string(),
+                "--non-interactive".to_string()
+            ],
+            "`--no-record` belongs to `new`, not between `session` and `new`",
+        );
+
+        // A depth longer than the argv cannot push the flag past the end.
+        let (_program, args) = build_no_record_command_from_args_at(
+            vec!["ah".into(), "claude".into()],
+            Some(OsString::from("/tmp/ah")),
+            9,
+        )
+        .expect("clamped");
+        assert_eq!(args, vec!["claude".to_string(), "--no-record".to_string()]);
+    }
     #[cfg(unix)]
     use std::process::Stdio;
     #[cfg(unix)]
@@ -2334,7 +2736,7 @@ mod tests {
             "verifies AH_BIN overrides the child program without becoming a subcommand\n",
         );
 
-        let (program, args) = build_no_record_command_from_args(
+        let (program, args) = build_no_record_command_from_args_at(
             vec![
                 "/workspace/target/debug/ah".into(),
                 "codex".into(),
@@ -2342,6 +2744,7 @@ mod tests {
                 "/tmp/review.prompt.md".into(),
             ],
             Some(OsString::from("/tmp/ah-review/run/recording-daemon/ah")),
+            1,
         )
         .expect("UTF-8 recursive command should be representable by RecordArgs");
 
@@ -2376,9 +2779,10 @@ mod tests {
             .into_string()
             .expect("test executable path must be UTF-8");
 
-        let (program, args) = build_no_record_command_from_args(
+        let (program, args) = build_no_record_command_from_args_at(
             vec!["ah-from-ambient-path".into(), "codex".into()],
             None,
+            1,
         )
         .expect("current executable should be representable by RecordArgs");
 
@@ -2455,9 +2859,10 @@ mod tests {
             "recording-recursion-rejects-non-utf8-ah-bin",
             "verifies the UTF-8 RecordArgs boundary fails closed instead of changing an executable path\n",
         );
-        let error = build_no_record_command_from_args(
+        let error = build_no_record_command_from_args_at(
             vec!["ah".into(), "codex".into()],
             Some(OsString::from_vec(b"/tmp/ah-\xff".to_vec())),
+            1,
         )
         .expect_err("a non-UTF-8 AH_BIN must not be executed through a lossy path");
 

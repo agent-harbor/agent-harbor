@@ -231,6 +231,20 @@ impl AhLib {
         self.load("agents", &format!("{name}.md"))
     }
 
+    /// Load a role's system prompt at one tier.
+    ///
+    /// `role` is the role name as `[prompts.roles.<role>]` spells it
+    /// (`implementation`, `reviewer`, …) and `tier` is `"lite"` or `"full"`,
+    /// so this resolves `roles/<role>/<tier>-prompt.md` — the paths
+    /// `specs/Configuration.md` § "`[prompts]` Section" writes as
+    /// `ah-lib://roles/<role>/<tier>-prompt.md` — through the same
+    /// overlay → base → embedded chain as every other asset. A project that
+    /// drops its own `roles/reviewer/full-prompt.md` into an overlay therefore
+    /// replaces the built-in one without touching configuration.
+    pub fn role_prompt(&self, role: &str, tier: &str) -> Result<String, AhLibError> {
+        self.load(&format!("roles/{role}"), &format!("{tier}-prompt.md"))
+    }
+
     /// Load a workflow command by name.
     ///
     /// The name should match the filename (e.g. `"front-end-task"`

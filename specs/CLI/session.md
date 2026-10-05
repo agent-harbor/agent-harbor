@@ -6,6 +6,39 @@
 
 ## 3) Sessions
 
+### ah session new
+
+```text
+ah session new [PROMPT] [--agent TYPE[@VERSION]] [--branch <BRANCH>] [--role <NAME>] [OPTIONS] [-- AGENT_ARGS...]
+```
+
+The **agent-agnostic** launcher: everything
+[`ah <agent>`](direct-launchers.md) does, with the agent chosen by
+configuration rather than by the subcommand. Prefer it in a script, which
+otherwise hard-codes a preference the project is supposed to own.
+
+Every option is the per-agent launchers' own, flattened from the same
+definitions — including `--branch`, `--role`, `--non-interactive`, the sandbox
+flags and `--detach` / `--no-detach` — and the launch runs the same code, so
+the two forms cannot drift apart. With no `PROMPT` it starts
+[empty](direct-launchers.md#starting-empty).
+
+**Which agent.** `--agent TYPE[@VERSION]` wins and is taken at the caller's
+word. Otherwise the `default-agents` array
+([Configuration.md](../Configuration.md#keys)) chooses, **in order**: the first
+entry whose agent CLI is installed on this host. Availability is consulted
+because the configuration lists several, and "the first one" is only a choice if
+something decides between them.
+
+Nothing is hard-coded. With `default-agents` unset or empty this **refuses**,
+naming both remedies and listing the agents that are installed; defaulting to
+some agent would make the configuration ornamental. Configured but none
+installed is a different refusal, naming what was asked for and what is here.
+
+A `@VERSION` other than `latest` is refused rather than dropped: a local launch
+runs the agent binary that is installed and cannot select a version, so
+silently ignoring the pin would hand the caller an agent it did not ask for.
+
 ### ah session list
 
 ```text
@@ -344,14 +377,29 @@ remote commands.
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
+ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
-`show` has alias `get`, and `logs` has alias `tail`. If neither prompt input
-flag is supplied, `prompt` reads stdin and posts to
+`show` has alias `get`, and `logs` has alias `tail`. If no prompt input is
+supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
+
+The message may be a **second positional argument** or the `--message` flag;
+the two are mutually exclusive, because two messages in one invocation is a
+caller bug rather than a precedence question. The positional form is the one
+this document, [Auto-Daemonization.md](../Auto-Daemonization.md)'s coordinate
+example and the `ah-lib` skill all write, and it used to answer "unexpected
+argument" — which a caller reads as "the id is wrong". The coordinate a
+detached launch prints keeps using `--message`, which is unchanged.
+
+A session **started empty** (see
+[direct-launchers.md §"Starting empty"](direct-launchers.md#starting-empty))
+is driven by exactly this command, with no special case for how it began: the
+first prompt to a session that has run no turn travels the same message, over
+the same channel, as the tenth prompt to a session that started with work.
 
 `--operation-id <ID>` supplies the stable durable operation identifier returned
 by the prompt API. Reusing it with the exact same prompt and attribution safely

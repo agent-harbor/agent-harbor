@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ah_domain_types::AgentSoftware;
 use ah_rest_api_contract::SessionLogsResponse;
 use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
@@ -34,6 +35,15 @@ const OWNER_REST_BASE_URL_LABEL: &str = "ah.owner_rest_base_url";
 
 #[derive(Subcommand)]
 pub enum SessionCommands {
+    /// Start a session, agent-agnostic: the agent comes from the
+    /// `default-agents` configuration unless `--agent` names one.
+    ///
+    /// With no prompt this starts **empty** — a live session with an id that
+    /// has run no turn, driven afterwards with `ah session prompt <id> "…"`.
+    /// Every flag is the per-agent launchers' (`ah claude`, `ah codex`, …),
+    /// flattened from the same `clap` structs, and the body is the same
+    /// `AgentLaunch`, so the two forms cannot drift apart.
+    New(SessionNewArgs),
     /// List sessions from the REST server.
     List(SessionListArgs),
     /// Show one session from the REST server.
@@ -206,6 +216,33 @@ pub struct SessionModeArgs {
     pub session_id: String,
     /// The mode id to enter (e.g. `plan`, `default`).
     pub mode_id: String,
+}
+
+/// `ah session new` — the agent-agnostic launcher.
+#[derive(Args)]
+pub struct SessionNewArgs {
+    /// Initial prompt. Omit it to start empty, which is the point.
+    pub prompt: Option<String>,
+
+    /// Read the initial prompt from a UTF-8 file.
+    #[arg(long = "prompt-file", value_name = "PATH", conflicts_with = "prompt")]
+    pub prompt_file: Option<PathBuf>,
+
+    /// Which agent to run, as `TYPE[@VERSION]`. Overrides `default-agents`.
+    #[arg(long = "agent", value_name = "TYPE[@VERSION]")]
+    pub agent: Option<String>,
+
+    /// The same flags every per-agent launcher carries, from the same struct.
+    #[command(flatten)]
+    pub common: crate::common_agent_flags::CommonAgentFlags,
+
+    /// `--detach` / `--no-detach`, from the same struct as well.
+    #[command(flatten)]
+    pub detach: crate::common_agent_flags::DetachFlags,
+
+    /// Additional arguments passed directly to the agent CLI (after `--`).
+    #[arg(last = true)]
+    pub extra_args: Vec<String>,
 }
 
 #[derive(Args)]
@@ -544,6 +581,20 @@ pub struct SessionPromptArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+    /// The message, as a second positional argument:
+    /// `ah session prompt <id> "…"`.
+    ///
+    /// The spelling `specs/CLI/session.md`, `specs/Auto-Daemonization.md`'s
+    /// coordinate example and
+    /// `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`'s core loop all
+    /// write, and the one that until now answered "unexpected argument" —
+    /// which a caller reads as "the id is wrong". M4 could only make the
+    /// printed coordinate use `--message` because of it, and recorded that the
+    /// documented line "reads well and does not run". It runs now; `--message`
+    /// is unchanged and still what the coordinate prints, so nothing that
+    /// learned the flag has to relearn anything.
+    #[arg(value_name = "MESSAGE", conflicts_with_all = ["message", "message_file"])]
+    pub message_positional: Option<String>,
     #[arg(long = "message", conflicts_with = "message_file")]
     pub message: Option<String>,
     #[arg(long = "message-file", conflicts_with = "message")]
@@ -561,6 +612,20 @@ pub struct SessionPromptArgs {
     /// caller's own identity or a capability grant the caller holds.
     #[arg(long = "on-behalf-of")]
     pub on_behalf_of: Option<String>,
+}
+
+impl SessionPromptArgs {
+    /// The message this invocation carries, from either spelling.
+    ///
+    /// A method rather than an expression at the dispatch, because the
+    /// dispatch is not reachable from a test: mutating
+    /// `self.message.or(self.message_positional)` to `self.message` there
+    /// killed nothing, while every cell that asserts the *parse* stayed green.
+    /// `None` leaves `read_prompt` to take the message from stdin, which is the
+    /// third documented form.
+    pub fn message_text(&self) -> Option<String> {
+        self.message.clone().or_else(|| self.message_positional.clone())
+    }
 }
 
 #[derive(Args)]
@@ -761,6 +826,23 @@ pub async fn handle_session_command(
     json: bool,
 ) -> Result<()> {
     match cmd {
+        SessionCommands::New(args) => {
+            let agent = resolve_session_new_agent(args.agent.as_deref())?;
+            crate::agent_launchers::AgentLaunch {
+                agent,
+                prompt: args.prompt,
+                prompt_file: args.prompt_file,
+                common: args.common,
+                detach: args.detach,
+                extra_args: args.extra_args,
+                // `ah session new` is two argv words, so the recorder's
+                // `--no-record` goes after `new` and not between `session` and
+                // `new`.
+                subcommand_words: 2,
+            }
+            .run(json)
+            .await
+        }
         SessionCommands::List(args) => {
             let filters = session_list_filters(&args);
             let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -863,7 +945,7 @@ pub async fn handle_session_command(
         }
         SessionCommands::Prompt(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let prompt = read_prompt(args.message, args.message_file.as_ref())?;
+            let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
             let response = target
                 .rest_client()
@@ -2826,6 +2908,216 @@ fn prompt_from_args(
     })
 }
 
+// ---------------------------------------------------------------------------
+// `ah session new`: which agent (M8)
+// ---------------------------------------------------------------------------
+
+/// Why no agent could be chosen, with everything needed to choose one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoSessionAgent {
+    /// `default-agents` is unset or empty and `--agent` was not given.
+    NotConfigured {
+        /// The agents this host does have, so the message is actionable.
+        available: Vec<String>,
+    },
+    /// `default-agents` names agents, and none of them is installed here.
+    NoneAvailable {
+        /// What the configuration asked for, in its own order.
+        configured: Vec<String>,
+        /// What is actually here.
+        available: Vec<String>,
+    },
+    /// A spelling that is not an agent.
+    Unknown {
+        /// The value, from `--agent` or from `default-agents`.
+        value: String,
+    },
+    /// A pinned version, which a local launch cannot honour.
+    VersionPinned {
+        /// The whole `TYPE@VERSION` as given.
+        value: String,
+        /// The version part.
+        version: String,
+    },
+}
+
+impl std::fmt::Display for NoSessionAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |names: &[String]| {
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            }
+        };
+        match self {
+            Self::NotConfigured { available } => write!(
+                f,
+                "`ah session new` takes its agent from the `default-agents` configuration, and \
+                 nothing configures one. Pass `--agent <TYPE>`, or set `default-agents` (see \
+                 specs/Configuration.md). Agents installed here: {}",
+                list(available)
+            ),
+            Self::NoneAvailable {
+                configured,
+                available,
+            } => write!(
+                f,
+                "`default-agents` names {}, and none of them is installed on this host. \
+                 Install one, or pass `--agent <TYPE>`. Agents installed here: {}",
+                list(configured),
+                list(available)
+            ),
+            Self::Unknown { value } => write!(
+                f,
+                "'{value}' is not an agent Agent Harbor knows. Known agents: {}",
+                AgentSoftware::all()
+                    .iter()
+                    .map(|agent| agent.cli_arg())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::VersionPinned { value, version } => write!(
+                f,
+                "'{value}' pins the agent version '{version}', and a local launch runs the \
+                 agent binary that is installed — it cannot select a version. Drop the \
+                 `@{version}`, or run the session on an executor that can \
+                 (`ah task --agents {value}`)."
+            ),
+        }
+    }
+}
+
+/// Parse one `TYPE[@VERSION]` selector.
+///
+/// A version is *accepted* only where it means "whatever is installed"
+/// (`latest`, or empty), and refused otherwise rather than ignored: silently
+/// dropping `@0.4.1` would hand the caller an agent it did not ask for and no
+/// way to notice.
+fn parse_agent_selector(value: &str) -> Result<AgentSoftware, NoSessionAgent> {
+    let (software, version) = match value.split_once('@') {
+        Some((software, version)) => (software, Some(version)),
+        None => (value, None),
+    };
+    if let Some(version) = version {
+        let version = version.trim();
+        if !version.is_empty() && !version.eq_ignore_ascii_case("latest") {
+            return Err(NoSessionAgent::VersionPinned {
+                value: value.to_string(),
+                version: version.to_string(),
+            });
+        }
+    }
+    AgentSoftware::from_str_flexible(software.trim()).ok_or_else(|| NoSessionAgent::Unknown {
+        value: value.to_string(),
+    })
+}
+
+/// The `default-agents` selectors, in the configuration's own order.
+///
+/// Read off the merged document by key rather than through a typed accessor,
+/// the way `ah task`'s `default_agents_from_config` already reads it, and
+/// tolerant of both shapes in the wild: the nested `{ agent = { software } }`
+/// the deserializer expects, and the flat `{ software }` that
+/// `specs/TUI-PRD.md`'s example writes.
+fn default_agent_selectors(config: &serde_json::Value) -> Vec<String> {
+    let Some(entries) = config.get("default-agents").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("agent")
+                .and_then(|agent| agent.get("software"))
+                .or_else(|| entry.get("software"))
+                .and_then(|software| software.as_str())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Choose the agent `ah session new` runs.
+///
+/// Pure in everything that decides: the explicit selector, the merged
+/// configuration, and a predicate saying what is installed. The predicate is a
+/// parameter because availability is the one input that cannot be written down
+/// — it is `which`, a `--version` probe and three environment overrides — and a
+/// resolution that could only be tested on a host with the right agents
+/// installed is a resolution nobody tests.
+///
+/// Three rules, in order:
+///
+/// 1. `--agent` wins and is **not** availability-gated. It is the caller's own
+///    statement about which agent, and refusing it here would duplicate (and
+///    could disagree with) the launcher's own binary resolution, which honours
+///    `AH_CLAUDE_BINARY` and the preferred bin directories.
+/// 2. Otherwise the configuration chooses, and chooses *in order*: the first
+///    `default-agents` entry that is installed. Availability is consulted here
+///    precisely because the configuration lists several — "the first one" is
+///    only a choice if something decides between them.
+/// 3. No configuration is **not** a hard-coded fallback. `ah task` defaults to
+///    `codex` when nothing is configured; doing that here would be the
+///    deliverable's own failure mode ("the agent-agnostic entry point
+///    hard-codes a choice the configuration is supposed to own"), so this
+///    refuses and names both remedies.
+pub fn choose_session_agent(
+    explicit: Option<&str>,
+    config: &serde_json::Value,
+    is_available: &dyn Fn(AgentSoftware) -> bool,
+) -> std::result::Result<AgentSoftware, NoSessionAgent> {
+    if let Some(explicit) = explicit {
+        return parse_agent_selector(explicit);
+    }
+    let selectors = default_agent_selectors(config);
+    if selectors.is_empty() {
+        return Err(NoSessionAgent::NotConfigured {
+            available: installed_agent_names(is_available),
+        });
+    }
+    let mut configured = Vec::new();
+    for selector in &selectors {
+        let agent = parse_agent_selector(selector)?;
+        configured.push(agent.cli_arg().to_string());
+        if is_available(agent) {
+            return Ok(agent);
+        }
+    }
+    Err(NoSessionAgent::NoneAvailable {
+        configured,
+        available: installed_agent_names(is_available),
+    })
+}
+
+/// Every agent the predicate says is installed, for a diagnostic.
+fn installed_agent_names(is_available: &dyn Fn(AgentSoftware) -> bool) -> Vec<String> {
+    AgentSoftware::all()
+        .iter()
+        .filter(|agent| is_available(**agent))
+        .map(|agent| agent.cli_arg().to_string())
+        .collect()
+}
+
+/// Whether `agent`'s CLI is installed on this host.
+///
+/// `ah_core::agent_binary::AgentBinary::from_agent_type` and nothing else: it
+/// is what the launcher itself resolves the binary with, including the
+/// `AH_CLAUDE_BINARY`-style overrides and the `--version` probe, so "available"
+/// here means the same thing it will mean a moment later when the agent is
+/// actually started.
+fn agent_binary_is_installed(agent: AgentSoftware) -> bool {
+    ah_core::agent_binary::AgentBinary::from_agent_type(&agent).is_some()
+}
+
+/// [`choose_session_agent`] against this host.
+fn resolve_session_new_agent(explicit: Option<&str>) -> Result<AgentSoftware> {
+    let merged = crate::config::load_config(None, None, None)
+        .map(|resolved| resolved.resolved_json)
+        .unwrap_or(serde_json::Value::Null);
+    choose_session_agent(explicit, &merged, &agent_binary_is_installed)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
 fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Result<String> {
     let prompt = if let Some(message) = message {
         message
@@ -3370,6 +3662,241 @@ mod tests {
         SessionTimelineResponse, SnapshotReference, TaskInfo, VcsInfo, WorkspaceInfo,
     };
     use chrono::TimeZone;
+    use clap::FromArgMatches as _;
+
+    /// `ah session new` runs the agent `default-agents` names, `--agent`
+    /// overrides it, and nothing is hard-coded.
+    ///
+    /// The deliverable's own failure clause is "the agent-agnostic entry point
+    /// hard-codes a choice the configuration is supposed to own", so the row
+    /// that matters most is the last one: with no configuration this **refuses**
+    /// rather than defaulting to an agent, which is what `ah task` does
+    /// (`"codex"`) and what would make the configuration ornamental.
+    ///
+    /// Availability is a parameter, which is what makes "the first configured
+    /// agent that is installed" testable at all — on a host where the installed
+    /// set is whatever happens to be on `PATH`, a resolution gated on real
+    /// availability could only be asserted by accident.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_session_new_resolves_the_agent_from_configuration() {
+        let nested = serde_json::json!({
+            "default-agents": [
+                { "agent": { "software": "goose", "version": "latest" }, "model": "m", "count": 1 },
+                { "agent": { "software": "claude", "version": "latest" }, "model": "m", "count": 1 },
+            ],
+        });
+        let everything = |_: AgentSoftware| true;
+        let nothing = |_: AgentSoftware| false;
+
+        // The configuration chooses, and chooses its FIRST entry.
+        assert_eq!(
+            choose_session_agent(None, &nested, &everything).expect("configured"),
+            AgentSoftware::Goose,
+        );
+
+        // In order: with the first entry absent, the second is chosen. This is
+        // the cell that proves availability is consulted — without it the
+        // resolution would answer `goose` here too.
+        let only_claude = |agent: AgentSoftware| agent == AgentSoftware::Claude;
+        assert_eq!(
+            choose_session_agent(None, &nested, &only_claude).expect("second entry"),
+            AgentSoftware::Claude,
+        );
+
+        // `--agent` overrides, and is not availability-gated: it is the
+        // caller's own statement, and the launcher's binary resolution (which
+        // honours AH_CLAUDE_BINARY) is what reports a missing binary.
+        assert_eq!(
+            choose_session_agent(Some("codex"), &nested, &nothing).expect("explicit"),
+            AgentSoftware::Codex,
+        );
+        // Through the flexible spelling, like every other agent argument.
+        assert_eq!(
+            choose_session_agent(Some("claude-code"), &nested, &everything).expect("alias"),
+            AgentSoftware::Claude,
+        );
+        // And `@latest` means "whatever is installed", which is what
+        // `default-agents` entries carry.
+        assert_eq!(
+            choose_session_agent(Some("claude@latest"), &nested, &everything).expect("latest"),
+            AgentSoftware::Claude,
+        );
+
+        // The flat shape `specs/TUI-PRD.md`'s example writes is read too, so a
+        // configuration that works for the TUI is not silently ignored here.
+        let flat = serde_json::json!({
+            "default-agents": [{ "software": "amp", "model": "m", "count": 1 }],
+        });
+        assert_eq!(
+            choose_session_agent(None, &flat, &everything).expect("flat shape"),
+            AgentSoftware::Amp,
+        );
+
+        // Nothing configured: a refusal naming both remedies, NOT a default.
+        let bare = serde_json::json!({});
+        let error = choose_session_agent(None, &bare, &everything).expect_err("no default-agents");
+        assert!(
+            matches!(error, NoSessionAgent::NotConfigured { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("--agent"), "{message}");
+        assert!(message.contains("default-agents"), "{message}");
+        // And it lists what IS here, so the caller can pick one.
+        assert!(message.contains("claude"), "{message}");
+
+        // An empty list is "nothing configured" and not "choose nothing".
+        let empty = serde_json::json!({ "default-agents": [] });
+        assert!(matches!(
+            choose_session_agent(None, &empty, &everything),
+            Err(NoSessionAgent::NotConfigured { .. })
+        ));
+
+        // Configured but none installed: a different refusal, naming both
+        // what was asked for and what is here.
+        let error = choose_session_agent(None, &nested, &nothing).expect_err("none installed");
+        match &error {
+            NoSessionAgent::NoneAvailable {
+                configured,
+                available,
+            } => {
+                assert_eq!(configured, &vec!["goose".to_string(), "claude".to_string()]);
+                assert!(available.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(error.to_string().contains("goose"), "{error}");
+
+        // A spelling that is not an agent, and a version this launch cannot
+        // honour, are refused rather than guessed or dropped.
+        assert!(matches!(
+            choose_session_agent(Some("notanagent"), &bare, &everything),
+            Err(NoSessionAgent::Unknown { .. })
+        ));
+        let pinned = choose_session_agent(Some("claude@0.4.1"), &bare, &everything)
+            .expect_err("a pinned version is refused rather than ignored");
+        assert!(
+            matches!(pinned, NoSessionAgent::VersionPinned { .. }),
+            "{pinned:?}"
+        );
+        assert!(pinned.to_string().contains("0.4.1"), "{pinned}");
+    }
+
+    /// `ah session new` exists as a subcommand and carries the launcher macro's
+    /// own flags, from the same `clap` structs.
+    ///
+    /// Fails if the agent-agnostic form grows a parallel flag surface, which is
+    /// the drift the deliverable's "sharing the launcher macro's flags so the
+    /// two forms cannot drift apart" is about. Asserted as a *set comparison*
+    /// against a generated launcher rather than by listing flags, so a flag
+    /// added to `CommonAgentFlags` tomorrow is covered without an edit here.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_session_new_shares_the_launcher_flag_surface() {
+        let longs = |command: clap::Command| -> BTreeSet<String> {
+            command
+                .get_arguments()
+                .filter_map(|arg| arg.get_long().map(str::to_string))
+                .collect()
+        };
+        let launcher = longs(
+            <crate::agent_launchers::ClaudeArgs as clap::Args>::augment_args(clap::Command::new(
+                "probe",
+            )),
+        );
+        let session_new = longs(<SessionNewArgs as clap::Args>::augment_args(
+            clap::Command::new("probe"),
+        ));
+
+        let missing: Vec<&String> = launcher.difference(&session_new).collect();
+        assert!(
+            missing.is_empty(),
+            "`ah session new` is missing flags `ah claude` has: {missing:?}"
+        );
+        // The only flags it adds are its own, and they are named rather than
+        // counted, so a surprise third flag fails here.
+        let extra: Vec<String> = session_new.difference(&launcher).cloned().collect();
+        assert_eq!(extra, vec!["agent".to_string()], "and nothing else");
+
+        // The flags it inherits really parse, end to end through the subcommand
+        // path, and `--agent` is read off the same invocation.
+        let parsed = SessionNewArgs::augment_args(clap::Command::new("probe"))
+            .try_get_matches_from([
+                "probe",
+                "--agent",
+                "claude",
+                "--branch",
+                "branch-9",
+                "--role",
+                "implementation",
+                "--non-interactive",
+            ])
+            .expect("the inherited flags parse");
+        let parsed = SessionNewArgs::from_arg_matches(&parsed).expect("SessionNewArgs");
+        assert_eq!(parsed.agent.as_deref(), Some("claude"));
+        assert_eq!(parsed.common.branch.as_deref(), Some("branch-9"));
+        assert_eq!(parsed.common.role.as_deref(), Some("implementation"));
+        assert!(parsed.common.non_interactive);
+        assert!(parsed.prompt.is_none(), "no prompt is the empty start");
+    }
+
+    /// `ah session prompt <id> "…"` takes the message as a positional, which is
+    /// the spelling every document writes.
+    ///
+    /// Fails if the positional is dropped again — the state M4 measured and
+    /// recorded ("the spec's line reads well and does not run"), where a caller
+    /// pasting the documented line reads "unexpected argument" as "the id is
+    /// wrong". `--message` is asserted unchanged in the same cell, because the
+    /// detach coordinate prints it and a golden elsewhere pins that line.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_session_prompt_takes_the_message_as_a_positional_or_a_flag() {
+        let parse = |argv: &[&str]| -> std::result::Result<SessionPromptArgs, clap::Error> {
+            let matches = SessionPromptArgs::augment_args(clap::Command::new("probe"))
+                .try_get_matches_from(argv)?;
+            SessionPromptArgs::from_arg_matches(&matches)
+        };
+
+        let positional = parse(&["probe", "ses_01", "do the thing"]).expect("the documented form");
+        assert_eq!(positional.session_id, "ses_01");
+        assert_eq!(
+            positional.message_positional.as_deref(),
+            Some("do the thing")
+        );
+        assert_eq!(positional.message, None);
+        // What the dispatch actually sends. Asserted through the same method
+        // the dispatch calls, because a cell that stops at the parse is blind
+        // to a handler that reads only `--message` — which is exactly what a
+        // mutation of this site proved: it killed nothing.
+        assert_eq!(positional.message_text().as_deref(), Some("do the thing"));
+
+        let flag = parse(&["probe", "ses_01", "--message", "do the thing"]).expect("the flag");
+        assert_eq!(flag.message.as_deref(), Some("do the thing"));
+        assert_eq!(flag.message_positional, None);
+        assert_eq!(flag.message_text().as_deref(), Some("do the thing"));
+
+        // Both at once is a refusal rather than a silent precedence, because
+        // two messages in one invocation is a caller bug.
+        assert!(parse(&["probe", "ses_01", "a", "--message", "b"]).is_err());
+        assert!(parse(&["probe", "ses_01", "a", "--message-file", "/tmp/b"]).is_err());
+
+        // And the id alone still parses, which is the stdin form: no message
+        // either way, so `read_prompt` falls through to stdin.
+        let bare = parse(&["probe", "ses_01"]).expect("the stdin form");
+        assert_eq!(bare.message_positional, None);
+        assert_eq!(bare.message, None);
+        assert_eq!(bare.message_text(), None);
+    }
 
     fn sample_list_args() -> SessionListArgs {
         SessionListArgs {

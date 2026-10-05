@@ -5023,6 +5023,137 @@ mod tests {
         assert!(current.same_channel(&expected_new));
     }
 
+    /// A session that has run **no turn** is prompted through exactly the same
+    /// message as any other session, twice, with no empty-session branch in the
+    /// delivery path.
+    ///
+    /// M8's sixth deliverable is that `ah session prompt <id>` "drives a
+    /// session started empty exactly as it drives any other, with no special
+    /// case for how the session began", and this is the layer where such a
+    /// special case would live. Nothing here knows how the session started —
+    /// `GenericLocalTaskManager::send_prompt` is a delegation to the subscriber
+    /// registry — and that is the property under test, asserted rather than
+    /// read: the two deliveries are compared frame for frame and differ only in
+    /// their text and their operation id.
+    ///
+    /// Why *two* prompts: a session that accepted one and then refused the next
+    /// would be a session with a first-turn special case, which is the failure
+    /// the deliverable names. The first delivery is the one that would be
+    /// treated specially, so the second is the control.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[tokio::test]
+    async fn test_a_session_started_empty_accepts_a_prompt_on_the_ordinary_path() {
+        let mut log = TestLog::new("a_session_started_empty_accepts_a_prompt_on_the_ordinary_path");
+        let (_ah_home, manager) = isolated_local_task_manager(
+            "a_session_started_empty_accepts_a_prompt_on_the_ordinary_path",
+        )
+        .await;
+        let session_id = "a-session-started-empty";
+
+        // Premise: with nothing registered, delivery is refused. So what the
+        // rest of this cell shows is the registration working, and not a
+        // delivery that would "succeed" against no consumer at all.
+        let before = manager.send_prompt(session_id, "too early".to_string()).await;
+        let _ = writeln!(log.file, "before_registration={before:?}");
+        assert!(
+            before.as_ref().is_err_and(|error| error.contains("no live prompt subscriber")),
+            "an unregistered session has no channel: {before:?}"
+        );
+
+        // A consumer registers — the shape an empty start's launcher produces
+        // and, critically, the *only* shape: the launcher registers after its
+        // ACP session starts and before it has dispatched any turn, so at this
+        // point the session has run nothing.
+        let (server, mut client) = tokio::io::duplex(8192);
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            manager.prompt_subscribers.clone(),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        ));
+        TaskManagerMessage::RegisterPromptSubscriber(session_id.as_bytes().to_vec())
+            .write_to(&mut client)
+            .await
+            .expect("register the prompt subscriber");
+        let ready = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("readiness timed out")
+        .expect("read readiness");
+        assert_eq!(ready, TaskManagerMessage::PromptSubscriberReady(1));
+
+        // Two deliveries, recorded as the consumer sees them.
+        let mut delivered: Vec<(String, String)> = Vec::new();
+        for text in ["first thing I say to it", "and the next thing"] {
+            let delivery = {
+                let manager = &manager;
+                async move { manager.send_prompt(session_id, text.to_string()).await }
+            };
+            let consume = async {
+                let frame = TaskManagerMessage::read_from(&mut client)
+                    .await
+                    .expect("read the delivered prompt");
+                let TaskManagerMessage::SendPromptOperation(operation) = frame else {
+                    panic!(
+                        "an empty session's prompt arrives as SendPromptOperation, like \
+                            every other session's: {frame:?}"
+                    );
+                };
+                let operation_id =
+                    String::from_utf8(operation.operation_id.clone()).expect("utf-8 id");
+                let prompt = String::from_utf8(operation.prompt.clone()).expect("utf-8 prompt");
+                TaskManagerMessage::PromptDeliveryAck(
+                    crate::task_manager_wire::PromptDeliveryAckPayload {
+                        operation_id: operation.operation_id,
+                        accepted: 1,
+                        detail: Vec::new(),
+                    },
+                )
+                .write_to(&mut client)
+                .await
+                .expect("acknowledge");
+                (operation_id, prompt)
+            };
+            let (result, observed) = tokio::join!(delivery, consume);
+            let _ = writeln!(
+                log.file,
+                "sent={text:?} result={result:?} observed={observed:?}"
+            );
+            result.unwrap_or_else(|error| {
+                panic!("delivering {text:?} to a session that has run no turn: {error}")
+            });
+            delivered.push(observed);
+        }
+
+        assert_eq!(
+            delivered.iter().map(|(_, prompt)| prompt.as_str()).collect::<Vec<_>>(),
+            vec!["first thing I say to it", "and the next thing"],
+            "both prompts arrive, in order, and verbatim"
+        );
+        assert_ne!(
+            delivered[0].0, delivered[1].0,
+            "each delivery is its own operation, so a retry of one cannot replay the other"
+        );
+        // The frame is the same frame. If the first prompt to a turn-less
+        // session needed a different message, these two would not be the same
+        // variant — which the `let ... else` above has already refused — and
+        // the ids would not be the only difference.
+        assert!(
+            delivered.iter().all(|(id, _)| !id.is_empty()),
+            "both deliveries are stable operations: {delivered:?}"
+        );
+
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handler).await;
+    }
+
     /// A closed structured consumer must stop being advertised immediately.
     /// Waiting for the periodic heartbeat leaves a window where callers can
     /// select a dead capability and turn an otherwise pre-send rejection into

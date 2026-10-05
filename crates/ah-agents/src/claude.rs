@@ -1364,6 +1364,30 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg(model);
         }
 
+        // The dedicated system-prompt channel
+        // (`specs/Configuration.md` § "System Prompt Modes & Delivery
+        // Channels"). Claude Code is the adapter that has both flags, which is
+        // why `AgentSoftware::supports_{append,replace}_system_prompt` answers
+        // `true` for it and `false` for everyone else: a capability is claimed
+        // here, where the flag is actually passed, or not at all.
+        //
+        // The text travels on argv rather than through a file because this
+        // build of the CLI takes `--append-system-prompt <prompt>` /
+        // `--system-prompt <prompt>` and offers no `-file` variant. That is
+        // acceptable for *this* payload and would not be for a task prompt:
+        // what rides here is a role prompt out of `ah-lib/roles/`, a published
+        // asset with no user content in it, whereas the initial prompt is
+        // redirected through stdin a few lines below precisely so prompt
+        // bodies do not leak through process argv.
+        if let Some(system_prompt) = &config.system_prompt {
+            cmd.arg(if system_prompt.append {
+                "--append-system-prompt"
+            } else {
+                "--system-prompt"
+            });
+            cmd.arg(&system_prompt.text);
+        }
+
         // Configure output format based on output_config
         // Claude Code supports: text (default), json, stream-json
         // BasicText is handled above via --print flag
@@ -2210,6 +2234,7 @@ mod tests {
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         // This should fail because no credentials are available
@@ -2269,6 +2294,7 @@ mod tests {
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2383,6 +2409,7 @@ mod tests {
                 output_config: ah_domain_types::AgentOutputConfig::default(),
                 task_manager_socket: None,
                 skill_files: vec![],
+                system_prompt: None,
             })
             .await
             .unwrap();
@@ -2556,6 +2583,7 @@ mod tests {
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2619,6 +2647,7 @@ mod tests {
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2687,6 +2716,7 @@ mod tests {
             output_config: ah_domain_types::AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2751,6 +2781,7 @@ mod tests {
             output_config: AgentOutputConfig::default(),
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -3352,6 +3383,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3424,6 +3456,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3485,6 +3518,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3555,6 +3589,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3642,6 +3677,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3693,6 +3729,7 @@ mod tests {
             acp_stdio_command: None,
             task_manager_socket: None,
             skill_files: vec![],
+            system_prompt: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3863,6 +3900,7 @@ mod tests {
                 acp_stdio_command: None,
                 task_manager_socket: None,
                 skill_files: vec![],
+                system_prompt: None,
             })
             .await
             .expect("prepare_launch");

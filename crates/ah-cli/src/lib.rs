@@ -80,6 +80,7 @@ pub mod review_detach;
 pub mod review_loop;
 pub mod review_session;
 pub mod role_extras;
+pub mod role_prompt;
 pub mod sandbox;
 pub mod sandbox_jobs;
 pub mod scheduled_task;
