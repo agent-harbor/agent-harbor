@@ -376,7 +376,7 @@ fn replace(
         ) => {
             size(&text)?;
             meter_document(text.as_bytes(), limits).map_err(ProposalRejection::LimitExceeded)?;
-            match serde_json::from_str::<serde_json::Value>(&text) {
+            match crate::plain_json::from_str(&text) {
                 Ok(serde_json::Value::Object(_)) => {}
                 Ok(_) => {
                     return Err(ProposalRejection::InvalidArguments {
@@ -514,9 +514,8 @@ mod tests {
                 minify_json(text),
                 "{\"b\":[1,2],\"a\":\"x \\\" y\\\\\",\"c\":\" \\\\\"}"
             );
-            let parsed: serde_json::Value = serde_json::from_str(text).expect("valid");
-            let minified: serde_json::Value =
-                serde_json::from_str(&minify_json(text)).expect("still valid");
+            let parsed = crate::plain_json::from_str(text).expect("valid");
+            let minified = crate::plain_json::from_str(&minify_json(text)).expect("still valid");
             assert_eq!(parsed, minified);
             assert_eq!(minify_json("\"  \""), "\"  \"");
             assert_eq!(CandidateRevision(3).to_string(), "r3");

@@ -222,14 +222,16 @@ pub enum ArgumentCarrier {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JsonArguments {
     text: String,
+    #[serde(default, deserialize_with = "crate::plain_json::deserialize_option")]
     value: Option<serde_json::Value>,
     carrier: ArgumentCarrier,
 }
 
 impl JsonArguments {
-    /// Build arguments from their exact text; the parsed value is derived.
+    /// Build arguments from their exact text; the parsed value is derived,
+    /// as plain JSON (no key changes how the text is read).
     pub fn new(text: String, carrier: ArgumentCarrier) -> Self {
-        let value = serde_json::from_str(&text).ok();
+        let value = crate::plain_json::from_str(&text).ok();
         Self {
             text,
             value,
@@ -592,6 +594,7 @@ pub struct UsageReport {
     /// Frame carrying the usage.
     pub frame: FrameId,
     /// Verbatim provider usage object.
+    #[serde(deserialize_with = "crate::plain_json::deserialize")]
     pub provider_fields: serde_json::Value,
     /// Normalized view.
     pub normalized: NormalizedUsage,

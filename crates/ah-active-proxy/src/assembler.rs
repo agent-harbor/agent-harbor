@@ -46,6 +46,7 @@ use crate::item::{
 };
 use crate::json_span;
 use crate::limits::{AssemblyLimits, JsonShapeMeter, LimitKind, LimitViolation, meter_document};
+use crate::plain_json;
 use crate::sse::{FrameOverflow, Residual, SseEvent, SseFramer};
 use crate::wire::{Decoder, websocket_terminal_event};
 
@@ -1560,12 +1561,16 @@ fn malformed(error: impl std::fmt::Display) -> UndecodableCause {
     }
 }
 
+/// The decoder's judgement of one payload: within the JSON shape limits
+/// (every byte later parsed is metered here), UTF-8, and one plain JSON
+/// document ([`plain_json`]: no key changes how the bytes are read, so no
+/// second document is parsed past the meter).
 fn decode_payload<'a>(
     data: &'a [u8],
     limits: &AssemblyLimits,
 ) -> Result<(&'a str, Value), UndecodableCause> {
     meter_document(data, limits).map_err(UndecodableCause::Limit)?;
     let text = std::str::from_utf8(data).map_err(malformed)?;
-    let value = serde_json::from_str(text).map_err(malformed)?;
+    let value = plain_json::from_str(text).map_err(malformed)?;
     Ok((text, value))
 }

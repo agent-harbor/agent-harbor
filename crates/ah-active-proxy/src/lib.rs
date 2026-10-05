@@ -51,6 +51,7 @@ pub mod item;
 mod json_span;
 mod limits;
 mod pipeline;
+mod plain_json;
 mod release;
 mod rewriter;
 mod sse;

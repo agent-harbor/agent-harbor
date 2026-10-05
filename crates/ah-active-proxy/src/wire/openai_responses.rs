@@ -550,12 +550,15 @@ fn is_terminal_type(ty: &str) -> bool {
 /// failed its stream (possibly over the frame limit), and one the decoder
 /// refused as undecodable (over the depth or token limit).
 ///
-/// The decoder parses the payload as UTF-8 into a [`Value`] and reads
-/// `str_field(&value, "type")`: the payload must be one valid JSON
-/// document, its top level an object (an array, a string or any other
-/// value is never an event), the last of duplicate `type` members wins, and
-/// only a string counts. [`EventHead`] walks every value through the same
-/// `deserialize_any` path [`Value`] takes, so the same syntax, UTF-8,
+/// The decoder parses the payload as UTF-8 into a plain [`Value`]
+/// (`crate::plain_json`) and reads `str_field(&value, "type")`: the payload
+/// must be one valid JSON document, its top level an object (an array, a
+/// string or any other value is never an event), the last of duplicate
+/// `type` members wins, and only a string counts. Every key is an ordinary
+/// key on both sides: neither the decoder nor this walk lets serde_json's
+/// `$serde_json::private::RawValue` key replace an object by the document
+/// in its string. [`EventHead`] walks every value through the same
+/// `deserialize_any` path the plain [`Value`] takes, so the same syntax, UTF-8,
 /// escape, number-range and nesting checks reject the same payloads (every
 /// string, key or value, is parsed and so UTF-8-validated; any other
 /// non-ASCII byte is a syntax error), but keeps nothing beyond one entry of
