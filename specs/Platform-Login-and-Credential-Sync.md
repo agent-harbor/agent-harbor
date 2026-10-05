@@ -568,43 +568,82 @@ The vault-sync server stores three kinds of records: devices (per-device
 wrapped UMKs and public keys), objects (versioned ciphertext) and team
 directory entries (the members and refresher of a sharing team). Each record
 has exactly one of the two owner kinds this spec defines: **a user** (the
-personal vault) or **a team inside an org** (a shared vault).
+personal vault) or **an organization** (a vault inside an org, whose team
+directory belongs to a team in that org). The bearer token selects the vault:
+a token with no organization claim reaches the caller's personal vault, a
+token scoped to an organization reaches that organization's vault.
 
-**Target design (decided; not yet implemented).** Each kind of record is
-stored in **two relation families**, split by owner kind:
+**Storage (implemented, Hosted-Tenant-Isolation Batch 9).** Each kind of
+record is stored in **two relation families**, split by owner kind, and no row
+has a NULL owner:
 
-- **User-scoped personal relations.** Personal devices and objects are keyed by
-  `user_id` alone and carry no org column. In hosted mode they are under forced
-  row-level security with the platform's user scope
-  (`current_user_id()`, `ScopeKind::User`). Every read and write runs in a
-  transaction signed for the authenticated user.
-- **Org-scoped shared relations.** Devices, objects and team directory entries
-  of a team vault carry a **non-null** `org_id` and the `team_id`. They are
-  under the standard forced tenant floor, and every access runs in a
-  transaction signed for the org and the user (platform
-  `security::begin_org_user_tx`). The team directory is readable by the whole
-  org, as the membership chain requires. Its uniqueness includes `org_id`.
+| Record            | Personal vault, keyed by `user_id`                                | Organization vault, `org_id NOT NULL`                                |
+| ----------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------- |
+| devices           | `user_vault_devices`, unique `(user_id, device_id)`               | `vault_devices`, unique `(org_id, user_id, device_id)`               |
+| objects           | `user_vault_objects`, unique `(user_id, object_id)`               | `vault_objects`, unique `(org_id, user_id, object_id)`               |
+| directory entries | `user_vault_team_members`, unique `(user_id, team_id, member_id)` | `vault_team_members`, unique `(org_id, user_id, team_id, member_id)` |
 
-No row has a NULL owner, so no policy has to express "NULL org means personal
-vault". Each relation family becomes an ordinary entry in the
-[tenant isolation registry](Hosted-Tenant-Isolation.md#registry). The
-vault-sync service's membership check, which reads `org_members`, and its audit
-writes to `audit_events` also move into the signed transaction.
+- **Personal relations** carry no organization column. In hosted mode they
+  are under forced row-level security with the platform's user scope (the
+  `ah_user_isolation` policy, `user_id = current_user_id()`, the platform's
+  `ScopeKind::User` predicate), and every read and write runs in a transaction
+  signed for the authenticated user. A personal directory is its user's own:
+  it lists, and the advisory refresher check consults, only the entries that
+  user published.
+- **Organization relations** carry a non-null `org_id` and are under the
+  standard forced tenant floor; every access runs in a transaction signed for
+  the organization and the user (platform `security::begin_org_user_tx`
+  semantics). Devices and objects belong to one user inside the organization:
+  a RESTRICTIVE policy on the request role requires the signed user to own
+  every device and object row a request reads or writes, and every directory
+  entry it writes. The team directory itself is readable by the whole
+  organization, as the membership chain requires; `team_id` is a column of the
+  directory only (a shared object's team travels in its client-side envelope
+  and in the PUT's advisory `team` field, which the server never stores).
+- The request role holds SELECT and INSERT on all six relations, plus UPDATE
+  of the columns a write rewrites (an object's `version`, `ciphertext` and
+  `updated_at`; a directory entry's two keys, `is_refresher` and
+  `updated_at`). No principal holds DELETE or TRUNCATE, and no worker holds
+  anything: nothing hosted deletes a vault row, and no background path reads
+  one.
 
-**Current state.** Today one relation per kind (`vault_objects`,
-`vault_devices`, `vault_team_members`) holds both owner kinds, with a nullable
-`org_id` where NULL means personal. `ah-vault-sync` reaches them on the platform
-request pool without a signed context, filtering in its own queries. The
-relations are not under row-level security, and the request login holds full
-DML on them. They are listed as open gaps in
-[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#known-gaps) until the
-split lands (Batch 9, milestone M2 of
-[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org)).
-The unique key of `vault_team_members` is `(user_id, team_id, member_id)`,
-which omits the org. The split relation fixes that. The cryptographic
-guarantees above do not depend on this storage: the server stays blind to
-ciphertext, and membership authority stays in the admin-signed chain.
-Database isolation is defense in depth for the metadata the server can read.
+Each relation family is an ordinary entry in the
+[tenant isolation registry](Hosted-Tenant-Isolation.md#registry): the
+organization relations as class R, the personal relations as class S
+([User-scoped relations](Hosted-Tenant-Isolation.md#user-scoped-relations)).
+`ah-migrate` converges their posture and the real-hosted `ah-rest-server` boot
+refuses to start when it drifts.
+
+**Request transaction.** `ah-vault-sync` runs each request in one transaction
+signed for its scope (`begin_vault_tx`). For an organization token the
+membership guard runs first, inside that transaction: the caller needs an
+**active** membership in an **active** organization, so a removed member's
+unexpired token is refused (`403`). Each audit row is written after the
+request's transaction commits, in a transaction of its own signed for the
+row's organization (the platform's system tenant for a personal-vault event,
+an enforcement gap recorded in
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)),
+so a failed audit write is logged without losing the committed vault write. A
+replacement of an object is a compare-and-set on the version the request read,
+so a concurrent writer is a `409`, never a silent overwrite. The crate cannot
+depend on `ah-platform-api`, which mounts its router, so it receives the
+platform's signer through its `VaultTransactionContext` trait; a SQLite
+deployment uses `SqliteVaultContext`, which refuses to run a PostgreSQL
+transaction unsigned.
+
+**Migration.** `20261004000001_vault_storage_split` (both backends) moved every
+personal (NULL-org) row of the original relations into the personal family
+with its id and content, made the original relations' `org_id` NOT NULL, and
+gave the directory a key that includes `org_id`. Its down migration restores
+the old shape, and on a converged database the pre-split posture (no row
+security), refusing while one user has published the same team member twice,
+in two organizations or in an organization and the personal vault, which the
+old key `(user_id, team_id, member_id)` cannot hold.
+
+The cryptographic guarantees above do not depend on this storage: the server
+stays blind to ciphertext, and membership authority stays in the admin-signed
+chain. Database isolation is defense in depth for the metadata the server can
+read.
 
 ## Credential Refresh Automation
 

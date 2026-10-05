@@ -8469,6 +8469,743 @@ async fn instance_leases_forced_rls_through_the_request_login() {
     fixture.release().await;
 }
 
+/// The vault-sync relations, split by owner kind (Batch 9,
+/// Platform-Login-and-Credential-Sync "Hosted vault storage").
+const VAULT_PERSONAL_RELATIONS: [&str; 3] = [
+    "user_vault_devices",
+    "user_vault_objects",
+    "user_vault_team_members",
+];
+const VAULT_ORG_RELATIONS: [&str; 3] = ["vault_devices", "vault_objects", "vault_team_members"];
+
+/// One vault relation's complete posture: RLS flags, every policy with its
+/// kind, roles and both expressions, the direct and column ACLs, and every
+/// principal's effective privileges.
+async fn vault_relation_posture(pool: &PgPool, names: &PgNames, table: &str) -> Vec<String> {
+    let relation = format!("public.{table}");
+    let (enabled, forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = $1::text::regclass",
+    )
+    .bind(&relation)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect RLS flags of {table}: {error}"));
+    let mut policies: Vec<String> = sqlx::query_scalar(
+        "SELECT policy.polname::text || '|' || policy.polcmd::text || '|' || \
+                CASE WHEN policy.polpermissive THEN 'permissive' ELSE 'restrictive' END \
+                || '|' || COALESCE((SELECT string_agg(CASE WHEN role = 0 THEN 'PUBLIC' \
+                                              ELSE pg_get_userbyid(role)::text END, ',') \
+                          FROM unnest(policy.polroles) role), '') || '|' || \
+                COALESCE(pg_get_expr(policy.polqual, policy.polrelid), '<null>') || '|' || \
+                COALESCE(pg_get_expr(policy.polwithcheck, policy.polrelid), '<null>') \
+         FROM pg_catalog.pg_policy policy \
+         WHERE policy.polrelid = $1::text::regclass ORDER BY 1",
+    )
+    .bind(&relation)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|error| panic!("inspect {table} policies: {error}"));
+    policies.sort();
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive hosted executor gateway role");
+    let mut posture = vec![format!("{table}: enabled={enabled} forced={forced}")];
+    posture.extend(policies.into_iter().map(|policy| format!("policy {policy}")));
+    posture.push(format!("acl {:?}", relation_acl(pool, &relation).await));
+    posture.push(format!(
+        "columns {:?}",
+        relation_column_acl(pool, &relation).await
+    ));
+    for role in [
+        &names.request,
+        &names.maintenance,
+        &names.worker,
+        &delivery_worker,
+        &gateway,
+    ] {
+        posture.push(format!(
+            "{role} {}",
+            effective_table_privileges(pool, role, &relation).await
+        ));
+    }
+    posture
+}
+
+/// The posture ah-migrate converges for one vault relation, written out
+/// literally rather than derived from the shared list it is checking.
+fn expected_vault_relation_posture(names: &PgNames, table: &str) -> Vec<String> {
+    let sec = &names.sec_schema;
+    let (request, maintenance) = (&names.request, &names.maintenance);
+    let owner = format!("(user_id = {sec}.current_user_id())");
+    let tenant = format!("(org_id = {sec}.current_org_id())");
+    let maintenance_policy = format!(
+        "policy ah_maintenance_read|r|permissive|{maintenance}|(current_setting('ah.maintenance'::text, \
+         true) = 'on'::text)|<null>"
+    );
+    let (mut policies, update_columns): (Vec<String>, &[&str]) = match table {
+        "user_vault_devices" => (
+            vec![format!(
+                "policy ah_user_isolation|*|permissive|PUBLIC|{owner}|{owner}"
+            )],
+            &[],
+        ),
+        "user_vault_objects" => (
+            vec![format!(
+                "policy ah_user_isolation|*|permissive|PUBLIC|{owner}|{owner}"
+            )],
+            &["ciphertext", "updated_at", "version"],
+        ),
+        "user_vault_team_members" => (
+            vec![format!(
+                "policy ah_user_isolation|*|permissive|PUBLIC|{owner}|{owner}"
+            )],
+            &[
+                "ed25519_public",
+                "is_refresher",
+                "updated_at",
+                "x25519_public",
+            ],
+        ),
+        "vault_devices" => (
+            vec![
+                format!("policy ah_tenant_isolation|*|permissive|PUBLIC|{tenant}|{tenant}"),
+                format!("policy ah_vault_owner|*|restrictive|{request}|{owner}|{owner}"),
+            ],
+            &[],
+        ),
+        "vault_objects" => (
+            vec![
+                format!("policy ah_tenant_isolation|*|permissive|PUBLIC|{tenant}|{tenant}"),
+                format!("policy ah_vault_owner|*|restrictive|{request}|{owner}|{owner}"),
+            ],
+            &["ciphertext", "updated_at", "version"],
+        ),
+        "vault_team_members" => (
+            vec![
+                format!("policy ah_tenant_isolation|*|permissive|PUBLIC|{tenant}|{tenant}"),
+                format!("policy ah_vault_owner_insert|a|restrictive|{request}|<null>|{owner}"),
+                format!("policy ah_vault_owner_update|w|restrictive|{request}|{owner}|{owner}"),
+            ],
+            &[
+                "ed25519_public",
+                "is_refresher",
+                "updated_at",
+                "x25519_public",
+            ],
+        ),
+        other => panic!("not a vault relation: {other}"),
+    };
+    policies.push(maintenance_policy);
+    policies.sort();
+    let mut acl = vec![
+        format!("{request}:INSERT"),
+        format!("{request}:SELECT"),
+        format!("{maintenance}:SELECT"),
+    ];
+    acl.sort();
+    let columns: Vec<String> = update_columns
+        .iter()
+        .map(|column| format!("{request}:{column}:UPDATE"))
+        .collect();
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive hosted delivery worker role");
+    let gateway = ah_local_db::hosted_executor_gateway_role(&names.worker)
+        .expect("derive hosted executor gateway role");
+    let mut posture = vec![format!("{table}: enabled=true forced=true")];
+    posture.extend(policies);
+    posture.push(format!("acl {acl:?}"));
+    posture.push(format!("columns {columns:?}"));
+    posture.push(format!(
+        "{request} [\"SELECT\", \"INSERT\"] column_access=true"
+    ));
+    posture.push(format!("{maintenance} [\"SELECT\"] column_access=true"));
+    posture.push(format!("{} [] column_access=false", names.worker));
+    posture.push(format!("{delivery_worker} [] column_access=false"));
+    posture.push(format!("{gateway} [] column_access=false"));
+    posture
+}
+
+/// Begin a transaction on the request login signed for `org_id` and/or
+/// `user_id`, exactly as `ah-vault-sync` signs its requests through the
+/// platform signer. The proofs are derived on the admin pool, which can call
+/// the owner-only MAC functions; the request login only presents them.
+async fn signed_vault_transaction(
+    request: &PgPool,
+    admin: &PgPool,
+    names: &PgNames,
+    org_id: Option<&str>,
+    user_id: Option<&str>,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let sec = &names.sec_schema;
+    let mut transaction = request.begin().await.expect("begin vault request probe");
+    if let Some(org_id) = org_id {
+        let mac: Vec<u8> = sqlx::query_scalar(&format!("SELECT {sec}.context_mac($1)"))
+            .bind(org_id)
+            .fetch_one(admin)
+            .await
+            .expect("derive signed org proof");
+        sqlx::query(&format!("SELECT {sec}.set_org_context($1, $2)"))
+            .bind(org_id)
+            .bind(mac)
+            .execute(&mut *transaction)
+            .await
+            .expect("install signed org context on the request login");
+    }
+    if let Some(user_id) = user_id {
+        let mac: Vec<u8> =
+            sqlx::query_scalar(&format!("SELECT {sec}.scoped_context_mac('user', $1)"))
+                .bind(user_id)
+                .fetch_one(admin)
+                .await
+                .expect("derive signed user proof");
+        sqlx::query(&format!("SELECT {sec}.set_scoped_context('user', $1, $2)"))
+            .bind(user_id)
+            .bind(mac)
+            .execute(&mut *transaction)
+            .await
+            .expect("install signed user context on the request login");
+    }
+    transaction
+}
+
+/// Run one statement in its own rolled-back probe transaction and classify
+/// the outcome (rows read or affected, or the enforcing layer's refusal).
+async fn vault_probe(
+    request: &PgPool,
+    admin: &PgPool,
+    names: &PgNames,
+    org_id: Option<&str>,
+    user_id: Option<&str>,
+    statement: &str,
+) -> String {
+    let mut transaction = signed_vault_transaction(request, admin, names, org_id, user_id).await;
+    let outcome = if statement.trim_start().starts_with("SELECT") {
+        probe_outcome(sqlx::query_scalar::<_, String>(statement).fetch_all(&mut *transaction).await)
+    } else {
+        probe_outcome(
+            sqlx::query(statement)
+                .execute(&mut *transaction)
+                .await
+                .map(|done| done.rows_affected()),
+        )
+    };
+    transaction.rollback().await.expect("roll the vault probe back");
+    outcome
+}
+
+/// Batch 9 (Hosted-Tenant-Isolation M2): the vault storage is split by owner
+/// kind and every relation is under forced row-level security, through the
+/// real request login.
+///
+/// * The convergence is exact and repairs drift: the personal `user_vault_*`
+///   relations take the forced user floor (`ah_user_isolation`), the
+///   organization `vault_*` relations the forced tenant floor plus the request
+///   role's RESTRICTIVE owner policies; the request role holds SELECT, INSERT
+///   and the listed column UPDATEs only (no DELETE, no TRUNCATE), maintenance
+///   its gated SELECT, and no worker principal anything.
+/// * Cross-organization: a request signed for org B reads, forges, rewrites
+///   and deletes none of org A's devices, objects or directory entries.
+/// * Cross-user: a request signed for user Y reads, forges, rewrites and
+///   deletes none of user X's personal rows, and inside their shared
+///   organization none of X's devices or objects nor X's directory entries
+///   (which Y still reads: the directory is organization-wide).
+/// * Unsigned, or signed for an organization without a user, a request sees no
+///   personal row and no organization device or object.
+#[tokio::test]
+async fn migrator_forces_split_vault_isolation_through_the_request_login() {
+    let mut log = TestLog::new("migrator_forces_split_vault_isolation_through_the_request_login");
+    let admin_url = required_postgres_url(&log);
+    let database = format!("ahmigrate_vault_{}", uniq());
+    let url = create_database(&admin_url, &database).await;
+    let names = platform_names_in_product_schema(&uniq());
+    let drift_role = format!("ahmigrate_vault_drift_{}", uniq());
+    let mut fixture = DatabaseFixtureGuard {
+        admin_url: admin_url.clone(),
+        database: database.clone(),
+        names: names.clone(),
+        extra_roles: vec![drift_role.clone()],
+        released: false,
+    };
+    let migration = || MigrationConfig {
+        migration_database_url: url.clone(),
+        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        phase: MigrationPhase::FullCurrent,
+        platform_names: Some(names.clone()),
+    };
+
+    run_migration(migration()).await.expect("migrate the split vault relations");
+    assert_no_migrator_sessions(&url).await;
+    let inspect = admin_pool(&url).await;
+    let all_relations: Vec<&str> = VAULT_PERSONAL_RELATIONS
+        .iter()
+        .chain(VAULT_ORG_RELATIONS.iter())
+        .copied()
+        .collect();
+    let mut migrated = Vec::new();
+    let mut expected = Vec::new();
+    for table in &all_relations {
+        migrated.push(vault_relation_posture(&inspect, &names, table).await);
+        expected.push(expected_vault_relation_posture(&names, table));
+    }
+
+    // Drift on every relation: row security unforced, a stale permissive
+    // policy, the owner policies dropped, a request DELETE and TRUNCATE, a
+    // widened column UPDATE, a worker and a PUBLIC grant, a stale grantee.
+    sqlx::raw_sql(&format!("CREATE ROLE {drift_role} NOLOGIN"))
+        .execute(&inspect)
+        .await
+        .expect("create stale grantee");
+    for table in &all_relations {
+        sqlx::raw_sql(&format!(
+            "ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY; \
+             CREATE POLICY stale_permissive_policy ON {table} USING (true) WITH CHECK (true); \
+             GRANT DELETE, TRUNCATE ON TABLE {table} TO {request}; \
+             GRANT UPDATE (user_id) ON TABLE {table} TO {request}; \
+             GRANT SELECT ON TABLE {table} TO {worker}, PUBLIC; \
+             GRANT ALL ON TABLE {table} TO {drift_role}",
+            request = names.request,
+            worker = names.worker,
+        ))
+        .execute(&inspect)
+        .await
+        .unwrap_or_else(|error| panic!("seed {table} drift: {error}"));
+    }
+    sqlx::raw_sql(
+        "DROP POLICY ah_vault_owner ON vault_objects; \
+         DROP POLICY ah_vault_owner_insert ON vault_team_members",
+    )
+    .execute(&inspect)
+    .await
+    .expect("drop owner policies");
+    let mut drifted = Vec::new();
+    for table in &all_relations {
+        drifted.push(vault_relation_posture(&inspect, &names, table).await);
+    }
+    let reconverged = run_migration(migration()).await;
+    assert_no_migrator_sessions(&url).await;
+    let mut repaired = Vec::new();
+    for table in &all_relations {
+        repaired.push(vault_relation_posture(&inspect, &names, table).await);
+    }
+    log.record(format!(
+        "migrated={migrated:#?}\ndrifted={drifted:#?}\nreconverged={reconverged:?}\n\
+         repaired={repaired:#?}"
+    ));
+
+    // Rows as the superuser: org A holds X's and Y's rows, org B Z's; X and Y
+    // each have a personal vault.
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let (x, y, z) = ("vault-user-x", "vault-user-y", "vault-user-z");
+    sqlx::raw_sql(&format!(
+        "INSERT INTO users (id, email) VALUES ('{x}', 'x@vault.test'), ('{y}', 'y@vault.test'), \
+           ('{z}', 'z@vault.test'); \
+         INSERT INTO vault_devices (id, org_id, user_id, device_id, device_name, x25519_public, \
+             ed25519_public, wrapped_umk, identity_x25519_public, identity_ed25519_public, \
+             created_at, updated_at) VALUES \
+           ('dev-ax', '{org_a}', '{x}', 'laptop', 'L', 'k', 'k', 'umk-ax', 'i', 'i', 't', 't'), \
+           ('dev-bz', '{org_b}', '{z}', 'phone', 'P', 'k', 'k', 'umk-bz', 'i', 'i', 't', 't'); \
+         INSERT INTO vault_objects (id, org_id, user_id, object_id, version, ciphertext, \
+             created_at, updated_at) VALUES \
+           ('obj-ax', '{org_a}', '{x}', 'cred', 1, 'c-ax', 't', 't'), \
+           ('obj-ay', '{org_a}', '{y}', 'cred', 1, 'c-ay', 't', 't'), \
+           ('obj-bz', '{org_b}', '{z}', 'cred', 1, 'c-bz', 't', 't'); \
+         INSERT INTO vault_team_members (id, org_id, user_id, team_id, member_id, x25519_public, \
+             ed25519_public, is_refresher, created_at, updated_at) VALUES \
+           ('dir-ax', '{org_a}', '{x}', 'eng', 'x', 'k', 'k', 1, 't', 't'), \
+           ('dir-bz', '{org_b}', '{z}', 'eng', 'z', 'k', 'k', 1, 't', 't'); \
+         INSERT INTO user_vault_devices (id, user_id, device_id, device_name, x25519_public, \
+             ed25519_public, wrapped_umk, identity_x25519_public, identity_ed25519_public, \
+             created_at, updated_at) VALUES \
+           ('pdev-x', '{x}', 'laptop', 'L', 'k', 'k', 'umk-px', 'i', 'i', 't', 't'); \
+         INSERT INTO user_vault_objects (id, user_id, object_id, version, ciphertext, \
+             created_at, updated_at) VALUES \
+           ('pobj-x', '{x}', 'cred', 1, 'c-px', 't', 't'), \
+           ('pobj-y', '{y}', 'cred', 1, 'c-py', 't', 't'); \
+         INSERT INTO user_vault_team_members (id, user_id, team_id, member_id, x25519_public, \
+             ed25519_public, is_refresher, created_at, updated_at) VALUES \
+           ('pdir-x', '{x}', 'eng', 'x', 'k', 'k', 1, 't', 't')"
+    ))
+    .execute(&inspect)
+    .await
+    .expect("seed vault rows");
+
+    let request = request_login_pool(&inspect, &url, &names).await;
+    let a = Some(org_a.as_str());
+    let b = Some(org_b.as_str());
+    let probes: Vec<(&str, Option<&str>, Option<&str>, String)> = vec![
+        // Unsigned: nothing in any relation.
+        (
+            "unsigned personal objects",
+            None,
+            None,
+            "SELECT id FROM user_vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "unsigned org objects",
+            None,
+            None,
+            "SELECT id FROM vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "unsigned directory",
+            None,
+            None,
+            "SELECT id FROM vault_team_members ORDER BY 1".to_string(),
+        ),
+        (
+            "unsigned devices",
+            None,
+            None,
+            "SELECT id FROM vault_devices ORDER BY 1".to_string(),
+        ),
+        // Org A without a user: the directory only.
+        (
+            "org A no user: objects",
+            a,
+            None,
+            "SELECT id FROM vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "org A no user: directory",
+            a,
+            None,
+            "SELECT id FROM vault_team_members ORDER BY 1".to_string(),
+        ),
+        (
+            "org A no user: personal",
+            a,
+            None,
+            "SELECT id FROM user_vault_objects ORDER BY 1".to_string(),
+        ),
+        // X in org A: own rows plus the org directory. The personal relations
+        // key on the user alone, so X's own personal rows stay X's here too.
+        (
+            "A/X objects",
+            a,
+            Some(x),
+            "SELECT id FROM vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "A/X devices",
+            a,
+            Some(x),
+            "SELECT wrapped_umk FROM vault_devices ORDER BY 1".to_string(),
+        ),
+        (
+            "A/X personal objects",
+            a,
+            Some(x),
+            "SELECT id FROM user_vault_objects ORDER BY 1".to_string(),
+        ),
+        // Y in org A: Y's object, X's directory entry, none of X's devices.
+        (
+            "A/Y objects",
+            a,
+            Some(y),
+            "SELECT id FROM vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "A/Y devices",
+            a,
+            Some(y),
+            "SELECT id FROM vault_devices ORDER BY 1".to_string(),
+        ),
+        (
+            "A/Y directory",
+            a,
+            Some(y),
+            "SELECT id FROM vault_team_members ORDER BY 1".to_string(),
+        ),
+        (
+            "A/Y rewrites X's object",
+            a,
+            Some(y),
+            "UPDATE vault_objects SET ciphertext = 'forged', version = version WHERE id = 'obj-ax'"
+                .to_string(),
+        ),
+        (
+            "A/Y plants a device for X",
+            a,
+            Some(y),
+            format!(
+                "INSERT INTO vault_devices (id, org_id, user_id, device_id, device_name, x25519_public, \
+               ed25519_public, wrapped_umk, identity_x25519_public, identity_ed25519_public, \
+               created_at, updated_at) VALUES ('forged', '{org_a}', '{x}', 'evil', 'E', 'k', 'k', \
+               'attacker-umk', 'i', 'i', 't', 't')"
+            ),
+        ),
+        (
+            "A/Y publishes as X",
+            a,
+            Some(y),
+            format!(
+                "INSERT INTO vault_team_members (id, org_id, user_id, team_id, member_id, \
+               x25519_public, ed25519_public, is_refresher, created_at, updated_at) VALUES \
+               ('forged', '{org_a}', '{x}', 'eng', 'y', 'k', 'k', 1, 't', 't')"
+            ),
+        ),
+        (
+            "A/Y moves X's refresher",
+            a,
+            Some(y),
+            "UPDATE vault_team_members SET is_refresher = 0 WHERE id = 'dir-ax'".to_string(),
+        ),
+        (
+            "A/Y deletes X's directory entry",
+            a,
+            Some(y),
+            "DELETE FROM vault_team_members WHERE id = 'dir-ax'".to_string(),
+        ),
+        (
+            "A/Y enrolls own device",
+            a,
+            Some(y),
+            format!(
+                "INSERT INTO vault_devices (id, org_id, user_id, device_id, device_name, x25519_public, \
+               ed25519_public, wrapped_umk, identity_x25519_public, identity_ed25519_public, \
+               created_at, updated_at) VALUES ('dev-ay', '{org_a}', '{y}', 'laptop', 'L', 'k', \
+               'k', 'umk-ay', 'i', 'i', 't', 't')"
+            ),
+        ),
+        (
+            "A/Y re-owns own object",
+            a,
+            Some(y),
+            format!("UPDATE vault_objects SET user_id = '{x}' WHERE id = 'obj-ay'"),
+        ),
+        // Z in org B: org A's rows are invisible and unwritable.
+        (
+            "B/Z objects",
+            b,
+            Some(z),
+            "SELECT id FROM vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "B/Z directory",
+            b,
+            Some(z),
+            "SELECT id FROM vault_team_members ORDER BY 1".to_string(),
+        ),
+        (
+            "B/Z rewrites A's directory",
+            b,
+            Some(z),
+            "UPDATE vault_team_members SET is_refresher = 0 WHERE id = 'dir-ax'".to_string(),
+        ),
+        (
+            "B/Z plants an object in A",
+            b,
+            Some(z),
+            format!(
+                "INSERT INTO vault_objects (id, org_id, user_id, object_id, version, ciphertext, \
+               created_at, updated_at) VALUES ('forged', '{org_a}', '{z}', 'evil', 1, 'e', 't', 't')"
+            ),
+        ),
+        (
+            "B/Z deletes A's objects",
+            b,
+            Some(z),
+            format!("DELETE FROM vault_objects WHERE org_id = '{org_a}'"),
+        ),
+        (
+            "B/Z truncates",
+            b,
+            Some(z),
+            "TRUNCATE vault_objects".to_string(),
+        ),
+        // Personal: Y sees and changes only Y's own rows.
+        (
+            "Y personal objects",
+            None,
+            Some(y),
+            "SELECT id FROM user_vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "Y personal devices",
+            None,
+            Some(y),
+            "SELECT id FROM user_vault_devices ORDER BY 1".to_string(),
+        ),
+        (
+            "Y personal directory",
+            None,
+            Some(y),
+            "SELECT id FROM user_vault_team_members ORDER BY 1".to_string(),
+        ),
+        (
+            "Y personal: org rows",
+            None,
+            Some(y),
+            "SELECT id FROM vault_objects ORDER BY 1".to_string(),
+        ),
+        (
+            "Y rewrites X's personal object",
+            None,
+            Some(y),
+            "UPDATE user_vault_objects SET ciphertext = 'forged' WHERE id = 'pobj-x'".to_string(),
+        ),
+        (
+            "Y plants a personal device for X",
+            None,
+            Some(y),
+            format!(
+                "INSERT INTO user_vault_devices (id, user_id, device_id, device_name, x25519_public, \
+               ed25519_public, wrapped_umk, identity_x25519_public, identity_ed25519_public, \
+               created_at, updated_at) VALUES ('forged', '{x}', 'evil', 'E', 'k', 'k', \
+               'attacker-umk', 'i', 'i', 't', 't')"
+            ),
+        ),
+        (
+            "Y moves X's personal refresher",
+            None,
+            Some(y),
+            "UPDATE user_vault_team_members SET is_refresher = 0 WHERE id = 'pdir-x'".to_string(),
+        ),
+        (
+            "Y deletes X's personal objects",
+            None,
+            Some(y),
+            format!("DELETE FROM user_vault_objects WHERE user_id = '{x}'"),
+        ),
+        (
+            "Y truncates personal",
+            None,
+            Some(y),
+            "TRUNCATE user_vault_devices".to_string(),
+        ),
+        (
+            "Y re-owns own personal object",
+            None,
+            Some(y),
+            format!("UPDATE user_vault_objects SET user_id = '{x}' WHERE id = 'pobj-y'"),
+        ),
+        (
+            "Y writes own personal object",
+            None,
+            Some(y),
+            "UPDATE user_vault_objects SET ciphertext = 'new', version = 2 WHERE id = 'pobj-y'"
+                .to_string(),
+        ),
+        // X personal: own rows only.
+        (
+            "X personal devices",
+            None,
+            Some(x),
+            "SELECT wrapped_umk FROM user_vault_devices ORDER BY 1".to_string(),
+        ),
+        (
+            "X personal directory",
+            None,
+            Some(x),
+            "SELECT id FROM user_vault_team_members ORDER BY 1".to_string(),
+        ),
+    ];
+    let mut observed = Vec::new();
+    for (label, org, user, statement) in &probes {
+        observed.push(format!(
+            "{label}: {}",
+            vault_probe(&request, &inspect, &names, *org, *user, statement).await
+        ));
+    }
+    // Non-request principals.
+    for (label, role, gate) in [
+        ("worker", names.worker.clone(), false),
+        ("maintenance ungated", names.maintenance.clone(), false),
+        ("maintenance gated", names.maintenance.clone(), true),
+    ] {
+        let mut transaction = role_transaction(&inspect, &role).await;
+        if gate {
+            sqlx::query("SELECT set_config('ah.maintenance', 'on', true)")
+                .execute(&mut *transaction)
+                .await
+                .expect("open the maintenance gate");
+        }
+        let personal = probe_outcome(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM user_vault_objects")
+                .fetch_one(&mut *transaction)
+                .await,
+        );
+        transaction.rollback().await.expect("roll the role probe back");
+        observed.push(format!("{label} personal objects: {personal}"));
+    }
+    log.record(format!("observed={observed:#?}"));
+
+    request.close().await;
+    inspect.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        migrated, expected,
+        "the split vault relations must converge exactly"
+    );
+    assert!(
+        reconverged.is_ok(),
+        "re-running the migration must repair the drift"
+    );
+    assert_ne!(drifted, expected, "the seeded drift must be visible");
+    assert_eq!(
+        repaired, expected,
+        "re-convergence must repair every drift exactly"
+    );
+    let rows = |ids: &[&str]| {
+        format!(
+            "ok:{:?}",
+            ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()
+        )
+    };
+    assert_eq!(
+        observed,
+        vec![
+            format!("unsigned personal objects: {}", rows(&[])),
+            format!("unsigned org objects: {}", rows(&[])),
+            format!("unsigned directory: {}", rows(&[])),
+            format!("unsigned devices: {}", rows(&[])),
+            format!("org A no user: objects: {}", rows(&[])),
+            format!("org A no user: directory: {}", rows(&["dir-ax"])),
+            format!("org A no user: personal: {}", rows(&[])),
+            format!("A/X objects: {}", rows(&["obj-ax"])),
+            format!("A/X devices: {}", rows(&["umk-ax"])),
+            format!("A/X personal objects: {}", rows(&["pobj-x"])),
+            format!("A/Y objects: {}", rows(&["obj-ay"])),
+            format!("A/Y devices: {}", rows(&[])),
+            format!("A/Y directory: {}", rows(&["dir-ax"])),
+            "A/Y rewrites X's object: ok:0".to_string(),
+            "A/Y plants a device for X: rls-denied".to_string(),
+            "A/Y publishes as X: rls-denied".to_string(),
+            "A/Y moves X's refresher: ok:0".to_string(),
+            "A/Y deletes X's directory entry: permission-denied".to_string(),
+            "A/Y enrolls own device: ok:1".to_string(),
+            "A/Y re-owns own object: permission-denied".to_string(),
+            format!("B/Z objects: {}", rows(&["obj-bz"])),
+            format!("B/Z directory: {}", rows(&["dir-bz"])),
+            "B/Z rewrites A's directory: ok:0".to_string(),
+            "B/Z plants an object in A: rls-denied".to_string(),
+            "B/Z deletes A's objects: permission-denied".to_string(),
+            "B/Z truncates: permission-denied".to_string(),
+            format!("Y personal objects: {}", rows(&["pobj-y"])),
+            format!("Y personal devices: {}", rows(&[])),
+            format!("Y personal directory: {}", rows(&[])),
+            format!("Y personal: org rows: {}", rows(&[])),
+            "Y rewrites X's personal object: ok:0".to_string(),
+            "Y plants a personal device for X: rls-denied".to_string(),
+            "Y moves X's personal refresher: ok:0".to_string(),
+            "Y deletes X's personal objects: permission-denied".to_string(),
+            "Y truncates personal: permission-denied".to_string(),
+            "Y re-owns own personal object: permission-denied".to_string(),
+            "Y writes own personal object: ok:1".to_string(),
+            format!("X personal devices: {}", rows(&["umk-px"])),
+            format!("X personal directory: {}", rows(&["pdir-x"])),
+            "worker personal objects: permission-denied".to_string(),
+            "maintenance ungated personal objects: ok:0".to_string(),
+            "maintenance gated personal objects: ok:2".to_string(),
+        ],
+        "the split vault relations must isolate organizations and users at the database"
+    );
+}
+
 /// KNOWN-GAP LIST. Every `public` relation with a [`TENANT_SCOPE_COLUMNS`]
 /// column that a `full-current` migration leaves WITHOUT forced tenant RLS,
 /// other than the reviewed [`NO_REQUEST_ACCESS_TENANT_TABLES`].
@@ -8494,21 +9231,15 @@ async fn instance_leases_forced_rls_through_the_request_login() {
 ///   in `crates/ah-rest-server/src/dependencies.rs`. Adding an entry here
 ///   instead needs an explicit security review.
 ///
+/// It is EMPTY since Batch 9 split the vault storage, which closed the last
+/// three gaps (`vault_devices`, `vault_objects`, `vault_team_members`). It
+/// stays, empty, as the shrink-only ledger `specs/Hosted-Tenant-Isolation.md`
+/// defines (class K): the guardrail still refuses every unforced tenant
+/// relation, and an entry here would be a reviewed, visible regression rather
+/// than a silent one.
+///
 /// Kept sorted by table name; each reason is the one-line blocker.
-const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[
-    (
-        "vault_devices",
-        "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
-    ),
-    (
-        "vault_objects",
-        "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
-    ),
-    (
-        "vault_team_members",
-        "platform ah-vault-sync runs unsigned with NULL-org personal rows; port pending",
-    ),
-];
+const KNOWN_TENANT_RLS_GAPS: &[(&str, &str)] = &[];
 
 /// REVIEWED NO-REQUEST-ACCESS LIST. Tenant-column relations that are
 /// deliberately NOT under org RLS and that the request login cannot touch at
@@ -8815,6 +9546,48 @@ async fn every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap() {
             )),
         }
     }
+
+    // The personal vault relations carry no tenant column, so the predicate
+    // above never enumerates them; they are user-scoped (Batch 9). Each must
+    // be forced with exactly the user isolation policy, or a personal vault
+    // would be cross-user reachable without this guardrail noticing.
+    let user_scoped_inspect = admin_pool(&url).await;
+    for table in VAULT_PERSONAL_RELATIONS {
+        let (forced, user_policy, tenant_column): (bool, bool, bool) = sqlx::query_as(
+            "SELECT relation.relrowsecurity AND relation.relforcerowsecurity, \
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
+                      WHERE policy.polrelid = relation.oid \
+                        AND policy.polname = 'ah_user_isolation' \
+                        AND policy.polcmd = '*' AND policy.polpermissive \
+                        AND policy.polroles = '{0}'::oid[] \
+                        AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
+                            = format('user_id=%s.current_user_id', $2::text) \
+                        AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                                      ' ()', '') \
+                            = format('user_id=%s.current_user_id', $2::text)), \
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_attribute attribute \
+                      WHERE attribute.attrelid = relation.oid AND attribute.attnum > 0 \
+                        AND NOT attribute.attisdropped \
+                        AND attribute.attname = ANY($3::text[])) \
+             FROM pg_catalog.pg_class relation WHERE relation.oid = $1::text::regclass",
+        )
+        .bind(format!("public.{table}"))
+        .bind(&names.sec_schema)
+        .bind(&tenant_columns)
+        .fetch_one(&user_scoped_inspect)
+        .await
+        .unwrap_or_else(|error| panic!("inspect user-scoped {table}: {error}"));
+        if !(forced && user_policy) || tenant_column {
+            violations.push(format!(
+                "USER-SCOPED `{table}`: a personal vault relation must be ENABLE+FORCE RLS \
+                 with the exact `ah_user_isolation` policy and carry no tenant column \
+                 (forced={forced} user_policy={user_policy} tenant_column={tenant_column})"
+            ));
+        } else {
+            covered.push(format!("{table} (user-scoped, ah_user_isolation)"));
+        }
+    }
+    user_scoped_inspect.close().await;
 
     log.record(format!(
         "tenant-column relations={} covered={} no_request_access={} known_gaps={} (list size {})",

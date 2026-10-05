@@ -3,10 +3,10 @@
 * Document
   :PROPERTIES:
   :spec: Hosted-Tenant-Isolation.md
-  :next_steps: M2 (Batch 9, vault split) is the last open gap; M5 (Batch 14) makes the catalog rule a boot refusal once the gap list is empty. M8 and M10 need owner decisions before any code.
+  :next_steps: The known-gap list is empty (Batch 9 closed the vault). M5 (Batch 14) makes the catalog rule a boot refusal and adds the access point's product posture checks; M8 and M10 need owner decisions before any code.
   :last_updated: 2026-10-04
-  :current_milestone: M2
-  :executive_summary: 79 tenant tables forced-RLS and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); instance_leases in the platform registry with a signed orchestrator and a fail-closed org-deletion step (B10); org_deletion_jobs org-scoped with a worker-scanned sweeper, and org deletion clears the resource ledger and resolves lease-less executors (B13); open: vault x3 (B9), catalog-scan boot refusal (B14), access_epoch and blocked-deletion decisions.
+  :current_milestone: M5
+  :executive_summary: 82 tenant tables forced-RLS (the 3 organization vault relations since B9), 3 personal vault relations forced on their user (class S, B9) and 1 reviewed no-request-access; executor inventory, presence and the gateway ownership lease org-keyed (B11c, B11d); instance_leases in the platform registry with a signed orchestrator and a fail-closed org-deletion step (B10); org_deletion_jobs org-scoped with a worker-scanned sweeper, and org deletion clears the resource ledger and resolves lease-less executors (B13); vault split into user-scoped personal and org-scoped relations, every vault-sync statement signed (B9); the known-gap list is empty; open: catalog-scan boot refusal (B14), access_epoch and blocked-deletion decisions.
   :END:
 
 * Introduction
@@ -198,30 +198,86 @@
 
 ** M2: Vault storage split (Batch 9)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
 
    Target design:
-   [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md §Hosted vault storage]].
+   [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md §Hosted vault storage]],
+   now the implemented storage. The user-context mechanism the personal
+   relations need already existed: the platform's signed user scope
+   (=set_scoped_context('user', …)= / =current_user_id()=, BYOS M2,
+   =ScopeKind::User=), so no new signer, key or boot audit was introduced.
+
+   Reproduced first on the converged catalog at =792599faf= (the served
+   =platform_router= and the raw request login): an organization token's
+   vault requests answered 500 (the membership guard compared the =uuid=
+   =org_members.org_id= with a text parameter; unsigned, the forced relation
+   would have hidden the row anyway), personal requests succeeded with every
+   audit row lost, and the request login, unsigned or signed for any organization, read
+   every organization's and user's devices (wrapped UMKs), objects and
+   directory entries, planted devices in another organization, overwrote
+   another user's personal objects and deleted every directory row.
 
 *** Deliverables
-    - [ ] New append-only migrations (both backends) split =vault_objects=,
-      =vault_devices= and =vault_team_members= into user-scoped personal
-      relations and org-scoped shared relations (=org_id NOT NULL=). The team
-      directory key includes =org_id=. Existing rows migrate by owner kind.
-    - [ ] Platform =ah-vault-sync= signs every statement: the user scope for
-      personal relations, =begin_org_user_tx= for shared ones. Its membership
-      check and its audit writes move into the signed transaction.
-    - [ ] Registry entries (platform user scope; org scope in the platform
-      registry or =ah-migrate=), boot posture checks, and the three relations
-      removed from =KNOWN_TENANT_RLS_GAPS=.
+    - [X] New append-only migration =20261004000001_vault_storage_split= (both
+      backends, pinned): every personal (NULL-org) device, object and
+      directory entry moves, with its id, to =user_vault_devices=,
+      =user_vault_objects= or =user_vault_team_members= (keyed by =user_id=);
+      the organization relations keep their rows with a NOT NULL =org_id= that
+      leads each unique key, and the directory's key gains =org_id=. The
+      PostgreSQL down migration works on a converged database (it lifts FORCE,
+      restores the pre-split posture, and refuses while one directory entry
+      sits in two organizations).
+    - [X] Platform =ah-vault-sync= signs every statement: one transaction per
+      request (=begin_vault_tx=), signed for the user (personal) or the
+      organization and the user; the membership guard (active membership in an
+      active organization; it ignored =org_members.status= before) runs inside
+      it, and each audit row is written after it commits, in a transaction
+      signed for the row's organization, with PostgreSQL types. The signer
+      arrives through =VaultTransactionContext=, which =ah-platform-api=
+      implements for =OrgContextSigner=; =SqliteVaultContext= refuses a
+      PostgreSQL transaction. The personal team directory is the publisher's
+      own (it was readable and plantable by every personal user), and an
+      object replacement is a compare-and-set on the version read.
+    - [X] Posture converged by =ah-migrate= (=converge_vault_relations=, from
+      the shared =ah_local_db::HOSTED_VAULT_RELATIONS=): personal relations
+      class S (forced =ah_user_isolation=), organization relations class R
+      (forced tenant floor plus RESTRICTIVE request-role owner policies); the
+      request role holds SELECT, INSERT and column-level UPDATE only, no
+      DELETE or TRUNCATE; maintenance its gated SELECT; no worker anything (no
+      background or cross-user path touches the vault). Product boot check
+      =validate_real_hosted_vault_relation= refuses drift.
+    - [X] The three relations leave =KNOWN_TENANT_RLS_GAPS=, which stays as an
+      empty shrink-only list (the spec's class K); the guardrail also checks
+      the personal relations, which have no tenant column.
 
 *** Verification
-    - test_name: vault_personal_and_org_relations_isolate_through_request_login_pg
-      description: user A cannot read or write user B's personal devices or objects; org B cannot read org A's shared objects or team directory; unsigned requests see nothing; the vault_* entries leave the known-gap list
-      status: pending
+    ;; The planned single test (vault_personal_and_org_relations_isolate_through_request_login_pg)
+    ;; is implemented as the tests below.
+    - test_name: migrator_forces_split_vault_isolation_through_the_request_login
+      description: exact convergence and drift repair of the six relations; through the real request login, org B reads, forges, rewrites and deletes none of org A's rows; user Y none of user X's personal rows, nor (in their shared org) X's devices, objects or directory entries; unsigned or org-only transactions see no personal row and no org device or object; no DELETE/TRUNCATE; worker denied; maintenance gated
+      status: passing
+      file: crates/ah-migrate/tests/migration_pg.rs
+    - test_name: rest_server_vault_isolates_personal_and_org_vaults_through_the_served_router
+      description: personal and org vaults end to end through the served platform_router on the converged catalog (objects with optimistic concurrency, devices, directory, advisory refresher ACL), cross-user and cross-org isolation, non-member and removed-member refusal (SSE included), audit rows under the right org, nothing visible unsigned
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_boot_pg.rs
+    - test_name: hosted_server_refuses_drifted_vault_relations
+      description: thirteen independent drifts on the six relations each refuse the real hosted boot naming the relation; the reverted catalog boots
+      status: passing
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+    - test_name: vault_storage_split_migration_moves_personal_rows_on_real_postgres
+      description: the PostgreSQL split as a restricted owner moves every personal row and keeps every org row; the down migration on a forced posture refuses a directory entry in two orgs, then restores every row and the pre-split posture
+      status: passing
+      file: crates/ah-local-db/tests/test_postgres.rs
+    - test_name: sqlite_vault_storage_split_moves_personal_rows_and_keeps_every_row
+      description: the SQLite split and revert with data
+      status: passing
+      file: crates/ah-local-db/src/vault_storage.rs
+    ;; The M1 catalog guardrail now runs with an empty gap list and also
+    ;; checks the personal vault relations.
 
 ** M3: instance_leases in the platform registry (Batch 10)
    :PROPERTIES:
@@ -399,7 +455,12 @@
       tenant-column predicate that is neither registered, product-converged
       with a boot check, nor in a reviewed exemption with a declared scope
       kind refuses boot. Inverse check: the request login holds no DML on an
-      unclassified relation. =KNOWN_TENANT_RLS_GAPS= becomes empty.
+      unclassified relation. (=KNOWN_TENANT_RLS_GAPS= is already empty since
+      Batch 9.)
+    - [ ] The platform access point serves the vault and workspace routes but
+      runs only the platform assertion at boot; run the product posture checks
+      there too, or move the product-converged relations into a registry its
+      assertion walks.
     - [ ] Classify =auth_sessions.acting_org_id= (proposal: user-scoped).
     - [ ] Review the request login's DML on the 32 untenanted relations
       without RLS, =ah_schema_migrations= included, and on the platform
@@ -643,6 +704,14 @@
     - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]
     - [ ] [[file:../issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.md][Managed-executor terminate trusts a missing substrate id and stamps unconfirmed hosts terminated]]
       (Batch 10)
+    - [ ] [[file:../issues/2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.md][Team members cannot pull a shared vault object from the platform]]
+      (Batch 9)
+    - [ ] [[file:../issues/2026-10-04-vault-rows-outlive-the-deletion-of-their-user-or-organization.md][Vault rows outlive the deletion of their user or organization]]
+      (Batch 9)
+    - [ ] [[file:../issues/2026-10-04-a-slower-org-deletion-runner-can-reopen-a-completed-job-and-audit-it-twice.md][A slower org-deletion runner can reopen a completed job and audit it twice]]
+      (found by the Batch 9 regression battery; pre-existing since Batch 13)
+    - [ ] [[file:../issues/2026-10-05-the-accrual-sweep-test-times-its-second-sweep-from-the-wrong-instant.md][The accrual sweep test times its second sweep from the wrong instant]]
+      (found by the Batch 9 review; a load-dependent test flake since Batch 10)
     - [X] Organization deletion blocked indefinitely on a lease-less executor
       row, with no operator path (Batch 10; fixed in Batch 13, M4: the issue
       file is deleted)

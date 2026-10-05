@@ -1800,6 +1800,199 @@ async fn hosted_server_refuses_drifted_workspaces_relation() {
     );
 }
 
+/// The vault-sync relations (Batch 9) are forced-RLS by ah-migrate
+/// convergence only, split by owner kind: the personal `user_vault_*`
+/// relations under the forced user floor (`ah_user_isolation`), the
+/// organization `vault_*` relations under the forced tenant floor plus the
+/// request role's RESTRICTIVE owner policies, each with request SELECT and
+/// INSERT plus its listed column UPDATE and nothing else. The product boot
+/// posture check is the only thing that notices drift. Independent drifts,
+/// one at a time, each reverted exactly: RLS no longer FORCED, RLS disabled,
+/// a request DELETE, a request TRUNCATE, a request UPDATE of the owner
+/// column, a column UPDATE made grantable, a PUBLIC SELECT, a platform worker
+/// SELECT, the user policy widened to every row, the tenant policy widened,
+/// an owner policy dropped, an owner policy made permissive, and an extra
+/// worker policy. Each must refuse the real hosted boot naming the relation;
+/// the reverted catalog must boot again, so the refusals are attributable to
+/// the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_vault_relations() {
+    let mut log = FailureLog::new("vault-relations-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_vault_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    let request = &names.request;
+    let worker = &names.worker;
+    let sec = &names.sec_schema;
+    let owner = format!("user_id = {sec}.current_user_id()");
+    let tenant = format!("org_id::text = {sec}.current_org_id()");
+    // (relation, drift, exact revert)
+    let drifts = [
+        (
+            "user_vault_objects",
+            "ALTER TABLE public.user_vault_objects NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.user_vault_objects FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "vault_devices",
+            "ALTER TABLE public.vault_devices DISABLE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.vault_devices ENABLE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "user_vault_devices",
+            format!("GRANT DELETE ON TABLE public.user_vault_devices TO {request}"),
+            format!("REVOKE DELETE ON TABLE public.user_vault_devices FROM {request}"),
+        ),
+        (
+            "vault_objects",
+            format!("GRANT TRUNCATE ON TABLE public.vault_objects TO {request}"),
+            format!("REVOKE TRUNCATE ON TABLE public.vault_objects FROM {request}"),
+        ),
+        (
+            "user_vault_team_members",
+            format!("GRANT UPDATE (user_id) ON TABLE public.user_vault_team_members TO {request}"),
+            format!(
+                "REVOKE UPDATE (user_id) ON TABLE public.user_vault_team_members FROM {request}"
+            ),
+        ),
+        (
+            "vault_team_members",
+            format!(
+                "GRANT UPDATE (is_refresher) ON TABLE public.vault_team_members TO {request} \
+                 WITH GRANT OPTION"
+            ),
+            format!(
+                "REVOKE GRANT OPTION FOR UPDATE (is_refresher) ON TABLE \
+                 public.vault_team_members FROM {request}"
+            ),
+        ),
+        (
+            "user_vault_objects",
+            "GRANT SELECT ON TABLE public.user_vault_objects TO PUBLIC".to_string(),
+            "REVOKE SELECT ON TABLE public.user_vault_objects FROM PUBLIC".to_string(),
+        ),
+        (
+            "vault_devices",
+            format!("GRANT SELECT ON TABLE public.vault_devices TO {worker}"),
+            format!("REVOKE SELECT ON TABLE public.vault_devices FROM {worker}"),
+        ),
+        (
+            "user_vault_devices",
+            format!(
+                "DROP POLICY ah_user_isolation ON public.user_vault_devices; \
+                 CREATE POLICY ah_user_isolation ON public.user_vault_devices \
+                   USING ({owner} OR true) WITH CHECK ({owner})"
+            ),
+            format!(
+                "DROP POLICY ah_user_isolation ON public.user_vault_devices; \
+                 CREATE POLICY ah_user_isolation ON public.user_vault_devices \
+                   USING ({owner}) WITH CHECK ({owner})"
+            ),
+        ),
+        (
+            "vault_objects",
+            format!(
+                "DROP POLICY ah_tenant_isolation ON public.vault_objects; \
+                 CREATE POLICY ah_tenant_isolation ON public.vault_objects \
+                   USING ({tenant} OR org_id IS NOT NULL) WITH CHECK ({tenant})"
+            ),
+            format!(
+                "DROP POLICY ah_tenant_isolation ON public.vault_objects; \
+                 CREATE POLICY ah_tenant_isolation ON public.vault_objects \
+                   USING ({tenant}) WITH CHECK ({tenant})"
+            ),
+        ),
+        (
+            "vault_objects",
+            "DROP POLICY ah_vault_owner ON public.vault_objects".to_string(),
+            format!(
+                "CREATE POLICY ah_vault_owner ON public.vault_objects AS RESTRICTIVE FOR ALL \
+                   TO {request} USING ({owner}) WITH CHECK ({owner})"
+            ),
+        ),
+        (
+            "vault_team_members",
+            format!(
+                "DROP POLICY ah_vault_owner_update ON public.vault_team_members; \
+                 CREATE POLICY ah_vault_owner_update ON public.vault_team_members \
+                   AS PERMISSIVE FOR UPDATE TO {request} USING ({owner}) WITH CHECK ({owner})"
+            ),
+            format!(
+                "DROP POLICY ah_vault_owner_update ON public.vault_team_members; \
+                 CREATE POLICY ah_vault_owner_update ON public.vault_team_members \
+                   AS RESTRICTIVE FOR UPDATE TO {request} USING ({owner}) WITH CHECK ({owner})"
+            ),
+        ),
+        (
+            "user_vault_team_members",
+            format!(
+                "CREATE POLICY ah_vault_sweeper ON public.user_vault_team_members TO {worker} \
+                   USING (true) WITH CHECK (true)"
+            ),
+            "DROP POLICY ah_vault_sweeper ON public.user_vault_team_members".to_string(),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((*table, drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (table, drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on {table} must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("vault relation `{table}`"))
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `{table}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) vault catalog must boot"
+    );
+}
+
 /// `executor_features` (the executor capability inventory) is forced-RLS by
 /// ah-migrate convergence only, keyed by `org_id` (the org of each executor's
 /// issued SVID), with request SELECT alone, and a cross-org write policy plus

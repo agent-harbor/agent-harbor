@@ -1136,6 +1136,18 @@ async fn validate_real_hosted_session_delivery_posture(
     )
     .await?;
 
+    // The vault-sync relations, split by owner kind (Platform-Login-and-
+    // Credential-Sync "Hosted vault storage"): the personal relations under
+    // the forced user floor, the organization relations under the forced
+    // tenant floor with the request role's owner policies. A drift back to
+    // unforced RLS, a widened or missing policy, a request DELETE or wider
+    // UPDATE, or any worker authority refuses startup rather than let one
+    // user or organization read, forge or erase another's devices, objects
+    // or directory entries.
+    for relation in ah_local_db::HOSTED_VAULT_RELATIONS {
+        validate_real_hosted_vault_relation(pool, names, delivery_worker_role, relation).await?;
+    }
+
     // `executor_features` (the executor capability inventory) is keyed by
     // the org of each executor's issued SVID. Hosted placement reads it in
     // the signed org transaction and the executor gateway writes it through
@@ -2332,6 +2344,240 @@ async fn validate_real_hosted_signed_request_tenant_relation(
         );
     }
     Ok(())
+}
+
+/// Text columns returned by the vault relation posture probe: RLS enabled,
+/// RLS forced, safe owner, the policy set, the request role's and the
+/// maintenance role's effective table privileges, whether either worker
+/// principal holds anything, the direct table ACL and the column ACL (see
+/// [`validate_real_hosted_vault_relation`]).
+type VaultRelationPosture = (
+    bool,
+    bool,
+    bool,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    String,
+);
+
+/// Assert one vault-sync relation carries exactly the posture ah-migrate
+/// converges for it (`converge_vault_relations` in
+/// `crates/ah-migrate/src/lib.rs`, from the shared
+/// [`ah_local_db::HOSTED_VAULT_RELATIONS`]):
+///
+/// * ENABLE + FORCE row-level security, and an owner that is no serving or
+///   worker principal;
+/// * exactly these policies, compared as `name|command|kind|roles|USING|WITH
+///   CHECK` with each expression's spaces and parentheses removed: the gated,
+///   SELECT-only `ah_maintenance_read` policy for maintenance; for a personal
+///   relation the PUBLIC `ah_user_isolation` policy keyed on
+///   `user_id = current_user_id()`; for an organization relation the PUBLIC
+///   `ah_tenant_isolation` policy keyed on `org_id`, plus each RESTRICTIVE
+///   owner policy scoped to the request role alone;
+/// * the request role's effective table privileges are exactly the
+///   relation's, maintenance's exactly SELECT, and neither the platform
+///   worker nor the delivery worker holds any table or column privilege;
+/// * the direct table ACL is exactly those grants, without grant option, and
+///   no other grantee (PUBLIC included); the column ACL is exactly the request
+///   role's UPDATE of the relation's listed columns, without grant option.
+async fn validate_real_hosted_vault_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    relation: ah_local_db::HostedVaultRelation,
+) -> Result<()> {
+    let table = relation.table;
+    let posture: Option<VaultRelationPosture> = sqlx::query_as(
+        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+           relation_owner.rolname NOT IN ($2, $3, $4, $5), \
+           COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
+             SELECT policy.polname::text || '|' || policy.polcmd::text || '|' \
+               || CASE WHEN policy.polpermissive THEN 'permissive' ELSE 'restrictive' END \
+               || '|' || (SELECT string_agg(CASE WHEN policy_role = 0 THEN 'public' \
+                                               ELSE pg_get_userbyid(policy_role)::text END, \
+                                            ';' ORDER BY policy_role) \
+                          FROM unnest(policy.polroles) policy_role) \
+               || '|' || COALESCE(translate(pg_get_expr(policy.polqual, policy.polrelid), \
+                                            ' ()', ''), '-') \
+               || '|' || COALESCE(translate(pg_get_expr(policy.polwithcheck, policy.polrelid), \
+                                            ' ()', ''), '-') AS entry \
+             FROM pg_catalog.pg_policy policy WHERE policy.polrelid = relation.oid) policies), ''), \
+           COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege COLLATE \"C\") \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($2, relation.oid, privilege)), ''), \
+           COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege COLLATE \"C\") \
+               FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', \
+                                 'REFERENCES', 'TRIGGER']) privilege \
+               WHERE has_table_privilege($4, relation.oid, privilege)), ''), \
+           has_table_privilege($3, relation.oid, \
+               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+             OR has_any_column_privilege($3, relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES') \
+             OR has_table_privilege($5, relation.oid, \
+               'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+             OR has_any_column_privilege($5, relation.oid, 'SELECT, INSERT, UPDATE, REFERENCES'), \
+           COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
+             SELECT CASE WHEN privilege.grantee = 0 THEN 'public' \
+                         ELSE pg_get_userbyid(privilege.grantee)::text END \
+               || ':' || privilege.privilege_type \
+               || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END AS entry \
+             FROM aclexplode(COALESCE(relation.relacl, \
+                                      acldefault('r', relation.relowner))) privilege \
+             WHERE privilege.grantee <> relation.relowner) grants), ''), \
+           COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
+             SELECT attribute.attname::text || ':' \
+               || CASE WHEN privilege.grantee = 0 THEN 'public' \
+                       ELSE pg_get_userbyid(privilege.grantee)::text END \
+               || ':' || privilege.privilege_type \
+               || CASE WHEN privilege.is_grantable THEN '*' ELSE '' END AS entry \
+             FROM pg_catalog.pg_attribute attribute \
+             CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+             WHERE attribute.attrelid = relation.oid \
+               AND privilege.grantee <> relation.relowner) columns), '') \
+         FROM pg_catalog.pg_class relation \
+         JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
+         JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
+         WHERE namespace.nspname = 'public' AND relation.relname = $1 \
+           AND relation.relkind IN ('r', 'p')",
+    )
+    .bind(table)
+    .bind(&names.request)
+    .bind(delivery_worker_role)
+    .bind(&names.maintenance)
+    .bind(&names.worker)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("inspect vault relation posture for {table}"))?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        policies,
+        request_privileges,
+        maintenance_privileges,
+        worker_authority,
+        table_acl,
+        column_acl,
+    )) = posture
+    else {
+        anyhow::bail!(
+            "real-hosted vault relation `{table}` is absent; refusing production startup"
+        );
+    };
+
+    let expected = expected_vault_relation_posture(names, relation);
+    // A text `org_id` deparses without its no-op `::text` cast; accept both
+    // spellings of the tenant predicate, exactly as the other relation checks.
+    let policies = policies.replace("org_id::text=", "org_id=");
+    let mismatches: Vec<String> = [
+        ("rls", rls.to_string(), "true".to_string()),
+        ("forced", forced.to_string(), "true".to_string()),
+        ("owner_safe", owner_safe.to_string(), "true".to_string()),
+        ("policies", policies, expected.policies),
+        (
+            "request_privileges",
+            request_privileges,
+            expected.request_privileges,
+        ),
+        (
+            "maintenance_privileges",
+            maintenance_privileges,
+            "SELECT".to_string(),
+        ),
+        (
+            "worker_authority",
+            worker_authority.to_string(),
+            "false".to_string(),
+        ),
+        ("table_acl", table_acl, expected.table_acl),
+        ("column_acl", column_acl, expected.column_acl),
+    ]
+    .into_iter()
+    .filter(|(_, actual, wanted)| actual != wanted)
+    .map(|(field, actual, wanted)| format!("{field}={actual:?} (expected {wanted:?})"))
+    .collect();
+    if !mismatches.is_empty() {
+        anyhow::bail!(
+            "real-hosted vault relation `{table}` lacks its exact forced-RLS posture ({}); \
+             refusing production startup",
+            mismatches.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// The textual posture [`validate_real_hosted_vault_relation`] compares with.
+struct ExpectedVaultRelationPosture {
+    policies: String,
+    request_privileges: String,
+    table_acl: String,
+    column_acl: String,
+}
+
+/// Render the posture ah-migrate converges for `relation`, in the probe's
+/// textual form (entries sorted bytewise, as the probe sorts them with the
+/// `C` collation).
+fn expected_vault_relation_posture(
+    names: &ah_platform_api::schema::PgNames,
+    relation: ah_local_db::HostedVaultRelation,
+) -> ExpectedVaultRelationPosture {
+    let sec = &names.sec_schema;
+    let owner_expr = format!("user_id={sec}.current_user_id");
+    let maintenance_expr = "current_setting'ah.maintenance'::text,true='on'::text";
+    let mut policies = vec![format!(
+        "ah_maintenance_read|r|permissive|{}|{maintenance_expr}|-",
+        names.maintenance
+    )];
+    match relation.scope {
+        ah_local_db::HostedVaultScope::User => policies.push(format!(
+            "{}|*|permissive|public|{owner_expr}|{owner_expr}",
+            ah_local_db::HOSTED_VAULT_USER_POLICY
+        )),
+        ah_local_db::HostedVaultScope::Org => {
+            let org_expr = format!("org_id={sec}.current_org_id");
+            policies.push(format!(
+                "ah_tenant_isolation|*|permissive|public|{org_expr}|{org_expr}"
+            ));
+        }
+    }
+    for (name, command) in relation.owner_policies {
+        let using = if command.has_using() {
+            owner_expr.as_str()
+        } else {
+            "-"
+        };
+        policies.push(format!(
+            "{name}|{}|restrictive|{}|{using}|{owner_expr}",
+            command.polcmd(),
+            names.request
+        ));
+    }
+    policies.sort();
+
+    let mut request_privileges: Vec<&str> = relation.request_privileges.split(", ").collect();
+    request_privileges.sort_unstable();
+    let mut table_acl: Vec<String> = request_privileges
+        .iter()
+        .map(|privilege| format!("{}:{privilege}", names.request))
+        .collect();
+    table_acl.push(format!("{}:SELECT", names.maintenance));
+    table_acl.sort();
+    let mut column_acl: Vec<String> = relation
+        .request_update_columns
+        .iter()
+        .map(|column| format!("{column}:{}:UPDATE", names.request))
+        .collect();
+    column_acl.sort();
+
+    ExpectedVaultRelationPosture {
+        policies: policies.join(","),
+        request_privileges: request_privileges.join(","),
+        table_acl: table_acl.join(","),
+        column_acl: column_acl.join(","),
+    }
 }
 
 /// Prove that the prepared worker catalog grants an explicit, auditable

@@ -80,12 +80,24 @@
 //!     then applies no membership in the deleted team; racing a team member add
 //!     it waits for that too, without a lock cycle.
 //!
-//! All ten boot through the SAME shared forced-RLS path the production
+//!   * [`rest_server_vault_isolates_personal_and_org_vaults_through_the_served_router`]
+//!     (part k) — the vault-sync service over the split vault relations
+//!     (Batch 9): the personal and organization vaults work end to end for
+//!     their owners, every other user and organization is isolated at the
+//!     database, a non-member or removed member is refused, and every write is
+//!     audited under its organization.
+//!
+//!   * [`rest_server_vault_object_writes_are_compare_and_set_under_concurrency`]
+//!     (part l) — a vault object replacement or first write that races another
+//!     writer is a `409` that keeps the other write, never a lost update or a
+//!     `500`.
+//!
+//! All twelve boot through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
-//! — for (a)/(b)/(e)/(f)/(g)/(i)/(j) directly with the front-door wrap the
-//! server applies; for (c)/(d)/(h) the full `ah_rest_server::Server`). Parts
-//! (a)/(b)/(e)/(f)/(g)/(i)/(j) use `oneshot` for hermetic, deterministic request
-//! injection; parts (c)/(d)/(h) bind a real socket.
+//! — for (a)/(b)/(e)/(f)/(g)/(i)/(j)/(k)/(l) directly with the front-door wrap
+//! the server applies; for (c)/(d)/(h) the full `ah_rest_server::Server`). Parts
+//! (a)/(b)/(e)/(f)/(g)/(i)/(j)/(k)/(l) use `oneshot` for hermetic, deterministic
+//! request injection; parts (c)/(d)/(h) bind a real socket.
 //!
 //! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
@@ -9403,4 +9415,658 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
         );
     }
     assert_eq!(restored, None, "the reverted catalog must boot");
+}
+
+// ============================================================================
+// Batch 9: the vault-sync service over the split, forced-RLS vault relations.
+// ============================================================================
+
+/// Split a [`served_call`] transcript into its status and parsed JSON body.
+fn served_json(transcript: &str) -> (u16, serde_json::Value) {
+    let (status, body) = transcript.split_once(' ').unwrap_or((transcript, ""));
+    (
+        status.parse().unwrap_or(0),
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The status of one served request whose body is never read (the vault's SSE
+/// stream does not end).
+async fn served_status(app: &Router, uri: &str, bearer: &str) -> u16 {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("Authorization", bearer)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    response.status().as_u16()
+}
+
+/// Batch 9 (Hosted-Tenant-Isolation M2), part (k): the vault-sync service
+/// through the served `platform_router` of the production hosted boot, over
+/// the production catalog (the split vault relations forced-RLS by ah-migrate)
+/// and the genuine non-owner request serving pool.
+///
+/// Before the split, an organization token's every vault request answered
+/// 500 here (the membership guard compared the `uuid` `org_members.org_id`
+/// with a text parameter, and unsigned would have seen no row of the forced
+/// relation anyway), the audit rows were lost, and the relations had no row
+/// security at all. Now:
+///
+/// * the personal vault works end to end (objects, devices, directory) and is
+///   the caller's alone: another user, personally or in a shared organization,
+///   sees none of it;
+/// * the organization vault works end to end for an active member (objects
+///   with optimistic concurrency, devices, the team directory, the advisory
+///   refresher ACL), its devices and objects are each user's own, its team
+///   directory is readable organization-wide, and another organization reaches
+///   none of it;
+/// * a user who is not, or is no longer, an active member is refused, the SSE
+///   stream included;
+/// * every write is audited under its organization (the system tenant for the
+///   personal vault), and the serving pool without a context sees no vault row.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_vault_isolates_personal_and_org_vaults_through_the_served_router() {
+    let mut log = TestLog::new("vault-split-served-router");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedvault_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    let (app, cell) = boot_unified_app(&url, &names).await;
+    let serving_user: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&cell.state.pool)
+        .await
+        .expect("inspect the serving identity");
+    assert_eq!(
+        serving_user, names.request,
+        "the served platform_router must run over the request-role serving pool"
+    );
+
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let x = create_user(&seed, &format!("vault-x-{suffix}@hb.test")).await;
+    let y = create_user(&seed, &format!("vault-y-{suffix}@hb.test")).await;
+    let z = create_user(&seed, &format!("vault-z-{suffix}@hb.test")).await;
+    let w = create_user(&seed, &format!("vault-w-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-vault-a-{suffix}"), &x).await;
+    add_org_member(&seed, &org_a, &y, "member").await;
+    let org_b = create_org(&seed, &format!("hb-vault-b-{suffix}"), &z).await;
+
+    let x_personal = bearer_for(&x, "x@hb.test");
+    let y_personal = bearer_for(&y, "y@hb.test");
+    let x_a = bearer_for_org(&x, "x@hb.test", &org_a);
+    let y_a = bearer_for_org(&y, "y@hb.test", &org_a);
+    let z_b = bearer_for_org(&z, "z@hb.test", &org_b);
+    let w_a = bearer_for_org(&w, "w@hb.test", &org_a);
+    let x_b = bearer_for_org(&x, "x@hb.test", &org_b);
+
+    let object = |id: &str| format!("/api/v1/vault/objects/{id}");
+    let objects = || "/api/v1/vault/objects".to_string();
+    let devices = || "/api/v1/vault/devices".to_string();
+    let members = |team: &str| format!("/api/v1/vault/teams/{team}/members");
+    let put = |ciphertext: &str, version: i64, extra: &str| {
+        Some(format!(
+            r#"{{"ciphertext":"{ciphertext}","version":{version}{extra}}}"#
+        ))
+    };
+    let device = |id: &str| {
+        Some(
+            serde_json::json!({
+                "deviceId": id,
+                "deviceName": "Device",
+                "x25519Public": "11".repeat(32),
+                "ed25519Public": "22".repeat(32),
+                "wrappedUmk": "ab".repeat(16),
+                "identityX25519Public": "33".repeat(32),
+                "identityEd25519Public": "44".repeat(32),
+            })
+            .to_string(),
+        )
+    };
+    let member = |id: &str, refresher: bool| {
+        Some(
+            serde_json::json!({
+                "memberId": id,
+                "x25519Public": "55".repeat(32),
+                "ed25519Public": "66".repeat(32),
+                "isRefresher": refresher,
+            })
+            .to_string(),
+        )
+    };
+    let status = |transcript: String| served_json(&transcript).0;
+    let member_ids = |transcript: String| {
+        let (status, body) = served_json(&transcript);
+        let ids: Vec<String> = body["members"]
+            .as_array()
+            .map(|members| {
+                members
+                    .iter()
+                    .map(|member| {
+                        format!(
+                            "{}{}",
+                            member["memberId"].as_str().unwrap_or("?"),
+                            if member["isRefresher"] == true {
+                                "*"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        format!("{status} {ids:?}")
+    };
+    let object_ids = |transcript: String| {
+        let (status, body) = served_json(&transcript);
+        let ids: Vec<String> = body["objects"]
+            .as_array()
+            .map(|objects| {
+                objects
+                    .iter()
+                    .map(|object| {
+                        format!(
+                            "{}@{}",
+                            object["objectId"].as_str().unwrap_or("?"),
+                            object["version"]
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        format!("{status} {ids:?}")
+    };
+    let device_ids = |transcript: String| {
+        let (status, body) = served_json(&transcript);
+        let ids: Vec<String> = body["devices"]
+            .as_array()
+            .map(|devices| {
+                devices
+                    .iter()
+                    .map(|device| device["deviceId"].as_str().unwrap_or("?").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        format!("{status} {ids:?}")
+    };
+    let read = |transcript: String| {
+        let (status, body) = served_json(&transcript);
+        format!(
+            "{status} {}@{}",
+            body["ciphertext"].as_str().unwrap_or("-"),
+            body["version"]
+        )
+    };
+
+    let mut observed = Vec::new();
+    // The personal vault.
+    observed.push(format!(
+        "x personal put: {}",
+        status(served_call(&app, "PUT", object("cred"), &x_personal, put("aa", 1, "")).await)
+    ));
+    observed.push(format!(
+        "x personal replace: {}",
+        status(
+            served_call(
+                &app,
+                "PUT",
+                object("cred"),
+                &x_personal,
+                put("ab", 2, r#","baseVersion":1"#)
+            )
+            .await
+        )
+    ));
+    observed.push(format!(
+        "x personal stale: {}",
+        status(served_call(&app, "PUT", object("cred"), &x_personal, put("ac", 2, "")).await)
+    ));
+    observed.push(format!(
+        "x personal get: {}",
+        read(served_call(&app, "GET", object("cred"), &x_personal, None).await)
+    ));
+    observed.push(format!(
+        "y personal get x's: {}",
+        status(served_call(&app, "GET", object("cred"), &y_personal, None).await)
+    ));
+    observed.push(format!(
+        "y personal list: {}",
+        object_ids(served_call(&app, "GET", objects(), &y_personal, None).await)
+    ));
+    observed.push(format!(
+        "x personal enroll: {}",
+        status(served_call(&app, "POST", devices(), &x_personal, device("laptop")).await)
+    ));
+    observed.push(format!(
+        "x personal devices: {}",
+        device_ids(served_call(&app, "GET", devices(), &x_personal, None).await)
+    ));
+    observed.push(format!(
+        "y personal devices: {}",
+        device_ids(served_call(&app, "GET", devices(), &y_personal, None).await)
+    ));
+    observed.push(format!(
+        "x personal publish: {}",
+        status(served_call(&app, "POST", members("eng"), &x_personal, member("x", true)).await)
+    ));
+    observed.push(format!(
+        "y personal directory: {}",
+        member_ids(served_call(&app, "GET", members("eng"), &y_personal, None).await)
+    ));
+    // The organization vault.
+    observed.push(format!(
+        "x org A put: {}",
+        status(served_call(&app, "PUT", object("cred"), &x_a, put("ba", 1, "")).await)
+    ));
+    observed.push(format!(
+        "x org A get: {}",
+        read(served_call(&app, "GET", object("cred"), &x_a, None).await)
+    ));
+    observed.push(format!(
+        "y org A get x's: {}",
+        status(served_call(&app, "GET", object("cred"), &y_a, None).await)
+    ));
+    observed.push(format!(
+        "y org A put own: {}",
+        status(served_call(&app, "PUT", object("cred"), &y_a, put("ca", 1, "")).await)
+    ));
+    observed.push(format!(
+        "z org B get: {}",
+        status(served_call(&app, "GET", object("cred"), &z_b, None).await)
+    ));
+    observed.push(format!(
+        "x org A list: {}",
+        object_ids(served_call(&app, "GET", objects(), &x_a, None).await)
+    ));
+    observed.push(format!(
+        "x org A enroll: {}",
+        status(served_call(&app, "POST", devices(), &x_a, device("laptop")).await)
+    ));
+    observed.push(format!(
+        "y org A devices: {}",
+        device_ids(served_call(&app, "GET", devices(), &y_a, None).await)
+    ));
+    observed.push(format!(
+        "x org A publishes x: {}",
+        status(served_call(&app, "POST", members("eng"), &x_a, member("x", true)).await)
+    ));
+    observed.push(format!(
+        "x org A publishes y: {}",
+        status(served_call(&app, "POST", members("eng"), &x_a, member("y", false)).await)
+    ));
+    observed.push(format!(
+        "y org A directory: {}",
+        member_ids(served_call(&app, "GET", members("eng"), &y_a, None).await)
+    ));
+    observed.push(format!(
+        "z org B directory: {}",
+        member_ids(served_call(&app, "GET", members("eng"), &z_b, None).await)
+    ));
+    observed.push(format!(
+        "y shared put as y: {}",
+        status(
+            served_call(
+                &app,
+                "PUT",
+                object("shared"),
+                &y_a,
+                put("da", 1, r#","team":"eng","signerId":"y""#)
+            )
+            .await
+        )
+    ));
+    observed.push(format!(
+        "x shared put as x: {}",
+        status(
+            served_call(
+                &app,
+                "PUT",
+                object("shared"),
+                &x_a,
+                put("db", 1, r#","team":"eng","signerId":"x""#)
+            )
+            .await
+        )
+    ));
+    // Membership.
+    observed.push(format!(
+        "w (no member) org A put: {}",
+        status(served_call(&app, "PUT", object("cred"), &w_a, put("ea", 1, "")).await)
+    ));
+    observed.push(format!(
+        "x (no member) org B list: {}",
+        status(served_call(&app, "GET", objects(), &x_b, None).await)
+    ));
+    observed.push(format!(
+        "y org A events: {}",
+        served_status(&app, "/api/v1/vault/events", &y_a).await
+    ));
+    sqlx::query(
+        "UPDATE org_members SET status = 'removed' \
+         WHERE org_id = $1::uuid AND user_id = $2",
+    )
+    .bind(&org_a)
+    .bind(&y)
+    .execute(&seed)
+    .await
+    .expect("remove y from org A");
+    observed.push(format!(
+        "removed y org A list: {}",
+        status(served_call(&app, "GET", objects(), &y_a, None).await)
+    ));
+    observed.push(format!(
+        "removed y org A directory: {}",
+        status(served_call(&app, "GET", members("eng"), &y_a, None).await)
+    ));
+    observed.push(format!(
+        "removed y org A events: {}",
+        served_status(&app, "/api/v1/vault/events", &y_a).await
+    ));
+    observed.push(format!(
+        "removed y personal list: {}",
+        object_ids(served_call(&app, "GET", objects(), &y_personal, None).await)
+    ));
+
+    // Where the rows landed, as the migration identity.
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT 'personal-object:' || (user_id = $1)::text || ':' || object_id || '@' || version \
+           FROM user_vault_objects \
+         UNION ALL SELECT 'personal-device:' || (user_id = $1)::text || ':' || device_id \
+           FROM user_vault_devices \
+         UNION ALL SELECT 'personal-member:' || (user_id = $1)::text || ':' || member_id \
+           FROM user_vault_team_members \
+         UNION ALL SELECT 'org-object:' || (org_id = $2)::text || ':' || (user_id = $1)::text \
+             || ':' || object_id || '@' || version FROM vault_objects \
+         UNION ALL SELECT 'org-device:' || (org_id = $2)::text || ':' || (user_id = $1)::text \
+             || ':' || device_id FROM vault_devices \
+         UNION ALL SELECT 'org-member:' || (org_id = $2)::text || ':' || (user_id = $1)::text \
+             || ':' || member_id FROM vault_team_members \
+         ORDER BY 1",
+    )
+    .bind(&x)
+    .bind(&org_a)
+    .fetch_all(&seed)
+    .await
+    .expect("inspect stored vault rows");
+    let mut stored = stored;
+    stored.sort();
+    observed.push(format!("stored={stored:?}"));
+    let audited: Vec<String> = sqlx::query_scalar(
+        "SELECT CASE WHEN org_id::text = $1 THEN 'org-a' \
+                     WHEN org_id::text = '00000000-0000-0000-0000-000000000000' THEN 'system' \
+                     ELSE org_id::text END || ':' || path \
+         FROM audit_events WHERE path LIKE 'vault_%' ORDER BY 1",
+    )
+    .bind(&org_a)
+    .fetch_all(&seed)
+    .await
+    .expect("inspect vault audit rows");
+    let mut audited = audited;
+    audited.sort();
+    observed.push(format!("audited={audited:?}"));
+    // The serving pool with no context sees no vault row at all.
+    let mut unsigned = Vec::new();
+    for table in [
+        "user_vault_devices",
+        "user_vault_objects",
+        "user_vault_team_members",
+        "vault_devices",
+        "vault_objects",
+        "vault_team_members",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&cell.state.pool)
+            .await
+            .unwrap_or_else(|error| panic!("unsigned count of {table}: {error}"));
+        unsigned.push(format!("{table}={count}"));
+    }
+    observed.push(format!("unsigned={unsigned:?}"));
+    log.record(format!("observed={observed:#?}"));
+
+    drop(seed);
+    cell.shutdown().await.expect("hosted cell structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "x personal put: 200".to_string(),
+            "x personal replace: 200".to_string(),
+            "x personal stale: 409".to_string(),
+            "x personal get: 200 ab@2".to_string(),
+            "y personal get x's: 404".to_string(),
+            "y personal list: 200 []".to_string(),
+            "x personal enroll: 200".to_string(),
+            "x personal devices: 200 [\"laptop\"]".to_string(),
+            "y personal devices: 200 []".to_string(),
+            "x personal publish: 200".to_string(),
+            "y personal directory: 200 []".to_string(),
+            "x org A put: 200".to_string(),
+            "x org A get: 200 ba@1".to_string(),
+            "y org A get x's: 404".to_string(),
+            "y org A put own: 200".to_string(),
+            "z org B get: 404".to_string(),
+            "x org A list: 200 [\"cred@1\"]".to_string(),
+            "x org A enroll: 200".to_string(),
+            "y org A devices: 200 []".to_string(),
+            "x org A publishes x: 200".to_string(),
+            "x org A publishes y: 200".to_string(),
+            "y org A directory: 200 [\"x*\", \"y\"]".to_string(),
+            "z org B directory: 200 []".to_string(),
+            "y shared put as y: 403".to_string(),
+            "x shared put as x: 200".to_string(),
+            "w (no member) org A put: 403".to_string(),
+            "x (no member) org B list: 403".to_string(),
+            "y org A events: 200".to_string(),
+            "removed y org A list: 403".to_string(),
+            "removed y org A directory: 403".to_string(),
+            "removed y org A events: 403".to_string(),
+            "removed y personal list: 200 []".to_string(),
+            "stored=[\"org-device:true:true:laptop\", \"org-member:true:true:x\", \
+             \"org-member:true:true:y\", \"org-object:true:false:cred@1\", \
+             \"org-object:true:true:cred@1\", \"org-object:true:true:shared@1\", \
+             \"personal-device:true:laptop\", \"personal-member:true:x\", \
+             \"personal-object:true:cred@2\"]"
+                .to_string(),
+            "audited=[\"org-a:vault_device:laptop\", \"org-a:vault_object:cred\", \
+             \"org-a:vault_object:cred\", \"org-a:vault_object:shared\", \
+             \"system:vault_device:laptop\", \"system:vault_object:cred\", \
+             \"system:vault_object:cred\"]"
+                .to_string(),
+            "unsigned=[\"user_vault_devices=0\", \"user_vault_objects=0\", \
+             \"user_vault_team_members=0\", \"vault_devices=0\", \"vault_objects=0\", \
+             \"vault_team_members=0\"]"
+                .to_string(),
+        ],
+        "the vault must work end to end for personal and organization vaults and isolate \
+         every other user and organization at the database"
+    );
+}
+
+/// Wait until a statement of the request login that touches `relation` is
+/// blocked on a lock (`pg_stat_activity.wait_event_type = 'Lock'`), so a test
+/// can release the competing transaction at a known point of the handler.
+/// Returns whether the wait was observed within ten seconds.
+async fn wait_for_request_lock_wait(admin: &AnyPool, request_login: &str, relation: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity \
+             WHERE usename = $1 AND wait_event_type = 'Lock' AND query LIKE $2",
+        )
+        .bind(request_login)
+        .bind(format!("%{relation}%"))
+        .fetch_one(admin)
+        .await
+        .expect("inspect lock waits");
+        if waiting > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Batch 9 (Hosted-Tenant-Isolation M2), part (l): a vault object write is a
+/// compare-and-set, through the served `platform_router` on the production
+/// catalog.
+///
+/// Each race is made deterministic by a competing transaction that the test
+/// holds open on the same row, so the handler reads the pre-race state and
+/// then blocks on the row (or the unique key) until the test commits:
+///
+/// * a **replacement** that read version 1 while another writer moved the
+///   object to version 2 is a `409`, and the other writer's ciphertext is kept.
+///   Before Batch 9 the replacement's `UPDATE` named no version, so it
+///   overwrote the concurrent write and answered `200` (a lost update);
+/// * a **first write** that raced another first write of the same object is a
+///   `409` rather than the raw unique violation's `500`.
+///
+/// The replacement runs in the personal vault and the first write in an
+/// organization vault, so both relation families are covered. A client that
+/// gets the `409` re-reads and re-resolves (`ah-vault-sync-client`'s
+/// `resolve_conflict`), so the conflict is the retry signal, never data loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_server_vault_object_writes_are_compare_and_set_under_concurrency() {
+    let mut log = TestLog::new("vault-object-compare-and-set");
+    let admin_url = postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("hostedvaultcas_{}", uniq());
+    let url = create_test_database(&admin_url, &dbname).await;
+    let admin = admin_pool(&url).await;
+    let names = shared_public_names();
+    // Guard the cluster-global footprint from here on: an abort after this
+    // point must still release it (see `HostedFixture`).
+    let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
+
+    let (app, cell) = boot_unified_app(&url, &names).await;
+    let seed = schema_pool(&url, &names).await;
+    let suffix = uniq();
+    let x = create_user(&seed, &format!("vault-cas-x-{suffix}@hb.test")).await;
+    let org_a = create_org(&seed, &format!("hb-vault-cas-a-{suffix}"), &x).await;
+    let x_personal = bearer_for(&x, "x@hb.test");
+    let x_a = bearer_for_org(&x, "x@hb.test", &org_a);
+    let object = |id: &str| format!("/api/v1/vault/objects/{id}");
+    let put = |ciphertext: &str, version: i64, base: i64| {
+        Some(format!(
+            r#"{{"ciphertext":"{ciphertext}","version":{version},"baseVersion":{base}}}"#
+        ))
+    };
+    let read = |transcript: String| {
+        let (status, body) = served_json(&transcript);
+        format!(
+            "{status} {}@{}",
+            body["ciphertext"].as_str().unwrap_or("-"),
+            body["version"]
+        )
+    };
+
+    let mut observed = Vec::new();
+    observed.push(format!(
+        "personal put v1: {}",
+        served_json(&served_call(&app, "PUT", object("cred"), &x_personal, put("v1", 1, 0)).await)
+            .0
+    ));
+
+    // The replacement race: another writer holds version 2 uncommitted.
+    let mut racer = admin.begin().await.expect("begin the competing replacement");
+    sqlx::query(
+        "UPDATE user_vault_objects SET version = 2, ciphertext = 'racer', updated_at = 'r' \
+         WHERE user_id = $1 AND object_id = 'cred'",
+    )
+    .bind(&x)
+    .execute(&mut *racer)
+    .await
+    .expect("stage the competing replacement");
+    let replace = tokio::spawn({
+        let app = app.clone();
+        let bearer = x_personal.clone();
+        let body = put("mine", 2, 1);
+        let uri = object("cred");
+        async move { served_call(&app, "PUT", uri, &bearer, body).await }
+    });
+    let replace_blocked =
+        wait_for_request_lock_wait(&admin, &names.request, "user_vault_objects").await;
+    racer.commit().await.expect("commit the competing replacement");
+    let replaced = replace.await.expect("join the racing replacement");
+    observed.push(format!("replacement blocked on the row: {replace_blocked}"));
+    observed.push(format!("racing replacement: {}", served_json(&replaced).0));
+    observed.push(format!(
+        "personal get: {}",
+        read(served_call(&app, "GET", object("cred"), &x_personal, None).await)
+    ));
+
+    // The first-write race: another writer holds the same object's first
+    // version uncommitted in the organization vault.
+    let mut racer = admin.begin().await.expect("begin the competing first write");
+    sqlx::query(
+        "INSERT INTO vault_objects \
+           (id, org_id, user_id, object_id, version, ciphertext, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'fresh', 1, 'racer', 'r', 'r')",
+    )
+    .bind(format!("racer-{suffix}"))
+    .bind(&org_a)
+    .bind(&x)
+    .execute(&mut *racer)
+    .await
+    .expect("stage the competing first write");
+    let insert = tokio::spawn({
+        let app = app.clone();
+        let bearer = x_a.clone();
+        let body = put("mine", 1, 0);
+        let uri = object("fresh");
+        async move { served_call(&app, "PUT", uri, &bearer, body).await }
+    });
+    let insert_blocked = wait_for_request_lock_wait(&admin, &names.request, "vault_objects").await;
+    racer.commit().await.expect("commit the competing first write");
+    let inserted = insert.await.expect("join the racing first write");
+    observed.push(format!("first write blocked on the key: {insert_blocked}"));
+    observed.push(format!("racing first write: {}", served_json(&inserted).0));
+    observed.push(format!(
+        "org get: {}",
+        read(served_call(&app, "GET", object("fresh"), &x_a, None).await)
+    ));
+    log.record(format!(
+        "observed={observed:#?} replaced={replaced} inserted={inserted}"
+    ));
+
+    drop(seed);
+    cell.shutdown().await.expect("hosted cell structured shutdown");
+    teardown(&admin, &names).await;
+    admin.close().await;
+    fixture.release().await;
+
+    assert_eq!(
+        observed,
+        vec![
+            "personal put v1: 200".to_string(),
+            "replacement blocked on the row: true".to_string(),
+            "racing replacement: 409".to_string(),
+            "personal get: 200 racer@2".to_string(),
+            "first write blocked on the key: true".to_string(),
+            "racing first write: 409".to_string(),
+            "org get: 200 racer@1".to_string(),
+        ],
+        "a racing vault write must be a 409 that keeps the concurrent write, never a lost \
+         update or a server error"
+    );
 }

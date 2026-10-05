@@ -19,7 +19,11 @@
 //! role or cached claim. This store is the live membership read it uses, over
 //! the `vault_team_members` directory (the platform's team-membership metadata
 //! authority): a user is an authorized member of a crypto team iff a current row
-//! exists for `(org_id, team_id, member_id = user_id)`.
+//! exists for `(org_id, team_id, member_id = user_id)`. Since the vault storage
+//! split (`20261004000001_vault_storage_split`) that relation holds
+//! organization directories only, with a non-null `org_id` in its key
+//! `(org_id, user_id, team_id, member_id)`; personal directory entries live in
+//! `user_vault_team_members` and never authorize an organization's action.
 //!
 //! It is deliberately a tiny, dependency-free read so the routing layer (and any
 //! REST handler) can re-check membership without pulling in the larger vault
@@ -112,7 +116,7 @@ impl<'a> TeamMembershipStore<'a> {
             .bind(&now)
             .execute(self.pool)
             .await?;
-        let id = format!("{user_id}:{team_id}:{member_id}");
+        let id = format!("{user_id}:{org_id}:{team_id}:{member_id}");
         let members_sql = portable(
             self.pool,
             r#"
@@ -120,8 +124,8 @@ impl<'a> TeamMembershipStore<'a> {
                 (id, user_id, org_id, team_id, member_id, x25519_public,
                  ed25519_public, is_refresher, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, '', '', 0, ?, ?)
-            ON CONFLICT(user_id, team_id, member_id) DO UPDATE SET
-                org_id = excluded.org_id, updated_at = excluded.updated_at
+            ON CONFLICT(org_id, user_id, team_id, member_id) DO UPDATE SET
+                updated_at = excluded.updated_at
             "#,
         )
         .await?;

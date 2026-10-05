@@ -744,6 +744,56 @@ async fn converge_forced_tenant_isolation(
     security_schema: &str,
     maintenance: &str,
 ) -> Result<(), sqlx::Error> {
+    let predicate = format!("{tenant_column}::text = {security_schema}.current_org_id()");
+    converge_forced_floor(
+        connection,
+        table,
+        "ah_tenant_isolation",
+        &predicate,
+        maintenance,
+    )
+    .await
+}
+
+/// Converge one product-owned **user-scoped** relation to the forced user
+/// floor: the same complete ACL revoke, ENABLE+FORCE row-level security and
+/// policy reset as [`converge_forced_tenant_isolation`], with the PUBLIC
+/// isolation policy [`ah_local_db::HOSTED_VAULT_USER_POLICY`] keyed on
+/// `user_id = current_user_id()` (the platform's `ScopeKind::User` policy name
+/// and predicate) instead of the organization, and the same gated,
+/// SELECT-only `ah_maintenance_read` policy. A transaction that is not signed
+/// for a user has a NULL `current_user_id()` and matches no row; a transaction
+/// signed for an organization alone sees no user-scoped row either.
+///
+/// `table` must already be a quoted, schema-qualified identifier.
+async fn converge_forced_user_isolation(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    security_schema: &str,
+    maintenance: &str,
+) -> Result<(), sqlx::Error> {
+    let predicate = ah_local_db::hosted_vault_owner_predicate(security_schema);
+    converge_forced_floor(
+        connection,
+        table,
+        ah_local_db::HOSTED_VAULT_USER_POLICY,
+        &predicate,
+        maintenance,
+    )
+    .await
+}
+
+/// The forced floor both scopes share: revoke the complete direct ACL, ENABLE
+/// and FORCE row-level security, drop every policy, then create exactly the
+/// PUBLIC all-command `isolation_policy` (`USING` and `WITH CHECK` both
+/// `predicate`) and the gated, SELECT-only `ah_maintenance_read` policy.
+async fn converge_forced_floor(
+    connection: &mut sqlx::PgConnection,
+    table: &str,
+    isolation_policy: &str,
+    predicate: &str,
+    maintenance: &str,
+) -> Result<(), sqlx::Error> {
     revoke_complete_relation_acl(connection, table).await?;
     sqlx::query(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
         .execute(&mut *connection)
@@ -753,9 +803,8 @@ async fn converge_forced_tenant_isolation(
         .await?;
     drop_every_policy(connection, table).await?;
     sqlx::query(&format!(
-        "CREATE POLICY ah_tenant_isolation ON {table} \
-         USING ({tenant_column}::text = {security_schema}.current_org_id()) \
-         WITH CHECK ({tenant_column}::text = {security_schema}.current_org_id())"
+        "CREATE POLICY {isolation_policy} ON {table} \
+         USING ({predicate}) WITH CHECK ({predicate})"
     ))
     .execute(&mut *connection)
     .await?;
@@ -765,6 +814,89 @@ async fn converge_forced_tenant_isolation(
     ))
     .execute(&mut *connection)
     .await?;
+    Ok(())
+}
+
+/// Converge the vault-sync relations ([`ah_local_db::HOSTED_VAULT_RELATIONS`],
+/// Platform-Login-and-Credential-Sync.md "Hosted vault storage").
+///
+/// The product genesis creates them and the platform's `ah-vault-sync` is
+/// their only hosted accessor, which signs every statement: the personal
+/// relations for the request's user, the organization relations for the
+/// organization and the user. So product convergence owns their posture, like
+/// every other product relation the platform router reaches (`workspaces`):
+///
+/// * a personal relation takes the forced user floor
+///   ([`converge_forced_user_isolation`]);
+/// * an organization relation takes the forced tenant floor on `org_id`, plus
+///   RESTRICTIVE owner policies scoped to the request role
+///   (`user_id = current_user_id()`): a request can touch only its own user's
+///   devices and objects inside its organization, and write only its own
+///   directory entries, while the directory stays readable organization-wide;
+/// * the request role gets exactly the relation's table privileges and its
+///   column-level UPDATE; DELETE, TRUNCATE, REFERENCES and TRIGGER are never
+///   granted, because nothing hosted deletes a vault row;
+/// * maintenance keeps its gated SELECT, and no worker principal holds
+///   anything: no background path reads or writes the vault.
+///
+/// The ids are text, so there is no sequence. `schema`, `security_schema`,
+/// `request` and `maintenance` must already be quoted identifiers.
+async fn converge_vault_relations(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    security_schema: &str,
+    request: &str,
+    maintenance: &str,
+) -> Result<(), sqlx::Error> {
+    let owner_predicate = ah_local_db::hosted_vault_owner_predicate(security_schema);
+    for relation in ah_local_db::HOSTED_VAULT_RELATIONS {
+        let table = format!("{schema}.\"{}\"", relation.table);
+        match relation.scope {
+            ah_local_db::HostedVaultScope::User => {
+                converge_forced_user_isolation(connection, &table, security_schema, maintenance)
+                    .await?;
+            }
+            ah_local_db::HostedVaultScope::Org => {
+                converge_forced_tenant_isolation(
+                    connection,
+                    &table,
+                    "org_id",
+                    security_schema,
+                    maintenance,
+                )
+                .await?;
+            }
+        }
+        for (policy, command) in relation.owner_policies {
+            let using = if command.has_using() {
+                format!("USING ({owner_predicate}) ")
+            } else {
+                String::new()
+            };
+            sqlx::query(&format!(
+                "CREATE POLICY {policy} ON {table} AS RESTRICTIVE FOR {command} TO {request} \
+                 {using}WITH CHECK ({owner_predicate})",
+                command = command.sql(),
+            ))
+            .execute(&mut *connection)
+            .await?;
+        }
+        sqlx::raw_sql(&format!(
+            "GRANT {privileges} ON TABLE {table} TO {request}; \
+             GRANT SELECT ON TABLE {table} TO {maintenance}",
+            privileges = relation.request_privileges,
+        ))
+        .execute(&mut *connection)
+        .await?;
+        if !relation.request_update_columns.is_empty() {
+            sqlx::query(&format!(
+                "GRANT UPDATE ({columns}) ON TABLE {table} TO {request}",
+                columns = relation.request_update_columns.join(", "),
+            ))
+            .execute(&mut *connection)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -1731,6 +1863,20 @@ async fn converge_session_delivery_policy(
                 .await?;
                 converge_owned_sequence_acl(transaction.as_mut(), &workspaces_table, "id", None)
                     .await?;
+
+                // The vault-sync relations, split by owner kind: the personal
+                // relations under the forced user floor, the organization
+                // relations under the forced tenant floor with owner policies,
+                // each with exactly the request authority the signed
+                // `ah-vault-sync` statements need.
+                converge_vault_relations(
+                    transaction.as_mut(),
+                    &schema,
+                    &security_schema,
+                    &request,
+                    &maintenance,
+                )
+                .await?;
 
                 // `executor_features` is the executor capability inventory,
                 // keyed by the org of each executor's issued SVID. Request

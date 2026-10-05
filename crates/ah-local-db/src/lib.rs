@@ -54,6 +54,7 @@ pub mod starting_point_selection;
 pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
+pub mod vault_storage;
 pub mod vm_lifecycle;
 
 /// Result type for database operations.
@@ -394,6 +395,15 @@ pub use event_spool::{
 /// actions, over the `vault_team_members` KEY DIRECTORY (free-form `team_id`).
 /// This is NOT the real team-ownership membership — see [`team_members`].
 pub use team_membership::{MembershipError, MembershipResult, TeamMembershipStore};
+
+/// Hosted posture of the vault-sync relations, split by owner kind into the
+/// personal `user_vault_*` and the organization `vault_*` relations
+/// (Platform-Login-and-Credential-Sync "Hosted vault storage"): shared by the
+/// `ah-migrate` convergence and the real-hosted `ah-rest-server` boot check.
+pub use vault_storage::{
+    HOSTED_VAULT_RELATIONS, HOSTED_VAULT_USER_POLICY, HostedVaultOwnerCommand, HostedVaultRelation,
+    HostedVaultScope, hosted_vault_owner_predicate,
+};
 
 /// First-class TEAM membership store + team roles (Org-Team OT3): the real
 /// team-ownership relation over `team_members`, distinct from the crypto

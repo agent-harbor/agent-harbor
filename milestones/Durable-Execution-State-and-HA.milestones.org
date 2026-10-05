@@ -988,9 +988,9 @@
        =every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap= in CI.
        *Gate not yet met* (2026-09-30): the catalog-wide boot refusal is pending
        (Platform-Commercial M14 =hosted_boot_refuses_unregistered_tenant_column_table=,
-       Batch 14), and =vault_*= is still an open gap
-       (Hosted-Tenant-Isolation.milestones.org M2; =org_deletion_jobs= closed
-       with Batch 13, M4).
+       Batch 14). The known-gap list is empty: =vault_*= closed with Batch 9
+       (Hosted-Tenant-Isolation.milestones.org M2), =org_deletion_jobs= with
+       Batch 13 (M4).
     8. Single Stripe-consumer invariant + out-of-order projection →
        =billing_only_ah_billing_consumes_stripe_webhooks=,
        =billing_out_of_order_event_does_not_regress_snapshot= (Platform-Commercial M15).

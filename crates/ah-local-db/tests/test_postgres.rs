@@ -1331,6 +1331,357 @@ async fn executor_gateways_org_lease_migration_keeps_live_leases_on_real_postgre
     );
 }
 
+/// Hosted-Tenant-Isolation Batch 9: the PostgreSQL migration
+/// `20261004000001_vault_storage_split` on a database that holds both kinds of
+/// vault rows, applied by a non-superuser login that owns the relations.
+///
+/// Every personal (NULL-org) device, object and directory entry moves to the
+/// `user_vault_*` relations with its id and content; every organization row
+/// stays, by id and content; the organization relations' `org_id` becomes NOT
+/// NULL and leads their keys, so a NULL-org write is refused and one user's
+/// directory entry is admitted in two organizations.
+///
+/// The down migration then runs on the converged posture (all six relations
+/// ENABLE + FORCE with a policy the owner matches nowhere): it refuses, and
+/// changes nothing, while one entry sits in two organizations; once that is
+/// gone it restores every row with personal rows NULL-org again, drops the
+/// `user_vault_*` relations and leaves the three relations without any policy
+/// or row-level security, the pre-split posture an older binary serves.
+#[tokio::test]
+async fn vault_storage_split_migration_moves_personal_rows_on_real_postgres() {
+    const SPLIT: i64 = 20261004000001;
+    let Some(admin_url) = get_postgres_url() else {
+        panic!("DATABASE_URL must name a real PostgreSQL; refusing a vacuous pass");
+    };
+    sqlx::any::install_default_drivers();
+    let suffix = uniq().replace('-', "_");
+    let role = format!("ahvaultsplit_{suffix}");
+    let database = format!("ahvaultsplit_{suffix}");
+    let admin = sqlx::any::AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect as the cluster administrator");
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD 'split_pw' NOSUPERUSER NOBYPASSRLS"
+    ))
+    .execute(&admin)
+    .await
+    .expect("create the migration owner");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER {role}"))
+        .execute(&admin)
+        .await
+        .expect("create the split database");
+    let (scheme, rest) = admin_url.split_once("://").expect("url scheme");
+    let host_and_path = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    let host = host_and_path.split('/').next().expect("url host");
+    let owner_url = format!("{scheme}://{role}:split_pw@{host}/{database}");
+    let superuser_url = {
+        let without_query = admin_url.split('?').next().unwrap_or(&admin_url);
+        let (base, _) = without_query.rsplit_once('/').expect("url database");
+        format!("{base}/{database}")
+    };
+    let owner = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&owner_url)
+        .await
+        .expect("connect as the migration owner");
+    let inspect = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&superuser_url)
+        .await
+        .expect("connect to the split database as the administrator");
+
+    let mut split = None;
+    for migration in ah_local_db::migrations::POSTGRES_MIGRATOR.iter() {
+        if migration.migration_type.is_down_migration() {
+            continue;
+        }
+        if migration.version >= SPLIT {
+            split.get_or_insert(migration);
+            continue;
+        }
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&owner)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "apply {} {}: {error}",
+                    migration.version, migration.description
+                )
+            });
+    }
+    let split = split.expect("the vault storage split is embedded");
+    assert_eq!(
+        split.version, SPLIT,
+        "this test pins the vault storage split"
+    );
+    let down = ah_local_db::migrations::POSTGRES_MIGRATOR
+        .iter()
+        .find(|m| m.version == SPLIT && m.migration_type.is_down_migration())
+        .expect("the split's down migration is embedded");
+
+    sqlx::raw_sql(
+        "INSERT INTO users (id, email) VALUES ('ux', 'x@t'), ('uy', 'y@t'); \
+         INSERT INTO vault_devices (id, user_id, org_id, device_id, device_name, \
+             x25519_public, ed25519_public, wrapped_umk, inviter_signature, \
+             identity_x25519_public, identity_ed25519_public, created_at, updated_at) VALUES \
+           ('d1', 'ux', NULL, 'laptop', 'L', 'x1', 'e1', 'umk-x', 'sig', 'ix', 'ie', 't1', 'u1'), \
+           ('d2', 'ux', 'org-a', 'laptop', 'L', 'x2', 'e2', 'umk-xa', '', 'ix', 'ie', 't2', 'u2'), \
+           ('d3', 'uy', 'org-b', 'phone', 'P', 'x3', 'e3', 'umk-yb', '', 'iy', 'ie', 't3', 'u3'); \
+         INSERT INTO vault_objects (id, user_id, org_id, object_id, version, ciphertext, \
+             created_at, updated_at) VALUES \
+           ('o1', 'ux', NULL, 'cred', 3, 'c-x', 't1', 'u1'), \
+           ('o2', 'uy', NULL, 'cred', 1, 'c-y', 't2', 'u2'), \
+           ('o3', 'ux', 'org-a', 'cred', 7, 'c-xa', 't3', 'u3'); \
+         INSERT INTO vault_team_members (id, user_id, org_id, team_id, member_id, \
+             x25519_public, ed25519_public, is_refresher, created_at, updated_at) VALUES \
+           ('m1', 'ux', NULL, 'eng', 'x', 'kx', 'ex', 1, 't1', 'u1'), \
+           ('m2', 'ux', 'org-a', 'ops', 'x', 'kx', 'ex', 0, 't2', 'u2')",
+    )
+    .execute(&owner)
+    .await
+    .expect("seed pre-split vault rows");
+
+    let mut tx = owner.begin().await.expect("begin the split");
+    sqlx::raw_sql(split.sql.as_ref())
+        .execute(&mut *tx)
+        .await
+        .expect("apply the split as the restricted owner");
+    tx.commit().await.expect("commit the split");
+
+    let rows = |sql: &'static str| {
+        let inspect = inspect.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(sql)
+                .fetch_all(&inspect)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        }
+    };
+    let split_rows = (
+        rows(
+            "SELECT id || ':' || user_id || ':' || device_id || ':' || wrapped_umk || ':' \
+                || inviter_signature || ':' || created_at || ':' || updated_at \
+             FROM user_vault_devices ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || org_id || ':' || user_id || ':' || device_id || ':' \
+                || wrapped_umk FROM vault_devices ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || user_id || ':' || object_id || ':' || version || ':' \
+                || ciphertext FROM user_vault_objects ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || org_id || ':' || user_id || ':' || object_id || ':' \
+                || version || ':' || ciphertext FROM vault_objects ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || user_id || ':' || team_id || ':' || member_id || ':' \
+                || is_refresher FROM user_vault_team_members ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || org_id || ':' || team_id || ':' || member_id \
+             FROM vault_team_members ORDER BY id",
+        )
+        .await,
+    );
+    let keys = rows(
+        "SELECT conrelid::regclass::text || ' ' || pg_get_constraintdef(oid) \
+         FROM pg_constraint \
+         WHERE conrelid IN ('vault_devices'::regclass, 'vault_objects'::regclass, \
+             'vault_team_members'::regclass, 'user_vault_devices'::regclass, \
+             'user_vault_objects'::regclass, 'user_vault_team_members'::regclass) \
+           AND contype IN ('u', 'f') \
+         ORDER BY 1",
+    )
+    .await;
+    let org_not_null = rows(
+        "SELECT attrelid::regclass::text || ':' || attnotnull::text FROM pg_attribute \
+         WHERE attname = 'org_id' AND attrelid IN ('vault_devices'::regclass, \
+             'vault_objects'::regclass, 'vault_team_members'::regclass) ORDER BY 1",
+    )
+    .await;
+    let second_org = sqlx::raw_sql(
+        "INSERT INTO vault_team_members (id, user_id, org_id, team_id, member_id, \
+             x25519_public, ed25519_public, is_refresher, created_at, updated_at) \
+         VALUES ('m3', 'ux', 'org-b', 'ops', 'x', 'kx', 'ex', 0, 't', 't')",
+    )
+    .execute(&inspect)
+    .await
+    .map(|done| format!("admitted {}", done.rows_affected()))
+    .unwrap_or_else(|error| format!("refused: {error}"));
+    let null_org = sqlx::raw_sql(
+        "INSERT INTO vault_objects (id, user_id, org_id, object_id, version, ciphertext, \
+             created_at, updated_at) VALUES ('o9', 'ux', NULL, 'late', 1, 'c', 't', 't')",
+    )
+    .execute(&inspect)
+    .await
+    .map(|_| "admitted".to_string())
+    .unwrap_or_else(|error| {
+        if error.to_string().contains("null value") {
+            "refused: null org".to_string()
+        } else {
+            format!("refused: {error}")
+        }
+    });
+
+    // The converged posture, as far as the migrating owner is concerned: all
+    // six relations forced, each with a policy the owner never matches.
+    sqlx::raw_sql(
+        "DO $converged$ DECLARE relation_name text; BEGIN \
+           FOREACH relation_name IN ARRAY ARRAY['vault_devices', 'vault_objects', \
+             'vault_team_members', 'user_vault_devices', 'user_vault_objects', \
+             'user_vault_team_members'] LOOP \
+             EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', relation_name); \
+             EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', relation_name); \
+             EXECUTE format('CREATE POLICY converged_floor ON %I USING (false) \
+                             WITH CHECK (false)', relation_name); \
+           END LOOP; END $converged$",
+    )
+    .execute(&owner)
+    .await
+    .expect("force row security on the split relations");
+
+    let mut tx = owner.begin().await.expect("begin the refused revert");
+    let refused = match sqlx::raw_sql(down.sql.as_ref()).execute(&mut *tx).await {
+        Ok(_) => "reverted".to_string(),
+        Err(error) if error.to_string().contains("could not create unique index") => {
+            "refused: one entry in two organizations".to_string()
+        }
+        Err(error) => format!("refused: {error}"),
+    };
+    drop(tx);
+    sqlx::raw_sql(
+        "ALTER TABLE vault_team_members NO FORCE ROW LEVEL SECURITY; \
+         DELETE FROM vault_team_members WHERE id = 'm3'; \
+         ALTER TABLE vault_team_members FORCE ROW LEVEL SECURITY",
+    )
+    .execute(&owner)
+    .await
+    .expect("drop the second organization's entry");
+    let mut tx = owner.begin().await.expect("begin the revert");
+    sqlx::raw_sql(down.sql.as_ref())
+        .execute(&mut *tx)
+        .await
+        .expect("revert the split on the converged posture");
+    tx.commit().await.expect("commit the revert");
+    let reverted = (
+        rows(
+            "SELECT id || ':' || COALESCE(org_id, 'NULL') || ':' || wrapped_umk \
+             FROM vault_devices ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || COALESCE(org_id, 'NULL') || ':' || version || ':' || ciphertext \
+             FROM vault_objects ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT id || ':' || COALESCE(org_id, 'NULL') || ':' || is_refresher \
+             FROM vault_team_members ORDER BY id",
+        )
+        .await,
+        rows(
+            "SELECT relname || ':' || relrowsecurity::text || ':' || relforcerowsecurity::text \
+                || ':' || (SELECT COUNT(*) FROM pg_policy WHERE polrelid = c.oid)::text \
+             FROM pg_class c WHERE relname IN ('vault_devices', 'vault_objects', \
+               'vault_team_members', 'user_vault_devices', 'user_vault_objects', \
+               'user_vault_team_members') AND relkind = 'r' ORDER BY 1",
+        )
+        .await,
+    );
+
+    owner.close().await;
+    inspect.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .expect("drop the split database");
+    sqlx::raw_sql(&format!("DROP ROLE {role}"))
+        .execute(&admin)
+        .await
+        .expect("drop the migration owner");
+    admin.close().await;
+
+    assert_eq!(
+        split_rows,
+        (
+            vec!["d1:ux:laptop:umk-x:sig:t1:u1".to_string()],
+            vec![
+                "d2:org-a:ux:laptop:umk-xa".to_string(),
+                "d3:org-b:uy:phone:umk-yb".to_string(),
+            ],
+            vec![
+                "o1:ux:cred:3:c-x".to_string(),
+                "o2:uy:cred:1:c-y".to_string()
+            ],
+            vec!["o3:org-a:ux:cred:7:c-xa".to_string()],
+            vec!["m1:ux:eng:x:1".to_string()],
+            vec!["m2:org-a:ops:x".to_string()],
+        ),
+        "the split must move every personal row and keep every organization row"
+    );
+    assert_eq!(
+        (keys, org_not_null, second_org.as_str(), null_org.as_str()),
+        (
+            vec![
+                "user_vault_devices UNIQUE (user_id, device_id)".to_string(),
+                "user_vault_objects UNIQUE (user_id, object_id)".to_string(),
+                "user_vault_team_members FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE \
+                 CASCADE"
+                    .to_string(),
+                "user_vault_team_members UNIQUE (user_id, team_id, member_id)".to_string(),
+                "vault_devices UNIQUE (org_id, user_id, device_id)".to_string(),
+                "vault_objects UNIQUE (org_id, user_id, object_id)".to_string(),
+                "vault_team_members FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+                    .to_string(),
+                "vault_team_members UNIQUE (org_id, user_id, team_id, member_id)".to_string(),
+            ],
+            vec![
+                "vault_devices:true".to_string(),
+                "vault_objects:true".to_string(),
+                "vault_team_members:true".to_string(),
+            ],
+            "admitted 1",
+            "refused: null org",
+        ),
+        "the organization relations must be keyed by a NOT NULL org_id"
+    );
+    assert_eq!(
+        (refused.as_str(), reverted),
+        (
+            "refused: one entry in two organizations",
+            (
+                vec![
+                    "d1:NULL:umk-x".to_string(),
+                    "d2:org-a:umk-xa".to_string(),
+                    "d3:org-b:umk-yb".to_string(),
+                ],
+                vec![
+                    "o1:NULL:3:c-x".to_string(),
+                    "o2:NULL:1:c-y".to_string(),
+                    "o3:org-a:7:c-xa".to_string(),
+                ],
+                vec!["m1:NULL:1".to_string(), "m2:org-a:0".to_string()],
+                vec![
+                    "vault_devices:false:false:0".to_string(),
+                    "vault_objects:false:false:0".to_string(),
+                    "vault_team_members:false:false:0".to_string(),
+                ],
+            ),
+        ),
+        "the revert must refuse while the old key cannot hold the directory, then restore \
+         every row and the pre-split posture"
+    );
+}
+
 /// Process-unique suffix so repeated runs against the same Postgres database do
 /// not collide on primary keys (the container is reused across `cargo test`).
 fn uniq() -> String {

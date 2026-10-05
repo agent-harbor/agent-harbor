@@ -1310,7 +1310,12 @@ mod tests {
             if migration.migration_type.is_down_migration() {
                 continue;
             }
-            if migration.version >= 20261001000001 {
+            // Later migrations are not applied: the test pins the database
+            // state just before, and just after, the org-keyed lease.
+            if migration.version > 20261001000001 {
+                continue;
+            }
+            if migration.version == 20261001000001 {
                 before.push(migration);
                 continue;
             }
