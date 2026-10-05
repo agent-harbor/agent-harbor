@@ -1825,6 +1825,22 @@ Available at the top level (`[sudo]`) and embedded under `[sandbox.sudo]`. Setti
 | `sudo.use-daemon`       | boolean | Use the privileged daemon backend                                    | true    |
 | `sudo.keepalive-secs`   | u64     | Keepalive for the `sudo -n -v` backend                               | 60      |
 
+### `[ui_broker]` Section
+
+Per-session UI introspection and steering broker (`UIBrokerConfig`, [`specs/UI-Introspection-and-Steering-Broker.md`](UI-Introspection-and-Steering-Broker.md)).
+Controls whether sessions may query user presence coordinates and drive UI attention actions in connected editors and WebUI.
+
+| Key                              | Type    | Purpose                                                                           | Default                                                        |
+| -------------------------------- | ------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `ui_broker.mode`                 | string  | Operational policy mode: `disabled`, `read-only`, `dynamic`, `pre-granted`        | `dynamic`                                                      |
+| `ui_broker.allowed-roles`        | array   | Roles permitted to introspect presence and drive UI actions                       | `["manager", "supervisor", "coordinator"]`                     |
+| `ui_broker.allowed-actions`      | array   | Pre-approved steering actions that execute without dynamic approval prompts       | `["focus_task", "open_file", "highlight_range", "show_toast"]` |
+| `ui_broker.idle-threshold-secs`  | u64     | Duration in seconds without user interaction before reporting `presence = "idle"` | 180                                                            |
+| `ui_broker.mask-external-paths`  | boolean | Mask document paths outside current workspace/repo as `<external-file>` (privacy) | true                                                           |
+| `ui_broker.redact-window-titles` | boolean | Prevent exposing non-IDE / external browser window titles                         | true                                                           |
+| `ui_broker.allow-remote`         | boolean | Allow remote executor sessions to dispatch UI actions to local client stream      | true                                                           |
+| `ui_broker.prompt-timeout-secs`  | u64     | Timeout for human approval on the Approval Bus before failing closed              | 30                                                             |
+
 ### Example TOML (partial)
 
 ```toml
