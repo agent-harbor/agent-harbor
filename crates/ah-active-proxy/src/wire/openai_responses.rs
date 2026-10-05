@@ -170,7 +170,7 @@ impl ResponsesDecoder {
             }
             "response.content_part.done" => part_done(cx, data),
             // `response.completed`, `.incomplete`, `.failed` and `error`:
-            // the one list the bypass also reads (`is_terminal_event`).
+            // the one list the bypass also reads (`terminal_event_type`).
             _ if is_terminal_type(ty) => {
                 if ty == "error" {
                     let reason = str_field(data, "message")
@@ -524,9 +524,9 @@ fn part_done(cx: &mut FrameCx<'_>, data: &Value) {
 
 /// Event types after which the provider sends nothing more for the
 /// response: the three [`response_terminal`] events and `error`. The decoder
-/// dispatches on this list ([`ResponsesDecoder::decode_event`]) and the
-/// bypass reads it ([`is_terminal_event`]), so the two cannot disagree on
-/// which events end a response.
+/// dispatches on this list ([`ResponsesDecoder::decode_event`]) and every
+/// message it does not decode is judged by it ([`terminal_event_type`]), so
+/// the two cannot disagree on which events end a response.
 const TERMINAL_EVENT_TYPES: [&str; 4] = [
     "response.completed",
     "response.incomplete",
@@ -534,13 +534,21 @@ const TERMINAL_EVENT_TYPES: [&str; 4] = [
     "error",
 ];
 
-fn is_terminal_type(ty: &str) -> bool {
-    TERMINAL_EVENT_TYPES.contains(&ty)
+/// The entry of [`TERMINAL_EVENT_TYPES`] equal to `ty`.
+fn terminal_type(ty: &str) -> Option<&'static str> {
+    TERMINAL_EVENT_TYPES.into_iter().find(|terminal| *terminal == ty)
 }
 
-/// Whether a whole event payload is response-terminal, judged exactly as
-/// the decoder judges it but without building the document (for a message
-/// that already failed its stream, possibly over the frame limit).
+fn is_terminal_type(ty: &str) -> bool {
+    terminal_type(ty).is_some()
+}
+
+/// The terminal event type of a whole event payload, or `None` when it is
+/// not response-terminal, judged exactly as the decoder judges it but
+/// without building the document. It decides the end of a WebSocket
+/// response at a message the decoder does not decode: one that already
+/// failed its stream (possibly over the frame limit), and one the decoder
+/// refused as undecodable (over the depth or token limit).
 ///
 /// The decoder parses the payload as UTF-8 into a [`Value`] and reads
 /// `str_field(&value, "type")`: the payload must be one valid JSON
@@ -550,32 +558,33 @@ fn is_terminal_type(ty: &str) -> bool {
 /// `deserialize_any` path [`Value`] takes, so the same syntax, UTF-8,
 /// escape, number-range and nesting checks reject the same payloads (every
 /// string, key or value, is parsed and so UTF-8-validated; any other
-/// non-ASCII byte is a syntax error), but keeps nothing beyond one flag; a
-/// `serde_json` scratch buffer for escaped strings is the only allocation. The decoder's resource limits
-/// (`max_frame_bytes`, depth, tokens) are deliberately not applied: the
-/// message may be the oversized one that failed the stream.
-pub(crate) fn is_terminal_event(payload: &[u8]) -> bool {
-    serde_json::from_slice::<EventHead>(payload).is_ok_and(|head| head.terminal)
+/// non-ASCII byte is a syntax error), but keeps nothing beyond one entry of
+/// the list; a `serde_json` scratch buffer for escaped strings is the only
+/// allocation. The decoder's resource limits (`max_frame_bytes`, depth,
+/// tokens) are deliberately not applied: the message may be the one over a
+/// limit, which is why the decoder did not decode it.
+pub(crate) fn terminal_event_type(payload: &[u8]) -> Option<&'static str> {
+    serde_json::from_slice::<EventHead>(payload).ok().and_then(|head| head.terminal)
 }
 
-/// The decoder's view of an event's top level: whether its (last) `type`
-/// member is a terminal event type. Deserializes from an object only.
+/// The decoder's view of an event's top level: the terminal event type its
+/// (last) `type` member names, if any. Deserializes from an object only.
 struct EventHead {
-    terminal: bool,
+    terminal: Option<&'static str>,
 }
 
 /// One JSON value, walked and discarded. For a string it records whether it
-/// is the key `type` and whether it is a terminal event type; every other
-/// value records neither ([`Walked::OTHER`]).
+/// is the key `type` and which terminal event type it is; every other value
+/// records neither ([`Walked::OTHER`]).
 struct Walked {
     is_type_key: bool,
-    is_terminal_type: bool,
+    terminal_type: Option<&'static str>,
 }
 
 impl Walked {
     const OTHER: Self = Self {
         is_type_key: false,
-        is_terminal_type: false,
+        terminal_type: None,
     };
 }
 
@@ -593,11 +602,11 @@ impl<'de> serde::Deserialize<'de> for EventHead {
                 self,
                 mut map: A,
             ) -> Result<EventHead, A::Error> {
-                let mut terminal = false;
+                let mut terminal = None;
                 while let Some(key) = map.next_key::<Walked>()? {
                     let value = map.next_value::<Walked>()?;
                     if key.is_type_key {
-                        terminal = value.is_terminal_type;
+                        terminal = value.terminal_type;
                     }
                 }
                 Ok(EventHead { terminal })
@@ -640,7 +649,7 @@ impl<'de> serde::Deserialize<'de> for Walked {
             fn visit_str<E>(self, text: &str) -> Result<Walked, E> {
                 Ok(Walked {
                     is_type_key: text == "type",
-                    is_terminal_type: is_terminal_type(text),
+                    terminal_type: terminal_type(text),
                 })
             }
 

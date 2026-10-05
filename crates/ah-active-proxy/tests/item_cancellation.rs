@@ -368,7 +368,8 @@ fn assemble(body: &Body) -> (Vec<FrameRecord>, Vec<Arc<LogicalItem>>) {
             AssemblyEvent::ItemCompleted(item) => items.push(item.clone()),
             AssemblyEvent::ItemFailed(_)
             | AssemblyEvent::RepresentationConflict { .. }
-            | AssemblyEvent::StreamFailed(_) => panic!("{}: unexpected {event:?}", body.name),
+            | AssemblyEvent::StreamFailed(_)
+            | AssemblyEvent::UndecodedTerminal(_) => panic!("{}: unexpected {event:?}", body.name),
             AssemblyEvent::Lifecycle(_) | AssemblyEvent::Usage(_) => {}
         }
     }

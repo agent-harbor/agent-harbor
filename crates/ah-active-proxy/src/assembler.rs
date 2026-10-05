@@ -35,7 +35,8 @@ use serde_json::Value;
 
 use crate::event::{
     AbortCause, AssemblyEvent, CarriedRepresentation, FrameCarrier, FrameKind, FrameRecord,
-    ItemFailure, ItemFailureKind, MessageKind, StreamFailure, StreamFailureKind,
+    ItemFailure, ItemFailureKind, MessageKind, StreamFailure, StreamFailureKind, UndecodableCause,
+    UndecodedTerminal,
 };
 use crate::item::{
     ArgumentCarrier, ByteSpan, FrameId, ItemBody, ItemIdentity, ItemRef, JsonArguments,
@@ -46,7 +47,7 @@ use crate::item::{
 use crate::json_span;
 use crate::limits::{AssemblyLimits, JsonShapeMeter, LimitKind, LimitViolation, meter_document};
 use crate::sse::{FrameOverflow, Residual, SseEvent, SseFramer};
-use crate::wire::{Decoder, ends_websocket_response};
+use crate::wire::{Decoder, websocket_terminal_event};
 
 /// Which item kinds are eligible for buffering and assembly.
 ///
@@ -1006,9 +1007,9 @@ impl ItemAssembler {
 
     /// Whether the response ended: [`ItemAssembler::finish`] or
     /// [`ItemAssembler::abort`] was called, or, for a WebSocket response, its
-    /// terminal event or a close message arrived. Later input is passed
-    /// through as [`FrameKind::Bypass`]; on a WebSocket connection it belongs
-    /// to the next response.
+    /// terminal event (decoded or not) or a close message arrived. Later
+    /// input is passed through as [`FrameKind::Bypass`]; on a WebSocket
+    /// connection it belongs to the next response.
     pub fn is_finished(&self) -> bool {
         self.mode == Mode::Finished
     }
@@ -1060,6 +1061,17 @@ impl ItemAssembler {
     /// lossless pass-through. A response whose stream failed still ends at a
     /// close message or at a message the decoder would read as its terminal
     /// event, so the next response on the connection gets a fresh assembler.
+    ///
+    /// The same holds for a message the decoder refuses as undecodable (over
+    /// [`AssemblyLimits::max_json_depth`] or
+    /// [`AssemblyLimits::max_json_tokens`], or malformed): it is preserved
+    /// verbatim as a [`FrameKind::Undecodable`] frame, every open item fails
+    /// with it (typed, as [`ItemFailureKind::LimitExceeded`] for a limit), and
+    /// when that same terminal predicate reads it as the terminal event the
+    /// response ends with an [`AssemblyEvent::UndecodedTerminal`] recording
+    /// what the undecoded event's lifecycle, usage and identifiers would
+    /// have reported. So a WebSocket response always ends at a message the
+    /// predicate reads as terminal, whatever the decode outcome.
     /// Every message, an empty one included, is exactly one frame.
     pub fn push_message(
         &mut self,
@@ -1105,8 +1117,22 @@ impl ItemAssembler {
             data,
         };
         let frame_at = events.len();
-        self.process_block(block, carrier, now, &mut events);
+        let undecodable = self.process_block(block, carrier, now, &mut events);
+        // A message the decoder could not decode ends the response when the
+        // bypass's terminal predicate reads it as the terminal event (only a
+        // text or binary message is ever decoded, so only one can be
+        // undecodable).
+        let undecoded_end = undecodable.and_then(|(frame, cause)| {
+            let event_type = websocket_terminal_event(self.table.format, payload)?;
+            Some(UndecodedTerminal {
+                frame,
+                event_type: event_type.to_owned(),
+                response_id: self.response_id.clone(),
+                cause,
+            })
+        });
         let ended = kind == MessageKind::Close
+            || undecoded_end.is_some()
             || events[frame_at..].iter().any(|event| {
                 matches!(
                     event,
@@ -1119,6 +1145,9 @@ impl ItemAssembler {
                     })
                 )
             });
+        if let Some(end) = undecoded_end {
+            events.push(AssemblyEvent::UndecodedTerminal(end));
+        }
         if ended {
             let truncated = ItemFailureKind::Truncated {
                 detail: "WebSocket response ended before the item completed".to_owned(),
@@ -1145,7 +1174,7 @@ impl ItemAssembler {
             && match kind {
                 MessageKind::Close => true,
                 MessageKind::Text | MessageKind::Binary => {
-                    ends_websocket_response(self.table.format, payload)
+                    websocket_terminal_event(self.table.format, payload).is_some()
                 }
                 MessageKind::Ping | MessageKind::Pong => false,
             };
@@ -1386,14 +1415,15 @@ impl ItemAssembler {
 
     /// Decode one SSE event block, or one WebSocket message presented as a
     /// block whose `data` is the whole payload (`None` for a control
-    /// message).
+    /// message). Returns the frame and the cause when the payload was
+    /// undecodable.
     fn process_block(
         &mut self,
         block: SseEvent,
         carrier: FrameCarrier,
         now: Instant,
         events: &mut Vec<AssemblyEvent>,
-    ) {
+    ) -> Option<(FrameId, UndecodableCause)> {
         let id = self.next_frame_id();
         let span = ByteSpan {
             start: block.start,
@@ -1412,6 +1442,7 @@ impl ItemAssembler {
             charged: HashSet::new(),
             events: Vec::new(),
         };
+        let mut undecodable = None;
         let kind = match block.data.as_deref() {
             None if carrier == FrameCarrier::Body => FrameKind::Comment,
             None => FrameKind::Control,
@@ -1423,17 +1454,21 @@ impl ItemAssembler {
                 Ok((text, value)) => {
                     self.decoder.decode_event(&mut cx, block.event.as_deref(), &value, text)
                 }
-                Err(Undecodable::Limit(violation)) => {
-                    cx.fail_all_open(&ItemFailureKind::LimitExceeded(violation));
-                    FrameKind::Undecodable {
-                        reason: violation.to_string(),
-                    }
-                }
-                Err(Undecodable::Syntax(reason)) => {
-                    cx.fail_all_open(&ItemFailureKind::UndecodableFrame {
-                        frame: id,
-                        reason: reason.clone(),
-                    });
+                Err(cause) => {
+                    let failure = match &cause {
+                        UndecodableCause::Limit(violation) => {
+                            ItemFailureKind::LimitExceeded(*violation)
+                        }
+                        UndecodableCause::Malformed { reason } => {
+                            ItemFailureKind::UndecodableFrame {
+                                frame: id,
+                                reason: reason.clone(),
+                            }
+                        }
+                    };
+                    cx.fail_all_open(&failure);
+                    let reason = cause.to_string();
+                    undecodable = Some((id, cause));
                     FrameKind::Undecodable { reason }
                 }
             },
@@ -1454,6 +1489,7 @@ impl ItemAssembler {
             carrier,
         }));
         events.extend(caused);
+        undecodable
     }
 
     fn decode_json_body(&mut self, now: Instant, events: &mut Vec<AssemblyEvent>) {
@@ -1489,11 +1525,8 @@ impl ItemAssembler {
                 self.decoder.decode_body(&mut cx, value, text);
                 FrameKind::JsonBody
             }
-            Err(Undecodable::Limit(violation)) => FrameKind::Undecodable {
-                reason: violation.to_string(),
-            },
-            Err(Undecodable::Syntax(reason)) => FrameKind::Undecodable {
-                reason: reason.clone(),
+            Err(cause) => FrameKind::Undecodable {
+                reason: cause.to_string(),
             },
         };
         let FrameCx {
@@ -1512,7 +1545,7 @@ impl ItemAssembler {
         events.extend(caused);
         // A body over the JSON shape limits is never parsed, so none of its
         // items can be assembled: report it as a typed stream failure.
-        if let Err(Undecodable::Limit(violation)) = decoded {
+        if let Err(UndecodableCause::Limit(violation)) = decoded {
             events.push(AssemblyEvent::StreamFailed(StreamFailure {
                 kind: StreamFailureKind::LimitExceeded(violation),
                 offset: 0,
@@ -1521,18 +1554,18 @@ impl ItemAssembler {
     }
 }
 
-enum Undecodable {
-    Limit(LimitViolation),
-    Syntax(String),
+fn malformed(error: impl std::fmt::Display) -> UndecodableCause {
+    UndecodableCause::Malformed {
+        reason: error.to_string(),
+    }
 }
 
 fn decode_payload<'a>(
     data: &'a [u8],
     limits: &AssemblyLimits,
-) -> Result<(&'a str, Value), Undecodable> {
-    meter_document(data, limits).map_err(Undecodable::Limit)?;
-    let text = std::str::from_utf8(data).map_err(|error| Undecodable::Syntax(error.to_string()))?;
-    let value =
-        serde_json::from_str(text).map_err(|error| Undecodable::Syntax(error.to_string()))?;
+) -> Result<(&'a str, Value), UndecodableCause> {
+    meter_document(data, limits).map_err(UndecodableCause::Limit)?;
+    let text = std::str::from_utf8(data).map_err(malformed)?;
+    let value = serde_json::from_str(text).map_err(malformed)?;
     Ok((text, value))
 }

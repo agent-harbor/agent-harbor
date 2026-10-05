@@ -25,6 +25,12 @@
 //!   close message, at exactly the payloads the decoder ends at; a stray
 //!   message never ends an SSE or JSON response, and a Responses terminal
 //!   event never ends a WebSocket response of another wire format.
+//! * A WebSocket terminal event that the decoder refuses as undecodable
+//!   (over the JSON depth or token limit) still ends its response, with a
+//!   typed record of what was not decoded, so the next response on the
+//!   connection assembles in a fresh assembler; no other undecodable
+//!   message ends a response, and the same event over SSE, JSON and HTTP/2
+//!   keeps its existing behavior.
 
 use std::error::Error;
 use std::fs::File;
@@ -42,10 +48,11 @@ use ah_active_proxy::{
     AbortCause, AssemblyEvent, AssemblyLimits, CancelNotice, CancelSignal, CorrectionPlugin,
     DecisionKind, DecisionPipeline, DigestKey, Disposition, EvaluationRequest, FrameCarrier,
     FrameKind, FrameRecord, HostFailure, Http2End, Http2Frame, Http2ResponseSink,
-    Http2ResponseSource, ItemAssembler, ItemBody, ItemDecision, ItemFailureKind, ItemSelection,
-    LimitKind, LogicalItem, MessageKind, PipelineMode, PipelineOutcome, PipelineStage,
-    PluginFuture, Proposal, ReleasedFrame, Replacement, ResponseRewriter, RuleRevision,
-    StageDecision, StageResult, StreamFailureKind, ToolInput, Transport, WireFormat,
+    Http2ResponseSource, ItemAssembler, ItemBody, ItemDecision, ItemFailure, ItemFailureKind,
+    ItemSelection, LifecycleEvent, LifecycleKind, LimitKind, LimitViolation, LogicalItem,
+    MessageKind, PipelineMode, PipelineOutcome, PipelineStage, PluginFuture, Proposal, ReleaseGate,
+    ReleasedFrame, Replacement, ResponseRewriter, RuleRevision, StageDecision, StageResult,
+    StreamFailureKind, ToolInput, Transport, UndecodableCause, UndecodedTerminal, WireFormat,
 };
 use ah_domain_types::active_proxy::FallbackPolicy;
 use bytes::Bytes;
@@ -1352,13 +1359,65 @@ fn bypassed_non_responses_websocket_response_ends_only_at_close() {
 /// response.
 type Case = (&'static str, (MessageKind, Vec<u8>), bool);
 
-/// A bypassed WebSocket response ends at exactly the payloads at which the
-/// decoder ends a decoding one: a valid UTF-8 JSON document whose top level
-/// is an object whose last `type` member is a terminal event type. An
-/// array or a string holding a terminal type, a later non-terminal `type`
-/// member, invalid UTF-8, an out-of-range number or a lone surrogate in an
-/// unrelated member, nesting past serde_json's 128 levels, and trailing
-/// bytes end neither. Every OpenAI Responses fixture event agrees too.
+/// Whether `payload` as a `kind` message ends a fresh, still-decoding
+/// OpenAI Responses WebSocket response under `limits`, and whether the
+/// decoder refused it as undecodable. The message must pass through as one
+/// verbatim frame, and a refused message must end the response exactly when
+/// an [`UndecodedTerminal`] for its frame reports the end.
+fn decoding_verdict(
+    kind: MessageKind,
+    payload: &[u8],
+    limits: AssemblyLimits,
+    now: Instant,
+) -> Result<(bool, bool), String> {
+    let mut assembler = responses_assembler(Transport::WebSocket, limits);
+    let events = assembler.push_message(kind, payload, now);
+    let frames = frames(&events);
+    let [frame] = frames.as_slice() else {
+        return Err(format!("{} frames", frames.len()));
+    };
+    if &*frame.raw != payload || frame.carrier != FrameCarrier::Message(kind) {
+        return Err("the frame is not the verbatim message".to_owned());
+    }
+    let refused = matches!(frame.kind, FrameKind::Undecodable { .. });
+    let reported = events.iter().any(
+        |event| matches!(event, AssemblyEvent::UndecodedTerminal(end) if end.frame == frame.id),
+    );
+    if reported != (refused && assembler.is_finished()) {
+        return Err(format!(
+            "refused {refused}, finished {}, reported {reported}",
+            assembler.is_finished()
+        ));
+    }
+    Ok((assembler.is_finished(), refused))
+}
+
+/// Each Responses fixture with its exact event count and the indices of its
+/// terminal events (its last event, `response.completed`), stated here
+/// rather than taken from the decoder.
+const FIXTURE_TERMINALS: [(&str, &[u8], usize, &[usize]); 2] = [
+    ("openai_responses_tools.sse", RESPONSES_SSE, 95, &[94]),
+    (
+        "openai_responses_interleaved.sse",
+        include_bytes!("fixtures/openai_responses_interleaved.sse"),
+        58,
+        &[57],
+    ),
+];
+
+/// A WebSocket response ends at exactly the payloads at which the decoder
+/// ends a decoding one: a valid UTF-8 JSON document whose top level is an
+/// object whose last `type` member is a terminal event type. It does so
+/// whether the message is decoded, bypassed after a stream failure (frame
+/// limit or transport mismatch), or refused by the decoder as over the depth
+/// or token limit. An array or a string holding a terminal type, a later
+/// non-terminal `type` member, a key that only starts with `type`, a
+/// non-terminal `response.*` type such as `response.queued`, a form feed or
+/// other non-JSON whitespace around the event, invalid UTF-8, an
+/// out-of-range number or a lone surrogate in an unrelated member, nesting
+/// past serde_json's 128 levels, and trailing bytes end none of them. Every
+/// OpenAI Responses fixture event agrees too, against expectations stated
+/// per event.
 #[test]
 fn bypassed_terminal_detection_agrees_with_the_decoder() {
     run_logged(
@@ -1538,23 +1597,102 @@ fn bypassed_terminal_detection_agrees_with_the_decoder() {
                 ("empty", text(b""), false),
                 ("empty object", text(b"{}"), false),
                 ("null", text(b"null"), false),
+                // A key that only starts with `type`, or only begins it: a
+                // prefix match on the key would end at these.
+                (
+                    "key type NUL",
+                    text(br#"{"type\u0000":"response.completed"}"#),
+                    false,
+                ),
+                ("key types", text(br#"{"types":"error"}"#), false),
+                ("key typ", text(br#"{"typ":"response.failed"}"#), false),
+                // Non-JSON whitespace around the event: trimming before
+                // parsing would end at these (JSON whitespace is only space,
+                // tab, line feed and carriage return).
+                (
+                    "form feed before",
+                    text(b"\x0c{\"type\":\"response.completed\"}"),
+                    false,
+                ),
+                (
+                    "form feed after",
+                    text(b"{\"type\":\"response.completed\"}\x0c"),
+                    false,
+                ),
+                (
+                    "vertical tab before",
+                    text(b"\x0b{\"type\":\"error\"}"),
+                    false,
+                ),
+                (
+                    "no-break space before",
+                    text("\u{a0}{\"type\":\"response.failed\"}".as_bytes()),
+                    false,
+                ),
+                // Non-terminal `response.*` types: an over-broad terminal
+                // list would end at these.
+                (
+                    "response.queued",
+                    text(
+                        br#"{"type":"response.queued","sequence_number":1,"response":{"id":"r1","status":"queued"}}"#,
+                    ),
+                    false,
+                ),
+                (
+                    "response.created",
+                    text(br#"{"type":"response.created","response":{"id":"r1"}}"#),
+                    false,
+                ),
+                (
+                    "response.in_progress",
+                    text(br#"{"type":"response.in_progress","response":{"id":"r1"}}"#),
+                    false,
+                ),
+                (
+                    "response.cancelled",
+                    text(br#"{"type":"response.cancelled","response":{"id":"r1"}}"#),
+                    false,
+                ),
+                (
+                    "response.output_item.done",
+                    text(br#"{"type":"response.output_item.done","item":{"id":"m1","type":"message","content":[]}}"#),
+                    false,
+                ),
             ];
-            let fixtures: [&[u8]; 2] = [
-                RESPONSES_SSE,
-                include_bytes!("fixtures/openai_responses_interleaved.sse"),
-            ];
-            for fixture in fixtures {
-                for payload in sse_payloads(fixture) {
-                    let ends = decoder_ends(MessageKind::Text, payload.as_bytes(), now);
+            for (name, fixture, count, terminals) in FIXTURE_TERMINALS {
+                let payloads = sse_payloads(fixture);
+                if payloads.len() != count {
+                    return Err(format!("{name}: {} events, not {count}", payloads.len()).into());
+                }
+                for (index, payload) in payloads.iter().enumerate() {
+                    let ends = terminals.contains(&index);
                     corpus.push(("fixture event", text(payload.as_bytes()), ends));
                 }
             }
-            if !corpus.iter().any(|(label, _, ends)| *label == "fixture event" && *ends) {
-                return Err("no fixture event is terminal".into());
-            }
+            // Limits that refuse every payload holding an object or an
+            // array (depth) or more than one token: the decoder's
+            // undecodable path, where the bypass predicate decides the end.
+            let over_depth = AssemblyLimits {
+                max_json_depth: 0,
+                ..unbounded_limits()
+            };
+            let over_tokens = AssemblyLimits {
+                max_json_tokens: 1,
+                ..unbounded_limits()
+            };
             let mut disagreements = Vec::new();
+            let mut refused_ends = 0;
             for (label, (kind, payload), expected) in &corpus {
                 let mut verdicts = vec![("decoder", decoder_ends(*kind, payload, now))];
+                for (name, limits) in [("over depth", over_depth), ("over tokens", over_tokens)] {
+                    let (ends, refused) = decoding_verdict(*kind, payload, limits, now)
+                        .map_err(|error| format!("{label} {name}: {error}"))?;
+                    if !refused && payload.iter().any(|byte| matches!(byte, b'{' | b'[')) {
+                        return Err(format!("{label} {name}: not refused").into());
+                    }
+                    refused_ends += usize::from(refused && ends);
+                    verdicts.push((name, ends));
+                }
                 for (name, failure) in [
                     ("after limit", Failure::Limit),
                     ("after mismatch", Failure::Mismatch),
@@ -1577,7 +1715,768 @@ fn bypassed_terminal_detection_agrees_with_the_decoder() {
             if !disagreements.is_empty() {
                 return Err(disagreements.join("\n").into());
             }
+            // Every terminal payload but none other ended through the
+            // undecodable path (each is refused under both limits).
+            let terminal_payloads = corpus.iter().filter(|(_, _, ends)| *ends).count();
+            if refused_ends != 2 * terminal_payloads {
+                return Err(format!(
+                    "{refused_ends} refused ends for {terminal_payloads} terminal payloads"
+                )
+                .into());
+            }
             writeln!(log, "{} payloads agree", corpus.len())?;
+            Ok(())
+        },
+    );
+}
+
+// ------------------------- undecodable WebSocket terminal event (limits)
+
+/// The response identifier of both OpenAI Responses fixtures.
+const FIXTURE_RESPONSE_ID: &str = "resp_68dd3a1f5e0c8191b7a2c4d6e8f0a1b30c9d2e4f6a8b0c1d";
+/// The first tool call of `openai_responses_tools.sse` (events 12 to 35).
+const FIRST_CALL_ITEM_ID: &str = "fc_68dd3a20a6f48191c3d4e5f6a7b8c9d00c9d2e4f6a8b0c1d";
+const FIRST_CALL_ID: &str = "call_V2mK8pQ4sX7nR1tY5wZ9bC3d";
+/// Events 0 to 20 of `openai_responses_tools.sse`: the text item is
+/// complete and the first tool call is open (event 20 is one of its
+/// argument deltas).
+const MID_FIRST_CALL: usize = 21;
+/// Events 0 to 93: all four items are complete; only the terminal
+/// `response.completed` (event 94) is missing.
+const BEFORE_TERMINAL: usize = 94;
+
+/// How an event exceeds a JSON shape limit while fitting the frame limit.
+#[derive(Clone, Copy, Debug)]
+enum Over {
+    /// Nested past the default `max_json_depth` (64).
+    Depth,
+    /// Past a `max_json_tokens` lowered to 1,000, as M1 policy may.
+    Tokens,
+}
+
+impl Over {
+    fn limits(self) -> AssemblyLimits {
+        match self {
+            Over::Depth => AssemblyLimits::default(),
+            Over::Tokens => AssemblyLimits {
+                max_json_tokens: 1_000,
+                ..AssemblyLimits::default()
+            },
+        }
+    }
+
+    /// The violation the meter reports: the first value over the maximum.
+    fn violation(self) -> LimitViolation {
+        match self {
+            Over::Depth => LimitViolation {
+                limit: LimitKind::JsonDepth,
+                maximum: 64,
+                observed: 65,
+            },
+            Over::Tokens => LimitViolation {
+                limit: LimitKind::JsonTokens,
+                maximum: 1_000,
+                observed: 1_001,
+            },
+        }
+    }
+
+    /// A JSON value that alone exceeds the limit: 70 nested arrays, or an
+    /// array of 1,001 numbers (2,003 tokens).
+    fn filler(self) -> String {
+        match self {
+            Over::Depth => format!("{}0{}", "[".repeat(70), "]".repeat(70)),
+            Over::Tokens => format!("[{}0]", "0,".repeat(1_000)),
+        }
+    }
+}
+
+/// Every OpenAI Responses terminal event type, as an event of the fixtures'
+/// response whose `metadata` (for `error`, `param`) member is `filler`.
+fn over_limit_terminals(filler: &str) -> [(&'static str, String); 4] {
+    let id = FIXTURE_RESPONSE_ID;
+    [
+        (
+            "response.completed",
+            format!(
+                r#"{{"type":"response.completed","sequence_number":95,"response":{{"id":"{id}","status":"completed","output":[],"usage":{{"input_tokens":10,"output_tokens":20,"total_tokens":30}},"metadata":{{"x":{filler}}}}}}}"#
+            ),
+        ),
+        (
+            "response.incomplete",
+            format!(
+                r#"{{"type":"response.incomplete","sequence_number":95,"response":{{"id":"{id}","status":"incomplete","incomplete_details":{{"reason":"max_output_tokens"}},"output":[],"metadata":{{"x":{filler}}}}}}}"#
+            ),
+        ),
+        (
+            "response.failed",
+            format!(
+                r#"{{"type":"response.failed","sequence_number":95,"response":{{"id":"{id}","status":"failed","error":{{"code":"server_error","message":"boom"}},"output":[],"metadata":{{"x":{filler}}}}}}}"#
+            ),
+        ),
+        (
+            "error",
+            format!(
+                r#"{{"type":"error","sequence_number":95,"code":"server_error","message":"boom","param":{filler}}}"#
+            ),
+        ),
+    ]
+}
+
+/// The proxy's WebSocket loop: one assembler per response, and a fresh one
+/// for the next message once the current one `is_finished()`.
+struct Connection {
+    limits: AssemblyLimits,
+    current: ItemAssembler,
+    responses: Vec<Vec<AssemblyEvent>>,
+}
+
+impl Connection {
+    fn new(limits: AssemblyLimits) -> Self {
+        Self {
+            limits,
+            current: responses_assembler(Transport::WebSocket, limits),
+            responses: vec![Vec::new()],
+        }
+    }
+
+    fn push(&mut self, kind: MessageKind, payload: &[u8], now: Instant) {
+        if self.current.is_finished() {
+            self.current = responses_assembler(Transport::WebSocket, self.limits);
+            self.responses.push(Vec::new());
+        }
+        let events = self.current.push_message(kind, payload, now);
+        if let Some(response) = self.responses.last_mut() {
+            response.extend(events);
+        }
+    }
+}
+
+/// The events of `payloads` as `kind` messages on a connection of their
+/// own, and whether the response ended.
+fn alone(
+    limits: AssemblyLimits,
+    kind: MessageKind,
+    payloads: &[String],
+    now: Instant,
+) -> (Vec<AssemblyEvent>, bool) {
+    let mut assembler = responses_assembler(Transport::WebSocket, limits);
+    let events = payloads
+        .iter()
+        .flat_map(|payload| assembler.push_message(kind, payload.as_bytes(), now))
+        .collect();
+    (events, assembler.is_finished())
+}
+
+fn item_failures(events: &[AssemblyEvent]) -> Vec<&ItemFailure> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AssemblyEvent::ItemFailed(failure) => Some(failure),
+            _ => None,
+        })
+        .collect()
+}
+
+fn undecoded_ends(events: &[AssemblyEvent]) -> Vec<&UndecodedTerminal> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AssemblyEvent::UndecodedTerminal(end) => Some(end),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ends_completed(events: &[AssemblyEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            AssemblyEvent::Lifecycle(LifecycleEvent {
+                kind: LifecycleKind::ResponseCompleted,
+                ..
+            })
+        )
+    })
+}
+
+/// The failure is the first tool call's, detected at `frame`.
+fn is_first_call(failure: &ItemFailure, frame: &FrameRecord) -> bool {
+    failure.detected_at == Some(frame.id)
+        && failure.identity.item_id.as_deref() == Some(FIRST_CALL_ITEM_ID)
+        && failure.identity.call_id.as_deref() == Some(FIRST_CALL_ID)
+}
+
+/// A WebSocket terminal event that fits `max_frame_bytes` but exceeds
+/// `max_json_depth` or `max_json_tokens` is refused by the decoder, yet it
+/// ends its response: every terminal event type, as text and as binary, in
+/// the middle of a tool call and after every item completed. The message
+/// passes through as one verbatim `Undecodable` frame; the open call fails
+/// as `LimitExceeded` at that frame and never completes; an
+/// `UndecodedTerminal` names the event type, the response identifier
+/// decoded earlier and the violation, and nothing else is reported (no
+/// lifecycle, usage or completion from the undecoded event). A release gate
+/// releases no frame of the failed call while its failure is unresolved,
+/// and every byte, unchanged, once it is. The next response on the
+/// connection repeats every identifier and assembles in a fresh assembler
+/// exactly as on a connection of its own.
+#[test]
+fn over_limit_websocket_terminal_event_ends_its_response() {
+    run_logged(
+        "over_limit_websocket_terminal_event_ends_its_response",
+        |log| {
+            let now = Instant::now();
+            let events = sse_payloads(RESPONSES_SSE);
+            for over in [Over::Depth, Over::Tokens] {
+                let limits = over.limits();
+                let violation = over.violation();
+                for (event_type, terminal) in over_limit_terminals(&over.filler()) {
+                    // Within the limits the decoder ends at it, and it fits
+                    // the frame limit: a genuine terminal event refused only
+                    // for its shape.
+                    if !decoder_ends(MessageKind::Text, terminal.as_bytes(), now)
+                        || terminal.len() as u64 > limits.max_frame_bytes
+                    {
+                        return Err(
+                            format!("{over:?}: {event_type} is not a terminal event").into()
+                        );
+                    }
+                    for kind in [MessageKind::Text, MessageKind::Binary] {
+                        let (next_alone, next_finished) = alone(limits, kind, &events, now);
+                        if !next_finished
+                            || completed(&next_alone).len() != 4
+                            || !failures(&next_alone).is_empty()
+                        {
+                            return Err(format!("{over:?} {kind:?}: the fixture alone").into());
+                        }
+                        for cut in [MID_FIRST_CALL, BEFORE_TERMINAL] {
+                            let label = format!("{over:?} {event_type} {kind:?} after {cut}");
+                            let mut connection = Connection::new(limits);
+                            for payload in &events[..cut] {
+                                connection.push(kind, payload.as_bytes(), now);
+                            }
+                            if connection.current.is_finished() {
+                                return Err(format!("{label}: ended early").into());
+                            }
+                            let before = connection.responses[0].len();
+                            connection.push(kind, terminal.as_bytes(), now);
+                            if !connection.current.is_finished() || connection.responses.len() != 1
+                            {
+                                return Err(format!("{label}: the response did not end").into());
+                            }
+                            let first = connection.responses[0].clone();
+                            let [AssemblyEvent::Frame(frame), rest @ ..] = &first[before..] else {
+                                return Err(format!("{label}: no frame first").into());
+                            };
+                            if frame.kind
+                                != (FrameKind::Undecodable {
+                                    reason: violation.to_string(),
+                                })
+                                || &*frame.raw != terminal.as_bytes()
+                                || frame.carrier != FrameCarrier::Message(kind)
+                                || !frame.carries.is_empty()
+                            {
+                                return Err(format!("{label}: frame {:?}", frame.kind).into());
+                            }
+                            let end = AssemblyEvent::UndecodedTerminal(UndecodedTerminal {
+                                frame: frame.id,
+                                event_type: event_type.to_owned(),
+                                response_id: Some(FIXTURE_RESPONSE_ID.to_owned()),
+                                cause: UndecodableCause::Limit(violation),
+                            });
+                            // Exactly: the frame, the open call's typed limit
+                            // failure, the end record; no lifecycle, usage or
+                            // truncation.
+                            let exact = match rest {
+                                [AssemblyEvent::ItemFailed(failure), last] => {
+                                    cut == MID_FIRST_CALL
+                                        && failure.kind == ItemFailureKind::LimitExceeded(violation)
+                                        && is_first_call(failure, frame)
+                                        && *last == end
+                                }
+                                [last] => cut == BEFORE_TERMINAL && *last == end,
+                                _ => false,
+                            };
+                            if !exact {
+                                return Err(format!("{label}: caused {rest:?}").into());
+                            }
+                            // Nothing partial: the failed call never
+                            // completes, and a gate withholds its frames
+                            // until the failure is resolved.
+                            let failed: Vec<_> =
+                                item_failures(&first).iter().map(|failure| failure.item).collect();
+                            let items = completed(&first);
+                            let completed_before = if cut == MID_FIRST_CALL { 1 } else { 4 };
+                            if items.len() != completed_before
+                                || items.iter().any(|item| failed.contains(&item.item_ref))
+                            {
+                                return Err(format!("{label}: {} completed", items.len()).into());
+                            }
+                            let mut gate = ReleaseGate::new();
+                            let mut released = Vec::new();
+                            for event in &first {
+                                match event {
+                                    AssemblyEvent::Frame(frame) => {
+                                        released.extend(gate.admit(frame.clone()));
+                                    }
+                                    AssemblyEvent::ItemCompleted(item) => {
+                                        released.extend(gate.resolve(item.item_ref));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let leaked = released.iter().any(|frame| {
+                                frame.carries.iter().any(|carried| failed.contains(&carried.item))
+                            });
+                            if leaked || (gate.held_frames() == 0) == (cut == MID_FIRST_CALL) {
+                                return Err(
+                                    format!("{label}: the failed call was not withheld").into()
+                                );
+                            }
+                            for item in &failed {
+                                released.extend(gate.resolve(*item));
+                            }
+                            let bytes: Vec<u8> = released
+                                .iter()
+                                .flat_map(|frame| frame.raw.iter().copied())
+                                .collect();
+                            let mut sent = events[..cut].concat().into_bytes();
+                            sent.extend_from_slice(terminal.as_bytes());
+                            if bytes != sent || gate.held_frames() != 0 {
+                                return Err(format!("{label}: not every byte released").into());
+                            }
+                            // The next response repeats every identifier.
+                            for payload in &events {
+                                connection.push(kind, payload.as_bytes(), now);
+                            }
+                            if connection.responses.len() != 2
+                                || !connection.current.is_finished()
+                                || connection.responses[1] != next_alone
+                            {
+                                return Err(
+                                    format!("{label}: the next response is not fresh").into()
+                                );
+                            }
+                            writeln!(log, "{label}: ended, next response fresh")?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A run of responses on one connection, each ending at an over-limit
+/// terminal event of another type (text and binary in turn) and each
+/// repeating the same identifiers, ends every response at its terminal
+/// event: each assembles all four items in its own assembler with no
+/// failure and exactly one `UndecodedTerminal`, and a decodable response
+/// after the run ends at its own `response.completed`.
+#[test]
+fn run_of_over_limit_websocket_terminal_events_ends_every_response() {
+    run_logged(
+        "run_of_over_limit_websocket_terminal_events_ends_every_response",
+        |log| {
+            let now = Instant::now();
+            let events = sse_payloads(RESPONSES_SSE);
+            for over in [Over::Depth, Over::Tokens] {
+                let mut connection = Connection::new(over.limits());
+                let terminals = over_limit_terminals(&over.filler());
+                for (n, (event_type, terminal)) in terminals.iter().enumerate() {
+                    let kind = if n % 2 == 0 {
+                        MessageKind::Text
+                    } else {
+                        MessageKind::Binary
+                    };
+                    for payload in &events[..BEFORE_TERMINAL] {
+                        connection.push(kind, payload.as_bytes(), now);
+                        if connection.current.is_finished() {
+                            return Err(format!("{over:?} response {n}: ended early").into());
+                        }
+                    }
+                    connection.push(kind, terminal.as_bytes(), now);
+                    if !connection.current.is_finished() || connection.responses.len() != n + 1 {
+                        return Err(format!("{over:?} response {n}: did not end").into());
+                    }
+                    let response = &connection.responses[n];
+                    let ends = undecoded_ends(response);
+                    let one_end = matches!(ends.as_slice(), [end]
+                        if end.event_type == *event_type
+                            && end.response_id.as_deref() == Some(FIXTURE_RESPONSE_ID)
+                            && end.cause == UndecodableCause::Limit(over.violation()));
+                    if completed(response).len() != 4
+                        || completed(response) != completed(&connection.responses[0])
+                        || !failures(response).is_empty()
+                        || !one_end
+                    {
+                        return Err(format!("{over:?} response {n}: {ends:?}").into());
+                    }
+                    writeln!(log, "{over:?} response {n} ended at {event_type}")?;
+                }
+                for payload in &events {
+                    connection.push(MessageKind::Text, payload.as_bytes(), now);
+                }
+                let last = connection.responses.last().ok_or("no response")?;
+                if connection.responses.len() != 5
+                    || !connection.current.is_finished()
+                    || completed(last).len() != 4
+                    || !undecoded_ends(last).is_empty()
+                    || !ends_completed(last)
+                {
+                    return Err(format!("{over:?}: the decodable response after the run").into());
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Every other way a WebSocket text or binary message can be undecodable
+/// in decoding mode leaves its response open: over the depth or token
+/// limit without being a terminal event (a non-terminal type,
+/// `response.queued`, a key that only starts with `type`, a terminal type
+/// only nested or in an array, a form feed before it, trailing bytes), over a
+/// limit and malformed too (a trailing comma, invalid UTF-8, an
+/// out-of-range number, a lone surrogate, nesting past 128 levels), and
+/// malformed within the limits. Each passes through as one verbatim
+/// `Undecodable` frame and fails the open tool call typed (`LimitExceeded`
+/// or `UndecodableFrame`); no `UndecodedTerminal` is reported, and the
+/// response keeps decoding until its own `response.completed`. An
+/// over-limit Responses terminal event does not end a WebSocket response
+/// of another wire format either.
+#[test]
+fn undecodable_websocket_messages_end_a_response_only_at_a_terminal_event() {
+    run_logged(
+        "undecodable_websocket_messages_end_a_response_only_at_a_terminal_event",
+        |log| {
+            let now = Instant::now();
+            let events = sse_payloads(RESPONSES_SSE);
+            let deep = Over::Depth.filler();
+            let wide = Over::Tokens.filler();
+            let mut invalid_utf8 =
+                b"{\"type\":\"response.completed\",\"s\":\"\xff\",\"x\":".to_vec();
+            invalid_utf8.extend_from_slice(deep.as_bytes());
+            invalid_utf8.push(b'}');
+            let depth = Some(LimitKind::JsonDepth);
+            let cases: Vec<(&str, Over, Vec<u8>, Option<LimitKind>)> = vec![
+                (
+                    "over limit, non-terminal",
+                    Over::Depth,
+                    format!(r#"{{"type":"response.output_item.done","output_index":9,"item":{{"id":"rs_9","type":"reasoning","summary":{deep}}}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, response.queued",
+                    Over::Depth,
+                    format!(r#"{{"type":"response.queued","response":{{"id":"r1","metadata":{deep}}}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, key type NUL",
+                    Over::Depth,
+                    format!(r#"{{"type\u0000":"response.completed","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, nested type only",
+                    Over::Depth,
+                    format!(r#"{{"response":{{"type":"response.completed","x":{deep}}}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, array form",
+                    Over::Depth,
+                    format!(r#"[{{"type":"response.completed"}},{deep}]"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, form feed",
+                    Over::Depth,
+                    format!("\x0c{{\"type\":\"response.completed\",\"x\":{deep}}}").into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, trailing comma",
+                    Over::Depth,
+                    format!(r#"{{"type":"response.completed","x":{deep},}}"#).into_bytes(),
+                    depth,
+                ),
+                ("over limit, invalid UTF-8", Over::Depth, invalid_utf8, depth),
+                (
+                    "over limit, out-of-range number",
+                    Over::Depth,
+                    format!(r#"{{"type":"response.failed","n":1e400,"x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, lone surrogate",
+                    Over::Depth,
+                    format!(r#"{{"type":"error","s":"\ud800","x":{deep}}}"#).into_bytes(),
+                    depth,
+                ),
+                (
+                    "over limit, nested 200",
+                    Over::Depth,
+                    format!(
+                        r#"{{"type":"response.completed","x":{}0{}}}"#,
+                        "[".repeat(200),
+                        "]".repeat(200)
+                    )
+                    .into_bytes(),
+                    depth,
+                ),
+                (
+                    "over token limit, trailing bytes",
+                    Over::Tokens,
+                    format!(r#"{{"type":"response.incomplete","x":{wide}}}x"#).into_bytes(),
+                    Some(LimitKind::JsonTokens),
+                ),
+                (
+                    "trailing comma",
+                    Over::Depth,
+                    br#"{"type":"response.completed",}"#.to_vec(),
+                    None,
+                ),
+                (
+                    "invalid UTF-8",
+                    Over::Depth,
+                    b"{\"type\":\"error\",\"s\":\"\xff\"}".to_vec(),
+                    None,
+                ),
+                (
+                    "out-of-range number",
+                    Over::Depth,
+                    br#"{"type":"response.failed","n":1e400}"#.to_vec(),
+                    None,
+                ),
+                (
+                    "lone surrogate",
+                    Over::Depth,
+                    br#"{"type":"response.incomplete","s":"\udc00"}"#.to_vec(),
+                    None,
+                ),
+                (
+                    "byte order mark",
+                    Over::Depth,
+                    "\u{feff}{\"type\":\"response.completed\"}".as_bytes().to_vec(),
+                    None,
+                ),
+                (
+                    "form feed after",
+                    Over::Depth,
+                    b"{\"type\":\"error\"}\x0c".to_vec(),
+                    None,
+                ),
+                (
+                    "truncated",
+                    Over::Tokens,
+                    br#"{"type":"response.completed""#.to_vec(),
+                    None,
+                ),
+            ];
+            for (label, over, payload, limit) in &cases {
+                for kind in [MessageKind::Text, MessageKind::Binary] {
+                    let mut assembler = responses_assembler(Transport::WebSocket, over.limits());
+                    for event in &events[..MID_FIRST_CALL] {
+                        assembler.push_message(kind, event.as_bytes(), now);
+                    }
+                    let got = assembler.push_message(kind, payload, now);
+                    let [
+                        AssemblyEvent::Frame(frame),
+                        AssemblyEvent::ItemFailed(failure),
+                    ] = got.as_slice()
+                    else {
+                        return Err(format!("{label} {kind:?}: events {got:?}").into());
+                    };
+                    let FrameKind::Undecodable { reason } = &frame.kind else {
+                        return Err(format!("{label} {kind:?}: frame {:?}", frame.kind).into());
+                    };
+                    let typed = match (&failure.kind, limit) {
+                        (ItemFailureKind::LimitExceeded(violation), Some(limit)) => {
+                            violation.limit == *limit && *reason == violation.to_string()
+                        }
+                        (
+                            ItemFailureKind::UndecodableFrame {
+                                frame: at,
+                                reason: why,
+                            },
+                            None,
+                        ) => *at == frame.id && why == reason,
+                        _ => false,
+                    };
+                    if !typed
+                        || !is_first_call(failure, frame)
+                        || &*frame.raw != payload.as_slice()
+                        || assembler.is_finished()
+                    {
+                        return Err(format!(
+                            "{label} {kind:?}: {:?}, finished {}",
+                            failure.kind,
+                            assembler.is_finished()
+                        )
+                        .into());
+                    }
+                    // The response keeps decoding to its own terminal event.
+                    let tail =
+                        assembler.push_message(kind, events[BEFORE_TERMINAL].as_bytes(), now);
+                    if !assembler.is_finished()
+                        || !ends_completed(&tail)
+                        || !undecoded_ends(&tail).is_empty()
+                    {
+                        return Err(format!("{label} {kind:?}: did not decode to the end").into());
+                    }
+                    writeln!(log, "{label} {kind:?}: not an end ({reason})")?;
+                }
+            }
+            for format in [
+                WireFormat::OpenAiChatCompletions,
+                WireFormat::AnthropicMessages,
+                WireFormat::GeminiGenerateContent,
+            ] {
+                for (event_type, terminal) in over_limit_terminals(&deep) {
+                    let mut assembler = ItemAssembler::new(
+                        format,
+                        Transport::WebSocket,
+                        AssemblyLimits::default(),
+                        ItemSelection::ALL,
+                    );
+                    let got = assembler.push_message(MessageKind::Text, terminal.as_bytes(), now);
+                    let refused = matches!(frames(&got).as_slice(),
+                        [frame] if matches!(frame.kind, FrameKind::Undecodable { .. }));
+                    if !refused || assembler.is_finished() || !undecoded_ends(&got).is_empty() {
+                        return Err(format!("{format:?}: {event_type} ended it").into());
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The same over-limit terminal events over SSE (an HTTP/1.1 body and
+/// HTTP/2 DATA frames) and as a JSON body keep their behavior: over SSE the
+/// event is one `Undecodable` frame that fails the open call as
+/// `LimitExceeded`, nothing reports an `UndecodedTerminal` or a stream
+/// failure, and only the end of the body (`finish`, `END_STREAM`) ends the
+/// response; a JSON body over the limit is one `Undecodable` frame and a
+/// `LimitExceeded` stream failure at offset 0. The same event as a stray
+/// WebSocket message in an SSE or JSON body is a transport mismatch that
+/// does not end it.
+#[test]
+fn over_limit_terminal_event_over_sse_json_and_http2_keeps_its_behavior() {
+    run_logged(
+        "over_limit_terminal_event_over_sse_json_and_http2_keeps_its_behavior",
+        |log| {
+            let now = Instant::now();
+            let events = sse_payloads(RESPONSES_SSE);
+            for over in [Over::Depth, Over::Tokens] {
+                let limits = over.limits();
+                let violation = over.violation();
+                let filler = over.filler();
+                for (event_type, terminal) in over_limit_terminals(&filler) {
+                    let label = format!("{over:?} {event_type}");
+                    let mut body: String = events[..MID_FIRST_CALL]
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect();
+                    let block = format!("event: {event_type}\ndata: {terminal}\n\n");
+                    body.push_str(&block);
+                    let mut sse = responses_assembler(Transport::Sse, limits);
+                    let got = sse.push(body.as_bytes(), now);
+                    let tail_ok = match got.as_slice() {
+                        [
+                            ..,
+                            AssemblyEvent::Frame(frame),
+                            AssemblyEvent::ItemFailed(failure),
+                        ] => {
+                            &*frame.raw == block.as_bytes()
+                                && frame.kind
+                                    == (FrameKind::Undecodable {
+                                        reason: violation.to_string(),
+                                    })
+                                && failure.kind == ItemFailureKind::LimitExceeded(violation)
+                                && is_first_call(failure, frame)
+                        }
+                        _ => false,
+                    };
+                    let reported = got.iter().any(|event| {
+                        matches!(
+                            event,
+                            AssemblyEvent::UndecodedTerminal(_) | AssemblyEvent::StreamFailed(_)
+                        )
+                    });
+                    if !tail_ok || reported || sse.is_finished() {
+                        return Err(format!("{label}: SSE {got:?}").into());
+                    }
+                    if !sse.finish(now).is_empty() || !sse.is_finished() {
+                        return Err(format!("{label}: SSE finish").into());
+                    }
+                    // HTTP/2 DATA frames: the same events, ended only by
+                    // END_STREAM.
+                    let mut h2 =
+                        Http2ResponseSource::new(responses_assembler(Transport::Sse, limits));
+                    let mut h2_events = Vec::new();
+                    for chunk in body.as_bytes().chunks(7) {
+                        h2_events.extend(h2.data(chunk, false, now)?);
+                    }
+                    if h2_events != got || h2.assembler().is_finished() {
+                        return Err(format!("{label}: HTTP/2 differs from HTTP/1.1").into());
+                    }
+                    if !h2.data(&[], true, now)?.is_empty() || !h2.assembler().is_finished() {
+                        return Err(format!("{label}: END_STREAM").into());
+                    }
+                    // A JSON body over the limit.
+                    let json = format!(
+                        r#"{{"id":"{FIXTURE_RESPONSE_ID}","object":"response","status":"completed","output":[],"metadata":{{"x":{filler}}}}}"#
+                    );
+                    let mut body_assembler = responses_assembler(Transport::Json, limits);
+                    let mut json_events = body_assembler.push(json.as_bytes(), now);
+                    json_events.extend(body_assembler.finish(now));
+                    let json_ok = match json_events.as_slice() {
+                        [
+                            AssemblyEvent::Frame(frame),
+                            AssemblyEvent::StreamFailed(failed),
+                        ] => {
+                            &*frame.raw == json.as_bytes()
+                                && frame.kind
+                                    == (FrameKind::Undecodable {
+                                        reason: violation.to_string(),
+                                    })
+                                && failed.kind == StreamFailureKind::LimitExceeded(violation)
+                                && failed.offset == 0
+                        }
+                        _ => false,
+                    };
+                    if !json_ok {
+                        return Err(format!("{label}: JSON {json_events:?}").into());
+                    }
+                    // A stray WebSocket message is a transport mismatch.
+                    for transport in [Transport::Sse, Transport::Json] {
+                        let mut assembler = responses_assembler(transport, limits);
+                        let mut stray = assembler.push(b"data: {", now);
+                        stray.extend(assembler.push_message(
+                            MessageKind::Text,
+                            terminal.as_bytes(),
+                            now,
+                        ));
+                        let mismatch = stray.iter().any(|event| {
+                            matches!(event, AssemblyEvent::StreamFailed(failed)
+                            if failed.kind == StreamFailureKind::TransportMismatch {
+                                expected: transport,
+                                received: Transport::WebSocket,
+                            })
+                        });
+                        if !mismatch
+                            || !undecoded_ends(&stray).is_empty()
+                            || assembler.is_finished()
+                        {
+                            return Err(format!("{label}: stray in {transport:?}").into());
+                        }
+                    }
+                    writeln!(log, "{label}: SSE, HTTP/2 and JSON unchanged")?;
+                }
+            }
             Ok(())
         },
     );

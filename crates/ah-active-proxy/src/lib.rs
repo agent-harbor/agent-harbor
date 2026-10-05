@@ -66,7 +66,8 @@ pub use digest::{DigestKey, ItemDigest};
 pub use encoder::EncodeError;
 pub use event::{
     AbortCause, AssemblyEvent, CarriedRepresentation, FrameCarrier, FrameKind, FrameRecord,
-    ItemFailure, ItemFailureKind, MessageKind, StreamFailure, StreamFailureKind,
+    ItemFailure, ItemFailureKind, MessageKind, StreamFailure, StreamFailureKind, UndecodableCause,
+    UndecodedTerminal,
 };
 pub use http2::{Http2End, Http2Frame, Http2ResponseSink, Http2ResponseSource, Http2StreamError};
 pub use item::{

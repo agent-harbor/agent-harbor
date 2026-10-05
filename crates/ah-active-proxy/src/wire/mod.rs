@@ -19,16 +19,18 @@ use crate::assembler::FrameCx;
 use crate::event::FrameKind;
 use crate::item::{NormalizedUsage, WireFormat};
 
-/// Whether one whole WebSocket message payload of `format` ends its
-/// response, decided without the decoder (for a response whose stream
-/// already failed into bypass). OpenAI Responses is the only provider wire
-/// carried over WebSocket; no other format's message ends a response here.
-pub(crate) fn ends_websocket_response(format: WireFormat, payload: &[u8]) -> bool {
+/// The terminal event type of one whole WebSocket message payload of
+/// `format`, or `None` when it does not end its response, decided without
+/// the decoder: for a response whose stream already failed into bypass, and
+/// for a message the decoder refused as undecodable. OpenAI Responses is the
+/// only provider wire carried over WebSocket; no other format's message ends
+/// a response here.
+pub(crate) fn websocket_terminal_event(format: WireFormat, payload: &[u8]) -> Option<&'static str> {
     match format {
-        WireFormat::OpenAiResponses => openai_responses::is_terminal_event(payload),
+        WireFormat::OpenAiResponses => openai_responses::terminal_event_type(payload),
         WireFormat::OpenAiChatCompletions
         | WireFormat::AnthropicMessages
-        | WireFormat::GeminiGenerateContent => false,
+        | WireFormat::GeminiGenerateContent => None,
     }
 }
 

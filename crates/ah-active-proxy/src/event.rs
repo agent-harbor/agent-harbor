@@ -237,6 +237,49 @@ pub enum StreamFailureKind {
     },
 }
 
+/// Why the decoder could not decode a frame's payload. The frame is
+/// preserved verbatim as [`FrameKind::Undecodable`] either way.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UndecodableCause {
+    /// The payload exceeds the JSON depth or token limit, so it was never
+    /// parsed.
+    #[error("{0}")]
+    Limit(LimitViolation),
+    /// The payload is not UTF-8 or not one JSON document.
+    #[error("{reason}")]
+    Malformed {
+        /// The parser's reason.
+        reason: String,
+    },
+}
+
+/// A WebSocket response ended at a message the decoder could not decode
+/// but that the shared terminal predicate (the one a bypassed response ends
+/// at) reads as the response's terminal event.
+///
+/// The response ended, and every item still open failed with the
+/// undecodable frame (a [`ItemFailureKind::LimitExceeded`] for a limit).
+/// Nothing the decoder would have read from the event is reported: no
+/// [`AssemblyEvent::Lifecycle`] (its status or error detail), no
+/// [`AssemblyEvent::Usage`], not the response identifier it restates, and
+/// no check of its output echoes against completed items. This event
+/// records that loss instead of dropping it silently.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UndecodedTerminal {
+    /// The terminal event's frame (a [`FrameKind::Undecodable`] frame).
+    pub frame: FrameId,
+    /// The terminal event type the predicate read (`response.completed`,
+    /// `response.incomplete`, `response.failed` or `error`).
+    pub event_type: String,
+    /// The response identifier decoded from an earlier event of the
+    /// response (`response.created`), if any; the terminal event's own copy
+    /// was not decoded.
+    pub response_id: Option<String>,
+    /// Why the decoder could not decode the event.
+    pub cause: UndecodableCause,
+}
+
 /// A stream-level failure: decoding stopped at `offset` and every later byte
 /// is emitted as [`FrameKind::Bypass`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,4 +316,7 @@ pub enum AssemblyEvent {
     Usage(UsageReport),
     /// The stream fell back to raw pass-through.
     StreamFailed(StreamFailure),
+    /// A WebSocket response ended at a terminal event the decoder could not
+    /// decode; what it would have reported is lost.
+    UndecodedTerminal(UndecodedTerminal),
 }
