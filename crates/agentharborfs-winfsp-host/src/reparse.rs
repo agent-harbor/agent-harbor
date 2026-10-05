@@ -151,6 +151,17 @@ pub(crate) fn host_link_tag(meta: &Metadata, path: &Path) -> Option<u32> {
     host_reparse_tag(path).ok().flatten().filter(|tag| is_link_tag(*tag))
 }
 
+/// [`host_link_tag`] for an object whose attributes and reparse tag are
+/// already in hand (a [`agentharborfs_core::win_host_object`] query or
+/// listing): the tag when it is a link's, else 0.
+pub(crate) fn link_tag_of(attributes: u32, reparse_tag: u32) -> u32 {
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && is_link_tag(reparse_tag) {
+        reparse_tag
+    } else {
+        0
+    }
+}
+
 /// The reparse data (`REPARSE_DATA_BUFFER`) of the host link at `path`, not
 /// followed; `Ok(None)` when the object is not a link (no reparse point, or
 /// one with a tag [`host_link_tag`] does not report).

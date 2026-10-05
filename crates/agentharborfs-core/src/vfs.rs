@@ -59,7 +59,7 @@ use crate::{
     SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
 };
 
-use crate::{Backstore, LowerFs};
+use crate::{Backstore, LowerFs, ObjectIdentity};
 #[cfg(feature = "events")]
 use crate::{EventKind, EventSink, SubscriptionId};
 
@@ -274,6 +274,13 @@ pub(crate) struct Node {
     /// identities equal. `None` for nodes created fresh in the upper
     /// layer, which legitimately use their `node_id` as the inode.
     pub stable_ino: Option<u64>,
+    /// The host file index of the lower-layer object this node was copied up
+    /// from, when that object had no other name: the node is the object the
+    /// program was looking at, so it keeps the object's identity
+    /// ([`ObjectIdentity::Host`]). `None` for a node created in the branch,
+    /// and for a copy of a hard-linked object, which is a new file
+    /// ([`ObjectIdentity::Node`]).
+    pub host_identity: Option<u64>,
 }
 
 /// Handle types
@@ -768,6 +775,7 @@ impl FsCore {
             flags: 0,
             nlink: 2, // root has '.' and '..'
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -1280,6 +1288,7 @@ impl FsCore {
                 flags: 0,
                 nlink: 2,
                 stable_ino,
+                host_identity: None,
                 #[cfg(unix)]
                 passthrough_fd: None,
             }
@@ -1299,6 +1308,7 @@ impl FsCore {
                 flags: 0,
                 nlink: 1,
                 stable_ino,
+                host_identity: None,
                 #[cfg(unix)]
                 passthrough_fd: None,
             }
@@ -1548,6 +1558,16 @@ impl FsCore {
         // so the inode is stable across the copy-up boundary (see
         // `Node::stable_ino` and the `cp -r` regression test).
         let stable_ino = self.simple_inode_from_path(path);
+        // The node is the lower object the program has been looking at, so
+        // it keeps that object's host identity — unless the object has other
+        // names, which keep showing the host object while this name becomes
+        // a separate file (§ 5.8 "File identity"; `Node::host_identity`).
+        let host_identity = lower_fs
+            .identity(path)
+            .ok()
+            .flatten()
+            .filter(|id| attrs.is_dir || id.links <= 1)
+            .map(|id| id.file_index);
 
         if attrs.is_dir {
             let dir_id = self.create_directory_node()?;
@@ -1559,6 +1579,7 @@ impl FsCore {
                     node.gid = effective_gid;
                     node.times = attrs.times;
                     node.stable_ino = Some(stable_ino);
+                    node.host_identity = host_identity;
                 }
             }
             self.link_child_into_parent(parent_id, entry_name, dir_id)?;
@@ -1611,6 +1632,7 @@ impl FsCore {
                 node.gid = effective_gid;
                 node.times = attrs.times;
                 node.stable_ino = Some(stable_ino);
+                node.host_identity = host_identity;
                 // Set the stream size to match actual content length
                 if let NodeKind::File { streams } = &mut node.kind {
                     if let Some(stream) = streams.get_mut("") {
@@ -3160,6 +3182,7 @@ impl FsCore {
             flags: 0,
             nlink: 1,
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -3196,6 +3219,7 @@ impl FsCore {
             flags: 0,
             nlink: 1,
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -3233,6 +3257,7 @@ impl FsCore {
             flags: 0,
             nlink: 2, // '.' and '..'
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -3659,6 +3684,104 @@ impl FsCore {
                 Err(FsError::NotFound)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The identity of the object `path` names in `branch`, as a file system
+    /// that reports file identities gives it ([`ObjectIdentity`]; Windows'
+    /// `FileInternalInformation`, `Local-Sandboxing-on-Windows.md` § 5.8
+    /// "File identity"). A link node is the link itself. `Ok(None)` for a
+    /// lower-layer object the lower file system reports no identity for.
+    ///
+    /// The branch root is the lower root's object when there is a lower
+    /// layer: the root node is the workspace directory the program reaches
+    /// it as, and the host lists that directory under its own identity.
+    pub fn object_identity_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<Option<ObjectIdentity>> {
+        let user_opt = self.user_for_process(pid);
+        let is_root = path.components().all(|c| matches!(c, std::path::Component::RootDir));
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => {
+                if is_root {
+                    if let Some(lower_fs) = self.lower_fs.as_ref() {
+                        if self.is_overlay_enabled() {
+                            if let Ok(Some(id)) = lower_fs.identity(path) {
+                                return Ok(Some(ObjectIdentity::Host(id.file_index)));
+                            }
+                        }
+                    }
+                }
+                Ok(Some(self.node_identity(node_id)))
+            }
+            Err(FsError::NotFound) => {
+                if !self.should_fallback_to_lower_for_branch(branch)
+                    || self.is_whiteout_in_branch(branch, path)
+                {
+                    return Err(FsError::NotFound);
+                }
+                let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+                Ok(lower_fs.identity(path)?.map(|id| ObjectIdentity::Host(id.file_index)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::object_identity_in_branch`] for each of `names` in the
+    /// directory `dir`, in order — `None` for a name with no identity. A
+    /// lower-layer entry's comes from one listing of the lower directory,
+    /// not from one host query per entry.
+    pub fn child_identities_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        dir: &Path,
+        names: &[&str],
+    ) -> Vec<Option<ObjectIdentity>> {
+        let user_opt = self.user_for_process(pid);
+        let cs = self.case_sensitivity();
+        let mut lower: Option<HashMap<String, u64>> = None;
+        names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                match self.resolve_path_impl(branch, &path, user_opt.clone()) {
+                    Ok((node_id, _)) => Some(self.node_identity(node_id)),
+                    Err(FsError::NotFound) => {
+                        if !self.should_fallback_to_lower_for_branch(branch)
+                            || self.is_whiteout_in_branch(branch, &path)
+                        {
+                            return None;
+                        }
+                        let lower_fs = self.lower_fs.as_ref()?;
+                        let listing = lower.get_or_insert_with(|| {
+                            lower_fs
+                                .identities_in(dir)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(n, id)| (crate::casefold::fold_key(&n, cs), id.file_index))
+                                .collect()
+                        });
+                        listing
+                            .get(&crate::casefold::fold_key(name, cs))
+                            .map(|index| ObjectIdentity::Host(*index))
+                    }
+                    Err(_) => None,
+                }
+            })
+            .collect()
+    }
+
+    /// A node's [`ObjectIdentity`]: the host object it was copied up from,
+    /// else the node itself.
+    fn node_identity(&self, node_id: NodeId) -> ObjectIdentity {
+        let nodes = self.nodes.lock().unwrap();
+        match nodes.get(&node_id).and_then(|n| n.host_identity) {
+            Some(index) => ObjectIdentity::Host(index),
+            None => ObjectIdentity::Node(node_id.0),
         }
     }
 
@@ -4840,6 +4963,7 @@ impl FsCore {
             flags: 0,
             nlink: 2,
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -5562,6 +5686,7 @@ impl FsCore {
             flags: 0,
             nlink: 1,
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -7638,6 +7763,7 @@ impl FsCore {
                                     flags: 0,
                                     nlink: 1,
                                     stable_ino: None,
+                                    host_identity: None,
                                     #[cfg(unix)]
                                     passthrough_fd: None,
                                 };
@@ -13961,6 +14087,7 @@ impl FsCore {
             flags: 0,
             nlink: 1,
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };
@@ -14190,6 +14317,7 @@ impl FsCore {
             flags: 0,
             nlink: 1,
             stable_ino: None,
+            host_identity: None,
             #[cfg(unix)]
             passthrough_fd: None,
         };

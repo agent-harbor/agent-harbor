@@ -19,6 +19,11 @@ mod windows_reflink_copy_up;
 /// junctions created in the workspace (Windows-Sandbox-Transparency M2).
 mod windows_links;
 
+/// Object identities: the host's file index for lower objects and their
+/// copies, node ids for objects created in the branch (§ 5.8 "File identity").
+#[cfg(windows)]
+mod windows_identity;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

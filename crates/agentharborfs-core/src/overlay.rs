@@ -202,6 +202,43 @@ impl LowerFs for HostLowerFs {
         Ok(result)
     }
 
+    #[cfg(windows)]
+    fn identity(&self, abs_path: &Path) -> FsResult<Option<crate::LowerIdentity>> {
+        let host_path = self.to_host_path(abs_path);
+        match crate::win_host_object::query(&host_path) {
+            Ok(object) => Ok(Some(crate::LowerIdentity {
+                file_index: object.file_index,
+                links: object.links,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FsError::NotFound),
+            Err(e) => Err(FsError::Io(e)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn identities_in(&self, abs_dir: &Path) -> FsResult<Vec<(String, crate::LowerIdentity)>> {
+        let host_path = self.to_host_path(abs_dir);
+        match crate::win_host_object::list_dir(&host_path) {
+            // A listing carries no link count; a name that has others is
+            // found out when it is copied up (`FsCore::copy_up_from_lower`
+            // asks [`LowerFs::identity`]), which is the only time it matters.
+            Ok(entries) => Ok(entries
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.name,
+                        crate::LowerIdentity {
+                            file_index: e.file_index,
+                            links: 1,
+                        },
+                    )
+                })
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FsError::NotFound),
+            Err(e) => Err(FsError::Io(e)),
+        }
+    }
+
     fn readlink(&self, abs_path: &Path) -> FsResult<PathBuf> {
         let host_path = self.to_host_path(abs_path);
         std::fs::read_link(&host_path).map_err(|e| {

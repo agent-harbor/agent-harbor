@@ -10465,6 +10465,386 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
     );
 }
 
+/// The objects of one file-identity fixture directory, by label: two
+/// distinct files, a host hard-link pair, a file reached directly and
+/// through a junction, and a directory.
+const IDENTITY_LABELS: [(&str, &str); 7] = [
+    ("ONE", r"one.txt"),
+    ("TWO", r"two.txt"),
+    ("HLA", r"hl-a.txt"),
+    ("HLB", r"hl-b.txt"),
+    ("SUB3", r"sub\three.txt"),
+    ("LINKED3", r"linked\three.txt"),
+    ("SUB", r"sub"),
+];
+
+/// Populate `dir` with the [`IDENTITY_LABELS`] objects: `hl-b.txt` is a
+/// host hard link to `hl-a.txt`, and — with `host_junction` — `linked` a host
+/// junction to `sub`.
+fn identity_fixture_dir(dir: &std::path::Path, host_junction: bool) {
+    std::fs::create_dir_all(dir.join("sub")).expect("sub");
+    std::fs::write(dir.join("one.txt"), b"ONE").expect("one");
+    std::fs::write(dir.join("two.txt"), b"TWO").expect("two");
+    std::fs::write(dir.join("hl-a.txt"), b"HL").expect("hl-a");
+    std::fs::hard_link(dir.join("hl-a.txt"), dir.join("hl-b.txt")).expect("hard link");
+    std::fs::write(dir.join("sub").join("three.txt"), b"THREE").expect("three");
+    if !host_junction {
+        return;
+    }
+    // A junction needs no privilege; `mklink /J` makes one without a
+    // hand-built reparse buffer.
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let mut mklink = Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"));
+    mklink.args(["/c", "mklink", "/J"]).arg(dir.join("linked")).arg(dir.join("sub"));
+    let output = bounded_command::output_bounded(mklink);
+    assert!(
+        dir.join("linked").join("three.txt").exists(),
+        "mklink /J failed: {} {}",
+        output.stdout,
+        output.stderr
+    );
+}
+
+/// The `label=path` arguments of `drive_alias_probe identity` for `dir`.
+/// In the workspace the file is reached through `branch-link`, a junction the
+/// session creates in the branch, instead of through a host junction (see
+/// [`e2e_windows_sandbox_file_identity_is_the_objects`]).
+fn identity_items(dir: &std::path::Path, workspace: bool) -> Vec<String> {
+    IDENTITY_LABELS
+        .iter()
+        .map(|(label, rel)| {
+            if workspace && *label == "LINKED3" {
+                format!(r"{label}={}", dir.join(r"branch-link\three.txt").display())
+            } else {
+                format!("{label}={}", dir.join(rel).display())
+            }
+        })
+        .collect()
+}
+
+/// The identity classes `drive_alias_probe identity` reports per object.
+const IDENTITY_CLASSES: [&str; 4] = ["LISTED", "INFO", "ID128", "INTERNAL"];
+
+/// The `<volume serial>:<file index>` pair `GetFileInformationByHandle`
+/// reported for `<key>_<label>`, when it succeeded.
+fn identity_pair<'a>(
+    results: &'a std::collections::BTreeMap<String, String>,
+    key: &str,
+    label: &str,
+) -> Option<&'a str> {
+    results.get(&format!("{key}_{label}_INFO"))?.strip_prefix("OK:")
+}
+
+/// **Every object a sandboxed program can name has its own file identity,
+/// stable for the object's life, and a host object passed through has the
+/// host's** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8
+/// "File identity").
+///
+/// Programs decide whether two paths are the same file by the pair (volume
+/// serial number, file index): Rust's `same-file`, `std::fs` hard-link
+/// checks, MSYS2/Cygwin's `st_ino` and `readdir`'s `d_ino`. Since the
+/// 2026-10-05 volume change a redirected drive reports its host volume's
+/// serial number, and until this test's commit the WinFsp adapter reported
+/// file index 0 for every object it served, so every file in a carve-out, a
+/// read-only directory or (on the WinFsp transport) the workspace was the
+/// same file
+/// (`issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`,
+/// closed by this test's commit).
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
+/// probe reads, for each object of a fixture in the workspace, a carve-out
+/// and a read-only directory (all on the workspace's drive) and, when the
+/// machine has one, a carve-out on a second drive: the parent listing's
+/// `FileId`, `GetFileInformationByHandle`, `FileIdInfo` and
+/// `FileInternalInformation`; then it writes three workspace files and
+/// reads them all again. Required:
+///
+///  * a passthrough object (carve-out, read-only directory — served by the
+///    WinFsp adapter on both transports) reports exactly the host's identity
+///    in every class, except that `FileIdInfo` may fail
+///    `ERROR_INVALID_PARAMETER` as it does on every WinFsp volume (§ 5.8
+///    "File identity");
+///  * in the workspace (forwarded handles on the backstore, on both
+///    transports), distinct objects have distinct identities — the two names
+///    of a host hard link included once one of them has been written (the
+///    overlay has then made them two files) — a file reached through a
+///    junction the session made in the branch has the identity of the file
+///    reached directly, `FileInternalInformation` names the index
+///    `GetFileInformationByHandle` does, an identity survives a write, both
+///    serial numbers are the host volume's, and no identity is a passthrough
+///    object's. The workspace's listing `FileId`s are printed but not
+///    required
+///    (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`),
+///    and its fixture has no host junction
+///    (`issues/2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch.md`).
+#[test]
+fn e2e_windows_sandbox_file_identity_is_the_objects() {
+    const TEST: &str = "file_identity_is_the_objects";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let second_drive = temp_root_off_drive(&std::env::temp_dir());
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let carveout = tempfile::tempdir().expect("carve-out");
+        let readonly = tempfile::tempdir().expect("read-only dir");
+        let carveout2 = second_drive.as_deref().map(|r| tempdir_in_or_default(Some(r)));
+        let ws_dir = workspace.path().join("id");
+        // (key, directory, passthrough?)
+        let mut dirs: Vec<(&str, PathBuf, bool)> = vec![
+            ("WS", ws_dir.clone(), false),
+            ("CARVE", carveout.path().to_path_buf(), true),
+            ("RO", readonly.path().to_path_buf(), true),
+        ];
+        if let Some(c2) = &carveout2 {
+            dirs.push(("CARVE2", c2.path().to_path_buf(), true));
+        }
+        for (_, dir, passthrough) in &dirs {
+            identity_fixture_dir(dir, *passthrough);
+        }
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let identity_calls = |phase: &str| -> String {
+            dirs.iter()
+                .map(|(key, dir, passthrough)| {
+                    let items: Vec<String> = identity_items(dir, !passthrough)
+                        .iter()
+                        .map(|i| bash_single_quote(i))
+                        .collect();
+                    format!("\"$P\" identity {key}_{phase} {}; ", items.join(" "))
+                })
+                .collect()
+        };
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+        // The session first makes `branch-link`, a junction in the branch, to the
+        // workspace's `sub`. Phase A reads every identity; the writes then
+        // copy three workspace files up (one of them a hard-link name); phase
+        // B reads them all again.
+        // MSYS2 rewrites an argument starting with `/`, hence the exclusion.
+        let script = format!(
+            "P={probe}; MSYS2_ARG_CONV_EXCL='*' {cmd} /c mklink /J {branch_link} {sub} >/dev/null; \
+             echo \"BRANCH_LINK_RC=$?\"; \
+             {a}\"$P\" write W_ONE {ws_one} CHANGED; \"$P\" write W_HLA {ws_hla} CHANGED; \
+             \"$P\" write W_SUB3 {ws_sub3} CHANGED; \
+             {b}echo IDENTITY_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            cmd = bash_single_quote(&path_for_bash(&cmd_exe)),
+            branch_link = q(&ws_dir.join("branch-link")),
+            sub = q(&ws_dir.join("sub")),
+            a = identity_calls("A"),
+            b = identity_calls("B"),
+            ws_one = q(&ws_dir.join("one.txt")),
+            ws_hla = q(&ws_dir.join("hl-a.txt")),
+            ws_sub3 = q(&ws_dir.join("sub").join("three.txt")),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path());
+        if let Some(c2) = &carveout2 {
+            cmd.arg("--mount-rw").arg(c2.path());
+        }
+        cmd.args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("IDENTITY_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        if sandboxed.get("BRANCH_LINK_RC").map(String::as_str) != Some("0") {
+            violations.push(format!(
+                "({label}) the junction in the branch was not created: {:?}",
+                sandboxed.get("BRANCH_LINK_RC")
+            ));
+        }
+        for write in ["W_ONE", "W_HLA", "W_SUB3"] {
+            if sandboxed.get(write).map(String::as_str) != Some("OK") {
+                violations.push(format!("({label}) {write}={:?}", sandboxed.get(write)));
+            }
+        }
+        let mut lines = Vec::new();
+        // The host's answers, after the session: a passthrough object is the
+        // host's own. In the
+        // workspace the host has no `branch-link` (it is the branch's), so its
+        // `LINKED3` is absent there.
+        let mut host = std::collections::BTreeMap::new();
+        for (key, dir, passthrough) in &dirs {
+            let mut args: Vec<std::ffi::OsString> =
+                vec!["identity".into(), format!("HOST_{key}").into()];
+            args.extend(identity_items(dir, !passthrough).into_iter().map(Into::into));
+            let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+            host.extend(host_probe_report(&refs));
+        }
+        // Every passthrough identity of the session, for the collision check.
+        let mut passthrough_pairs: std::collections::BTreeSet<String> = Default::default();
+        for (key, _, passthrough) in &dirs {
+            for phase in ["A", "B"] {
+                for (obj, _) in IDENTITY_LABELS {
+                    for class in IDENTITY_CLASSES {
+                        let name = format!("{key}_{phase}_{obj}_{class}");
+                        let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+                        let want = host
+                            .get(&format!("HOST_{key}_{obj}_{class}"))
+                            .map(String::as_str)
+                            .unwrap_or("<missing>");
+                        lines.push(format!("  {name}: host={want} sandbox={got}"));
+                        if !passthrough {
+                            // A workspace listing is the interpose shim's,
+                            // synthesized from the daemon's entries, on both
+                            // transports
+                            // (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`);
+                            // only printed here.
+                            if class != "LISTED" && !got.starts_with("OK:") {
+                                violations.push(format!("({label}) {name} failed: {got}"));
+                            }
+                            continue;
+                        }
+                        // `FileIdInfo` on an object the WinFsp volume serves
+                        // fails `ERROR_INVALID_PARAMETER` (§ 5.8 "File
+                        // identity"): it is never answered with another
+                        // object's identity.
+                        let ok = got == want || (class == "ID128" && got == "ERR:87");
+                        if !ok {
+                            violations.push(format!(
+                                "({label}) {name}: a passthrough object reports `{got}`, the host `{want}`"
+                            ));
+                        }
+                    }
+                    if *passthrough {
+                        if let Some(pair) =
+                            identity_pair(&sandboxed, &format!("{key}_{phase}"), obj)
+                        {
+                            passthrough_pairs.insert(pair.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // The workspace: identities of the branch's own objects.
+        let ws = |phase: &str, obj: &str| identity_pair(&sandboxed, &format!("WS_{phase}"), obj);
+        let host_serial = |class: &str| {
+            host.get(&format!("HOST_WS_ONE_{class}"))
+                .and_then(|v| v.strip_prefix("OK:"))
+                .and_then(|v| v.split(':').next())
+                .unwrap_or("<missing>")
+                .to_string()
+        };
+        let (host_ws_serial, host_ws_serial_128) = (host_serial("INFO"), host_serial("ID128"));
+        for phase in ["A", "B"] {
+            for (obj, _) in IDENTITY_LABELS {
+                let Some(pair) = ws(phase, obj) else {
+                    continue;
+                };
+                let (serial, index) = pair.split_once(':').unwrap_or((pair, ""));
+                if serial != host_ws_serial {
+                    violations.push(format!(
+                        "({label}) WS_{phase}_{obj}: volume serial {serial}, the host's is {host_ws_serial}"
+                    ));
+                }
+                if passthrough_pairs.contains(pair) {
+                    violations.push(format!(
+                        "({label}) WS_{phase}_{obj}: identity {pair} is also a passthrough object's"
+                    ));
+                }
+                let name = format!("WS_{phase}_{obj}_INTERNAL");
+                if let Some(got) = sandboxed.get(&name).and_then(|v| v.strip_prefix("OK:")) {
+                    if got != index {
+                        violations.push(format!(
+                            "({label}) {name}={got} differs from the handle's file index {index}"
+                        ));
+                    }
+                }
+                let name = format!("WS_{phase}_{obj}_ID128");
+                if let Some(got) = sandboxed.get(&name).and_then(|v| v.strip_prefix("OK:")) {
+                    if got.split(':').next() != Some(host_ws_serial_128.as_str()) {
+                        violations.push(format!(
+                            "({label}) {name}={got}: the host volume's serial is {host_ws_serial_128}"
+                        ));
+                    }
+                }
+            }
+            // Distinct objects, distinct identities; the junction in the
+            // branch reaches the same object as the direct path.
+            let distinct: &[&str] = if phase == "A" {
+                &["ONE", "TWO", "SUB3", "SUB"]
+            } else {
+                &["ONE", "TWO", "HLA", "HLB", "SUB3", "SUB"]
+            };
+            for (i, a) in distinct.iter().enumerate() {
+                for b in &distinct[i + 1..] {
+                    if let (Some(x), Some(y)) = (ws(phase, a), ws(phase, b)) {
+                        if x == y {
+                            violations.push(format!(
+                                "({label}) WS_{phase}: {a} and {b} are different files and both report {x}"
+                            ));
+                        }
+                    }
+                }
+            }
+            if ws(phase, "LINKED3") != ws(phase, "SUB3") {
+                violations.push(format!(
+                    "({label}) WS_{phase}: sub\\three.txt reports {:?}, the same file through a junction {:?}",
+                    ws(phase, "SUB3"),
+                    ws(phase, "LINKED3")
+                ));
+            }
+        }
+        // An identity is the object's for its life: writing (copying up) a
+        // file does not change it.
+        for (obj, _) in IDENTITY_LABELS {
+            if obj.starts_with("HL") {
+                continue;
+            }
+            if ws("A", obj) != ws("B", obj) {
+                violations.push(format!(
+                    "({label}) WS {obj} changed identity across the writes: {:?} -> {:?}",
+                    ws("A", obj),
+                    ws("B", obj)
+                ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A session whose roots span two drives runs like a single-drive one.**
 ///
 /// `Local-Sandboxing-on-Windows.md` § 5.8 redirects every drive a session's

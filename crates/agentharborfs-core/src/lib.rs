@@ -31,6 +31,8 @@ pub mod reflink;
 pub mod session_backstore;
 pub mod storage;
 pub mod vfs;
+#[cfg(windows)]
+pub mod win_host_object;
 pub mod workspace;
 
 // Re-export main types

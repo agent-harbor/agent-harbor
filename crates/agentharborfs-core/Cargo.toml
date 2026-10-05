@@ -47,3 +47,12 @@ libc = { workspace = true }
 # like its long spelling (Windows-Sandbox-Transparency M3).
 [target.'cfg(windows)'.dependencies]
 ah-win-short-names = { workspace = true }
+# `win_host_object`: a host object's file index, times and attributes from one
+# handle (`NtQueryInformationFile`), and directory listings with each entry's
+# index (`GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`), for the
+# lower layer's object identities and the WinFsp adapter's passthrough.
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+] }

@@ -769,6 +769,60 @@ pub struct FsStats {
     pub bytes_spilled: u64,
 }
 
+/// What identifies a file-system object for as long as it exists, as a file
+/// system that reports file identities gives it — Windows'
+/// `FileInternalInformation::IndexNumber`, which with the volume serial
+/// number is what programs compare to decide whether two paths name the same
+/// file (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.8 "File
+/// identity"). [`FsCore::object_identity_in_branch`](crate::FsCore::object_identity_in_branch)
+/// answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectIdentity {
+    /// A node of the core with no host object of its own: created in a
+    /// branch, or copied up from a lower object that other names also reach
+    /// (a hard link — the copy is then a different file from the object the
+    /// other names still show). Its node id: unique in the core, kept for
+    /// the node's life, renames included.
+    Node(u64),
+    /// A host object's own file index: a lower-layer object the branch has
+    /// not changed, or the node it was copied up into, which keeps it — the
+    /// object the program saw before the copy-up is the one it sees after,
+    /// and the host object is no longer reachable under that name.
+    Host(u64),
+}
+
+impl ObjectIdentity {
+    /// Set on every [`ObjectIdentity::Node`] index: bit 47, with the top 16
+    /// bits zero. An NTFS file index is an MFT segment reference — a 48-bit
+    /// record number under a 16-bit sequence number that is never 0 for a
+    /// record in use, and record numbers bounded by the MFT's size (2^47
+    /// records would be a 128 PiB MFT) — and a ReFS index carries its own
+    /// tag in the top bits (measured 2026-10-05: `0x6000…`, `0x3000…`), so no
+    /// host object on the volume a redirected drive reports has an index in
+    /// this range.
+    /// <https://learn.microsoft.com/windows/win32/devnotes/mft-segment-reference>
+    pub const NODE_INDEX_TAG: u64 = 1 << 47;
+
+    /// The 64-bit file index this identity is reported as: the host's own,
+    /// or the node id in the [`Self::NODE_INDEX_TAG`] range (node ids are
+    /// allocated from 1 upward and stay far below 2^47).
+    pub fn file_index(self) -> u64 {
+        match self {
+            ObjectIdentity::Host(index) => index,
+            ObjectIdentity::Node(id) => Self::NODE_INDEX_TAG | (id & (Self::NODE_INDEX_TAG - 1)),
+        }
+    }
+}
+
+/// The host's identity of a lower-layer object ([`LowerFs::identity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LowerIdentity {
+    /// The host's 64-bit file index.
+    pub file_index: u64,
+    /// How many names (hard links) the object has.
+    pub links: u32,
+}
+
 /// Lower filesystem provider trait for overlay mode
 /// This trait defines the interface to read from the underlying ("lower") filesystem
 /// when no upper entry exists in the overlay branch.
@@ -794,6 +848,27 @@ pub trait LowerFs: Send + Sync {
 
     /// List extended attributes from the lower filesystem
     fn listxattr(&self, abs_path: &std::path::Path) -> crate::error::FsResult<Vec<String>>;
+
+    /// The host's identity of the object at `abs_path`, a final link not
+    /// followed: `Ok(None)` when it exists but the platform reports no
+    /// identity the core uses (everywhere but Windows), `FsError::NotFound`
+    /// when it does not exist.
+    fn identity(
+        &self,
+        abs_path: &std::path::Path,
+    ) -> crate::error::FsResult<Option<LowerIdentity>> {
+        self.stat(abs_path).map(|_| None)
+    }
+
+    /// The host identities of the entries of the directory at `abs_dir`, by
+    /// name, from one listing; empty where the platform reports none.
+    fn identities_in(
+        &self,
+        abs_dir: &std::path::Path,
+    ) -> crate::error::FsResult<Vec<(String, LowerIdentity)>> {
+        let _ = abs_dir;
+        Ok(Vec::new())
+    }
 }
 
 /// Backstore trait for managing upper layer storage

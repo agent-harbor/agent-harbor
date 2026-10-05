@@ -4681,3 +4681,48 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   every object, which is why open by file ID cannot work; that is a separate
   gap, filed as
   `issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`.
+
+### 2026-10-05 — Every object a redirected drive serves has its own file identity
+
+- **Measured.** A new probe, `drive_alias_probe identity`, reads for each
+  object the parent listing's `FileId`, `GetFileInformationByHandle`
+  (serial, index), `FileIdInfo` and `FileInternalInformation`, on the host
+  and in the sandbox. On 838b6c5ef, on both transports (interpose with the
+  map on, WinFsp), every carve-out and read-only-passthrough object — on the
+  ReFS workspace drive and on an NTFS second drive — reported index 0 in all
+  three 64-bit forms: two different files were the same file (host serial,
+  0). `FileIdInfo` fails `ERROR_INVALID_PARAMETER` on the WinFsp volume,
+  even outside the sandbox: WinFsp does not implement `FileIdInformation`.
+  The workspace was not affected: its objects are forwarded handles on the
+  backstore on both transports (every open copies up), and report the
+  copies' indexes. 252 violations in all
+  (`e2e_windows_sandbox_file_identity_is_the_objects`).
+- **The rule.** A passthrough object reports the host's index (and its own
+  four times, which were the modification time four times); the adapter now
+  reads a host object from one handle (`NtQueryInformationFile(FileAllInformation)`
+  in `agentharborfs_core::win_host_object`, replacing
+  `std::fs::symlink_metadata`, whose index accessor is unstable) and lists a
+  host directory from one handle with `FileIdBothDirectoryInformation`,
+  whose `EaSize` carries a link's tag — a listing no longer opens each link
+  for its tag. A branch object the adapter serves reports
+  `FsCore::object_identity_in_branch`: an unchanged lower object's host
+  index, pinned on the node its copy-up makes (so the identity survives the
+  copy-up every open performs) unless the lower object has other names;
+  otherwise its node id with bit 47 set and the top 16 bits zero, a range
+  measured unused by both host file systems here (ReFS indexes carry
+  `0x6000…`/`0x3000…` in the top bits, NTFS a non-zero sequence number).
+- **Proof.** The e2e test passes with the fix; it requires every passthrough
+  identity to be the host's, and in the workspace distinct objects distinct
+  (a hard-link name written in the sandbox included), a branch junction to
+  reach its target's identity, identities to survive writes and never to
+  equal a passthrough object's. The adapter's `file_identity_tests` fail
+  with the three index assignments reverted; `FsCore`'s
+  `tests/windows_identity.rs` fail with copy-up pinning removed (2 of 4) and
+  with pinning made unconditional (the hard-link test).
+- **Found on the way, filed.** Workspace listings report `FileId` 0 (the
+  shim synthesizes them from the daemon's entries); a junction already in
+  the workspace is not followed in the branch, so the file behind it is
+  copied up twice and diverges; replacing a file the adapter serves
+  (`CREATE_ALWAYS`, `cmd`'s `>`) fails with "Incorrect function" — no
+  `Overwrite` callback. Open by file ID stays unadvertised: WinFsp has no
+  open-by-ID path, so correct indexes do not make it work.

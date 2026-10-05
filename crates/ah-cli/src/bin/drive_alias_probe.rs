@@ -67,6 +67,14 @@
 //!   extended attributes, open by file ID, POSIX unlink) on new files in
 //!   `<dir>`: `<key>_<FLAG>=OK`, `FAIL:<what>` (the calls succeeded but the
 //!   feature did not do what it promises) or `ERR:<code>`.
+//! * `identity <key> <label>=<path>…` — every identity a program can read
+//!   for the object each path names (`Local-Sandboxing-on-Windows.md` § 5.8
+//!   "File identity"): `<key>_<label>_LISTED` (the `FileId` of the parent
+//!   directory's `FileIdBothDirectoryInfo` listing, read before the object
+//!   is opened), and on one handle `_INFO` (`GetFileInformationByHandle`:
+//!   `<volume serial>:<file index>`), `_ID128` (`FileIdInfo`:
+//!   `<volume serial>:<128-bit id>`) and `_INTERNAL`
+//!   (`FileInternalInformation`).
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -1708,6 +1716,174 @@ mod win {
         );
     }
 
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
+    const FILE_ID_INFO_CLASS: u32 = 0x12;
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdBothDirectoryInfo` and its restart
+    /// form.
+    const FILE_ID_BOTH_DIRECTORY_INFO_CLASS: u32 = 0x0a;
+    const FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS: u32 = 0x0b;
+    /// `FILE_INFORMATION_CLASS::FileInternalInformation`.
+    const FILE_INTERNAL_INFORMATION_CLASS: u32 = 6;
+    const FILE_READ_ATTRIBUTES_: u32 = 0x80;
+    const FILE_LIST_DIRECTORY_: u32 = 0x01;
+    const SYNCHRONIZE_: u32 = 0x0010_0000;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    /// `GetFileInformationByHandle`: `<serial>:<index>`, the pair programs
+    /// compare to decide whether two handles name the same file (Rust's
+    /// `same-file`, `std::fs` hard-link checks).
+    fn identity_by_handle(h: HANDLE) -> Result<String, u32> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: plain-data out structure.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `h` is live and `info` writable.
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return Err(last_error());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Ok(format!("{:08x}:{index:016x}", info.dwVolumeSerialNumber))
+    }
+
+    /// `GetFileInformationByHandleEx(FileIdInfo)`: `<serial>:<128-bit id>`.
+    fn identity_128(h: HANDLE) -> Result<String, u32> {
+        // FILE_ID_INFO: ULONGLONG VolumeSerialNumber; FILE_ID_128 FileId.
+        let mut info = [0u64; 3];
+        // SAFETY: `info` is writable for 24 bytes.
+        if unsafe {
+            GetFileInformationByHandleEx(h, FILE_ID_INFO_CLASS, info.as_mut_ptr().cast(), 24)
+        } == 0
+        {
+            return Err(last_error());
+        }
+        Ok(format!("{:016x}:{:016x}{:016x}", info[0], info[2], info[1]))
+    }
+
+    /// `NtQueryInformationFile(FileInternalInformation)`: the file system's
+    /// 64-bit file index, as the I/O manager returns it.
+    fn identity_internal(h: HANDLE) -> Result<String, u32> {
+        let mut index = 0u64;
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `index` is writable for 8 bytes, `iosb` for the call.
+        let status = unsafe {
+            NtQueryInformationFile(
+                h,
+                &mut iosb,
+                (&mut index as *mut u64).cast(),
+                8,
+                FILE_INTERNAL_INFORMATION_CLASS,
+            )
+        };
+        if status < 0 {
+            return Err(status as u32);
+        }
+        Ok(format!("{index:016x}"))
+    }
+
+    /// The `FileId` the parent directory's `FileIdBothDirectoryInfo` listing
+    /// reports for `path`'s last component (MSYS2/Cygwin's `readdir` takes
+    /// `d_ino` from it), matched case-insensitively.
+    fn identity_listed(path: &str) -> Result<String, u32> {
+        let (dir, name) = path.rsplit_once('\\').ok_or(87u32)?;
+        let dir = if dir.ends_with(':') {
+            format!(r"{dir}\")
+        } else {
+            dir.to_string()
+        };
+        with_handle(
+            &dir,
+            FILE_LIST_DIRECTORY_ | SYNCHRONIZE_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+            |h| {
+                let mut buf = vec![0u64; 8192];
+                let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+                loop {
+                    // SAFETY: `buf` is writable for its byte length.
+                    let ok = unsafe {
+                        GetFileInformationByHandleEx(
+                            h,
+                            class,
+                            buf.as_mut_ptr().cast(),
+                            (buf.len() * 8) as u32,
+                        )
+                    };
+                    if ok == 0 {
+                        return Err(last_error());
+                    }
+                    class = FILE_ID_BOTH_DIRECTORY_INFO_CLASS;
+                    // SAFETY: plain bytes of the `u64` storage.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8)
+                    };
+                    // FILE_ID_BOTH_DIR_INFO: NextEntryOffset @0, FileNameLength
+                    // @60, FileId @96, FileName @104.
+                    let mut at = 0usize;
+                    loop {
+                        let next = u32_at(bytes, at) as usize;
+                        let name_len = u32_at(bytes, at + 60) as usize;
+                        let entry = utf16_at(bytes, at + 104, name_len);
+                        if entry.eq_ignore_ascii_case(name) {
+                            return Ok(format!("{:016x}", u64_at(bytes, at + 96)));
+                        }
+                        if next == 0 {
+                            break;
+                        }
+                        at += next;
+                    }
+                }
+            },
+        )
+    }
+
+    /// `identity <key> <label>=<path>…` — for each path, every identity a
+    /// program can read for the object it names: the parent listing's
+    /// `FileId` (taken first, before the object is opened), then on one
+    /// handle `GetFileInformationByHandle`, `FileIdInfo` and
+    /// `FileInternalInformation`.
+    fn identity(key: &str, items: &[String]) {
+        for item in items {
+            let Some((label, path)) = item.split_once('=') else {
+                continue;
+            };
+            let k = format!("{key}_{label}");
+            print_result(&format!("{k}_LISTED"), identity_listed(path));
+            match open_with(
+                path,
+                FILE_READ_ATTRIBUTES_,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            ) {
+                Ok(h) => {
+                    print_result(&format!("{k}_INFO"), identity_by_handle(h));
+                    print_result(&format!("{k}_ID128"), identity_128(h));
+                    print_result(&format!("{k}_INTERNAL"), identity_internal(h));
+                    // SAFETY: closes the handle opened above.
+                    unsafe { CloseHandle(h) };
+                }
+                Err(code) => {
+                    for class in ["INFO", "ID128", "INTERNAL"] {
+                        println!("{k}_{class}=ERR:{code}");
+                    }
+                }
+            }
+        }
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -1759,6 +1935,10 @@ mod win {
             }
             "features" => {
                 features(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "identity" => {
+                identity(&arg(2), args.get(3..).unwrap_or_default());
                 std::process::ExitCode::SUCCESS
             }
             "read" => {
