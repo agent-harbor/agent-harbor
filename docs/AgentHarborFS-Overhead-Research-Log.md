@@ -4588,3 +4588,96 @@ letter's entries in `QueryDosDevice(NULL)`, `GetLogicalDrives` and
   redirected root describe the WinFsp volume (`AgentHarborFS`, one serial for
   every drive, a fixed 1 GiB size); the adapter answers those, so it is a
   different defect, filed under `issues/`.
+
+### 2026-10-05 — A redirected drive reports its host volume's information, sizes and the features that work
+
+Confirmed on `agents` @ `7d347a313` with the `drive_alias_probe volume`
+battery extended to everything a volume says about itself
+(`GetVolumeInformationW`, `GetVolumeInformationByHandleW`,
+`GetDiskFreeSpaceW`, `GetDiskFreeSpaceExW`, and `NtQueryVolumeInformationFile`
+for the volume, size, device, attribute, full-size, sector-size and extended
+full-size classes on the root and on a directory, with short buffers), run on
+the host and in `ah sandbox`; workspace on `D:` (ReFS Dev Drive), carve-out,
+read-only and blacklist roots on `C:` (NTFS). The two transports answered
+identically:
+
+- Every path the WinFsp volume serves (drive roots, carve-out, read-only
+  directory) answered as the AgentHarborFS volume: `AgentHarborFS`, label
+  `AgentHarborFS`, serial `0xa11f5001` for both drives, flags `0x00040086`,
+  1 × 4096-byte sectors, a 1 073 741 824-byte disk with all of it free, device
+  characteristics `0x20` (host `0x20020`), no `FileFsFullSizeInformationEx`,
+  and short-buffer failures shaped by the 13-character name
+  (`ERROR_MORE_DATA` where the host fails `ERROR_BAD_LENGTH`).
+- A **workspace** object is forwarded on both transports — in the WinFsp
+  transport too, the shim hands workspace opens to the interpose daemon — to a
+  handle on the backstore (`D:\AgentHarbor\agentharborfs-backstores\…`), so a
+  handle on it answered as the backstore's ReFS volume, every ReFS flag
+  included (`0x5fc636cf`: block refcounting, integrity streams, hard links,
+  open by file ID, …). One drive, two answers depending on the path asked
+  about.
+
+A new `drive_alias_probe features` battery tries the feature behind each
+`FILE_*` flag. In the workspace (forwarded handles on the ReFS backstore):
+case-preserved and Unicode names, ACLs, named streams, hard links, extended
+attributes and POSIX unlink work; open by file ID fails; a sparse flag is set
+but never reported; a junction set on a handle could not be read back through
+the same handle (`ERROR_NOT_A_REPARSE_POINT`). In the carve-out (WinFsp
+passthrough to NTFS): only case-preserved and Unicode names and reparse points
+work; named streams (`ERROR_INVALID_FUNCTION`), ACLs and hard links
+(`ERROR_NOT_SUPPORTED`), extended attributes
+(`STATUS_INVALID_DEVICE_REQUEST`), POSIX unlink and open by file ID
+(`ERROR_INVALID_PARAMETER`), sparse files, object IDs and compression
+(`ERROR_INVALID_FUNCTION`) fail. So the WinFsp volume advertised named
+streams, which fail, and a workspace handle advertised everything ReFS has.
+
+- **Fix.** The shim answers `NtQueryVolumeInformationFile` — the layer under
+  every API above — for a handle on a redirected drive from the drive's host
+  volume (its root opened by the launcher-published NT device name). It finds
+  the drive from the handle map for a forwarded handle, else from the handle's
+  object name: the letter whose branch view (`\branches\<id>[@<L>]`, from the
+  letter's live link target) the name passes through, else the letter whose
+  host volume it is on. A first version opened each view to learn its full
+  object name; the escape census caught those opens as unclassified adapter
+  operations, so the view is now recognized by its last components, without
+  asking any file system. Identity, geometry and total size are the host's; the feature flags
+  are the host's restricted to the set implemented on both transports for
+  branch and passthrough objects alike — case-preserved names, Unicode names,
+  reparse points (`agentharborfs_proto::volume_features`) — and
+  `SupportsObjects` is `FALSE`; free space is the smaller of the host
+  volume's and the overlay store's, which is what the serving volume answers
+  for the handle (the adapter now reports its backstore's volume instead of a
+  fixed 1 GiB; a forwarded handle is on the backstore). The junction gap is
+  fixed in the shim: a successful `FSCTL_SET_REPARSE_POINT` on a workspace
+  handle records the link on the handle, as the delete path already cleared
+  it. The per-flag decisions are tabulated in `Local-Sandboxing-on-Windows.md`
+  § 5.8 "What a redirected drive letter reports".
+- **Free space, the choice.** A write through a redirected letter lands on
+  that volume (carve-out) or in the store (everything the branch captures);
+  the caller cannot say which, so the answer never promises more than either
+  has. With the store on `D:`, `D:` reports its own free space and `C:`
+  reports `D:`'s (215 GB rather than 271 GB). It is the host's exact answer
+  whenever the store shares the drive's volume.
+- **Proof.** `e2e_windows_sandbox_redirected_drives_report_their_host_volume`
+  now compares every volume key by kind (identity exactly, flags against the
+  host's restricted to the supported set, free space no more than the
+  host's), on a workspace, a carve-out and a read-only directory, on both
+  transports, and requires every feature the sandbox advertises to work in
+  the workspace and the carve-out (and, on the host, every feature the host
+  advertises — the probe's own check). On the pre-fix shim and adapter it
+  fails with 180 violations (the identity, size and flag rows above for both
+  drives and transports, plus named streams and the same-handle junction as
+  advertised-but-failing); with the fix it passes. Unit tests:
+  `agentharborfs_proto::volume_features::tests` (flag restriction, buffer
+  patching, clamping in allocation units), the shim's `volume_info::tests`
+  (drive from an object name, by whole components and longest prefix), the
+  adapter's `volume_space_tests`.
+- **What it costs.** One `NtQueryObject` per volume query on a handle the
+  shim did not forward, plus a cached copy for the identity classes and a
+  live host query for the size classes. Not benchmarked.
+- **Not changed.** The adapter's own answer outside the hook (at the mount
+  point, or for code that bypasses the shim) is still the AgentHarborFS
+  volume's identity and `VolumeParams` flags, with named streams on because
+  WinFsp ties name parsing to that bit. The adapter reports file index 0 for
+  every object, which is why open by file ID cannot work; that is a separate
+  gap, filed as
+  `issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`.

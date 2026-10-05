@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-10-04
-  :revision: 8
+  :last_updated: 2026-10-05
+  :revision: 9
   :status: completed
   :current_milestone: M6 completed 2026-10-03; the initiative is complete — links (workspace, carve-out, both transports) and drive-letter aliases are virtualized, not refused; the spec (§ 1.2, § 5.11) describes the shipped behaviour, and the full Windows AgentHarborFS e2e file passes on both transports.
-  :next_steps: None in this initiative. Both defects found during M5 are fixed (2026-10-03 and 2026-10-04, see the follow-up notes under M5); what remains — the WinFsp volume answering GetVolumeInformationW / GetDiskFreeSpaceExW for a redirected drive with its own name, serial and size — is tracked in issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md.
+  :next_steps: None in this initiative. Both defects found during M5 are fixed (2026-10-03 and 2026-10-04), and so is the last answer a redirected drive gave as the AgentHarborFS volume — its volume information and size (2026-10-05); see the follow-up notes under M5.
   :executive_summary: Replace the remaining refuse-on-create behaviour of the Windows sandbox (links and drive-letter aliases) with virtualization inside the branch and the session's private namespaces, so software inside the sandbox sees a normally working system while the host stays isolated.
   :END:
 
@@ -465,6 +465,16 @@
     =GetVolumePathNameW=), while session aliases keep their own answers
     (=Local-Sandboxing-on-Windows.md= § 5.8 "What a redirected drive letter
     reports"; =e2e_windows_sandbox_redirected_drives_report_their_host_volume=).
+
+    Follow-up (2026-10-05): a redirected drive also reports its host
+    volume's identity, geometry and sizes — =GetVolumeInformationW=,
+    =GetVolumeInformationByHandleW=, =GetDiskFreeSpaceW/ExW= and
+    =NtQueryVolumeInformationFile= — with the feature flags restricted to
+    those AgentHarborFS implements on both transports (case-preserved and
+    Unicode names, reparse points) and the free space bounded by the overlay
+    store's (§ 5.8 "What a redirected drive letter reports", the flag table;
+    =e2e_windows_sandbox_redirected_drives_report_their_host_volume= with the
+    probe's new =features= battery).
 
 ** M6: Retire the interim note and gate regressions
    :PROPERTIES:

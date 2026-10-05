@@ -398,7 +398,7 @@ const OBJECT_NAME_INFORMATION: u32 = 1;
 /// `NtQueryObject` is deliberately used rather than
 /// `GetFinalPathNameByHandleW`: the latter is a Win32 wrapper that re-enters
 /// the very hooks this function is called from.
-fn query_handle_nt_name(root: HANDLE) -> Option<String> {
+pub(crate) fn query_handle_nt_name(root: HANDLE) -> Option<String> {
     if root.is_null() {
         return None;
     }
@@ -3108,7 +3108,17 @@ unsafe fn set_reparse_point_in_branch(
         kind,
         true,
     )) {
-        Some(Ok(Response::LinkCreate(_))) => STATUS_SUCCESS,
+        Some(Ok(Response::LinkCreate(_))) => {
+            // The handle now names the link, as it does on NTFS once the
+            // reparse point is set: `FSCTL_GET_REPARSE_POINT` and
+            // `FSCTL_DELETE_REPARSE_POINT` on this same handle answer for the
+            // link (the mirror of `delete_reparse_point_in_branch` clearing
+            // the tag). Until 2026-10-05 the handle kept the tag it was
+            // opened with, 0, so a set followed by a get on one handle failed
+            // `STATUS_NOT_A_REPARSE_POINT` (`drive_alias_probe features`).
+            super::handle_map::get().set_reparse_tag(handle, tag);
+            STATUS_SUCCESS
+        }
         Some(Ok(ref resp @ Response::Error(_))) => daemon_error_to_ntstatus(resp),
         Some(Ok(_)) => STATUS_UNSUCCESSFUL,
         Some(Err(_)) | None => STATUS_DAEMON_UNREACHABLE,

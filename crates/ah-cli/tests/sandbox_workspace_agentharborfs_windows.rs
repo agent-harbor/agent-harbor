@@ -10139,34 +10139,116 @@ fn e2e_windows_sandbox_drive_aliases_are_refused_without_the_device_map() {
     );
 }
 
-/// The keys of a `drive_alias_probe volume` run that describe what a drive
-/// letter names — each must read the same inside the sandbox as on the host.
-const VOLUME_REPORT_KEYS: &[&str] = &[
-    "QDD_W",
-    "QDD_A",
-    "QDD_SMALL",
-    "NT_LINK",
-    "QDD_LIST",
-    "VOLUME_NAME",
-    "VOLUME_NAME_SMALL",
-    "VOLUME_PATH",
-    "VOLUME_PATH_SMALL",
-    "DRIVE_TYPE",
-    "LOGICAL_DRIVE",
-];
+/// How a key of a `drive_alias_probe volume` run is compared with the host's
+/// answer (the probe names the kind by the key's suffix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VolumeKeyKind {
+    /// Exactly the host's answer.
+    Exact,
+    /// `FILE_*` feature flags: the host's, restricted to the features
+    /// AgentHarborFS supports
+    /// (`agentharborfs_proto::volume_features::sandbox_file_system_attributes`).
+    Flags,
+    /// Free space in bytes: never more than the host volume has (allowing for
+    /// what the machine frees between the two runs), and bounded by the
+    /// overlay store's free space inside the sandbox.
+    Free,
+}
 
-/// Run `drive_alias_probe volume <key> <letter> <path>` on the host, outside
-/// any sandbox: the answers a normal system gives.
-fn host_volume_report(
-    key: &str,
-    letter: char,
-    path: &std::path::Path,
-) -> std::collections::BTreeMap<String, String> {
+fn volume_key_kind(name: &str) -> VolumeKeyKind {
+    if name.ends_with("_FLAGS") {
+        VolumeKeyKind::Flags
+    } else if name.ends_with("_FREE") {
+        VolumeKeyKind::Free
+    } else {
+        VolumeKeyKind::Exact
+    }
+}
+
+/// Free space other work on this machine may release between the host's
+/// probe run and the sandbox's: a sandbox answer this much above the host's
+/// is not a measurement artefact.
+const VOLUME_FREE_SPACE_SLACK: u64 = 8 << 30;
+
+/// `None` when the sandbox's answer for `name` is the one the host's answer
+/// `host` requires, else what is wrong.
+fn volume_key_violation(name: &str, host: &str, sandbox: &str) -> Option<String> {
+    let number = |value: &str, hex: bool| -> Option<u64> {
+        let digits = value.strip_prefix("OK:")?;
+        if hex {
+            u64::from_str_radix(digits.trim_start_matches("0x"), 16).ok()
+        } else {
+            digits.parse().ok()
+        }
+    };
+    let kind = volume_key_kind(name);
+    // A failure, and every exact answer, must be the host's own.
+    if kind == VolumeKeyKind::Exact || !host.starts_with("OK:") {
+        return (!sandbox.eq_ignore_ascii_case(host))
+            .then(|| format!("{name}: the host answers `{host}`, the sandbox `{sandbox}`"));
+    }
+    match kind {
+        VolumeKeyKind::Flags => {
+            let host_flags = number(host, true).and_then(|f| u32::try_from(f).ok())?;
+            let want =
+                agentharborfs_proto::volume_features::sandbox_file_system_attributes(host_flags);
+            (number(sandbox, true) != Some(u64::from(want))).then(|| {
+                format!(
+                    "{name}: the host's flags {host_flags:#010x} restricted to the supported set \
+                     are {want:#010x}, the sandbox answers `{sandbox}`"
+                )
+            })
+        }
+        VolumeKeyKind::Free => {
+            let host_bytes = number(host, false)?;
+            match number(sandbox, false) {
+                Some(got) if got <= host_bytes.saturating_add(VOLUME_FREE_SPACE_SLACK) => None,
+                _ => Some(format!(
+                    "{name}: the host has {host_bytes} bytes free, the sandbox answers `{sandbox}`"
+                )),
+            }
+        }
+        VolumeKeyKind::Exact => None,
+    }
+}
+
+/// Run `drive_alias_probe <args>` on the host, outside any sandbox: the
+/// answers a normal system gives.
+fn host_probe_report(args: &[&std::ffi::OsStr]) -> std::collections::BTreeMap<String, String> {
     let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
     let mut cmd = Command::new(&probe);
-    cmd.args(["volume", key, &format!("{letter}:")]).arg(path);
+    cmd.args(args);
     let output = bounded_command::output_bounded(cmd);
     drive_alias_results(&output.stdout)
+}
+
+/// The `drive_alias_probe features` checks that failed for features
+/// `flags` advertises, among the results keyed `<key>_<FLAG>`. A feature the
+/// probe has no check for (`FILE_SUPPORTS_ENCRYPTION`, among others) is not
+/// counted.
+fn advertised_features_that_fail(
+    results: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    flags: u32,
+) -> Vec<String> {
+    agentharborfs_proto::volume_features::DOCUMENTED_FILE_SYSTEM_ATTRIBUTES
+        .iter()
+        .filter(|(flag, _)| flags & flag != 0)
+        .filter_map(|(_, name)| {
+            let check = format!("{key}_{}", name.trim_start_matches("FILE_"));
+            let got = results.get(&check)?;
+            (got != "OK").then(|| format!("{name} is advertised, but {check}={got}"))
+        })
+        .collect()
+}
+
+/// The `…_VOLUME_FLAGS` of a `volume` run, parsed.
+fn reported_volume_flags(
+    results: &std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Option<u32> {
+    let value = results.get(&format!("{key}_VOLUME_FLAGS"))?.strip_prefix("OK:0x")?;
+    u32::from_str_radix(value, 16).ok()
 }
 
 /// **A drive letter the § 5.8 map redirects reports the volume it names on the
@@ -10178,25 +10260,35 @@ fn host_volume_report(
 /// reads the letter's definition said so: `QueryDosDevice("C:")` answered
 /// `\Device\HarddiskVolumeN\…\agentharborfs\branches\<id>` instead of
 /// `\Device\HarddiskVolumeN`
-/// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`,
+/// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`).
+/// Until 2026-10-05 every API that asks the volume about itself was answered
+/// by the AgentHarborFS stack: on the WinFsp volume, file system
+/// `AgentHarborFS`, one serial number for every drive and a fixed 1 GiB disk
+/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`,
 /// closed by this test's commit).
 ///
 /// For the workspace's drive and, when the machine has one, a second drive
-/// holding the carve-out and blacklist roots (so it is redirected too), the
-/// probe's `volume` battery runs on the host and inside the sandbox, on the
-/// interpose transport (§ 5.8 map on) and the WinFsp transport, and every
-/// answer in [`VOLUME_REPORT_KEYS`] must be the host's: `QueryDosDeviceW` and
-/// `QueryDosDeviceA` (and their failure for a too-small buffer),
-/// `NtQuerySymbolicLinkObject` on `\??\<letter>` with its lengths, the
-/// letter's entries in the `QueryDosDeviceW(NULL)` listing,
-/// `GetVolumeNameForVolumeMountPointW` and `GetVolumePathNameW` (and their
-/// too-small-buffer failures), `GetDriveTypeW` and `GetLogicalDrives`. Session
-/// aliases keep their own answers
-/// (`e2e_windows_sandbox_drive_aliases_behave_as_on_a_normal_system`).
-/// `GetVolumeInformationW` and `GetDiskFreeSpaceExW` are printed but not
-/// compared: the WinFsp volume answers them with its own file-system name,
-/// serial and size
-/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+/// holding the carve-out, read-only and blacklist roots (so it is redirected
+/// too), the probe's `volume` battery runs on the host and inside the sandbox,
+/// on the interpose transport (§ 5.8 map on) and the WinFsp transport, once
+/// for every fixture directory on the drive — the workspace (the branch's own
+/// objects; forwarded handles on the interpose transport), the carve-out
+/// (writable host passthrough) and the read-only directory (read-only
+/// passthrough). Every answer must be the host's, by kind
+/// ([`volume_key_violation`]): what the letter names (`QueryDosDeviceW/A`,
+/// `NtQuerySymbolicLinkObject`, the `QueryDosDeviceW(NULL)` listing,
+/// `GetVolumeNameForVolumeMountPointW`, `GetVolumePathNameW`, `GetDriveTypeW`,
+/// `GetLogicalDrives`, short-buffer failures included) and what the volume
+/// says about itself (`GetVolumeInformationW`,
+/// `GetVolumeInformationByHandleW`, `GetDiskFreeSpaceW`,
+/// `GetDiskFreeSpaceExW` and `NtQueryVolumeInformationFile`'s volume, size,
+/// device, attribute, full-size, sector-size and extended full-size classes,
+/// on the root and on the directory): identity and geometry exactly,
+/// feature flags restricted to the supported set, free space no more than the
+/// host's. Then every feature the sandbox advertises for a drive must work
+/// there: the probe's `features` battery in the workspace and in the
+/// carve-out. On the host the same battery checks the probe itself: every
+/// feature the host advertises works.
 #[test]
 fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
     const TEST: &str = "redirected_drives_report_their_host_volume";
@@ -10220,25 +10312,31 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
         ("winfsp", "agentharborfs-winfsp", None),
     ] {
         let fixture = drive_alias_fixture(None, roots_in.as_deref());
-        // Every redirected drive: the workspace's, and the roots' when they
-        // are on another one.
-        let mut drives: Vec<(char, PathBuf)> = Vec::new();
-        for path in [fixture.workspace.path(), fixture.carveout.path()] {
+        // Every redirected drive — the workspace's, and the roots' when they
+        // are on another one — with each fixture directory on it.
+        let mut runs: Vec<(String, char, PathBuf)> = Vec::new();
+        for path in [
+            fixture.workspace.path(),
+            fixture.carveout.path(),
+            fixture.readonly.path(),
+        ] {
             if let Some(letter) = drive_letter_of(path) {
-                if !drives.iter().any(|(l, _)| *l == letter) {
-                    drives.push((letter, path.to_path_buf()));
-                }
+                let n = runs.iter().filter(|(_, l, _)| *l == letter).count();
+                runs.push((format!("VOL_{letter}_{n}"), letter, path.to_path_buf()));
             }
         }
-        let script = drives
-            .iter()
-            .map(|(letter, path)| {
-                format!(
-                    "\"$P\" volume VOL_{letter} {letter}: {path}; ",
-                    path = bash_single_quote(&path.to_string_lossy())
-                )
-            })
-            .collect::<String>();
+        let features = [
+            ("FEAT_WS", fixture.workspace.path()),
+            ("FEAT_CARVE", fixture.carveout.path()),
+        ];
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let mut script = String::new();
+        for (key, letter, path) in &runs {
+            script.push_str(&format!("\"$P\" volume {key} {letter}: {}; ", q(path)));
+        }
+        for (key, dir) in features {
+            script.push_str(&format!("\"$P\" features {key} {}; ", q(dir)));
+        }
         let script = format!(
             "P={probe}; {script}echo VOLUME_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe))
@@ -10268,26 +10366,46 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
             ));
         }
         let mut lines = Vec::new();
-        for (letter, path) in &drives {
-            let key = format!("VOL_{letter}");
-            let host = host_volume_report(&key, *letter, path);
-            for suffix in VOLUME_REPORT_KEYS {
-                let name = format!("{key}_{suffix}");
-                let want = host.get(&name).cloned().unwrap_or_else(|| "<missing>".into());
-                let got = sandboxed.get(&name).cloned().unwrap_or_else(|| "<missing>".into());
-                if want == "<missing>" {
-                    violations.push(format!("({label}) the host run printed no {name}"));
-                } else if !got.eq_ignore_ascii_case(&want) {
-                    violations.push(format!(
-                        "({label}) {name}: the host answers `{want}`, the sandbox `{got}`"
-                    ));
-                }
+        for (key, letter, path) in &runs {
+            let letter_arg = format!("{letter}:");
+            let host = host_probe_report(&[
+                "volume".as_ref(),
+                key.as_ref(),
+                letter_arg.as_ref(),
+                path.as_os_str(),
+            ]);
+            if host.is_empty() {
+                violations.push(format!("({label}) the host run of {key} printed nothing"));
             }
-            for (name, value) in host.iter().filter(|(k, _)| k.starts_with(&key)) {
-                lines.push(format!(
-                    "  {name}: host={value} sandbox={}",
-                    sandboxed.get(name).map(String::as_str).unwrap_or("<missing>")
-                ));
+            for (name, want) in host.iter().filter(|(k, _)| k.starts_with(&format!("{key}_"))) {
+                let got = sandboxed.get(name).map(String::as_str).unwrap_or("<missing>");
+                if let Some(v) = volume_key_violation(name, want, got) {
+                    violations.push(format!("({label}) {v}"));
+                }
+                lines.push(format!("  {name}: host={want} sandbox={got}"));
+            }
+        }
+        // Every feature the sandbox advertises works there.
+        for (key, dir) in features {
+            let Some(letter) = drive_letter_of(dir) else {
+                continue;
+            };
+            let Some((volume_key, _, _)) = runs.iter().find(|(_, l, _)| *l == letter) else {
+                continue;
+            };
+            match reported_volume_flags(&sandboxed, volume_key) {
+                Some(flags) => violations.extend(
+                    advertised_features_that_fail(&sandboxed, key, flags)
+                        .into_iter()
+                        .map(|v| format!("({label}) in the sandbox: {v}")),
+                ),
+                None => violations.push(format!(
+                    "({label}) the sandbox reported no {volume_key}_VOLUME_FLAGS"
+                )),
+            }
+            for (name, value) in sandboxed.iter().filter(|(k, _)| k.starts_with(&format!("{key}_")))
+            {
+                lines.push(format!("  {name}: sandbox={value}"));
             }
         }
         contexts.push(format!(
@@ -10295,6 +10413,46 @@ fn e2e_windows_sandbox_redirected_drives_report_their_host_volume() {
             output.status_code,
             capture.display(),
             lines.join("\n")
+        ));
+    }
+    // The probe's own check: on the host, every feature a drive advertises
+    // works, in a fresh directory on each drive the sessions used.
+    let host_dirs = [
+        Some(fresh_git_workspace()),
+        roots_in.as_deref().map(|r| tempdir_in_or_default(Some(r))),
+    ];
+    for (n, dir) in host_dirs.iter().flatten().enumerate() {
+        let key = format!("FEAT_HOST_{n}");
+        let letter = drive_letter_of(dir.path()).map(|l| format!("{l}:")).unwrap_or_default();
+        let volume_key = format!("HOSTVOL_{n}");
+        let volume = host_probe_report(&[
+            "volume".as_ref(),
+            volume_key.as_ref(),
+            letter.as_ref(),
+            dir.path().as_os_str(),
+        ]);
+        let results =
+            host_probe_report(&["features".as_ref(), key.as_ref(), dir.path().as_os_str()]);
+        match reported_volume_flags(&volume, &volume_key) {
+            Some(flags) => violations.extend(
+                advertised_features_that_fail(&results, &key, flags)
+                    .into_iter()
+                    .map(|v| format!("(host {letter}) {v}")),
+            ),
+            None => violations.push(format!("(host {letter}) no {volume_key}_VOLUME_FLAGS")),
+        }
+        contexts.push(format!(
+            "[host {letter}]\n{}",
+            results
+                .iter()
+                .map(|(k, v)| format!("  {k}={v}"))
+                .chain(
+                    volume
+                        .get(&format!("{volume_key}_VOLUME_FLAGS"))
+                        .map(|f| format!("  flags={f}"))
+                )
+                .collect::<Vec<_>>()
+                .join("\n")
         ));
     }
     diag(&format!("[{TEST}]\n{}", contexts.join("\n")));

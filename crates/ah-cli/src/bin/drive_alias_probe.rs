@@ -51,8 +51,22 @@
 //!   `NtQuerySymbolicLinkObject` on `\??\<letter>`, the drive letter's entries
 //!   in the `QueryDosDeviceW(NULL)` listing,
 //!   `GetVolumeNameForVolumeMountPointW`, `GetVolumePathNameW`,
-//!   `GetVolumeInformationW`, `GetDiskFreeSpaceExW`, `GetDriveTypeW` and
-//!   `GetLogicalDrives`.
+//!   `GetDriveTypeW` and `GetLogicalDrives`; and what the volume says about
+//!   itself — `GetVolumeInformationW` (and with a file-system name buffer too
+//!   small for the name), `GetVolumeInformationByHandleW` on `<path>`,
+//!   `GetDiskFreeSpaceW`, `GetDiskFreeSpaceExW`, and
+//!   `NtQueryVolumeInformationFile` on the root and on `<path>` for the
+//!   volume, size, device, attribute, full-size, sector-size and extended
+//!   full-size classes (and the volume and attribute classes with a
+//!   buffer too small for their names). A key ending `_FLAGS` holds `FILE_*`
+//!   feature flags and one ending `_FREE` an amount of free space in bytes;
+//!   the e2e test compares those by kind and every other key exactly.
+//! * `features <key> <dir>` — try each file-system feature a `FILE_*` flag
+//!   advertises (case-preserved and Unicode names, ACLs, named streams,
+//!   reparse points, sparse files, hard links, object IDs, compression,
+//!   extended attributes, open by file ID, POSIX unlink) on new files in
+//!   `<dir>`: `<key>_<FLAG>=OK`, `FAIL:<what>` (the calls succeeded but the
+//!   feature did not do what it promises) or `ERR:<code>`.
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -528,8 +542,7 @@ mod win {
     /// `<key>_`.
     fn volume(key: &str, letter: &str, path: &str) {
         use windows_sys::Win32::Storage::FileSystem::{
-            GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
-            GetVolumePathNameW, QueryDosDeviceA,
+            GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, QueryDosDeviceA,
         };
         let letter = letter.trim_end_matches(['\\', ':']).to_ascii_uppercase() + ":";
         let root = format!(r"{letter}\");
@@ -638,52 +651,7 @@ mod win {
                 Ok(String::new())
             },
         );
-        let mut label = vec![0u16; 261];
-        let mut fs_name = vec![0u16; 261];
-        let (mut serial, mut max_component, mut flags) = (0u32, 0u32, 0u32);
-        // SAFETY: every output buffer is writable for the length passed.
-        let ok = unsafe {
-            GetVolumeInformationW(
-                wroot.as_ptr(),
-                label.as_mut_ptr(),
-                label.len() as u32,
-                &mut serial,
-                &mut max_component,
-                &mut flags,
-                fs_name.as_mut_ptr(),
-                fs_name.len() as u32,
-            )
-        };
-        print_result(
-            &format!("{key}_VOLUME_INFO"),
-            if ok == 0 {
-                Err(last_error())
-            } else {
-                Ok(format!(
-                    "fs={} serial={serial:#010x} flags={flags:#010x} max={max_component} label={}",
-                    multi_string(&fs_name, String::from_utf16_lossy),
-                    multi_string(&label, String::from_utf16_lossy)
-                ))
-            },
-        );
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        // SAFETY: `wroot` is NUL-terminated; the outputs are writable.
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-                wroot.as_ptr(),
-                &mut avail,
-                &mut total,
-                &mut free,
-            )
-        };
-        print_result(
-            &format!("{key}_DISK_TOTAL"),
-            if ok == 0 {
-                Err(last_error())
-            } else {
-                Ok(format!("{total}"))
-            },
-        );
+        volume_information(key, &root, path);
         // SAFETY: `wroot` is NUL-terminated.
         let drive_type = unsafe { GetDriveTypeW(wroot.as_ptr()) };
         println!("{key}_DRIVE_TYPE=OK:{drive_type}");
@@ -692,6 +660,1052 @@ mod win {
         let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         let bit = u32::from(letter.as_bytes()[0] - b'A');
         println!("{key}_LOGICAL_DRIVE=OK:{}", (drives >> bit) & 1);
+    }
+
+    // ── Volume information (`volume`, continued) ────────────────────────
+    //
+    // What a volume says about itself: identity (file-system name, label,
+    // serial, creation time), geometry and sizes, and the file-system
+    // feature flags. Printed one value per key so the e2e test can compare
+    // each with the host's by its kind, which the key's suffix names:
+    //
+    // * `…_FLAGS` — `FILE_*` file-system attribute flags; the sandbox must
+    //   report the host's flags restricted to the set AgentHarborFS supports
+    //   (`agentharborfs_proto::volume_features`);
+    // * `…_FREE` — free or available space in bytes, which changes from one
+    //   moment to the next on a live machine and, inside the sandbox, is
+    //   bounded by the overlay store's own free space;
+    // * everything else — exactly the host's answer.
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: isize,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryVolumeInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IoStatusBlock,
+            fs_information: *mut core::ffi::c_void,
+            length: u32,
+            fs_information_class: u32,
+        ) -> i32;
+    }
+
+    /// `FS_INFORMATION_CLASS` values, per
+    /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/ne-wdm-_fsinfoclass>.
+    const FILE_FS_VOLUME_INFORMATION: u32 = 1;
+    const FILE_FS_SIZE_INFORMATION: u32 = 3;
+    const FILE_FS_DEVICE_INFORMATION: u32 = 4;
+    const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+    const FILE_FS_FULL_SIZE_INFORMATION: u32 = 7;
+    const FILE_FS_SECTOR_SIZE_INFORMATION: u32 = 11;
+    const FILE_FS_FULL_SIZE_INFORMATION_EX: u32 = 14;
+
+    /// `NtQueryVolumeInformationFile(handle, class)` into a buffer of
+    /// `length` bytes: the status, the bytes returned and the buffer.
+    fn nt_query_volume(handle: HANDLE, class: u32, length: usize) -> (i32, usize, Vec<u8>) {
+        // `u64` storage keeps every member of the structures naturally aligned.
+        let mut storage = vec![0u64; length.div_ceil(8).max(1)];
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `storage` is writable for at least `length` bytes and
+        // `iosb` for the call.
+        let status = unsafe {
+            NtQueryVolumeInformationFile(
+                handle,
+                &mut iosb,
+                storage.as_mut_ptr().cast(),
+                length as u32,
+                class,
+            )
+        };
+        // SAFETY: plain bytes of the `u64` storage.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), storage.len() * 8) }
+                [..length]
+                .to_vec();
+        (status, iosb.information, bytes)
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        b.get(at..at + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+            .unwrap_or_default()
+    }
+
+    fn u64_at(b: &[u8], at: usize) -> u64 {
+        b.get(at..at + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_default()
+    }
+
+    fn utf16_at(b: &[u8], at: usize, bytes: usize) -> String {
+        let end = (at + bytes).min(b.len());
+        let units: Vec<u16> = b[at.min(end)..end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Print one `NtQueryVolumeInformationFile` class, decoded, under
+    /// `<key>_<label>` (and its `_FREE` / `_FLAGS` companions).
+    fn print_nt_volume_class(key: &str, label: &str, handle: HANDLE, class: u32) {
+        let k = format!("{key}_{label}");
+        let (status, info, b) = nt_query_volume(handle, class, 4096);
+        if status < 0 {
+            println!("{k}=ERR:{:#010x}", status as u32);
+            return;
+        }
+        match class {
+            FILE_FS_VOLUME_INFORMATION => {
+                // LARGE_INTEGER VolumeCreationTime; ULONG VolumeSerialNumber;
+                // ULONG VolumeLabelLength; BOOLEAN SupportsObjects; WCHAR
+                // VolumeLabel[] at 18.
+                println!(
+                    "{k}=OK:created={} serial={:#010x} label={} info={info}",
+                    u64_at(&b, 0),
+                    u32_at(&b, 8),
+                    utf16_at(&b, 18, u32_at(&b, 12) as usize)
+                );
+                // `SupportsObjects` says what `FILE_SUPPORTS_OBJECT_IDS` says,
+                // so it is printed as that flag and compared like the flags.
+                const FILE_SUPPORTS_OBJECT_IDS: u32 = 0x0001_0000;
+                println!(
+                    "{k}_OBJECTS_FLAGS=OK:{:#010x}",
+                    if b[16] != 0 {
+                        FILE_SUPPORTS_OBJECT_IDS
+                    } else {
+                        0
+                    }
+                );
+            }
+            FILE_FS_SIZE_INFORMATION => {
+                let (spu, bps) = (u32_at(&b, 16), u32_at(&b, 20));
+                let unit = u64::from(spu) * u64::from(bps);
+                println!(
+                    "{k}=OK:total_units={} spu={spu} bps={bps} info={info}",
+                    u64_at(&b, 0)
+                );
+                println!("{k}_AVAIL_FREE=OK:{}", u64_at(&b, 8).saturating_mul(unit));
+            }
+            FILE_FS_FULL_SIZE_INFORMATION => {
+                let (spu, bps) = (u32_at(&b, 24), u32_at(&b, 28));
+                let unit = u64::from(spu) * u64::from(bps);
+                println!(
+                    "{k}=OK:total_units={} spu={spu} bps={bps} info={info}",
+                    u64_at(&b, 0)
+                );
+                println!("{k}_CALLER_FREE=OK:{}", u64_at(&b, 8).saturating_mul(unit));
+                println!("{k}_ACTUAL_FREE=OK:{}", u64_at(&b, 16).saturating_mul(unit));
+            }
+            FILE_FS_FULL_SIZE_INFORMATION_EX => {
+                // Eleven ULONGLONG unit counts, then SectorsPerAllocationUnit
+                // and BytesPerSector.
+                let (spu, bps) = (u32_at(&b, 88), u32_at(&b, 92));
+                let unit = u64::from(spu) * u64::from(bps);
+                println!(
+                    "{k}=OK:actual_total={} caller_total={} spu={spu} bps={bps} info={info}",
+                    u64_at(&b, 0),
+                    u64_at(&b, 24)
+                );
+                println!("{k}_ACTUAL_FREE=OK:{}", u64_at(&b, 8).saturating_mul(unit));
+                println!("{k}_CALLER_FREE=OK:{}", u64_at(&b, 32).saturating_mul(unit));
+            }
+            FILE_FS_DEVICE_INFORMATION => {
+                println!(
+                    "{k}=OK:type={:#x} characteristics={:#x}",
+                    u32_at(&b, 0),
+                    u32_at(&b, 4)
+                );
+            }
+            FILE_FS_ATTRIBUTE_INFORMATION => {
+                // ULONG FileSystemAttributes; LONG MaximumComponentNameLength;
+                // ULONG FileSystemNameLength; WCHAR FileSystemName[] at 12.
+                println!(
+                    "{k}=OK:max={} fs={} info={info}",
+                    u32_at(&b, 4),
+                    utf16_at(&b, 12, u32_at(&b, 8) as usize)
+                );
+                println!("{k}_FLAGS=OK:{:#010x}", u32_at(&b, 0));
+            }
+            FILE_FS_SECTOR_SIZE_INFORMATION => {
+                let fields: Vec<String> = (0..7).map(|i| u32_at(&b, i * 4).to_string()).collect();
+                println!("{k}=OK:{}", fields.join(","));
+            }
+            _ => println!("{k}=OK:info={info}"),
+        }
+    }
+
+    /// A variable-length class with the smallest buffer the I/O manager
+    /// accepts, `size` (the structure's `sizeof`: its fixed part, one name
+    /// character and padding): what the file system does when the name does
+    /// not fit (`STATUS_BUFFER_OVERFLOW` with the bytes it filled).
+    fn print_nt_volume_short(key: &str, label: &str, handle: HANDLE, class: u32, size: usize) {
+        let (status, info, b) = nt_query_volume(handle, class, size);
+        let detail = match class {
+            FILE_FS_ATTRIBUTE_INFORMATION => format!("name_length={}", u32_at(&b, 8)),
+            _ => format!("label_length={}", u32_at(&b, 12)),
+        };
+        println!(
+            "{key}_{label}=OK:status={:#010x} info={info} {detail}",
+            status as u32
+        );
+    }
+
+    struct VolumeOutputs {
+        label: Vec<u16>,
+        fs_name: Vec<u16>,
+        serial: u32,
+        max_component: u32,
+        flags: u32,
+    }
+
+    impl Default for VolumeOutputs {
+        fn default() -> Self {
+            Self {
+                label: vec![0; 261],
+                fs_name: vec![0; 261],
+                serial: 0,
+                max_component: 0,
+                flags: 0,
+            }
+        }
+    }
+
+    /// `GetVolumeInformationW` / `GetVolumeInformationByHandleW` answers, one
+    /// key per value.
+    fn print_volume_information(k: &str, query: impl Fn(&mut VolumeOutputs) -> i32) {
+        let mut out = VolumeOutputs::default();
+        if query(&mut out) == 0 {
+            println!("{k}=ERR:{}", last_error());
+            return;
+        }
+        println!("{k}=OK");
+        println!(
+            "{k}_FS=OK:{}",
+            multi_string(&out.fs_name, String::from_utf16_lossy)
+        );
+        println!(
+            "{k}_LABEL=OK:{}",
+            multi_string(&out.label, String::from_utf16_lossy)
+        );
+        println!("{k}_SERIAL=OK:{:#010x}", out.serial);
+        println!("{k}_MAX=OK:{}", out.max_component);
+        println!("{k}_FLAGS=OK:{:#010x}", out.flags);
+    }
+
+    /// Open `path` (a file or a directory) for attribute reads only — what a
+    /// volume query needs, and what `GetVolumeInformationW` itself opens a
+    /// root with.
+    fn open_for_query(path: &str) -> Result<HANDLE, u32> {
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(last_error())
+        } else {
+            Ok(h)
+        }
+    }
+
+    /// Every API that reports a volume's identity, sizes and features, for
+    /// the volume `root` names and the one `path` is on.
+    fn volume_information(key: &str, root: &str, path: &str) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumeInformationByHandleW,
+            GetVolumeInformationW,
+        };
+        let wroot = to_wide(root);
+        print_volume_information(&format!("{key}_VOLUME"), |o| {
+            // SAFETY: every output buffer is writable for the length passed.
+            unsafe {
+                GetVolumeInformationW(
+                    wroot.as_ptr(),
+                    o.label.as_mut_ptr(),
+                    o.label.len() as u32,
+                    &mut o.serial,
+                    &mut o.max_component,
+                    &mut o.flags,
+                    o.fs_name.as_mut_ptr(),
+                    o.fs_name.len() as u32,
+                )
+            }
+        });
+        // A file-system name buffer too small for the name fails the call.
+        let mut small = [0u16; 3];
+        // SAFETY: as above; the label and the numbers are not asked for.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wroot.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                small.as_mut_ptr(),
+                small.len() as u32,
+            )
+        };
+        print_result(
+            &format!("{key}_VOLUME_SMALL"),
+            if ok == 0 {
+                Err(last_error())
+            } else {
+                Ok(String::new())
+            },
+        );
+        match open_for_query(path) {
+            Ok(h) => {
+                print_volume_information(&format!("{key}_HANDLE"), |o| {
+                    // SAFETY: `h` is live; the buffers are writable.
+                    unsafe {
+                        GetVolumeInformationByHandleW(
+                            h,
+                            o.label.as_mut_ptr(),
+                            o.label.len() as u32,
+                            &mut o.serial,
+                            &mut o.max_component,
+                            &mut o.flags,
+                            o.fs_name.as_mut_ptr(),
+                            o.fs_name.len() as u32,
+                        )
+                    }
+                });
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+            }
+            Err(e) => println!("{key}_HANDLE=ERR:open:{e}"),
+        }
+        let (mut spc, mut bps, mut free_clusters, mut total_clusters) = (0u32, 0u32, 0u32, 0u32);
+        // SAFETY: `wroot` is NUL-terminated; the outputs are writable.
+        let ok = unsafe {
+            GetDiskFreeSpaceW(
+                wroot.as_ptr(),
+                &mut spc,
+                &mut bps,
+                &mut free_clusters,
+                &mut total_clusters,
+            )
+        };
+        if ok == 0 {
+            println!("{key}_DISK=ERR:{}", last_error());
+        } else {
+            // The cluster counts are clamped to 32 bits by the API.
+            println!("{key}_DISK=OK:spc={spc} bps={bps} clusters={total_clusters}");
+            println!(
+                "{key}_DISK_FREE=OK:{}",
+                u64::from(free_clusters) * u64::from(spc) * u64::from(bps)
+            );
+        }
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        // SAFETY: `wroot` is NUL-terminated; the outputs are writable.
+        let ok = unsafe { GetDiskFreeSpaceExW(wroot.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok == 0 {
+            println!("{key}_DISK_TOTAL=ERR:{}", last_error());
+        } else {
+            println!("{key}_DISK_TOTAL=OK:{total}");
+            println!("{key}_DISK_AVAIL_FREE=OK:{avail}");
+            println!("{key}_DISK_TOTAL_FREE=OK:{free}");
+        }
+        // The native layer, on a handle to the root and to `path`.
+        for (label, target) in [("NT_ROOT", root), ("NT_PATH", path)] {
+            let h = match open_for_query(target) {
+                Ok(h) => h,
+                Err(e) => {
+                    println!("{key}_{label}=ERR:open:{e}");
+                    continue;
+                }
+            };
+            for (class_label, class) in [
+                ("FS_VOLUME", FILE_FS_VOLUME_INFORMATION),
+                ("FS_SIZE", FILE_FS_SIZE_INFORMATION),
+                ("FS_DEVICE", FILE_FS_DEVICE_INFORMATION),
+                ("FS_ATTRIBUTE", FILE_FS_ATTRIBUTE_INFORMATION),
+                ("FS_FULL_SIZE", FILE_FS_FULL_SIZE_INFORMATION),
+                ("FS_SECTOR_SIZE", FILE_FS_SECTOR_SIZE_INFORMATION),
+                ("FS_FULL_SIZE_EX", FILE_FS_FULL_SIZE_INFORMATION_EX),
+            ] {
+                print_nt_volume_class(key, &format!("{label}_{class_label}"), h, class);
+            }
+            // The names do not fit: the fixed part is filled and the status
+            // says so.
+            print_nt_volume_short(
+                key,
+                &format!("{label}_FS_VOLUME_SHORT"),
+                h,
+                FILE_FS_VOLUME_INFORMATION,
+                24,
+            );
+            print_nt_volume_short(
+                key,
+                &format!("{label}_FS_ATTRIBUTE_SHORT"),
+                h,
+                FILE_FS_ATTRIBUTE_INFORMATION,
+                16,
+            );
+            // SAFETY: closes the handle opened above.
+            unsafe { CloseHandle(h) };
+        }
+    }
+
+    // ── File-system features (`features`) ───────────────────────────────
+    //
+    // For each `FILE_*` flag `GetVolumeInformationW` can report, an attempt
+    // to use the feature in `<dir>`, so what a volume advertises can be held
+    // against what works on it. Every key is `<key>_<FLAG NAME>`.
+    // `FILE_SUPPORTS_ENCRYPTION` is deliberately not exercised: `EncryptFileW`
+    // creates an EFS certificate in the calling user's profile the first time
+    // it is used, which a test must not do to a developer's machine.
+
+    const FILE_FLAG_BACKUP_SEMANTICS_: u32 = 0x0200_0000;
+    const OPEN_ALWAYS: u32 = 4;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            device: HANDLE,
+            code: u32,
+            input: *const core::ffi::c_void,
+            input_len: u32,
+            output: *mut core::ffi::c_void,
+            output_len: u32,
+            returned: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CreateHardLinkW(
+            new: *const u16,
+            existing: *const u16,
+            security: *const core::ffi::c_void,
+        ) -> i32;
+        fn FindFirstStreamW(
+            name: *const u16,
+            level: u32,
+            data: *mut core::ffi::c_void,
+            flags: u32,
+        ) -> HANDLE;
+        fn FindNextStreamW(find: HANDLE, data: *mut core::ffi::c_void) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: HANDLE,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        fn SetFileInformationByHandle(
+            file: HANDLE,
+            class: u32,
+            info: *const core::ffi::c_void,
+            size: u32,
+        ) -> i32;
+        fn OpenFileById(
+            volume_hint: HANDLE,
+            id: *const core::ffi::c_void,
+            access: u32,
+            share: u32,
+            security: *const core::ffi::c_void,
+            flags: u32,
+        ) -> HANDLE;
+        fn RemoveDirectoryW(path: *const u16) -> i32;
+        fn LocalFree(mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            descriptor: *mut *mut core::ffi::c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *const core::ffi::c_void,
+            revision: u32,
+            information: u32,
+            sddl: *mut *mut u16,
+            len: *mut u32,
+        ) -> i32;
+        fn SetFileSecurityW(
+            path: *const u16,
+            information: u32,
+            descriptor: *const core::ffi::c_void,
+        ) -> i32;
+        fn GetFileSecurityW(
+            path: *const u16,
+            information: u32,
+            descriptor: *mut core::ffi::c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetEaFile(
+            handle: HANDLE,
+            iosb: *mut IoStatusBlock,
+            buffer: *const core::ffi::c_void,
+            length: u32,
+        ) -> i32;
+        fn NtQueryEaFile(
+            handle: HANDLE,
+            iosb: *mut IoStatusBlock,
+            buffer: *mut core::ffi::c_void,
+            length: u32,
+            return_single_entry: u8,
+            ea_list: *const core::ffi::c_void,
+            ea_list_length: u32,
+            ea_index: *const u32,
+            restart_scan: u8,
+        ) -> i32;
+    }
+
+    /// Open `path` with `access` (creating it when `disposition` says so),
+    /// following no reparse point and allowing directories.
+    fn open_with(path: &str, access: u32, disposition: u32, flags: u32) -> Result<HANDLE, u32> {
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                disposition,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(last_error())
+        } else {
+            Ok(h)
+        }
+    }
+
+    /// `DeviceIoControl` with a byte input and an output buffer of `out_len`.
+    fn fsctl(handle: HANDLE, code: u32, input: &[u8], out_len: usize) -> Result<Vec<u8>, u32> {
+        let mut out = vec![0u8; out_len];
+        let mut returned = 0u32;
+        // SAFETY: both buffers are live for their lengths.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                code,
+                if input.is_empty() {
+                    std::ptr::null()
+                } else {
+                    input.as_ptr().cast()
+                },
+                input.len() as u32,
+                if out.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    out.as_mut_ptr().cast()
+                },
+                out.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        out.truncate(returned as usize);
+        Ok(out)
+    }
+
+    fn attributes(path: &str) -> Result<u32, u32> {
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            Err(last_error())
+        } else {
+            Ok(attrs)
+        }
+    }
+
+    /// Run `f` with a handle on `path`, closing it afterwards.
+    fn with_handle<T>(
+        path: &str,
+        access: u32,
+        disposition: u32,
+        flags: u32,
+        f: impl FnOnce(HANDLE) -> Result<T, u32>,
+    ) -> Result<T, u32> {
+        let h = open_with(path, access, disposition, flags)?;
+        let result = f(h);
+        // SAFETY: closes the handle opened above.
+        unsafe { CloseHandle(h) };
+        result
+    }
+
+    /// A feature check's outcome: `Ok(None)` when the feature works,
+    /// `Ok(Some(what))` when the calls succeeded but did not do what the
+    /// feature promises, `Err(code)` when a call failed (a Win32 error or an
+    /// NTSTATUS).
+    type FeatureResult = Result<Option<String>, u32>;
+
+    /// `<key>=OK`, `<key>=FAIL:<what>` or `<key>=ERR:<code>`.
+    fn print_feature(key: &str, result: FeatureResult) {
+        match result {
+            Ok(None) => println!("{key}=OK"),
+            Ok(Some(what)) => println!("{key}=FAIL:{what}"),
+            Err(code) => println!("{key}=ERR:{code:#x}"),
+        }
+    }
+
+    fn feature_case_preserved(dir: &str, key: &str) -> FeatureResult {
+        let name = format!("{key}-MiXeD.txt");
+        write_file(&format!(r"{dir}\{name}"), b"x")?;
+        if list(dir)?.contains(&name) {
+            Ok(None)
+        } else {
+            Ok(Some("name-not-listed".into()))
+        }
+    }
+
+    fn feature_unicode(dir: &str, key: &str) -> FeatureResult {
+        let name = format!("{key}-\u{fc}n\u{ef}-\u{540d}.txt");
+        write_file(&format!(r"{dir}\{name}"), b"x")?;
+        if list(dir)?.contains(&name) {
+            Ok(None)
+        } else {
+            Ok(Some("name-not-listed".into()))
+        }
+    }
+
+    fn feature_persistent_acls(dir: &str, key: &str) -> FeatureResult {
+        const DACL_SECURITY_INFORMATION: u32 = 0x4;
+        const SDDL_REVISION_1: u32 = 1;
+        let path = format!(r"{dir}\{key}-acl.txt");
+        write_file(&path, b"x")?;
+        let wide = to_wide(&path);
+        let wanted = "D:P(A;;FA;;;WD)";
+        let sddl = to_wide(wanted);
+        let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd
+        // descriptor freed below.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        // SAFETY: `sd` is a valid self-relative descriptor.
+        let set = unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, sd) };
+        let set_err = last_error();
+        // SAFETY: allocated by the conversion above.
+        unsafe { LocalFree(sd) };
+        if set == 0 {
+            return Err(set_err);
+        }
+        let mut buf = vec![0u8; 4096];
+        let mut needed = 0u32;
+        // SAFETY: `buf` is writable for its length.
+        if unsafe {
+            GetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        let mut out: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `buf` holds the descriptor just read; `out` receives a
+        // LocalAlloc'd string freed below.
+        if unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                buf.as_ptr().cast(),
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut out,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        let mut len = 0;
+        // SAFETY: `out` is NUL-terminated.
+        while unsafe { *out.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `len` units are readable.
+        let got = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, len) });
+        // SAFETY: allocated by the conversion above.
+        unsafe { LocalFree(out.cast()) };
+        if got == wanted {
+            Ok(None)
+        } else {
+            Ok(Some(format!("dacl:{got}")))
+        }
+    }
+
+    fn feature_named_streams(dir: &str, key: &str) -> FeatureResult {
+        let path = format!(r"{dir}\{key}-ads.txt");
+        write_file(&path, b"MAIN")?;
+        write_file(&format!("{path}:extra"), b"STREAM")?;
+        if read_file(&format!("{path}:extra"))? != "STREAM" || read_file(&path)? != "MAIN" {
+            return Ok(Some("content".into()));
+        }
+        // WIN32_FIND_STREAM_DATA: LARGE_INTEGER StreamSize; WCHAR
+        // cStreamName[MAX_PATH + 36].
+        let mut data = vec![0u64; (8 + 2 * (260 + 36)) / 8 + 1];
+        let wide = to_wide(&path);
+        // SAFETY: `data` is large enough for FindStreamInfoStandard.
+        let h = unsafe { FindFirstStreamW(wide.as_ptr(), 0, data.as_mut_ptr().cast(), 0) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: plain bytes of `data`.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), data.len() * 8) };
+            let units: Vec<u16> = bytes[8..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|u| *u != 0)
+                .collect();
+            names.push(String::from_utf16_lossy(&units));
+            // SAFETY: `h` is a live find handle; `data` is writable.
+            if unsafe { FindNextStreamW(h, data.as_mut_ptr().cast()) } == 0 {
+                break;
+            }
+        }
+        // SAFETY: closes the find handle.
+        unsafe { FindClose(h) };
+        names.sort();
+        if names.iter().any(|n| n.eq_ignore_ascii_case(":extra:$DATA")) {
+            Ok(None)
+        } else {
+            Ok(Some(format!("unlisted:{}", names.join("|"))))
+        }
+    }
+
+    fn feature_reparse_points(dir: &str, key: &str) -> FeatureResult {
+        const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+        const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let link = format!(r"{dir}\{key}-junction");
+        let wide = to_wide(&link);
+        // SAFETY: `wide` is NUL-terminated.
+        if unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) } == 0 {
+            return Err(last_error());
+        }
+        let substitute: Vec<u16> = format!(r"\??\{dir}").encode_utf16().collect();
+        let print: Vec<u16> = dir.encode_utf16().collect();
+        // REPARSE_DATA_BUFFER, MountPointReparseBuffer: substitute name, NUL,
+        // print name, NUL.
+        let path_bytes = (substitute.len() + 1 + print.len() + 1) * 2;
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+        buf.extend_from_slice(&((8 + path_bytes) as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&((substitute.len() * 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&(((substitute.len() + 1) * 2) as u16).to_le_bytes());
+        buf.extend_from_slice(&((print.len() * 2) as u16).to_le_bytes());
+        for u in substitute.iter().chain([0u16].iter()).chain(print.iter()).chain([0u16].iter()) {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let result = with_handle(
+            &link,
+            GENERIC_WRITE | GENERIC_READ,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_ | FILE_FLAG_OPEN_REPARSE_POINT,
+            |h| {
+                fsctl(h, FSCTL_SET_REPARSE_POINT, &buf, 0)?;
+                let back = fsctl(h, FSCTL_GET_REPARSE_POINT, &[], 16 * 1024)?;
+                Ok(u32_at(&back, 0))
+            },
+        );
+        // SAFETY: `wide` is NUL-terminated; a junction is removed as a
+        // directory, without touching its target.
+        unsafe { RemoveDirectoryW(wide.as_ptr()) };
+        match result? {
+            IO_REPARSE_TAG_MOUNT_POINT => Ok(None),
+            tag => Ok(Some(format!("tag:{tag:#x}"))),
+        }
+    }
+
+    fn feature_sparse(dir: &str, key: &str) -> FeatureResult {
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        let path = format!(r"{dir}\{key}-sparse.bin");
+        with_handle(&path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, 0, |h| {
+            fsctl(h, FSCTL_SET_SPARSE, &[], 0)
+        })?;
+        if attributes(&path)? & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+            Ok(None)
+        } else {
+            Ok(Some("not-sparse".into()))
+        }
+    }
+
+    fn feature_hard_links(dir: &str, key: &str) -> FeatureResult {
+        let first = format!(r"{dir}\{key}-hl1.txt");
+        let second = format!(r"{dir}\{key}-hl2.txt");
+        write_file(&first, b"LINKED")?;
+        let (a, b) = (to_wide(&second), to_wide(&first));
+        // SAFETY: both names are NUL-terminated.
+        if unsafe { CreateHardLinkW(a.as_ptr(), b.as_ptr(), std::ptr::null()) } == 0 {
+            return Err(last_error());
+        }
+        if read_file(&second)? == "LINKED" {
+            Ok(None)
+        } else {
+            Ok(Some("content".into()))
+        }
+    }
+
+    fn feature_object_ids(dir: &str, key: &str) -> FeatureResult {
+        const FSCTL_CREATE_OR_GET_OBJECT_ID: u32 = 0x0009_00C0;
+        let path = format!(r"{dir}\{key}-oid.txt");
+        write_file(&path, b"x")?;
+        let out = with_handle(&path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0, |h| {
+            fsctl(h, FSCTL_CREATE_OR_GET_OBJECT_ID, &[], 64)
+        })?;
+        Ok((out.len() != 64).then(|| format!("bytes={}", out.len())))
+    }
+
+    fn feature_compression(dir: &str, key: &str) -> FeatureResult {
+        const FSCTL_SET_COMPRESSION: u32 = 0x0009_C040;
+        const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x800;
+        let path = format!(r"{dir}\{key}-compressed.txt");
+        write_file(&path, b"x")?;
+        with_handle(&path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0, |h| {
+            // COMPRESSION_FORMAT_DEFAULT
+            fsctl(h, FSCTL_SET_COMPRESSION, &1u16.to_le_bytes(), 0)
+        })?;
+        if attributes(&path)? & FILE_ATTRIBUTE_COMPRESSED != 0 {
+            Ok(None)
+        } else {
+            Ok(Some("not-compressed".into()))
+        }
+    }
+
+    fn feature_extended_attributes(dir: &str, key: &str) -> FeatureResult {
+        const FILE_WRITE_EA: u32 = 0x10;
+        const FILE_READ_EA: u32 = 0x8;
+        let path = format!(r"{dir}\{key}-ea.txt");
+        write_file(&path, b"x")?;
+        // FILE_FULL_EA_INFORMATION: ULONG NextEntryOffset; UCHAR Flags;
+        // UCHAR EaNameLength; USHORT EaValueLength; CHAR EaName[] (NUL
+        // terminated), then the value.
+        let (name, value) = (b"AHPROBE", b"VALUE");
+        let mut ea: Vec<u8> = Vec::new();
+        ea.extend_from_slice(&0u32.to_le_bytes());
+        ea.push(0);
+        ea.push(name.len() as u8);
+        ea.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        ea.extend_from_slice(name);
+        ea.push(0);
+        ea.extend_from_slice(value);
+        while !ea.len().is_multiple_of(4) {
+            ea.push(0);
+        }
+        with_handle(
+            &path,
+            FILE_WRITE_EA | FILE_READ_EA | GENERIC_READ,
+            OPEN_EXISTING,
+            0,
+            |h| {
+                let mut iosb = IoStatusBlock {
+                    status: 0,
+                    information: 0,
+                };
+                // SAFETY: `ea` is a well-formed single-entry list.
+                let status =
+                    unsafe { NtSetEaFile(h, &mut iosb, ea.as_ptr().cast(), ea.len() as u32) };
+                if status < 0 {
+                    return Err(status as u32);
+                }
+                let mut out = vec![0u8; 1024];
+                // SAFETY: `out` is writable for its length.
+                let status = unsafe {
+                    NtQueryEaFile(
+                        h,
+                        &mut iosb,
+                        out.as_mut_ptr().cast(),
+                        out.len() as u32,
+                        0,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null(),
+                        1,
+                    )
+                };
+                if status < 0 {
+                    return Err(status as u32);
+                }
+                let found = out.windows(name.len()).any(|w| w == name)
+                    && out.windows(value.len()).any(|w| w == value);
+                Ok((!found).then(|| "missing".to_string()))
+            },
+        )
+    }
+
+    fn feature_open_by_file_id(dir: &str, key: &str) -> FeatureResult {
+        const FILE_ID_INFO: u32 = 0x12;
+        const EXTENDED_FILE_ID_TYPE: u32 = 2;
+        let path = format!(r"{dir}\{key}-byid.txt");
+        write_file(&path, b"BYID")?;
+        // FILE_ID_INFO: ULONGLONG VolumeSerialNumber; FILE_ID_128 FileId.
+        let id = with_handle(&path, GENERIC_READ, OPEN_EXISTING, 0, |h| {
+            let mut info = [0u8; 24];
+            // SAFETY: `info` is writable for its length.
+            if unsafe {
+                GetFileInformationByHandleEx(h, FILE_ID_INFO, info.as_mut_ptr().cast(), 24)
+            } == 0
+            {
+                return Err(last_error());
+            }
+            Ok(info)
+        })?;
+        if id[8..].iter().all(|b| *b == 0) {
+            return Ok(Some("zero-id".into()));
+        }
+        // FILE_ID_DESCRIPTOR: DWORD dwSize; FILE_ID_TYPE Type; union (16
+        // bytes, 8-aligned) at 8.
+        let mut descriptor = [0u8; 24];
+        descriptor[0..4].copy_from_slice(&24u32.to_le_bytes());
+        descriptor[4..8].copy_from_slice(&EXTENDED_FILE_ID_TYPE.to_le_bytes());
+        descriptor[8..24].copy_from_slice(&id[8..24]);
+        let hint = open_with(
+            dir,
+            GENERIC_READ,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        )?;
+        // SAFETY: `descriptor` is a FILE_ID_DESCRIPTOR; `hint` is live.
+        let h = unsafe {
+            OpenFileById(
+                hint,
+                descriptor.as_ptr().cast(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                0,
+            )
+        };
+        let err = last_error();
+        // SAFETY: closes the hint handle.
+        unsafe { CloseHandle(hint) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(err);
+        }
+        let mut buf = [0u8; 16];
+        let mut read = 0u32;
+        // SAFETY: `h` is live; `buf` is writable.
+        let ok = unsafe {
+            ReadFile(
+                h,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: closes the handle OpenFileById returned.
+        unsafe { CloseHandle(h) };
+        if ok != 0 && &buf[..read as usize] == b"BYID" {
+            Ok(None)
+        } else {
+            Ok(Some("other-file".into()))
+        }
+    }
+
+    fn feature_posix_unlink(dir: &str, key: &str) -> FeatureResult {
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_DISPOSITION_INFO_EX: u32 = 21;
+        // FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        const FLAGS: u32 = 0x1 | 0x2;
+        let path = format!(r"{dir}\{key}-posix.txt");
+        write_file(&path, b"x")?;
+        let keeper = open_with(&path, GENERIC_READ, OPEN_EXISTING, 0)?;
+        let result = with_handle(&path, DELETE, OPEN_EXISTING, 0, |h| {
+            // SAFETY: a ULONG flags argument.
+            if unsafe {
+                SetFileInformationByHandle(
+                    h,
+                    FILE_DISPOSITION_INFO_EX,
+                    (&FLAGS as *const u32).cast(),
+                    4,
+                )
+            } == 0
+            {
+                return Err(last_error());
+            }
+            Ok(())
+        });
+        // The name is gone once the deleting handle closes, although
+        // `keeper` is still open.
+        let after = attributes(&path);
+        // SAFETY: closes `keeper`.
+        unsafe { CloseHandle(keeper) };
+        result?;
+        match after {
+            Err(2) => Ok(None),
+            Err(e) => Ok(Some(format!("after:{e}"))),
+            Ok(_) => Ok(Some("still-named".into())),
+        }
+    }
+
+    fn features(key: &str, dir: &str) {
+        let dir = dir.trim_end_matches('\\');
+        type Check = fn(&str, &str) -> FeatureResult;
+        let checks: [(&str, Check); 11] = [
+            ("CASE_PRESERVED_NAMES", feature_case_preserved),
+            ("UNICODE_ON_DISK", feature_unicode),
+            ("PERSISTENT_ACLS", feature_persistent_acls),
+            ("NAMED_STREAMS", feature_named_streams),
+            ("SUPPORTS_REPARSE_POINTS", feature_reparse_points),
+            ("SUPPORTS_SPARSE_FILES", feature_sparse),
+            ("SUPPORTS_HARD_LINKS", feature_hard_links),
+            ("SUPPORTS_OBJECT_IDS", feature_object_ids),
+            ("FILE_COMPRESSION", feature_compression),
+            ("SUPPORTS_EXTENDED_ATTRIBUTES", feature_extended_attributes),
+            ("SUPPORTS_OPEN_BY_FILE_ID", feature_open_by_file_id),
+        ];
+        for (name, check) in checks {
+            print_feature(&format!("{key}_{name}"), check(dir, key));
+        }
+        print_feature(
+            &format!("{key}_SUPPORTS_POSIX_UNLINK_RENAME"),
+            feature_posix_unlink(dir, key),
+        );
     }
 
     fn require_guard() -> bool {
@@ -741,6 +1755,10 @@ mod win {
             }
             "volume" => {
                 volume(&arg(2), &arg(3), &arg(4));
+                std::process::ExitCode::SUCCESS
+            }
+            "features" => {
+                features(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "read" => {

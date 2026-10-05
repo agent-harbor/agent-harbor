@@ -3757,10 +3757,12 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         let _t = op_counters::timed(op_counters::Op::GetVolumeInfo);
         op_counters::record(op_counters::Op::GetVolumeInfo);
         let stats = self.core.stats();
-        out_volume_info.total_size = 1024 * 1024 * 1024;
-        out_volume_info.free_size = out_volume_info
-            .total_size
-            .saturating_sub(stats.bytes_in_memory + stats.bytes_spilled);
+        let (total, free) = store_volume_space(
+            self.core.config(),
+            stats.bytes_in_memory + stats.bytes_spilled,
+        );
+        out_volume_info.total_size = total;
+        out_volume_info.free_size = free;
 
         let label = self
             .volume_label
@@ -4045,6 +4047,52 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         op_counters::record(op_counters::Op::SetSecurity);
         Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED))
     }
+}
+
+/// The total and free bytes the AgentHarborFS volume reports
+/// (`FSP_FSCTL_VOLUME_INFO::TotalSize` / `FreeSize`): those of the host
+/// volume that holds the overlay store, `BackstoreMode::HostFs`'s root,
+/// where every write the branch captures lands — so the free space is what a
+/// write through the volume can use. The interpose shim bounds a redirected
+/// drive's available space by exactly this answer
+/// (`Local-Sandboxing-on-Windows.md` § 5.8 "What a redirected drive letter
+/// reports"). Free is the space available to this process's user
+/// (`GetDiskFreeSpaceExW`'s `lpFreeBytesAvailableToCaller`), the host's own
+/// quota-aware answer.
+///
+/// A store that is not on a host volume (in memory) keeps the historical
+/// fixed budget: 1 GiB, less what the store holds.
+///
+/// Until 2026-10-05 every store reported the fixed 1 GiB, so a tool that
+/// checked free space before a large build saw a 1 GiB disk
+/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+#[cfg(target_os = "windows")]
+fn store_volume_space(config: &agentharborfs_core::FsConfig, bytes_held: u64) -> (u64, u64) {
+    if let agentharborfs_core::BackstoreMode::HostFs { root, .. } = &config.backstore {
+        if let Some(space) = host_disk_space(root) {
+            return space;
+        }
+    }
+    const IN_MEMORY_BUDGET: u64 = 1024 * 1024 * 1024;
+    (
+        IN_MEMORY_BUDGET,
+        IN_MEMORY_BUDGET.saturating_sub(bytes_held),
+    )
+}
+
+/// `GetDiskFreeSpaceExW(path)`: the volume's total bytes and the bytes
+/// available to the calling user.
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw>
+#[cfg(target_os = "windows")]
+fn host_disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the outputs are
+    // writable.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut free) };
+    (ok != 0 && total != 0).then_some((total, available))
 }
 
 /// Environment override for `VolumeParams::file_info_timeout`, in
@@ -4810,6 +4858,15 @@ fn main() -> Result<()> {
             // unprivileged symbolic link is allowed outside the sandbox in
             // Developer Mode, which the branch cannot tell apart.
             .reparse_points(true)
+            // Kept on although the adapter implements no streams (no
+            // `get_stream_info`; every open is of the default stream): the
+            // bit also decides which names WinFsp accepts (`file:stream`,
+            // `file::$DATA`), and changing that is not this flag's job.
+            // A sandboxed program never sees this volume's flags for a
+            // redirected drive: the interpose shim reports the host volume's,
+            // restricted to what this stack implements, without named streams
+            // (`agentharborfs_proto::volume_features`,
+            // `Local-Sandboxing-on-Windows.md` § 5.8).
             .named_streams(true)
             .device_control(true)
             .read_only_volume(false)
@@ -7035,5 +7092,66 @@ mod reparse_point_tests {
                 (FILE_ATTRIBUTE_ARCHIVE, 0, 5)
             ]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod volume_space_tests {
+    use super::*;
+    use agentharborfs_core::{BackstoreMode, FsConfig};
+
+    /// The AgentHarborFS volume reports the space of the host volume its
+    /// overlay store is on — not the fixed 1 GiB it reported until
+    /// 2026-10-05
+    /// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+    #[test]
+    fn a_host_store_reports_the_space_of_its_volume() {
+        let store = tempfile::tempdir().expect("tempdir");
+        let config = FsConfig {
+            backstore: BackstoreMode::HostFs {
+                root: store.path().to_path_buf(),
+                prefer_native_snapshots: false,
+            },
+            ..FsConfig::default()
+        };
+        let (total, free) = store_volume_space(&config, 0);
+        let (host_total, host_free) = host_disk_space(store.path()).expect("GetDiskFreeSpaceExW");
+        assert_eq!(total, host_total, "the store volume's size");
+        // Other work on the machine changes free space between the calls.
+        let slack = 8u64 << 30;
+        assert!(
+            free.abs_diff(host_free) <= slack,
+            "free {free} is not the store volume's {host_free}"
+        );
+        assert!(free <= total);
+    }
+
+    /// A store with no volume (in memory) keeps the fixed budget, less what
+    /// it holds.
+    #[test]
+    fn an_in_memory_store_keeps_its_budget() {
+        let config = FsConfig {
+            backstore: BackstoreMode::InMemory,
+            ..FsConfig::default()
+        };
+        assert_eq!(store_volume_space(&config, 0), (1 << 30, 1 << 30));
+        assert_eq!(
+            store_volume_space(&config, 1 << 20),
+            (1 << 30, (1 << 30) - (1 << 20))
+        );
+        assert_eq!(store_volume_space(&config, u64::MAX), (1 << 30, 0));
+    }
+
+    /// A store root that does not exist is not a volume to report.
+    #[test]
+    fn a_missing_store_root_falls_back_to_the_budget() {
+        let config = FsConfig {
+            backstore: BackstoreMode::HostFs {
+                root: PathBuf::from(r"Q:\no\such\store\root"),
+                prefer_native_snapshots: false,
+            },
+            ..FsConfig::default()
+        };
+        assert_eq!(store_volume_space(&config, 0).0, 1 << 30);
     }
 }

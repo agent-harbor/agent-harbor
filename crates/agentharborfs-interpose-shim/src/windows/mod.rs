@@ -36,6 +36,7 @@ pub mod process_hooks;
 pub mod resume_hook;
 pub mod short_names;
 pub mod skiplist;
+pub mod volume_info;
 
 use once_cell::sync::OnceCell;
 use std::sync::Mutex;

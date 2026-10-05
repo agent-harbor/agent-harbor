@@ -22,7 +22,9 @@ Implement a thin Windows adapter that maps WinFsp’s `FSP_FILE_SYSTEM_INTERFACE
 Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding AgentHarborFS Core mapping. Only operations present in `FSP_FILE_SYSTEM_INTERFACE` are listed.
 
 - GetVolumeInfo(FileSystem, VolumeInfo)
-  - Map to `FsCore::stats()` and configuration (volume name, serial). Fill `FSP_FSCTL_VOLUME_INFO` accordingly (total/free space use spill dir capacity or configured values).
+  - Total and free space are those of the host volume holding the overlay store (`BackstoreMode::HostFs`'s root, `GetDiskFreeSpaceExW`; free is the space available to the host's user), where every write the branch captures lands; an in-memory store keeps a fixed 1 GiB budget less what it holds (`store_volume_space`). Label `AgentHarborFS`, serial `0xA11F5001`, file-system name `AgentHarborFS`.
+  - WinFsp asks for volume information per volume, never per path, and one volume serves every redirected drive of every session, so this is **not** what a sandboxed program sees for a redirected drive: the interpose shim answers `NtQueryVolumeInformationFile` there from the drive's host volume, with the feature flags restricted to what this stack implements and the available space bounded by this answer ([Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 5.8 "What a redirected drive letter reports", which holds the per-flag table). The adapter's own answer is what a process sees at the mount point outside the sandbox, or without the shim.
+  - The `VolumeParams` feature bits are case-preserved names, Unicode names, reparse points and named streams. Named streams are mounted on although the adapter does not implement streams (no `GetStreamInfo`; `OpenOptions.stream` is always `None`), because the bit also decides which names WinFsp accepts; the sandbox does not advertise them (§ 5.8).
 
 - SetVolumeLabel(FileSystem, VolumeLabel, VolumeInfo)
   - Store in adapter state; core does not persist labels. Update `VolumeInfo`.
