@@ -83,7 +83,7 @@ global-timeout = "5h"
 
 [[profile.platform.overrides]]
 filter = '''
-  (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
+  (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m22_terminate_probe_driver|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
   | (package(ah-platform-access-point) & binary(/^(access_point_billing_loop_pg|access_point_pg|access_point_rls_runtime_pg|prepared_serving_pg)$/))
   | (package(ah-platform-analytics) & binary(/^(per_user_pg|pm1_cost_pg)$/))
 '''
@@ -93,6 +93,51 @@ test-group = "shared-pgcrypto-authority"
 # it reports parent-workspace ones. Output lands in
 # platform/target/nextest/platform/junit.xml; scripts/parse-test-results.py
 # searches both workspaces' target directories.
+# ── A hang is a FAILURE in ah-platform-api (TPWI M22, closing M21 residual 5) ──
+#
+# M21's census left exactly one survivor it could not close by any fixture:
+# `A05`, which deletes the authority socket's read timeout. The mutation changes
+# no reply to any input, only the DURATION against a peer that never answers, so
+# it converts a refusal into a hang — and with `terminate-after` absent from
+# `[profile.platform]` above, nextest warned and waited. The row timed the runner
+# out rather than failing, which is a non-verdict.
+#
+# The two numbers, and what they were measured against:
+#
+#   period = 300s       The slowest single legitimate test in this package was
+#                       MEASURED, not estimated: `t_mode_b_bridge_round_trips_
+#                       over_a_real_socket` is `PASS [ 121.591s]` run on its own
+#                       (`Summary [ 121.610s] 1 test run: 1 passed`). The residual's own
+#                       assignment text said "roughly 30 s" for it and that
+#                       figure was wrong, which is why this one is a transcript
+#                       of a run rather than an estimate. 300 s is 2.5x it.
+#   terminate-after = 2 So a test is killed at 600 s, 4.9x the slowest honest one
+#                       and the same absolute bound `[profile.platform-single]`
+#                       already uses. One period would bound a hang too; two keeps
+#                       the margin a shared 32-core host that has carried 399
+#                       processes needs, and the point is that a hang FAILS rather
+#                       than that it fails quickly.
+#
+# The exclusion is the `[profile.platform]` comment's own reason, not a new one:
+# the SAML/WebAuthn/TOTP suites generate RSA keys and routinely take 35-50 s, and
+# `team_integration` / `tpwi_m2_security_scoped_tables` share the serialized
+# crypto-authority group. They keep the warn-only policy; everything else in
+# `ah-platform-api` dies rather than hangs.
+#
+# `tpwi_m22_terminate_probe_driver` is excluded for the same KIND of reason and a
+# different instance of it: its single test spends its time inside a child
+# `cargo nextest` invocation, measured at 181 s cold and 7 s warm on this host.
+# That is slow for a real reason rather than a hang, and a driver that could be
+# killed while waiting for cargo would fail for a reason unrelated to the bound
+# it exists to prove. It stays bounded by `global-timeout`, which is what every
+# pre-M22 test in this package was bounded by.
+[[profile.platform.overrides]]
+filter = '''
+  package(ah-platform-api)
+  & not binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m22_terminate_probe_driver|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/)
+'''
+slow-timeout = { period = "300s", terminate-after = 2, grace-period = "10s" }
+
 [profile.platform.junit]
 path = "junit.xml"
 report-name = "agent-harbor-platform-tests"
@@ -116,7 +161,7 @@ slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
 
 [[profile.platform-single.overrides]]
 filter = '''
-  (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
+  (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m22_terminate_probe_driver|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
   | (package(ah-platform-access-point) & binary(/^(access_point_billing_loop_pg|access_point_pg|access_point_rls_runtime_pg|prepared_serving_pg)$/))
   | (package(ah-platform-analytics) & binary(/^(per_user_pg|pm1_cost_pg)$/))
 '''

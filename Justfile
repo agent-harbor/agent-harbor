@@ -1965,6 +1965,22 @@ test-cred-passkey-e2e:
         node ../../node_modules/playwright/cli.js test --config=cred-harness/playwright.config.ts \
         e2e_ah_managed_login_passkey_unattended_login
 
+# TPWI M22 (closing M21 residual 3): the Mode B bridge round trip in a REAL
+# browser — agent MCP client -> relay -> embed iframe -> in-page MCP server and
+# back — with the result asserted from the IN-PAGE HANDLER'S OWN RECORD rather
+# than from the client. The client already believes it got an answer (M21 proves
+# that over a real socket); moving the assertion to the far end is the only
+# thing a browser buys.
+#
+# No WebUI servers and no platform binary: the spec starts its own HTTP +
+# RFC 6455 relay in-process. Runs under Xvfb like the other browser e2e targets.
+test-tpwi-m22-browser-e2e:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}/webui/e2e-tests"
+    "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=tpwi-m22/playwright.config.ts
+
 # Run mock chat interface tests (M0.2 - standalone, no Electron required)
 # Uses headless Chromium via Playwright to test the /chat endpoint
 test-cloud-automation-chat-mock:

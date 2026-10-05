@@ -19,6 +19,7 @@
   "include": [
     "tests/**/*",
     "cred-harness/**/*",
+    "tpwi-m22/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
     "*.spec.ts",

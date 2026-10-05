@@ -248,7 +248,7 @@ export const MANIFEST_VECTORS: readonly (ManifestVector & ManifestVectorOutcome)
     id: 'rejected_unsupported_registry_version',
     description: 'a schema-registry version this parser does not implement',
     input:
-      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
+      '{"schema_registry_version":3,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
     outcome: 'rejected',
     class: 'unsupported_schema_registry_version',
   },
