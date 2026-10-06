@@ -1,14 +1,20 @@
-# AH CLI: UI Introspection and Steering (`ah agent ui`)
+# AH CLI: UI Introspection and Code-Anchored Steering (`ah agent ui`)
 
 [← Back to CLI Overview](README.md)
 
 ---
 
-The `ah agent ui` command family allows agent sessions (especially Manager and Coordinator agents) to introspect where the human developer is currently working and guide their attention by driving actions in their active editor or WebUI.
+The `ah agent ui` command family allows agent sessions (especially Manager and Coordinator agents) to introspect where the human developer is currently working, non-intrusively reveal files and diffs, and anchor interactive comment/question threads directly to code ranges in the user's active editor or WebUI.
 
 Domain specification: [UI-Introspection-and-Steering-Broker](../UI-Introspection-and-Steering-Broker.md).
 
 All commands automatically detect the active session context via `AH_SESSION_ID` or task tokens, authenticate against the Agent Harbor daemon/server, and honor the configured security mode (`disabled`, `read-only`, `dynamic`, `pre-granted`).
+
+> [!IMPORTANT]
+> **First-Principles Constraints**:
+>
+> - **Focus manipulation is disallowed**: Commands never steal active keyboard focus or switch active editor tabs while the user is typing.
+> - **Status line writes are disallowed**: Top-bar progress indicators and session summaries are structurally managed by milestone executive summaries or proxy-intercepted agent recaps. Agents cannot arbitrarily overwrite the status line.
 
 ---
 
@@ -18,14 +24,15 @@ All commands automatically detect the active session context via `AH_SESSION_ID`
 ah agent ui <COMMAND>
 
 COMMANDS:
-  presence        Introspect where the user currently is (active client, focused file, cursor, idle state)
-  focus           Focus a specific task, session, or branch in the user's active UI
-  open            Open a file and position the cursor at a line/column in the user's editor
-  highlight       Highlight a range of lines in the user's active editor with an optional message
-  notify          Display a targeted notification toast or banner in the user's active UI
-  request-access  Request pre-approval for dynamic UI steering permissions from the user
-  help            Print detailed help for a subcommand
+  presence      Introspect where the user currently is (active client, focused file, cursor, idle state)
+  reveal        Open a file in preview or side-by-side split without stealing active typing focus
+  diff          Open a first-class side-by-side or inline diff comparison in the user's UI
+  comment       Attach an interactive question or review thread anchored to a file/diff line range
+  notify        Display a non-modal notification toast or banner in the user's active UI
+  help          Print detailed help for a subcommand
 ```
+
+Companion command group: [`ah agent question`](#companion-command-ah-agent-question) for managing interactive question threads and retrieving question details by ID.
 
 ---
 
@@ -59,7 +66,7 @@ ah agent ui presence
 # Machine-readable output for programmatic agent decisions
 ah agent ui presence --json
 
-# Wait until the user is actively interacting before triggering attention actions
+# Wait until the user is actively interacting before triggering review actions
 ah agent ui presence --wait-for-active --timeout 60
 ```
 
@@ -72,7 +79,7 @@ ah agent ui presence --wait-for-active --timeout 60
   "active_client": {
     "client_type": "vscode",
     "hostname": "workstation-mac",
-    "capabilities": ["open_file", "focus_task", "highlight_range", "show_toast"]
+    "capabilities": ["reveal_file", "open_diff", "comment_thread", "notify"]
   },
   "focus": {
     "task_id": "task-auth-impl",
@@ -88,89 +95,93 @@ ah agent ui presence --wait-for-active --timeout 60
 
 ---
 
-## 2. `ah agent ui focus`
+## 2. `ah agent ui reveal`
 
 ### Synopsis
 
 ```sh
-ah agent ui focus [OPTIONS]
+ah agent ui reveal [OPTIONS] <FILE>
 ```
 
 ### DESCRIPTION
 
-Guides the user's active interface to focus on a specific task, session timeline, or branch view. In an editor extension, this expands the task accordion and focuses the timeline. In the WebUI, it routes the browser to the task details page.
-
-### OPTIONS
-
-| Flag             | Type   | Default    | Description                                                 |
-| :--------------- | :----- | :--------- | :---------------------------------------------------------- |
-| `--task <ID>`    | string | (none)     | Task ID to focus in the UI                                  |
-| `--session <ID>` | string | (none)     | Session ID whose activity stream should be focused          |
-| `--branch <ID>`  | string | (none)     | Branch ID to display in the diff/workspace explorer         |
-| `--view <VIEW>`  | string | `timeline` | Sub-view to focus (`timeline`, `diff`, `overview`, `cards`) |
-| `--json`         | flag   | `false`    | Output execution result as JSON                             |
-
-### Examples
-
-```sh
-# Focus a task's activity timeline in the user's editor sidebar
-ah agent ui focus --task task-refactor-api
-
-# Focus a specific sub-agent session and show its diff view
-ah agent ui focus --session ses-review-security --view diff
-```
-
----
-
-## 3. `ah agent ui open`
-
-### Synopsis
-
-```sh
-ah agent ui open [OPTIONS] <FILE>
-```
-
-### DESCRIPTION
-
-Instructs the user's active editor to open the specified file, move the cursor to the target line and column, and bring the viewport into view. In dynamic mode, this action may trigger an interactive approval prompt on the user's approval bus.
+Opens `<FILE>` in the user's active editor at the specified line and column. To preserve the developer's focus and typing flow, the file is opened **non-intrusively** (as a preview tab or in an adjacent side-by-side editor split) and **does not steal active keyboard focus**.
 
 ### ARGUMENTS
 
-- `<FILE>`: Path to the file to open (workspace-relative or absolute). Must reside within the allowed repository/workspace boundary.
+- `<FILE>`: Path to the file to display (workspace-relative). Must reside within the allowed repository boundary.
 
 ### OPTIONS
 
-| Flag                      | Type   | Default | Description                                            |
-| :------------------------ | :----- | :------ | :----------------------------------------------------- |
-| `-l, --line <N>`          | u32    | `1`     | Line number to navigate to (1-indexed)                 |
-| `-c, --col <N>`           | u32    | `1`     | Column number to navigate to (1-indexed)               |
-| `--highlight <START-END>` | string | (none)  | Highlight range to apply, e.g. `45-58`                 |
-| `--preview`               | flag   | `true`  | Open as a preview tab (does not pin buffer in VS Code) |
-| `--json`                  | flag   | `false` | Output execution result as JSON                        |
+| Flag             | Type | Default | Description                                                           |
+| :--------------- | :--- | :------ | :-------------------------------------------------------------------- |
+| `-l, --line <N>` | u32  | `1`     | Line number to navigate to (1-indexed)                                |
+| `-c, --col <N>`  | u32  | `1`     | Column number to navigate to (1-indexed)                              |
+| `--split`        | flag | `false` | Open in an adjacent side-by-side split instead of active editor group |
+| `--preview`      | flag | `true`  | Open as preview tab (does not pin buffer in VS Code)                  |
+| `--json`         | flag | `false` | Output execution result as JSON                                       |
 
 ### Examples
 
 ```sh
-# Open a file at line 84
-ah agent ui open crates/ah-core/src/session.rs --line 84
+# Reveal a file in a preview tab at line 84
+ah agent ui reveal crates/ah-core/src/session.rs --line 84
 
-# Open a file and highlight an entire function body
-ah agent ui open src/auth.rs --line 120 --highlight 120-145
+# Open file side-by-side for comparison
+ah agent ui reveal crates/ah-core/src/session.rs --line 120 --split
 ```
 
 ---
 
-## 4. `ah agent ui highlight`
+## 3. `ah agent ui diff`
 
 ### Synopsis
 
 ```sh
-ah agent ui highlight [OPTIONS] <FILE>
+ah agent ui diff [OPTIONS] [FILE]
 ```
 
 ### DESCRIPTION
 
-Applies an ephemeral attention highlight over a range of lines in the user's active editor, optionally attaching an explanatory hover message or banner. Useful for pointing out code review findings, compile errors, or security vulnerabilities without moving the user's cursor.
+Opens a first-class diff comparison view in the user's active editor or WebUI. Can display a side-by-side diff of a specific file or the entire branch diff between the current working tree, base commit, or named snapshots.
+
+### ARGUMENTS
+
+- `[FILE]`: Optional file path to inspect. If omitted, opens the task/branch diff viewer.
+
+### OPTIONS
+
+| Flag            | Type   | Default         | Description                                   |
+| :-------------- | :----- | :-------------- | :-------------------------------------------- |
+| `--branch <ID>` | string | (active branch) | Branch whose changes should be compared       |
+| `--from <REV>`  | string | (base revision) | Base revision or snapshot ID for comparison   |
+| `--to <REV>`    | string | `HEAD`          | Target revision or snapshot ID for comparison |
+| `--line <N>`    | u32    | (first change)  | Scroll diff viewport to this target line      |
+| `--json`        | flag   | `false`         | Output execution result as JSON               |
+
+### Examples
+
+```sh
+# Open side-by-side diff for a modified file against branch base
+ah agent ui diff src/auth/token.rs
+
+# Open diff between two specific snapshot checkpoints
+ah agent ui diff src/auth/token.rs --from snap-checkpoint-1 --to snap-checkpoint-2
+```
+
+---
+
+## 4. `ah agent ui comment`
+
+### Synopsis
+
+```sh
+ah agent ui comment [OPTIONS] <FILE>
+```
+
+### DESCRIPTION
+
+Anchors an interactive question or review thread directly to a line range in `<FILE>`. Integrated with the **Agent Feedback Subsystem**: the editor/WebUI renders an inline comment thread at the specified range with the agent's question, options, and an inline reply box. When the user replies, the answer is delivered back to the agent session with the target coordinates and original question ID.
 
 ### ARGUMENTS
 
@@ -178,23 +189,27 @@ Applies an ephemeral attention highlight over a range of lines in the user's act
 
 ### OPTIONS
 
-| Flag                      | Type   | Default    | Description                                                          |
-| :------------------------ | :----- | :--------- | :------------------------------------------------------------------- |
-| `-r, --range <START-END>` | string | (required) | Line range to highlight, formatted as `<start>-<end>` (e.g. `12-25`) |
-| `-m, --message <TEXT>`    | string | (none)     | Tooltip or gutter annotation message                                 |
-| `-s, --style <STYLE>`     | string | `warning`  | Visual highlight style (`info`, `warning`, `error`, `accent`)        |
-| `--clear`                 | flag   | `false`    | Clear existing agent highlights in the file                          |
-| `--json`                  | flag   | `false`    | Output execution result as JSON                                      |
+| Flag                      | Type   | Default      | Description                                                           |
+| :------------------------ | :----- | :----------- | :-------------------------------------------------------------------- |
+| `-r, --range <START-END>` | string | (required)   | Line range to anchor the comment to (e.g. `45-58`)                    |
+| `-q, --question <TEXT>`   | string | (required)   | Question or review comment text                                       |
+| `--option <LABEL>`        | string | (repeatable) | Structured choice for user to click (can be specified multiple times) |
+| `--diff-id <ID>`          | string | (none)       | Anchor thread to a specific diff comparison view                      |
+| `--timeout <SECS>`        | u64    | `0`          | Expiration timeout in seconds (0 = no timeout)                        |
+| `--json`                  | flag   | `false`      | Output created question ID and metadata as JSON                       |
 
 ### Examples
 
 ```sh
-# Highlight lines with a warning message
-ah agent ui highlight src/parser.rs --range 45-52 --style warning \
-  --message "Unbounded recursion detected in grammar rule"
+# Post an inline review question on lines 84-96 with two choices
+ah agent ui comment crates/ah-auth/src/token.rs --range 84-96 \
+  --question "Is this token refresh call safe against concurrent clock skew?" \
+  --option "Safe: handled by broker" \
+  --option "Needs 30s leeway buffer"
 
-# Clear existing highlights in the file
-ah agent ui highlight src/parser.rs --clear
+# Post a free-form question asking for guidance on an unhandled edge case
+ah agent ui comment src/parser.rs --range 112-125 \
+  --question "Should malformed headers fail closed or return partial AST?"
 ```
 
 ---
@@ -209,7 +224,7 @@ ah agent ui notify [OPTIONS] <MESSAGE>
 
 ### DESCRIPTION
 
-Surfaces a non-intrusive notification toast or status bar banner in the user's active UI. Can optionally include an interactive action button that executes a follow-up command or opens a URL/diff when clicked.
+Surfaces a non-intrusive notification toast or status banner in the user's active UI. Can optionally include a clickable action button.
 
 ### ARGUMENTS
 
@@ -217,52 +232,85 @@ Surfaces a non-intrusive notification toast or status bar banner in the user's a
 
 ### OPTIONS
 
-| Flag                     | Type   | Default | Description                                               |
-| :----------------------- | :----- | :------ | :-------------------------------------------------------- |
-| `-l, --level <LEVEL>`    | string | `info`  | Urgency level (`info`, `warn`, `urgent`)                  |
-| `--duration <MS>`        | u64    | `5000`  | Toast display duration in milliseconds (0 for persistent) |
-| `--action-label <LABEL>` | string | (none)  | Label for clickable action button (e.g. "Review Diff")    |
-| `--action-cmd <CMD>`     | string | (none)  | Command or URL to trigger on action click                 |
-| `--json`                 | flag   | `false` | Output execution result as JSON                           |
+| Flag                     | Type   | Default | Description                               |
+| :----------------------- | :----- | :------ | :---------------------------------------- |
+| `-l, --level <LEVEL>`    | string | `info`  | Urgency level (`info`, `warn`, `urgent`)  |
+| `--duration <MS>`        | u64    | `5000`  | Toast display duration in milliseconds    |
+| `--action-label <LABEL>` | string | (none)  | Clickable button label (e.g. "View Diff") |
+| `--action-cmd <CMD>`     | string | (none)  | Command or action to trigger on click     |
+| `--json`                 | flag   | `false` | Output execution result as JSON           |
 
 ### Examples
 
 ```sh
-# Display a brief completion toast
-ah agent ui notify "Test suite passed: 142/142 tests green"
-
-# Display an urgent warning with an action button
-ah agent ui notify "Migration failed on local schema" --level urgent \
-  --action-label "View Logs" --action-cmd "ah session logs ses-4912 --tail 50"
+# Display a completion toast with an action to inspect the diff
+ah agent ui notify "Milestone M2 passed: 18/18 tests green" \
+  --action-label "View Diff" --action-cmd "ah agent ui diff"
 ```
 
 ---
 
-## 6. `ah agent ui request-access`
+<a id="companion-command-ah-agent-question"></a>
+
+## Companion Command Group: `ah agent question`
+
+### `ah agent question get`
 
 ### Synopsis
 
 ```sh
-ah agent ui request-access [OPTIONS]
+ah agent question get [OPTIONS] <QUESTION_ID>
 ```
 
 ### DESCRIPTION
 
-Explicitly requests pre-approval from the human developer for UI steering actions before executing them. Prompts the user on the Approval Bus with the provided justification. Once approved, subsequent matching UI actions run without interrupting the user.
+Fetches the complete metadata, target file/line coordinates, question prompt, options, and reply history for a question by its unique ID. Essential when prior turn details or question context have dropped out of the agent's LLM context window after compaction.
+
+### ARGUMENTS
+
+- `<QUESTION_ID>`: Unique identifier of the question (returned by `ah agent ui comment` or notification events).
 
 ### OPTIONS
 
-| Flag                         | Type   | Default | Description                                                           |
-| :--------------------------- | :----- | :------ | :-------------------------------------------------------------------- |
-| `-a, --action <ACTION>`      | string | `all`   | Action to pre-approve (`open_file`, `focus_task`, `highlight`, `all`) |
-| `-j, --justification <TEXT>` | string | (none)  | Explanation shown to the user in the approval prompt                  |
-| `--timeout <SECS>`           | u64    | `30`    | Timeout to wait for user decision                                     |
-| `--json`                     | flag   | `false` | Output decision result as JSON                                        |
+| Flag                | Type | Default | Description                                   |
+| :------------------ | :--- | :------ | :-------------------------------------------- |
+| `--json`            | flag | `true`  | Output question details as structured JSON    |
+| `--wait-for-answer` | flag | `false` | Block until the user has submitted a response |
+| `--timeout <SECS>`  | u64  | `30`    | Timeout in seconds when waiting for response  |
 
 ### Examples
 
 ```sh
-# Request permission to guide user through code review findings
-ah agent ui request-access --action open_file \
-  --justification "Allow Manager to navigate editor to files needing human review"
+# Fetch question details and reply after user notification
+ah agent question get q-auth-token-skew-84
+
+# Re-hydrate question details as structured JSON
+ah agent question get q-auth-token-skew-84 --json
+```
+
+### Sample Output (`--json`)
+
+```json
+{
+  "question_id": "q-auth-token-skew-84",
+  "task_id": "task-auth-refactor",
+  "session_id": "ses-impl-1",
+  "status": "answered",
+  "created_at": "2026-10-06T12:15:00Z",
+  "answered_at": "2026-10-06T12:18:22Z",
+  "target_coordinates": {
+    "file_path": "crates/ah-auth/src/token.rs",
+    "start_line": 84,
+    "end_line": 96
+  },
+  "question": "Is this token refresh call safe against concurrent clock skew?",
+  "options": [
+    { "id": "opt_safe", "label": "Safe: handled by broker" },
+    { "id": "opt_add_leeway", "label": "Needs 30s leeway buffer" }
+  ],
+  "response": {
+    "selected_option": "opt_add_leeway",
+    "comment": "Let's add the 30s leeway buffer to be safe against cloud drift."
+  }
+}
 ```

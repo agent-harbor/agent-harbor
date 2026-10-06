@@ -2,17 +2,17 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: UI Presence Ingestion & Aggregation Protocol
-  :last_updated: 2026-10-05
+  :next_steps: Implement M1: UI Presence Ingestion & File/Diff Viewing
+  :last_updated: 2026-10-06
   :current_milestone: M1
-  :executive_summary: Implements secure, remote-capable UI introspection and attention steering broker, enabling agent sessions (e.g. manager agents) to query real-time user presence and guide user focus in editors and WebUI across network boundaries with dynamic permission gating.
+  :executive_summary: Implements first-principles UI introspection and code-anchored steering broker, enabling agent sessions (e.g. manager agents) to query real-time user presence, non-intrusively reveal files and diffs, anchor interactive question threads to code ranges, and display pluggable top-bar indicators with milestone/proxy summary precedence.
   :status: active
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Provide a secure, remote-capable broker for user presence introspection and active UI steering in Agent Harbor, complete with REST endpoints, dynamic approval gating, CLI commands, and ah-lib skills.
-  :related_specs: [[file:../specs/UI-Introspection-and-Steering-Broker.md][UI-Introspection-and-Steering-Broker.md]], [[file:../specs/CLI/agent-ui.md][CLI/agent-ui.md]], [[file:../specs/Sandboxing/Sudo-Broker.md][Sudo-Broker.md]], [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Editor-Support/Editor-Support.md][Editor-Support.md]]
+  :initiative_goals: Provide a secure, remote-capable broker for user presence introspection, non-intrusive file/diff viewing, code-anchored feedback threads, and pluggable top-bar indicators in Agent Harbor.
+  :related_specs: [[file:../specs/UI-Introspection-and-Steering-Broker.md][UI-Introspection-and-Steering-Broker.md]], [[file:../specs/CLI/agent-ui.md][CLI/agent-ui.md]], [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
   Supervising agents (such as Manager agents, coordinator sessions, and interactive coding assistants)
@@ -20,38 +20,30 @@
   the human developer works on a local laptop running an IDE (VS Code, Cursor, Neovim, Emacs) or
   the WebUI.
 
-  Existing presence tracking records coarse delivery sinks (Slack, WebUI, Terminal), but provides
-  no deep insight into the user's active focus: which file and line the user is inspecting, what
-  task or session they are looking at, or whether they are actively typing. Furthermore, agents have
-  no mechanism to proactively guide user attention to critical code findings, failing tests, or diffs.
-
-  This campaign establishes the **UI Introspection and Steering Broker (`UI Broker`)**, a centralized
-  server-mediated bridge that:
-  1. Ingests fine-grained client presence telemetry (active client, focused file, cursor, viewport, idle state).
-  2. Brokers remote UI steering commands (`open_file`, `focus_task`, `highlight_range`, `show_toast`) across network boundaries.
-  3. Enforces defense-in-depth permission controls modeled after the Sudo Broker and dynamic filesystem access (`disabled`, `read-only`, `dynamic`, `pre-granted`).
-  4. Delivers dedicated `ah agent ui ...` CLI commands with detailed in-depth help screens.
-  5. Updates `ah-lib` skills and role prompts to teach agents how and when to drive user attention.
+  From first principles, the UI Broker establishes:
+  1. **Disallowance of Focus Manipulation**: No stealing active keyboard focus or switching active tabs.
+  2. **Non-Intrusive File & Diff Viewing**: Displaying files in preview/split mode and opening side-by-side diffs.
+  3. **Code-Anchored Feedback Threads**: Extending the async feedback system with target file/diff coordinates, rendering inline reply threads, and providing a question detail retrieval API for context recovery.
+  4. **Pluggable Top-Bar Status & Summary Precedence**: Pluggable indicator surfaces for `--loop=program`, with milestone `:executive_summary:` trumping intercepted proxy recaps, while disallowing arbitrary status-bar writes by agents.
 
 * Milestones
 
-** M1: UI Presence Ingestion & Aggregation Protocol
+** M1: UI Presence Ingestion & File/Diff Viewing
    :PROPERTIES:
    :status: planned
    :complexity: medium
    :END:
 
 *** Goal
-    Establish the real-time presence telemetry protocol between client UIs (editor extensions,
-    WebUI) and the Agent Harbor server, aggregating active user coordinates into a consolidated,
-    privacy-sanitized `UserPresenceState` queried via REST.
+    Establish the real-time presence telemetry protocol and non-intrusive file and diff viewing
+    capabilities between client UIs (editor extensions, WebUI) and the Agent Harbor server.
 
 *** Deliverables
-    - [ ] Typed `UserPresenceState` and client telemetry payloads in `ah-rest-api-contract`
-    - [ ] Persistent SSE/WebSocket client telemetry streaming endpoint (`GET /api/v1/ui/stream`)
-    - [ ] Periodic heartbeat fallback endpoint (`POST /api/v1/ui/heartbeat`)
+    - [ ] Typed `UserPresenceState` in `ah-rest-api-contract` (active client, document, cursor, idle state)
+    - [ ] Persistent SSE/WebSocket client telemetry and viewing RPC stream (`GET /api/v1/ui/stream`)
     - [ ] Privacy filtering engine masking paths outside workspace roots and redacting external window titles
-    - [ ] REST endpoint `GET /api/v1/sessions/{id}/ui/presence` returning aggregated user focus
+    - [ ] REST endpoint `POST /api/v1/sessions/{id}/ui/reveal-file` (opens in preview or split without focus stealing)
+    - [ ] REST endpoint `POST /api/v1/sessions/{id}/ui/open-diff` (opens side-by-side or inline diff)
 
 *** Verification
     - test_name: test_presence_telemetry_ingestion_and_aggregation
@@ -59,12 +51,17 @@
       status: pending
       file: crates/ah-rest-server/src/handlers/editor_support.rs
 
-    - test_name: test_presence_privacy_sanitization_masks_external_paths
-      description: Verifies that files open outside the active workspace boundary are masked as <external-file> unless privacy overrides are granted.
+    - test_name: test_reveal_file_opens_in_preview_mode_without_stealing_focus
+      description: Verifies that reveal_file dispatches an open request with preview=true and does not steal active keyboard focus.
       status: pending
       file: crates/ah-rest-server/src/handlers/editor_support.rs
 
-** M2: Remote UI Steering Command Bus & Client Adapters
+    - test_name: test_open_diff_dispatches_diff_comparison_view
+      description: Verifies that open_diff generates a valid diff comparison event for the connected client with correct from and to revisions.
+      status: pending
+      file: crates/ah-rest-server/src/handlers/editor_support.rs
+
+** M2: Code-Anchored Feedback Threads & Question Retrieval
    :PROPERTIES:
    :status: planned
    :depends_on: M1
@@ -72,29 +69,33 @@
    :END:
 
 *** Goal
-    Enable agent sessions (including those running on remote executors) to dispatch UI actions
-    (`open_file`, `focus_task`, `highlight_range`, `show_toast`) to connected client UIs through
-    the server's brokered command bus.
+    Extend the Async Feedback Subsystem with code coordinates, render inline comment threads in editor/WebUI
+    viewers, and provide an API for agents to re-hydrate complete question details by ID.
 
 *** Deliverables
-    - [ ] Typed action dispatch schema in `ah-rest-api-contract`
-    - [ ] Server-side command router relaying actions over the active client's SSE/WebSocket stream
-    - [ ] REST endpoint `POST /api/v1/sessions/{id}/ui/actions` with action acknowledgement
-    - [ ] Editor adapter protocol handlers for VS Code and Neovim (`open_file`, `highlight_range`)
-    - [ ] WebUI router integration for programmatic navigation (`focus_task`, `show_toast`)
+    - [ ] `FeedbackTargetCoordinates` schema in `ah-rest-api-contract` (`file_path`, `start_line`, `end_line`, `diff_id`)
+    - [ ] Extension of `CreateFeedbackRequest` accepting target coordinates
+    - [ ] Client adapter rendering of inline comment threads anchored to line ranges with in-situ reply box
+    - [ ] User reply delivery dispatching response back to agent session citing `question_id`
+    - [ ] REST endpoint `GET /api/v1/sessions/{id}/questions/{question_id}` returning full question context and reply
 
 *** Verification
-    - test_name: test_remote_steering_action_relayed_to_active_client
-      description: Verifies that an open_file action dispatched by a session on a remote executor is delivered to the developer's connected local client stream.
+    - test_name: test_create_feedback_with_target_coordinates
+      description: Verifies that a question created with file path and line range persists target coordinates and validates bounds.
       status: pending
-      file: crates/ah-rest-server/src/handlers/editor_support.rs
+      file: crates/ah-rest-server/src/handlers/feedback.rs
 
-    - test_name: test_action_acknowledgement_reports_client_execution_status
-      description: Verifies that the broker returns execution acknowledgement or error from the client UI back to the calling session.
+    - test_name: test_inline_comment_thread_reply_dispatches_to_agent_session
+      description: Verifies that a user reply on an inline comment thread delivers a response event with matching question_id.
       status: pending
-      file: crates/ah-rest-server/src/handlers/editor_support.rs
+      file: crates/ah-rest-server/src/handlers/feedback.rs
 
-** M3: Security Policy, Dynamic Permission Gating & Approval Bus
+    - test_name: test_get_question_by_id_rehydrates_full_context
+      description: Verifies that GET /api/v1/sessions/{id}/questions/{qid} returns complete question prompt, options, coordinates, and reply.
+      status: pending
+      file: crates/ah-rest-server/src/handlers/feedback.rs
+
+** M3: Top-Bar Pluggable Progress Indicator & Summary Pipeline
    :PROPERTIES:
    :status: planned
    :depends_on: M2
@@ -102,28 +103,33 @@
    :END:
 
 *** Goal
-    Implement the defense-in-depth security model for UI introspection and steering, including
-    configurable modes (`disabled`, `read-only`, `dynamic`, `pre-granted`), role allowlists,
-    and interactive human-in-the-loop approval on the Approval Bus.
+    Implement pluggable task status indicator surfaces for `--loop=program`, proxy interception of upstream
+    agent recaps, and deterministic summary precedence (executive summary > proxy recap).
 
 *** Deliverables
-    - [ ] `[ui_broker]` configuration layer in `ah-config-types` and `config-core`
-    - [ ] Interactive approval prompt integration surfacing approval requests on the Approval Bus
-    - [ ] Role enforcement restricting unprivileged worker sessions from driving the user's UI
-    - [ ] Mode enforcement: `mode = "disabled"` fails closed with 403; `mode = "read-only"` rejects steering actions
+    - [ ] Pluggable `TaskStatusIndicator` definition schema in `ah-rest-api-contract`
+    - [ ] Program Mode (`--loop=program`) status indicator override registration
+    - [ ] `llm-api-proxy` interception of upstream session recaps from Claude Code and Codex streams
+    - [ ] Top-bar summary resolver enforcing precedence: milestone `:executive_summary:` trumps proxy recap
+    - [ ] Invariant enforcement: reject arbitrary agent status-line write attempts
 
 *** Verification
-    - test_name: test_ui_broker_disabled_mode_rejects_all_operations
-      description: Verifies that when ui_broker.mode is disabled, both presence queries and action dispatches fail closed with 403 Forbidden.
+    - test_name: test_program_loop_custom_status_indicator_registration
+      description: Verifies that a program mode orchestrator can register a custom stepped-pipeline status indicator for the task.
       status: pending
-      file: crates/ah-config-types/src/lib.rs
+      file: crates/ah-rest-server/src/handlers/editor_support.rs
 
-    - test_name: test_dynamic_mode_pauses_for_approval_bus_decision
-      description: Verifies that an unapproved open_file action in dynamic mode pauses and awaits human decision on the Approval Bus.
+    - test_name: test_proxy_intercepts_upstream_agent_recap
+      description: Verifies that llm-api-proxy intercepts turn recaps emitted by Claude Code and extracts a clean single-sentence summary.
       status: pending
-      file: crates/ah-rest-server/src/handlers/sudo_approvals.rs
+      file: crates/llm-api-proxy/src/lib.rs
 
-** M4: CLI Implementation (`ah agent ui ...`) with In-Depth Help Screens
+    - test_name: test_top_bar_summary_precedence_executive_summary_trumps_proxy_recap
+      description: Verifies that when a milestone file has :executive_summary:, it is selected over an intercepted proxy recap.
+      status: pending
+      file: crates/ah-rest-server/src/handlers/editor_support.rs
+
+** M4: CLI Implementation (`ah agent ui ...` and `ah agent question ...`)
    :PROPERTIES:
    :status: planned
    :depends_on: M3
@@ -131,14 +137,14 @@
    :END:
 
 *** Goal
-    Implement the `ah agent ui` command family (`presence`, `focus`, `open`, `highlight`, `notify`,
-    `request-access`) with rich in-depth help documentation, examples, and structured JSON output.
+    Implement `ah agent ui` (`presence`, `reveal`, `diff`, `comment`, `notify`) and `ah agent question get`
+    with rich in-depth help documentation, examples, and structured JSON output.
 
 *** Deliverables
     - [ ] Clap derive structures and handlers for `ah agent ui` subcommands
+    - [ ] `ah agent question get` command for re-hydrating question details
     - [ ] In-depth `--help` screens matching `specs/CLI/agent-ui.md` with synopsis, options, and examples
-    - [ ] Structured `--json` serialization for machine-driven agent loops
-    - [ ] Non-zero exit codes with descriptive diagnostics when actions are denied or timed out
+    - [ ] Structured `--json` serialization across all commands
 
 *** Verification
     - test_name: test_agent_ui_cli_presence_json_output
@@ -146,12 +152,17 @@
       status: pending
       file: crates/ah-cli/src/main.rs
 
-    - test_name: test_agent_ui_cli_help_screens_contain_examples_and_options
-      description: Verifies that each subcommand under ah agent ui renders detailed help text with synopsis, options table, and examples.
+    - test_name: test_agent_ui_cli_comment_subcommand
+      description: Verifies that ah agent ui comment submits an anchored feedback request and outputs the created question_id.
       status: pending
       file: crates/ah-cli/src/main.rs
 
-** M5: `ah-lib` Skill & Prompt Integration
+    - test_name: test_agent_question_get_cli_output
+      description: Verifies that ah agent question get <id> retrieves and displays full question details and user reply.
+      status: pending
+      file: crates/ah-cli/src/main.rs
+
+** M5: `ah-lib` Integration, Role Prompts & E2E Validation
    :PROPERTIES:
    :status: planned
    :depends_on: M4
@@ -159,22 +170,21 @@
    :END:
 
 *** Goal
-    Teach third-party agents running inside and outside Agent Harbor how and when to leverage UI
-    introspection and attention steering without disrupting the developer.
+    Update `ah-lib` skills and role prompts to teach agents how to use non-intrusive file/diff reveals,
+    post anchored comment threads, and inspect question details when needed.
 
 *** Deliverables
-    - [ ] Update `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` with `ah agent ui` workflows
-    - [ ] Update `ah-lib/agents/Manager-Agent.md` and role prompts with UI steering etiquette guidelines
-    - [ ] Document anti-patterns (no focus stealing while user is actively typing, batching navigation requests)
-    - [ ] End-to-end integration test validating a Manager agent driving user focus across a simulated remote link
+    - [ ] Update `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` with `ah agent ui` and `ah agent question` flows
+    - [ ] Update `ah-lib/agents/Manager-Agent.md` and role prompts with code-anchored question etiquette
+    - [ ] End-to-end integration test validating a Manager agent asking an anchored question on a diff range and receiving a user response
 
 *** Verification
-    - test_name: test_agentic_skill_documents_ui_introspection_commands
-      description: Verifies that ah-lib/skills/Agentic-Development-With-Agent-Harbor.md documents the ah agent ui command set.
+    - test_name: test_agentic_skill_documents_ui_and_question_commands
+      description: Verifies that ah-lib/skills/Agentic-Development-With-Agent-Harbor.md documents the ah agent ui and question commands.
       status: pending
       file: ah-lib/skills/Agentic-Development-With-Agent-Harbor.md
 
-    - test_name: test_manager_role_prompt_includes_ui_steering_etiquette
-      description: Verifies that manager role prompts include guidance on checking idle state before invoking UI focus actions.
+    - test_name: test_manager_role_prompt_includes_anchored_question_guidance
+      description: Verifies that manager role prompts include guidance on attaching code coordinates to questions.
       status: pending
       file: ah-lib/agents/Manager-Agent.md

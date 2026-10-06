@@ -1,6 +1,6 @@
 ---
 name: agentic-development-with-agent-harbor
-description: Drive software development through Agent Harbor's CLI — fork yourself into a cheap isolated workspace to handle a side problem without spending your own context on it, run agents on other machines for cross-platform work, message them across machines, drive sessions a prompt at a time, and get notified instead of polling. Use when the operator asks to "use agent harbor", "use the ah CLI", "run this through agent harbor", "spawn an AH session", "work in a branch", or asks for isolated, parallel, or cross-platform agent work.
+description: Drive software development through Agent Harbor's CLI — execute high-level phase workflows (research, spec, plan, implement), fork yourself into cheap isolated workspaces to handle side problems without spending your own context, run agents on other machines for cross-platform work, message them across machines, drive sessions a prompt at a time, and get notified instead of polling. Use when the operator asks to "use agent harbor", "use the ah CLI", "run this through agent harbor", "spawn an AH session", "work in a branch", "implement milestone M<N>", "refine spec", or asks for isolated, parallel, or cross-platform agent work.
 ---
 
 <!-- cspell:words AHR ahr unentitled -->
@@ -13,7 +13,7 @@ running _inside_ an Agent Harbor session, the in-session capabilities (when to f
 yourself, how to message peer sessions) come from your role's system prompt, not
 from here.
 
-Two things are not obvious, and they are the reason to use Agent Harbor rather than
+Three things are not obvious, and they are the reason to use Agent Harbor rather than
 your own subagents. Read these first; the rest is mechanics.
 
 ### 1. Isolation is cheap, so stop rationing it
@@ -163,9 +163,125 @@ field, not on an empty list.
 One branch per executor, one session per branch, the same prompt to each, then
 compare.
 
+### 3. Choose your level: Phase workflows vs raw sessions
+
+Agent Harbor operates at two distinct abstraction levels:
+
+- **High-level phase workflows (`ah implement`, `ah spec`, `ah plan`, `ah research`)**:
+  Autonomous multi-agent campaigns that execute entire lifecycle phases. They
+  orchestrate workspace isolation, implementer sessions, multi-lens adversarial
+  code reviews, supervisor gating, and authoritative verification gates
+  automatically.
+- **Raw session primitives (`ah branch create`, `ah session new`, `ah session prompt`)**:
+  Low-level interactive building blocks. You manage the filesystem branch, spawn
+  individual agent sessions, send prompts turn-by-turn, inspect diffs, and clean
+  up.
+
+| Need                                | Reach for                             | Why                                                                                         |
+| :---------------------------------- | :------------------------------------ | :------------------------------------------------------------------------------------------ |
+| Execute a milestone from a plan     | `ah implement M<N>`                   | Built-in implementer + multi-lens review + supervisor gate + automated milestone completion |
+| Draft or refine a specification     | `ah spec new` / `refine`              | Multi-reviewer adversarial external design review to the soundness gate                     |
+| Discover product or module features | `ah research new` / `refine`          | Multi-provider query fan-out to the completeness gate                                       |
+| Break specs into a milestone plan   | `ah plan new` / `refine`              | Dependency analysis and verification mapping to the coherence gate                          |
+| Investigate a bug or explore code   | `ah branch create` + `ah session new` | Fast, lightweight, interactive scratchpad without lifecycle ceremony                        |
+| Run an ad-hoc custom experiment     | `ah branch create` + `ah session new` | Total control over prompt turns, file inspection, and cleanup                               |
+
+**Do not hand-roll what phase workflows already automate.** If you are asked to
+implement milestone M3 from a plan, run `ah implement M3` rather than creating a
+branch, prompting an implementer, prompting a reviewer, and wondering how to close
+the milestone. Reach for raw sessions when doing ad-hoc exploratory debugging,
+one-off experiments, or custom interactive conversations.
+
 ---
 
-## The core loop
+## High-level phase workflows
+
+The phase commands `ah research`, `ah spec`, `ah plan`, and `ah implement`
+share a uniform lifecycle shape: **`new`** creates the artifact, **`refine`**
+drives it to an objective convergence gate, and **`status`** inspects progress.
+
+### 1. `ah research` — Feature discovery and completeness
+
+```sh
+# Discover features across online services and local agents into specs/<Project>/features/
+ah research new "Build an authenticated multi-tenant billing engine"
+
+# Refine catalog to completeness across independent facet angles (market, technical, competitive, user)
+ah research refine --facets market,technical,competitive,user
+
+# Check coverage ledger
+ah research status
+```
+
+- **Artifacts**: Feature catalog (`specs/<Project>/features/*.org`) + `Feature-Index.org`.
+- **Convergence Gate**: Completeness across independent angles.
+- **Ledger**: `.feature-discovery/<project>.milestones.org`.
+
+### 2. `ah spec` — Specification drafting and soundness
+
+```sh
+# Draft specification suite from scratch or from feature catalog
+ah spec new --from-features specs/my-project/features/
+
+# Refine subsystem bundle to convergence with independent reviewer models/personas
+ah spec refine billing-core --reviewers chatgpt,gemini
+
+# Inspect refinement ledger and convergence signals
+ah spec status
+```
+
+- **Artifacts**: Specification documents in `specs/<Project>/*.md` + `Spec-Index.md`.
+- **Convergence Gate**: Soundness across independent review lenses (external design review).
+- **Ledger**: `.spec-refinement/<project>.milestones.org`.
+
+### 3. `ah plan` — Milestone planning and graph coherence
+
+```sh
+# Generate milestone plan from specs and feature catalogs
+ah plan new --from-spec specs/billing/ --from-features specs/billing/features/
+
+# Refine plan to the milestone-graph coherence gate
+ah plan refine --until-converged
+
+# Inspect coherence status
+ah plan status
+```
+
+- **Artifacts**: Structured milestone file (`plan.milestones.org` or wiki directory).
+- **Convergence Gate**: Milestone graph coherence (dependencies sound, every deliverable covered by a verification command, priorities respected).
+
+### 4. `ah implement` — Autonomous milestone execution
+
+```sh
+# Execute all pending milestones in the default plan (plan.milestones.org)
+ah implement
+
+# Execute a specific milestone with optional supervisor guidance
+ah implement M3 "Focus on non-blocking async sockets and integration tests"
+
+# Execute a milestone range from a specific plan file
+ah implement specs/billing.milestones.org M1-M3
+
+# Run with an autonomous supervising agent driving the steps
+ah implement --loop=agentic M3
+```
+
+- **Execution Cycle**:
+  1. _Implementer_: Produces code changes and tests in an isolated branch.
+  2. _Multi-Lens Reviewers_: Evaluates changes concurrently across distinct lenses
+     (`Security-Reviewer`, `Test-Integrity-Reviewer`, `Architecture-Layering-Reviewer`).
+  3. _Supervisor_: Triages findings and either requests rework or advances to gate.
+  4. _Milestone Gate_: Invokes `ah review milestone <ID> <FILE>`, running real
+     verification test commands and integrity checks before closing the milestone.
+- **The Outer-Loop Spectrum (`--loop`)**:
+  - `rigid`: Hardcoded implementation → review → supervisor pipeline (deterministic control flow, lowest cost).
+  - `smart`: Rigid pipeline augmented with a stateless Manager agent injecting tactical decisions between rounds.
+  - `agentic` (default for refine): Autonomous supervising agent drives every step live using `ah` CLI tools and subagents.
+  - `program`: Scaffolds a runnable TypeScript project in `.ah/program-authoring/` implementing the AI Development Guide as code, allowing inspection or customization before execution.
+
+---
+
+## The core loop (raw session primitives)
 
 ```sh
 # 1. A workspace of its own — copy-on-write, discardable, not the live checkout.

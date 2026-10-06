@@ -26,41 +26,60 @@ ah-lib/
 │   ├── implementation/                    # [lite-prompt.md, full-prompt.md]
 │   ├── supervisor/                        # [lite-prompt.md, full-prompt.md]
 │   ├── reviewer/                          # [lite-prompt.md, full-prompt.md]
-│   ├── coordinator/                       # [lite-prompt.md, full-prompt.md]
+│   ├── auditor/                           # [lite-prompt.md, full-prompt.md]
 │   ├── research/                          # [lite-prompt.md, full-prompt.md]
 │   └── planning/                          # [lite-prompt.md, full-prompt.md]
+│
+├── agents/                                # Canonical agent personas and situation prompts
+│   ├── Implementation-Agent.md            # Implementation worker persona
+│   ├── Manager-Agent.md                   # Long-horizon manager persona
+│   └── manager/                           # Event-triggered Manager decision prompts
 │
 ├── workflows/                             # Ephemeral task prompt templates (Tier 2) & CLI step definitions
 │   ├── milestone-execution/               # implementation.md, coordination.md, supervision.md, program-authoring.md
 │   ├── iterative-planning/                # Step definitions for plan refinement
 │   ├── refinement-domains/                # Domain-specific refinement prompts (spec, plan, research)
-│   ├── feature-discovery.md               # Multi-facet discovery prompt
+│   ├── spec-refinement/                   # Multi-stage external-design-review prompts
+│   ├── design/                            # Visual design exploration, review, and finalization prompts
 │   └── implement.ts, research.ts, ...     # Generalized Workflow Engine CLI routers
 │
 ├── review-agents/                         # Multi-lens adversarial code review personas
 │   ├── Shared-Review-Harness.md           # Universal reviewer schema and execution protocol
+│   ├── Code-Review-Agents-Overview.md     # Reviewer catalog and selection guide
 │   ├── Security-Reviewer.md               # Privilege boundaries, injection, secret shielding
 │   ├── Test-Integrity-Reviewer.md         # Real boundaries, vacuity guards, mutation proofs
-│   └── Architecture-Layering-Reviewer.md  # Modularity and dependency boundaries
+│   ├── Architecture-Layering-Reviewer.md  # Modularity and dependency boundaries
+│   └── ... (18 specialized review lenses)
 │
-├── guides/                                # Authoritative engineering & design standards
+├── guides/                                # Authoritative engineering & design standards (9 guides)
 │   ├── AI-Development-Guide.md            # End-to-end lifecycle: Research -> Spec -> Plan -> Implement -> Review
 │   ├── Spec-Driven-Development.md         # Living ground truth, wiki organization, greppable milestone IDs
 │   ├── Authoring-Prose-For-Agents.md      # Token efficiency, associative density, unambiguous instructions
-│   └── Testing-Architecture.md            # Integration test infrastructure and mock exceptions
+│   ├── Testing-Architecture.md            # Integration test infrastructure and mock exceptions
+│   ├── Driving-The-AH-CLI.md              # CLI reference for agent sessions driving ah commands
+│   ├── Iterative-Planning-Pattern.md      # Milestone decomposition and dependency mapping
+│   ├── Recording-Issues.md                # Standardized bug reporting format in issues/
+│   ├── Visual-Design-Iteration.md         # Visual frontend and design review workflow
+│   └── Commercialization-And-Marketing-Playbook.md # Commercial positioning and pricing playbooks
 │
-├── skills/                                # Built-in procedural capability guidelines
-│   └── Desktop-Automation.md              # GUI automation, OS input control, accessibility hooks
+├── skills/                                # Built-in procedural capability guidelines (11 skills)
+│   ├── Agentic-Development-With-Agent-Harbor.md # Driving ah workflows and session primitives
+│   ├── Desktop-Automation.md              # GUI automation, OS input control, accessibility hooks
+│   ├── Blind-Persona-Testing.md           # Unprimed black-box UX testing simulations
+│   ├── Figma-Wireframing.md               # Figma MCP inspection and component verification
+│   └── ... (Design, Marketing, Accounting, VM Onboarding)
 │
 ├── specs/                                 # Machine-readable schemas and format definitions
 │   ├── Milestones-Files.md                # Authoritative .milestones.org schema and verification fields
 │   └── Feature-Catalog.md                 # Feature mapping schema and provenance tags (:origin:)
 │
 ├── templates/                             # Scaffolding templates
-│   ├── program-workspace/                 # Ready-to-run modular project for Program Mode
-│   └── specs/                             # Template suites for new product specifications
+│   ├── Authoritative-Requirements.md      # Executive requirements template
+│   ├── Commercial-Terms-Quote-And-SLA.md  # Enterprise SLA and pricing template
+│   ├── Rollout-Roadmap.md                 # Progressive deployment template
+│   └── Website-Information-Architecture.md # Sitemap and UI hierarchy template
 │
-├── extensions/                            # Shipped first-class Extensions bundles
+├── extras/                                # First-class bundled extensions
 │   └── figma-wireframing/                 # Shipped Figma MCP + credential mapping + skill
 │
 └── loops/                                 # Generalized Workflow Engine loop drivers (TypeScript)
@@ -68,8 +87,12 @@ ah-lib/
     ├── smart/                             # Manager-injected judgment loop
     ├── program/                           # Manager program-authoring loop
     ├── agentic/                           # Autonomous supervisor loop
-    └── rigid/                             # Fixed iteration loop
+    ├── rigid/                             # Fixed iteration loop
+    └── subcommands/                       # CLI loop sub-steps (apply-findings, review-only, status)
 ```
+
+> [!NOTE]
+> **Comprehensive File-by-File Catalog**: For the complete, normative inventory detailing the contract, inputs, and outputs of every single file in `ah-lib`, consult the companion specification: [**`specs/ah-lib/ah-lib-file-inventory.md`**](ah-lib-file-inventory.md).
 
 ### Resource Taxonomy
 
@@ -193,6 +216,7 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 
 | Topic                                  | Primary Governing Specification                                                                              |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| **File Inventory & Asset Catalog**     | [`specs/ah-lib/ah-lib-file-inventory.md`](ah-lib-file-inventory.md)                                          |
 | **System Prompt Delivery & Config**    | [`specs/Configuration.md`](../Configuration.md#prompts-section)                                              |
 | **Add-on Tools, MCPs, and Extensions** | [`specs/Extensions.md`](../Extensions.md)                                                                    |
 | **Workflow Step Templates**            | [`specs/Workflows.md`](../Workflows.md)                                                                      |
