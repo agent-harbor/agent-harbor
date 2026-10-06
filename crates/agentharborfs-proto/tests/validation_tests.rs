@@ -153,13 +153,14 @@ fn test_fd_open_windows_response_wire_format() {
 
     // Structural assertions: 1 selector byte + 8 bytes (handle) + 8 bytes
     // (fd_id) + 4 bytes (reparse_tag, appended by Windows-Sandbox-
-    // Transparency M2) + 8 bytes (file_index, appended 2026-10-05).
-    let payload_len = std::mem::size_of::<u64>() * 3 + std::mem::size_of::<u32>();
+    // Transparency M2) + 8 bytes (file_index, appended 2026-10-05) + 1 byte
+    // (created, appended 2026-10-06).
+    let payload_len = std::mem::size_of::<u64>() * 3 + std::mem::size_of::<u32>() + 1;
     assert_eq!(
         bytes.len(),
         1 + payload_len,
-        "FdOpenWindows wire format should be 1 selector byte + 28 payload bytes \
-         (handle u64 + fd_id u64 + reparse_tag u32 + file_index u64)"
+        "FdOpenWindows wire format should be 1 selector byte + 29 payload bytes \
+         (handle u64 + fd_id u64 + reparse_tag u32 + file_index u64 + created bool)"
     );
 
     // Pin the byte layout: handle is the first 8 bytes (little-endian),
@@ -214,7 +215,7 @@ fn test_fd_open_windows_response_carries_a_link_reparse_tag() {
     use agentharborfs_proto::messages::IO_REPARSE_TAG_MOUNT_POINT;
     let response = Response::fd_open_windows_link(7, 9, IO_REPARSE_TAG_MOUNT_POINT);
     let bytes = response.as_ssz_bytes();
-    assert_eq!(bytes.len(), 1 + 28);
+    assert_eq!(bytes.len(), 1 + 29);
     assert_eq!(u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 7);
     assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 9);
     assert_eq!(
@@ -558,9 +559,10 @@ fn test_fd_open_windows_response_legacy_constructor_zeros_fd_id() {
 
     assert_eq!(
         bytes.len(),
-        1 + 28,
-        "legacy fd_open_windows() should produce the 29-byte \
-         (selector + handle + zero fd_id + zero reparse_tag + zero file_index) form"
+        1 + 29,
+        "legacy fd_open_windows() should produce the 30-byte \
+         (selector + handle + zero fd_id + zero reparse_tag + zero file_index \
+         + false created) form"
     );
     // Bytes [9..17] are the fd_id field; legacy constructor MUST zero it.
     assert_eq!(
@@ -586,9 +588,9 @@ fn test_fd_open_windows_response_legacy_constructor_zeros_fd_id() {
 #[test]
 fn test_fd_open_windows_response_carries_the_objects_file_index() {
     let index = 0x0000_8000_0000_002au64;
-    let response = Response::fd_open_windows_object(7, 9, 0, index);
+    let response = Response::fd_open_windows_object(7, 9, 0, index, false);
     let bytes = response.as_ssz_bytes();
-    assert_eq!(bytes.len(), 1 + 28);
+    assert_eq!(bytes.len(), 1 + 29);
     assert_eq!(u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 7);
     assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 9);
     assert_eq!(u32::from_le_bytes(bytes[17..21].try_into().unwrap()), 0);
@@ -601,6 +603,42 @@ fn test_fd_open_windows_response_carries_the_objects_file_index() {
     match Response::fd_open_windows_link(7, 9, 0) {
         Response::FdOpenWindows(r) => assert_eq!(r.file_index, 0),
         other => panic!("expected FdOpenWindows, got {:?}", other),
+    }
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 1.2: an open says whether it made the
+/// object, AFTER every field before it, whose bytes stay where they were —
+/// the shim reports it as `CreateFileW`'s `ERROR_ALREADY_EXISTS` and
+/// `NtCreateFile`'s `IoStatusBlock.Information`.
+#[test]
+fn test_fd_open_windows_response_says_whether_the_open_created_the_object() {
+    for created in [false, true] {
+        let response = Response::fd_open_windows_object(7, 9, 0xA000_000C, 42, created);
+        let bytes = response.as_ssz_bytes();
+        assert_eq!(bytes.len(), 1 + 29);
+        assert_eq!(u64::from_le_bytes(bytes[1..9].try_into().unwrap()), 7);
+        assert_eq!(u64::from_le_bytes(bytes[9..17].try_into().unwrap()), 9);
+        assert_eq!(
+            u32::from_le_bytes(bytes[17..21].try_into().unwrap()),
+            0xA000_000C
+        );
+        assert_eq!(u64::from_le_bytes(bytes[21..29].try_into().unwrap()), 42);
+        assert_eq!(bytes[29], u8::from(created));
+        match Response::from_ssz_bytes(&bytes).expect("round-trip") {
+            Response::FdOpenWindows(r) => assert_eq!(r.created, created),
+            other => panic!("expected FdOpenWindows, got {:?}", other),
+        }
+    }
+    // The constructors that predate it report an object that existed.
+    for response in [
+        Response::fd_open_windows(7),
+        Response::fd_open_windows_with_fd_id(7, 9),
+        Response::fd_open_windows_link(7, 9, 0),
+    ] {
+        match response {
+            Response::FdOpenWindows(r) => assert!(!r.created),
+            other => panic!("expected FdOpenWindows, got {:?}", other),
+        }
     }
 }
 

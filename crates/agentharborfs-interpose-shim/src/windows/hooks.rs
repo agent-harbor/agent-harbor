@@ -52,6 +52,10 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 /// a directory that is already there.  Used to answer `mkdir -p` walks
 /// over the workspace's own ancestors without touching the host.
 const ERROR_ALREADY_EXISTS: u32 = 183;
+/// `ERROR_FILE_EXISTS` — what `CreateFileW` reports for a `CREATE_NEW` open
+/// of a file that exists (where `ERROR_ALREADY_EXISTS` is what `CREATE_ALWAYS`
+/// and `OPEN_ALWAYS` report on success).
+const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -548,6 +552,41 @@ fn win32_to_posix_flags(desired_access: u32, creation_disposition: u32) -> u32 {
     access | creation
 }
 
+/// The last-error value a successful `CreateFileW` (`CreateFileA`,
+/// `CreateFile2`) with `creation_disposition` leaves, given whether the open
+/// made the file (`created`; `FdOpenWindowsResponse::created`).
+///
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>:
+/// for `CREATE_ALWAYS` and `OPEN_ALWAYS`, "if the specified file exists …
+/// the function succeeds, and the last-error code is set to
+/// `ERROR_ALREADY_EXISTS` (183). If the specified file does not exist …
+/// the function succeeds, and the last-error code is set to zero."  The
+/// other dispositions leave zero on success too (measured on the host by
+/// `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`).
+/// Programs use the 183 to tell a replaced file from a new one.
+fn win32_open_last_error(creation_disposition: u32, created: bool) -> u32 {
+    match creation_disposition {
+        CREATE_ALWAYS | OPEN_ALWAYS if !created => ERROR_ALREADY_EXISTS,
+        _ => 0,
+    }
+}
+
+/// The last-error value a failed `CreateFileW` with `creation_disposition`
+/// reports for the daemon's error `code` (already a Win32 code).  An
+/// exclusive create that finds the file reports `ERROR_FILE_EXISTS` (80) —
+/// "If the specified file exists, the function fails and the last-error code
+/// is set to `ERROR_FILE_EXISTS`" (same page, `CREATE_NEW`) — although the
+/// `EEXIST` the daemon answers maps to `ERROR_ALREADY_EXISTS`, which is the
+/// right code for every other call that finds a name taken (`CreateDirectoryW`,
+/// `MoveFileExW`, …).
+fn win32_open_failure(creation_disposition: u32, code: u32) -> u32 {
+    if creation_disposition == CREATE_NEW && code == ERROR_ALREADY_EXISTS {
+        ERROR_FILE_EXISTS
+    } else {
+        code
+    }
+}
+
 /// Convert a Unix epoch timestamp to a Windows FILETIME (low, high).
 fn unix_to_filetime(secs: u64, nsec: u32) -> (u32, u32) {
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
@@ -656,6 +695,9 @@ unsafe fn fd_open_via_daemon(
             // identity"; `super::file_identity`).
             super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
             honor_inheritance(handle, inherit);
+            // What the open did, as the host reports it — last, so nothing
+            // above can overwrite it.
+            set_last_error(win32_open_last_error(creation_disposition, resp.created));
             FdOpenOutcome::Handle(handle)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
@@ -690,7 +732,7 @@ unsafe fn fd_open_via_daemon(
                 set_last_error(code);
                 return FdOpenOutcome::Handle(INVALID_HANDLE_VALUE);
             }
-            let code = daemon_error_to_win32(resp);
+            let code = win32_open_failure(creation_disposition, daemon_error_to_win32(resp));
             log_hook_str(
                 api,
                 Some(raw_path),
@@ -3268,6 +3310,50 @@ mod tests {
         assert_eq!(flags(), 0);
         honor_inheritance(handle, true);
         assert_eq!(flags(), HANDLE_FLAG_INHERIT);
+    }
+
+    /// `CreateFileW`'s last-error value on success: `ERROR_ALREADY_EXISTS`
+    /// exactly when `CREATE_ALWAYS` or `OPEN_ALWAYS` found the file, zero
+    /// otherwise (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`:
+    /// the shim set no value on success).
+    #[test]
+    fn a_successful_open_reports_whether_it_found_the_file() {
+        const OPEN_EXISTING: u32 = 3;
+        assert_eq!(
+            win32_open_last_error(CREATE_ALWAYS, false),
+            ERROR_ALREADY_EXISTS
+        );
+        assert_eq!(
+            win32_open_last_error(OPEN_ALWAYS, false),
+            ERROR_ALREADY_EXISTS
+        );
+        assert_eq!(win32_open_last_error(CREATE_ALWAYS, true), 0);
+        assert_eq!(win32_open_last_error(OPEN_ALWAYS, true), 0);
+        assert_eq!(win32_open_last_error(CREATE_NEW, true), 0);
+        assert_eq!(win32_open_last_error(OPEN_EXISTING, false), 0);
+        assert_eq!(win32_open_last_error(TRUNCATE_EXISTING, false), 0);
+    }
+
+    /// `CREATE_NEW` on an existing file fails `ERROR_FILE_EXISTS`; every
+    /// other failure keeps the daemon's code.
+    #[test]
+    fn an_exclusive_create_of_an_existing_file_fails_file_exists() {
+        assert_eq!(
+            win32_open_failure(CREATE_NEW, ERROR_ALREADY_EXISTS),
+            ERROR_FILE_EXISTS
+        );
+        assert_eq!(
+            win32_open_failure(CREATE_NEW, ERROR_ACCESS_DENIED),
+            ERROR_ACCESS_DENIED
+        );
+        assert_eq!(
+            win32_open_failure(CREATE_ALWAYS, ERROR_ALREADY_EXISTS),
+            ERROR_ALREADY_EXISTS
+        );
+        assert_eq!(
+            win32_open_failure(TRUNCATE_EXISTING, ERROR_FILE_NOT_FOUND),
+            ERROR_FILE_NOT_FOUND
+        );
     }
 
     #[test]

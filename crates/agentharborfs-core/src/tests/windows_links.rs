@@ -121,7 +121,7 @@ impl Session {
         self.ws.path().join(rel)
     }
 
-    fn bs(&self, rel: &str) -> PathBuf {
+    pub(super) fn bs(&self, rel: &str) -> PathBuf {
         self.bs.path().join(rel)
     }
 

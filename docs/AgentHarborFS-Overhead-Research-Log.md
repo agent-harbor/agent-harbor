@@ -4846,3 +4846,48 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   announcements only when it moved. A process that inherited workspace handles
   no longer opens the per-close resolve gate (Fix-2), because the counter
   signals later announcements. Not benchmarked.
+
+### 2026-10-06 — An open reports whether it found the file or made it, as on the host
+
+- **Measured.** `drive_alias_probe open` (every `CreateFileW` and
+  `NtCreateFile` disposition, the last-error value and `Information` preset
+  to 48879 so an untouched one shows) on a host file, one the program wrote
+  and a missing one, on `origin/agents` b079d924c, both transports alike: in
+  the workspace every successful `NtCreateFile` reported `FILE_OPENED` (1) —
+  `FILE_SUPERSEDE` on an existing file 1 where the host reports 0, on a
+  missing one 1 where the host reports 2, `FILE_OVERWRITE{,_IF}` 1 for 3 —
+  a successful `CreateFileW(CREATE_ALWAYS / OPEN_ALWAYS)` of an existing file
+  left 0 where the host leaves 183, and `CREATE_NEW` of an existing file
+  failed 183 where the host fails 80. In a carve-out every answer matched
+  except an exclusive create of an existing file (`CREATE_NEW`,
+  `FILE_CREATE`), which succeeded with `FILE_CREATED` where the host fails
+  80 / `STATUS_OBJECT_NAME_COLLISION`. Per transport, 20 violations of
+  `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host` and 5 of
+  the now-strict `e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`.
+- **Cause.** The shim opens a workspace object on a forwarded handle on its
+  backstore copy, which the resolver has made before the daemon opens it,
+  so neither the daemon's open nor the HANDLE could say whether the object
+  existed; the shim wrote `Information = 1` and set no last-error value on
+  success (what callers read, 0, is what the calls the shim made left). The carve-out's case is the WinFsp adapter's: WinFsp sends an
+  exclusive create to `Create` whether or not the file exists, and `Create`
+  opened the host file truncated.
+- **The rule.** `FsCore::fd_open_windows_resolve_target` says whether the
+  open made the object (`WindowsOpenTarget::created`), the daemon returns it
+  (`FdOpenWindowsResponse::created`, one byte appended to the reply), and the
+  shim reports it: `win32_open_last_error` (183 for a `CREATE_ALWAYS` /
+  `OPEN_ALWAYS` open that found the file, else 0), `win32_open_failure`
+  (`CREATE_NEW` of an existing file: 80), `nt_open_information`. The
+  adapter's `Create` makes a carve-out file with `create_new` and answers
+  `STATUS_OBJECT_NAME_COLLISION` for an existing one.
+- **Proof.** Both e2e tests pass on both transports with the change. With
+  each part reverted — the overlay answering "existed" for a file it made,
+  the daemon ignoring the overlay, the shim's three mappings as before, the
+  adapter's truncating open — 7 unit tests fail: `FsCore`'s
+  `windows_open_created::a_missing_object_is_made_once`, the daemon's
+  `open_created_tests::the_overlays_answer_is_reported_for_a_workspace_object`
+  and `test_daemon_windows_open_says_whether_it_made_the_object`, the shim's
+  `a_successful_open_reports_whether_it_found_the_file`,
+  `an_exclusive_create_of_an_existing_file_fails_file_exists` and
+  `an_open_reports_what_it_did_in_its_information`, and the adapter's
+  `an_exclusive_create_of_an_existing_carveout_file_collides_and_leaves_it`.
+- **What it costs.** Nothing measurable: one byte per open reply.

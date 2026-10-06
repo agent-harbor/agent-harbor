@@ -8543,7 +8543,8 @@ impl FsCore {
         let branch_id = self.branch_for_process(&PID::new(pid));
         let follow_final = (flags & platform::O_NOFOLLOW) == 0;
         let (expanded, hops) = self.expand_branch_links_counted(branch_id, path, follow_final)?;
-        let backstore_path = self.fd_open_windows_resolve_expanded(pid, &expanded, flags, hops)?;
+        let (backstore_path, created) =
+            self.fd_open_windows_resolve_expanded(pid, &expanded, flags, hops)?;
         let reparse_tag = if follow_final {
             0
         } else {
@@ -8566,6 +8567,7 @@ impl FsCore {
             path: backstore_path,
             reparse_tag,
             file_index,
+            created,
         })
     }
 
@@ -8592,13 +8594,18 @@ impl FsCore {
 
     /// The body of [`Self::fd_open_windows_resolve_target`], on a path whose
     /// branch links are already followed; `links_crossed` counts them.
+    /// Returns the path the daemon opens and whether the open made the
+    /// object ([`WindowsOpenTarget::created`]): decided here for a workspace
+    /// object — which exists when the branch has a node for it, the session
+    /// upper an unhooked entry for it, or the lower layer the object — and
+    /// left to the daemon's own open (`None`) for every other class.
     fn fd_open_windows_resolve_expanded(
         &self,
         pid: u32,
         path: &Path,
         flags: u32,
         links_crossed: u32,
-    ) -> Result<PathBuf, FsError> {
+    ) -> Result<(PathBuf, Option<bool>), FsError> {
         // 1. Blacklist enforcement.  Done first so a blacklisted path never
         //    reaches the lower-FS / backstore code at all.
         let branch_id = self.branch_for_process(&PID::new(pid));
@@ -8678,12 +8685,12 @@ impl FsCore {
                             return Err(FsError::Io(e));
                         }
                     }
-                    return Ok(upper_path);
+                    return Ok((upper_path, None));
                 }
                 if upper_path.exists() {
-                    return Ok(upper_path);
+                    return Ok((upper_path, None));
                 }
-                return Ok(path.to_path_buf());
+                return Ok((path.to_path_buf(), None));
             }
             PathCategory::ReadOnlyPassthrough => {
                 if write {
@@ -8697,10 +8704,10 @@ impl FsCore {
                         FsError::ReadOnlyFilesystem
                     });
                 }
-                return Ok(path.to_path_buf());
+                return Ok((path.to_path_buf(), None));
             }
             PathCategory::WritableCarveout => {
-                return Ok(path.to_path_buf());
+                return Ok((path.to_path_buf(), None));
             }
             PathCategory::Blacklisted => {
                 // already handled above; here for exhaustiveness
@@ -8769,7 +8776,7 @@ impl FsCore {
                     } else if std::fs::symlink_metadata(&upper_path).is_err() {
                         std::fs::File::create(&upper_path).map_err(FsError::Io)?;
                     }
-                    return Ok(upper_path);
+                    return Ok((upper_path, Some(false)));
                 }
                 if is_dir {
                     ensure_parent(&upper_path)?;
@@ -8780,7 +8787,7 @@ impl FsCore {
                 {
                     self.eager_upperize_for_write(node_id)?;
                 }
-                Ok(upper_path)
+                Ok((upper_path, Some(false)))
             }
             Err(FsError::NotFound) => {
                 // The file may already exist in the session upper with no VFS
@@ -8818,7 +8825,7 @@ impl FsCore {
                             {
                                 self.eager_upperize_for_write(node_id)?;
                             }
-                            return Ok(upper_path);
+                            return Ok((upper_path, Some(false)));
                         }
                     }
                 }
@@ -8869,7 +8876,7 @@ impl FsCore {
                                     vfs_rel,
                                     &attrs,
                                 );
-                                return Ok(upper_path);
+                                return Ok((upper_path, Some(false)));
                             }
                             let lower_root = self
                                 .config
@@ -8892,7 +8899,7 @@ impl FsCore {
                             // on disk either way.
                             let _ =
                                 self.register_lower_copyup_node(&pid_struct, path, vfs_rel, &attrs);
-                            Ok(upper_path)
+                            Ok((upper_path, Some(false)))
                         }
                         Err(_) => {
                             // Path doesn't exist in lower layer.  If O_CREAT
@@ -8924,7 +8931,7 @@ impl FsCore {
                                     vfs_path.as_path(),
                                     &new_attrs,
                                 );
-                                Ok(upper_path)
+                                Ok((upper_path, Some(true)))
                             } else {
                                 Err(FsError::NotFound)
                             }
@@ -8950,7 +8957,7 @@ impl FsCore {
                         vfs_path.as_path(),
                         &new_attrs,
                     );
-                    Ok(upper_path)
+                    Ok((upper_path, Some(true)))
                 } else {
                     Err(FsError::NotFound)
                 }

@@ -301,6 +301,7 @@ mod o {
     pub const O_WRONLY: u32 = 1;
     pub const O_RDWR: u32 = 2;
     pub const O_CREAT: u32 = 0o100;
+    pub const O_EXCL: u32 = 0o200;
     pub const O_TRUNC: u32 = 0o1000;
 }
 
@@ -1377,4 +1378,49 @@ fn test_daemon_windows_open_and_listing_report_each_objects_identity() {
     let plain = dir_read_indexes(&mut stream, lower.path(), false);
     assert!(plain.values().all(|index| *index == 0), "{plain:?}");
     assert_eq!(plain.len(), listed.len());
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 1.2: the daemon says whether an open
+/// made the workspace object it names (`FdOpenWindowsResponse::created`),
+/// which the shim reports as the host would — `CreateFileW`'s
+/// `ERROR_ALREADY_EXISTS`, `NtCreateFile`'s `IoStatusBlock.Information`.
+/// Its own open of the object's backstore copy cannot tell: the resolver
+/// has made the copy by then. Until 2026-10-06 the reply did not say, and
+/// every forwarded open reported a file it found
+/// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+#[test]
+fn test_daemon_windows_open_says_whether_it_made_the_object() {
+    const TEST: &str = "test_daemon_windows_open_says_whether_it_made_the_object";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    std::fs::write(lower.path().join("a.txt"), b"A").expect("seed a.txt");
+    let Some((_daemon, pipe_path)) = start_daemon(&daemon_bin, lower.path(), backstore.path())
+    else {
+        skip(TEST, "agentharborfs-daemon failed to start");
+        return;
+    };
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+    let replace = o::O_WRONLY | o::O_CREAT | o::O_TRUNC;
+
+    // A host workspace file, replaced (copied up), then a branch node.
+    let a = lower.path().join("a.txt");
+    assert!(!fd_open_reply(&mut stream, &a, replace).created);
+    assert!(!fd_open_reply(&mut stream, &a, o::O_WRONLY | o::O_CREAT).created);
+    assert!(!fd_open_reply(&mut stream, &a, o::O_RDONLY).created);
+    // A missing one: made by the first open, found by the next.
+    let new = lower.path().join("new.txt");
+    assert!(fd_open_reply(&mut stream, &new, replace).created);
+    assert!(!fd_open_reply(&mut stream, &new, replace).created);
+    let excl = lower.path().join("excl.txt");
+    assert!(fd_open_reply(&mut stream, &excl, o::O_WRONLY | o::O_CREAT | o::O_EXCL).created);
 }

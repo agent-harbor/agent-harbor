@@ -11902,27 +11902,15 @@ fn replace_fixture_dir(dir: &std::path::Path) {
 /// [`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`] compares
 /// with the host's, or `None` when none is. A workspace object is a
 /// forwarded handle on the backstore copy, opened by the interpose shim — the
-/// WinFsp adapter never sees it — and two of its answers differ from the
-/// host's for reasons of their own:
-///
-///  * the open's detail: `CREATE_ALWAYS` does not report
-///    `ERROR_ALREADY_EXISTS` and `FILE_SUPERSEDE` reports `FILE_OPENED`, so
-///    only success or failure is compared
-///    (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`);
-///  * a workspace file has no hidden attribute to protect it (every one
-///    reports `FILE_ATTRIBUTE_NORMAL`), so the hidden file replaced without
-///    naming it hidden is not compared
-///    (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
-fn workspace_replace_compared<'a>(
-    case: &ReplaceCase,
-    suffix: &str,
-    answer: &'a str,
-) -> Option<&'a str> {
+/// WinFsp adapter never sees it — and a workspace file has no hidden
+/// attribute to protect it (every one reports `FILE_ATTRIBUTE_NORMAL`), so
+/// the hidden file replaced without naming it hidden is not compared
+/// (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+/// Every other answer is compared whole, the open's detail included
+/// (`ERROR_ALREADY_EXISTS`, `FILE_SUPERSEDED`).
+fn workspace_replace_compared<'a>(case: &ReplaceCase, answer: &'a str) -> Option<&'a str> {
     if case.initial & ATTR_HIDDEN != 0 && case.requested & ATTR_HIDDEN == 0 {
         return None;
-    }
-    if suffix.is_empty() {
-        return answer.split(':').next();
     }
     Some(answer)
 }
@@ -11960,7 +11948,7 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 ///    replaced without naming it hidden), the content left and that the file
 ///    is still the one it was; `cmd`'s redirection succeeds and leaves what
 ///    it leaves on the host. A workspace object is the shim's, not the
-///    adapter's, and two of its answers are compared only in part
+///    adapter's, and one of its answers is not compared
 ///    ([`workspace_replace_compared`]);
 ///  * the carve-out's host files end as the host's own replaced files do,
 ///    attributes included (replace or merge);
@@ -12107,8 +12095,8 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
                     if *as_on_host {
                         let (sandbox_part, host_part) = if *key == "WS" {
                             match (
-                                workspace_replace_compared(case, suffix, got(&name)),
-                                workspace_replace_compared(case, suffix, want),
+                                workspace_replace_compared(case, got(&name)),
+                                workspace_replace_compared(case, want),
                             ) {
                                 (Some(s), Some(h)) => (s, h),
                                 _ => continue,
@@ -12183,6 +12171,199 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
                     "({label}) {key}_CMD: `cmd /c \"echo CMD> cmd.txt\"` exited {rc} leaving \
                      `{data}`; expected {want_rc} leaving `{want_data}`"
                 ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// Every disposition [`e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`]
+/// opens with (`drive_alias_probe open`): the five of `CreateFileW` and the
+/// six of `NtCreateFile`.
+const OPEN_DISPOSITIONS: [&str; 11] = [
+    "CREATE_NEW",
+    "CREATE_ALWAYS",
+    "OPEN_EXISTING",
+    "OPEN_ALWAYS",
+    "TRUNCATE_EXISTING",
+    "FILE_SUPERSEDE",
+    "FILE_OPEN",
+    "FILE_CREATE",
+    "FILE_OPEN_IF",
+    "FILE_OVERWRITE",
+    "FILE_OVERWRITE_IF",
+];
+
+/// What a file [`e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`]
+/// opens is before the open: `HOST`, in the directory before the sandbox
+/// starts (in the workspace, an object of the host workspace the branch has
+/// not touched); `BRANCH`, written by the sandboxed program just before the
+/// open (in the workspace, an object of the branch); `NONE`, missing.
+const OPEN_STATES: [&str; 3] = ["HOST", "BRANCH", "NONE"];
+
+/// The file of disposition `how` in state `state`.
+fn open_case_file(how: &str, state: &str) -> String {
+    format!("{}-{}.txt", how.to_lowercase(), state.to_lowercase())
+}
+
+/// **An open reports what it did as it does on the host**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency).
+///
+/// `CreateFileW` tells its caller whether `CREATE_ALWAYS` and `OPEN_ALWAYS`
+/// found the file — the last-error value is `ERROR_ALREADY_EXISTS` (183)
+/// when it did and 0 when the call created it
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>)
+/// — and `NtCreateFile` says in `IoStatusBlock.Information` whether it
+/// superseded, opened, created or overwrote the file
+/// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>).
+/// Programs use these to tell "created" from "replaced".
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
+/// probe opens a file with every [`OPEN_DISPOSITIONS`] disposition in every
+/// [`OPEN_STATES`] state, in a workspace directory and in a `--mount-rw`
+/// carve-out; the host does the same in an identical directory. Required:
+/// each open reports exactly what the host's reports — success with the same
+/// last-error value or `Information`, or failure with the same code.
+///
+/// Measured before the fix (`origin/agents` b079d924c, both transports, 20
+/// violations each): in the workspace every successful `NtCreateFile`
+/// reported `FILE_OPENED`, a successful `CreateFileW` left the last-error
+/// value 0, never `ERROR_ALREADY_EXISTS` (the shim set none), and
+/// `CREATE_NEW` of an existing file failed 183 instead of 80
+/// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`,
+/// closed by this test's commit); in the carve-out an exclusive create of
+/// an existing file (`CREATE_NEW`, `FILE_CREATE`) succeeded (0,
+/// `FILE_CREATED`): the WinFsp adapter's `Create` opened it truncated.
+#[test]
+fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
+    const TEST: &str = "an_open_reports_what_it_did_as_on_the_host";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let seed = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).expect("open fixture dir");
+        for how in OPEN_DISPOSITIONS {
+            std::fs::write(dir.join(open_case_file(how, "HOST")), "HOST").expect("seed");
+        }
+    };
+
+    // `drive_alias_probe open`'s arguments for the whole matrix in `dir`,
+    // keyed `<key>_<how>_<state>`; a `BRANCH` file is written just before it
+    // is opened. One probe process per directory: a sandboxed process costs
+    // far more to start than its opens (one process per open made the test
+    // run past its time budget on a loaded host).
+    let matrix = |key: &str, dir: &str| -> Vec<String> {
+        let mut args = vec!["open".to_string()];
+        for how in OPEN_DISPOSITIONS {
+            for state in OPEN_STATES {
+                let path = format!(r"{dir}\{}", open_case_file(how, state));
+                if state == "BRANCH" {
+                    args.extend([format!("{key}_SEED"), path.clone(), "WRITE".to_string()]);
+                }
+                args.extend([format!("{key}_{how}_{state}"), path, how.to_string()]);
+            }
+        }
+        args
+    };
+
+    // The host's answers, from an identical directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("op");
+    seed(&host_dir);
+    let host_args = matrix("HOST", &host_dir.to_string_lossy());
+    let host_args: Vec<&std::ffi::OsStr> = host_args.iter().map(AsRef::as_ref).collect();
+    let host = host_probe_report(&host_args);
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let carveout = tempfile::tempdir().expect("carve-out");
+        let dirs: [(&str, PathBuf); 2] = [
+            ("WS", workspace.path().join("op")),
+            ("CARVE", carveout.path().join("op")),
+        ];
+        // Each file is named `"$D\<file>"` — the directory once per class —
+        // to keep the script well under the 32 767 characters of a Windows
+        // command line.
+        let mut script = format!("P={}; ", bash_single_quote(&path_for_bash(&probe)));
+        for (key, dir) in &dirs {
+            seed(dir);
+            script.push_str(&format!(
+                "D={}; \"$P\"",
+                bash_single_quote(&dir.to_string_lossy())
+            ));
+            for arg in matrix(key, "$D") {
+                script.push_str(&format!(" \"{arg}\""));
+            }
+            script.push_str("; ");
+        }
+        script.push_str("echo OPEN_PROBE_DONE");
+
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("OPEN_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let mut lines = Vec::new();
+        for (key, _) in &dirs {
+            for how in OPEN_DISPOSITIONS {
+                for state in OPEN_STATES {
+                    let want = host
+                        .get(&format!("HOST_{how}_{state}"))
+                        .map(String::as_str)
+                        .unwrap_or("<missing>");
+                    let name = format!("{key}_{how}_{state}");
+                    let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+                    lines.push(format!("  {name}: host={want} sandbox={got}"));
+                    if got != want {
+                        violations.push(format!(
+                            "({label}) {name}: the sandbox reports `{got}`, the host `{want}`"
+                        ));
+                    }
+                }
             }
         }
         contexts.push(format!(

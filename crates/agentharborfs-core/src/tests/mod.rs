@@ -18,6 +18,10 @@ mod windows_reflink_copy_up;
 /// Links in the branch — symbolic links, directory symbolic links and
 /// junctions created in the workspace (Windows-Sandbox-Transparency M2).
 mod windows_links;
+/// Whether a Windows interpose open made the object it names, which the
+/// shim reports as the host would (`ERROR_ALREADY_EXISTS`,
+/// `IoStatusBlock.Information`).
+mod windows_open_created;
 
 /// Removing a directory the lower layer provides: empty means empty in the
 /// branch's merged view (lower entries minus whiteouts plus branch entries).

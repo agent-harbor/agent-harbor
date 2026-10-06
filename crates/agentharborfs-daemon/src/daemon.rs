@@ -5778,7 +5778,8 @@ pub(crate) fn windows_fd_open(
     daemon: &Arc<Mutex<AgentHarborFsDaemon>>,
 ) -> Response {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FALSE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
@@ -5842,8 +5843,13 @@ pub(crate) fn windows_fd_open(
         let core_guard = daemon_guard.core.lock().unwrap();
         core_guard.fd_open_windows_resolve_target(caller_pid, &host_path, flags)
     };
-    let (backstore_path, reparse_tag, file_index) = match open_target {
-        Ok(target) => (target.path, target.reparse_tag, target.file_index),
+    let (backstore_path, reparse_tag, file_index, overlay_created) = match open_target {
+        Ok(target) => (
+            target.path,
+            target.reparse_tag,
+            target.file_index,
+            target.created,
+        ),
         Err(e) => {
             use agentharborfs_core::error::FsError;
             // Translate the structured FsError into the same POSIX errno the
@@ -5996,6 +6002,12 @@ pub(crate) fn windows_fd_open(
             Some(posix_errno::EIO),
         );
     }
+    // Whether the open made the object, for the shim to report as the host
+    // would (`FdOpenWindowsResponse::created`).  Read before any other call
+    // can overwrite the last-error value of the open above.
+    // SAFETY: reads the calling thread's last-error value.
+    let open_last_error = unsafe { GetLastError() };
+    let created = open_created(overlay_created, creation_disposition, open_last_error);
 
     // 5. Open the requesting process with PROCESS_DUP_HANDLE so we can
     //    DuplicateHandle into its handle table.
@@ -6095,7 +6107,74 @@ pub(crate) fn windows_fd_open(
         fd_id,
         reparse_tag,
         file_index,
+        created,
     )
+}
+
+/// Whether a Windows `FdOpen` made the object it opened
+/// (`FdOpenWindowsResponse::created`).
+///
+/// `overlay_created` is the overlay's answer for a workspace object
+/// (`WindowsOpenTarget::created`): the daemon's own open is of the object's
+/// copy in the backstore, which the resolver materialises before the daemon
+/// opens it, so that open always finds it.  Otherwise (`None`) the daemon
+/// opened the object itself, and its open says: `CREATE_ALWAYS` and
+/// `OPEN_ALWAYS` leave `ERROR_ALREADY_EXISTS` as the last-error value when
+/// the file existed and 0 when they created it
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>);
+/// every other disposition the daemon uses opens an existing object only.
+#[cfg(windows)]
+pub(crate) fn open_created(
+    overlay_created: Option<bool>,
+    creation_disposition: u32,
+    open_last_error: u32,
+) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, OPEN_ALWAYS};
+    overlay_created.unwrap_or(
+        matches!(creation_disposition, CREATE_ALWAYS | OPEN_ALWAYS)
+            && open_last_error != ERROR_ALREADY_EXISTS,
+    )
+}
+
+// ─── Whether an open made its object ────────────────────────────────────────
+
+#[cfg(all(test, windows))]
+mod open_created_tests {
+    use super::open_created;
+    use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, OPEN_ALWAYS, OPEN_EXISTING, TRUNCATE_EXISTING,
+    };
+
+    /// The overlay's answer for a workspace object wins over the daemon's
+    /// open of its backstore copy, which always finds the copy the resolver
+    /// made: a new workspace file opened `CREATE_ALWAYS` is reported created
+    /// although that open left `ERROR_ALREADY_EXISTS`, and an existing one
+    /// reported existing although its copy was new.
+    #[test]
+    fn the_overlays_answer_is_reported_for_a_workspace_object() {
+        for disposition in [CREATE_ALWAYS, OPEN_ALWAYS, OPEN_EXISTING, TRUNCATE_EXISTING] {
+            for last_error in [0, ERROR_ALREADY_EXISTS] {
+                assert!(open_created(Some(true), disposition, last_error));
+                assert!(!open_created(Some(false), disposition, last_error));
+            }
+        }
+    }
+
+    /// For an object the daemon opens itself, `CREATE_ALWAYS` and
+    /// `OPEN_ALWAYS` say whether they created it; the other dispositions
+    /// open an existing object only.
+    #[test]
+    fn the_daemons_own_open_answers_for_an_object_it_opens_itself() {
+        for disposition in [CREATE_ALWAYS, OPEN_ALWAYS] {
+            assert!(open_created(None, disposition, 0));
+            assert!(!open_created(None, disposition, ERROR_ALREADY_EXISTS));
+        }
+        for disposition in [OPEN_EXISTING, TRUNCATE_EXISTING] {
+            assert!(!open_created(None, disposition, 0));
+        }
+    }
 }
 
 // ─── Error-translation tests ────────────────────────────────────────────────

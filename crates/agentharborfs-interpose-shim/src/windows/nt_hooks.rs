@@ -145,6 +145,34 @@ const FILE_OPEN_IF: u32 = 3;
 const FILE_OVERWRITE: u32 = 4;
 const FILE_OVERWRITE_IF: u32 = 5;
 
+// `IoStatusBlock.Information` of a successful create (see `wdm.h`):
+const FILE_SUPERSEDED: usize = 0;
+const FILE_OPENED: usize = 1;
+const FILE_CREATED: usize = 2;
+const FILE_OVERWRITTEN: usize = 3;
+
+/// What a successful `NtCreateFile` / `NtOpenFile` with `create_disposition`
+/// reports in `IoStatusBlock.Information`, given whether the open made the
+/// file (`created`; `FdOpenWindowsResponse::created`).
+///
+/// <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>:
+/// `Information` is `FILE_CREATED`, `FILE_OPENED`, `FILE_OVERWRITTEN` or
+/// `FILE_SUPERSEDED` — an open that made the file reports `FILE_CREATED`,
+/// one that superseded an existing file `FILE_SUPERSEDED`, one that
+/// overwrote it `FILE_OVERWRITTEN`, any other `FILE_OPENED`.  Programs — and
+/// `CreateFileW` itself, for its `ERROR_ALREADY_EXISTS` — tell "created" from
+/// "replaced" by it.
+fn nt_open_information(create_disposition: u32, created: bool) -> usize {
+    if created {
+        return FILE_CREATED;
+    }
+    match create_disposition {
+        FILE_SUPERSEDE => FILE_SUPERSEDED,
+        FILE_OVERWRITE | FILE_OVERWRITE_IF => FILE_OVERWRITTEN,
+        _ => FILE_OPENED,
+    }
+}
+
 // CreateOptions flag bits we care about:
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
@@ -919,11 +947,13 @@ unsafe fn nt_fd_open_via_daemon(
             // identity"; `super::file_identity`).
             super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
             super::hooks::honor_inheritance(handle, inherit);
-            // FILE_OPENED / FILE_CREATED / FILE_OVERWRITTEN are signalled
-            // via `IoStatusBlock.Information`. We don't currently know
-            // from the daemon which one happened, so we report FILE_OPENED
-            // (1) — most callers don't inspect this for path-based opens.
-            write_iosb(iosb, STATUS_SUCCESS, 1);
+            // What the open did, as the host reports it: the daemon says
+            // whether it made the file (`nt_open_information`).
+            write_iosb(
+                iosb,
+                STATUS_SUCCESS,
+                nt_open_information(create_disposition, resp.created),
+            );
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
             Some(STATUS_SUCCESS)
         }
@@ -3799,6 +3829,39 @@ mod tests {
         assert!(!object_attributes_inherit(&attributes));
         attributes.Attributes |= 0x2; // OBJ_INHERIT
         assert!(object_attributes_inherit(&attributes));
+    }
+
+    /// `IoStatusBlock.Information` of every disposition, on a file the open
+    /// found and on one it made, as NTFS reports them (measured by
+    /// `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`).
+    /// Until 2026-10-06 every forwarded open reported `FILE_OPENED`
+    /// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+    #[test]
+    fn an_open_reports_what_it_did_in_its_information() {
+        for (disposition, found, made) in [
+            (FILE_SUPERSEDE, FILE_SUPERSEDED, FILE_CREATED),
+            (FILE_OPEN, FILE_OPENED, FILE_CREATED),
+            (FILE_CREATE, FILE_OPENED, FILE_CREATED),
+            (FILE_OPEN_IF, FILE_OPENED, FILE_CREATED),
+            (FILE_OVERWRITE, FILE_OVERWRITTEN, FILE_CREATED),
+            (FILE_OVERWRITE_IF, FILE_OVERWRITTEN, FILE_CREATED),
+        ] {
+            assert_eq!(
+                nt_open_information(disposition, false),
+                found,
+                "{disposition}"
+            );
+            assert_eq!(
+                nt_open_information(disposition, true),
+                made,
+                "{disposition}"
+            );
+        }
+        assert_eq!(
+            (FILE_SUPERSEDED, FILE_OPENED, FILE_CREATED, FILE_OVERWRITTEN),
+            (0, 1, 2, 3),
+            "the `wdm.h` values"
+        );
     }
 
     fn identities() -> Vec<ah_win_device_map::DriveVolumeIdentity> {

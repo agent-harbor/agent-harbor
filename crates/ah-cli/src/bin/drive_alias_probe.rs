@@ -94,6 +94,19 @@
 //!   the file is still the one it was (`Local-Sandboxing-on-Windows.md`
 //!   § 1.2; WinFsp's `Overwrite`). Run once on the host and once in the
 //!   sandbox on identical files, the outputs must agree.
+//! * `open (<key> <path> <how>)…` — for each triple, in order: open `path`
+//!   with the disposition `how` (a
+//!   `CreateFileW` one: `CREATE_NEW`, `CREATE_ALWAYS`, `OPEN_EXISTING`,
+//!   `OPEN_ALWAYS`, `TRUNCATE_EXISTING`; or an `NtCreateFile` one:
+//!   `FILE_SUPERSEDE`, `FILE_OPEN`, `FILE_CREATE`, `FILE_OPEN_IF`,
+//!   `FILE_OVERWRITE`, `FILE_OVERWRITE_IF`) and report what the call says
+//!   it did: the last-error value of a successful `CreateFileW`
+//!   (`ERROR_ALREADY_EXISTS` or 0) or the `IoStatusBlock.Information` of a
+//!   successful `NtCreateFile` (`FILE_SUPERSEDED`, `FILE_OPENED`,
+//!   `FILE_CREATED`, `FILE_OVERWRITTEN`); a failure's code otherwise. The
+//!   pseudo-disposition `WRITE` writes `BRANCH` into `path` instead (as
+//!   `write` does). One process runs a whole matrix: a sandboxed process
+//!   costs far more to start than its opens.
 //! * `link <key> <path>` — how the link `path` is reported — its
 //!   `FindFirstFileW` entry, `FileAttributeTagInfo` and
 //!   `FSCTL_GET_REPARSE_POINT` on the link itself — and what a
@@ -122,7 +135,7 @@ mod win {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, DefineDosDeviceW, DeleteFileW, FILE_SHARE_DELETE,
@@ -2408,16 +2421,27 @@ mod win {
         unsafe { CloseHandle(h) };
     }
 
-    // ── Replacing an existing file (`replace`) ──────────────────────────
+    // ── Opening with a disposition (`replace`, `open`) ──────────────────
 
+    const CREATE_NEW: u32 = 1;
     const TRUNCATE_EXISTING: u32 = 5;
-    /// `NtCreateFile` dispositions and options (`wdm.h`): `FILE_SUPERSEDE`,
-    /// which no Win32 disposition maps to.
+    /// `NtCreateFile` dispositions (`wdm.h`;
+    /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>).
+    /// `FILE_SUPERSEDE` is the one no Win32 disposition maps to.
     const FILE_SUPERSEDE: u32 = 0;
+    const FILE_OPEN: u32 = 1;
+    const FILE_CREATE: u32 = 2;
+    const FILE_OPEN_IF: u32 = 3;
+    const FILE_OVERWRITE: u32 = 4;
+    const FILE_OVERWRITE_IF: u32 = 5;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const DELETE_: u32 = 0x0001_0000;
     const OBJ_CASE_INSENSITIVE_: u32 = 0x40;
+    /// What the last-error value and `IoStatusBlock.Information` hold before
+    /// an open: a value no open reports, so one the open leaves alone shows
+    /// as itself rather than as a plausible answer.
+    const UNTOUCHED: u32 = 0xBEEF;
 
     #[link(name = "ntdll")]
     unsafe extern "system" {
@@ -2436,76 +2460,115 @@ mod win {
         ) -> i32;
     }
 
-    /// Open the existing file `path` with the overwriting disposition `how`
-    /// and the attributes `attributes`: `CREATE_ALWAYS` (`FILE_OVERWRITE_IF`,
-    /// what `cmd`'s `>` uses) and `TRUNCATE_EXISTING` (`FILE_OVERWRITE`)
-    /// through `CreateFileW`, `SUPERSEDE` (`FILE_SUPERSEDE`) through
-    /// `NtCreateFile`. On success, the detail is what the call reports about
-    /// the replaced file: `CREATE_ALWAYS`'s last error (183,
-    /// `ERROR_ALREADY_EXISTS`) and `NtCreateFile`'s `Information`
-    /// (`FILE_SUPERSEDED` = 0). A failure is a Win32 code, or an `NTSTATUS`
-    /// in hex for `SUPERSEDE`.
-    fn open_replacing(path: &str, how: &str, attributes: u32) -> Result<(HANDLE, String), String> {
+    /// The `NtCreateFile` disposition a probe name spells, for the names
+    /// that open through `NtCreateFile`: `SUPERSEDE` (the `replace` cases'
+    /// spelling) and every `FILE_*` disposition.
+    fn nt_disposition(how: &str) -> Option<u32> {
+        Some(match how {
+            "SUPERSEDE" | "FILE_SUPERSEDE" => FILE_SUPERSEDE,
+            "FILE_OPEN" => FILE_OPEN,
+            "FILE_CREATE" => FILE_CREATE,
+            "FILE_OPEN_IF" => FILE_OPEN_IF,
+            "FILE_OVERWRITE" => FILE_OVERWRITE,
+            "FILE_OVERWRITE_IF" => FILE_OVERWRITE_IF,
+            _ => return None,
+        })
+    }
+
+    /// Open `path` for reading and writing with the disposition `how` and
+    /// the attributes `attributes`, and report what the call says it did.
+    ///
+    /// A Win32 disposition (`CREATE_NEW`, `CREATE_ALWAYS` — what `cmd`'s `>`
+    /// uses —, `OPEN_EXISTING`, `OPEN_ALWAYS`, `TRUNCATE_EXISTING`) opens
+    /// through `CreateFileW`; on success the detail is the last-error value,
+    /// which `CREATE_ALWAYS` and `OPEN_ALWAYS` set to 183
+    /// (`ERROR_ALREADY_EXISTS`) for a file that existed and to 0 otherwise
+    /// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>).
+    /// A failure is the Win32 code.
+    ///
+    /// An `NtCreateFile` disposition ([`nt_disposition`]) opens through
+    /// `NtCreateFile`; on success the detail is `IoStatusBlock.Information`
+    /// — `FILE_SUPERSEDED` (0), `FILE_OPENED` (1), `FILE_CREATED` (2) or
+    /// `FILE_OVERWRITTEN` (3) — and a failure is the `NTSTATUS` in hex.
+    ///
+    /// Both values start as [`UNTOUCHED`], so a call that leaves them alone
+    /// reports 48879.
+    fn open_disposed(path: &str, how: &str, attributes: u32) -> Result<(HANDLE, String), String> {
+        if let Some(disposition) = nt_disposition(how) {
+            let mut name: Vec<u16> = format!(r"\??\{path}").encode_utf16().collect();
+            let mut name_us = UnicodeString {
+                length: (name.len() * 2) as u16,
+                maximum_length: (name.len() * 2) as u16,
+                buffer: name.as_mut_ptr(),
+            };
+            let mut object = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: std::ptr::null_mut(),
+                object_name: &mut name_us,
+                attributes: OBJ_CASE_INSENSITIVE_,
+                security_descriptor: std::ptr::null_mut(),
+                security_quality_of_service: std::ptr::null_mut(),
+            };
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: UNTOUCHED as usize,
+            };
+            let mut handle: HANDLE = std::ptr::null_mut();
+            // SAFETY: every pointer is live for the call.
+            let status = unsafe {
+                NtCreateFile(
+                    &mut handle,
+                    GENERIC_READ | GENERIC_WRITE | DELETE_ | SYNCHRONIZE_,
+                    &mut object,
+                    &mut iosb,
+                    std::ptr::null(),
+                    attributes,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    disposition,
+                    FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            return if status < 0 {
+                Err(format!("{:#010x}", status as u32))
+            } else {
+                Ok((handle, format!("{}", iosb.information)))
+            };
+        }
         let disposition = match how {
+            "CREATE_NEW" => CREATE_NEW,
             "CREATE_ALWAYS" => CREATE_ALWAYS,
+            "OPEN_EXISTING" => OPEN_EXISTING,
+            "OPEN_ALWAYS" => OPEN_ALWAYS,
             "TRUNCATE_EXISTING" => TRUNCATE_EXISTING,
-            "SUPERSEDE" => {
-                let mut name: Vec<u16> = format!(r"\??\{path}").encode_utf16().collect();
-                let mut name_us = UnicodeString {
-                    length: (name.len() * 2) as u16,
-                    maximum_length: (name.len() * 2) as u16,
-                    buffer: name.as_mut_ptr(),
-                };
-                let mut object = ObjectAttributes {
-                    length: std::mem::size_of::<ObjectAttributes>() as u32,
-                    root_directory: std::ptr::null_mut(),
-                    object_name: &mut name_us,
-                    attributes: OBJ_CASE_INSENSITIVE_,
-                    security_descriptor: std::ptr::null_mut(),
-                    security_quality_of_service: std::ptr::null_mut(),
-                };
-                let mut iosb = IoStatusBlock {
-                    status: 0,
-                    information: 0,
-                };
-                let mut handle: HANDLE = std::ptr::null_mut();
-                // SAFETY: every pointer is live for the call.
-                let status = unsafe {
-                    NtCreateFile(
-                        &mut handle,
-                        GENERIC_READ | GENERIC_WRITE | DELETE_ | SYNCHRONIZE_,
-                        &mut object,
-                        &mut iosb,
-                        std::ptr::null(),
-                        attributes,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        FILE_SUPERSEDE,
-                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-                        std::ptr::null(),
-                        0,
-                    )
-                };
-                return if status < 0 {
-                    Err(format!("{:#010x}", status as u32))
-                } else {
-                    Ok((handle, format!("{}", iosb.information)))
-                };
-            }
             other => return Err(format!("unknown disposition {other}")),
         };
+        // SAFETY: sets the calling thread's last-error value.
+        unsafe { SetLastError(UNTOUCHED) };
         let h = open_with(path, GENERIC_READ | GENERIC_WRITE, disposition, attributes)
             .map_err(|code| code.to_string())?;
-        let detail = if disposition == CREATE_ALWAYS {
-            last_error().to_string()
-        } else {
-            String::new()
-        };
-        Ok((h, detail))
+        Ok((h, last_error().to_string()))
+    }
+
+    /// `open <key> <path> <how>`: open `path` with the disposition `how`
+    /// ([`open_disposed`], `FILE_ATTRIBUTE_NORMAL`), close it, and report
+    /// `<key>=OK:<detail>` or `<key>=ERR:<code>`.
+    fn open_reporting(key: &str, path: &str, how: &str) {
+        match open_disposed(path, how, FILE_ATTRIBUTE_NORMAL) {
+            Ok((h, detail)) => {
+                println!("{key}=OK:{detail}");
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+            }
+            Err(e) => println!("{key}=ERR:{e}"),
+        }
     }
 
     /// `replace <key> <path> <how> <attributes-hex> <payload>`: replace the
-    /// existing file `path` ([`open_replacing`]) and write `payload` into it,
-    /// then report what is left: `<key>` (the open), `<key>_WRITE`,
+    /// existing file `path` ([`open_disposed`] with an overwriting
+    /// disposition) and write `payload` into it, then report what is left:
+    /// `<key>` (the open), `<key>_WRITE`,
     /// `<key>_DATA` (the file's content), `<key>_ATTRS`
     /// (`GetFileAttributesW`, hex) and `<key>_SAME` (`yes` when
     /// `GetFileInformationByHandle` names the file it named before the
@@ -2527,7 +2590,7 @@ mod win {
             })
         };
         let before = identity();
-        match open_replacing(path, how, requested) {
+        match open_disposed(path, how, requested) {
             Ok((h, detail)) => {
                 println!("{key}=OK:{detail}");
                 let mut written = 0u32;
@@ -2820,6 +2883,20 @@ mod win {
             }
             "read" => {
                 print_result(&arg(2), read_file(&arg(3)));
+                std::process::ExitCode::SUCCESS
+            }
+            "open" => {
+                for case in args.get(2..).unwrap_or_default().chunks(3) {
+                    let [key, path, how] = case else {
+                        eprintln!("drive_alias_probe open: an incomplete case {case:?}");
+                        return std::process::ExitCode::from(2);
+                    };
+                    if how.as_str() == "WRITE" {
+                        print_result(key, write_file(path, b"BRANCH").map(|()| String::new()));
+                    } else {
+                        open_reporting(key, path, how);
+                    }
+                }
                 std::process::ExitCode::SUCCESS
             }
             "replace" => {

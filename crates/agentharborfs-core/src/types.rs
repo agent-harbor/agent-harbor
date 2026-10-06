@@ -658,6 +658,18 @@ pub struct WindowsOpenTarget {
     /// passthrough), whose own identity is the object's, and for an object
     /// with none.
     pub file_index: u64,
+    /// Whether the open made the object the open names, when the overlay
+    /// decides it: `Some(true)` when it did not exist in the branch before
+    /// this open, `Some(false)` when it did.  The daemon cannot tell from
+    /// its own open of `path`, which for a workspace object is the object's
+    /// copy in the backstore, materialised before it is opened; the shim
+    /// reports it as the host would (`CreateFileW`'s `ERROR_ALREADY_EXISTS`,
+    /// `NtCreateFile`'s `IoStatusBlock.Information`;
+    /// `Local-Sandboxing-on-Windows.md` § 1.2).  `None` when `path` is the
+    /// object the open names (a passthrough or carve-out host object) or
+    /// the copy a write of an overlay-backed cache lands in: whether the
+    /// daemon's own open of `path` created it is then the answer.
+    pub created: Option<bool>,
 }
 
 /// Directory entry information

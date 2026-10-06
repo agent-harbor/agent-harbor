@@ -777,6 +777,18 @@ pub struct FdOpenWindowsResponse {
     /// carve-out or read-only passthrough opens the host object itself).
     /// Appended at the END for the same byte-stability reason as `fd_id`.
     pub file_index: u64,
+    /// `true` when the open made the object: it did not exist, in the view
+    /// of the opening process, before this open.  The shim reports it as
+    /// the host would — `CreateFileW`'s last-error value (`ERROR_ALREADY_EXISTS`
+    /// for a `CREATE_ALWAYS` / `OPEN_ALWAYS` open of an object that existed,
+    /// 0 otherwise) and `NtCreateFile`'s `IoStatusBlock.Information`
+    /// (`FILE_CREATED` versus `FILE_OPENED` / `FILE_OVERWRITTEN` /
+    /// `FILE_SUPERSEDED`) — which it cannot tell from the HANDLE: for a
+    /// workspace object that is the object's copy in the backstore, which
+    /// the daemon has already materialised by the time it opens it
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2).  Appended at the END for
+    /// the same byte-stability reason as `fd_id`.
+    pub created: bool,
 }
 
 /// Wire code of a link node's kind (see [`LinkCreateRequest::kind`]): a
@@ -3116,6 +3128,7 @@ impl Response {
             fd_id: 0,
             reparse_tag: 0,
             file_index: 0,
+            created: false,
         })
     }
 
@@ -3136,22 +3149,25 @@ impl Response {
     /// link node itself: `reparse_tag` is non-zero exactly then (see
     /// [`FdOpenWindowsResponse::reparse_tag`]).
     pub fn fd_open_windows_link(handle: u64, fd_id: u64, reparse_tag: u32) -> Self {
-        Self::fd_open_windows_object(handle, fd_id, reparse_tag, 0)
+        Self::fd_open_windows_object(handle, fd_id, reparse_tag, 0, false)
     }
 
     /// [`Self::fd_open_windows_link`] for an object whose identity is not
-    /// the HANDLE's own ([`FdOpenWindowsResponse::file_index`]).
+    /// the HANDLE's own ([`FdOpenWindowsResponse::file_index`]), saying
+    /// whether the open made it ([`FdOpenWindowsResponse::created`]).
     pub fn fd_open_windows_object(
         handle: u64,
         fd_id: u64,
         reparse_tag: u32,
         file_index: u64,
+        created: bool,
     ) -> Self {
         Self::FdOpenWindows(FdOpenWindowsResponse {
             handle,
             fd_id,
             reparse_tag,
             file_index,
+            created,
         })
     }
 
