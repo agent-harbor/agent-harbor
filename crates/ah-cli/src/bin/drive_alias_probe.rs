@@ -88,6 +88,14 @@
 //!   `FindFirstFileW` entry, `FileAttributeTagInfo` and
 //!   `FSCTL_GET_REPARSE_POINT` on the link itself — and what a
 //!   `FileIdBothDirectoryInfo` listing through it returns.
+//! * `list <key> <dir>` — the names `FindFirstFileW` lists in `<dir>`,
+//!   sorted and joined with `,`.
+//! * `delete <key> <path>` — `DeleteFileW`.
+//! * `rmdir <key> <path>` — `RemoveDirectoryW`.
+//! * `rmdir-disposition <key> <path>` — remove a directory as the native API
+//!   (and MSYS/Cygwin `rmdir`) does: open it for `DELETE`, set
+//!   `FileDispositionInfo` (`<key>_SET`), close, and report whether the
+//!   name is still there (`<key>_AFTER`, its attributes or `ERR:2`).
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -1266,6 +1274,40 @@ mod win {
         }
     }
 
+    /// `rmdir-disposition`: the directory `path` removed through its handle,
+    /// as `NtSetInformationFile(FileDispositionInformation)` callers (the
+    /// MSYS2/Cygwin runtime's `rmdir`, among others) remove it. The host
+    /// refuses the disposition of a non-empty directory with
+    /// `ERROR_DIR_NOT_EMPTY` (145).
+    fn rmdir_disposition(key: &str, path: &str) {
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_DISPOSITION_INFO: u32 = 4;
+        let set = with_handle(
+            path,
+            DELETE,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+            |h| {
+                // FILE_DISPOSITION_INFO: BOOLEAN DeleteFile.
+                let delete: u8 = 1;
+                // SAFETY: `h` is live; the buffer is one BOOLEAN.
+                bool_result(unsafe {
+                    SetFileInformationByHandle(
+                        h,
+                        FILE_DISPOSITION_INFO,
+                        (&delete as *const u8).cast(),
+                        1,
+                    )
+                })
+            },
+        );
+        print_result(&format!("{key}_SET"), set);
+        print_result(
+            &format!("{key}_AFTER"),
+            attributes(path).map(|a| format!("{a:#x}")),
+        );
+    }
+
     /// Run `f` with a handle on `path`, closing it afterwards.
     fn with_handle<T>(
         path: &str,
@@ -2318,6 +2360,29 @@ mod win {
             }
             "link" => {
                 link(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "list" => {
+                print_result(&arg(2), list(&arg(3)).map(|names| names.join(",")));
+                std::process::ExitCode::SUCCESS
+            }
+            "delete" => {
+                let wide = to_wide(&arg(3));
+                // SAFETY: `wide` is NUL-terminated.
+                print_result(&arg(2), bool_result(unsafe { DeleteFileW(wide.as_ptr()) }));
+                std::process::ExitCode::SUCCESS
+            }
+            "rmdir" => {
+                let wide = to_wide(&arg(3));
+                // SAFETY: `wide` is NUL-terminated.
+                print_result(
+                    &arg(2),
+                    bool_result(unsafe { RemoveDirectoryW(wide.as_ptr()) }),
+                );
+                std::process::ExitCode::SUCCESS
+            }
+            "rmdir-disposition" => {
+                rmdir_disposition(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "read" => {

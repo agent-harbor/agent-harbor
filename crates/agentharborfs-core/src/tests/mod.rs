@@ -19,6 +19,10 @@ mod windows_reflink_copy_up;
 /// junctions created in the workspace (Windows-Sandbox-Transparency M2).
 mod windows_links;
 
+/// Removing a directory the lower layer provides: empty means empty in the
+/// branch's merged view (lower entries minus whiteouts plus branch entries).
+mod overlay_rmdir;
+
 /// Object identities: the host's file index for lower objects and their
 /// copies, node ids for objects created in the branch (§ 5.8 "File identity").
 #[cfg(windows)]

@@ -10289,6 +10289,89 @@ impl FsCore {
         Ok(())
     }
 
+    /// Does the directory `path` have an entry in `branch`'s merged view?
+    ///
+    /// The view is the one a listing of the directory shows
+    /// (`readdir_plus_overlay`, `opendir_in_branch`): the branch's own
+    /// children (`upper_children`, when the branch has a node for the
+    /// directory), the lower layer's entries the branch has not whited out,
+    /// and — in an interpose session with a HostFs backstore — the backstore's
+    /// entries that are not whited out (`merge_backstore_dir_entries`).
+    ///
+    /// `rmdir` removes only a directory for which this is `false`. POSIX
+    /// `rmdir(2)` fails `ENOTEMPTY` for any other
+    /// (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/rmdir.html>),
+    /// and `RemoveDirectoryW` `ERROR_DIR_NOT_EMPTY`
+    /// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-removedirectoryw>);
+    /// `Local-Sandboxing-on-Windows.md` § 1.2 asks the branch to answer as
+    /// the host does. Judging by the branch's own children alone, or not
+    /// looking at all for a directory only the lower layer has, removed a
+    /// non-empty workspace directory and hid its whole subtree.
+    ///
+    /// An error reading a layer is returned, not taken for "empty": refusing
+    /// the removal is recoverable, hiding a subtree is not.
+    fn branch_directory_has_entries(
+        &self,
+        branch: BranchId,
+        path: &Path,
+        upper_children: Option<&HashMap<String, NodeId>>,
+    ) -> FsResult<bool> {
+        if upper_children.is_some_and(|children| !children.is_empty()) {
+            return Ok(true);
+        }
+        let visible =
+            |name: &std::ffi::OsStr| !self.is_whiteout_in_branch(branch, &path.join(name));
+        if self.should_fallback_to_lower_for_branch(branch) {
+            if let Some(lower_fs) = &self.lower_fs {
+                match lower_fs.readdir(path) {
+                    Ok(entries) => {
+                        if entries.iter().any(|entry| visible(std::ffi::OsStr::new(&entry.name))) {
+                            return Ok(true);
+                        }
+                    }
+                    // No lower directory under this name — nothing there, or
+                    // a file the branch deleted and made a directory of.
+                    Err(FsError::NotFound) => {}
+                    Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if self.config.interpose.enabled && self.backstore.is_some() {
+            if let Some(upper_path) = self.backstore_path_for_workspace_path(path) {
+                match std::fs::read_dir(&upper_path) {
+                    Ok(read_dir) => {
+                        for entry in read_dir {
+                            if visible(&entry.map_err(FsError::Io)?.file_name()) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(FsError::Io(e)),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// After `rmdir` removed the branch's node for `path`: hide the lower
+    /// layer's object of that name too, or the directory comes back from
+    /// below — as `unlink` does for a file.
+    fn whiteout_lower_after_rmdir(&self, branch: BranchId, path: &Path) {
+        if !self.should_fallback_to_lower_for_branch(branch)
+            || self.is_whiteout_in_branch(branch, path)
+        {
+            return;
+        }
+        if self.lower_fs.as_ref().is_some_and(|lower_fs| lower_fs.stat(path).is_ok()) {
+            let key = self.whiteout_key(path);
+            if let Some(b) = self.branches.lock().unwrap().get_mut(&branch) {
+                b.whiteouts.insert(key);
+            }
+        }
+    }
+
     pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
@@ -10351,9 +10434,13 @@ impl FsCore {
                     nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
                 };
 
+                let branch_id = self.branch_for_process(pid);
                 match &node.kind {
+                    // Empty in the branch's merged view: a directory node
+                    // over a lower directory also holds what the lower one
+                    // still shows.
                     NodeKind::Directory { children } => {
-                        if !children.is_empty() {
+                        if self.branch_directory_has_entries(branch_id, path, Some(children))? {
                             return Err(FsError::DirectoryNotEmpty);
                         }
                     }
@@ -10368,6 +10455,7 @@ impl FsCore {
                 self.unlink_child_from_parent(parent_id, &name);
                 self.remove_backstore_dir_for_path(path);
                 self.record_interpose_backstore_tombstone(pid, path);
+                self.whiteout_lower_after_rmdir(branch_id, path);
 
                 // Remove the directory node itself to avoid leaking nodes
                 {
@@ -10389,10 +10477,23 @@ impl FsCore {
                         if let Ok(attrs) = lower_fs.stat(path) {
                             // A directory link of the lower layer is removed
                             // itself, as `RemoveDirectoryW` removes a link
-                            // node above — never its target.
-                            if attrs.is_dir
-                                || (attrs.is_symlink && self.lower_link_kind(path).is_directory())
-                            {
+                            // node above — never its target, so what the
+                            // target holds does not count.
+                            let is_link = attrs.is_symlink;
+                            if is_link && self.lower_link_kind(path).is_directory() {
+                                self.record_whiteout(pid, path);
+                                return Ok(());
+                            }
+                            // A plain directory only the lower layer has is
+                            // removed only when empty in the branch's view:
+                            // every lower entry whited out, nothing created
+                            // in the branch under it.
+                            if attrs.is_dir && !is_link {
+                                let branch_id = self.branch_for_process(pid);
+                                if self.branch_directory_has_entries(branch_id, path, None)? {
+                                    return Err(FsError::DirectoryNotEmpty);
+                                }
+                                self.remove_backstore_dir_for_path(path);
                                 self.record_whiteout(pid, path);
                                 return Ok(());
                             }
@@ -14387,9 +14488,10 @@ impl FsCore {
         };
 
         match &node.kind {
+            // Empty in the branch's merged view, as `rmdir` judges it.
             NodeKind::Directory { children } => {
-                if !children.is_empty() {
-                    return Err(FsError::Busy);
+                if self.branch_directory_has_entries(branch, path, Some(children))? {
+                    return Err(FsError::DirectoryNotEmpty);
                 }
             }
             _ => return Err(FsError::NotADirectory),
@@ -14398,6 +14500,7 @@ impl FsCore {
         self.check_dir_permissions(pid, parent_id, Some(&node))?;
         self.unlink_child_from_parent(parent_id, &name);
         self.nodes.lock().unwrap().remove(&node_id);
+        self.whiteout_lower_after_rmdir(branch, path);
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::Removed {

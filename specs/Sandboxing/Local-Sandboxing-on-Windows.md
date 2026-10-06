@@ -76,6 +76,11 @@ it.**
 | Define a drive-letter alias (`subst`, `DefineDosDevice`)             | An entry in the session's private device map (§ 5.8), owned by the session for its lifetime and visible only to the sandboxed process tree. Paths through it are resolved before classification. |
 | Create a link inside a writable host carve-out                       | Created on the host — the carve-out is host state by declaration — with every access through it classified by its resolved target.                                                               |
 
+A change in the branch keeps the host's rules, judged against the session's own view. Removing a
+workspace directory that is not empty there — lower-layer entries the session has not deleted, or
+entries it created — fails `ERROR_DIR_NOT_EMPTY` (145) as on the host, and one the session has
+emptied is removed ([AgentHarborFS.md § Copy-up Triggers & Whiteouts](../AgentHarborFS/AgentHarborFS.md#copy-up-triggers--whiteouts)).
+
 **Refusal is the exception.** It is allowed only where virtualization is not possible, and then:
 
 - it fails closed, with the error the operating system itself returns for a denied operation;

@@ -11182,6 +11182,231 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
     );
 }
 
+/// **A directory of the workspace is removed only when it is empty in the
+/// session's own view, and a non-empty one is refused as the host refuses it**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 — within the boundary the software
+/// sees an ordinary Windows system; `RemoveDirectoryW` fails
+/// `ERROR_DIR_NOT_EMPTY` (145) for a directory that is not empty:
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-removedirectoryw>).
+///
+/// The host workspace holds, before the session, `rd\full` (`a.txt`,
+/// `sub\inner.txt`), `rd\two` (`one.txt`, `two.txt`) and `rd\mixed`
+/// (`low.txt`): directories only the branch's lower layer has. The same
+/// sequence of operations runs on an identical host copy and, in the session,
+/// on the interpose transport (§ 5.8 map on) and the WinFsp transport, and
+/// every answer must be the host's:
+///
+///  * `RemoveDirectoryW` of `full` and of `full\sub` (lower-only, not
+///    empty) — refused, and both still list their entries afterwards;
+///  * removing `full` through its handle (`FileDispositionInfo`, as the
+///    MSYS2 runtime's `rmdir` does) — `full` is still there afterwards (what
+///    the disposition call itself returns is a separate, open issue);
+///  * `two` after one of its files is deleted — refused; after both — removed,
+///    and it stays gone (the final listing of `rd` holds `full` alone);
+///  * `mixed` with a file created in the session beside `low.txt` — refused;
+///    with only `low.txt` left — refused; with both deleted — removed.
+///
+/// The host workspace is unchanged afterwards. Until this test's commit a
+/// lower-only directory was removed without looking inside it, so the first
+/// `RemoveDirectoryW` succeeded and `full`'s whole tree vanished from the
+/// session
+/// (`issues/2026-10-06-removing-a-workspace-directory-does-not-check-that-it-is-empty.md`,
+/// closed by this test's commit).
+#[test]
+fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
+    const TEST: &str = "a_workspace_directory_is_removed_only_when_empty";
+    /// The probe calls, in order: (subcommand, key, path relative to the
+    /// tree, extra argument).
+    const STEPS: &[(&str, &str, &str, &str)] = &[
+        ("rmdir", "RM_FULL", "full", ""),
+        ("rmdir", "RM_SUB", r"full\sub", ""),
+        ("rmdir-disposition", "RMD_FULL", "full", ""),
+        ("list", "LS_FULL", "full", ""),
+        ("list", "LS_SUB", r"full\sub", ""),
+        ("delete", "DEL_ONE", r"two\one.txt", ""),
+        ("rmdir", "RM_TWO_HALF", "two", ""),
+        ("delete", "DEL_TWO", r"two\two.txt", ""),
+        ("rmdir", "RM_TWO", "two", ""),
+        ("write", "W_NEW", r"mixed\new.txt", "NEW"),
+        ("list", "LS_MIXED", "mixed", ""),
+        ("rmdir", "RM_MIXED_BOTH", "mixed", ""),
+        ("delete", "DEL_NEW", r"mixed\new.txt", ""),
+        ("rmdir", "RM_MIXED_LOWER", "mixed", ""),
+        ("delete", "DEL_LOW", r"mixed\low.txt", ""),
+        ("rmdir", "RM_MIXED", "mixed", ""),
+        ("list", "LS_RD", "", ""),
+    ];
+
+    /// The tree every run starts from, under `dir`.
+    fn make_tree(dir: &std::path::Path) {
+        for sub in [r"full\sub", "two", "mixed"] {
+            std::fs::create_dir_all(dir.join(sub)).expect("tree directory");
+        }
+        for (file, content) in [
+            (r"full\a.txt", "A"),
+            (r"full\sub\inner.txt", "INNER"),
+            (r"two\one.txt", "ONE"),
+            (r"two\two.txt", "TWO"),
+            (r"mixed\low.txt", "LOW"),
+        ] {
+            std::fs::write(dir.join(file), content).expect("tree file");
+        }
+    }
+
+    /// The probe's arguments for one step on the tree at `dir`.
+    fn args_for(dir: &std::path::Path, step: (&str, &str, &str, &str)) -> Vec<String> {
+        let (sub, key, rel, extra) = step;
+        let path = if rel.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(rel)
+        };
+        let mut args = vec![
+            sub.to_string(),
+            key.to_string(),
+            path.to_string_lossy().into_owned(),
+        ];
+        if !extra.is_empty() {
+            args.push(extra.to_string());
+        }
+        args
+    }
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+
+    // The host's answers, on a copy of the tree.
+    let host_copy = tempfile::tempdir().expect("host copy");
+    let host_dir = host_copy.path().join("rd");
+    make_tree(&host_dir);
+    let mut host = std::collections::BTreeMap::new();
+    for step in STEPS {
+        let args = args_for(&host_dir, *step);
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        host.extend(host_probe_report(&args));
+    }
+    // The rule is stated against the host: the sequence must exercise both
+    // refusals and removals there.
+    for (key, want) in [
+        ("RM_FULL", "ERR:145"),
+        ("RM_SUB", "ERR:145"),
+        ("RMD_FULL_SET", "ERR:145"),
+        ("RM_TWO_HALF", "ERR:145"),
+        ("RM_TWO", "OK"),
+        ("RM_MIXED_BOTH", "ERR:145"),
+        ("RM_MIXED_LOWER", "ERR:145"),
+        ("RM_MIXED", "OK"),
+    ] {
+        assert_eq!(
+            host.get(key).map(String::as_str),
+            Some(want),
+            "{TEST}: the host answered {key} unexpectedly: {host:?}"
+        );
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("rd");
+        make_tree(&dir);
+        let calls: String = STEPS
+            .iter()
+            .map(|step| {
+                let quoted: Vec<String> =
+                    args_for(&dir, *step).iter().map(|a| bash_single_quote(a)).collect();
+                format!("\"$P\" {}; ", quoted.join(" "))
+            })
+            .collect();
+        let script = format!(
+            "P={probe}; {calls}echo RMDIR_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let mut lines = Vec::new();
+        if !output.stdout.contains("RMDIR_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        for (key, want) in &host {
+            let cell = got.get(key).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {key}: host={want} sandbox={cell}"));
+            // What setting the disposition returns is the shim's answer, not
+            // the branch's: it passes the call to the object behind the
+            // handle, which is empty, so it succeeds where the host refuses
+            // (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
+            // The removal itself is the branch's, and `RMD_FULL_AFTER` holds
+            // it to the host's: the directory is still there.
+            if key == "RMD_FULL_SET" {
+                continue;
+            }
+            if cell != want {
+                violations.push(format!(
+                    "({label}) {key}: the sandbox reports `{cell}`, the host `{want}`"
+                ));
+            }
+        }
+
+        // Nothing reached the host workspace.
+        for file in [
+            r"full\a.txt",
+            r"full\sub\inner.txt",
+            r"two\one.txt",
+            r"two\two.txt",
+            r"mixed\low.txt",
+        ] {
+            if !dir.join(file).is_file() {
+                violations.push(format!("({label}) the host's {file} is gone"));
+            }
+        }
+        if dir.join(r"mixed\new.txt").exists() {
+            violations.push(format!("({label}) mixed\\new.txt reached the host"));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A session whose roots span two drives runs like a single-drive one.**
 ///
 /// `Local-Sandboxing-on-Windows.md` § 5.8 redirects every drive a session's
