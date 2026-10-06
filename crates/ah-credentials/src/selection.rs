@@ -33,8 +33,11 @@
 //!    policy for its agent without touching the framework.
 
 use crate::rotation::RotationState;
-use crate::types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo};
-use chrono::{DateTime, Utc};
+use crate::two_factor::{AutonomyLevel, AutonomyPolicy};
+use crate::types::{
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, supports_usage_reset,
+};
+use chrono::{DateTime, Duration, Utc};
 
 /// Per-account runtime input to the policy. Pairs registry state with
 /// live daemon load. Telemetry already lives on [`Account`] (via
@@ -289,6 +292,56 @@ pub fn select_assignments(
     agent: &AgentSoftware,
     now: DateTime<Utc>,
 ) -> Vec<AccountAssignment> {
+    select_assignments_biased(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        None,
+    )
+}
+
+/// M11: capacity-plan-aware variant of [`select_assignments`]. When
+/// `plan.concentrate()` is true, routing is deliberately **distorted** to drive
+/// the plan's target account toward its limit (concentrate-to-unlock), so that
+/// an expiring reset token becomes cashable. When it is false — because a
+/// guardrail (reachability / runway / autonomy) blocked the distortion — this
+/// returns **exactly** what [`select_assignments`] would: routing is undistorted.
+///
+/// See [`plan_concentrate_to_unlock`] for the guardrails and
+/// `specs/Credentials-Management.md` §"Weekly-Limit Resets and Capacity
+/// Planning".
+pub fn select_assignments_with_plan(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    plan: &ConcentrateDecision,
+) -> Vec<AccountAssignment> {
+    select_assignments_biased(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        plan.target.as_deref(),
+    )
+}
+
+fn select_assignments_biased(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    concentrate_target: Option<&str>,
+) -> Vec<AccountAssignment> {
     if slots_needed == 0 || candidates.is_empty() {
         return Vec::new();
     }
@@ -299,7 +352,16 @@ pub fn select_assignments(
         .iter()
         .enumerate()
         .filter_map(|(idx, candidate)| {
-            score_account(candidate, weights, now, preferred_index, idx).map(|score| (idx, score))
+            score_account(candidate, weights, now, preferred_index, idx).map(|score| {
+                // Concentrate-to-unlock: override the normal spread/preserve
+                // bias by dominating the score, so the target is routed to
+                // even though its near-limit headroom would otherwise sink it.
+                let bonus = match concentrate_target {
+                    Some(name) if name == candidate.account.name => CONCENTRATE_BONUS,
+                    _ => 0.0,
+                };
+                (idx, score + bonus)
+            })
         })
         .collect();
     if scored.is_empty() {
@@ -354,6 +416,241 @@ pub fn select_assignments(
         });
     }
     assignments
+}
+
+// ============================================================================
+// M11 — Horizon-aware capacity planning (usage-limit resets)
+// ============================================================================
+//
+// Layered on top of `SelectionStrategy::Auto`. Two joint decisions fall out of
+// one objective ("maximize usable capacity over the horizon"):
+//
+//   1. WHICH account to spend a reset on — [`plan_reset_spend`].
+//   2. HOW HARD to lean on it (routing feedback) — [`plan_concentrate_to_unlock`],
+//      consumed by [`select_assignments_with_plan`].
+//
+// See `specs/Credentials-Management.md` §"Weekly-Limit Resets and Capacity
+// Planning". Providers without [`supports_usage_reset`] never enter this path.
+
+/// Score bonus large enough to dominate any normal scoring component (including
+/// the quadratic low-headroom risk penalty), so a concentrate decision reliably
+/// routes traffic to its target.
+const CONCENTRATE_BONUS: f64 = 1.0e6;
+
+/// Quota fraction at/below which an account counts as "at its limit" — the only
+/// state a reset is cashable against.
+const AT_LIMIT_FRACTION: f64 = 0.05;
+
+/// Is this account at (or within a whisker of) its limit? A reset only converts
+/// to real extra capacity when spent on an at-limit account.
+fn is_at_limit(rl: &RateLimitInfo) -> bool {
+    match (rl.requests_remaining, rl.requests_limit) {
+        (Some(remaining), Some(limit)) if limit > 0 => {
+            (remaining as f64 / limit as f64) <= AT_LIMIT_FRACTION
+        }
+        // With no cap/remaining telemetry we cannot claim the account is at its
+        // limit, so it is not a reset target.
+        _ => false,
+    }
+}
+
+/// Spend-priority for a reset token, as a function of how close it is to its own
+/// expiry. Rises monotonically as `now` approaches `token_expires_at`
+/// (use-it-or-lose-it): eventually "spend it suboptimally" beats "waste it
+/// entirely". Unitless; only meaningful for comparison.
+pub fn reset_spend_priority(token_expires_at: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
+    let secs_left = (token_expires_at - now).num_seconds().max(0) as f64;
+    let days_left = secs_left / 86_400.0;
+    // Strictly decreasing in days_left ⇒ strictly increasing as expiry nears.
+    1.0 / (days_left + EPS)
+}
+
+/// The planner's chosen reset-spend action: which account to reset, its natural
+/// window reset time, the token's own expiry, and the current spend-priority.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetSpendPlan {
+    /// Account to spend the reset on.
+    pub account_name: String,
+    /// The account's natural (un-reset) window reset time — the planner prefers
+    /// the account **furthest** from this, since resetting it buys the most.
+    pub natural_reset_at: DateTime<Utc>,
+    /// The soonest-expiring banked reset for this account (the deadline).
+    pub token_expires_at: DateTime<Utc>,
+    /// Spend-priority from [`reset_spend_priority`] (rises as the token nears
+    /// its expiry).
+    pub priority: f64,
+}
+
+/// Decide which account to spend a usage-limit reset on.
+///
+/// Considers only candidates whose provider [`supports_usage_reset`], that hold
+/// at least one banked reset, are currently at their limit (a reset is only
+/// cashable against an at-limit account), and expose both a natural `reset_at`
+/// and at least one reset expiry. Among those, prefers the account **furthest
+/// from its natural window reset** (resetting one that would naturally reset in
+/// 6 days buys ~6 days; one resetting tomorrow buys ~1). Ties break toward the
+/// higher spend-priority (nearer token expiry). Returns `None` when nothing is a
+/// sound reset target.
+pub fn plan_reset_spend(
+    candidates: &[AccountCandidate],
+    now: DateTime<Utc>,
+) -> Option<ResetSpendPlan> {
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            if !supports_usage_reset(&candidate.account.agent) {
+                return None;
+            }
+            let rl = candidate.account.telemetry.rate_limits.as_ref()?;
+            if rl.available_resets == 0 {
+                return None;
+            }
+            if !is_at_limit(rl) {
+                return None;
+            }
+            let natural_reset_at = rl.reset_at?;
+            // Use-it-or-lose-it deadline: the soonest-expiring banked reset.
+            let token_expires_at = rl.reset_expiries.iter().min().copied()?;
+            Some(ResetSpendPlan {
+                account_name: candidate.account.name.clone(),
+                natural_reset_at,
+                token_expires_at,
+                priority: reset_spend_priority(token_expires_at, now),
+            })
+        })
+        .max_by(|a, b| {
+            a.natural_reset_at.cmp(&b.natural_reset_at).then_with(|| {
+                a.priority.partial_cmp(&b.priority).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+}
+
+/// A lightweight demand forecast used to test the concentrate-to-unlock
+/// guardrails. Today: the recent consumption rate; alternative planners can
+/// supply richer forecasts behind the same guardrail check.
+#[derive(Debug, Clone, Copy)]
+pub struct DemandForecast {
+    /// Recent consumption rate against the target account, in requests/second.
+    pub requests_per_second: f64,
+}
+
+/// Inputs to the concentrate-to-unlock guardrail check.
+#[derive(Debug, Clone)]
+pub struct ConcentrateInputs<'a> {
+    /// The intended reset target (must carry rate-limit telemetry).
+    pub target: &'a AccountCandidate,
+    /// The reset token's expiry — the reachability deadline.
+    pub token_expires_at: DateTime<Utc>,
+    /// Demand forecast for the target.
+    pub forecast: DemandForecast,
+    /// End of the planning horizon — the reclaimed window must be usable before
+    /// this for the reset to be worth cashing.
+    pub horizon_end: DateTime<Utc>,
+    /// Minimum post-reset runway required to actually spend the reclaimed
+    /// window.
+    pub min_runway: Duration,
+}
+
+/// The routing-feedback decision. `target` is `Some(name)` only when routing
+/// SHOULD be distorted to concentrate on that account; `None` means "leave
+/// routing undistorted". The individual guardrail outcomes are retained for
+/// diagnostics / WebUI surfacing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConcentrateDecision {
+    /// The account to concentrate on, or `None` when routing must stay
+    /// undistorted.
+    pub target: Option<String>,
+    /// (reachable) The forecast says the target can hit its limit before the
+    /// token expires.
+    pub reachable: bool,
+    /// (runway) Enough horizon remains after the anticipated reset to spend the
+    /// reclaimed window.
+    pub runway_ok: bool,
+    /// (autonomy-gated) The autonomy dial permits AH to alter its spend pattern
+    /// for this account.
+    pub autonomy_ok: bool,
+}
+
+impl ConcentrateDecision {
+    /// Undistorted routing (all guardrails default false).
+    pub fn undistorted() -> Self {
+        Self {
+            target: None,
+            reachable: false,
+            runway_ok: false,
+            autonomy_ok: false,
+        }
+    }
+
+    /// Should routing be distorted toward the target?
+    pub fn concentrate(&self) -> bool {
+        self.target.is_some()
+    }
+}
+
+/// Decide whether an expiring reset should **invert** the selector's normal
+/// spread/preserve bias into concentrate-to-unlock for `input.target`.
+///
+/// Distortion is permitted ONLY when all three guardrails hold:
+/// - **reachable**: the demand forecast says the target can realistically hit
+///   its limit before the token expires — otherwise the token is lost
+///   regardless and routing must not be distorted;
+/// - **runway**: enough time remains after the anticipated reset to actually
+///   spend the reclaimed window; and
+/// - **autonomy-gated**: because this changes AH's spend *pattern*, it rides the
+///   unattended-authentication autonomy dial — off (`HumanAlways`) means
+///   recommend-only, never auto-distort.
+///
+/// When any guardrail fails, returns an undistorted decision (`target: None`)
+/// with the individual outcomes recorded.
+pub fn plan_concentrate_to_unlock(
+    input: &ConcentrateInputs,
+    autonomy: &AutonomyPolicy,
+    now: DateTime<Utc>,
+) -> ConcentrateDecision {
+    let name = input.target.account.name.clone();
+    let remaining = input
+        .target
+        .account
+        .telemetry
+        .rate_limits
+        .as_ref()
+        .and_then(|rl| rl.requests_remaining)
+        .unwrap_or(0) as f64;
+
+    let secs_to_expiry = (input.token_expires_at - now).num_seconds().max(0) as f64;
+
+    // Time for the target to reach its limit at the forecast consumption rate.
+    let time_to_limit_secs = if input.forecast.requests_per_second > 0.0 {
+        remaining / input.forecast.requests_per_second
+    } else {
+        f64::INFINITY
+    };
+
+    // (reachable) can we drive it to its limit before the token expires?
+    let reachable = time_to_limit_secs.is_finite() && time_to_limit_secs <= secs_to_expiry;
+
+    // (runway) after the anticipated reset, is there enough horizon left to
+    // spend the reclaimed window? The reset can happen no earlier than when the
+    // account hits its limit (now + time_to_limit).
+    let runway_ok = if time_to_limit_secs.is_finite() {
+        let reset_time = now + Duration::seconds(time_to_limit_secs as i64);
+        (input.horizon_end - reset_time) >= input.min_runway
+    } else {
+        false
+    };
+
+    // (autonomy-gated) concentrate changes the spend pattern → dial must allow
+    // more than human-always.
+    let autonomy_ok = autonomy.level_for(&name) != AutonomyLevel::HumanAlways;
+
+    let distort = reachable && runway_ok && autonomy_ok;
+    ConcentrateDecision {
+        target: distort.then_some(name),
+        reachable,
+        runway_ok,
+        autonomy_ok,
+    }
 }
 
 #[cfg(test)]
@@ -622,6 +919,7 @@ mod tests {
             window_seconds: None,
             observed_at: now(),
             usage_percent: Some(10),
+            ..Default::default()
         });
         let mut b = cand("b", 1);
         b.account.telemetry.rate_limits = Some(RateLimitInfo {
@@ -632,6 +930,7 @@ mod tests {
             window_seconds: None,
             observed_at: now(),
             usage_percent: Some(90),
+            ..Default::default()
         });
         let sa = score_account(&a, &weights, now(), None, 0).unwrap();
         let sb = score_account(&b, &weights, now(), None, 1).unwrap();
@@ -655,6 +954,7 @@ mod tests {
             window_seconds: Some(7 * 24 * 60 * 60),
             observed_at: now(),
             usage_percent: Some(10),
+            ..Default::default()
         });
         let mut relaxed = cand("relaxed-window", 0);
         relaxed.account.telemetry.rate_limits = Some(RateLimitInfo {
@@ -665,6 +965,7 @@ mod tests {
             window_seconds: Some(7 * 24 * 60 * 60),
             observed_at: now(),
             usage_percent: Some(10),
+            ..Default::default()
         });
 
         let urgent_score = score_account(&urgent, &weights, now(), None, 0).unwrap();
@@ -709,5 +1010,219 @@ mod tests {
         let sa = score_account(&a, &weights, now(), None, 0).unwrap();
         let sb = score_account(&b, &weights, now(), None, 1).unwrap();
         assert_eq!(sa, sb);
+    }
+
+    // ===== M11: capacity planning =====
+
+    /// A Codex account at its limit, holding one banked reset that expires at
+    /// `token_expiry`, whose natural window resets at `natural_reset`.
+    fn reset_candidate(
+        name: &str,
+        natural_reset: DateTime<Utc>,
+        token_expiry: DateTime<Utc>,
+        remaining: u64,
+    ) -> AccountCandidate {
+        let mut account = Account::new(name.to_string(), AgentSoftware::Codex);
+        account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_used: Some(100 - remaining),
+            requests_limit: Some(100),
+            requests_remaining: Some(remaining),
+            reset_at: Some(natural_reset),
+            window_seconds: Some(7 * 24 * 60 * 60),
+            observed_at: now(),
+            usage_percent: Some((100 - remaining) as u8),
+            available_resets: 1,
+            reset_expiries: vec![token_expiry],
+        });
+        AccountCandidate {
+            account,
+            concurrent_sessions: 0,
+        }
+    }
+
+    #[test]
+    fn test_reset_spend_selects_furthest_from_natural_reset() {
+        // Three limited Codex accounts, each holding a reset token; they differ
+        // only in how far their NATURAL window reset is. Resetting the one that
+        // would naturally reset in 6 days buys ~6 days; the one resetting
+        // tomorrow buys ~1. The planner must spend the token on the furthest.
+        let token_expiry = now() + Duration::days(10);
+        let near = reset_candidate(
+            "resets-tomorrow",
+            now() + Duration::days(1),
+            token_expiry,
+            0,
+        );
+        let mid = reset_candidate("resets-in-3d", now() + Duration::days(3), token_expiry, 0);
+        let far = reset_candidate("resets-in-6d", now() + Duration::days(6), token_expiry, 0);
+
+        let plan = plan_reset_spend(&[near, mid, far], now())
+            .expect("a reset target must be chosen among limited accounts holding a token");
+        assert_eq!(
+            plan.account_name, "resets-in-6d",
+            "the reset must be spent on the account FURTHEST from its natural reset"
+        );
+
+        // Priority escalation (use-it-or-lose-it): as the SAME token nears its
+        // expiry, its spend-priority must rise.
+        let far_from_expiry = reset_spend_priority(token_expiry, now());
+        let near_expiry = reset_spend_priority(token_expiry, token_expiry - Duration::hours(6));
+        assert!(
+            near_expiry > far_from_expiry,
+            "spend-priority must escalate as the token nears expiry: \
+             near={near_expiry} far={far_from_expiry}"
+        );
+
+        // And the priority carried on the plan tracks the same signal: a token
+        // expiring sooner outranks one expiring later, all else equal.
+        let soon = reset_candidate(
+            "far-natural-soon-token",
+            now() + Duration::days(6),
+            now() + Duration::days(2),
+            0,
+        );
+        let soon_plan = plan_reset_spend(&[soon], now()).expect("target");
+        assert!(
+            soon_plan.priority > plan.priority,
+            "a nearer token expiry must raise the plan's spend-priority: \
+             soon={} later={}",
+            soon_plan.priority,
+            plan.priority
+        );
+    }
+
+    #[test]
+    fn test_concentrate_to_unlock_respects_guardrails() {
+        // One near-limit reset target and one healthy account. Under normal
+        // scoring the healthy account wins (the near-limit target carries a
+        // large risk penalty). Concentrate-to-unlock deliberately inverts that
+        // ONLY when the guardrails permit.
+        let token_expiry = now() + Duration::days(2);
+        // target: 5 requests from its limit → normally a poor pick.
+        let target = reset_candidate("target", now() + Duration::days(6), token_expiry, 5);
+        let mut healthy = reset_candidate("healthy", now() + Duration::days(6), token_expiry, 90);
+        healthy.account.name = "healthy".to_string();
+
+        let rotation = RotationState::new();
+        let weights = PolicyWeights::default();
+        let cands = vec![target.clone(), healthy.clone()];
+
+        // Baseline (no capacity plan): the healthy account is chosen.
+        let baseline =
+            select_assignments(&cands, 1, &weights, &rotation, &AgentSoftware::Codex, now());
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(
+            baseline[0].account_name, "healthy",
+            "precondition: undistorted routing prefers the healthy account"
+        );
+
+        // Forecast: ~1 request/hour ⇒ 5 remaining reached in ~5h, well inside
+        // the 2-day token window (reachable) and leaving ample runway before a
+        // 20-day horizon.
+        let forecast = DemandForecast {
+            requests_per_second: 1.0 / 3600.0,
+        };
+        let inputs = ConcentrateInputs {
+            target: &target,
+            token_expires_at: token_expiry,
+            forecast,
+            horizon_end: now() + Duration::days(20),
+            min_runway: Duration::days(1),
+        };
+
+        // ---- Case 1: guardrails PERMIT → routing is distorted to the target ----
+        let mut autonomy = AutonomyPolicy::new(AutonomyLevel::StoredFactors);
+        autonomy.set_account("target", AutonomyLevel::StoredFactors);
+        let permit = plan_concentrate_to_unlock(&inputs, &autonomy, now());
+        assert!(
+            permit.reachable,
+            "target must be reachable in this scenario"
+        );
+        assert!(
+            permit.runway_ok,
+            "runway must be sufficient in this scenario"
+        );
+        assert!(permit.autonomy_ok, "autonomy must permit in this scenario");
+        assert!(
+            permit.concentrate(),
+            "all guardrails hold ⇒ concentrate-to-unlock is permitted"
+        );
+        assert_eq!(permit.target.as_deref(), Some("target"));
+
+        let distorted = select_assignments_with_plan(
+            &cands,
+            1,
+            &weights,
+            &rotation,
+            &AgentSoftware::Codex,
+            now(),
+            &permit,
+        );
+        assert_eq!(distorted.len(), 1);
+        assert_eq!(
+            distorted[0].account_name, "target",
+            "with all guardrails satisfied, routing concentrates on the reset target"
+        );
+        assert_ne!(
+            distorted[0].account_name, baseline[0].account_name,
+            "the permitted case must actually distort routing away from the baseline"
+        );
+
+        // ---- Case 2a: AUTONOMY blocks → routing stays undistorted ----
+        let mut off = AutonomyPolicy::new(AutonomyLevel::StoredFactors);
+        off.set_account("target", AutonomyLevel::HumanAlways);
+        let blocked = plan_concentrate_to_unlock(&inputs, &off, now());
+        assert!(
+            blocked.reachable && blocked.runway_ok,
+            "reachability + runway still hold; only autonomy differs"
+        );
+        assert!(!blocked.autonomy_ok, "human-always autonomy must block");
+        assert!(
+            !blocked.concentrate(),
+            "autonomy off ⇒ concentrate-to-unlock must NOT distort routing"
+        );
+        let undistorted = select_assignments_with_plan(
+            &cands,
+            1,
+            &weights,
+            &rotation,
+            &AgentSoftware::Codex,
+            now(),
+            &blocked,
+        );
+        assert_eq!(
+            undistorted, baseline,
+            "a blocked concentrate decision must leave routing identical to the baseline"
+        );
+
+        // ---- Case 2b: UNREACHABLE forecast blocks even with autonomy on ----
+        let unreachable_inputs = ConcentrateInputs {
+            forecast: DemandForecast {
+                requests_per_second: 0.0,
+            },
+            ..inputs.clone()
+        };
+        let unreachable = plan_concentrate_to_unlock(&unreachable_inputs, &autonomy, now());
+        assert!(
+            !unreachable.reachable,
+            "a zero-demand forecast cannot drive the target to its limit"
+        );
+        assert!(
+            !unreachable.concentrate(),
+            "unreachable target ⇒ routing must not be distorted regardless of autonomy"
+        );
+        let still_undistorted = select_assignments_with_plan(
+            &cands,
+            1,
+            &weights,
+            &rotation,
+            &AgentSoftware::Codex,
+            now(),
+            &unreachable,
+        );
+        assert_eq!(
+            still_undistorted, baseline,
+            "unreachable concentrate must leave routing identical to the baseline"
+        );
     }
 }

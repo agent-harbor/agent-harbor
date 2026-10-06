@@ -39,6 +39,19 @@ pub struct RateLimitInfo {
     /// Usage percentage (0-100) if available from provider
     #[serde(default)]
     pub usage_percent: Option<u8>,
+    /// M11 (provider-gated): number of consumable usage-limit **resets** banked
+    /// on this account — tokens that reset the weekly limit ahead of the natural
+    /// window boundary (currently OpenAI Codex/ChatGPT "banked resets"). Zero for
+    /// providers without `supports_usage_reset`, or when undisclosed.
+    #[serde(default)]
+    pub available_resets: u32,
+    /// M11: per-reset expiry timestamps — each banked reset vanishes if unredeemed
+    /// (Codex/ChatGPT: 30 days after grant). The capacity planner tracks the
+    /// soonest expiry as the use-it-or-lose-it deadline. Length need not equal
+    /// `available_resets` when the provider discloses only some expiries.
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    pub reset_expiries: Vec<DateTime<Utc>>,
 }
 
 impl Default for RateLimitInfo {
@@ -51,6 +64,8 @@ impl Default for RateLimitInfo {
             window_seconds: None,
             observed_at: default_observed_at(),
             usage_percent: None,
+            available_resets: 0,
+            reset_expiries: Vec::new(),
         }
     }
 }
@@ -77,6 +92,8 @@ impl RateLimitInfo {
             window_seconds: u32::try_from(record.window_seconds).ok(),
             observed_at: record.observed_at,
             usage_percent,
+            available_resets: record.available_resets,
+            reset_expiries: record.reset_expiries.clone(),
         }
     }
 
@@ -133,9 +150,27 @@ pub struct UsageRecord {
     /// UTC timestamp when the adapter observed the usage data.
     #[schemars(with = "String")]
     pub observed_at: DateTime<Utc>,
+    /// M11: banked usage-limit resets observed on this account (provider-gated;
+    /// zero when the provider has no reset mechanism or discloses none).
+    #[serde(default)]
+    pub available_resets: u32,
+    /// M11: per-reset expiry timestamps, as observed by the usage adapter.
+    #[serde(default)]
+    #[schemars(with = "Vec<String>")]
+    pub reset_expiries: Vec<DateTime<Utc>>,
     /// Extra provider-specific metadata that must not affect stable fields.
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// Provider capability (M11): does this agent's provider expose consumable
+/// **usage-limit resets** — banked, expiring tokens that reset the weekly limit
+/// ahead of the natural window boundary? Only such providers participate in the
+/// horizon-aware capacity planner (`crate::selection` reset-spend + concentrate);
+/// all other accounts are unaffected. Currently OpenAI Codex/ChatGPT only
+/// (D6, confirmed 2026-09-09).
+pub fn supports_usage_reset(agent: &AgentSoftware) -> bool {
+    matches!(agent, AgentSoftware::Codex | AgentSoftware::CloudCodex)
 }
 
 /// Telemetry data collected during health verification
@@ -885,6 +920,12 @@ process.stdout.write(JSON.stringify(record));
                 "window_seconds": 18000,
                 "window_reset_at": "2026-06-19T12:00:00Z"
             }],
+            // M11 (provider-gated usage-limit resets): both fields are part of the
+            // canonical UsageRecord wire shape and serialize on every provider,
+            // defaulting to 0 / empty when — as here for Claude — the provider has
+            // no reset mechanism (see `supports_usage_reset`).
+            "available_resets": 0,
+            "reset_expiries": [],
             "metadata": { "source_kind": "settings_usage_dom" }
         });
         assert_eq!(rust_json, expected);
@@ -915,6 +956,7 @@ process.stdout.write(JSON.stringify(record));
             window_seconds: Some(3600),
             observed_at: Utc::now(),
             usage_percent: Some(15),
+            ..Default::default()
         });
         account.telemetry.expires_at = Some(Utc::now() + chrono::Duration::days(30));
         account.telemetry.plan_tier = Some("pro".to_string());
@@ -1069,6 +1111,7 @@ status = "active"
             window_seconds: Some(18_000),
             observed_at,
             usage_percent: Some(26),
+            ..Default::default()
         };
 
         let toml = toml::to_string_pretty(&info).expect("serialize rate limit info");
@@ -1129,6 +1172,7 @@ usage-percent = 10
             tier: Some("pro".to_string()),
             observed_at,
             metadata: BTreeMap::new(),
+            ..Default::default()
         };
         let converted = RateLimitInfo::from_usage_record(&record);
         assert_eq!(converted.requests_used, Some(12));
@@ -1184,6 +1228,7 @@ usage-percent = 10
                 window_seconds: None,
                 observed_at: Utc::now(),
                 usage_percent: Some(50),
+                ..Default::default()
             }),
             Some("enterprise".to_string()),
         );

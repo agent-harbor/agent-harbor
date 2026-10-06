@@ -797,6 +797,7 @@ fn telemetry_from_claude_headers(headers: &HeaderMap) -> ApiProbeTelemetry {
                 window_seconds: None,
                 observed_at: Utc::now(),
                 usage_percent: None,
+                ..Default::default()
             })
         } else {
             None

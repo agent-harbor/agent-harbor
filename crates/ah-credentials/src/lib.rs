@@ -23,6 +23,7 @@ pub mod profile_safe;
 pub mod references;
 pub mod refresh;
 pub mod registry;
+pub mod reset;
 pub mod rotation;
 pub mod selection;
 pub mod storage;
@@ -66,9 +67,12 @@ pub use refresh::{
     compute_refresh_urgency, hot_swap_to_alternate, lineage_credential_path, serving_token_path,
 };
 pub use registry::AccountRegistry;
+pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
-    AccountAssignment, AccountCandidate, PolicyWeights, score_account, select_assignments,
+    AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
+    PolicyWeights, ResetSpendPlan, plan_concentrate_to_unlock, plan_reset_spend,
+    reset_spend_priority, score_account, select_assignments, select_assignments_with_plan,
 };
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,
@@ -77,7 +81,7 @@ pub use two_factor::{
 };
 pub use types::{
     Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
-    UsageRecord, VerifyResult,
+    UsageRecord, VerifyResult, supports_usage_reset,
 };
 
 /// Test utilities for logging and fixtures

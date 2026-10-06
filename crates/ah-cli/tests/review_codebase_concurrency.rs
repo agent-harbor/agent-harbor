@@ -134,6 +134,7 @@ fn save_claude_accounts_with_window_pressure(home: &TempDir) {
         window_seconds: Some(7 * 24 * 60 * 60),
         observed_at: now,
         usage_percent: Some(10),
+        ..Default::default()
     });
 
     let mut relaxed = Account::new("relaxed-window".to_string(), AgentSoftware::Claude);
@@ -148,6 +149,7 @@ fn save_claude_accounts_with_window_pressure(home: &TempDir) {
         window_seconds: Some(7 * 24 * 60 * 60),
         observed_at: now,
         usage_percent: Some(10),
+        ..Default::default()
     });
 
     let mut registry = AccountRegistry::new();

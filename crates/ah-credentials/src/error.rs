@@ -71,6 +71,12 @@ pub enum Error {
     /// risk a wrong impersonation (M5, per-agent Capability Model).
     #[error("Credential hot-swap failed closed: {0}")]
     HotSwapFailClosed(String),
+
+    /// A usage-limit reset action (M11 reset adapter) could not be triggered
+    /// against the provider (or the hermetic mock). Carries a secret-free
+    /// description of the transport/protocol failure.
+    #[error("Usage-limit reset failed: {0}")]
+    UsageReset(String),
 }
 
 impl Error {
@@ -126,6 +132,7 @@ impl Error {
             Self::ProfileUnsafe(_) => "agent profile not onboarding-safe",
             Self::LoginFlow(_) => "login-flow automation error",
             Self::HotSwapFailClosed(_) => "credential hot-swap failed closed",
+            Self::UsageReset(_) => "usage-limit reset failed",
         }
     }
 }
