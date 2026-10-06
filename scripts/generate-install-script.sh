@@ -18,7 +18,7 @@ echo "Generating bundled install script with embedded store paths..."
 echo "Evaluating install payload store paths..."
 # Linux installer payload must include both `ah` and `ah-fs-snapshots-daemon`.
 linux_env=""
-if linux_env=$("$eval_helper" eval -o env -p x86_64-linux -p aarch64-linux '.#packages.{system}.agent-harbor'); then
+if linux_env=$("$eval_helper" eval -o env -p x86_64-linux,aarch64-linux '.#packages.{system}.agent-harbor'); then
   :
 else
   eval_status=$?

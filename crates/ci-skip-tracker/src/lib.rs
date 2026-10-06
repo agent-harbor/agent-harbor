@@ -83,8 +83,18 @@ pub fn is_ci() -> bool {
     if std::env::var("CLAUDECODE").is_ok() {
         return false;
     }
+    // A capability-specific CI job that provisions everything these tests
+    // need (for example the Linux sandbox isolation job, which runs on a
+    // runner with user namespaces and cgroup delegation) sets this so the
+    // tests run instead of skipping: there a skip would be a silent pass.
+    if std::env::var_os(RUN_CI_SKIPPED_TESTS_ENV).is_some() {
+        return false;
+    }
     std::env::var("CI").is_ok()
 }
+
+/// Environment variable that disables [`skip_in_ci!`] skipping in CI.
+pub const RUN_CI_SKIPPED_TESTS_ENV: &str = "AH_RUN_CI_SKIPPED_TESTS";
 
 /// Returns the path to the skipped tests directory.
 ///

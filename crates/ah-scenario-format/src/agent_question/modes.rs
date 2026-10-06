@@ -26,7 +26,7 @@
 
 use super::capabilities::{
     AgentMode, CODEX_REQUEST_USER_INPUT_LAUNCH_FLAG, ModeEntryMechanism, QuestionAgent,
-    QuestionTransport, VersionScope, capability_for,
+    QuestionTransport, VersionScope, capability_for, resolve_version_scoped,
 };
 
 /// A stable, lower-case mode identifier (`"default"`, `"plan"`, …). Matches the
@@ -294,35 +294,45 @@ pub const MODES: &[AgentModeDescriptor] = &[
     },
 ];
 
-/// Look up the mode descriptor for an `(agent, version, mode_id)` — the FIRST
-/// [`MODES`] entry whose agent + version-scope + mode id match.
+/// Look up the mode descriptor for an `(agent, version, mode_id)`.
+///
+/// Version resolution is [`resolve_version_scoped`] — the SAME change-point
+/// rule [`capability_for`] uses, so the mode table and the capability table can
+/// never disagree about which version an entry governs.
 pub fn mode_descriptor(
     agent: QuestionAgent,
     version: Option<&str>,
     mode_id: &str,
 ) -> Option<&'static AgentModeDescriptor> {
     let mode = normalize_mode(mode_id);
-    MODES.iter().find(|d| {
-        d.agent == agent
-            && d.mode_id == mode
-            && match version {
-                Some(v) => d.versions.matches(v),
-                None => matches!(d.versions, VersionScope::Any),
-            }
-    })
+    resolve_version_scoped(
+        MODES.iter().filter(|d| d.agent == agent && d.mode_id == mode),
+        version,
+        |d| &d.versions,
+    )
 }
 
-/// Every mode descriptor an agent offers at a version, in table order.
+/// Every mode an agent offers at a version, in table order — each mode id once,
+/// resolved by the same change-point rule as [`mode_descriptor`].
+///
+/// Keyed on the table INDEX of a mode id's first entry rather than on pointer
+/// identity: [`MODES`] is a `const`, so nothing guarantees two uses of it share
+/// an address.
 pub fn modes_for<'a>(
     agent: QuestionAgent,
     version: Option<&'a str>,
 ) -> impl Iterator<Item = &'static AgentModeDescriptor> + 'a {
-    MODES.iter().filter(move |d| {
-        d.agent == agent
-            && match version {
-                Some(v) => d.versions.matches(v),
-                None => matches!(d.versions, VersionScope::Any),
-            }
+    MODES.iter().enumerate().filter_map(move |(index, descriptor)| {
+        if descriptor.agent != agent {
+            return None;
+        }
+        let first_entry_for_mode = MODES
+            .iter()
+            .position(|other| other.agent == agent && other.mode_id == descriptor.mode_id);
+        if first_entry_for_mode != Some(index) {
+            return None;
+        }
+        mode_descriptor(agent, version, descriptor.mode_id)
     })
 }
 

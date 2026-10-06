@@ -415,6 +415,7 @@ mod tests {
             kind: body.kind,
             urgency: body.urgency,
             source: body.source,
+            trust: crate::model::Trust::Substrate,
             payload: body.payload,
             expect_response: body.expect_response,
             response_schema: body.response_schema,
@@ -435,6 +436,7 @@ mod tests {
             source: NotificationSource::Infrastructure {
                 component: "tests".to_string(),
             },
+            trust: crate::model::Trust::Substrate,
             payload: NotificationPayload {
                 title: "hi".to_string(),
                 body: None,
@@ -735,6 +737,7 @@ mod tests {
             source: NotificationSource::Infrastructure {
                 component: "test".to_string(),
             },
+            trust: crate::model::Trust::Substrate,
             payload: NotificationPayload {
                 title: "x".to_string(),
                 body: None,

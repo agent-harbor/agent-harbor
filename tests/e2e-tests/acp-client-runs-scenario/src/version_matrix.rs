@@ -460,6 +460,35 @@ pub fn parse_nix_version_list(text: &str, key: &str) -> Vec<String> {
     versions
 }
 
+/// Read the single `<key> = "<value>";` scalar pin from
+/// `nix/agent-versions.nix`, requiring it to be declared exactly once and
+/// non-empty.
+///
+/// `nix/agent-versions.nix` is the one place this repo declares which build of
+/// each agent it targets. Scalar pins (`claude-code-default`, `codex-default`,
+/// …) name the installed release the native-TUI tests drive; reading the file
+/// directly keeps the assertion grounded in the pin on every platform, and
+/// needs no `nix` binary to do it.
+pub fn nix_scalar_pin(key: &str) -> anyhow::Result<String> {
+    let versions_path = workspace_root().join("nix/agent-versions.nix");
+    let versions = std::fs::read_to_string(&versions_path)
+        .map_err(|e| anyhow::anyhow!("read agent version pins {}: {e}", versions_path.display()))?;
+    let pins = versions
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            (name.trim() == key)
+                .then(|| value.trim().trim_end_matches(';').trim().trim_matches('"').to_string())
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        pins.len() == 1 && !pins[0].is_empty(),
+        "{key} in {} was not a unique non-empty pin: {pins:?}",
+        versions_path.display()
+    );
+    Ok(pins.into_iter().next().expect("validated exactly one pin"))
+}
+
 /// Return the chronological, in-window version order for `tool_slug`.
 pub fn nix_window_order(tool_slug: &str) -> Vec<String> {
     let nix = workspace_root().join("nix").join("agent-versions.nix");

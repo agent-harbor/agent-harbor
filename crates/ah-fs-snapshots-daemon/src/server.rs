@@ -1574,7 +1574,47 @@ impl DaemonState {
         .await
     }
 
+    /// Time the daemon-observed cost of a request and report it at `debug`
+    /// (`duration_ms`).
+    ///
+    /// This is the other half of the client's `daemon_request` line: it excludes
+    /// the socket round trip but includes the wait for the ZFS mutation fence,
+    /// so a request that was slow because it queued behind another teardown is
+    /// distinguishable from one whose `zfs` command was slow.
+    ///
+    /// The wrapper does not touch the response or the ordering of anything
+    /// inside the dispatch, and a rejected or failed request is reported with
+    /// its duration as well.
     async fn process_request_owned(
+        &self,
+        request: Request,
+        session_id: String,
+        fds: ReceivedFdGuard,
+        active_sessions: ActiveSessions,
+        peer_cred: Option<PeerCred>,
+    ) -> Response {
+        // Payload-free, and captured before the request is consumed.
+        let kind = request.kind();
+        let started = std::time::Instant::now();
+        let response = self
+            .dispatch_request_owned(request, session_id, fds, active_sessions, peer_cred)
+            .await;
+        debug!(
+            component = "ah-fs-snapshots-daemon",
+            operation = "process_request",
+            request = kind,
+            duration_ms = started.elapsed().as_millis() as u64,
+            outcome = if matches!(response, Response::Error(_)) {
+                "error"
+            } else {
+                "ok"
+            },
+            "Request processed"
+        );
+        response
+    }
+
+    async fn dispatch_request_owned(
         &self,
         request: Request,
         session_id: String,

@@ -2186,16 +2186,56 @@ async fn run_privileged_command(program: &str, args: &[&str]) -> Result<Output, 
     }
 }
 
+/// Run an external command, reporting how long it took at `debug`
+/// (`duration_ms`).
+///
+/// Every `zfs` invocation the daemon makes goes through here, so this is where
+/// the substrate's own wall time is recorded: `zfs snapshot`, `zfs clone`,
+/// `zfs destroy`, `zfs umount`, and the property reads around them. The line is
+/// per-process-spawn, never per file or per event, so its formatting cost is
+/// irrelevant next to the fork it is describing.
+///
+/// The timing wraps the call without altering the returned value, the error
+/// strings, or the ordering, and a command that fails — including one that could
+/// not be spawned at all — is reported with its duration too.
 async fn run_command(program: &str, args: &[&str]) -> Result<Output, String> {
     debug!(operation = "run_command", program = %program, args = ?args, "Running command");
 
-    let output = Command::new(program)
+    let started = std::time::Instant::now();
+    let spawned = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .await
-        .map_err(|e| format!("Failed to execute command '{}': {}", program, e))?;
+        .await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    // Only the subcommand, not the full argument vector: the `Running command`
+    // line above already discloses the arguments, so this adds nothing new.
+    let subcommand = args.first().copied().unwrap_or("");
+    match &spawned {
+        Ok(output) => debug!(
+            component = "ah-fs-snapshots-daemon",
+            operation = "run_command",
+            program = %program,
+            subcommand = %subcommand,
+            duration_ms,
+            status = ?output.status,
+            outcome = if output.status.success() { "ok" } else { "error" },
+            "Command completed"
+        ),
+        Err(error) => debug!(
+            component = "ah-fs-snapshots-daemon",
+            operation = "run_command",
+            program = %program,
+            subcommand = %subcommand,
+            duration_ms,
+            outcome = "spawn_error",
+            error = %error,
+            "Command could not be spawned"
+        ),
+    }
+
+    let output = spawned.map_err(|e| format!("Failed to execute command '{}': {}", program, e))?;
 
     if output.status.success() {
         Ok(output)
@@ -5447,5 +5487,244 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
     #[cfg(target_os = "macos")]
     async fn macos_reset_detect_for_test() -> FskitDetection {
         super::macos_reset::detect().await
+    }
+}
+
+/// In-process capture of `tracing` events, for the cost-logging tests.
+///
+/// A minimal `Subscriber` rather than a text formatter, so assertions can name
+/// the level and the fields directly instead of pattern-matching rendered
+/// output.
+#[cfg(test)]
+pub(crate) mod cost_log_capture {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::level_filters::LevelFilter;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct CapturedEvent {
+        pub(crate) level: Level,
+        pub(crate) message: String,
+        pub(crate) fields: BTreeMap<String, String>,
+    }
+
+    impl CapturedEvent {
+        pub(crate) fn field(&self, name: &str) -> Option<&str> {
+            self.fields.get(name).map(String::as_str)
+        }
+
+        pub(crate) fn require(&self, name: &str) -> &str {
+            self.field(name)
+                .unwrap_or_else(|| panic!("event {:?} is missing field {name}", self))
+        }
+
+        pub(crate) fn duration_ms(&self) -> u64 {
+            self.require("duration_ms")
+                .parse()
+                .unwrap_or_else(|error| panic!("duration_ms is not a number: {error}; {self:?}"))
+        }
+    }
+
+    #[derive(Default)]
+    struct FieldVisitor(BTreeMap<String, String>);
+
+    impl Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    struct CapturingSubscriber {
+        max_level: Level,
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl Subscriber for CapturingSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= self.max_level
+        }
+
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::from_level(self.max_level))
+        }
+
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            if !self.enabled(event.metadata()) {
+                return;
+            }
+            let mut visitor = FieldVisitor::default();
+            event.record(&mut visitor);
+            let mut fields = visitor.0;
+            let message = fields.remove("message").unwrap_or_default();
+            self.events.lock().expect("captured events mutex").push(CapturedEvent {
+                level: *event.metadata().level(),
+                message,
+                fields,
+            });
+        }
+
+        fn enter(&self, _span: &Id) {}
+
+        fn exit(&self, _span: &Id) {}
+    }
+
+    /// Run `body` with a capturing subscriber installed on this thread and
+    /// return what it recorded alongside the body's value.
+    pub(crate) fn capture_at<T>(
+        max_level: Level,
+        body: impl FnOnce() -> T,
+    ) -> (T, Vec<CapturedEvent>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            max_level,
+            events: Arc::clone(&events),
+        };
+        let value = tracing::subscriber::with_default(subscriber, body);
+        let captured = events.lock().expect("captured events mutex").clone();
+        (value, captured)
+    }
+
+    pub(crate) fn capture_debug<T>(body: impl FnOnce() -> T) -> (T, Vec<CapturedEvent>) {
+        capture_at(Level::DEBUG, body)
+    }
+
+    /// Every captured event whose `operation` field equals `operation`.
+    pub(crate) fn operations<'a>(
+        events: &'a [CapturedEvent],
+        operation: &str,
+    ) -> Vec<&'a CapturedEvent> {
+        events
+            .iter()
+            .filter(|event| event.field("operation") == Some(operation))
+            .collect()
+    }
+
+    /// Every captured *completion* line for `operation`: the ones that carry a
+    /// duration. Some paths also log a payload-describing line before the work
+    /// starts, which has no duration and is not what these tests assert about.
+    pub(crate) fn completions<'a>(
+        events: &'a [CapturedEvent],
+        operation: &str,
+    ) -> Vec<&'a CapturedEvent> {
+        operations(events, operation)
+            .into_iter()
+            .filter(|event| event.field("duration_ms").is_some())
+            .collect()
+    }
+}
+
+/// Cost-logging tests for the daemon's own view of substrate operations: every
+/// external command it runs must report `duration_ms` at `debug`, including the
+/// ones that exit non-zero and the ones that never start.
+#[cfg(test)]
+mod command_cost_logging_tests {
+    use super::cost_log_capture::{capture_at, capture_debug, completions};
+    use super::*;
+    use tracing::Level;
+
+    #[test]
+    fn successful_command_reports_its_duration_at_debug() {
+        let (result, events) =
+            capture_debug(|| tokio_test::block_on(run_command("true", &["--version"])));
+        assert!(result.is_ok(), "`true --version` must succeed: {result:?}");
+
+        let completions = completions(&events, "run_command");
+        assert_eq!(
+            completions.len(),
+            1,
+            "exactly one completion line per command: {events:#?}"
+        );
+        let completion = completions[0];
+        assert_eq!(completion.level, Level::DEBUG, "{completion:?}");
+        assert_eq!(
+            completion.field("component"),
+            Some("ah-fs-snapshots-daemon"),
+            "{completion:?}"
+        );
+        assert_eq!(completion.field("program"), Some("true"), "{completion:?}");
+        assert_eq!(
+            completion.field("subcommand"),
+            Some("--version"),
+            "{completion:?}"
+        );
+        assert_eq!(completion.field("outcome"), Some("ok"), "{completion:?}");
+        assert!(
+            completion.duration_ms() < 60_000,
+            "duration_ms must be a plausible millisecond count: {completion:?}"
+        );
+    }
+
+    #[test]
+    fn command_that_exits_non_zero_still_reports_its_duration() {
+        let (result, events) = capture_debug(|| tokio_test::block_on(run_command("false", &[])));
+        assert!(result.is_err(), "`false` must fail: {result:?}");
+
+        let completions = completions(&events, "run_command");
+        assert_eq!(completions.len(), 1, "{events:#?}");
+        assert_eq!(completions[0].level, Level::DEBUG, "{completions:?}");
+        assert_eq!(
+            completions[0].field("outcome"),
+            Some("error"),
+            "a failed command must be reported as failed: {completions:?}"
+        );
+        assert!(
+            completions[0].duration_ms() < 60_000,
+            "a slow failure is exactly what a reader hunts: {completions:?}"
+        );
+    }
+
+    #[test]
+    fn command_that_cannot_be_spawned_still_reports_its_duration() {
+        let (result, events) = capture_debug(|| {
+            tokio_test::block_on(run_command("ah-cost-logging-no-such-program", &["destroy"]))
+        });
+        assert!(
+            result.is_err(),
+            "a missing program must still be an error: {result:?}"
+        );
+
+        let completions = completions(&events, "run_command");
+        assert_eq!(completions.len(), 1, "{events:#?}");
+        assert_eq!(
+            completions[0].field("outcome"),
+            Some("spawn_error"),
+            "{completions:?}"
+        );
+        assert!(
+            !completions[0].require("error").is_empty(),
+            "the spawn failure must carry its cause: {completions:?}"
+        );
+        completions[0].duration_ms();
+    }
+
+    #[test]
+    fn command_cost_lines_do_not_appear_at_info() {
+        let (result, events) = capture_at(Level::INFO, || {
+            tokio_test::block_on(run_command("true", &[]))
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            events.is_empty(),
+            "per-command cost diagnostics must stay at debug: {events:#?}"
+        );
     }
 }

@@ -47,8 +47,9 @@ use ah_domain_types::starting_point::{
     StartingPointArtifactKind, StartingPointExecutionEnvironmentKind, StartingPointMode,
 };
 use ah_domain_types::{
-    AgentOutputConfig, AgentSoftware, AgentUiStyle, NodejsInterpreter, OutputFormat,
-    TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
+    AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild, AgentUiStyle,
+    NodejsInterpreter, OutputFormat, TaskExecutorConfig, TaskExecutorEngine,
+    WorkspacePrepareOutput,
 };
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 use ah_local_db::starting_point_selection::{
@@ -59,7 +60,10 @@ use ah_local_db::starting_point_selection::{
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
+    CreateTaskRequest, CreateTaskResponse, OutputConfig as RestOutputConfig, OutputFlavorConfig,
+    OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     StartingPointBuildMetadata, StartingPointBuildStatus, StartingPointSelection,
+    TaskExecutorRequest,
 };
 
 /// The placeholder this command hands a session pinned at a custom `--llm-api`
@@ -1362,6 +1366,27 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/tmp/ah-zfs-clones/",
 ];
 
+/// Whether `path` lies inside the branch working copy this process was launched
+/// into.
+///
+/// Path *patterns* cannot answer this. `ah branch exec` / `ah branch enter`
+/// establish a branch view at whatever path the branch's working copy occupies —
+/// an AgentHarborFS view under `$XDG_RUNTIME_DIR`, or, for a path-preserving
+/// view, the original repository path itself, which matches no isolation pattern
+/// by construction. An agent launched in such a branch would then prepare a
+/// SECOND workspace nested inside the first: two live clones, two cleanup
+/// obligations, and writes landing somewhere the caller is not looking. The
+/// branch context is the authoritative answer, so it is consulted first.
+///
+/// Canonicalized on both sides where possible, because the two paths routinely
+/// reach us through different routes (`$PWD`, a `--cwd` flag, an exported
+/// variable) and a symlinked repository would otherwise compare unequal to
+/// itself.
+fn path_is_inside_entered_branch(path: &Path, branch_path: &Path) -> bool {
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canonical(path).starts_with(canonical(branch_path))
+}
+
 /// Checks if a path is already within an Agent Harbor isolated workspace.
 ///
 /// This function detects whether the given path is under one of the Agent Harbor
@@ -1392,6 +1417,11 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
 /// assert!(!is_already_isolated_workspace(regular));
 /// ```
 pub fn is_already_isolated_workspace(path: &Path) -> bool {
+    if let Some(branch_path) = crate::branch_context::branch_path_from_env() {
+        if path_is_inside_entered_branch(path, &branch_path) {
+            return true;
+        }
+    }
     let path_str = path.to_string_lossy();
     ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
 }
@@ -4242,8 +4272,260 @@ impl AgentStartArgs {
         self.persist_collected_output_files(&response.output_files).await
     }
 
+    // ---------------------------------------------------------------------
+    // Remote Mode M1: Direct API Server dispatch (`--api-base-url`).
+    //
+    // When the operator names a Direct API base URL, `ah agent start` is a thin
+    // REST client (`specs/Remote-Mode.md` §4): it creates the task/session on
+    // that remote server and returns, WITHOUT preparing a local workspace,
+    // launching a local/VM executor, or auto-daemonizing. This reuses the exact
+    // M1 endpoint-selection plumbing (`rest_cli::direct_api_base_url_for` — the
+    // same source `resolve_target_endpoint`'s `DirectRemote` arm reads) that
+    // `ah session attach` and the REST list commands use, rather than a parallel
+    // mechanism.
+    // ---------------------------------------------------------------------
+
+    /// The Direct API base URL for this invocation, if one is selected.
+    ///
+    /// Reuses [`crate::rest_cli::direct_api_base_url_for`], which honours the
+    /// same precedence as the M1 resolver's [`TargetEndpoint::DirectRemote`]
+    /// arm: the `--api-base-url` flag (re-exported to `AH_API_BASE_URL` at
+    /// startup in `main.rs`) wins, then the `AH_API_BASE_URL` environment
+    /// variable. `None` means this is an ordinary local/VM launch.
+    pub(crate) fn direct_remote_base_url(&self) -> Option<String> {
+        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+    }
+
+    /// Resolve the model string for the remote `AgentChoice`.
+    ///
+    /// Mirrors the agent-specific model precedence used on the local launch
+    /// path in [`Self::build_agent_config`] (`--<agent>-model` beats `--model`);
+    /// falls back to the sentinel `"default"` the REST contract expects when no
+    /// model flag is supplied, so the remote server keeps the agent's own
+    /// default rather than being pinned to an invented model.
+    fn direct_remote_model(&self, agent_software: AgentSoftware) -> String {
+        let model = match agent_software {
+            AgentSoftware::Codex => self.codex_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Claude => self.claude_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Copilot => self.copilot_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Gemini => self.gemini_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Grok => self.grok_model.clone().or_else(|| self.model.clone()),
+            _ => self.model.clone(),
+        };
+        model.unwrap_or_else(|| "default".to_string())
+    }
+
+    /// Build the [`CreateTaskRequest`] a Direct API `agent start` POSTs to the
+    /// remote server.
+    ///
+    /// Validates launch policy without preparing a workspace or contacting the
+    /// server. The prompt is required: the REST contract rejects an empty
+    /// prompt, and an interactive remote session is joined afterwards with
+    /// `ah --api-base-url <url> session attach`.
+    pub(crate) fn build_direct_remote_task_request(&self) -> anyhow::Result<CreateTaskRequest> {
+        // Cloud agents are launched via the ACP path, never a direct REST
+        // dispatch (mirrors the `ah task` policy and the local `run()` guard).
+        if matches!(
+            self.agent,
+            AgentSoftware::CloudCodex
+                | AgentSoftware::CloudCopilot
+                | AgentSoftware::CloudCursor
+                | AgentSoftware::CloudJules
+        ) {
+            anyhow::bail!(
+                "Cloud agent {} cannot be dispatched via --api-base-url; use `ah task --agent {}` \
+                 against the remote server instead.",
+                self.agent.display_name(),
+                self.agent.cli_arg()
+            );
+        }
+
+        // This thin-client request does not yet encode sandbox or broker
+        // policy. Omitting explicitly requested controls would run untrusted
+        // agent work with the remote host's authority instead. Refuse before
+        // creating any task until these settings can be faithfully forwarded.
+        if self.sandbox
+            || !matches!(self.sandbox_type.as_str(), "" | "local")
+            || self.allow_network.is_some()
+            || self.allow_containers.is_some()
+            || self.allow_vms.is_some()
+            || self.allow_kvm.is_some()
+            || self.seccomp.is_some()
+            || self.seccomp_debug.is_some()
+            || !self.mount_rw.is_empty()
+            || !self.overlay.is_empty()
+            || self.allowed_sudo_commands.is_some()
+            || self.allow_dynamic_sudo
+            || self.sudo_run_as.is_some()
+            || self.no_sudo_daemon
+            || self.allow_dynamic_domains
+        {
+            anyhow::bail!(
+                "remote agent start (--api-base-url) cannot forward the requested sandbox \
+                 isolation or broker settings; refusing to create a task with weaker protection"
+            );
+        }
+        // The early remote return in run() must also preserve the ordinary
+        // execution-target checks, including explicit VM selectors.
+        self.validate_args()?;
+
+        let prompt = self
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "remote agent start (--api-base-url) requires a prompt so the remote server \
+                     can create the task; pass --prompt \"...\". Attach an interactive session \
+                     afterwards with `ah --api-base-url <url> session attach <session-id>`."
+                )
+            })?;
+
+        let agent_choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: self.agent,
+                version: "latest".to_string(),
+            },
+            model: self.direct_remote_model(self.agent),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        };
+
+        let output = RestOutputConfig {
+            format: match self.output_format {
+                OutputFormat::Text => OutputFormatConfig::Text,
+                OutputFormat::BasicText => OutputFormatConfig::BasicText,
+                OutputFormat::Json => OutputFormatConfig::Json,
+                OutputFormat::StreamJson => OutputFormatConfig::StreamJson,
+            },
+            flavor: match self.agent_ui_style {
+                AgentUiStyle::Native => OutputFlavorConfig::Native,
+                AgentUiStyle::Ah => OutputFlavorConfig::Ah,
+            },
+            non_interactive: self.non_interactive,
+        };
+
+        // Honour the requested execution engine; default to native (the
+        // `ah agent start` default) so the remote server runs the agent
+        // directly unless orchestration was explicitly requested.
+        let task_executor = Some(match self.task_executor {
+            TaskExecutorEngine::AgentHarbor => TaskExecutorRequest::agent_harbor(),
+            TaskExecutorEngine::ManagerHarness | TaskExecutorEngine::Native => {
+                TaskExecutorRequest::native()
+            }
+        });
+
+        Ok(CreateTaskRequest {
+            budget: None,
+            org_id: None,
+            project_id: None,
+            prompt,
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            // Forward the requested working directory so the remote server can
+            // scope the task to it (subject to its own allowed-prefix policy).
+            workspace_path: self.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            working_copy_mode: Some(
+                crate::task::TaskCreateArgs::rest_working_copy_mode(self.working_copy).to_string(),
+            ),
+            sandbox: None,
+            secret_shielding: None,
+            sudo: None,
+            agents: vec![agent_choice],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output,
+            task_executor,
+            extras: None,
+            manager: None,
+            labels: std::collections::HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            requires: Vec::new(),
+            from_snapshot: None,
+            context_files: None,
+            task_context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        })
+    }
+
+    /// Create the task/session on the Direct API server and return the server's
+    /// response.
+    ///
+    /// Builds its REST client through the shared [`crate::rest_cli::RestTargetArgs`]
+    /// helper (same auth resolution as every other REST-backed command) and
+    /// never touches the local daemon: no PID file is read or written, and
+    /// `ah_server::ensure_daemon_running` is unreachable from here.
+    async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
+        let request = self.build_direct_remote_task_request()?;
+        let target = crate::rest_cli::RestTargetArgs::default()
+            .client_for_base_url(base_url)
+            .with_context(|| format!("building Direct API REST client for {base_url}"))?;
+        target
+            .rest_client()
+            .create_task(&request)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .with_context(|| format!("creating task on remote server {base_url}"))
+    }
+
+    /// Render the outcome of a Direct API dispatch to stdout.
+    fn print_direct_remote_response(
+        &self,
+        base_url: &str,
+        response: &CreateTaskResponse,
+    ) -> anyhow::Result<()> {
+        if matches!(
+            self.output_format,
+            OutputFormat::Json | OutputFormat::StreamJson
+        ) {
+            return crate::rest_cli::print_json(response);
+        }
+        let sessions = if response.session_ids.is_empty() {
+            "(none)".to_string()
+        } else {
+            response.session_ids.join(", ")
+        };
+        crate::rest_cli::write_stdout_line(format!(
+            "Task {} created on {base_url} (sessions: {sessions}). \
+             Attach with: ah --api-base-url {base_url} session attach {}",
+            response.task_id,
+            response.session_ids.first().map(String::as_str).unwrap_or("<session-id>")
+        ))
+    }
+
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
+        // Remote Mode M1 (`specs/Remote-Mode.md` §4): a Direct API base URL makes
+        // `ah agent start` a thin REST client. Dispatch the task to that remote
+        // server and return BEFORE any local side effect — no cgroup delegation,
+        // no credential/workspace preparation, no local/VM executor, and no
+        // auto-daemonization. This must be the first thing `run()` does so the
+        // bypass is structural: nothing below can spawn or consult a daemon.
+        if let Some(base_url) = self.direct_remote_base_url() {
+            let response = self.dispatch_direct_remote(&base_url).await?;
+            self.print_direct_remote_response(&base_url, &response)?;
+            return Ok(());
+        }
+
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
         // recorder-environment scrubbing can create state that a re-exec would
@@ -20920,6 +21202,227 @@ trust_level = "trusted"
             sudo_run_as: None,
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Remote Mode M1: Direct API `agent start` dispatch.
+    //
+    // `ah --api-base-url <url> agent start …` must create the task/session on
+    // the remote server and NOT spawn a local daemon / run the local executor.
+    // See `specs/Remote-Mode.md` §4 and
+    // `milestones/Remote-Mode/milestones/001-m1-direct-api-base-url.milestones.org`.
+    // -----------------------------------------------------------------------
+
+    /// Serializes the tests that mutate process-global env vars
+    /// (`AH_API_BASE_URL`, `AH_DAEMON_PID_FILE`) so cargo's parallel test
+    /// execution cannot cross-contaminate them.
+    static DIRECT_REMOTE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// An in-process REST stub that records POST `/api/v1/tasks` hits and
+    /// returns a canned [`CreateTaskResponse`]. Returns the stub base URL.
+    async fn spawn_create_task_probe_server(
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use std::sync::atomic::Ordering;
+        let app = axum::Router::new().route(
+            "/api/v1/tasks",
+            axum::routing::post(move || {
+                let hits = std::sync::Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "task_id": "task-remote-1",
+                        "session_ids": ["sess-remote-1"],
+                        "status": "queued",
+                        "links": {
+                            "self": "/api/v1/tasks/task-remote-1",
+                            "events": "/api/v1/tasks/task-remote-1/events",
+                            "logs": "/api/v1/tasks/task-remote-1/logs"
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind create-task probe stub");
+        let addr = listener.local_addr().expect("create-task stub local_addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    /// `ah --api-base-url http://127.0.0.1:<port> agent start …` creates the
+    /// task on that remote server (a POST landing on the `--api-base-url` host)
+    /// and never spawns a local daemon or runs the local executor.
+    #[tokio::test]
+    async fn test_api_base_url_agent_start_dispatches_remotely() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _guard = DIRECT_REMOTE_ENV_LOCK.lock().await;
+
+        // Point the daemon PID file at a path that does not exist. Only the
+        // local-daemon path reads (and its spawn writes) this file; asserting
+        // it stays absent after dispatch proves auto-daemonization never ran.
+        let pid_dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = pid_dir.path().join("daemon.pid");
+        // SAFETY: env access is serialized by `DIRECT_REMOTE_ENV_LOCK`.
+        unsafe {
+            std::env::set_var("AH_DAEMON_PID_FILE", &pid_file);
+            std::env::remove_var("AH_API_BASE_URL");
+        }
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let base_url = spawn_create_task_probe_server(std::sync::Arc::clone(&hits)).await;
+
+        // `main.rs` re-exports `--api-base-url` into `AH_API_BASE_URL`; mirror
+        // that here so the production resolver picks the Direct API endpoint.
+        // SAFETY: still under the env lock.
+        unsafe {
+            std::env::set_var("AH_API_BASE_URL", &base_url);
+        }
+
+        let args = vm_orch_test_args("local", "auto", "auto");
+
+        // The dispatch decision: `run()` short-circuits to the remote server.
+        assert_eq!(
+            args.direct_remote_base_url(),
+            Some(base_url.clone()),
+            "the --api-base-url endpoint must select Direct API dispatch"
+        );
+
+        // The production dispatch creates the task on the remote server.
+        let response = args
+            .dispatch_direct_remote(&base_url)
+            .await
+            .expect("agent start must create the task on the --api-base-url server");
+        assert_eq!(response.task_id, "task-remote-1");
+        assert_eq!(response.session_ids, vec!["sess-remote-1".to_string()]);
+
+        // The create request landed on the direct server exactly once.
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the create-task request must be sent directly to the --api-base-url server"
+        );
+
+        // No daemon PID file was created → no local daemon was spawned and the
+        // local/VM executor never ran.
+        assert!(
+            !pid_file.exists(),
+            "remote agent start must bypass auto-daemonization; no daemon PID file may be written"
+        );
+
+        // SAFETY: still under the env lock.
+        unsafe {
+            std::env::remove_var("AH_API_BASE_URL");
+            std::env::remove_var("AH_DAEMON_PID_FILE");
+        }
+    }
+
+    /// The remote request faithfully carries the invocation's prompt, agent,
+    /// and model; an empty prompt is refused before any network call.
+    #[test]
+    fn direct_remote_task_request_carries_agent_prompt_and_model() {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        args.agent = AgentSoftware::Claude;
+        args.prompt = Some("do the thing".to_string());
+        args.claude_model = Some("opus".to_string());
+
+        let request = args
+            .build_direct_remote_task_request()
+            .expect("a prompted agent start builds a remote task request");
+        assert_eq!(request.prompt, "do the thing");
+        assert_eq!(request.agents.len(), 1);
+        assert_eq!(request.agents[0].agent.software, AgentSoftware::Claude);
+        assert_eq!(request.agents[0].model, "opus");
+
+        // A missing prompt is refused (the REST contract rejects an empty one).
+        args.prompt = None;
+        let err = args
+            .build_direct_remote_task_request()
+            .expect_err("remote agent start without a prompt must be refused");
+        assert!(
+            format!("{err:#}").contains("requires a prompt"),
+            "error should explain the missing prompt: {err:#}"
+        );
+    }
+
+    /// Direct dispatch must refuse isolation options it cannot represent before
+    /// creating a task that would execute with weaker server defaults.
+    #[tokio::test]
+    async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let log = create_test_log("direct-remote-isolation");
+        let _failure_log = FailureLog(log.clone());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let base = spawn_create_task_probe_server(hits.clone()).await;
+        let mut cases = Vec::new();
+        for sandbox_type in ["local", "vm", "devcontainer"] {
+            let mut args = vm_orch_test_args(sandbox_type, "auto", "auto");
+            args.sandbox = true;
+            cases.push(args);
+        }
+        let mut network = vm_orch_test_args("local", "auto", "auto");
+        network.allow_network = Some(false);
+        cases.push(network);
+        let mut seccomp = vm_orch_test_args("local", "auto", "auto");
+        seccomp.seccomp = Some(true);
+        cases.push(seccomp);
+        for (orchestrator, guest) in [("qemu", "auto"), ("auto", "linux")] {
+            cases.push(vm_orch_test_args("local", orchestrator, guest));
+        }
+        let mut named_vm = vm_orch_test_args("local", "auto", "auto");
+        named_vm.vm_name = Some("review-vm".to_string());
+        cases.push(named_vm);
+
+        let mut rejected = 0;
+        for args in cases {
+            let result = args.dispatch_direct_remote(&base).await;
+            append_test_log(
+                &log,
+                &format!("sandbox={} result={result:?}", args.sandbox_type),
+            );
+            if let Err(error) = result {
+                let message = error.to_string();
+                assert!(
+                    message.contains("isolation") || message.contains("execution target"),
+                    "{error:#}"
+                );
+                rejected += 1;
+            }
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no task may be created after dropping isolation policy"
+        );
+        assert_eq!(rejected, 8);
+    }
+
+    /// Omitting this field lets the remote executor default to in-place writes
+    /// even when the caller selected an isolated working copy.
+    #[test]
+    fn direct_remote_preserves_working_copy_isolation() {
+        let log = create_test_log("direct-remote-working-copy");
+        let _failure_log = FailureLog(log.clone());
+        for (mode, wire_mode) in [
+            (WorkingCopyMode::Isolated, "snapshot"),
+            (WorkingCopyMode::CowOverlay, "overlay"),
+            (WorkingCopyMode::Worktree, "git_worktree"),
+            (WorkingCopyMode::InPlace, "in_place"),
+        ] {
+            let mut args = vm_orch_test_args("local", "auto", "auto");
+            args.working_copy = mode;
+            let request = args.build_direct_remote_task_request().unwrap();
+            append_test_log(
+                &log,
+                &format!("mode={mode:?} wire={:?}", request.working_copy_mode),
+            );
+            assert_eq!(request.working_copy_mode.as_deref(), Some(wire_mode));
         }
     }
 

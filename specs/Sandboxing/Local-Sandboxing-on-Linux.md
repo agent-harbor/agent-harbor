@@ -1,8 +1,22 @@
+# Local Sandboxing on Linux
+
+## Implementation Status
+
+- Overall Status: In Progress (`🚧`)
+- Custom in-house namespaces (`unshare`), cgroups v2, and seccomp supervisor: `🚧` ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups))
+- Path policy compiler and classifier: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs), [`crates/ah-sandbox/src/path_classifier.rs`](../../crates/ah-sandbox/src/path_classifier.rs))
+- Interim Bubblewrap fallback provider: `✓` ([`crates/ah-sandbox-linux/src/lib.rs`](../../crates/ah-sandbox-linux/src/lib.rs)) (planned for retirement once in-house custom sandbox fulfills all requirements)
+- CLI interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
+
+---
+
 ## 1) Scope & goals (Linux‑specific)
 
 - Provide a **developer‑illusion** environment: paths, tools, and configs appear in their familiar locations; host build caches are immediately usable under the same paths.
 
 - Maintain a **hardened posture** with **no publicly known escape paths** (defense‑in‑depth across namespaces, mount policy, seccomp, cgroups). Kernel 0‑days are out of scope but we require a current, patched LTS.
+
+- **Primary Architectural Standard**: Agent Harbor implements an in-house custom sandbox based on Linux namespaces (`clone3`/`unshare`), mount trees, cgroups v2 resource ceilings, and seccomp system call filtering. An interim Bubblewrap (`bwrap`) wrapper lives in `crates/ah-sandbox-linux` to satisfy early test points; it is marked for complete retirement once the in-house sandbox satisfies all requirements.
 
 - **Dynamic read allow‑list** by default (block‑until‑approved); **static RO/overlay** mode as an opt‑in simplification.
 
@@ -33,6 +47,8 @@
 - **Seccomp** with user notifications supported.
 
 - **`openat2(2)`** (for `RESOLVE_*` flags) available; recommend ≥ 5.11.
+
+- **`mount_setattr(2)`, `open_tree(2)`, `move_mount(2)`** (Linux ≥ 5.12): required for static‑mode sealing (§5.4.1) and for carrying mounts across the private `/tmp`. A static‑mode launch on an older kernel fails closed.
 
 - **Overlayfs** available for optional writable overlays.
 
@@ -75,7 +91,7 @@
 
 - **Enhanced snapshot provider integration**: Automatically detect and handle filesystem snapshot provider mounts (ZFS, Btrfs, Git, AgentHarborFS) via bind mounts to maintain path consistency. When the snapshot mount differs from the original workspace path, bind mount the snapshot to the original path for seamless developer experience.
 
-- **Smart tmpfs mounting**: Conditional tmpfs mounting on `/tmp` to prevent shadowing of snapshot provider mounts that may exist under `/tmp` (e.g., `/tmp/ah_zfs_mount_*`).
+- **Private `/tmp` without shadowing**: `/tmp` is always a private tmpfs (unless `--tmpfs-size 0` disables it). Mounts the sandbox itself placed under the host `/tmp` — the workspace bind mount, snapshot provider mounts such as `/tmp/ah_zfs_mount_*`, the AgentHarborFS branch view — are cloned (`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`) before the tmpfs is mounted and re‑attached (`move_mount`) at the same path inside it. A workspace under `/tmp` therefore never costs the sandbox its private `/tmp`: the rest of the host `/tmp`, including the workspace's parent directories, is invisible.
 
 - Optionally use **overlayfs** to make select paths appear writable while persisting to a per‑session upperdir.
 
@@ -95,7 +111,41 @@
 
 - Provide a **read‑only** view with a configurable **blacklist** of sensitive directories and a configurable set of **writable overlays**.
 
-- No interactive gating; intended for trusted or non‑interactive sessions.
+- No interactive gating; intended for trusted or non‑interactive sessions, and the mode used for CI jobs (`ah agent sandbox --mode static`, the REST direct‑launch `local-sandbox` substrate).
+
+#### 5.4.1 Static‑mode write policy (default‑deny)
+
+Static mode is **default‑deny for writes**: every mount in the sandbox's view is read‑only unless it is on the writable list below. The list is closed; nothing else is writable, including `$HOME`, the workspace's parent directories, `/srv`, `/nix/var`, `/var/tmp`, and any other host mount.
+
+| Writable area                        | Persists to the host?                                          | Where it comes from              |
+| ------------------------------------ | -------------------------------------------------------------- | -------------------------------- |
+| The workspace (working directory)    | yes (or into the snapshot, when a snapshot provider is active) | the launch                       |
+| `--mount-rw <PATH>` / `rw-paths`     | **yes**                                                        | explicit operator opt‑in         |
+| `/tmp`                               | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
+| `/dev/shm`                           | no — private tmpfs, `--tmpfs-size`                             | always (unless `--tmpfs-size 0`) |
+| `--overlay <PATH>` / `overlay-paths` | no — copy‑on‑write, upper layer discarded at exit              | explicit opt‑in                  |
+| Default tool‑cache overlays (below)  | no — copy‑on‑write, upper layer discarded at exit              | static‑mode default              |
+| `/proc`                              | n/a — the sandbox's own procfs                                 | always                           |
+
+`/sys` — including cgroupfs — is read‑only, with or without `--allow-containers`. The sandbox's delegated `sbx-*` cgroup directory is owned by the caller and holds the sandbox's own limits, so a writable cgroupfs would let the workload raise `memory.max`/`pids.max` or migrate itself out of its cgroup. A container runtime nested in a static‑mode sandbox must run without cgroup management (for example `podman --cgroups=disabled`).
+
+**Default tool‑cache overlays.** So that toolchains keep working without making the host's caches writable, static mode lays an ephemeral copy‑on‑write overlay over each of these directories that exists on the host (host contents readable at the usual paths; writes land in a per‑session tmpfs upper layer capped at `--tmpfs-size` and charged to the sandbox's memory cgroup; nothing reaches the host or another sandbox):
+
+- `$XDG_CACHE_HOME` (default `~/.cache`)
+- `$CARGO_HOME` (default `~/.cargo`) and `$RUSTUP_HOME` (default `~/.rustup`)
+- `$GOPATH` (default `~/go`)
+- `~/.npm`, `~/.yarn`, `~/.bun`, `~/.pnpm-store`
+- `~/.gradle`, `~/.m2`
+
+An overlay that would contain the workspace or a `--mount-rw` path is skipped (it would shadow that mount), as is one nested inside another overlay. Blacklisted and hidden paths are applied **after** the overlays, so an overlay never re‑exposes them. A path that cannot be overlaid (for example, an overlayfs‑incompatible lower filesystem) stays read‑only: failure is in the safe direction.
+
+**Host session IPC is hidden.** A read‑only mount does not stop `connect(2)` on a Unix socket, and the network namespace does not cover filesystem sockets. Static mode therefore mounts an empty private tmpfs over the host user's runtime directory (`/run/user/<uid>`, and `$XDG_RUNTIME_DIR` when it differs) and over `/run/dbus`. Without this, `systemd-run --user` over the user bus starts processes on the host outside the sandbox, and `ssh-agent`, keyring and similar sockets are usable. The sandbox's own endpoint under those directories — the AgentHarborFS interpose runtime directory — is carried across explicitly. The fs‑snapshots daemon socket is deliberately **not** carried: that daemon runs privileged, so in static mode `ah agent fs snapshot` is unavailable from inside the sandbox. The Nix daemon socket stays reachable (see §8/§22).
+
+**Blacklist.** Each `--blacklist <PATH>` is hidden: a directory gets an empty tmpfs, a file is covered by `/dev/null`.
+
+**Sealing and its guarantees.** Sealing is one `mount_setattr(2)` call on `/` with `AT_RECURSIVE` and `MOUNT_ATTR_RDONLY`, after every other mount is in place. The writable areas are then made read‑write again, each as its own mount (bind‑mounted onto itself first, so clearing the flag never widens to the containing filesystem). The workload runs with an empty capability bounding set and `NO_NEW_PRIVS`, so it cannot remount. A nested user namespace it creates receives the mounts **locked** (`MNT_LOCK_READONLY`, `MNT_LOCKED`), so it cannot remount them read‑write or unmount a hiding tmpfs. Sealing, the private `/tmp` and the IPC hiding **fail closed**: the launch aborts instead of running a partially sealed workload. This requires Linux ≥ 5.12 (`mount_setattr`).
+
+Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3).
 
 ---
 
@@ -214,7 +264,7 @@
 
 - Network isolation verified: same‑port binds possible without conflict; `ss` shows only sandbox sockets; egress/inbound toggles behave as configured.
 
-- Filesystem policy verified: writes outside approved areas fail; secrets unreadable without approval; dynamic gating blocks/unblocks correctly; static mode honors blacklists/overlays.
+- Filesystem policy verified: writes outside approved areas fail; secrets unreadable without approval; dynamic gating blocks/unblocks correctly; static mode honors blacklists/overlays. For static mode this means: `$HOME`, the workspace's parent, host `/tmp` (also with the workspace under `/tmp`) and every other host path reject writes; overlays and the private `/tmp` discard writes at exit; a nested user namespace cannot remount the tree read‑write; host session sockets (user bus, ssh‑agent) are unreachable.
 
 - Debugging verified: `ptrace` works **only** in‑sandbox; supervisor non‑attachable.
 
@@ -267,7 +317,8 @@
 8. **tmpfs** (in child): mount tmpfs for `/tmp` and `/run` (per‑session private state). Use configured `--tmpfs-size` for `/tmp` capacity (default 256MB).
 
 9. **Filesystem sealing** (executed within user namespace context):
-   - Make the existing mount tree **read‑only** recursively using `mount_setattr(AT_RECURSIVE, MS_RDONLY)` if available; otherwise bind‑remount each subtree RO.
+   - Static mode: make the whole mount tree **read‑only** with one `mount_setattr(AT_RECURSIVE, MOUNT_ATTR_RDONLY)` on `/`, after overlays, hidden paths and IPC hiding are in place, then re‑enable exactly the writable areas of §5.4.1. Fails closed (no bind‑remount fallback).
+   - Dynamic mode: make each `readonly-paths` entry read‑only the same way (recursively, so submounts such as the identity‑file binds under `/etc` stay visible).
 
    - Apply `nodev,nosuid,noexec` broadly (except where toolchains require exec).
 
@@ -453,18 +504,14 @@
 
 ---
 
-## 26) CLI — initial spec
+## 26) CLI Interface
 
-```
-sandbox run [--mode dynamic|static] [--no-debug] [--allow-network] \
-            [--allow-containers yes|no] [--allow-kvm yes|no] \
-            [--rw PATH ...] [--overlay PATH ...] [--blacklist PATH ...] -- CMD [ARGS...]
+Under the **CLI Specifications vs. Domain Specifications Principle**, the CLI command syntax, flags, exit codes, and environment variables are formally specified in [`specs/CLI/sandbox.md`](../CLI/sandbox.md).
 
-sandbox attach <SID>         # open shell in running session
-sandbox ps <SID>             # list processes inside session
-sandbox kill <SID>           # terminate session
-sandbox policy import|export # manage policy stores
-sandbox audit <SID>          # show decisions
+Primary command synopsis:
+
+```shell
+ah sandbox [OPTIONS] [--] <COMMAND> [ARGS...]
 ```
 
 ---
@@ -508,3 +555,22 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 - **Bypass your gating logic:** all sensitive operations are performed by the **daemon outside the sandbox**; your in‑sandbox seccomp/fanotify policies do not apply to the daemon’s actions.
 
 **Safer alternatives:** run **rootless containers** (Podman or Docker‑rootless) _inside_ the sandbox; or use a **policy‑enforced remote builder** with strict authentication and no privileged flags.
+
+---
+
+## Implementation
+
+- [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
+- [`crates/sandbox-core`](../../crates/sandbox-core): Core Linux user namespace and mount supervisor primitives.
+- [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp): Seccomp BPF filter compiler and user-notification supervisor.
+- [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups): Cgroups v2 subtree resource limits management.
+- [`crates/sandbox-net`](../../crates/sandbox-net): Network namespace and unprivileged slirp4netns integration.
+- [`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux): Interim Bubblewrap fallback provider (`BwrapSandboxProvider`).
+- [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox`.
+
+## Key Integration Tests
+
+- [`crates/ah-cli/tests/sandbox_path_classes.rs`](../../crates/ah-cli/tests/sandbox_path_classes.rs): Asserts §5.2 path classification invariants end-to-end (workspace CoW, overlay caches, read-only passthrough, blacklisted paths, drive-wide default-deny).
+- [`crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs): Tests `ah sandbox` with AgentHarborFS copy-on-write workspace isolation and disable fallback.
+- [`tests/cgroup-enforcement/src/test_orchestrator_unix.rs`](../../tests/cgroup-enforcement/src/test_orchestrator_unix.rs): Tests cgroups v2 resource ceilings (`pids.max`, `memory.max`, `cpu.max`) under memory and fork pressure.
+- [`tests/fs-snapshots-test-harness/tests/smoke.rs`](../../tests/fs-snapshots-test-harness/tests/smoke.rs): Validates `ah sandbox` snapshot workspace isolation and mounting under load.

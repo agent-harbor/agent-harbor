@@ -1,0 +1,120 @@
+#+TITLE: Sandbox Profiles Architecture & Catalog Engine Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: ah-config-types Schema Expansion for Sandbox Profiles
+  :last_updated: 2026-09-29
+  :current_milestone: M1
+  :executive_summary: Evolution of sandbox profiles into a catalog-driven configuration and execution engine with third-party confinement.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Transform [[sandbox-profile]] from a minimal placeholder stub into a complete, catalog-driven configuration system that bridges profile declarations to runtime isolation policies, CLI flags, and third-party conformance gates.
+  :related_specs: [[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]]
+  :END:
+
+  Implementation tracker for the Sandbox Profiles Architecture & Catalog Engine initiative.
+  This campaign elevates named sandbox profiles (`[[sandbox-profile]]`) from an empty `{name, type}`
+  stub into a full catalog-driven system that manages filesystem carve-outs, network egress allowlists,
+  cgroup resource ceilings, and signed conformance gates for untrusted third-party web executions.
+
+* Milestones
+
+** M1: ah-config-types Schema Expansion for Sandbox Profiles
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Expand `SandboxProfile` in `crates/ah-config-types/src/server.rs` (or dedicated `sandbox_profiles.rs` module):
+      - `kind`: `local | container | vm | firejail | disabled`
+      - `network`: `none | allowlist | host`
+      - `egress_allowlist`: list of permitted FQDNs / CIDRs
+      - `filesystem`: `scratch_only`, `rw_paths`, `ro_paths`, `overlay_paths`, `blacklist_paths`
+      - `limits`: `Option<SandboxLimits>`
+      - `image`: optional container/VM image name
+      - `conformance`: optional conformance artifact identifier
+    - [ ] Re-export types from `ah-config-types` and update `crates/config-core/src/schema.rs`.
+    - [ ] Export updated JSON Schema to `specs/schemas/config.schema.json`.
+
+*** Verification
+    - test_name: cargo test -p ah-config-types
+      description: Verifies serialization, deserialization, and schema validation for extended SandboxProfile definitions.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-config-types/src/server.rs
+    - crates/ah-config-types/src/sandbox.rs
+    - crates/config-core/src/schema.rs
+    - specs/schemas/config.schema.json
+
+** M2: Sandbox Profile Catalog and Resolution Engine
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Implement `SandboxProfileCatalog` in `crates/ah-sandbox` (or `ah-config-types`):
+      - Built-in system profiles: `default-tight`, `mastodon-egress`, `local`, `container`, `disabled`.
+      - Merge system profiles with user/repo/org configured `[[sandbox-profile]]` entries.
+    - [ ] Implement resolution logic mapping `profile_id` to concrete runtime policies (`SandboxConfig`, `SandboxPolicy`).
+    - [ ] Provide diagnostics on unknown or invalid profile requests.
+
+*** Verification
+    - test_name: cargo test -p ah-sandbox
+      description: Tests profile resolution, override precedence, and invalid profile error handling.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-sandbox/src/lib.rs
+    - crates/ah-sandbox/src/catalog.rs
+
+** M3: CLI, TUI, and Session Runtime Integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Wire `--profile <name>` argument in `crates/ah-cli/src/sandbox.rs` to resolve through `SandboxProfileCatalog`.
+    - [ ] Update `crates/ah-delegated-agent-session/src/sandbox.rs` to resolve requested profiles via catalog instead of hardcoded strings.
+    - [ ] Expose available profiles in TUI settings dialog and launch modal.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-cli --test sandbox_path_classes
+      description: Verifies ah sandbox --profile executes correctly with catalog-defined parameters.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/sandbox.rs
+    - crates/ah-delegated-agent-session/src/sandbox.rs
+    - crates/ah-tui/src/view_model/settings_dialog.rs
+
+** M4: Third-Party Confinement (third_party_native_minimal_v1) and Conformance Gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Implement `third_party_native_minimal_v1` profile enforcement: no host home mount, ephemeral scratch only, brokered egress only, no ambient credentials.
+    - [ ] Implement `SandboxConformanceArtifact` parsing, validation, and signature verification gate per `specs/Sandbox-Profiles.md`.
+    - [ ] Verify that third-party BYOS grants refuse execution if the conformance artifact is missing or invalid.
+
+*** Verification
+    - test_name: test_third_party_conformance_gate
+      description: Asserts third-party grant routing fails-closed when conformance artifact is absent or expired.
+      status: pending
+
+*** Key Source Files
+    - specs/Sandbox-Profiles.md
+    - crates/ah-sandbox/src/conformance.rs
+    - crates/ah-rest-server/src/placement.rs

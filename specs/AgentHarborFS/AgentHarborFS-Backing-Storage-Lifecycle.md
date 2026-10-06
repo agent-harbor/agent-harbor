@@ -12,6 +12,7 @@ Specify how AgentHarborFS provisions, manages, and recycles backing storage reso
 - Resource pooling for fast branch creation
 - Branch data archival and pruning
 - Mount lifecycle (who creates the mount, when, and how it is discovered)
+- HostFs session backstore lifecycle (when a backstore directory is removed, and how one whose owner died is reclaimed)
 
 ## Related Specifications
 
@@ -412,7 +413,63 @@ compression = "zstd"
 
 ---
 
-## 7. Open Questions
+## 7. Session Backstore Lifecycle
+
+### What a HostFs backstore is
+
+A HostFs backstore directory is **process-scoped state**, not durable storage. `HostFsBackend` names content blobs from an in-memory counter that starts at 1 in every process, and every mapping from an overlay path to a blob lives in the owning `FsCore`'s memory. When the processes using a backstore are gone, nothing can read it again, and a second process pointed at the same directory would overwrite the first one's blobs. Two rules follow:
+
+1. Every process that creates a HostFs backstore by default gets a **directory of its own** — never a fixed per-workspace path shared with, or inherited from, another process.
+2. The directory must be removed when its last user is gone — including when that user was killed and ran no cleanup code.
+
+Before this section existed, neither held on Windows: the interpose sandbox backstore was a `TempDir` whose `Drop` never runs for a killed `ah` and silently fails when a dying sandbox process still holds a file open without `FILE_SHARE_DELETE`, and the WinFsp host used a fixed `<base>/<workspace-leaf>-<hash>` directory it never removed (it is always stopped with `TerminateProcess`). `D:\AgentHarbor\agentharborfs-backstores` accumulated 17.5 GB in eleven days.
+
+### Layout
+
+```
+<base>/<name>/        the backstore root handed to FsCore / agentharborfs-daemon
+<base>/<name>.lease   its ownership lease
+```
+
+`<base>` is chosen by `backstore_placement_for_workspace` ([AgentHarborFS-Core.md](AgentHarborFS-Core.md) placement rules; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides). Current owners:
+
+| Owner                                                  | `<name>`                                                       |
+| ------------------------------------------------------ | -------------------------------------------------------------- |
+| `ah agent sandbox` on Windows (interpose daemon)       | `interpose-sessions/agentharborfs-interpose-backstore-<token>` |
+| `agentharborfs-winfsp-host` without `--backstore-root` | `<workspace-leaf>-<hash>.host-<token>`                         |
+
+An explicit `--backstore-root` (or `AH_AGENTHARBORFS_BACKSTORE_ROOT`) belongs to whoever supplied it: it is used verbatim, unleased, and never removed.
+
+### The lease
+
+Every process using `<name>/` holds `<name>.lease` open with a **shared advisory lock** (`LockFileEx` on Windows, `flock(2)` on Unix, via `std::fs::File::try_lock_shared`). The operating system releases such a lock when the holding handle closes, and closes every handle of a process that dies for any reason. "The lease can be locked exclusively" therefore means exactly "no process that attached to this backstore is alive". No process identifier is stored or compared, so the test cannot be fooled by PID reuse.
+
+Implementation: `crates/agentharborfs-core/src/session_backstore.rs`.
+
+- **Create.** The lease is created (`create_new`) and locked _before_ the directory exists; after locking, the creator re-checks that the lease name still exists (a sweep may have reclaimed the unlocked file in the instant between creation and locking) and only then creates the directory. A directory is never created without a live lease.
+- **Attach.** Every other process that will use the backstore — `agentharborfs-daemon --backstore-lease <lease>` — takes its own shared lock and then verifies the directory still exists. It refuses to run if either step fails, so it can never recreate a directory a sweep has just removed.
+- **Teardown.** The owner, after stopping every process it started against the backstore, releases its shared lock and takes the lease exclusively (retrying briefly, since lock release on process exit is asynchronous). Only if that succeeds is the directory removed, retrying for a bounded time through handles of just-terminated processes; the lease file is removed **last**, while still held exclusively. If the lease is still held by someone else, or removal cannot finish, the directory is left leased-but-unlocked for the next sweep.
+- **Sweep.** For every `*.lease` in a directory, a sweep takes the lock exclusively _without blocking_. Held: the backstore is live and is not touched. Acquired: the directory, then the lease, are removed. A sweep never touches a directory that has no lease — it may belong to a build that predates leases and is still running.
+
+### Who sweeps
+
+- every `ah agent sandbox` session start on Windows, before allocating its own backstore (`<base>` and `<base>/interpose-sessions`);
+- every `agentharborfs-winfsp-host` start that allocates a session backstore;
+- every drop of a private `ah_fs_snapshots::winfsp_host::WinFspHost`, after the host has exited — so tests and tools that start a private host leave nothing behind.
+
+A killed session's backstore is therefore reclaimed by the next start, and a live one is never touched by any number of concurrent starts.
+
+### Keeping the owner's processes from outliving it (Windows)
+
+A lease held by an orphan is — correctly — never reclaimed, so the owner must not leave orphans: `ah` puts `agentharborfs-daemon` in a kill-on-close Job object it owns, and drains the sandbox job (waits for every member _process object_, which is signalled only after its handles are closed) before tearing the backstore down. See [Local-Sandboxing-on-Windows.md § 4.3 and § 10.3](../Sandboxing/Local-Sandboxing-on-Windows.md#103-session-backstore-lifecycle).
+
+### Not yet covered
+
+The Linux and macOS FUSE hosts (`agentharborfs-fuse`, `agentharborfs-fuse-host`) still default to the fixed `default_backstore_root(<workspace>)` directory and do not lease or sweep it. The lease module is portable; adopting it there is tracked as follow-up work.
+
+---
+
+## 8. Open Questions
 
 1. **Per-branch backstore in FsCore**: The current `FsCore` uses a single `BackstoreMode` for all branches. Supporting per-branch backing storage requires refactoring the core to associate backstore instances with branch IDs. What is the migration path?
 

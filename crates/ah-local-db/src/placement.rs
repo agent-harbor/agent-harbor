@@ -70,7 +70,7 @@ use ah_domain_types::executor_features::{
 use dashmap::DashMap;
 use sqlx::Row;
 
-use crate::dialect::portable;
+use crate::dialect::portable_conn;
 use crate::executor_features::ExecutorFeaturesStore;
 use crate::{Error, Result};
 
@@ -240,7 +240,7 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
                                         ON tm.team_id = a.team_id
                                        AND tm.org_id = a.org_id
                                      WHERE a.executor_id = ef.executor_id
-                                       AND a.org_id = s.tenant
+                                       AND CAST(a.org_id AS TEXT) = s.tenant
                                        AND tm.user_id = ?
                                        AND tm.status = 'active'
                                 )
@@ -467,8 +467,30 @@ impl InFlightSessionCounts {
 /// small number of non-canonical entries, and the
 /// `executor_features_name` covering index makes the "find
 /// candidates" path one index scan per executor.
+///
+/// ## Hosted reads
+///
+/// On the hosted backend every relation the matcher reads is under forced
+/// tenant row-level security (`executor_features`,
+/// `executor_team_authorizations` and `team_members` on `org_id`,
+/// `issued_svids` on `tenant`). A hosted caller therefore runs the matcher on
+/// the requesting organization's signed transaction
+/// ([`crate::Database::begin_tenant_tx`]) with [`Self::find_candidates_on`];
+/// every query of one placement then runs on that one connection, so it sees
+/// exactly that organization's rows and nothing is read on a side connection
+/// while the transaction is open. The pool entry points
+/// ([`Self::find_candidates`], [`Self::explain_unmet_constraints`]) run the
+/// same code on one pooled connection with no org context: correct locally,
+/// and on the hosted request pool they see no inventory at all.
+///
+/// The enrollment and widening predicates also name the org explicitly
+/// (`issued_svids.tenant`, the authorization's `org_id`). The owner-only scope
+/// ([`Self::with_owner_scope`], what session placement uses) deliberately keeps
+/// an executor with no enrollment row in the org, so on the hosted backend it
+/// is the inventory's org-keyed row security that removes every other org's
+/// executor. That is why a hosted placement must read in the signed
+/// transaction, never on the bare pool.
 pub struct ExecutorPlacementMatcher<'pool> {
-    store: ExecutorFeaturesStore<'pool>,
     pool: &'pool sqlx::AnyPool,
     in_flight_counts: Option<Arc<InFlightSessionCounts>>,
     /// Candidate-enumeration scope. `None` ⇒ enumerate every executor with
@@ -483,7 +505,6 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
     /// matcher and the store share the same connection lifecycle.
     pub fn new(pool: &'pool sqlx::AnyPool) -> Self {
         Self {
-            store: ExecutorFeaturesStore::new(pool),
             pool,
             in_flight_counts: None,
             scope: None,
@@ -565,7 +586,20 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
         &self,
         required_features: &[RequiredFeature],
     ) -> std::result::Result<Vec<PlacementCandidate>, PlacementError> {
-        let executor_ids = self.list_executor_ids().await?;
+        let mut conn = self.pool.acquire().await.map_err(Error::from)?;
+        self.find_candidates_on(&mut conn, required_features).await
+    }
+
+    /// [`Self::find_candidates`] on a caller-owned connection, normally the
+    /// requesting organization's signed transaction
+    /// ([`crate::Database::begin_tenant_tx`]); see the type docs for why a
+    /// hosted placement must use this form. Every query runs on `conn`.
+    pub async fn find_candidates_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        required_features: &[RequiredFeature],
+    ) -> std::result::Result<Vec<PlacementCandidate>, PlacementError> {
+        let executor_ids = self.list_executor_ids_on(conn).await?;
 
         let mut candidates: Vec<PlacementCandidate> = Vec::new();
         // Deduplicate failure reasons across every executor.
@@ -577,7 +611,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
         let mut unmet: Vec<UnmetFeatureReason> = Vec::new();
 
         for executor_id in executor_ids {
-            let advertised = self.store.list_for_executor(&executor_id).await?;
+            let advertised =
+                ExecutorFeaturesStore::list_for_executor_on(conn, &executor_id).await?;
             let mut rejected = false;
 
             for required in required_features {
@@ -651,11 +686,14 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
         &self,
         request: &SessionPlacementRequest,
     ) -> std::result::Result<ExplainUnmetReport, PlacementError> {
-        let executor_ids = self.list_executor_ids().await?;
+        let mut conn = self.pool.acquire().await.map_err(Error::from)?;
+        let conn = &mut *conn;
+        let executor_ids = self.list_executor_ids_on(conn).await?;
         let mut executors: Vec<ExecutorUnmetReport> = Vec::with_capacity(executor_ids.len());
 
         for executor_id in executor_ids {
-            let advertised = self.store.list_for_executor(&executor_id).await?;
+            let advertised =
+                ExecutorFeaturesStore::list_for_executor_on(conn, &executor_id).await?;
             let mut unmet: Vec<UnmetConstraint> = Vec::new();
             for required in &request.required_executor_features {
                 if let Some(kind) = evaluate_requirement_typed(
@@ -687,7 +725,9 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
     /// When it is attached with
     /// [`ExecutorPlacementMatcher::with_owner_scope`] only the §2.4.5 owner
     /// predicate applies.
-    async fn list_executor_ids(&self) -> Result<Vec<String>> {
+    ///
+    /// Every query runs on `conn` (see the type docs).
+    async fn list_executor_ids_on(&self, conn: &mut sqlx::AnyConnection) -> Result<Vec<String>> {
         let rows = match &self.scope {
             // Pre-OT5 no-filter path: every executor with advertised inventory.
             None => {
@@ -696,7 +736,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     FROM executor_features
                     ORDER BY executor_id ASC
                 "#;
-                sqlx::query(sql).fetch_all(self.pool).await?
+                sqlx::query(sql).fetch_all(&mut *conn).await?
             }
             // Fleet Connect M1 §2.4.5: owner scoping and nothing else. See
             // [`ExecutorPlacementMatcher::with_owner_scope`] for why an executor
@@ -707,8 +747,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                 team_id: _,
                 requesting_user_id,
             })) => {
-                let sql = portable(
-                    self.pool,
+                let sql = portable_conn(
+                    conn,
                     &format!(
                         r#"
                     SELECT DISTINCT ef.executor_id
@@ -730,14 +770,13 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     ORDER BY ef.executor_id ASC
                     "#
                     ),
-                )
-                .await?;
+                );
                 sqlx::query(&sql)
                     .bind(org_id)
                     .bind(org_id)
                     .bind(requesting_user_id.as_deref())
                     .bind(requesting_user_id.as_deref())
-                    .fetch_all(self.pool)
+                    .fetch_all(&mut *conn)
                     .await?
             }
             // Org-level scope: every executor enrolled for the org (a live,
@@ -747,8 +786,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                 team_id: None,
                 requesting_user_id,
             })) => {
-                let sql = portable(
-                    self.pool,
+                let sql = portable_conn(
+                    conn,
                     &format!(
                         r#"
                     SELECT DISTINCT ef.executor_id
@@ -763,13 +802,12 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     ORDER BY ef.executor_id ASC
                     "#
                     ),
-                )
-                .await?;
+                );
                 sqlx::query(&sql)
                     .bind(org_id)
                     .bind(requesting_user_id.as_deref())
                     .bind(requesting_user_id.as_deref())
-                    .fetch_all(self.pool)
+                    .fetch_all(&mut *conn)
                     .await?
             }
             // Team-scoped selection: org-enrolled (enrollment team NULL) OR
@@ -780,8 +818,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                 team_id: Some(team_id),
                 requesting_user_id,
             })) => {
-                let sql = portable(
-                    self.pool,
+                let sql = portable_conn(
+                    conn,
                     &format!(
                         r#"
                     SELECT DISTINCT ef.executor_id
@@ -797,7 +835,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                              OR EXISTS (
                                     SELECT 1 FROM executor_team_authorizations a
                                      WHERE a.executor_id = ef.executor_id
-                                       AND a.org_id = ?
+                                       AND CAST(a.org_id AS TEXT) = ?
                                        AND a.team_id = ?
                                 )
                            )
@@ -806,8 +844,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     ORDER BY ef.executor_id ASC
                     "#
                     ),
-                )
-                .await?;
+                );
                 sqlx::query(&sql)
                     .bind(org_id)
                     .bind(team_id)
@@ -815,7 +852,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     .bind(team_id)
                     .bind(requesting_user_id.as_deref())
                     .bind(requesting_user_id.as_deref())
-                    .fetch_all(self.pool)
+                    .fetch_all(&mut *conn)
                     .await?
             }
         };

@@ -109,11 +109,45 @@
         export AH_INSTALLED_CODEX_VERSIONS="${mkAgentVersionsPathList codex-versions agentVersions.codex}"
       '';
 
+      # Shell function the dev-shell hooks call to install prek's git hook.
+      #
+      # When Reprobuild owns this checkout's git hooks (`repro hooks ensure
+      # --vcs`), its dispatcher is `pre-commit` and prek already runs through
+      # it as the preserved user hook `pre-commit.repro-local`. Running
+      # `prek install` again would shadow the dispatcher — prek moves it aside
+      # to `pre-commit.legacy` and runs it in migration mode — so every shell
+      # entry would silently undo the managed hook set, and prek would run
+      # twice per commit (once directly, once through the moved dispatcher).
+      # With the dispatcher present, only prepare the hook environments.
+      prekHookInstaller = ''
+        ah_install_prek_hooks() {
+          local hook
+          hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
+          if [ -n "$hook" ] && grep -q 'reprobuild hook dispatcher' "$hook" 2>/dev/null; then
+            prek prepare-hooks >/dev/null 2>&1 || true
+          else
+            prek install --install-hooks 2>/dev/null || true
+          fi
+        }
+      '';
+
       # Yarn plugins
       yarnOutdated = pkgs.fetchurl {
         # mskelton's redirect for Yarn v4 bundle
         url = "https://go.mskelton.dev/yarn-outdated/v4";
         sha256 = "1bhcl1sb8y7x29iy40v2gs23jkw6hyhqc3a3wbcq559jzmfqh49y";
+      };
+
+      # TLA+ Tools jar for the Agent Session Supervision formal model
+      # suite (crates/ah-session-supervision). Pinned to the exact
+      # release the model runner hash-verifies before use: keep the
+      # version and hash in sync with TLA2TOOLS_VERSION /
+      # TLA2TOOLS_SHA256 in
+      # crates/ah-session-supervision/src/model_check.rs. The pin is
+      # asserted by test_session_supervision_tlc_model_and_negative_controls.
+      tla2toolsJar = pkgs.fetchurl {
+        url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.2/tla2tools.jar";
+        hash = "sha256-+hhUPkTtWXSoW9LGDA3BZiCuEXaA6o5pPSaRmZ7ZCyI=";
       };
 
       # Common packages for all systems
@@ -141,6 +175,12 @@
           pkgs.yarn-berry # Yarn PnP package manager
           pkgs.noto-fonts
           pkgs.cacert
+
+          # Headless JRE for the TLA+ model checker (TLC) run by the
+          # session-supervision TLC test. The pinned tools
+          # jar itself is `tla2toolsJar` above, exported as
+          # AH_TLA2TOOLS_JAR by the shell hook below.
+          pkgs.jre_headless
 
           # gosti (`vm-harness`) — the VM backend library the Rust
           # `GostiOrchestrator` binding drives. Its package also ships
@@ -619,6 +659,7 @@
       # environment") for the startup message. All devShells share the same
       # environment configuration — only the package set differs.
       mkDevShellHook = variant: ''
+        ${prekHookInstaller}
         # Keep Cargo's build output and registry cache OUT of the worktree.
         # A 186 GB in-tree target/ (plus a 55k-file .cargo-home) makes
         # file-scanning agents (e.g. `agy`) choke on startup and makes
@@ -727,7 +768,7 @@
           # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
           # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
           # This uses `language: system` hooks that rely on tools being in PATH.
-          prek install --install-hooks 2>/dev/null || true
+          ah_install_prek_hooks
         fi
 
         # Set default license for addlicense tool
@@ -736,6 +777,12 @@
         # Load Yarn plugins
         export YARN_PLUGINS="${yarnOutdated}"
         echo "Loaded yarn-outdated plugin from Nix: $YARN_PLUGINS"
+
+        # Pinned TLA+ Tools jar for the session-supervision formal
+        # model suite. Interpolating the fetchurl output keeps the jar
+        # in the shell closure; the model runner hash-verifies it
+        # against TLA2TOOLS_SHA256 before every run.
+        export AH_TLA2TOOLS_JAR="${tla2toolsJar}"
 
         echo "Agent harbor ${variant} loaded${
           if isDarwin then
@@ -945,8 +992,9 @@
         buildInputs = hooksPackages;
 
         shellHook = ''
+          ${prekHookInstaller}
           # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
-          prek install --install-hooks 2>/dev/null || true
+          ah_install_prek_hooks
           echo "Agent harbor hooks shell loaded."
         '';
       };

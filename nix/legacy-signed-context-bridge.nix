@@ -330,6 +330,20 @@ let
     process_contract = {
       database_environment = "AH_GATEWAY_DATABASE_URL";
       database_kind = "postgresql";
+      # The login AH_GATEWAY_DATABASE_URL names. The current product
+      # converges a dedicated executor-gateway login (ah-migrate, product
+      # role `ah_executor_gateway`, no parent role) that alone holds the
+      # gateway control plane; the request role holds no privilege on
+      # `executor_gateways`. The exact-legacy gateway predates it: its startup
+      # probe reads `executor_gateways.tenant_id`, a column the current
+      # genesis schema does not have (it carries `org_id`, which product
+      # migration 20260928000001 drops as well), so it cannot serve a current
+      # catalog under any login.
+      database_login = {
+        current_product_executor_gateway = "ah_executor_gateway";
+        exact_legacy_gateway_compatible_with_current_catalog = false;
+        reason = "the exact-legacy gateway's startup probe reads executor_gateways.tenant_id, which the current genesis schema lacks (it has org_id, dropped by product migration 20260928000001), and that gateway predates the dedicated gateway login's control plane";
+      };
       startup_database_api = "Database::connect_existing_postgres";
       raw_historical_binary_exposed_as_bundle_entrypoint = false;
       raw_unrestricted_migrator_exposed_as_bundle_entrypoint = false;
@@ -624,6 +638,8 @@ let
         test "$(jq 'all(.process_contract.processes[]; if .role == "access-point" then .required_pre_cutover_probes == ["artifact-identity", "connect-existing", "health"] else .required_pre_cutover_probes == ["artifact-identity", "connect-existing", "health", "quic-authorized", "quic-cross-org-denied"] end)' "$manifest")" = true
         test "$(jq '.migration_contract.forbidden_phases == ["schema-only-expansion", "full-current"]' "$manifest")" = true
         test "$(jq -r .process_contract.startup_database_api "$manifest")" = Database::connect_existing_postgres
+        test "$(jq -r .process_contract.database_login.current_product_executor_gateway "$manifest")" = ah_executor_gateway
+        test "$(jq -r .process_contract.database_login.exact_legacy_gateway_compatible_with_current_catalog "$manifest")" = false
         test "$(jq -r .process_contract.raw_historical_binary_exposed_as_bundle_entrypoint "$manifest")" = false
         test "$(jq -r .process_contract.raw_unrestricted_migrator_exposed_as_bundle_entrypoint "$manifest")" = false
         test "$(jq -r .process_contract.commercial_http_webui_plane "$manifest")" = false

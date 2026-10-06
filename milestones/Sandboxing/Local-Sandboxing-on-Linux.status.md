@@ -313,9 +313,9 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - Optional privileged veth/bridge codepath (guarded; teardown on exit).
 
 - Verification:
-  - ✅ **E2E test: inside sandbox `curl 1.1.1.1` fails by default (network unreachable)** - Implemented with `curl_tester` binary and orchestrator
+  - ✅ **E2E test: inside the sandbox, egress to `1.1.1.1` fails with `ENETUNREACH` by default** - `connect_tester` run inside `sbx-helper` by `network_test_orchestrator` (AH4, 2026-09: the earlier `curl_tester` orchestrator ran its probes on the host and was never wired to a test; it now runs inside the sandbox, fails closed and is driven by `sandbox-integration::test_network_enforcement_e2e`)
   - ✅ **E2E test: inside sandbox `curl 1.1.1.1` succeeds with `--allow-network` flag** - Implemented with slirp4netns integration and PID targeting
-  - ✅ **E2E test: same-port binds do not collide with host processes** - Implemented with `port_collision_tester` binary
+  - ✅ **E2E test: same-port binds do not collide with host processes** - `port_collision_tester` binds TCP+UDP in two concurrent sandboxes while the host holds the port, and round-trips a token through each sandbox's own listener (host control proves a collision is detected)
   - ✅ **Unit tests: slirp4netns process lifecycle managed correctly** - 3 unit tests covering NetworkManager functionality
 
 - **Integration Gap (Nov 2025)**: The `sandbox-net` crate and slirp4netns integration work in the standalone `sbx-helper` binary, but are **not yet integrated** with the `ah agent sandbox` CLI command. The CLI command does not use `CLONE_NEWNET` for network namespace isolation. See **M12** for the integration milestone.
@@ -333,7 +333,7 @@ All crates target stable Rust; Linux‑only crates gated behind `cfg(target_os =
   - `crates/sandbox-net/src/error.rs` - Network-specific error types
   - `crates/sandbox-core/src/lib.rs` - Network integration with optional feature flag
   - `crates/sbx-helper/src/main.rs` - CLI flag integration and PID targeting
-  - `tests/network-enforcement/src/` - E2E test binaries (`curl_tester`, `port_collision_tester`, `network_test_orchestrator`)
+  - `tests/network-enforcement/src/` - E2E test binaries (`connect_tester`, `port_collision_tester`, `network_test_orchestrator`)
 
 - Test Coverage:
   - **Unit tests** (3 tests): NetworkManager creation, loopback setup, and process lifecycle

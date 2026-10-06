@@ -151,19 +151,26 @@ def main(just: str) -> None:
     require(aggregate.get("name") == "Rust tests", "preserve required branch-protection check name")
     require(aggregate.get("if") == "always()", "aggregate must inspect failed and skipped dependencies")
     require("continue-on-error" not in aggregate, "aggregate cannot mask failures")
-    require(set(aggregate["needs"]) == {"test", "commercial-platform-pg"}, "aggregate must depend on both Rust workspaces")
+    # `sandbox-isolation` (AH4) runs the Linux sandbox isolation suites on an
+    # ephemeral guest; it is folded into this required aggregate so a sandbox
+    # escape blocks the merge like any other Rust failure.
+    needs = ("test", "commercial-platform-pg", "sandbox-isolation")
+    require(set(aggregate["needs"]) == set(needs), "aggregate must depend on both Rust workspaces and the sandbox isolation job")
     aggregate_step = step(aggregate, "Check shard results")
     mandatory(aggregate_step, "aggregate decision")
-    for test_result, platform_result in [("success", "success")] + [
-        pair for failure in ("failure", "cancelled", "skipped")
-        for pair in ((failure, "success"), ("success", failure))
-    ]:
-        script = aggregate_step["run"].replace("${{ needs.test.result }}", test_result).replace(
-            "${{ needs.commercial-platform-pg.result }}", platform_result
-        )
+    outcomes = [("success",) * len(needs)] + [
+        tuple(failure if i == j else "success" for i in range(len(needs)))
+        for failure in ("failure", "cancelled", "skipped")
+        for j in range(len(needs))
+    ]
+    for results in outcomes:
+        script = aggregate_step["run"]
+        for need, value in zip(needs, results):
+            script = script.replace(f"${{{{ needs.{need}.result }}}}", value)
+        require("${{" not in script, "aggregate reads a dependency this contract does not simulate")
         result = run_shell(script)
-        require((result.returncode == 0) == (test_result == platform_result == "success"), f"aggregate masked {test_result}/{platform_result}")
-    print("parsed workflow and Just coverage checks passed; real Unix matrix and seven aggregate outcomes verified")
+        require((result.returncode == 0) == all(v == "success" for v in results), f"aggregate masked {'/'.join(results)}")
+    print(f"parsed workflow and Just coverage checks passed; real Unix matrix and {len(outcomes)} aggregate outcomes verified")
 
 
 if __name__ == "__main__":

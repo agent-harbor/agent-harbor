@@ -22,22 +22,47 @@
 //! `specs/Session-Leadership-Migration.md`, and the CLI surface in
 //! `specs/CLI.md`.
 //!
-//! ## Milestone scope (Session-Leadership-Migration M0)
+//! ## What this CLI surface does
 //!
-//! M0 delivers the CLI surface plus the **synchronous AHR
-//! flush-and-block-until-acked** primitive. `switch-os` therefore:
+//! `switch-os` here:
 //!   1. resolves the active session/executor context,
 //!   2. force-drains the event spool to the server and blocks until the
 //!      server's `acknowledged_seq` covers the full recorded history, then
 //!      finalizes the recording,
-//!   3. returns at the documented **M1 handoff seam** — the server-side switch
-//!      request, target provisioning, working-tree materialization, and session
-//!      continuation are implemented in M1/M2/M3.
+//!   3. captures the session workspace's fenced, version-controlled state when
+//!      the working directory is a VCS repository, and
+//!   4. **requests the handoff** over
+//!      `POST /api/v1/sessions/{id}/switch-os`, which runs the server-side
+//!      orchestration (`ah_rest_server::switch_os::SwitchOsOrchestrator`,
+//!      Session-Leadership-Migration M1/M3), the content-addressed working-tree
+//!      materialization and the continuation on the target
+//!      (`ah_rest_server::switch_os_materialize`, M2).
+//!
+//! Step 1 of the migration flow is ordered before step 2 by construction: the
+//! handoff is requested only after the flush returned an acknowledged
+//! high-water-mark, and that mark is what the request carries. A failed flush
+//! short-circuits with an error and the session stays on its current executor --
+//! no request is sent, so nothing is provisioned and nothing is retired.
+//!
+//! ## What the fence does and does not carry
+//!
+//! The fence the client sends carries the base commit and the `ah-workspace-delta`
+//! layers, which together reproduce the fenced VCS-tracked tree exactly (clean
+//! clone of the base commit, then the delta on top). Its per-file list is empty:
+//! populating it would require a content-addressed *capture* of the leader's
+//! tracked tree, and nothing in the repository produces one yet. The consequence
+//! is that the server's content-addressed presence-skip has no per-file blobs to
+//! skip on this path -- it is correct, but the optimization is inert until a
+//! capture step exists. A caller that does hold a content-addressed capture (for
+//! example a test, or a future capture step) can populate
+//! `SwitchOsFence::files` and the server will then resolve each tracked file
+//! through the `has_blob` presence-skip.
 
 use std::time::Duration;
 
 use ah_domain_types::OperatingSystem;
 use ah_rest_api_contract::cross_agent_messaging::{CrossAgentRequest, parse_recipient};
+use ah_rest_api_contract::{SwitchOsFence, SwitchOsRequest, SwitchOsResponse};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand};
@@ -238,11 +263,7 @@ impl AhrFlusher for UploaderFlusher {
 }
 
 /// Outcome of a `switch-os` invocation.
-///
-/// In M0 the command completes the synchronous flush and stops at the handoff
-/// seam; this struct records what was accomplished and the target the handoff
-/// (M1) will use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SwitchOsOutcome {
     /// The resolved session id.
     pub session_id: String,
@@ -253,7 +274,98 @@ pub struct SwitchOsOutcome {
     /// The pinned target executor, when `--executor` was supplied.
     pub target_executor: Option<String>,
     /// The acknowledged sequence high-water-mark after the synchronous flush.
+    /// The handoff request is issued only after this is known, and it is what
+    /// the server checks its held history against before confirming.
     pub flushed_seq: u64,
+    /// The server's response to the handoff request: the target executor the
+    /// session's new leader runs on, the materialization evidence, and whether
+    /// the session was continued there.
+    pub handoff: SwitchOsResponse,
+}
+
+/// The synchronous handoff request: hand the flushed session to the server's
+/// switch-os orchestrator and block until it answers.
+///
+/// Abstracted behind a trait so the dispatch unit test can drive `switch-os`
+/// against an in-memory double while production POSTs to the session's upstream
+/// server (see [`HttpSwitchOsHandoff`]).
+#[async_trait]
+pub trait SwitchOsHandoff: Send + Sync {
+    /// Request the handoff for `ctx.session_id`. Returns the server's outcome.
+    async fn request_handoff(
+        &self,
+        ctx: &SessionContext,
+        request: &SwitchOsRequest,
+    ) -> Result<SwitchOsResponse>;
+}
+
+/// Production handoff requester: POSTs to
+/// `POST /api/v1/sessions/{id}/switch-os` on the session's upstream server.
+pub struct HttpSwitchOsHandoff {
+    remote_server: String,
+}
+
+impl HttpSwitchOsHandoff {
+    /// Construct a requester pointed at the session's upstream server.
+    pub fn new(remote_server: String) -> Self {
+        Self { remote_server }
+    }
+}
+
+#[async_trait]
+impl SwitchOsHandoff for HttpSwitchOsHandoff {
+    async fn request_handoff(
+        &self,
+        ctx: &SessionContext,
+        request: &SwitchOsRequest,
+    ) -> Result<SwitchOsResponse> {
+        let url = format!(
+            "{}/api/v1/sessions/{}/switch-os",
+            self.remote_server.trim_end_matches('/'),
+            ctx.session_id
+        );
+        let response =
+            reqwest::Client::new().post(&url).json(request).send().await.with_context(|| {
+                format!("failed to POST the switch-os handoff request to {url}")
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "switch-os handoff returned {status}: {body}; \
+                 the session remains on the current executor"
+            );
+        }
+        response
+            .json::<SwitchOsResponse>()
+            .await
+            .with_context(|| format!("switch-os handoff at {url} returned an unreadable body"))
+    }
+}
+
+/// Capture the session workspace's fenced, version-controlled state for the
+/// handoff request: the base commit plus the `ah-workspace-delta` layers, which
+/// together reproduce the fenced tree on the target (clean clone of the base
+/// commit, then the delta on top).
+///
+/// Returns `None` when the working directory is not a VCS repository, in which
+/// case the server performs the handoff without materializing a working tree.
+/// The per-file list is deliberately empty — see the module documentation.
+fn capture_fence() -> Option<SwitchOsFence> {
+    let cwd = std::env::current_dir().ok()?;
+    let repo = ah_repo::VcsRepo::new(&cwd).ok()?;
+    let base_commit = repo.tip_commit("HEAD").ok()?;
+    let delta = ah_workspace_delta::compute_workspace_delta(
+        &repo,
+        &base_commit,
+        &ah_workspace_delta::DeltaConfig::default(),
+    )
+    .ok()?;
+    Some(SwitchOsFence {
+        base_commit,
+        files: Vec::new(),
+        delta: serde_json::to_value(&delta).ok(),
+    })
 }
 
 impl SwitchOsArgs {
@@ -271,37 +383,55 @@ impl SwitchOsArgs {
                 ctx.session_id
             )
         })?;
-        let flusher = UploaderFlusher::new(remote_server, recordings_dir);
-        let outcome = self.run_with_flusher(&ctx, &flusher).await?;
+        let flusher = UploaderFlusher::new(remote_server.clone(), recordings_dir);
+        let handoff = HttpSwitchOsHandoff::new(remote_server);
+        let outcome = self.run_with_flusher(&ctx, &flusher, &handoff).await?;
         // CLI primary output: allowed to use println for user-facing output.
         #[allow(clippy::disallowed_methods)]
         {
             println!(
-                "switch-os: flushed session {} history to seq {} (target OS {:?}{})",
+                "switch-os: flushed session {} history to seq {}; leadership handed to {} ({:?})",
                 outcome.session_id,
                 outcome.flushed_seq,
-                outcome.target_os,
-                outcome
-                    .target_executor
-                    .as_deref()
-                    .map(|e| format!(", pinned executor {e}"))
-                    .unwrap_or_default(),
+                outcome.handoff.target_executor,
+                outcome.handoff.target_os,
+            );
+            if let Some(materialization) = outcome.handoff.materialization.as_ref() {
+                println!(
+                    "  working tree materialized at {} ({} local hits, {} fetched+verified, \
+                     {} delta layers)",
+                    materialization.workspace_path,
+                    materialization.local_hit_blobs,
+                    materialization.verified_blobs,
+                    materialization.delta_layers_applied,
+                );
+            }
+            println!(
+                "  session {} on the target executor",
+                if outcome.handoff.continued {
+                    "continued"
+                } else {
+                    "NOT continued"
+                }
             );
         }
         Ok(())
     }
 
-    /// Core logic, parameterized over the [`AhrFlusher`] so tests can inject a
-    /// network double.
+    /// Core logic, parameterized over the [`AhrFlusher`] and the
+    /// [`SwitchOsHandoff`] so tests can inject network doubles.
     ///
-    /// M0 performs the synchronous flush and returns at the handoff seam.
-    /// The server-side switch request, target provisioning, working-tree
-    /// materialization, and session continuation are M1/M2/M3 and are NOT
-    /// performed here.
+    /// The two steps are ordered and the order is load-bearing: the handoff is
+    /// requested only after the flush returned an acknowledged high-water-mark,
+    /// and that mark is what the request carries so the server can refuse to
+    /// confirm on a history it does not hold. A failed flush returns here, so no
+    /// handoff request is ever sent and the session stays on its current
+    /// executor.
     pub async fn run_with_flusher(
         &self,
         ctx: &SessionContext,
         flusher: &dyn AhrFlusher,
+        handoff: &dyn SwitchOsHandoff,
     ) -> Result<SwitchOsOutcome> {
         info!(
             component = "ah-cli",
@@ -330,29 +460,48 @@ impl SwitchOsArgs {
             "switch-os: server acknowledged the full recorded history"
         );
 
-        // ---- M1 handoff seam ------------------------------------------------
-        // At this point the server holds the complete history (and, in M2, the
-        // fenced content-addressed snapshot). The server-side handoff
-        // orchestration itself now lives in M1 —
-        // `ah_rest_server::switch_os::SwitchOsOrchestrator::handle_switch_os`:
-        //   * request the switch server-side (validate entitlement/policy,
-        //     accept, confirm the flushed history is held) — M1 (done)
-        //   * on confirmation, exit the local agent; session → Dormant — M1 (done)
-        //   * provision/select the target executor + retire the source — M1 (done)
-        //   * emit the session-leadership-migration handoff event — M1 (done)
-        //   * materialize the VCS working tree (content-addressed import) — M2
-        //   * continue the session on the target executor — M2
-        //   * presence-skip placement optimization — M3
-        // This CLI surface stops here with the history safely flushed and the
-        // handoff target recorded in [`SwitchOsOutcome`]; the client-side call
-        // that hands `SwitchOsOutcome` to the server orchestrator (and the M2
-        // working-tree materialization + continuation) is the remaining seam.
-        warn!(
+        // ---- Step 2: request the switch ------------------------------------
+        // The server now holds the complete history, so the handoff request can
+        // carry the acknowledged high-water-mark and the server can refuse to
+        // confirm unless its own recorded history reaches it. Everything after
+        // this point (provision/select the target, retire the source, emit the
+        // leadership-migration event, materialize the VCS working tree
+        // content-addressed, continue the session on the target) is performed by
+        // `ah_rest_server::handlers::switch_os`, which composes
+        // `SwitchOsOrchestrator::handle_switch_os` (M1/M3) and
+        // `WorkingTreeMaterializer::materialize` (M2).
+        let fence = capture_fence();
+        if fence.is_none() {
+            warn!(
+                component = "ah-cli",
+                session_id = %ctx.session_id,
+                "switch-os: the working directory is not a VCS repository, so no fenced \
+                 working-tree state is carried; the server will hand leadership over without \
+                 materializing a working tree on the target"
+            );
+        }
+        let request = SwitchOsRequest {
+            target_os: self.os,
+            executor: self.executor.clone(),
+            source_executor: ctx.executor_id.clone(),
+            flushed_seq,
+            fenced_snapshot_id: None,
+            fence,
+        };
+        let response = handoff.request_handoff(ctx, &request).await.with_context(|| {
+            format!(
+                "switch-os: the server did not accept the handoff for session {}; \
+                 the session stays on the current executor",
+                ctx.session_id
+            )
+        })?;
+
+        info!(
             component = "ah-cli",
             session_id = %ctx.session_id,
-            "switch-os: history flushed; the server-side handoff orchestration is available (M1) \
-             but the M2 working-tree materialization + continuation is not yet wired. \
-             The session remains on the current executor until that lands."
+            target_executor = %response.target_executor,
+            continued = response.continued,
+            "switch-os: leadership handed to the target executor"
         );
 
         Ok(SwitchOsOutcome {
@@ -361,6 +510,7 @@ impl SwitchOsArgs {
             target_os: self.os,
             target_executor: self.executor.clone(),
             flushed_seq,
+            handoff: response,
         })
     }
 }
@@ -555,17 +705,69 @@ mod tests {
     use std::sync::Mutex;
 
     /// In-memory flush double that records the session it was asked to flush
-    /// and returns a scripted acked high-water-mark.
+    /// and returns a scripted acked high-water-mark, or fails.
     struct RecordingFlusher {
         acked: u64,
         seen: Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl RecordingFlusher {
+        fn acking(acked: u64) -> Self {
+            Self {
+                acked,
+                seen: Mutex::new(Vec::new()),
+                fail: false,
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                acked: 0,
+                seen: Mutex::new(Vec::new()),
+                fail: true,
+            }
+        }
     }
 
     #[async_trait]
     impl AhrFlusher for RecordingFlusher {
         async fn flush_and_block_until_acked(&self, session_id: &str) -> Result<u64> {
             self.seen.lock().unwrap().push(session_id.to_string());
+            if self.fail {
+                anyhow::bail!("the server never acknowledged the full recorded history");
+            }
             Ok(self.acked)
+        }
+    }
+
+    /// In-memory handoff double that records every request it is handed.
+    #[derive(Default)]
+    struct RecordingHandoff {
+        seen: Mutex<Vec<SwitchOsRequest>>,
+    }
+
+    #[async_trait]
+    impl SwitchOsHandoff for RecordingHandoff {
+        async fn request_handoff(
+            &self,
+            _ctx: &SessionContext,
+            request: &SwitchOsRequest,
+        ) -> Result<SwitchOsResponse> {
+            self.seen.lock().unwrap().push(request.clone());
+            Ok(SwitchOsResponse {
+                session_id: "sess-42".to_string(),
+                source_executor: request.source_executor.clone(),
+                target_os: request.target_os,
+                target_executor: "macos-exec-9".to_string(),
+                flushed_seq: request.flushed_seq,
+                target_lease_id: "lease-1".to_string(),
+                retired_source_lease_id: None,
+                preferred_host: None,
+                published_blobs: 0,
+                materialization: None,
+                continued: true,
+            })
         }
     }
 
@@ -672,27 +874,66 @@ mod tests {
         assert_eq!(outcome.correlation_id, req.correlation_id);
     }
 
-    #[tokio::test]
-    async fn switch_os_flushes_resolved_session_before_handoff_seam() {
-        let ctx = SessionContext {
+    fn switch_os_ctx() -> SessionContext {
+        SessionContext {
             session_id: "sess-42".to_string(),
             executor_id: Some("linux-exec-1".to_string()),
             remote_server: Some("http://server.example".to_string()),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn switch_os_requests_the_handoff_with_the_acked_high_water_mark() {
+        let ctx = switch_os_ctx();
         let args = SwitchOsArgs {
             os: OperatingSystem::Macos,
             executor: None,
         };
-        let flusher = RecordingFlusher {
-            acked: 17,
-            seen: Mutex::new(Vec::new()),
-        };
-        let outcome = args.run_with_flusher(&ctx, &flusher).await.unwrap();
+        let flusher = RecordingFlusher::acking(17);
+        let handoff = RecordingHandoff::default();
+        let outcome = args.run_with_flusher(&ctx, &flusher, &handoff).await.unwrap();
+
         // The synchronous flush ran against the resolved active session.
         assert_eq!(flusher.seen.lock().unwrap().as_slice(), &["sess-42"]);
         assert_eq!(outcome.session_id, "sess-42");
         assert_eq!(outcome.source_executor.as_deref(), Some("linux-exec-1"));
         assert_eq!(outcome.target_os, OperatingSystem::Macos);
         assert_eq!(outcome.flushed_seq, 17);
+
+        // The handoff request carries the ACKED high-water-mark, which is what
+        // lets the server refuse to confirm on a history it does not hold.
+        let seen = handoff.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one handoff request");
+        assert_eq!(seen[0].flushed_seq, 17);
+        assert_eq!(seen[0].target_os, OperatingSystem::Macos);
+        assert_eq!(seen[0].source_executor.as_deref(), Some("linux-exec-1"));
+        assert_eq!(outcome.handoff.target_executor, "macos-exec-9");
+        assert!(outcome.handoff.continued);
+    }
+
+    /// A failed flush must leave the session on its current executor: no handoff
+    /// request may be sent, because the server would otherwise confirm a
+    /// migration whose history it does not hold.
+    #[tokio::test]
+    async fn a_failed_flush_sends_no_handoff_request() {
+        let ctx = switch_os_ctx();
+        let args = SwitchOsArgs {
+            os: OperatingSystem::Windows,
+            executor: Some("win-builder-3".to_string()),
+        };
+        let flusher = RecordingFlusher::failing();
+        let handoff = RecordingHandoff::default();
+        let error = args
+            .run_with_flusher(&ctx, &flusher, &handoff)
+            .await
+            .expect_err("a failed flush must fail the command");
+        assert!(
+            format!("{error:#}").contains("stays on the current executor"),
+            "got: {error:#}"
+        );
+        assert!(
+            handoff.seen.lock().unwrap().is_empty(),
+            "no handoff may be requested when the flush did not complete"
+        );
     }
 }

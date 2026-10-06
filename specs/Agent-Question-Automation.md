@@ -479,30 +479,78 @@ agent and version range:
 
 A test (**M9**) asserts the registry stays **consistent with every captured
 `agent-requests/{agent}/{version}/tools.json`**, failing if a version's fixture contradicts the
-registry so a human updates the registry deliberately. This reuses the Agent-Request-Fixtures M2
+registry so a human updates the registry deliberately. Two assertions are needed, because
+the survey only runs one direction: it checks registry claims against archives that **exist**,
+so it can never see a version Agent Harbor installs that has **no** descriptor. A second test
+walks the real window in `nix/agent-versions.nix` and requires EVERY in-window version of EVERY
+agent — and every `<agent>-default` pin — to resolve to a descriptor, never
+`UnknownAgentVersion`. This reuses the Agent-Request-Fixtures M2
 helpers (`present_question_tools` / `extract_question_tool`, `TRACKED_QUESTION_TOOLS`) — see
 [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md), the fixture corpus + schema-drift check
 that is the **validation substrate** for this registry. A proposed validity gate (**M9**)
 `classify(agentQuestion, agent, version) -> Supported{mechanism} | Invalid{reason}` **replaces**
 the `DegradationNote` substitution/collapse logic in `translation.rs`.
 
+#### Version resolution is by CHANGE POINT, not by exact match
+
+A version range in the registry is a **change point**: the capability holds from the version
+where the tool schema appeared, until the next entry for the same agent. It is resolved exactly
+the way the fixture corpus is resolved — newest entry at or below the version — because the
+corpus is itself a change-point corpus: the projection in `request_recorder.rs` prunes any
+version whose canonical tool schema equals the previous kept one, "because it resolves to the
+previous change point at test time". Matching registry entries against the surviving fixture
+directory names EXACTLY is therefore wrong by construction: every version between two change
+points has no directory to match, resolves to `UnknownAgentVersion`, and has its scripted
+question silently dropped.
+
+Three cases stay outside the ranges:
+
+- **A different artifact is a different line.** An `-acp` adapter build carries its own version
+  numbering and its own capability (`v0.16.1-acp` has no `AskUserQuestion` while the CLI of that
+  era does), so version order across the CLI and ACP lines is meaningless. A change-point range
+  on one line never reaches the other, and `-acp` builds stay pinned to exact entries.
+- **Below the baseline there is no evidence.** A version older than an agent's earliest change
+  point resolves to nothing, the same way the corpus leaves a version before the first archived
+  baseline unresolved rather than inventing a schema for it.
+- **The driver entrypoint is not on the version axis at all.** Claude Code stamps the driver it
+  is running under into each request (`cc_entrypoint=cli` interactively, `cc_entrypoint=sdk-cli`
+  under the SDK/print path), and the two surfaces do not offer the same tools: the
+  `2.1.187`-`2.1.207` `sdk-cli` captures dropped `AskUserQuestion` together with
+  `EnterPlanMode`/`ExitPlanMode`, while the live `cli` surface at `2.1.272` declares all three.
+  Every archive the recorder has produced is `sdk-cli`, but the native-TUI question path drives
+  `cli`. No amount of version-axis resolution can recover that distinction, so the rule is:
+  a capture from a foreign entrypoint can CONFIRM that a tool exists, but can never establish
+  that it is ABSENT from the driven surface, and the registry is never silently re-grounded
+  across the two. The fixture survey enforces exactly that asymmetry, and the proxy reconciles
+  the resolved descriptor against each live request at playback — refusing the turn both when
+  the registry has no descriptor for a build that declares the tool AND when it promises a tool
+  the build does not declare. A wrong mapping is worse than a missing one, because a missing one
+  fails closed; neither is allowed to be silent.
+
+Ordering is deliberately more lenient than `semver`, because the pinned version strings are not
+all semver: amp publishes `0.0.<epoch>-g<sha>`, cursor publishes zero-padded calendar ids like
+`2026.09.28-64d2043`, and ACP builds carry a `v` prefix. The comparison takes the leading dotted
+numeric run (compared numerically, so `0.21.10` > `0.21.9`) with the build tag as a tie-break,
+and a test asserts it agrees with the authoritative chronological order in
+`nix/agent-versions.nix` for every tracked agent.
+
 ### Corrected per-agent capability table (grounded in the actual fixtures)
 
 Genuine question tools observed in the captured corpus. Capabilities are **version-aware**; the
 authored registry pins the exact ranges and the fixture-validation test keeps it honest.
 
-| Agent                    | Genuine question tool (fixture)                                                 | Kinds genuinely supported                                                             | Constraints                                              | Transport                     |
-| ------------------------ | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------- |
-| Codex                    | `request_user_input` (all `codex/*/tools.json`, incl. `-acp`)                   | `single_choice` (1–3); `free_form` via auto-"Other"                                   | **`plan_mode_only`**; `max_questions=3`; header ≤12      | tool result / TUI keystrokes  |
-| Claude Code              | `AskUserQuestion` (`claude-code/{2.1.77,2.1.137}`; **absent in `v0.16.1-acp`**) | `single_choice`, `multi_choice` (1–4); `free_form` via auto-"Other"; option `preview` | header; recommended-first convention                     | tool result / TUI             |
-| Gemini CLI               | `ask_user`                                                                      | `choice` (single/multi), `text`, `yesno`                                              | placeholder; header                                      | structured (confirmation bus) |
-| Cline                    | `ask_followup_question`                                                         | `single_choice` (1) + free-text fallback                                              | bare-string options (no id/description); no multi-select | tool result (option # / text) |
-| Grok                     | `ask_user_question` (`grok/0.2.73`)                                             | `single_choice`, `multi_choice`; `free_form` via auto-"Other"                         | header; recommended-first convention                     | tool result                   |
-| OpenCode                 | `question` (`opencode/{1.2.27,8.14.1}`; **removed in `1.14.35`**)               | `single_choice`, `multi_choice`; `free_form` via auto-"Other"                         | header; recommended-first convention                     | tool result                   |
-| Goose                    | elicitation / tool-confirmation                                                 | schema-form free/enum (choice); confirmation via tool-confirmation                    | descriptions not representable in `enum`                 | structured MCP/ACP            |
-| Continue                 | _none_                                                                          | — (structured `agentQuestion` → **invalid**)                                          | —                                                        | —                             |
-| Aider                    | _none_ (TUI `confirm_ask`/`prompt_ask` only)                                    | y/n + free-form via **TUI** (no structured options)                                   | **TUI only**; choice → **invalid**                       | TUI                           |
-| ACP `request_permission` | **NOT a question** — client-mediated approval gate                              | approval only (`permissions` category)                                                | auto-approvable/ignorable by config                      | JSON-RPC outcome              |
+| Agent                    | Genuine question tool (fixture)                                                          | Kinds genuinely supported                                                             | Constraints                                              | Transport                     |
+| ------------------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------- |
+| Codex                    | `request_user_input` (all `codex/*/tools.json`, incl. `-acp`)                            | `single_choice` (1–3); `free_form` via auto-"Other"                                   | **`plan_mode_only`**; `max_questions=3`; header ≤12      | tool result / TUI keystrokes  |
+| Claude Code              | `AskUserQuestion` (`claude-code/{2.1.140,2.1.141,2.1.142}`; **absent in `v0.16.1-acp`**) | `single_choice`, `multi_choice` (1–4); `free_form` via auto-"Other"; option `preview` | header; recommended-first convention                     | tool result / TUI             |
+| Gemini CLI               | `ask_user`                                                                               | `choice` (single/multi), `text`, `yesno`                                              | placeholder; header                                      | structured (confirmation bus) |
+| Cline                    | `ask_followup_question`                                                                  | `single_choice` (1) + free-text fallback                                              | bare-string options (no id/description); no multi-select | tool result (option # / text) |
+| Grok                     | `ask_user_question` (`grok/0.2.73`)                                                      | `single_choice`, `multi_choice`; `free_form` via auto-"Other"                         | header; recommended-first convention                     | tool result                   |
+| OpenCode                 | `question` (`opencode/{1.2.27,8.14.1}`; **removed in `1.14.35`**)                        | `single_choice`, `multi_choice`; `free_form` via auto-"Other"                         | header; recommended-first convention                     | tool result                   |
+| Goose                    | elicitation / tool-confirmation                                                          | schema-form free/enum (choice); confirmation via tool-confirmation                    | descriptions not representable in `enum`                 | structured MCP/ACP            |
+| Continue                 | _none_                                                                                   | — (structured `agentQuestion` → **invalid**)                                          | —                                                        | —                             |
+| Aider                    | _none_ (TUI `confirm_ask`/`prompt_ask` only)                                             | y/n + free-form via **TUI** (no structured options)                                   | **TUI only**; choice → **invalid**                       | TUI                           |
+| ACP `request_permission` | **NOT a question** — client-mediated approval gate                                       | approval only (`permissions` category)                                                | auto-approvable/ignorable by config                      | JSON-RPC outcome              |
 
 > **Honesty note — fixture ABSENCE needs interpretation.** A tool missing from a capture does
 > **not** by itself prove the agent lacks the capability: the session may simply not have been in

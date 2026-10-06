@@ -3,13 +3,13 @@
 
 //! Sandbox CLI command implementation.
 //!
-//! This module implements the `ah agent sandbox` command, which runs processes
-//! inside a sandboxed environment on Linux and macOS. Configuration is loaded
+//! This module implements the `ah sandbox` command, which runs processes
+//! inside a sandboxed environment on Linux, macOS, and Windows. Configuration is loaded
 //! from the layered configuration system with the following precedence:
 //!
 //! CLI flags > Environment variables > CLI config file > Repo config > User config > System config
 //!
-//! See `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specification.
+//! See `specs/CLI/sandbox.md` and `specs/Sandboxing/Local-Sandboxing-on-Linux.md` for the full specifications.
 
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
@@ -200,6 +200,39 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
     move_only_self_to_supervisor(&current)
 }
 
+/// The first systemd release whose `systemd-run` expands `$VAR`/`${VAR}` in
+/// the command it runs, and so the first that accepts
+/// `--expand-environment=`. Before v254, `systemd-run` passes argv through
+/// unchanged and rejects that option.
+#[cfg(target_os = "linux")]
+const SYSTEMD_RUN_EXPANDS_ENVIRONMENT_SINCE: u32 = 254;
+
+/// Parse the major version from `systemd-run --version`'s first line
+/// (`systemd 255 (255.4-1ubuntu8)`).
+#[cfg(target_os = "linux")]
+fn parse_systemd_major_version(version_output: &str) -> Option<u32> {
+    let first = version_output.lines().next()?;
+    let mut words = first.split_whitespace();
+    if words.next()? != "systemd" {
+        return None;
+    }
+    words.next()?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Whether `systemd-run` must be told not to expand `$` in the relaunched
+/// argv. An unreadable version is treated as a modern systemd: the option is
+/// then passed, and a systemd too old to know it refuses loudly instead of
+/// silently rewriting the sandboxed command.
+#[cfg(target_os = "linux")]
+fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
+    std::process::Command::new(systemd_run)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|out| parse_systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
+        .is_none_or(|major| major >= SYSTEMD_RUN_EXPANDS_ENVIRONMENT_SINCE)
+}
+
 #[cfg(target_os = "linux")]
 fn relaunch_in_delegated_scope() -> Result<PathBuf> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -235,14 +268,26 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut child = std::process::Command::new(&systemd_run)
-        .args(["--user", "--scope", "--quiet", "--collect"])
+    // systemd-run >= 254 performs `$VAR`/`${VAR}` environment expansion on
+    // the command it runs (substituting empty for unset or invalid names,
+    // which corrupts bash `${#var}` length operators and any other literal
+    // `$` in argv). Turn that off so the inner ah receives its argv
+    // byte-identical. Older systemd-run does not expand and does not know
+    // the option, so it gets the argv as-is. Escaping `$` as `$$` instead is
+    // wrong on those older releases: the doubled `$$` reaches the sandboxed
+    // shell verbatim, where it is the shell's PID.
+    let mut command = std::process::Command::new(&systemd_run);
+    command.args(["--user", "--scope", "--quiet", "--collect"]);
+    if systemd_run_needs_expand_environment_off(&systemd_run) {
+        command.arg("--expand-environment=no");
+    }
+    let mut child = command
         .arg(format!("--unit={unit_name}"))
         .arg("--property=Delegate=yes")
         .arg("--property=KillMode=control-group")
         .arg("--")
         .arg(&current_exe)
-        .args(original_args)
+        .args(&original_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
         .spawn()
         .with_context(|| {
@@ -797,6 +842,36 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub branch_id: Option<String>,
 
+    /// Run through the local daemon's sandbox-job API (AH2) instead of in this
+    /// process. The daemon is started on demand; output is streamed back and
+    /// this command exits with the job's exit code. Equivalent to
+    /// `AH_SANDBOX_VIA_DAEMON=1`. See `specs/REST-Service/Direct-Sandbox-Launch.md`.
+    #[arg(long = "via-daemon")]
+    #[serde(skip)]
+    pub via_daemon: bool,
+
+    /// Launch through the daemon (implies `--via-daemon`), print the created
+    /// sandbox job as JSON and return immediately.
+    #[arg(long = "detach")]
+    #[serde(skip)]
+    pub detach: bool,
+
+    /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
+    /// when omitted); the job is destroyed when it elapses.
+    #[arg(long = "ttl", value_name = "SECONDS")]
+    #[serde(skip)]
+    pub ttl: Option<u64>,
+
+    /// Job name for `--via-daemon`/`--detach` (unique among live jobs).
+    #[arg(long = "job-name", value_name = "NAME")]
+    #[serde(skip)]
+    pub job_name: Option<String>,
+
+    /// Job label `KEY=VALUE` for `--via-daemon`/`--detach` (repeatable).
+    #[arg(long = "label", value_name = "KEY=VALUE")]
+    #[serde(skip)]
+    pub labels: Vec<String>,
+
     /// Command and arguments to run in the sandbox
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     #[serde(skip)]
@@ -1147,11 +1222,12 @@ impl SandboxRunArgs {
         // ("Git worktree path 'branch-…' does not exist"). Running in-place in
         // the branch view keeps the agent's writes in the branch (host-isolated)
         // and, critically, does NOT create or tear down a branch we don't own.
-        if let Some(branch_exec_path) = std::env::var("AH_BRANCH_EXEC_PATH")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+        // `AH_BRANCH_PATH` is the spec spelling and the one to prefer: inside a
+        // path-preserving branch view it names where the working copy is
+        // *visible* (the original repository path), which is where the agent must
+        // run, while `AH_BRANCH_EXEC_PATH` names where the provider created it.
+        if let Some(branch_exec_path) =
+            crate::branch_context::branch_path_from_env().filter(|p| p.is_dir())
         {
             tracing::info!(
                 branch_exec_path = %branch_exec_path.display(),
@@ -1192,6 +1268,9 @@ impl SandboxRunArgs {
         #[allow(unused_variables)]
         let overlay: Vec<PathBuf> =
             effective_config.overlay_paths.iter().map(PathBuf::from).collect();
+        #[allow(unused_variables)]
+        let blacklist: Vec<PathBuf> =
+            effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
         #[allow(unused_variables)]
         let tmpfs_size = effective_config.effective_tmpfs_size().to_string();
         #[allow(unused_variables)]
@@ -1568,6 +1647,8 @@ impl SandboxRunArgs {
                 working_dir: Some(sandbox_working_dir.as_path()),
                 tmpfs_size: Some(&tmpfs_size),
                 cgroup: cgroup_config,
+                static_mode: effective_config.effective_mode() == SandboxMode::Static,
+                blacklist: &blacklist,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -3188,7 +3269,8 @@ async fn prepare_durable_zfs_workspace(
     if existing_branch.is_some() {
         anyhow::bail!(
             "an existing ZFS branch must be entered through `ah branch create --exec` or \
-             `AH_BRANCH_EXEC_PATH`; refusing an untracked nested clone"
+             `ah branch exec`/`ah branch enter` (which export `AH_BRANCH_PATH`); \
+             refusing an untracked nested clone"
         );
     }
     let branch_id = crate::agent::branch::new_branch_owner_id();
@@ -4062,6 +4144,13 @@ pub struct SandboxArgs<'a> {
     /// Writable cgroup-v2 root delegated exclusively to this invocation and
     /// the exact effective resource limits to enforce below it.
     pub cgroup: CgroupConfig,
+    /// Static (default-deny) filesystem mode: seal the whole tree read-only
+    /// and re-open only the workspace, `mount_rw`, the private `/tmp` and
+    /// `/dev/shm`, and ephemeral overlays. See
+    /// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1.
+    pub static_mode: bool,
+    /// Paths hidden inside the sandbox in static mode (`--blacklist`).
+    pub blacklist: &'a [PathBuf],
 }
 
 // New API with single config struct to reduce argument count
@@ -4162,7 +4251,14 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         }
     }
 
-    let mut fs_config = sandbox_core::FilesystemConfig::default();
+    let mut fs_config = sandbox_core::FilesystemConfig {
+        static_mode: args.static_mode,
+        // The library default blacklist (`/home`, `/etc/passwd`, ...) is a
+        // placeholder that would hide the workspace and the identity files;
+        // the CLI hides exactly what the user configured.
+        blacklist_paths: args.blacklist.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+        ..sandbox_core::FilesystemConfig::default()
+    };
 
     if let Some(dir) = args.working_dir {
         let dir_str = dir.to_string_lossy().to_string();
@@ -4179,6 +4275,25 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     for path in args.overlay {
         fs_config.overlay_paths.push(path.to_string_lossy().to_string());
+    }
+
+    // Static mode seals $HOME read-only. Keep toolchains working by giving
+    // their well-known cache directories an ephemeral copy-on-write overlay:
+    // host contents stay readable, writes are discarded at exit and never
+    // reach the host or another sandbox (spec §5.4.1 "Default tool-cache
+    // overlays"). Only directories that exist are overlaid.
+    if args.static_mode {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())
+        {
+            for dir in
+                sandbox_core::policy::default_tool_cache_dirs(&home, |k| std::env::var(k).ok())
+            {
+                let dir_str = dir.to_string_lossy().to_string();
+                if dir.is_dir() && !fs_config.overlay_paths.contains(&dir_str) {
+                    fs_config.overlay_paths.push(dir_str);
+                }
+            }
+        }
     }
 
     sandbox = sandbox.with_filesystem(fs_config);
@@ -4247,6 +4362,10 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         working_dir,
         tmpfs_size: None,
         cgroup,
+        // `ah agent start` runs interactive agents that keep state under
+        // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
+        static_mode: false,
+        blacklist: &[],
     })
 }
 
@@ -5016,6 +5135,84 @@ fn build_macos_launch_request(
     })
 }
 
+/// Recorder configuration for the macOS sandbox daemon's external-PTY relay.
+///
+/// External-PTY mode (the LR3 dev-vm path where the *daemon* owns the agent
+/// process): the SC17 MITM-proxy + trace-shim env injection is intentionally
+/// NOT applied here because the recorder doesn't own the agent's environment
+/// in this mode — it relays bytes through an externally-managed PTY. Those
+/// injection points sit in the spawning path
+/// (`InVmLocalServices::execute_agent`).
+///
+/// Deliberately gated `any(test, target_os = "macos")` rather than
+/// `target_os = "macos"`, following `default_macos_chroot_staging_dir` above.
+/// Apart from the struct's own `Default` impl in `ah-recorder`, this is the
+/// only `PassthroughRecorderConfig` literal in the workspace that names every
+/// field instead of ending in `..Default::default()`, so while it
+/// lived inside the macOS-only caller, adding a field to the struct compiled
+/// fine on Linux and Windows and broke the `aarch64-darwin` build alone —
+/// which is exactly how `require_confirmed_retirement` got in. Keeping the
+/// literal on the `test` cfg means `cargo clippy --all-targets` on any host
+/// now reports the missing field, and
+/// `external_pty_relay_config_is_a_relay_not_an_owner` pins every one of the
+/// field values, so a value drift fails on every host too.
+#[cfg(any(test, target_os = "macos"))]
+fn external_pty_relay_recorder_config(
+    session_socket_path: &Path,
+    cols: u16,
+    rows: u16,
+    output_buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+) -> ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+    ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
+        command: String::new(), // Not used for external PTY mode
+        args: Vec::new(),
+        env_vars: Vec::new(),
+        // External-PTY mode does not spawn a child, so there is no cwd to
+        // set; the externally-managed PTY owns the agent process.
+        cwd: None,
+        session_socket_path: Some(session_socket_path.to_path_buf()),
+        pty_cols: cols,
+        pty_rows: rows,
+        out_file: None, // Don't record to .ahr file
+        brotli_q: 4,
+        session_socket_max_frames: 1024,
+        session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
+        follower_send_timeout_ms: 500,
+        session_socket_grace_period_ms: 5000, // 5 seconds
+        output_buffer: Some(output_buffer.clone()),
+        output_buffer_max_bytes: None,
+        mitm_proxy_listen: None,
+        mitm_proxy_env: None,
+        trace_shim_path: None,
+        // External-PTY mode never spawns the agent — it relays bytes
+        // through a PTY whose child was created elsewhere — so there is
+        // no identity to impersonate and the caller's own token stands.
+        spawn_identity: ah_core::session_identity::SpawnIdentity::InheritCallerToken,
+        // External-PTY mode does no executor-side file-link resolution
+        // (like the MITM/trace-shim injection above, it doesn't own the
+        // agent's environment here), so no link-resolver root.
+        link_resolver_root: None,
+        // Best-effort finalization, the value every other production
+        // construction site takes via `Default`; the one exception is ACP
+        // `terminal/create` in `ah-agents`, which spawns and owns its command
+        // and sets it to `true` so `terminal/release` can prove that command
+        // was retired. `require_confirmed_retirement`
+        // means "require owned process-tree and capture-task retirement";
+        // this recorder owns no process tree — the snapshots daemon spawned
+        // the agent and holds the slave FD — and
+        // `PassthroughRecorder::run_external_pty` never calls
+        // `retire_capture()`, returning `RecordingRetirement::NotRequested`
+        // unconditionally. Setting it would only switch `run()` onto the
+        // owned-retirement teardown — the session-socket grace period set
+        // above is skipped once a shutdown has been requested (`self.running`
+        // cleared) and cut short by a shutdown notification, though an
+        // ordinary exit still waits it out, and the socket is drained with
+        // `shutdown_and_wait()` — machinery that exists to confirm a
+        // retirement this relay can never report.
+        require_confirmed_retirement: false,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer) -> Result<()> {
     use std::io::Read;
@@ -5085,7 +5282,7 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         std::thread::JoinHandle<()>,
         std::thread::JoinHandle<()>,
     )> = if let Some(ref pty_pair) = pty_pair_opt {
-        use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+        use ah_recorder::passthrough_recorder::PassthroughRecorder;
         use ah_recorder::pty_utils::PtyMasterHandle;
         use std::os::unix::io::{AsRawFd, FromRawFd};
         use std::sync::Arc;
@@ -5120,49 +5317,12 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
         // Create output buffer for capturing output
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
 
-        // Configure PassthroughRecorder with session socket.
-        //
-        // External-PTY mode (the LR3 dev-vm path that owns the agent
-        // process itself); the SC17 MITM-proxy + trace-shim env
-        // injection is intentionally NOT applied here because the
-        // recorder doesn't own the agent's environment in this mode —
-        // it relays bytes through an externally-managed PTY. Those
-        // injection points sit in the spawning path
-        // (`InVmLocalServices::execute_agent`).
-        let config = PassthroughRecorderConfig {
-            command: String::new(), // Not used for external PTY mode
-            args: Vec::new(),
-            // External-PTY mode does not own the agent's process tree, so it
-            // cannot produce the retirement proof this flag demands; the
-            // best-effort finalization is the only honest option here.
-            require_confirmed_retirement: false,
-            env_vars: Vec::new(),
-            // External-PTY mode does not spawn a child, so there is no cwd to
-            // set; the externally-managed PTY owns the agent process.
-            cwd: None,
-            session_socket_path: Some(session_socket_path.clone()),
-            pty_cols: cols,
-            pty_rows: rows,
-            out_file: None, // Don't record to .ahr file
-            brotli_q: 4,
-            session_socket_max_frames: 1024,
-            session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
-            follower_send_timeout_ms: 500,
-            session_socket_grace_period_ms: 5000, // 5 seconds
-            output_buffer: Some(output_buffer.clone()),
-            output_buffer_max_bytes: None,
-            mitm_proxy_listen: None,
-            mitm_proxy_env: None,
-            trace_shim_path: None,
-            // External-PTY mode never spawns the agent — it relays bytes
-            // through a PTY whose child was created elsewhere — so there is
-            // no identity to impersonate and the caller's own token stands.
-            spawn_identity: ah_core::session_identity::SpawnIdentity::InheritCallerToken,
-            // External-PTY mode does no executor-side file-link resolution
-            // (like the MITM/trace-shim injection above, it doesn't own the
-            // agent's environment here), so no link-resolver root.
-            link_resolver_root: None,
-        };
+        // Configure PassthroughRecorder with session socket. Built by the
+        // helper above, which every host's test build also compiles, so that
+        // a new `PassthroughRecorderConfig` field is a compile error on every
+        // host rather than only on `aarch64-darwin`.
+        let config =
+            external_pty_relay_recorder_config(&session_socket_path, cols, rows, &output_buffer);
 
         // Spawn recorder in a separate thread with its own Tokio runtime
         let recorder_handle = std::thread::spawn(move || {
@@ -5895,15 +6055,40 @@ pub(crate) fn sandbox_shim_injection_blocker(program: &str) -> Option<String> {
 
 /// RAII wrapper for a Windows interpose mode `agentharborfs-daemon` instance.
 ///
-/// Owns the spawned child process and its scratch backstore directory.  On
-/// drop the daemon is killed (the named-pipe instance dies with it) and the
-/// scratch directory is removed.  Holding this on the stack across the
-/// sandbox-child wait ensures the daemon outlives every hooked syscall the
-/// child issues, and ensures we never leak a daemon process when the sandbox
-/// returns an error mid-way.
+/// Owns the spawned child process and its session backstore.  On drop the
+/// daemon is killed and waited for (the named-pipe instance dies with it),
+/// and only then is the backstore torn down.  Holding this on the stack
+/// across the sandbox-child wait ensures the daemon outlives every hooked
+/// syscall the child issues, and ensures we never leak a daemon process
+/// when the sandbox returns an error mid-way.
+///
+/// ## Backstore lifecycle
+///
+/// The backstore is a leased
+/// [`agentharborfs_core::session_backstore::SessionBackstore`], not a
+/// `tempfile::TempDir`.  The `TempDir` leaked on every path that matters
+/// in practice: its `Drop` never runs when `ah` is killed (a nextest
+/// timeout, a harness `TerminateProcess`, `Ctrl+C` — Windows has no
+/// SIGTERM-style cleanup), and when it does run it swallows the
+/// `remove_dir_all` failure caused by a process of the just-closed sandbox
+/// job that still holds a file open without `FILE_SHARE_DELETE`.  Nine
+/// ~1.9 GB session backstores accumulated that way.  Now:
+///
+/// - `ah` holds the lease; the daemon attaches to it too
+///   (`--backstore-lease`), so a sweep never deletes a backstore that
+///   either of them still uses;
+/// - the daemon runs in a kill-on-close Job Object owned by this process,
+///   so killing `ah` takes the daemon with it instead of orphaning it
+///   (an orphaned daemon would hold the lease — correctly — forever);
+/// - teardown retries through straggler handles, and whatever it cannot
+///   remove stays leased-but-unlocked for the next session's startup
+///   sweep ([`allocate_interpose_session_backstore`]).
 #[cfg(target_os = "windows")]
 struct WindowsInterposeDaemon {
     child: std::process::Child,
+    /// Kill-on-close job holding the daemon; dropped after the explicit
+    /// kill below, and closed by the kernel if this process dies first.
+    _daemon_job: Option<ah_sandbox_windows::job_object::JobObjectContainer>,
     stderr_drain: Option<std::thread::JoinHandle<()>>,
     /// The named-pipe path the daemon listens on (in `\\.\pipe\agentharborfs-...`
     /// form).  Kept for diagnostics and for the env var we hand to the child.
@@ -5913,10 +6098,9 @@ struct WindowsInterposeDaemon {
     /// current directory: Windows receives this physical path, while the shim
     /// keeps resolving relative paths against the logical workspace path.
     backstore_root: std::path::PathBuf,
-    /// Scratch dir holding the HostFs backstore root.  Kept alive so the
-    /// backstore stays on disk for the duration of the session and is wiped
-    /// when the session ends.
-    _backstore_dir: tempfile::TempDir,
+    /// The leased session backstore.  `Option` only so `Drop` can close it
+    /// explicitly *after* the daemon is gone.
+    backstore: Option<agentharborfs_core::session_backstore::SessionBackstore>,
 }
 
 #[cfg(target_os = "windows")]
@@ -5931,6 +6115,41 @@ impl Drop for WindowsInterposeDaemon {
         if let Some(handle) = self.stderr_drain.take() {
             let _ = handle.join();
         }
+        // Only now — with the daemon (and, before it, the sandbox job) gone —
+        // may the backstore go.  `close` still refuses if some process
+        // remains attached to the lease.
+        if let Some(backstore) = self.backstore.take() {
+            close_interpose_session_backstore(backstore, &self.backstore_root);
+        }
+    }
+}
+
+/// Tear down an interpose session backstore and report what happened.
+#[cfg(target_os = "windows")]
+fn close_interpose_session_backstore(
+    backstore: agentharborfs_core::session_backstore::SessionBackstore,
+    root: &std::path::Path,
+) {
+    use agentharborfs_core::session_backstore::TeardownOutcome;
+    match backstore.close() {
+        TeardownOutcome::Removed | TeardownOutcome::AlreadyClosed => tracing::debug!(
+            target: "ah::sandbox::agentharborfs",
+            backstore = %root.display(),
+            "Removed interpose session backstore"
+        ),
+        TeardownOutcome::StillInUse => tracing::warn!(
+            target: "ah::sandbox::agentharborfs",
+            backstore = %root.display(),
+            "Interpose session backstore is still attached by another process; \
+             the next session's startup sweep will reclaim it"
+        ),
+        TeardownOutcome::Retained(err) => tracing::warn!(
+            target: "ah::sandbox::agentharborfs",
+            backstore = %root.display(),
+            error = %err,
+            "Could not remove the interpose session backstore; it stays leased \
+             so the next session's startup sweep reclaims it"
+        ),
     }
 }
 
@@ -6008,9 +6227,11 @@ fn spawn_windows_interpose_daemon(
     let pid = std::process::id();
     let pipe_name = format!(r"\\.\pipe\agentharborfs-interpose-{}-{}", token, pid);
 
-    // Backstore root for HostFs mode.  TempDir is dropped with the
-    // WindowsInterposeDaemon struct, so it survives until the sandbox child
-    // exits and is cleaned up afterwards.
+    // Backstore root for HostFs mode: a leased session backstore owned by
+    // the returned WindowsInterposeDaemon, so it survives until the sandbox
+    // child exits and is torn down afterwards — or, if this process is
+    // killed first, reclaimed by the next session's startup sweep (see
+    // `WindowsInterposeDaemon` for the lifecycle).
     //
     // **Placement matters, and used not to be considered.** This was a bare
     // `tempdir()`, i.e. `%TEMP%` — the user-profile volume. Every clone
@@ -6026,36 +6247,12 @@ fn spawn_windows_interpose_daemon(
     //
     // `backstore_placement_for_workspace` picks the workspace's own volume
     // when that volume supports block cloning, and reports which it chose;
-    // the session's own backstore is then a tempdir *inside* that base, so
-    // teardown/GC semantics are unchanged (`TempDir` still owns it) while
-    // the volume is now the one that can clone.
+    // the session's own backstore is then a leased directory *inside* that
+    // base, on the volume that can clone.
     let placement = agentharborfs_core::config::backstore_placement_for_workspace(workspace_path);
-    let session_base = placement.base.join("interpose-sessions");
-    let backstore_dir = match std::fs::create_dir_all(&session_base).and_then(|()| {
-        tempfile::Builder::new()
-            .prefix("agentharborfs-interpose-backstore-")
-            .tempdir_in(&session_base)
-    }) {
-        Ok(dir) => dir,
-        Err(e) => {
-            // Never fail the session over backstore *placement*: fall back
-            // to the historical `%TEMP%` location and say loudly that
-            // copy-up will byte-copy. A silent fallback here is precisely
-            // how the original defect stayed invisible.
-            tracing::warn!(
-                target: "ah::sandbox::agentharborfs",
-                session_base = %session_base.display(),
-                error = %e,
-                "Could not create the interpose backstore under the selected \
-                 base; falling back to %TEMP% (copy-up will byte-copy, not clone)"
-            );
-            tempfile::Builder::new()
-                .prefix("agentharborfs-interpose-backstore-")
-                .tempdir()
-                .context("create AgentHarborFS interpose backstore tempdir")?
-        }
-    };
-    let backstore_root = backstore_dir.path();
+    let backstore = allocate_interpose_session_backstore(&placement.base)?;
+    let backstore_root_buf = backstore.root().to_path_buf();
+    let backstore_root = backstore_root_buf.as_path();
     tracing::info!(
         target: "ah::sandbox::agentharborfs",
         backstore = %backstore_root.display(),
@@ -6080,7 +6277,12 @@ fn spawn_windows_interpose_daemon(
         .arg("--backstore-mode")
         .arg("HostFs")
         .arg("--backstore-root")
-        .arg(backstore_root);
+        .arg(backstore_root)
+        // The daemon attaches to the session's lease so a sweep in any other
+        // process can never reclaim the backstore while the daemon runs,
+        // even if this `ah` has died (see `WindowsInterposeDaemon`).
+        .arg("--backstore-lease")
+        .arg(backstore.lease_path());
     // Forward the sandbox launcher's `--overlay` set so the daemon's
     // `classify_path` returns `OverlayBackedCache` for reads/writes to
     // those paths — the shim's `is_overlay_cache` predicate reroutes
@@ -6104,6 +6306,7 @@ fn spawn_windows_interpose_daemon(
             daemon_path.display()
         )
     })?;
+    let daemon_job = contain_interpose_daemon(&child, &pipe_name);
     let daemon_stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut stderr_drain = child
         .stderr
@@ -6163,11 +6366,115 @@ fn spawn_windows_interpose_daemon(
 
     Ok(WindowsInterposeDaemon {
         child,
+        _daemon_job: daemon_job,
         stderr_drain,
         pipe_name,
         backstore_root: backstore_root.to_path_buf(),
-        _backstore_dir: backstore_dir,
+        backstore: Some(backstore),
     })
+}
+
+/// Reclaim stale session backstores under `base`, then allocate this
+/// session's leased backstore in `<base>/interpose-sessions`.
+///
+/// The sweep is what makes a killed session's backstore reclaimable at all:
+/// nothing runs in a process that was `TerminateProcess`-ed, so its
+/// successor has to clean up after it.  It only ever removes backstores
+/// whose lease no live process holds (see
+/// `agentharborfs_core::session_backstore`), so running it on every
+/// session start is safe next to any number of concurrent sessions.
+#[cfg(target_os = "windows")]
+fn allocate_interpose_session_backstore(
+    base: &std::path::Path,
+) -> anyhow::Result<agentharborfs_core::session_backstore::SessionBackstore> {
+    use agentharborfs_core::session_backstore::{
+        INTERPOSE_SESSION_PREFIX, INTERPOSE_SESSIONS_DIR, SessionBackstore, sweep_backstore_base,
+        sweep_stale_sessions,
+    };
+
+    let report = sweep_backstore_base(base);
+    if !report.reclaimed.is_empty() || !report.failed.is_empty() {
+        tracing::info!(
+            target: "ah::sandbox::agentharborfs",
+            base = %base.display(),
+            reclaimed = report.reclaimed.len(),
+            live = report.live.len(),
+            failed = report.failed.len(),
+            "Swept stale AgentHarborFS session backstores"
+        );
+    }
+
+    let session_base = base.join(INTERPOSE_SESSIONS_DIR);
+    match SessionBackstore::create_in(&session_base, INTERPOSE_SESSION_PREFIX) {
+        Ok(backstore) => Ok(backstore),
+        Err(e) => {
+            // Never fail the session over backstore *placement*: fall back
+            // to the historical `%TEMP%` location and say loudly that
+            // copy-up will byte-copy. A silent fallback here is precisely
+            // how the original defect stayed invisible.  The fallback is
+            // leased and swept exactly like the primary location.
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                session_base = %session_base.display(),
+                error = %e,
+                "Could not create the interpose backstore under the selected \
+                 base; falling back to %TEMP% (copy-up will byte-copy, not clone)"
+            );
+            let fallback = std::env::temp_dir().join("agent-harbor").join(INTERPOSE_SESSIONS_DIR);
+            let _ = sweep_stale_sessions(&fallback);
+            SessionBackstore::create_in(&fallback, INTERPOSE_SESSION_PREFIX)
+                .context("create AgentHarborFS interpose session backstore")
+        }
+    }
+}
+
+/// Put the interpose daemon in a kill-on-close Job Object owned by this
+/// process, so the daemon dies with `ah` however `ah` dies.
+///
+/// Without it, killing `ah` orphaned the daemon: it serves its pipe forever,
+/// keeps its (now useless) backstore attached, and — correctly — blocks the
+/// sweep from ever reclaiming it.  Failure to contain is logged, not fatal:
+/// the daemon's own lease attachment still keeps every sweep away from a
+/// backstore it uses, so correctness never depends on the job.
+#[cfg(target_os = "windows")]
+fn contain_interpose_daemon(
+    child: &std::process::Child,
+    pipe_name: &str,
+) -> Option<ah_sandbox_windows::job_object::JobObjectContainer> {
+    use ah_sandbox_windows::job_object::{JobObjectConfig, JobObjectContainer};
+    use std::os::windows::io::AsRawHandle as _;
+
+    let job = match JobObjectContainer::create(
+        &format!("ah-interpose-daemon-{}", child.id()),
+        &JobObjectConfig::default(),
+    ) {
+        Ok(job) => job,
+        Err(e) => {
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                pipe = %pipe_name,
+                error = %e,
+                "Could not create a Job Object for agentharborfs-daemon; it will \
+                 outlive this process if this process is killed"
+            );
+            return None;
+        }
+    };
+    // SAFETY: `child` owns a valid process handle for the duration of this
+    // call; the job records the process, it does not take the handle.
+    match unsafe { job.assign_process(child.as_raw_handle() as _) } {
+        Ok(()) => Some(job),
+        Err(e) => {
+            tracing::warn!(
+                target: "ah::sandbox::agentharborfs",
+                pipe = %pipe_name,
+                error = %e,
+                "Could not assign agentharborfs-daemon to its Job Object; it will \
+                 outlive this process if this process is killed"
+            );
+            None
+        }
+    }
 }
 
 /// Block for up to `timeout` waiting for a named-pipe server instance to
@@ -6888,7 +7195,37 @@ mod tests {
             agentharborfs_socket: None,
             no_escape: false,
             branch_id: None,
+            via_daemon: false,
+            detach: false,
+            ttl: None,
+            job_name: None,
+            labels: Vec::new(),
             command: vec!["true".to_string()],
+        }
+    }
+
+    /// The delegated-scope relaunch passes ah's own argv through
+    /// `systemd-run`, which expands `$` from v254 on. The version gate
+    /// decides whether `--expand-environment=no` is passed, so it must read
+    /// the release correctly from real `--version` output.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_major_version_parses_real_version_banners() {
+        for (banner, expected) in [
+            ("systemd 258 (258.7)\n+PAM +AUDIT", Some(258)),
+            ("systemd 255 (255.4-1ubuntu8.6)\n+PAM", Some(255)),
+            ("systemd 254 (254)", Some(254)),
+            ("systemd 249 (249.11-0ubuntu3.12)\n+PAM", Some(249)),
+            ("systemd 253~rc1 (253~rc1)", Some(253)),
+            ("", None),
+            ("not-systemd 300", None),
+            ("systemd", None),
+        ] {
+            assert_eq!(
+                parse_systemd_major_version(banner),
+                expected,
+                "banner {banner:?}"
+            );
         }
     }
 
@@ -6898,6 +7235,128 @@ mod tests {
             default_macos_chroot_staging_dir(),
             PathBuf::from("/tmp").join("ah-sandbox-chroot"),
             "the CLI and root LaunchDaemon must agree even when the user's TMPDIR differs"
+        );
+    }
+
+    /// The macOS daemon relay recorder must stay a *relay*, and must stay
+    /// buildable on every host.
+    ///
+    /// This test exists because `launch_via_daemon`'s recorder config was a
+    /// fully-enumerated struct literal sealed behind `#[cfg(target_os =
+    /// "macos")]`. When `require_confirmed_retirement` was added to
+    /// `PassthroughRecorderConfig`, Linux and Windows CI stayed green and only
+    /// `Build package | aarch64-darwin` failed with E0063 — a whole platform's
+    /// build broken by a field nobody on the other two platforms could see.
+    /// Running this on every target is the point: a future field addition now
+    /// fails to compile here first.
+    ///
+    /// The assertions pin the semantics that make this config a relay rather
+    /// than an owner, since "compiles" is not the same as "correct", and then
+    /// the remaining transport-tuning values, so every field is pinned.
+    #[test]
+    fn external_pty_relay_config_is_a_relay_not_an_owner() {
+        let socket = PathBuf::from("/tmp/ah-sandbox-session-relay.sock");
+        let output_buffer = Arc::new(Mutex::new(Vec::new()));
+        let config = external_pty_relay_recorder_config(&socket, 120, 40, &output_buffer);
+
+        // The daemon spawned the agent and holds the slave FD; this recorder
+        // owns no process tree, so it must not claim to require confirmed
+        // owned-tree retirement. `run_external_pty` never calls
+        // `retire_capture()` — asking for confirmation it structurally cannot
+        // produce would only make the follower grace period below skippable
+        // on a requested shutdown.
+        assert!(
+            !config.require_confirmed_retirement,
+            "external-PTY relay owns no process tree; confirmed retirement is unobtainable here"
+        );
+
+        // A non-zero grace period is what lets a follower attach after the
+        // agent exits. It is only honoured unconditionally — even when a
+        // shutdown has been requested — while `require_confirmed_retirement`
+        // is false, so these two travel together.
+        assert_eq!(
+            config.session_socket_grace_period_ms, 5000,
+            "late-joining followers need the grace window this path is built around"
+        );
+
+        // Relay, not spawner: no command, no env, no cwd, no impersonation.
+        assert!(
+            config.command.is_empty(),
+            "the relay must not spawn a command"
+        );
+        assert!(config.args.is_empty(), "the relay must not spawn a command");
+        assert!(
+            config.env_vars.is_empty(),
+            "the relay does not own the agent's environment"
+        );
+        assert!(
+            config.cwd.is_none(),
+            "the externally-managed PTY owns the agent's cwd"
+        );
+        assert_eq!(
+            config.spawn_identity,
+            ah_core::session_identity::SpawnIdentity::InheritCallerToken,
+            "nothing is spawned here, so there is no identity to impersonate"
+        );
+
+        // SC17 injection belongs to the spawning path, not this one.
+        assert!(
+            config.mitm_proxy_listen.is_none(),
+            "MITM injection belongs to the spawn path"
+        );
+        assert!(
+            config.mitm_proxy_env.is_none(),
+            "MITM injection belongs to the spawn path"
+        );
+        assert!(
+            config.trace_shim_path.is_none(),
+            "shim injection belongs to the spawn path"
+        );
+        assert!(
+            config.link_resolver_root.is_none(),
+            "link resolution belongs to the spawn path"
+        );
+
+        // Session-socket transport only; no `.ahr` file is produced here.
+        assert!(
+            config.out_file.is_none(),
+            "this path records to the session socket, not a file"
+        );
+        assert_eq!(
+            config.session_socket_path.as_deref(),
+            Some(socket.as_path())
+        );
+        assert_eq!((config.pty_cols, config.pty_rows), (120, 40));
+        assert!(
+            config
+                .output_buffer
+                .as_ref()
+                .is_some_and(|buffer| Arc::ptr_eq(buffer, &output_buffer)),
+            "the caller's capture buffer must be wired up"
+        );
+
+        // Transport tuning. These carry no relay-vs-owner meaning, but the
+        // helper exists to keep the macOS values identical to the literal it
+        // replaced, and only `aarch64-darwin` runs this config for real — so
+        // pin each one here, where every host's test run will notice a drift.
+        // With the assertions above, all 21 fields are now pinned.
+        assert_eq!(config.brotli_q, 4, "relay brotli quality drifted");
+        assert_eq!(
+            config.session_socket_max_frames, 1024,
+            "relay session-socket backlog frame cap drifted"
+        );
+        assert_eq!(
+            config.session_socket_max_bytes,
+            4 * 1024 * 1024,
+            "relay session-socket backlog byte cap drifted"
+        );
+        assert_eq!(
+            config.follower_send_timeout_ms, 500,
+            "relay follower send timeout drifted"
+        );
+        assert_eq!(
+            config.output_buffer_max_bytes, None,
+            "the relay's capture buffer is uncapped"
         );
     }
 
@@ -7626,7 +8085,6 @@ mod tests {
         // Test 1: AgentHarborFS provider explicitly requested (may fail if not available)
         let mut cmd = Command::new(&binary_path);
         cmd.args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "agentharborfs",
@@ -7679,7 +8137,6 @@ mod tests {
         // Test 2: Disable provider (should always work)
         let mut cmd_disable = Command::new(&binary_path);
         cmd_disable.args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "disable",

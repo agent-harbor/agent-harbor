@@ -553,6 +553,7 @@ impl Server {
         // Build auth config for tenant middleware
         let auth_config = AuthConfig {
             api_key: config.api_key.clone(),
+            api_keys: config.api_keys.clone(),
             jwt_secret: config.jwt_secret.clone(),
             jwt_issuers: config.jwt_issuers.clone(),
             jwt_audiences: config.jwt_audiences.clone(),
@@ -776,6 +777,43 @@ impl Server {
             .route(
                 "/marketplace/extras",
                 get(handlers::extras::browse_marketplace),
+            )
+            // Local credentials REST API (Credential-Automation M12) — the
+            // vault-holding daemon surfaces per-executor credential
+            // health/expiry/urgency (NEVER plaintext) and drives Refresh-now
+            // (re-run the M2 login flow via the M5 orchestrator) / Verify /
+            // 2FA / browser-session / reset. All endpoints reuse the tenant
+            // middleware and are scoped to the caller's (tenant, user) owner.
+            .route("/credentials", get(handlers::credentials::list_credentials))
+            .route(
+                "/credentials/:id",
+                get(handlers::credentials::get_credential)
+                    .delete(handlers::credentials::delete_credential),
+            )
+            .route(
+                "/credentials/:id/verify",
+                post(handlers::credentials::verify_credential),
+            )
+            .route(
+                "/credentials/:id/refresh",
+                post(handlers::credentials::refresh_credential),
+            )
+            .route(
+                "/credentials/:id/2fa",
+                get(handlers::credentials::list_factors).post(handlers::credentials::add_factor),
+            )
+            .route(
+                "/credentials/:id/2fa/:factor_id",
+                axum::routing::delete(handlers::credentials::delete_factor),
+            )
+            .route(
+                "/credentials/:id/browser-session",
+                get(handlers::credentials::get_browser_session)
+                    .post(handlers::credentials::set_browser_session),
+            )
+            .route(
+                "/credentials/:id/reset",
+                post(handlers::credentials::reset_credential),
             )
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
@@ -1245,6 +1283,11 @@ impl Server {
                 "/sessions/:id/delivery-operations/:operation_id/reconcile",
                 post(handlers::sessions::reconcile_session_delivery),
             )
+            // Session-leadership migration (`ah agent command switch-os`)
+            .route(
+                "/sessions/:id/switch-os",
+                post(handlers::switch_os::switch_os_session),
+            )
             .route(
                 "/sessions/:id/participants",
                 get(handlers::sessions::get_session_participants),
@@ -1445,6 +1488,25 @@ impl Server {
             // See `milestones/Legacy-Retirement-Integration.plan.org
             // §LR3`.
             .route("/vm-sessions/launch", post(handlers::vm_sessions::launch))
+            // AH2: direct (no-agent) sandbox jobs. See
+            // `specs/REST-Service/Direct-Sandbox-Launch.md`.
+            .route(
+                "/sandbox/capabilities",
+                get(handlers::sandbox_jobs::capabilities),
+            )
+            .route(
+                "/sandbox-jobs",
+                post(handlers::sandbox_jobs::create).get(handlers::sandbox_jobs::list),
+            )
+            .route(
+                "/sandbox-jobs/cleanup",
+                post(handlers::sandbox_jobs::cleanup),
+            )
+            .route(
+                "/sandbox-jobs/:job",
+                get(handlers::sandbox_jobs::get).delete(handlers::sandbox_jobs::destroy),
+            )
+            .route("/sandbox-jobs/:job/logs", get(handlers::sandbox_jobs::logs))
             // Capability-aware placement dry-run (M8.f).  Runs the
             // ExecutorPlacementMatcher against the current
             // `executor_features` table without launching a session.

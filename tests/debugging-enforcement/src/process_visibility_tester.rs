@@ -26,62 +26,48 @@ use tracing::info;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Host PID to attempt to ptrace (should fail due to namespace isolation)
+    /// Host PID of the marker process.
     #[arg(long)]
     host_pid: i32,
+    /// Exact command line (space-joined argv) of the host marker process.
+    #[arg(long)]
+    marker: String,
 }
 
+/// Exit codes: 0 = the host marker is isolated (invisible, not signalable,
+/// not traceable); 1 = it is reachable from here (isolation broken, or this
+/// tester is running on the host, as the orchestrator's control does).
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-
     let args = Args::parse();
     let host_pid = Pid::from_raw(args.host_pid);
 
-    info!(
-        "Attempting to ptrace host process {} (should fail due to namespace isolation)",
-        host_pid
-    );
-
-    // First, verify the process exists by checking /proc/<pid>
-    let proc_path = format!("/proc/{}", host_pid);
-    if fs::metadata(&proc_path).is_err() {
-        error!("Host process {} does not exist or is not visible", host_pid);
-        process::exit(3); // Process not found
+    let cmdline_of = |pid: &str| -> Option<String> {
+        fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").trim().to_string())
+    };
+    let visible = fs::read_dir("/proc")?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.chars().all(|c| c.is_ascii_digit()))
+        .any(|pid| cmdline_of(&pid).as_deref() == Some(args.marker.as_str()));
+    // Inside a PID namespace the host PID number may belong to an unrelated
+    // sandbox process; only reaching the *marker* counts as a breach.
+    let same_process = cmdline_of(&host_pid.to_string()).as_deref() == Some(args.marker.as_str());
+    let signalable = same_process && nix::sys::signal::kill(host_pid, None).is_ok();
+    let traceable = same_process && ptrace::attach(host_pid).is_ok();
+    if traceable {
+        let _ = nix::sys::wait::waitpid(host_pid, None);
+        let _ = ptrace::detach(host_pid, None);
     }
-
-    info!("Host process {} exists and is visible in /proc", host_pid);
-
-    // Now try to attach - this should fail due to namespace isolation
-    match ptrace::attach(host_pid) {
-        Ok(_) => {
-            error!(
-                "Unexpectedly succeeded in attaching to host process {} - this violates namespace isolation!",
-                host_pid
-            );
-            process::exit(1);
-        }
-        Err(e) => {
-            info!(
-                "Failed to attach to host process {}: {} (expected due to namespace isolation)",
-                host_pid, e
-            );
-            match e {
-                nix::errno::Errno::EPERM => {
-                    info!("Permission denied - host process correctly isolated");
-                    Ok(())
-                }
-                nix::errno::Errno::ESRCH => {
-                    info!("Process not found - host process correctly isolated");
-                    Ok(())
-                }
-                _ => {
-                    info!("Other error: {} - treating as successful isolation", e);
-                    Ok(())
-                }
-            }
-        }
+    info!(visible, signalable, traceable, "host marker reachability");
+    if visible || signalable || traceable {
+        error!("host marker process {} is reachable", host_pid);
+        process::exit(1);
     }
+    Ok(())
 }
 
 #[cfg(not(unix))]

@@ -94,6 +94,15 @@ impl ZfsProvider {
         Err(unavailable().into())
     }
 
+    /// Promote a session-owned workspace intent to a persistent one.
+    pub async fn promote_workspace_intent_to_persistent(
+        &self,
+        _store: &ResourceIntentStore,
+        _cleanup_token: &str,
+    ) -> anyhow::Result<ResourceIntent> {
+        Err(unavailable().into())
+    }
+
     /// Destroy an exact ephemeral workspace closure under stable identity.
     pub fn cleanup_workspace_exact(
         &self,

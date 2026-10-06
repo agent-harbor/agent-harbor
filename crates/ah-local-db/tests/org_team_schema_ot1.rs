@@ -315,7 +315,6 @@ async fn test_team_owned_tables_have_nullable_team_id() {
         "delegated_agents",
         "delegated_agent_workspace_templates",
         // executors
-        "executor_gateways",
         "hosted_executor_assignments",
     ];
     for table in team_owned {
@@ -360,6 +359,24 @@ async fn test_team_owned_tables_have_nullable_team_id() {
         assert!(
             !cols.contains(&"team_id".to_string()),
             "org/billing/isolation table '{table}' must NOT carry team_id: {cols:?}"
+        );
+    }
+
+    // `executor_gateways` is pure control plane (Durable-Execution-State-and-HA.md
+    // §4): connection ownership keyed by `executor_id` alone. OT1 once gave it a
+    // team scope beside its denormalized org; both were dropped, because an
+    // executor's team scope lives on its enrollment record (`issued_svids`) and
+    // in `executor_team_authorizations` (Organizations-and-Teams.md
+    // "Executors"), and its organization is its bound SVID's `tenant`.
+    let gateway_columns = columns(pool, "executor_gateways").await;
+    assert!(
+        !gateway_columns.is_empty(),
+        "expected executor_gateways to exist in the store"
+    );
+    for tenant_hint in ["org_id", "team_id"] {
+        assert!(
+            !gateway_columns.contains(&tenant_hint.to_string()),
+            "executor_gateways must carry no {tenant_hint}: {gateway_columns:?}"
         );
     }
 

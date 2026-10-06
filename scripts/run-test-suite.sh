@@ -501,6 +501,12 @@ fi
 # helpful error message (see .config/nextest.toml [script.resource-guard]).
 export AH_TEST_RESOURCE_GUARD=1
 
+# Forbid the cached-devshell installer from touching system paths. Stage tests
+# run installer code with faked HOME/devshell dirs, but on machines with
+# passwordless sudo the installer otherwise writes the exec wrapper to
+# /usr/local/bin, breaking every later starting-point test in the run.
+export AH_TEST_NO_SYSTEM_DEVSHELL_INSTALL=1
+
 # Enable verbose logging in interpose shims so test failures capture full
 # traces. These are only read at runtime by loaded shims — inert otherwise.
 export AGENTHARBORFS_INTERPOSE_LOG=1

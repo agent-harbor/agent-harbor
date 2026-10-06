@@ -83,6 +83,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
     let app_state = AppState {
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
+        credentials: None,
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),
@@ -109,6 +110,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        multi_server_tray: None,
         task_context_files: std::sync::Arc::new(
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
@@ -240,9 +242,11 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         suggestion_notifier: None,
         share_meter: None,
         grantee_sso_gate: None,
+        switch_os: None,
         scheduled_tasks_wakeup_tx: None,
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
+        sandbox_jobs: None,
         ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
         ask_accounting: std::sync::Arc::new(ah_rest_server::ask_service::AskAccounting::default()),
         graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),

@@ -449,7 +449,7 @@
    :depends_on: M3
    :END:
 
-*** Background
+*** Notes: Background
     M3's verification exposed that MSYS2/Cygwin bash on x64 routes
     file ops through `msys-2.0.dll` → ntdll directly, bypassing
     kernel32's `CreateFileW`. The Win32 hooks landed in M3 are
@@ -676,7 +676,7 @@
       - MSYS2 / Cygwin runtime DLLs (basename-matched, case-insensitive): =msys-2.0.dll=, =cygwin1.dll=, =msys-gcc_s-1.dll=, =msys-gcc_s-seh-1.dll=, =msys-stdc++-6.dll=, =msys-iconv-2.dll=, =msys-intl-8.dll=, =msys-z.dll=
       - The shim DLL itself (resolved lazily via =GetModuleHandleExW(FROM_ADDRESS)= + =GetModuleFileNameW=)
 
-*** M5 audit results
+*** Notes: M5 audit results
     Per-API coverage table.  Sections follow the Windows-FS-Hooks.md
     layout (A-L); ✓ = hook landed and structured-logging enabled; M3.6
     = handle-based hook deferred (needs HANDLE→path map); deferred =
@@ -886,7 +886,7 @@
    :depends_on: M5
    :END:
 
-*** Background
+*** Notes: Background
     The M5 audit catalogued nine handle-based Win32 / NT-API entry
     points that were deferred because they take a =HANDLE= rather
     than a path: routing them through the daemon (or, for
@@ -1051,13 +1051,13 @@
       expected_log_signal: the literal string =[skip] AgentHarborFS WinFsp mount not available= MUST NOT appear in the test output for any of these eight test names. A regression of the mount step or =resolve_agentharborfs_control_path= will manifest as the string reappearing.
       pinned_winfsp_version: =DIY_WINFSP_VERSION=2.1.25156= (=scripts/windows-devenv/toolchain-versions.env=), SHA256 verified via =WINFSP_SHA256_MSI=073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a=.
 
-*** Resolved
+*** Notes: Resolved
     - =NtQueryDirectoryFile{,Ex}= over directory HANDLEs now routes through the daemon's overlay-aware enumeration (M3.7, 2026-05-27 — see the M3.7 milestone block below).  The shim's =HandleEntry= gained an =fd_id= field carrying the daemon-side directory-stream HandleId; =NtCreateFile(FILE_DIRECTORY_FILE)= populates it from the new =Response::FdOpenWindows::fd_id= field, and =NtQueryDirectoryFile{,Ex}= issues =Request::DirRead { handle: fd_id }= against it (closing + reopening the stream on =RestartScan=).  The fix preserves SSZ wire layout for =Response::FdOpenWindows::handle= (the =fd_id= field is appended at the END of the container).
     - =GetFinalPathNameByHandleW= flag variants beyond =FILE_NAME_NORMALIZED | VOLUME_NAME_DOS= (M3.8, 2026-05-27 — see the M3.8 milestone block below).  All eight combinations of {=VOLUME_NAME_DOS=, =VOLUME_NAME_GUID=, =VOLUME_NAME_NT=, =VOLUME_NAME_NONE=} × {=FILE_NAME_NORMALIZED=, =FILE_NAME_OPENED=} now return the workspace-side path in the requested form.  Per-drive volume identifiers (=\\?\Volume{guid}=, =\Device\HarddiskVolumeN=) are resolved lazily via =GetVolumeNameForVolumeMountPointW= / =QueryDosDeviceW= and cached for the lifetime of the process.
     - Strict delete-on-close timing (M3.9, 2026-05-27 — see the M3.9 milestone block below).  =FileDispositionInformation(DeleteFile=1)= no longer eagerly issues =Request::Unlink= at the =Set= call site — it now flips a per-fd_id =pending_delete= flag in the HANDLE map and defers the daemon Unlink to last-HANDLE-close (CloseHandle / NtClose).  Closes the cross-HANDLE deviation surfaced in M3.8's wrap-up: =DuplicateHandle= callers that share a HANDLE across opens and rely on the deletion being deferred until the LAST sharer closes now observe NT-strict timing.
     - Cross-process =DuplicateHandle= tracking (M3.10, 2026-05-27 — see the M3.10 milestone block below).  The shim's =DuplicateHandle= hook now distinguishes same-process duplication (mirror locally via =register_existing=) from cross-process duplication (send =Request::AnnounceCrossProcessHandle= to the daemon, recording =(target_pid, target_handle) → fd_id=).  The target process's shim, at =CloseHandle= / =NtClose= / =SetFileInformationByHandle(FileDispositionInfo)= / =NtSetInformationFile(FileDispositionInformation)= sites, sends =Request::ResolveUnknownHandle= for any HANDLE not in its local map; the daemon answers with =CrossProcessHandleMetadata= (HIT) or =UnknownHandle= (MISS).  On HIT the shim registers the HANDLE locally with the returned metadata and proceeds with the standard refcount + pending-delete dispatch.  Daemon-side cleanup evicts every =(disconnected_pid, *)= entry on pipe disconnect, preventing leaked state on process crash.
 
-*** Known Limitations
+*** Notes: Known Limitations
     - HANDLE inheritance via =CreateProcessW(bInheritHandles=TRUE)= is not yet proactively announced (M3.10 follow-up).  When a parent process opens a workspace HANDLE with =bInheritHandle=TRUE= and spawns a child via =CreateProcessW(bInheritHandles=TRUE)=, the child's handle table inherits the HANDLE at the SAME numeric value, but neither the parent's =DuplicateHandle= hook nor the child's open hooks fire — so the daemon's =cross_proc_handles= map has no entry for =(child_pid, handle)=.  The reactive resolve path (added in M3.10) covers the case as long as the daemon can look up the parent PID via =NtQueryInformationProcess(ProcessBasicInformation)= and find the parent's tracked HANDLE under =(parent_pid, handle)=; today this lookup is NOT enabled, so an inherited HANDLE used in the child for a workspace-relevant operation (read/write is fine; close / set-disposition is the problematic case) would not benefit from cross-process tracking.  Closing the gap requires either (a) enabling parent-PID linkage in =resolve_cross_process_handle=, or (b) hooking =CreateProcessW= in the shim to enumerate inheritable HANDLEs and announce each — see the M3.10 milestone block for the proactive-vs-reactive design tradeoff.
 
 ** M3.7: Close the NtQueryDirectoryFile whiteout-bypass gap
@@ -1066,7 +1066,7 @@
    :depends_on: M3.6
    :END:
 
-*** Background
+*** Notes: Background
     M3.6 landed handle-based hooks behind a HANDLE-tracking map, including =NtQueryDirectoryFile{,Ex}=, but those two specifically passed through to the kernel on the daemon-proxied directory HANDLE.  The kernel then enumerated the backing-store directory directly, which sees only the upper layer of the overlay — bypassing the daemon's merge + whiteout filter.  On a workspace with a lower layer holding files the upper layer has tombstoned, the deleted entries would resurrect via this code path.  M3.7 closes the gap by threading a daemon-side directory-stream identifier (=fd_id=) through the open response and routing the query through =Request::DirRead { handle: fd_id }=, which applies the overlay semantics.
 
 *** Deliverables
@@ -1119,7 +1119,7 @@
    :depends_on: M3.6
    :END:
 
-*** Background
+*** Notes: Background
     M3.6 landed the =GetFinalPathNameByHandleW= rewrite hook that returns the workspace-side path (instead of the daemon's backing-store path) so callers can't bypass the shim by re-opening the resolved path through =CreateFileW=.  However, the M3.6 implementation honored ONLY the =FILE_NAME_NORMALIZED | VOLUME_NAME_DOS= flag combination — any other =dwFlags= value either fell through to the default DOS form (silently violating the caller's intent) or, for callers that strictly inspect the returned prefix, broke entirely.  M3.8 extends the hook to honor every combination of the four volume-form bits (=VOLUME_NAME_DOS=, =VOLUME_NAME_GUID=, =VOLUME_NAME_NT=, =VOLUME_NAME_NONE=) and the two name-form bits (=FILE_NAME_NORMALIZED=, =FILE_NAME_OPENED=) — eight combinations total — while preserving the original M3.6 invariant that the returned path is ALWAYS workspace-side.
 
 *** Deliverables
@@ -1171,7 +1171,7 @@
    :depends_on: M3.6
    :END:
 
-*** Background
+*** Notes: Background
     M3.6 landed the =SetFileInformationByHandle(FileDispositionInfo)= / =NtSetInformationFile(FileDispositionInformation{,Ex})= hooks that route the delete-on-close intent through the daemon's =Request::Unlink=.  That implementation issued the unlink EAGERLY at the =Set...DeleteFile=1= call site rather than at last-HANDLE-close.  For every observed real-world caller (git, MSYS2, MSVC build tooling) the call sequence is "open → set delete-on-close → close" on a single HANDLE, so the eager dispatch produced the same observable result as deferred.  But the deviation is detectable in cross-HANDLE / shared-HANDLE scenarios:
 
       - Caller A opens a workspace file with =CreateFileW=.
@@ -1240,7 +1240,7 @@
    :depends_on: M3.9
    :END:
 
-*** Background
+*** Notes: Background
     M3.9 documented cross-process =DuplicateHandle= as a Known
     Limitation: when the parent process duplicated a daemon-proxied
     HANDLE into a DIFFERENT process (e.g. via =OpenProcess(PROCESS_DUP_HANDLE)=
@@ -1416,7 +1416,7 @@
    :depends_on: M0
    :END:
 
-*** Background
+*** Notes: Background
     Prior to this milestone, child-process injection of the shim DLL
     relied entirely on the implicit IAT-patching that the original
     =DetourCreateProcessWithDllsW= call performs against the
@@ -1617,13 +1617,13 @@
 *** Outstanding Tasks
     - =CreateProcessAsUserW= and =CreateProcessAsUserA= hooks remain pass-through — no Detours helper accepts the token =HANDLE= argument.  Fix path is documented inline.  No real workload has surfaced the need to date.
 
-** Fix-1 (2026-05-27): NT-device paths under =\??\= must not be misclassified as workspace files
+** FIX1: (2026-05-27) NT-device paths under =\??\= must not be misclassified as workspace files
    :PROPERTIES:
    :status: completed
    :depends_on: M3.5, M5
    :END:
 
-*** Background
+*** Notes: Background
     A bench smoke run with =AGENTHARBORFS_INTERPOSE_LOG=1= surfaced the
     following asymmetry in the structured-log stream during MSYS2 bash
     startup:
@@ -1719,13 +1719,13 @@
       volume-GUID namespace, and four observed bare-alias names.
     - Both files: new unit tests inline.
 
-** Fix-2 (2026-05-27): eliminate the per-close =ResolveUnknownHandle= daemon round-trip on non-workspace HANDLEs
+** FIX2: (2026-05-27) eliminate the per-close =ResolveUnknownHandle= daemon round-trip on non-workspace HANDLEs
    :PROPERTIES:
    :status: completed
    :depends_on: M3.10
    :END:
 
-*** Background
+*** Notes: Background
     A bench smoke run with =AGENTHARBORFS_INTERPOSE_LOG=1= surfaced ~150
     occurrences per process of:
 
@@ -1896,7 +1896,7 @@
       delete-on-close as before.  The M3.10 e2e test continues
       to pass after Fix-2.
 
-*** Known Limitations
+*** Notes: Known Limitations
     - Dynamic arrival after init: if process A announces a cross-
       process duplicate INTO process B AFTER B's shim init has run,
       B has no way to know (no async daemon → shim push).  B's
@@ -1959,7 +1959,7 @@
    :depends_on: M1
    :END:
 
-*** Background — five concrete shortcomings
+*** Notes: Background — five concrete shortcomings
     The 2026-05 audit (driven by the LD_PRELOAD-broken-on-Windows
     miss) catalogued five distinct gaps in the sandbox test suite.
     Adding =sandbox_workspace_agentharborfs_windows.rs= in M1 closed ONE of
@@ -2067,13 +2067,13 @@
 
 *** Outstanding Tasks
 
-** Fix-3 (2026-05-27): pin the workspace-overlay registration contract end-to-end
+** FIX3: (2026-05-27) pin the workspace-overlay registration contract end-to-end
    :PROPERTIES:
    :status: completed
-   :depends_on: M3, Fix-1, Fix-2
+   :depends_on: M3, FIX1, FIX2
    :END:
 
-*** Background
+*** Notes: Background
     The Nim bootstrap bench
     (=bench/scripts/builtin/bench-nim-bootstrap.sh=) terminated with
 
@@ -2218,13 +2218,13 @@
       host (=agentharborfs-winfsp-host Z:= mounted) and unignored — it
       is now a regular =#[test]= and passes (1 passed; 0 failed).
 
-** Fix-3.5 (2026-05-27): defensive Stat-path coverage + daemon-side panic recovery
+** FIX3.5: (2026-05-27) defensive Stat-path coverage + daemon-side panic recovery
    :PROPERTIES:
    :status: completed
-   :depends_on: Fix-3
+   :depends_on: FIX3
    :END:
 
-*** Background
+*** Notes: Background
     Fix-3 pinned the =FdOpen= side of the workspace-overlay contract
     and left the =Stat= side under investigation: bash's =[ -f X ]=
     probe (which lowers to =NtQueryAttributesFile= →
@@ -2333,13 +2333,13 @@
       meaningful NTSTATUS rather than the historical
       =STATUS_DAEMON_UNREACHABLE=.
 
-** Fix-4 (2026-05-27): Win32 reserved device names misclassified as workspace paths
+** FIX4: (2026-05-27) Win32 reserved device names misclassified as workspace paths
    :PROPERTIES:
    :status: completed
-   :depends_on: Fix-1, Fix-3.5
+   :depends_on: FIX1, FIX3.5
    :END:
 
-*** Background
+*** Notes: Background
     A bench smoke run on 2026-05-27 surfaced the following failure
     in the =nim-bootstrap= clone+reset phase under
     =--fs-snapshots agentharborfs-interpose=:

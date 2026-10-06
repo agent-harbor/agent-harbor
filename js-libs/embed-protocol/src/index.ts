@@ -20,3 +20,10 @@ export * from './framed-reauth.js';
 // site-side SDK assert against it, and an artifact only one consumer can read is
 // an artifact with one consumer.
 export * from './generated/redteam-catalog.js';
+// The shared canonicalizing tool-manifest parser (TPWI M14 deliverable 2) and
+// the comparison that makes the site-side enforcement layer agree with what
+// consent displayed (M13 residual 3). Exported for the same reason the catalog
+// is: both parties to the protocol read them, and the site's page is one of the
+// parties.
+export * from './manifest.js';
+export * from './manifest-agreement.js';

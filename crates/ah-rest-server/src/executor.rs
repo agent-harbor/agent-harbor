@@ -2649,21 +2649,48 @@ impl TaskExecutor {
 
     /// Inject newline-terminated terminal input into a connected recorder.
     ///
-    /// This does not represent a structured agent turn. Structured follow-ups
-    /// use [`Self::send_prompt`] and require a dedicated launcher subscriber.
+    /// This is the fallback delivery route for a live session whose launcher
+    /// registered no structured-prompt consumer (every one-turn
+    /// `--non-interactive` REST launch). [`Self::send_prompt`] remains
+    /// preferred because its consumer acknowledges a complete frame; this
+    /// transport is byte-level and fire-and-forget, so a successful queue to
+    /// the recorder means the bytes reached the terminal, not that the agent
+    /// consumed them. A session with no recorder connection is an error, never
+    /// a silent success.
     pub async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {
+        let mut payload = message.as_bytes().to_vec();
+        payload.push(b'\n');
         let sender = {
             let guard = self.recorder_senders.lock().await;
             guard.get(session_id).cloned()
         };
-        let sender = sender.ok_or_else(|| {
+        if let Some(sender) = sender {
+            return sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
+                anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
+            });
+        }
+
+        // A *passthrough* recorder does not take a recorder-control
+        // registration: its task-manager connection is a write-only typed
+        // event runner, and it serves follower input on its own session
+        // socket instead. That socket is the same PTY, reached the way an
+        // attached `ah` terminal reaches it, so terminal delivery works for
+        // both recorder flavours rather than only the raw one.
+        let socket_path = self.session_socket_path(session_id).await.ok_or_else(|| {
             anyhow::anyhow!("no recorder connection available for session {session_id}")
         })?;
-        let mut payload = message.as_bytes().to_vec();
-        payload.push(b'\n');
-        sender.send(TaskManagerMessage::InjectInput(payload)).map_err(|error| {
-            anyhow::anyhow!("failed to queue terminal input for session {session_id}: {error}")
-        })?;
+        let mut stream =
+            ah_core::task_manager_ipc::connect(&socket_path).await.with_context(|| {
+                format!(
+                    "no terminal connection for session {session_id}: connecting its session \
+                     socket {} failed",
+                    socket_path.display()
+                )
+            })?;
+        TaskManagerMessage::InjectInput(payload)
+            .write_to(&mut stream)
+            .await
+            .with_context(|| format!("failed to write terminal input to session {session_id}"))?;
         Ok(())
     }
 
@@ -11384,13 +11411,19 @@ mod tests {
     }
 
     /// A REST-created direct launcher is live but has no ACP prompt side
-    /// connection. It must not turn a recorder/PTY queue into an accepted
-    /// structured follow-up or a durable user-delivery event.
+    /// connection. Delivery is liveness-agnostic, so the follow-up reaches it
+    /// through the PTY that wraps its TUI: the recorder receives exactly one
+    /// newline-terminated `InjectInput`, and the operation finalizes with the
+    /// message in durable history.
+    ///
+    /// The terminal transport cannot prove the agent consumed the bytes, so
+    /// `delivered` here means "handed to the terminal". That is the documented
+    /// contract, not an accident: see `specs/Session-Lifecycle.md`.
     #[tokio::test]
     #[serial_test::serial(env)]
-    async fn direct_noninteractive_delivery_rejects_without_recording() -> anyhow::Result<()> {
+    async fn direct_noninteractive_delivery_reaches_the_recorder_terminal() -> anyhow::Result<()> {
         let mut log =
-            ExecutorFailureLog::new("direct-noninteractive-delivery-rejects-without-recording");
+            ExecutorFailureLog::new("direct-noninteractive-delivery-reaches-recorder-terminal");
         let socket_dir = tempfile::tempdir()?;
         let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
         let db = Arc::new(Database::open_in_memory().await?);
@@ -11411,12 +11444,13 @@ mod tests {
         // it does not consume SendPrompt as a structured agent turn.
         let socket_path = executor.task_manager_socket_path.clone();
         let recorder_session_id = session_id.clone();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (frame_tx, frame_rx) = oneshot::channel::<TaskManagerMessage>();
         let recorder = tokio::spawn(async move {
             let mut stream = ipc_connect(&socket_path).await?;
             stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
             stream.write_all(recorder_session_id.as_bytes()).await?;
-            let _ = release_rx.await;
+            let frame = TaskManagerMessage::read_from(&mut stream).await?;
+            let _ = frame_tx.send(frame);
             anyhow::Ok(())
         });
         timeout(Duration::from_secs(1), async {
@@ -11446,6 +11480,7 @@ mod tests {
             ah_rest_api_contract::SessionDeliverer::Human,
         )
         .await;
+        let frame = timeout(Duration::from_secs(2), frame_rx).await??;
         let events = session_store.get_session_events(&session_id).await?;
         let delivered_logs = events
             .iter()
@@ -11459,23 +11494,240 @@ mod tests {
             .count();
         let _ = writeln!(
             log.file,
-            "session={session_id} result={result:?} delivered_logs={delivered_logs} events={events:?}"
+            "session={session_id} result={result:?} frame={frame:?} \
+             delivered_logs={delivered_logs} events={events:?}"
         );
 
         assert!(
-            matches!(
-                result,
-                Err(crate::error::ServerError::StructuredPromptUnavailable(ref detail))
-                    if detail.contains("no live prompt subscriber")
-            ),
-            "direct live session must reject structured delivery: {result:?}"
+            result.is_ok(),
+            "a live direct launcher is reachable through its terminal: {result:?}"
+        );
+        match frame {
+            TaskManagerMessage::InjectInput(bytes) => {
+                assert_eq!(bytes, b"must have a real consumer\n");
+            }
+            other => panic!("terminal delivery must be InjectInput, got {other:?}"),
+        }
+        assert_eq!(
+            delivered_logs, 1,
+            "an accepted delivery enters durable history exactly once"
+        );
+        recorder.await??;
+        Ok(())
+    }
+
+    /// The same REST-created direct launcher -- live, recorder-registered, no
+    /// ACP prompt side connection -- must nonetheless be able to *answer* a
+    /// feedback request its agent raised.
+    ///
+    /// `specs/REST-Service/API.md` admits `409` on the respond route only for a
+    /// request that is already answered, expired or withdrawn, and
+    /// `specs/Agent-Feedback.md` has the asking agent blocking until the row
+    /// leaves `pending`. The pending request consumes its own answer, so the
+    /// row reaches `Answered` through one `delivered` operation -- and the
+    /// recorder socket still receives nothing, because a recorder is not a
+    /// structured-prompt consumer.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request()
+    -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new(
+            "direct-noninteractive-feedback-answer-consumed-by-pending-request",
+        );
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = session_store.get_session(&session_id).await?.unwrap();
+        session.session.status = SessionStatus::Running;
+        session_store.update_session(&session_id, &session).await?;
+        executor.ensure_task_manager_listener().await?;
+
+        let tenant = ah_local_db::TenantContext::default();
+        ah_local_db::TaskStore::new(db.pool(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(ah_local_db::TaskId(session_id.clone())),
+                prompt: "direct noninteractive feedback answer".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
+            .create(&ah_local_db::CreateFeedbackRequestParams {
+                task_id: session_id.clone(),
+                feedback_type: ah_local_db::FeedbackType::Question,
+                question: "Which database?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+            })
+            .await?;
+
+        // The ordinary recorder registration of a direct noninteractive
+        // launcher. Anything written to it would be a false acknowledgement.
+        let socket_path = executor.task_manager_socket_path.clone();
+        let recorder_session_id = session_id.clone();
+        let (message_tx, mut message_rx) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = tokio::spawn(async move {
+            let mut stream = ipc_connect(&socket_path).await?;
+            stream.write_all(&(recorder_session_id.len() as u32).to_le_bytes()).await?;
+            stream.write_all(recorder_session_id.as_bytes()).await?;
+            while let Ok(message) = TaskManagerMessage::read_from(&mut stream).await {
+                if message_tx.send(message).is_err() {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        });
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if executor.recorder_senders.lock().await.contains_key(&session_id) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recorder registration timeout");
+        assert!(
+            !executor.structured_prompt_ready(&session_id).await,
+            "an ordinary recorder must not advertise structured prompt readiness"
+        );
+
+        let store: Arc<dyn SessionStore> = session_store.clone();
+        let controller: Arc<dyn crate::dependencies::TaskController> = executor.clone();
+        let result = crate::session_delivery::deliver_feedback_response(
+            store,
+            Some(controller),
+            crate::session_delivery::FeedbackResponseRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message: "Use SQLite.",
+                response_event: SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    "feedback_responded direct noninteractive".to_string(),
+                    None,
+                    100,
+                ),
+                feedback_id: feedback.id.0,
+                response_json: "\"Use SQLite.\"".to_string(),
+                response_comment: None,
+                responder_user_id: None,
+            },
+        )
+        .await;
+        let answered = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
+            .get(feedback.id)
+            .await?
+            .expect("feedback remains present");
+        let operations = ah_local_db::SessionDeliveryStore::new(db.pool())
+            .list_for_session(&session_id)
+            .await?;
+        // The injection is queued to the recorder asynchronously; wait for the
+        // first frame rather than racing it.
+        let first = timeout(Duration::from_secs(2), message_rx.recv()).await?;
+        let mut recorder_traffic = first.into_iter().collect::<Vec<_>>();
+        recorder_traffic.extend(std::iter::from_fn(|| message_rx.try_recv().ok()));
+        let _ = writeln!(
+            log.file,
+            "session={session_id} result={result:?} answered={answered:?} \
+             operations={operations:?} recorder_traffic={recorder_traffic:?}"
+        );
+
+        assert!(
+            result.is_ok(),
+            "a live direct launcher must still answer its own pending request: {result:?}"
         );
         assert_eq!(
-            delivered_logs, 0,
-            "failed delivery must not enter durable history"
+            recorder_traffic
+                .iter()
+                .map(|message| match message {
+                    TaskManagerMessage::InjectInput(bytes) =>
+                        String::from_utf8_lossy(bytes).to_string(),
+                    other => format!("unexpected: {other:?}"),
+                })
+                .collect::<Vec<_>>(),
+            vec!["Use SQLite.\n".to_string()],
+            "the answer must reach the agent's terminal exactly once"
         );
-        let _ = release_tx.send(());
-        recorder.await??;
+        assert_eq!(answered.status, ah_local_db::FeedbackStatus::Answered);
+        assert_eq!(
+            operations
+                .iter()
+                .map(|operation| (operation.source_kind.as_str(), operation.state.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("feedback", "delivered")]
+        );
+        drop(message_rx);
+        recorder.abort();
+        Ok(())
+    }
+
+    /// A **passthrough** recorder takes a typed, write-only event-runner
+    /// registration, so it never appears in `recorder_senders`; it serves
+    /// follower input on its own session socket instead. Terminal delivery
+    /// must reach that socket, or every daemon-launched session (which is all
+    /// of them) would report "no recorder connection" and strand the input.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn terminal_delivery_reaches_a_passthrough_session_socket() -> anyhow::Result<()> {
+        let mut log =
+            ExecutorFailureLog::new("terminal-delivery-reaches-passthrough-session-socket");
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = Arc::new(TaskExecutor::new(
+            Arc::clone(&db),
+            Arc::clone(&session_store),
+            None,
+        ));
+        let session_id = session_store.create_session(&make_request()).await?.pop().unwrap();
+
+        // Stand in for the passthrough recorder's follower socket.
+        let socket_path = rest_session_socket_path(&session_id);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&socket_path);
+        let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&socket_path)?;
+        executor
+            .session_socket_paths
+            .lock()
+            .await
+            .insert(session_id.clone(), socket_path.clone());
+        let follower = tokio::spawn(async move {
+            let mut stream = listener.accept().await?;
+            TaskManagerMessage::read_from(&mut stream).await.map_err(anyhow::Error::from)
+        });
+
+        executor.inject_message(&session_id, "reach the pty").await?;
+        let frame = timeout(Duration::from_secs(2), follower).await???;
+        let _ = writeln!(log.file, "session={session_id} frame={frame:?}");
+
+        match frame {
+            TaskManagerMessage::InjectInput(bytes) => {
+                assert_eq!(bytes, b"reach the pty\n");
+            }
+            other => panic!("terminal delivery must be InjectInput, got {other:?}"),
+        }
+
+        // With neither a recorder-control sender nor a session socket, the
+        // failure is explicit rather than a silent success.
+        let unknown = executor.inject_message("no-such-session", "nowhere").await;
+        let _ = writeln!(log.file, "unknown={unknown:?}");
+        assert!(
+            unknown.is_err_and(|error| error.to_string().contains("no recorder connection")),
+            "a session with no terminal must fail loudly"
+        );
         Ok(())
     }
 

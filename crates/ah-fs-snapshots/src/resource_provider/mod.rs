@@ -46,12 +46,14 @@ use std::time::SystemTime;
 use ah_fs_snapshots_traits::{Error, Result};
 
 pub mod agentharborfs_branch;
+pub mod caching;
 pub mod devcontainer;
 pub mod fskit;
 pub mod fuse;
 pub mod zfs_identity;
 
 pub use agentharborfs_branch::{AgentHarborFsBranchProvider, BranchControl, BranchListEntry};
+pub use caching::CachingResourceProvider;
 pub use devcontainer::DevcontainerResourceProvider;
 pub use fskit::FskitResourceProvider;
 pub use fuse::FuseResourceProvider;
@@ -468,6 +470,14 @@ pub trait ResourceProvider: Send + Sync {
     ) -> Result<()> {
         Err(Error::provider("provider does not support lease renewal"))
     }
+
+    /// Drop any cached [`ResourceProvider::inventory`] scan, forcing the next
+    /// `inventory` call to re-read the substrate. Defaults to a no-op: plain
+    /// providers scan on every call, so there is nothing to drop. Caching
+    /// decorators (e.g. [`caching::CachingResourceProvider`]) override this.
+    /// The periodic reconcile loop calls it at the top of every tick so
+    /// externally caused substrate drift between ticks is never hidden.
+    fn invalidate_inventory_cache(&self) {}
 }
 
 /// Helper for providers: build the `ah-owner` / `ah-branch` label pairs a

@@ -957,7 +957,6 @@ fn agentharborfs_interpose_handles_git_init_without_segfault() -> anyhow::Result
             {
                 let mut cmd = StdCommand::new(&ah_binary);
                 cmd.current_dir(&workspace)
-                    .arg("agent")
                     .arg("sandbox")
                     .arg("--fs-snapshots")
                     .arg("agentharborfs-interpose")

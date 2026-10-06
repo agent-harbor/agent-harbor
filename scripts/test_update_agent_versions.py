@@ -33,8 +33,9 @@ Cases (matching the M8 verification list):
      for codex releases that publish the asset, and round-trips on re-run.
   7. stale-pin-warning: the "page a human" message renders for every tool
      shape in ``TOOLS``, including npm channels that have no env SHA keys.
-  8. github-retries: transient GitHub API failures (5xx / rate limits) are
-     retried and ``GITHUB_TOKEN`` is forwarded; a 404 still propagates.
+  8. github-retries: transient GitHub API failures (5xx / rate limits) AND
+     bodies that die mid-read are retried, and ``GITHUB_TOKEN`` is forwarded;
+     a 404 still propagates.
   9. platform-sha-attrset: the renderer shared by claude-code/cursor/grok
      emits each tool's own attribute name and platform vocabulary.
 """
@@ -918,6 +919,7 @@ def test_stale_pin_warning_covers_every_tool() -> None:
 
 def test_github_retries_transient_failures() -> None:
     """openai/codex's release feed is large enough to 504 intermittently."""
+    import http.client  # noqa: PLC0415
     import io  # noqa: PLC0415
     import urllib.error  # noqa: PLC0415
     import urllib.request  # noqa: PLC0415
@@ -976,6 +978,63 @@ def test_github_retries_transient_failures() -> None:
             raise TestFailure("expected the 404 to propagate")
         if len(attempts) != 1:
             raise TestFailure(f"404 must not be retried, got {len(attempts)} attempts")
+
+        # A body that dies mid-read. The headers were fine, so no HTTPError is
+        # ever raised: the failure surfaces out of json.load as an
+        # IncompleteRead (or a reset / timeout on the socket), none of which
+        # are URLError subclasses. openai/codex's ~29 MB feed did this twice in
+        # four local runs of the daily job and a plain re-run succeeded both
+        # times, so each of these has to be retried like any other blip.
+        for error in (
+            http.client.IncompleteRead(b"[{\"tag_name\"", 4096),
+            http.client.RemoteDisconnected("remote end closed connection"),
+            ConnectionResetError("connection reset by peer"),
+            TimeoutError("timed out"),
+        ):
+            raised: list[int] = []
+
+            def _urlopen(req, timeout=None, _error=error, _raised=raised):  # noqa: ARG001
+                _raised.append(1)
+                if len(_raised) == 1:
+                    raise _error
+                return _Response(b'[{"tag_name": "v1.2.3"}]')
+
+            urllib.request.urlopen = _urlopen
+            payload = common.urlopen_json_with_retry(
+                "https://api.github.com/x", common.github_headers(), sleep=slept.append
+            )
+            if payload != [{"tag_name": "v1.2.3"}]:
+                raise TestFailure(
+                    f"{type(error).__name__} not retried to success: {payload!r}"
+                )
+            if len(raised) != 2:
+                raise TestFailure(
+                    f"{type(error).__name__}: expected one retry, got "
+                    f"{len(raised)} attempts"
+                )
+
+        # ...but a body that simply is not JSON is a real answer, not a blip:
+        # retrying it would turn a broken endpoint into four slow failures and
+        # hide what actually came back.
+        malformed: list[int] = []
+
+        def _urlopen_malformed(req, timeout=None):  # noqa: ARG001
+            malformed.append(1)
+            return _Response(b"<html>not json</html>")
+
+        urllib.request.urlopen = _urlopen_malformed
+        try:
+            common.urlopen_json_with_retry(
+                "https://api.github.com/x", common.github_headers(), sleep=slept.append
+            )
+        except json.JSONDecodeError:
+            pass
+        else:
+            raise TestFailure("expected the malformed body to propagate")
+        if len(malformed) != 1:
+            raise TestFailure(
+                f"a malformed body must not be retried, got {len(malformed)} attempts"
+            )
     finally:
         urllib.request.urlopen = original
 

@@ -9,6 +9,16 @@ last_updated: 2026-06-10
 
 ---
 
+# Managed Agent Sandbox Executor
+
+## Implementation Status
+
+- Status: Planned / In Discovery (`☐`)
+- Experimental CLI flag: `✓` (`--experimental-features managed-sandbox`)
+- Managed sandbox executor implementation: `☐` (Discovery PoC pending)
+
+---
+
 ## Summary
 
 Adds a **third executor class** to the model spelled out in
@@ -868,3 +878,14 @@ documented dead end.
 - [Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md) — the bootstrap path for Class 2; Class 3 bypasses it entirely.
 - [Dev-VM-Sessions.md](Dev-VM-Sessions.md) — interim Class-1 transport; not used by Class 3.
 - [3rd-Party-Agents/Codex.md](3rd-Party-Agents/Codex.md), [3rd-Party-Agents/Claude-Code.md](3rd-Party-Agents/Claude-Code.md) — agent-specific notes that interact with the MITM proxy's body-recording policy.
+
+---
+
+## Implementation
+
+- [`crates/ah-executor-features`](../crates/ah-executor-features): Feature gating and experimental enrollment support for managed sandbox executors.
+- [`crates/ah-cli/src/sandbox.rs`](../crates/ah-cli/src/sandbox.rs): Experimental managed sandbox flags and injection hooks.
+
+## Key Integration Tests
+
+- Discovery PoC tests pending external provider verification.

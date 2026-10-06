@@ -34,6 +34,7 @@ pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
 pub mod config;
 pub mod conversation_export;
+pub mod credentials_provider;
 pub mod cross_agent_directory;
 pub mod cross_agent_human;
 pub mod dependencies;
@@ -83,6 +84,7 @@ pub mod quic_recording_ingest;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
+pub mod sandbox_jobs;
 pub mod scheduled_task_system_handlers;
 pub mod sdk_auth;
 pub mod security_audit;
@@ -104,6 +106,9 @@ pub mod switch_os;
 /// Session-Leadership-Migration M2 — content-addressed working-tree
 /// materialization on the target executor and session continuation.
 pub mod switch_os_materialize;
+/// Session-Leadership-Migration — the deployment-supplied boundaries that make
+/// `switch-os` reachable over REST (see [`handlers::switch_os`]).
+pub mod switch_os_wiring;
 /// Task-Orchestration-SDK M16 — the plan as a durable graph the server
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.

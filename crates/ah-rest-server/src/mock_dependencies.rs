@@ -292,6 +292,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            credentials: None,
             session_store: session_store.clone(),
             background_session_store: Arc::clone(&session_store),
             agentharborfs_snapshots: Arc::new(
@@ -321,6 +322,7 @@ impl MockServerDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            multi_server_tray: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
@@ -490,6 +492,7 @@ impl MockServerDependencies {
             // Session-Sharing M11: OSS default = no metering / no enforced-SSO.
             share_meter: None,
             grantee_sso_gate: None,
+            switch_os: None,
             scheduled_tasks_wakeup_tx: None,
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: tests that exercise the `/vm-sessions/launch`
@@ -498,6 +501,7 @@ impl MockServerDependencies {
             // unrelated tests don't accidentally exercise the launch
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            sandbox_jobs: None,
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -2072,6 +2076,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             config,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            credentials: None,
             session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             background_session_store: Arc::new(session_store.clone()) as Arc<dyn SessionStore>,
             agentharborfs_snapshots: Arc::new(
@@ -2099,6 +2104,7 @@ impl RealAgentDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            multi_server_tray: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
@@ -2252,11 +2258,13 @@ impl RealAgentDependencies {
             // Session-Sharing M11: OSS default = no metering / no enforced-SSO.
             share_meter: None,
             grantee_sso_gate: None,
+            switch_os: None,
             scheduled_tasks_wakeup_tx: None,
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             // LR3: default launcher; tests inject a stub via post-build
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
+            sandbox_jobs: None,
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

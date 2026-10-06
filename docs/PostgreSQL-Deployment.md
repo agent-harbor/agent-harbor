@@ -59,11 +59,12 @@ terminated before the migration process exits.
 The combined `DATABASE_URL` path is retained for ordinary self-hosted
 deployments. The managed real-hosted plane uses a stricter process boundary:
 
-| Process                  | Required variables                                                                                                        |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `ah-migrate` one-shot    | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                 |
-| `ah-rest-server` serving | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`         |
-| `ah-admin-api` serving   | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS` |
+| Process                      | Required variables                                                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `ah-migrate` one-shot        | `AH_MIGRATION_DATABASE_URL` and `AH_ORG_CONTEXT_HMAC_KEY`                                                                 |
+| `ah-rest-server` serving     | `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL`, `AH_MAINTENANCE_DATABASE_URL`, and `AH_ORG_CONTEXT_HMAC_KEY`         |
+| `ah-admin-api` serving       | `AH_SERVING_DATABASE_URL`, `AH_ORG_CONTEXT_HMAC_KEY`, `ADMIN_API_BEARER_TOKENS`, and optional `PORTAL_API_SESSION_TOKENS` |
+| `ah server executor-gateway` | `AH_GATEWAY_DATABASE_URL` (the `ah_executor_gateway` login) and, recommended, a stable `AH_NODE_ID`                       |
 
 `DATABASE_URL`, `AH_DATABASE_URL`, and every migration/owner alias are forbidden
 in the real-hosted serving process. The serving URL authenticates directly as
@@ -83,7 +84,27 @@ edges remains valid for superuser-created roles and older PostgreSQL versions;
 every other member edge is removed or rejected.
 It never sets a password; operators must provision
 its password, client certificate, or managed-database identity out of band and
-place that direct credential in `AH_WORKER_DATABASE_URL`. No database DSN is accepted
+place that direct credential in `AH_WORKER_DATABASE_URL`.
+
+The executor-gateway pool (`ah server executor-gateway`, Durable-Execution-State-and-HA.md
+§4) runs as a third product-owned login, `ah_executor_gateway`, named by
+`AH_GATEWAY_DATABASE_URL`. Migration creates it the same way (LOGIN, every
+privileged bit disabled, no password, at most the one inert creator edge) but
+with NOINHERIT and no parent role at all: unlike the delivery login it does not
+inherit `ah_worker`, whose cross-organization authority spans sessions, tasks,
+channel secrets and tenant data keys. It holds exactly the gateway's control
+plane — `server_nodes` (SELECT/INSERT/UPDATE), `executor_gateways`
+(SELECT/INSERT/UPDATE, a relation the request role cannot touch at all),
+read-only by-serial `issued_svids` lookups, `commands` SELECT/DELETE plus UPDATE
+of the claim and result columns only, and `executor_features`
+SELECT/INSERT/DELETE; on the relations under row-level security it reads and
+writes through constant `true` policies scoped to it. The gateway refuses to
+start on any other login (its startup probe checks every one of these
+privileges), and the hosted REST server refuses to start when the login or its
+privileges drift. Provision its credential out of band exactly like the
+delivery login's.
+
+No database DSN is accepted
 in `ah-migrate` command-line arguments or rendered by the hosted NixOS module
 into the Nix store. Both disjoint environment files must carry the same exactly
 32-byte organization-context HMAC key (hex or base64). Migration installs the

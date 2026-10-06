@@ -253,6 +253,8 @@ shares the account name. Web re-authentication records this binding when run wit
 Grok accounts can be verified as stored JSON, but AH does not refresh Grok/xAI usage telemetry until
 xAI exposes account-limit metadata through a stable browser or API surface.
 
+<a id="ah-credentials-reauth"></a>
+
 ### `ah credentials reauth <account-name>`
 
 Re-acquire credentials for an existing account:
@@ -719,6 +721,8 @@ which account to route to now **and** when/where to spend a reset. The heuristic
 default; alternative planners (demand-aware, reserve-holding) plug into the same objective. It is
 surfaced in the WebUI Credentials page as available-resets + expiries + the planner's
 recommendation.
+
+<a id="known-gaps"></a>
 
 ### Known Gaps (work in progress)
 

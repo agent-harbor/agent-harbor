@@ -1,0 +1,85 @@
+#+TITLE: Sandbox Hardening & CLI Cleanup Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Hardcoded Sensitive Path Blacklist Floor in macOS SBPL Generation
+  :last_updated: 2026-09-29
+  :current_milestone: M1
+  :executive_summary: Enforcement of non-negotiable security blacklist on macOS, dynamic path approval persistence, and clean removal of legacy ah agent sandbox CLI alias.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Hardens the macOS sandbox boundary with a mandatory sensitive directory blacklist floor (~/.ssh, ~/.aws, /Library/Keychains) that cannot be overridden, implements persistent storage for interactive path approvals in dynamic mode, and removes the legacy hidden `ah agent sandbox` CLI command in favor of canonical `ah sandbox`.
+  :related_specs: [[file:../specs/Sandboxing/Local-Sandboxing-on-macOS.md][Local-Sandboxing-on-macOS.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]]
+  :END:
+
+  Implementation tracker for macOS sandbox security hardening and CLI cleanup.
+  Resolves the sensitive directory access controls specified in `specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+  and cleans up deprecated CLI syntax following the promotion of `ah sandbox`.
+
+* Milestones
+
+** M1: Hardcoded Sensitive Path Blacklist Floor in macOS SBPL Generation
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] In `crates/ah-sandbox-macos/src/sbpl.rs`, inject explicit deny rules for the security floor:
+      - `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `/Library/Keychains`, `~/Library/Keychains`.
+    - [ ] Ensure that even if a user carves out a parent path (like `$HOME`), the security floor remains blocked.
+
+*** Verification
+    - test_name: cargo test -p ah-sandbox-macos
+      description: Verifies generated SBPL contains explicit deny rules for blacklisted sensitive paths.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-sandbox-macos/src/sbpl.rs
+    - crates/ah-sandbox-macos/src/lib.rs
+
+** M2: macOS Dynamic Mode Path Approval Persistence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Implement persistent storage for interactive path access approvals (`~/.config/agent-harbor/policies/macos_approvals.toml`).
+    - [ ] In dynamic mode, load approved paths and append them as allow rules during SBPL profile generation.
+
+*** Verification
+    - test_name: cargo test -p ah-sandbox-macos --test dynamic_approvals
+      description: Tests persistence round-trip, loading, and revocation of approved path carve-outs.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-sandbox-macos/src/policy_store.rs
+    - crates/ah-sandbox-macos/src/lib.rs
+
+** M3: Clean Removal of Legacy ah agent sandbox CLI Alias
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Remove `AgentCommands::Sandbox` from `crates/ah-cli/src/lib.rs`.
+    - [x] Remove dispatch handler for `AgentCommands::Sandbox` in `crates/ah-cli/src/main.rs`.
+    - [x] Update CLI test suite to verify that `ah agent sandbox` is rejected with command-not-found, guiding users to `ah sandbox`.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-cli --test agent_command_cli
+      description: Verifies ah agent subcommands do not recognize sandbox and ah sandbox works canonically.
+      status: passing
+
+*** Key Source Files
+    - crates/ah-cli/src/lib.rs
+    - crates/ah-cli/src/main.rs
+    - crates/ah-cli/tests/agent_command_cli.rs

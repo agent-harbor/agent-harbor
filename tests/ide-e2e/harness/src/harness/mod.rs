@@ -11,4 +11,4 @@ pub use evidence::{EvidenceBundleSummary, EvidenceInput};
 pub use llm_mock::LlmMockServer;
 pub use scenario_harness::{RestSurfaceKind, ScenarioHarness};
 
-pub(crate) use binaries::resolve_or_build_workspace_binary;
+pub use binaries::resolve_or_build_workspace_binary;

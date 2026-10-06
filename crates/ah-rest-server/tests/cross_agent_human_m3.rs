@@ -114,6 +114,7 @@ async fn test_message_to_human_routes_via_notification_and_reply_returns() {
         kind: request.kind,
         urgency: request.urgency,
         source: request.source.clone(),
+        trust: ah_notification_routing::model::Trust::External,
         payload: NotificationPayload {
             title: request.payload.title.clone(),
             body: request.payload.body.clone(),

@@ -28,6 +28,21 @@ only for explicitly Linux/WSL behavior or a Nix-only operation.
 Git Bash must precede System32's WSL `bash` launcher on `PATH` so Repro's
 `bash` entrypoint selects the native shell.
 
+`repro.nim` requires **reprobuild >= 0.1.4**, because it imports catalog
+packages (`prek`, `jq`, `shfmt`, `taplo`, `wix`, `postgresql`,
+`neovim`, `mingw_gcc`, the `piper`/`whisper` voices, the `electron_builder_*`
+set and others — 22 in total) that 0.1.3 and earlier do not provide under
+those names. Nothing in this repo pins `repro`: it is whatever is on your
+`PATH`, so an older one fails at _parse_ time with a message that names only
+the first missing import and never mentions versions at all:
+
+```text
+repro.nim(88, 33) Error: cannot open file: repro_dsl_stdlib/packages/prek
+```
+
+That is a stale `repro`, not a broken checkout. Check with `repro --version`
+and update it before filing anything against `repro.nim`.
+
 > [!CAUTION]
 > **Do not run `just test-all` as a reflex on the host.** It chains broad
 > Rust, WebUI, Electron, and benchmark work and is rarely the right first

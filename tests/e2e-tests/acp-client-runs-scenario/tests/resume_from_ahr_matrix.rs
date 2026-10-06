@@ -119,9 +119,12 @@ fn prepare_claude_resume_config(
     // Seed the legacy HOME-relative file and the modern CLAUDE_CONFIG_DIR file
     // so every installed release starts non-interactively while sharing the
     // same isolated session store under `<resume_home>/.claude/projects`.
-    write_claude_onboarding_skip(resume_home, project_dir, api_key)
+    let claude_version =
+        acp_client_runs_scenario::version_matrix::nix_scalar_pin("claude-code-default")
+            .context("read claude-code-default pin for onboarding seed")?;
+    write_claude_onboarding_skip(resume_home, project_dir, api_key, &claude_version)
         .context("seed legacy Claude HOME onboarding state")?;
-    write_claude_onboarding_skip(&config_dir, project_dir, api_key)
+    write_claude_onboarding_skip(&config_dir, project_dir, api_key, &claude_version)
         .context("seed Claude config-dir onboarding state")?;
 
     Ok(config_dir)

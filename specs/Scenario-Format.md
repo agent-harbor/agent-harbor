@@ -855,6 +855,8 @@ mocked; AH's delivery path, roster, approval queue, and audit run for real**, so
 propose-edit-submit scenario exercises the real `Session::deliver`, the real approval
 pipeline, and the real attribution rendering.
 
+<a id="supervision-fault-events"></a>
+
 #### Test and Control Events
 
 Events that control test execution and validation.

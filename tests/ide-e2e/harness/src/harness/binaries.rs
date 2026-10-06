@@ -27,6 +27,11 @@ fn workspace_binary(name: &str) -> Option<WorkspaceBinary> {
             bin: "llm-api-proxy",
             env_var: "LLM_API_PROXY_BIN",
         }),
+        "mock-agent" => Some(WorkspaceBinary {
+            package: "mock-agent",
+            bin: "mock-agent",
+            env_var: "AH_MOCK_AGENT_BINARY",
+        }),
         _ => None,
     }
 }
@@ -101,7 +106,14 @@ fn find_built_binary(binary: &str) -> Result<Option<PathBuf>> {
     Ok(candidates.into_iter().find(|path| is_executable_file(path)))
 }
 
-pub(crate) fn resolve_or_build_workspace_binary(name: &str) -> Result<PathBuf> {
+/// Resolve a workspace binary for tests, building it when missing.
+///
+/// Lookup order: `CARGO_BIN_EXE_<bin>`, the per-binary override env var,
+/// then `<CARGO_TARGET_DIR or <repo>/target>/{debug,release}`. The
+/// `CARGO_TARGET_DIR` step is what makes relocated build directories (the
+/// devshell default) work; resolving `target/debug` directly breaks every
+/// suite that spawns a workspace binary.
+pub fn resolve_or_build_workspace_binary(name: &str) -> Result<PathBuf> {
     let spec = workspace_binary(name)
         .with_context(|| format!("no workspace binary specification for `{name}`"))?;
 

@@ -115,7 +115,9 @@ function resolveOutputPath(args: ParsedArgs, goal: string): string {
   const explicit = flagOptional(args, 'output');
   if (explicit) return path.resolve(explicit);
 
-  const directory = path.resolve(flagString(args, 'directory', path.join('specs', 'Public')));
+  // Same default as `ah plan --directory` (crates/ah-cli/src/plan.rs): plans
+  // live in the repository's milestones/ directory.
+  const directory = path.resolve(flagString(args, 'directory', 'milestones'));
   const force = flagBool(args, 'force');
 
   let first: string | undefined;

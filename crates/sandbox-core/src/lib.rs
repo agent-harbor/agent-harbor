@@ -14,7 +14,8 @@ mod tests;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
-    AgentHarborFsOverlayConfig, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager,
+    AgentHarborFsOverlayConfig, MountNamespaceScope, ProcessConfig, ProcessEnvironmentPolicy,
+    ProcessManager, exit_code_for_exec_failure,
 };
 
 #[cfg(feature = "cgroups")]
@@ -31,7 +32,7 @@ pub use sandbox_net::{NetworkConfig, NetworkManager};
 #[cfg(feature = "devices")]
 pub use sandbox_devices::{DeviceConfig, DeviceManager};
 
-pub use sandbox_fs::{FilesystemConfig, FilesystemManager};
+pub use sandbox_fs::{FilesystemConfig, FilesystemManager, policy};
 
 use tracing::{debug, info};
 
@@ -62,6 +63,7 @@ pub struct Sandbox {
     device_manager: Option<sandbox_devices::DeviceManager>,
     filesystem_config: Option<sandbox_fs::FilesystemConfig>,
     filesystem_manager: Option<sandbox_fs::FilesystemManager>,
+    mount_namespace_scope: process::MountNamespaceScope,
 }
 
 impl Default for Sandbox {
@@ -120,6 +122,7 @@ impl Sandbox {
             device_manager: None,
             filesystem_config: None,
             filesystem_manager: None,
+            mount_namespace_scope: process::MountNamespaceScope::default(),
         }
     }
 
@@ -152,6 +155,7 @@ impl Sandbox {
             device_manager: None,
             filesystem_config: None,
             filesystem_manager: None,
+            mount_namespace_scope: process::MountNamespaceScope::default(),
         }
     }
 
@@ -264,6 +268,15 @@ impl Sandbox {
     }
 
     /// Enable filesystem isolation with custom configuration
+    /// Choose how much of the private mount tree the mount namespace builds.
+    /// See [`process::MountNamespaceScope`]; the default is the full sandbox
+    /// tree, so only a caller that wants path preservation *without* process
+    /// isolation (`ah branch exec`) needs this.
+    pub fn with_mount_namespace_scope(mut self, scope: process::MountNamespaceScope) -> Self {
+        self.mount_namespace_scope = scope;
+        self
+    }
+
     pub fn with_filesystem(mut self, config: sandbox_fs::FilesystemConfig) -> Self {
         self.filesystem_config = Some(config.clone());
         self.filesystem_manager = Some(sandbox_fs::FilesystemManager::with_config(config));
@@ -409,11 +422,39 @@ impl Sandbox {
             debug!("Sandbox cgroups initialized and current process attached");
         }
 
-        // Create a process manager with namespace configuration
-        // The namespace creation will happen in the forked child process
+        self.build_process_manager().exec_as_pid1()
+    }
+
+    /// [`exec_process`](Self::exec_process), but reporting the command's own
+    /// exit status instead of collapsing every non-success into one error.
+    ///
+    /// This is what `ah branch exec` / `ah branch enter` use: they are
+    /// transparent launchers, so the status they exit with must be the status
+    /// the command inside the branch view produced, signal deaths included.
+    pub async fn exec_process_status(&mut self) -> Result<std::process::ExitStatus> {
+        info!(
+            "Executing process in sandbox (propagating its status): {:?}",
+            self.process_config
+        );
+
+        #[cfg(feature = "cgroups")]
+        if let Some(ref mut cgroup_manager) = self.cgroup_manager {
+            cgroup_manager.setup_limits()?;
+            cgroup_manager.add_process(std::process::id())?;
+            debug!("Sandbox cgroups initialized and current process attached");
+        }
+
+        self.build_process_manager().exec_as_pid1_status()
+    }
+
+    /// The process manager both exec paths run: namespace config, environment
+    /// policy, the bind mounts every snapshot provider needs, and how much of
+    /// the private mount tree to build.
+    fn build_process_manager(&self) -> process::ProcessManager {
         let mut process_manager = process::ProcessManager::with_config(self.process_config.clone())
             .with_namespace_config(self.namespace_config.clone())
-            .with_environment_policy(self.process_environment_policy);
+            .with_environment_policy(self.process_environment_policy)
+            .with_mount_namespace_scope(self.mount_namespace_scope);
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts
@@ -422,8 +463,7 @@ impl Sandbox {
         if let Some(ref fs_config) = self.filesystem_config {
             process_manager = process_manager.with_filesystem_config(fs_config.clone());
         }
-
-        process_manager.exec_as_pid1()
+        process_manager
     }
 
     /// Stop the sandbox

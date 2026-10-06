@@ -861,6 +861,15 @@ async fn handle_h2_request(
             bail!("HTTP body exceeds {} bytes", MAX_BODY_BYTES);
         }
         request_body.extend_from_slice(&chunk);
+        // h2 leaves flow control to the application: received DATA consumes
+        // the stream and connection windows and WINDOW_UPDATEs go out only
+        // for explicitly released capacity (RFC 9113 §6.9). Without this
+        // release the peer stalls after the 64 KiB initial window, so any
+        // request body larger than that hangs forever with both sides idle.
+        body_stream
+            .flow_control()
+            .release_capacity(chunk.len())
+            .context("release h2 flow-control window")?;
     }
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
@@ -2084,6 +2093,7 @@ async fn send_h2_upstream_response_stream(
     let mut allowlist_scan = allowlist.map(|list| AllowlistPopulator::new(list.clone()));
     let mut saw_sse_terminal = false;
     let mut saw_complete_responses_tool_call = false;
+    let mut saw_responses_tool_call_identity = false;
     while let Some(chunk_result) = upstream_stream.next().await {
         let chunk = match chunk_result {
             Ok(chunk) => chunk,
@@ -2102,6 +2112,13 @@ async fn send_h2_upstream_response_stream(
             && std::str::from_utf8(&response_summary)
                 .ok()
                 .is_some_and(sse_text_has_complete_responses_tool_call);
+        // A steered client resets the stream after `output_item.added` but
+        // before the argument trailers. The announced (name, call_id) is
+        // still expected-event evidence, so track it for the same tolerance.
+        saw_responses_tool_call_identity = terminate_on_sse_terminal
+            && std::str::from_utf8(&response_summary)
+                .ok()
+                .is_some_and(sse_text_has_responses_tool_call_identity);
         // Happens-before handshake: register any complete tool_use command before
         // releasing this chunk to the agent (see the HTTP/1.1 path).
         if let Some(populator) = allowlist_scan.as_mut() {
@@ -2119,19 +2136,23 @@ async fn send_h2_upstream_response_stream(
             terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
             if let Err(error) = send_h2_data(send_stream, Bytes::from(outbound), false).await {
-                if !chunk_has_sse_terminal && !saw_complete_responses_tool_call {
+                if !chunk_has_sse_terminal
+                    && !saw_complete_responses_tool_call
+                    && !saw_responses_tool_call_identity
+                {
                     return Err(error);
                 }
                 // Codex treats the Responses API's `[DONE]` marker as the
                 // authoritative end of an SSE turn and may reset the HTTP/2
-                // stream immediately after consuming it. The complete
-                // upstream response is still valid capture evidence, so let
-                // the caller emit its expected/tool-result events instead of
-                // discarding them because the redundant downstream END_STREAM
-                // raced with that reset.
+                // stream immediately after consuming it. A steered turn may
+                // reset even earlier, right after `output_item.added`. The
+                // retained tool-call evidence is still valid capture
+                // evidence, so let the caller emit its expected/tool-result
+                // events instead of discarding them because the redundant
+                // downstream END_STREAM raced with that reset.
                 tracing::debug!(
                     %error,
-                    "downstream reset HTTP/2 stream after complete SSE response evidence"
+                    "downstream reset HTTP/2 stream after Responses tool-call evidence"
                 );
                 break;
             }
@@ -2143,10 +2164,13 @@ async fn send_h2_upstream_response_stream(
     }
     // Codex may dispatch a Responses tool as soon as its streamed argument
     // deltas form valid JSON, without waiting for the redundant
-    // arguments.done/response.completed/[DONE] trailers. Retaining this
-    // evidence lets the MITM emit the expected event and correlate the later
-    // ToolResult even when the downstream stream reset wins that race.
-    let has_terminal_capture_evidence = saw_sse_terminal || saw_complete_responses_tool_call;
+    // arguments.done/response.completed/[DONE] trailers. A steered turn may
+    // reset even before the deltas, leaving only the announced (name,
+    // call_id). Retaining this evidence lets the MITM emit the expected
+    // event and correlate the later ToolResult even when the downstream
+    // stream reset wins that race.
+    let has_terminal_capture_evidence =
+        saw_sse_terminal || saw_complete_responses_tool_call || saw_responses_tool_call_identity;
     if let Some(state) = stream_rehydrate {
         let (tail, outcome) = state.finish();
         if !tail.is_empty() {
@@ -2730,6 +2754,10 @@ fn sse_text_has_terminal_event(text: &str) -> bool {
 
 fn sse_text_has_complete_responses_tool_call(text: &str) -> bool {
     complete_responses_sse_tool_calls(text).next().is_some()
+}
+
+fn sse_text_has_responses_tool_call_identity(text: &str) -> bool {
+    !observed_responses_tool_call_identities(text).is_empty()
 }
 
 async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
@@ -4005,6 +4033,11 @@ fn expected_events_from_response(
     // response.output_item.done trailer. Reconstruct those calls so a client
     // reset at that legitimate dispatch point still produces expected-event
     // evidence for the recorder's later ToolResult correlation.
+    //
+    // A steered turn resets even earlier, right after `output_item.added`,
+    // leaving only the announced identity. Record that too: the model still
+    // requested the tool. Complete reconstructions above win on ID conflicts
+    // so args-bearing evidence is never displaced by identity-only evidence.
     if path.contains("/responses") {
         let mut seen_tool_use_ids = events
             .iter()
@@ -4019,6 +4052,19 @@ fn expected_events_from_response(
                 events.len(),
                 call.name,
                 call.args,
+                ah_core::expected_events::ApiFormat::OpenAi,
+            );
+            events.push(ExpectedEventData::from_expected_event(&event, session_id));
+        }
+        for (id, name) in observed_responses_tool_call_identities(text) {
+            if !seen_tool_use_ids.insert(id.clone()) {
+                continue;
+            }
+            let event = ah_core::expected_events::ExpectedEvent::new(
+                id,
+                events.len(),
+                name,
+                serde_json::Value::Null,
                 ah_core::expected_events::ApiFormat::OpenAi,
             );
             events.push(ExpectedEventData::from_expected_event(&event, session_id));
@@ -4153,6 +4199,62 @@ fn pending_responses_tool_call<'a>(
         ..Default::default()
     });
     pending.last_mut().expect("pushed pending Responses tool call")
+}
+
+/// Identities (`call_id`, tool name) of Responses tool calls announced by
+/// `response.output_item.added`, whether or not their argument deltas and
+/// trailers arrived.
+///
+/// A steered client (Codex aborting a turn to incorporate a just-delivered
+/// mailbox message) resets the stream mid-item: the model DID request the
+/// tool, but the remaining SSE never flows. The identity alone is sufficient
+/// expected-event evidence — the tool name decides snapshot semantics, and
+/// collaboration tools correlate their result implicitly — so the MITM must
+/// not require complete arguments before recording the request.
+fn observed_responses_tool_call_identities(text: &str) -> Vec<(String, String)> {
+    let mut identities = Vec::new();
+    for line in text.lines() {
+        let Some(data) = line.trim_start().strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if event.get("type").and_then(serde_json::Value::as_str)
+            != Some("response.output_item.added")
+        {
+            continue;
+        }
+        let Some(item) = event.get("item") else {
+            continue;
+        };
+        if !matches!(
+            item.get("type").and_then(serde_json::Value::as_str),
+            Some("function_call" | "custom_tool_call")
+        ) {
+            continue;
+        }
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("call_id")
+            .or_else(|| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        identities.push((id.to_string(), name.to_string()));
+    }
+    identities
 }
 
 fn expected_events_from_json(
@@ -4664,6 +4766,412 @@ mod tests {
             .expect("tunnel task panicked")
             .expect("tunnel failed");
         log.record("reply", &reply);
+    }
+
+    /// Regression: an H2 request body larger than the 64 KiB initial
+    /// flow-control window must be forwarded, not stall forever.
+    ///
+    /// h2 leaves window management to the application: DATA received on a
+    /// stream consumes the stream and connection windows and WINDOW_UPDATEs
+    /// go out only for explicitly released capacity (RFC 9113 §6.9). The
+    /// MITM used to read request bodies without ever releasing, so the
+    /// first body over 64 KiB (a large accumulated codex turn) wedged with
+    /// the client awaiting window updates and the server awaiting body
+    /// bytes — both sides idle, no error, no timeout. Without the release
+    /// below, the client send pends forever and the timeout trips.
+    #[tokio::test]
+    async fn h2_request_body_over_initial_window_is_forwarded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut log = TestLog::new("h2_large_request_body_forwarded");
+        const BODY_LEN: usize = 100 * 1024;
+        log.record("body_len", &BODY_LEN);
+
+        // Mock backend: reads one full HTTP/1.1 POST body, replies 200.
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let backend_addr = backend_listener.local_addr().expect("backend addr");
+        let backend_url = format!("http://{backend_addr}");
+        let received_len = Arc::new(AtomicUsize::new(0));
+        let received_len_task = Arc::clone(&received_len);
+        let backend_task = tokio::spawn(async move {
+            let (mut stream, _) = backend_listener.accept().await.expect("accept backend");
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let body_start = loop {
+                let n = stream.read(&mut chunk).await.expect("read backend head");
+                assert!(n > 0, "backend EOF inside request head");
+                head.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head_text = String::from_utf8_lossy(&head[..body_start]);
+            let content_length: usize = head_text
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            let mut body = head[body_start..].to_vec();
+            while body.len() < content_length {
+                let n = stream.read(&mut chunk).await.expect("read backend body");
+                assert!(n > 0, "backend EOF inside request body");
+                body.extend_from_slice(&chunk[..n]);
+            }
+            received_len_task.store(body.len(), Ordering::SeqCst);
+            let response_body = br#"{"ok":true}"#;
+            let response_head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                response_body.len()
+            );
+            stream.write_all(response_head.as_bytes()).await.expect("write backend head");
+            stream.write_all(response_body).await.expect("write backend body");
+        });
+
+        let routes = HashMap::from([(
+            "example.test".to_string(),
+            MitmRoute {
+                upstream_base_url: backend_url.clone(),
+                custom_backend_base_url: Some(backend_url.clone()),
+            },
+        )]);
+        let context = MitmProxyContext {
+            routes: Arc::new(routes),
+            http_client: reqwest::Client::new(),
+            capture_tx: None,
+            event_tx: None,
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            expected_tools: Arc::new(Mutex::new(HashMap::new())),
+            completed_tools: Arc::new(Mutex::new(HashSet::new())),
+            consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
+            allowlist: None,
+            plaintext_recorder: None,
+            request_record_tee: None,
+        };
+
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut server_io = server_io;
+            handle_h2_connection(&mut server_io, context).await
+        });
+
+        let body = vec![b'x'; BODY_LEN];
+        let exchange = async move {
+            let (mut send_request, connection) =
+                h2::client::handshake(client_io).await.expect("h2 client handshake");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("https://example.test/v1/responses")
+                .header("content-type", "application/json")
+                .body(())
+                .expect("build h2 request");
+            let (response_future, mut send_stream) =
+                send_request.send_request(request, false).expect("h2 send request head");
+            // Queues past the 64 KiB window; the connection driver paces the
+            // flush on WINDOW_UPDATEs the server must emit as it consumes.
+            send_stream
+                .send_data(bytes::Bytes::from(body), true)
+                .expect("h2 send request body");
+            let response = response_future.await.expect("h2 response head");
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let mut response_body = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = response_body.data().await {
+                let chunk = chunk.expect("h2 read response body");
+                received.extend_from_slice(&chunk);
+            }
+            Result::<_, anyhow::Error>::Ok(received)
+        };
+        let received = tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+            .await
+            .expect("h2 100 KiB exchange timed out: flow-control window never replenished")
+            .expect("h2 exchange failed");
+        assert_eq!(received, br#"{"ok":true}"#.as_slice());
+        log.record("response_body_len", &received.len());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), backend_task)
+            .await
+            .expect("backend task timed out")
+            .expect("backend task panicked");
+        assert_eq!(
+            received_len.load(Ordering::SeqCst),
+            BODY_LEN,
+            "backend must receive the full 100 KiB body"
+        );
+        log.record("backend_received_len", &received_len.load(Ordering::SeqCst));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .expect("server task timed out")
+            .expect("server task panicked")
+            .expect("h2 server failed");
+    }
+
+    /// SSE prefix of a steered Responses turn: a completed assistant message
+    /// followed by a tool-call `output_item.added` whose argument trailers
+    /// never arrive because the client reset the stream. Shape mirrors the
+    /// production capture where Codex aborted the parent's interrupt turn to
+    /// incorporate a just-delivered worker FINAL_ANSWER.
+    fn steered_interrupt_sse_prefix() -> String {
+        [
+            "event: response.created",
+            r#"data: {"type":"response.created","response":{"id":"resp-steer","object":"response","status":"in_progress","output":[]}}"#,
+            "",
+            "event: response.output_item.added",
+            r#"data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg-1","type":"message","role":"assistant","status":"in_progress","content":[]}}"#,
+            "",
+            "event: response.output_item.done",
+            r#"data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg-1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}}"#,
+            "",
+            "event: response.output_item.added",
+            r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc-1","name":"interrupt_agent","call_id":"codex-interrupt-tests","status":"in_progress","arguments":"","namespace":"collaboration"}}"#,
+            "",
+        ]
+        .join("\n")
+    }
+
+    /// Regression: the announced (name, call_id) of a Responses tool call is
+    /// expected-event evidence even when a steered client resets the stream
+    /// before the argument trailers. Without this, the MITM discards the
+    /// exchange and the snapshot never records (14/15).
+    #[test]
+    fn steered_responses_item_identity_is_expected_evidence() {
+        let mut log = TestLog::new("steered_responses_item_identity");
+        let prefix = steered_interrupt_sse_prefix();
+        log.record("prefix_len", &prefix.len());
+
+        assert!(
+            !sse_text_has_complete_responses_tool_call(&prefix),
+            "added-only prefix must not count as a complete tool call"
+        );
+        assert!(
+            sse_text_has_responses_tool_call_identity(&prefix),
+            "added-only prefix must count as tool-call identity evidence"
+        );
+
+        let events =
+            expected_events_from_response(prefix.as_bytes(), "api.openai.com", "/v1/responses");
+        assert_eq!(events.len(), 1, "identity-only call must yield one event");
+        let event = &events[0];
+        assert_eq!(
+            event.tool_use_id_str().expect("tool id"),
+            "codex-interrupt-tests"
+        );
+        assert_eq!(event.tool_name_str().expect("tool name"), "interrupt_agent");
+        assert!(event.may_modify_fs, "interrupt_agent may modify the fs");
+        log.record("identity_event", &event.tool_use_id_str());
+
+        // A complete stream must still yield exactly one args-bearing event:
+        // complete reconstructions win over identity-only evidence.
+        let complete = format!(
+            "{prefix}event: response.function_call_arguments.done\ndata: {{\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc-1\",\"call_id\":\"codex-interrupt-tests\",\"output_index\":1,\"arguments\":\"{{\\\"target\\\":\\\"/root/cleanup_probe\\\"}}\"}}\n\nevent: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"type\":\"function_call\",\"id\":\"fc-1\",\"name\":\"interrupt_agent\",\"call_id\":\"codex-interrupt-tests\",\"status\":\"completed\",\"arguments\":\"{{\\\"target\\\":\\\"/root/cleanup_probe\\\"}}\"}}}}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-steer\",\"status\":\"completed\",\"output\":[]}}}}\n\ndata: [DONE]\n\n"
+        );
+        assert!(sse_text_has_complete_responses_tool_call(&complete));
+        let events =
+            expected_events_from_response(complete.as_bytes(), "api.openai.com", "/v1/responses");
+        assert_eq!(
+            events.len(),
+            1,
+            "complete call must yield exactly one event"
+        );
+        assert_eq!(
+            events[0].tool_use_id_str().expect("tool id"),
+            "codex-interrupt-tests"
+        );
+    }
+
+    /// Regression: when the downstream resets an H2 SSE stream after the MITM
+    /// has retained tool-call identity evidence, the exchange must still
+    /// complete (capture + expected events) instead of failing the stream.
+    ///
+    /// Models a steered Codex turn: the backend streams a message plus a
+    /// tool-call `output_item.added`, the client aborts mid-item, and the
+    /// backend's next chunk then fails to forward. The retained identity
+    /// must flow to the recorder as an expected event.
+    #[tokio::test]
+    async fn steered_h2_stream_reset_after_tool_call_identity_is_tolerated() {
+        let mut log = TestLog::new("steered_h2_stream_reset_tolerated");
+        let prefix = steered_interrupt_sse_prefix();
+        let delta = "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc-1\",\"call_id\":\"codex-interrupt-tests\",\"output_index\":1,\"delta\":\"{\\\"target\\\": \"}\n\n";
+        log.record("prefix_len", &prefix.len());
+
+        // Mock backend: chunked SSE prefix, a pause so the client aborts,
+        // one more chunk (its forward fails), then silence.
+        let backend_prefix = prefix.clone();
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let backend_addr = backend_listener.local_addr().expect("backend addr");
+        let backend_url = format!("http://{backend_addr}");
+        let backend_task = tokio::spawn(async move {
+            let (mut stream, _) = backend_listener.accept().await.expect("accept backend");
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let body_start = loop {
+                let n = stream.read(&mut chunk).await.expect("read backend head");
+                assert!(n > 0, "backend EOF inside request head");
+                head.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head_text = String::from_utf8_lossy(&head[..body_start]);
+            let content_length: usize = head_text
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            let mut body = head[body_start..].to_vec();
+            while body.len() < content_length {
+                let n = stream.read(&mut chunk).await.expect("read backend body");
+                assert!(n > 0, "backend EOF inside request body");
+                body.extend_from_slice(&chunk[..n]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write backend head");
+            stream
+                .write_all(format!("{:x}\r\n{backend_prefix}\r\n", backend_prefix.len()).as_bytes())
+                .await
+                .expect("write SSE prefix");
+            stream.flush().await.expect("flush SSE prefix");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stream
+                .write_all(format!("{:x}\r\n{delta}\r\n", delta.len()).as_bytes())
+                .await
+                .expect("write SSE delta");
+            stream.flush().await.expect("flush SSE delta");
+            std::future::pending::<()>().await;
+        });
+
+        let routes = HashMap::from([(
+            "example.test".to_string(),
+            MitmRoute {
+                upstream_base_url: backend_url.clone(),
+                custom_backend_base_url: Some(backend_url.clone()),
+            },
+        )]);
+        let (capture_tx, mut capture_rx) = tokio::sync::broadcast::channel(16);
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(64);
+        let context = MitmProxyContext {
+            routes: Arc::new(routes),
+            http_client: reqwest::Client::new(),
+            capture_tx: Some(capture_tx),
+            event_tx: Some(event_tx),
+            request_shield_runtime: None,
+            response_rehydrator: None,
+            shield_event_tx: None,
+            pattern_event_tx: None,
+            expected_tools: Arc::new(Mutex::new(HashMap::new())),
+            completed_tools: Arc::new(Mutex::new(HashSet::new())),
+            consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
+            allowlist: None,
+            plaintext_recorder: None,
+            request_record_tee: None,
+        };
+
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut server_io = server_io;
+            handle_h2_connection(&mut server_io, context).await
+        });
+
+        // Client: read the SSE prefix, then steer — drop the whole
+        // connection so the server's next forward fails mid-item.
+        let exchange = async move {
+            let (mut send_request, connection) =
+                h2::client::handshake(client_io).await.expect("h2 client handshake");
+            let connection_task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let request_body = br#"{"model":"gpt-4o","input":[]}"#;
+            let request = http::Request::builder()
+                .method("POST")
+                .uri("https://example.test/v1/responses")
+                .header("content-type", "application/json")
+                .body(())
+                .expect("build h2 request");
+            let (response_future, mut send_stream) =
+                send_request.send_request(request, false).expect("h2 send request head");
+            send_stream
+                .send_data(bytes::Bytes::from_static(request_body), true)
+                .expect("h2 send request body");
+            let response = response_future.await.expect("h2 response head");
+            assert_eq!(response.status(), http::StatusCode::OK);
+            let mut response_body = response.into_body();
+            let mut received = Vec::new();
+            loop {
+                let chunk = response_body
+                    .data()
+                    .await
+                    .expect("upstream SSE must keep flowing until the client steers")?;
+                received.extend_from_slice(&chunk);
+                if received
+                    .windows(b"codex-interrupt-tests".len())
+                    .any(|w| w == b"codex-interrupt-tests")
+                {
+                    break;
+                }
+            }
+            drop(response_body);
+            drop(send_request);
+            connection_task.abort();
+            Result::<_, anyhow::Error>::Ok(received.len())
+        };
+        let received_len = tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+            .await
+            .expect("steered h2 exchange timed out")
+            .expect("steered h2 exchange failed");
+        log.record("client_received_len", &received_len);
+
+        // The reset must be tolerated: capture recorded, identity emitted.
+        tokio::time::timeout(std::time::Duration::from_secs(15), server_task)
+            .await
+            .expect("server task timed out")
+            .expect("server task panicked")
+            .expect("steered h2 stream must be tolerated, not failed");
+        let capture = tokio::time::timeout(std::time::Duration::from_secs(5), capture_rx.recv())
+            .await
+            .expect("capture recv timed out")
+            .expect("capture channel closed");
+        assert_eq!(capture.status, 200);
+        assert_eq!(capture.response_body_bytes, prefix.len() + delta.len());
+        log.record("capture_response_body_bytes", &capture.response_body_bytes);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let found = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break false;
+            }
+            let event = tokio::time::timeout(remaining, event_rx.recv())
+                .await
+                .expect("event recv timed out")
+                .expect("event channel closed");
+            if let ExpectedEventRequest::Event(data) = event {
+                if data.tool_use_id_str().ok() == Some("codex-interrupt-tests")
+                    && data.tool_name_str().ok() == Some("interrupt_agent")
+                {
+                    assert!(data.may_modify_fs);
+                    log.record("identity_event_id", &data.tool_use_id_str());
+                    break true;
+                }
+            }
+        };
+        assert!(found, "expected event for the steered tool-call identity");
+        backend_task.abort();
     }
 
     #[test]

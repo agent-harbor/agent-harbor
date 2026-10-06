@@ -91,6 +91,7 @@ import repro_dsl_stdlib/packages/addlicense
 import repro_dsl_stdlib/packages/jq
 import repro_dsl_stdlib/packages/clang
 import repro_dsl_stdlib/packages/go
+import repro_dsl_stdlib/packages/dotnet_sdk
 import repro_dsl_stdlib/packages/ninja
 import repro_dsl_stdlib/packages/mingw_gcc
 import repro_dsl_stdlib/packages/neovim
@@ -223,6 +224,30 @@ package agentHarbor:
     "mingw-gcc"
     "ninja >=1.13"
     "go >=1.25"
+
+    ## The .NET SDK, for the WPF computer-use fixture
+    ## (``fixtures/computer-use/wpf``), which is the application every
+    ## Computer-Use M4 milestone asserts against.
+    ##
+    ## It is here rather than installed on the runner because a toolchain
+    ## that is not declared is a toolchain nobody can reproduce — the same
+    ## argument this repository already makes for refusing ``appium driver
+    ## install mac2``. Measured on the win-arm64 guest: the catalog's
+    ## ``dotnet-sdk`` archive carries an arm64
+    ## ``shared\Microsoft.WindowsDesktop.App`` and the matching
+    ## ``packs\Microsoft.WindowsDesktop.App.Ref``, which is the part that
+    ## actually decides whether WPF builds and runs on ARM64 — the base
+    ## runtime alone does not. With those present the fixture builds with
+    ## ``--source`` pointed at a nonexistent directory, so the build needs no
+    ## NuGet fetch.
+    ##
+    ## ``>=10`` and not ``>=8``: the catalog's realization ships exactly one
+    ## runtime band, a framework-dependent app does not roll forward across a
+    ## major version, and the fixture used to target ``net8.0-windows`` — so
+    ## it compiled and then refused to start against this SDK. The fixture now
+    ## targets the band the SDK provides; see the comment in
+    ## ``fixtures/computer-use/wpf/Fixture.csproj``.
+    "dotnet-sdk >=10"
 
     ## Servers the suites run against rather than mock. Each one exists
     ## here because its absence turns a test into a silent skip:

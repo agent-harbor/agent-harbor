@@ -10,8 +10,8 @@
 //!   no bytes have been sent;
 //! * `in_flight` means the side effect may have started, so an expired lease is
 //!   quarantined as `uncertain`, never blindly retried;
-//! * `acknowledged` means the structured consumer accepted the stable operation
-//!   id; finalization can be retried without repeating transport;
+//! * `acknowledged` means the transport accepted the stable operation id;
+//!   finalization can be retried without repeating transport;
 //! * `delivered` is committed in the same transaction as canonical history and
 //!   any suggestion/feedback terminal state.
 //!

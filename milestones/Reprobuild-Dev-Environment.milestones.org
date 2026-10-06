@@ -2459,7 +2459,7 @@
           Worth revisiting if it bites again.
     - [X] CI jobs that bypassed the declared dev env and installed a
           toolchain in YAML — the pattern
-          [CI: Shared Deterministic Dev Environment](../../../metacraft-dev-guidelines/policies/ci-shared-dev-env.md)
+          [CI: Shared Deterministic Dev Environment](../../metacraft-dev-guidelines/policies/ci-shared-dev-env.md)
           forbids first. Found by auditing this repository's own workflows
           against that policy after the Windows legs were cleaned up. Two of
           the three are fixed; the third is a different kind of problem and

@@ -38,7 +38,8 @@ pub use answer::{StructuredAnswer, build_answer};
 pub use capabilities::{
     AgentCapability, AgentMode, AnswerTransport, InvalidReason, ModeEntryMechanism, ModeResolution,
     QuestionAgent, QuestionMechanism, QuestionTransport, QuestionValidity, REGISTRY, VersionScope,
-    capability_for, classify, classify_native, classify_question, resolve_mode_entry,
+    capability_for, classify, classify_native, classify_question, genuine_question_tool_names,
+    resolve_mode_entry, resolve_version_scoped, version_at_or_above,
 };
 pub use modes::{
     AgentModeDescriptor, ApprovalBehavior, FeatureResolution, MODES, ModeFacets, mode_descriptor,

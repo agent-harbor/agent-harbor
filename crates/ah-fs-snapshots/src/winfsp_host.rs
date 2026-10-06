@@ -67,6 +67,11 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct WinFspHost {
     child: Option<ChildHandle>,
     mount_point: PathBuf,
+    /// Backstore base the host allocated its leased session backstore
+    /// under (`None` when the caller chose the backstore itself). Swept on
+    /// drop, after the host is dead, so a private host leaves nothing
+    /// behind — see [`host_managed_backstore_base`].
+    backstore_base: Option<PathBuf>,
 }
 
 /// Carries everything we need to clean up a spawned host:
@@ -221,9 +226,11 @@ impl WinFspHost {
         let (child_pid, job_handle) =
             spawn_host_and_wait(mount_point, ready_timeout, extra_args, HostJob::Private)?;
 
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Ok(Self {
             child: Some(ChildHandle::new(child_pid, job_handle)),
             mount_point: mount_point.to_path_buf(),
+            backstore_base: host_managed_backstore_base(extra_args, &cwd),
         })
     }
 
@@ -375,8 +382,80 @@ impl Drop for WinFspHost {
         if let Some(child) = self.child.take() {
             // SIGTERM-equivalent on Windows is `TerminateProcess`. The
             // host's own Drop unmounts via WinFsp.
-            let _ = kill_child_silent(child.id());
+            //
+            // Wait for the process to be gone before sweeping: its
+            // backstore lease is released only when its handles are, and a
+            // sweep that ran first would (correctly) see it as live and
+            // leave the backstore behind.
+            let exited = terminate_and_wait(child.id(), HOST_EXIT_TIMEOUT);
+            drop(child);
+            if exited {
+                if let Some(base) = self.backstore_base.take() {
+                    let report = agentharborfs_core::session_backstore::sweep_backstore_base(&base);
+                    tracing::debug!(
+                        base = %base.display(),
+                        reclaimed = report.reclaimed.len(),
+                        live = report.live.len(),
+                        failed = report.failed.len(),
+                        "swept AgentHarborFS session backstores after stopping a private host"
+                    );
+                }
+            }
         }
+    }
+}
+
+/// How long [`WinFspHost`]'s drop waits for the killed host to exit.
+const HOST_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The backstore base under which a host started with `extra_args` will
+/// allocate its leased session backstore, or `None` when the arguments put
+/// the backstore somewhere the caller owns (`--backstore-root`,
+/// `--config`) or keep it in memory.
+///
+/// Mirrors `agentharborfs-winfsp-host`'s `build_config_from_cli`: the
+/// workspace is `--workspace-root` when given, else detected from `cwd`
+/// exactly as the host detects it from its own (inherited) CWD. The
+/// placement decision reads the same environment the host inherits.
+pub(crate) fn host_managed_backstore_base(extra_args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut args = extra_args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--backstore-root") | Some("--config") => return None,
+            Some("--backstore") => {
+                if args.next().and_then(|v| v.to_str()) == Some("in-memory") {
+                    return None;
+                }
+            }
+            Some("--workspace-root") => workspace = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    let workspace = match workspace {
+        Some(ws) => ws,
+        None => agentharborfs_core::workspace::detect_workspace_root(cwd)?,
+    };
+    Some(agentharborfs_core::config::backstore_placement_for_workspace(&workspace).base)
+}
+
+/// `TerminateProcess` + wait for the process to actually be gone. Returns
+/// `true` once it has exited (or could not be opened because it already
+/// had), `false` if it was still running at the deadline.
+fn terminate_and_wait(pid: u32, timeout: Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return true;
+        }
+        let _ = TerminateProcess(handle, 1);
+        let waited = WaitForSingleObject(handle, timeout.as_millis().min(u32::MAX as u128) as u32);
+        CloseHandle(handle);
+        waited == WAIT_OBJECT_0
     }
 }
 

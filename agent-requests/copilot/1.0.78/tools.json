@@ -1,0 +1,571 @@
+[
+  {
+    "function": {
+      "description": "Runs a Bash command.\n* The \"command\" parameter does NOT need to be XML-escaped.\n* You can run Python, Node.js and Go code with `python`, `node` and `go`.\n* Sync sessions are discarded after the command completes. Use async mode for sessions that need follow-up interaction.\n* `initial_wait` must be 30-600 seconds. Use short waits for commands that you can leave running in the background — you'll be notified when commands complete. Use longer waits (120+ seconds) for commands that you need to wait for.\n* If a command hasn't completed within initial_wait, it returns partial output and continues running. Use `read_bash` for more output or `stop_bash` to stop it.\n* You can install Linux, Python, JavaScript and Go packages with the `apt`, `pip`, `npm` and `go` commands.",
+      "name": "bash",
+      "parameters": {
+        "properties": {
+          "command": {
+            "description": "The Bash command and arguments to run.",
+            "type": "string"
+          },
+          "description": {
+            "description": "A short human-readable description of what the command does, limited to 100 characters, for example \"List files in the current directory\", \"Install dependencies with npm\" or \"Run RSpec tests\".",
+            "type": "string"
+          },
+          "detach": {
+            "description": "(Optional) Only valid when mode=\"async\". If true, the process runs as a fully independent background process that persists even after agent shutdown (ALWAYS use for servers, daemons, and any process that must stay alive). If false or omitted, the async process is attached to the session and WILL BE KILLED when session shuts down.",
+            "type": "boolean"
+          },
+          "initial_wait": {
+            "description": "(Optional) Time in seconds to wait for initial output when mode is \"sync\". The command continues running in the background after this time. Default is 30 seconds if not provided. Increase to 120+ seconds for any command you're not confident should finish quickly.",
+            "type": "number"
+          },
+          "mode": {
+            "description": "Execution mode: \"sync\" runs synchronously and waits for completion (default), \"async\" runs in the background. You can read output from \"async\" commands using the `read_bash` tool.",
+            "enum": [
+              "sync",
+              "async"
+            ],
+            "type": "string"
+          },
+          "shellId": {
+            "description": "(Optional) Identifier for this command execution. Use to track the command with read_bash and stop_bash. Each command runs in a fresh process that starts in the session working directory (a reused shellId keeps the directory its shell was created in) — environment variables and any cd do not persist across calls. For independent probes, use separate calls or ;. Prefer short inspect-then-act-then-verify loops over dense one-liner chains.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "description"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Tool for making string replacements in files.\n* Replaces exactly one occurrence of `old_str` with `new_str` in the specified file\n* When called multiple times in a single response, edits are independently made in the order calls are specified\n* The `old_str` parameter must match EXACTLY one or more consecutive lines from the original file\n* If `old_str` is not unique in the file, replacement will not be performed\n* Make sure to include enough context in `old_str` to make it unique\n* Path *MUST* be absolute",
+      "name": "edit",
+      "parameters": {
+        "properties": {
+          "new_str": {
+            "description": "The new string to replace old_str with.",
+            "type": "string"
+          },
+          "old_str": {
+            "description": "The string in the file to replace. Leading and ending whitespaces from file content should be preserved!",
+            "type": "string"
+          },
+          "path": {
+            "description": "Full absolute path to file to edit. File MUST exist to edit.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Tool for viewing files and directories.\n* If `path` is an image file, returns the image as base64-encoded data along with its MIME type.\n* If `path` is any other type of file, `view` displays the content with line numbers prefixed to each line in the format `N. ` where N is the line number (e.g., `1. `, `2. `, etc.).\n* If `path` is a directory, `view` lists non-hidden files and directories up to 2 levels deep\n* Path *MUST* be absolute\n* Files larger than 20KB are truncated. Use `view_range` to read specific sections of large files instead of reading the whole file.",
+      "name": "view",
+      "parameters": {
+        "properties": {
+          "forceReadLargeFiles": {
+            "description": "When true, skips the large file size check and reads the entire file. Default is false. Only use when you specifically need the full file content and are willing to use context tokens.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Full absolute path to file or directory. File MUST exist to view.",
+            "type": "string"
+          },
+          "view_range": {
+            "description": "Optional parameter when `path` points to a file. If none is given, the full file is shown. If provided, the file will be shown in the indicated line number range, e.g. [11, 12] will show lines 11 and 12. Indexing at 1 to start. Setting `[start_line, -1]` shows all lines from `start_line` to the end of the file. **Prefer view_range for large files** — files are truncated at 20KB.",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Tool for creating new files.\n* Creates a new file with the specified content at the given path\n* Cannot be used if the specified path already exists\n* Parent directories must exist before creating the file\n* Path *MUST* be absolute",
+      "name": "create",
+      "parameters": {
+        "properties": {
+          "file_text": {
+            "description": "The content of the file to be created.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Full absolute path to file to create. File MUST not exist before creating.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "file_text"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Fetches documentation about you, the GitHub Copilot CLI, and your capabilities. Use this tool when the user asks how to use you, what you can do, or about specific features of the GitHub Copilot CLI.",
+      "name": "fetch_copilot_cli_documentation",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Fast file pattern matching using glob patterns. Find files by name patterns.",
+      "name": "glob",
+      "parameters": {
+        "properties": {
+          "paths": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "A single directory as a string or multiple directories as an array. Defaults to current working directory. Do not join multiple paths into one string. IMPORTANT: Omit this field to use the default directory - DO NOT enter 'undefined' or 'null'"
+          },
+          "pattern": {
+            "description": "The glob pattern to match files against (e.g., \"**/*.js\", \"src/**/*.ts\", \"*.{ts,tsx}\")",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Fast and precise code search using ripgrep. Search for patterns in file contents.",
+      "name": "grep",
+      "parameters": {
+        "properties": {
+          "-A": {
+            "description": "Lines of context after match (requires output_mode: \"content\")",
+            "type": "number"
+          },
+          "-B": {
+            "description": "Lines of context before match (requires output_mode: \"content\")",
+            "type": "number"
+          },
+          "-C": {
+            "description": "Lines of context before and after match (requires output_mode: \"content\")",
+            "type": "number"
+          },
+          "-i": {
+            "description": "Case insensitive search",
+            "type": "boolean"
+          },
+          "-n": {
+            "description": "Show line numbers (requires output_mode: \"content\")",
+            "type": "boolean"
+          },
+          "glob": {
+            "description": "Glob pattern to filter files (e.g., \"*.js\", \"*.{ts,tsx}\")",
+            "type": "string"
+          },
+          "head_limit": {
+            "description": "Limit output to first N results",
+            "type": "number"
+          },
+          "multiline": {
+            "description": "Enable multiline mode where patterns can span lines. Default: false. Use for cross-line patterns.",
+            "type": "boolean"
+          },
+          "output_mode": {
+            "description": "Output format. Defaults to \"files_with_matches\". \"content\": Shows matching lines (supports context flags and line numbers). \"files_with_matches\": Shows only file paths. \"count\": Shows match counts per file",
+            "enum": [
+              "content",
+              "files_with_matches",
+              "count"
+            ],
+            "type": "string"
+          },
+          "paths": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "A single directory as a string or multiple directories as an array. Defaults to current working directory. Do not join multiple paths into one string. IMPORTANT: Omit this field to use the default directory - DO NOT enter 'undefined' or 'null'"
+          },
+          "pattern": {
+            "description": "The regular expression pattern to search for in file contents",
+            "type": "string"
+          },
+          "type": {
+            "description": "File type filter (e.g., \"js\", \"py\", \"rust\", \"go\", \"java\"). Common aliases like \"tsx\"/\"jsx\" are normalized to ripgrep types (\"ts\"/\"js\").",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Lists all active and completed background agents.\n* Shows the status of running, idle, completed, failed, and cancelled background agents.\n* Use list_agents only when the user asks for an overview or no usable agent_id is in recent context.\n* For status checks or follow-ups, pass each agent_id from task results or notifications directly to read_agent or write_agent.\n* Idle agents are ready to receive follow-up messages with write_agent.\n* Set include_completed: false to only show running and idle agents.\n* Entries marked '(one-shot)' are MCP background tasks: use read_agent to retrieve results, but write_agent is not supported — start a fresh task to send new input.\n* Omit scope for the default nearby view, or use scope to list siblings, children, or the whole visible agent tree.",
+      "name": "list_agents",
+      "parameters": {
+        "properties": {
+          "include_completed": {
+            "description": "Whether to include completed and failed agents in the list. Default is true.",
+            "type": "boolean"
+          },
+          "scope": {
+            "description": "Agent relationship scope to list. Omit for the default nearby view. Use 'siblings' for peer agents, 'children' for agents launched by this session or agent, and 'all' for read-only inspection across the visible agent tree.",
+            "enum": [
+              "siblings",
+              "children",
+              "all"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Lists all active Bash sessions.\n* Returns information about all currently running Bash sessions.\n* Useful for discovering shellIds to use with read_bash, or stop_bash.\n* Shows shellId, command, mode, PID, status, and whether there is unread output.",
+      "name": "list_bash",
+      "parameters": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Retrieves the status and results of a background agent.\n* Use this tool directly with each known agent_id from task results or notifications.\n* Returns the agent status (running, idle, completed, failed, cancelled) and results if available.\n* You will be automatically notified when background agents complete - use this tool to retrieve unread output after notification.\n* After a notification, a good default is to call this tool once with wait: true to retrieve the result. If it still shows running, stop there for this response.\n* For multi-turn agents, returns the full turn-by-turn response history.\n* Use since_turn as an inclusive 0-based start turn (e.g., since_turn: 0 returns turn 0+).\n* Set wait: true to block until the agent completes (with optional timeout).\n* If the agent is idle (waiting for messages), returns its turn history and latest response.\n* If the agent is still running and wait is false, returns current status.",
+      "name": "read_agent",
+      "parameters": {
+        "properties": {
+          "agent_id": {
+            "description": "The ID of the background agent to read results from. This is returned when starting an agent with mode: \"background\".",
+            "type": "string"
+          },
+          "since_turn": {
+            "description": "Inclusive 0-based start index. For example, since_turn: 0 returns turns 0, 1, ...\n\n{minimum: 0}",
+            "type": "integer"
+          },
+          "timeout": {
+            "description": "Maximum time in seconds to wait if wait is true. Default is 30, maximum is 180.",
+            "type": "number"
+          },
+          "wait": {
+            "description": "If true, wait for the agent to complete before returning. If false (default), return immediately with current status.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Reads output from a Bash command.\n* Reads output from the Bash session identified by shellId.\n* The shellId MUST be the same one used to invoke the bash command.\n* You will be automatically notified when background commands complete - use this tool to retrieve the full output after notification.\n* Use a long delay (120+ seconds) if you're actively waiting for the command to finish, but use a short delay (5-10s) if you're doing a one-off check of the status since you'll be notified on completion.\n* You can call this tool multiple times while a command is still running; repeated reads may return the accumulated output so far.",
+      "name": "read_bash",
+      "parameters": {
+        "properties": {
+          "delay": {
+            "description": "The amount of time in seconds to wait before reading the output.",
+            "type": "number"
+          },
+          "shellId": {
+            "description": "The ID of the shell session used to invoke the Bash command. Look back to the bash call to find the shellId.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "shellId",
+          "delay"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Execute read-only DuckDB SQL queries against the cloud session store. Use this proactively when the user asks about:\n   - What they've worked on recently or in the past (\"what did I do last week?\", \"have I worked on X before?\")\n   - Prior approaches to similar problems (\"how did I handle auth last time?\")\n   - Project history and file changes (\"what changes did I make to the API?\")\n   - Sessions linked to PRs, issues, or commits (\"what session created PR #42?\")\n   - Temporal queries (\"what was I doing yesterday?\")\n   Prefer this over store_memory for retrieving historical context — it queries ALL past sessions automatically.\n\nResults may include rows from both cloud and local session stores. A `_query_source` column indicates the origin (`cloud` or `local`). Local results are best-effort and may be omitted if the query uses DuckDB-only syntax unsupported by SQLite. Each backend is independently capped at 10,000 rows. Set `source` to `local` to query only the local session store (SQLite syntax) instead of the cloud store.\n\n**IMPORTANT — SQL dialect depends on `source`**: The default cloud store (`source: \"cloud\"`, or omitted) uses **DuckDB** syntax. When you set `source: \"local\"`, the query runs against a local **SQLite** database, so DuckDB-only constructs below (`now() - INTERVAL ...`, `ILIKE`, `date_diff`, `contains`) are NOT available — use SQLite equivalents instead (`LIKE`, `(julianday(end) - julianday(start)) * 1440` for minutes, `instr`). Local timestamp columns mix SQLite's `'YYYY-MM-DD HH:MM:SS'` format and ISO `'YYYY-MM-DDTHH:MM:SS.sssZ'` text, which only compare safely at day granularity — for time filters, compare the 10-char date prefix of BOTH sides, e.g. `substr(created_at, 1, 10) >= date('now', '-7 days')`, not `created_at > datetime('now', '-7 days')`. **YOU MUST** run one query per call, **DO NOT** combine multiple statements with semicolons.\n- Date arithmetic: `now() - INTERVAL '1 day'`, `now() - INTERVAL '7 days'`\n- Use `ILIKE` (case-insensitive) for text search on the cloud store — no FTS5/MATCH there. On the local store (`source: \"local\"`) `ILIKE` is unavailable: use `LIKE`, or full-text search via the local FTS5 `search_index` table with `MATCH`.\n- Use `date_diff('minute', start, end)` for duration calculations\n- String functions: `substr()`, `length()`, `contains()` all work\n- **Always use `COALESCE()` or `WHERE column IS NOT NULL`** to guard against NULL values — many columns are nullable and will cause errors if passed to functions like `length()` or `substr()`\n\n**Performance (CRITICAL — queries that ignore these rules WILL time out):**\n- Tables are large: `turns` can have 50,000+ rows, `events` 100,000+ rows, `sessions` 1,000+ rows per user.\n- **Always add a time filter** — e.g., `WHERE timestamp > now() - INTERVAL '7 days'` for turns/events, or `WHERE created_at > now() - INTERVAL '7 days'` for sessions/session_refs. Start with 7 days, widen only if needed.\n- **Never ILIKE-scan `turns` or `events` without first narrowing by time or session_id** — `WHERE turns.user_message ILIKE '%pattern%'` or `WHERE events.user_content ILIKE '%pattern%'` over all rows will time out.\n- **Avoid multi-table JOINs with ILIKE on the unfiltered side** — e.g., `JOIN turns t ... WHERE t.user_message ILIKE '%...'` without a time filter is guaranteed to time out.\n- **Always include exact-match filters with ILIKE** — combine ILIKE with predicates like `session_refs.ref_type = 'pr'`, `events.type = '...'`, or `session_id = '...'` to narrow the dataset. ILIKE alone on large tables will time out.\n- **Prefer `session_refs` for PR/issue lookups** — `WHERE session_refs.ref_type = 'pr'` is much faster than ILIKE-scanning turns for \"pull request\".\n- **Break complex queries into steps** — first find session_ids with a simple filtered query, then query details for those specific sessions in a follow-up call.\n- **Always use LIMIT** (e.g., LIMIT 50).\n- **Select only the columns you need** — the storage is columnar, so fewer columns = dramatically faster queries. Never use `SELECT *`.\n- **Include `session_id` in WHERE/JOIN conditions whenever possible** — queries filtered or joined on `session_id` are significantly faster because the storage is partitioned by it.\n\n**Available tables:**\n- `sessions` — id, task_id, cwd, repository, branch, summary, agent_name, agent_description, created_at (TIMESTAMP), updated_at (TIMESTAMP). Use `agent_name` for exact-match filtering by agent type (e.g., 'Copilot Code Review', 'Copilot Coding Agent', 'Copilot CLI') instead of ILIKE-scanning summary. `task_id` is the cloud task identifier (the UUID in a `.../tasks/<task_id>` URL) — filter on it to resolve a session from a task URL.\n- `turns` — session_id, turn_index, user_message, assistant_response, timestamp (TIMESTAMP)\n- `checkpoints` — session_id, checkpoint_number, title, overview, created_at (TIMESTAMP)\n- `session_files` — session_id, file_path, tool_name (edit/create), turn_index, first_seen_at (TIMESTAMP)\n- `session_refs` — session_id, ref_type (commit/pr/issue), ref_value, turn_index, created_at (TIMESTAMP)\n- `events` — one row per session event (~90 columns). Key columns: session_id, timestamp, type (e.g. 'user.message', 'assistant.message', 'tool.execution_complete'), agent_name, agent_description, user_content, assistant_content, tool_start_name, tool_complete_call_id, tool_complete_success, tool_complete_result_content, usage_model, usage_input_tokens, usage_output_tokens\n- `tool_requests` — one row per tool call: session_id, tool_call_id, name, arguments_json\n- `attachments` — file attachments from user messages: session_id, display_name, path, type\n\n**Local store schema (`source: \"local\"`) differs from the cloud store above:** the cloud-compatible tables are `sessions`, `turns`, `checkpoints`, `session_files`, and `session_refs`, but the cloud-only tables `events`, `tool_requests`, and `attachments` do **not** exist locally, and local `sessions` has only `id, cwd, repository, host_type, branch, summary, created_at, updated_at` (no `task_id`, `agent_name`, or `agent_description`). The local store additionally exposes local-only tables not present in the cloud store: `assistant_usage_events` (per-turn token/usage rows: session_id, turn_index, model, input_tokens, output_tokens, total_nano_aiu, duration_ms, ...) and the FTS5 virtual table `search_index` (columns: content, session_id, source_type, source_id) for full-text search. Query only tables/columns that exist for the selected store or you will get `no such table`/`no such column` errors.",
+      "name": "session_store_sql",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "A 2-5 word summary of what this query does (e.g., 'Recent sessions overview', 'Find PR sessions').",
+            "type": "string"
+          },
+          "query": {
+            "description": "A single read-only SQL query to execute (SELECT, WITH). Only one statement per call — do not combine multiple queries with semicolons. Dialect depends on `source`: DuckDB for the cloud store (default), SQLite when `source: \"local\"`.",
+            "type": "string"
+          },
+          "source": {
+            "description": "Which session store to query. `cloud` (default) queries the cloud store and supplements with local rows when the scope is personal. `local` restricts the query to the local session store only (SQLite syntax, current machine's sessions). Defaults to `cloud`. `local` cannot be combined with `org` or `repo` — the local store only contains this machine's personal sessions.",
+            "enum": [
+              "cloud",
+              "local"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Execute a skill within the main conversation\n\n<skills_instructions>\nWhen users ask you to perform tasks, check if any of the <available_skills> can help complete the task more effectively.\n\nHow to invoke:\n- Use this tool with the skill name only (no arguments)\n- Examples:\n  - skill: \"pdf\" - invoke the pdf skill\n  - skill: \"xlsx\" - invoke the xlsx skill\n\nImportant:\n- Available skills are listed in <available_skills> blocks in the conversation.\n- When a skill is relevant, you must invoke this tool IMMEDIATELY as your first action\n- When a skill matches the user's request, this is a BLOCKING REQUIREMENT: invoke the relevant Skill tool BEFORE generating any other response about the task\n- NEVER just announce or mention a skill in your text response without actually calling this tool\n- Only use skills from <available_skills> blocks unless the user explicitly requests a skill by name. Previously listed skills remain available.\n- If the user explicitly asks to invoke a skill by name that is not listed, invoke it anyway\n- Do not invoke a skill that is already running\n- Do not use this tool for built-in CLI commands (like /help, /clear, etc.)\n</skills_instructions>",
+      "name": "skill",
+      "parameters": {
+        "properties": {
+          "skill": {
+            "description": "The skill name to invoke. E.g., \"pdf\" or \"code-reviewer\"",
+            "type": "string"
+          }
+        },
+        "required": [
+          "skill"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Execute SQL queries against the session's SQLite database. Use this for structured data that benefits from querying - task tracking, test cases, batch items, state machines, etc.\n\nThe database is per-session and includes ready-to-use `todos` and `todo_deps` tables. Create additional tables as needed for other workflow data.\n\nSupports all SQLite SQL: SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, DROP TABLE, etc.",
+      "name": "sql",
+      "parameters": {
+        "properties": {
+          "description": {
+            "description": "A 2-5 word summary of what this query does (e.g., 'Insert auth todos', 'Query ready todos').",
+            "type": "string"
+          },
+          "query": {
+            "description": "The SQL query to execute. Supports SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, ALTER TABLE, DROP TABLE, and other SQLite-compatible SQL.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Stops a running Bash command by terminating its process tree.\n* For detached commands, use the same shellId returned by the bash tool.\n* Any environment variables defined will have to be redefined after using this tool if the same session ID is used to run a new command.",
+      "name": "stop_bash",
+      "parameters": {
+        "properties": {
+          "shellId": {
+            "description": "The ID of the Bash session used to invoke the bash command.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "shellId"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Custom agent: Launch specialized agents in separate context windows for specific tasks.\n\nThe Task tool launches specialized agents that autonomously handle complex tasks. Each agent type has specific capabilities and tools available to it.\n\nAvailable agent types:\n- **explore**: Fast agent for codebase exploration and research. Use for multiple independent research threads that each need substantial separate context, such as several unrelated questions or complex cross-cutting investigations across a large codebase. For simple lookups — understanding a specific component, finding a symbol, or reading a few known files — do it yourself with grep/glob/view. (Tools: grep/glob/view/bash/powershell, fast, lightweight model)\n\n- **task**: Agent for executing commands with verbose output (tests, builds, lints, dependency installs). Returns brief summary on success (\"All 247 tests passed\", \"Build succeeded\"), full output on failure (stack traces, compiler errors). Keeps main context clean by minimizing successful output. Use for tasks where you only need to know success/failure status. (Tools: All CLI tools, fast, lightweight model)\n\n- **general-purpose**: Full-capability agent running in a subprocess. Use for complex multi-step tasks requiring the complete toolset and high-quality reasoning. Runs in a separate context window to keep your main conversation clean. (Tools: All CLI tools, high-capability model)\n\n- **code-review**: Read-only reviewer of existing staged, unstaged, or branch diffs. Requires a change set to compare. Reports only high-confidence bugs, security vulnerabilities, and logic errors; ignores style and trivial issues. (Tools: All CLI tools for investigation)\n\n- **research**: Research subagent that executes thorough searches based on instructions. Searches GitHub repos, fetches files, verifies claims, and reports detailed findings with citations.\n\n- **security-review**: When the user explicitly asks to find exploitable security vulnerabilities, the parent must invoke this read-only specialist before investigating, regardless of repository size or whether a diff exists, and must not review directly. Do not invoke it merely because a broader review includes security concerns. Reports only high-confidence findings with severity and confidence; ignores non-security noise. (Tools: All CLI tools for investigation)\n\nWhen NOT to use Task tool:\n- Reading specific file paths you already know - use view tool instead\n- Simple single grep/glob search - use grep/glob tools directly\n- Commands where you need immediate full output in your context - use bash directly\n- File operations on known files - use edit/create tools directly\n- Answering simple and single search questions about the codebase - use grep/glob/view directly\n- **Small discovery-then-edit tasks** - if the task is \"find a file by pattern, read it, edit it\", do it yourself with grep/view/edit directly. Delegating to an explore agent for simple searches adds unnecessary overhead and latency.\n- Any task you can complete in ≤5 direct tool calls - just do it yourself\n\nUsage notes:\n- Can launch multiple explore/code-review/research/security-review agents in parallel (task, general-purpose have side effects)\n- Each agent is stateless - provide complete context in your prompt\n- Agent results are returned in a single message\n- **Default to sync mode** — only use background mode when you have concrete independent work to do in parallel.\n- **Background mode requires real parallel work** — after launching a background agent, you MUST immediately continue with your own tool calls (view, grep, glob, edit, bash) on independent tasks. Do NOT use background mode and then call read_agent to poll — polling defeats the purpose and is slower than sync. Example: launch an explore agent to find X while you independently read/edit files related to Y.\n\n- Use 'model' parameter to override the default model for any agent type",
+      "name": "task",
+      "parameters": {
+        "properties": {
+          "agent_type": {
+            "description": "The type of specialized agent to use for this task.",
+            "enum": [
+              "explore",
+              "task",
+              "general-purpose",
+              "code-review",
+              "research",
+              "security-review"
+            ],
+            "type": "string"
+          },
+          "context_tier": {
+            "description": "Optional context tier override for this agent invocation: \"default\" or \"long_context\".",
+            "enum": [
+              "default",
+              "long_context"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "description": "A short (3-5 word) description of the task. This will be displayed as the intent in the UI.",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Use \"background\" for most agents — you will be automatically notified when they complete. Use \"sync\" for quick, simple tasks when blocking is preferable. Wait for background agent results before acting on their delegated work. Use \"background\" when you plan to send follow-up messages to refine the agent's work.",
+            "enum": [
+              "sync",
+              "background"
+            ],
+            "type": "string"
+          },
+          "model": {
+            "description": "Optional model override. Use this to run an agent with a different model than its default.",
+            "type": "string"
+          },
+          "name": {
+            "description": "A short name for the agent. Used to generate a human-readable agent ID (e.g., \"math-helper\").",
+            "type": "string"
+          },
+          "prompt": {
+            "description": "The task for the agent to perform. Be specific about what you want. Provide complete context to be able to perform the task.",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "description": "Optional reasoning effort override for this agent invocation (for example: \"low\", \"medium\", \"high\", \"xhigh\").",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "prompt",
+          "agent_type",
+          "description"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Fetches a URL from the internet and returns the page as either markdown or raw HTML. Use this to safely retrieve up-to-date information from HTML web pages.",
+      "name": "web_fetch",
+      "parameters": {
+        "properties": {
+          "max_length": {
+            "description": "Maximum number of characters to return (default: 5000, maximum: 20000)",
+            "type": "number"
+          },
+          "raw": {
+            "description": "If true, returns raw HTML. If false, converts to simplified markdown (default: false)",
+            "type": "boolean"
+          },
+          "start_index": {
+            "description": "Start index for pagination. Use this to continue reading if content was truncated (default: 0)",
+            "type": "number"
+          },
+          "url": {
+            "description": "The URL to fetch",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Sends a message to one or more running or idle background agents, delivered as a new user turn in each agent's conversation.\n* Messages are delivered directly into the agent's conversation as a new user turn.\n* If the agent is idle (finished its last turn), it will wake up and process the message as its next turn.\n* If the agent is running, the message will be queued and delivered after the current turn completes.\n* Use agent_id for one recipient; use agent_ids for a small explicit set of known recipients; use scope only when the same message applies to every currently visible sibling or child agent.\n* For peer-to-peer conversations: send your message with write_agent, then end your turn. The other agent's reply will arrive as your next turn automatically.",
+      "name": "write_agent",
+      "parameters": {
+        "properties": {
+          "agent_id": {
+            "description": "The ID of one background agent to send a message to.",
+            "type": "string"
+          },
+          "agent_ids": {
+            "description": "A small explicit set of background agent IDs to send the same message to.\n\n{minItems: 1, maxItems: 16, uniqueItems: true}",
+            "items": {
+              "description": "{minLength: 1}",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "The message to send to the selected agent or agents. Each recipient will process this as a new conversation turn.",
+            "type": "string"
+          },
+          "scope": {
+            "description": "Visible agent group to send the same message to. Use only for same-message coordination with all current sibling agents or child/descendant agents.",
+            "enum": [
+              "siblings",
+              "children"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+]

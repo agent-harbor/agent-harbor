@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use ide_e2e_harness::ScenarioHarness;
+use anyhow::{Context, Result, bail};
+use ide_e2e_harness::{ScenarioHarness, resolve_or_build_workspace_binary};
 use serde_json::{Value, json};
 
 const EMACS_READY_TIMEOUT: Duration = Duration::from_secs(90);
@@ -35,7 +35,7 @@ async fn scenario_emacs_open_new_instance_tmux_inner(harness: &mut ScenarioHarne
     let repo = repo_root()?;
     let tmp_dir = repo.join(".tmp").join("codex-tmp");
     std::fs::create_dir_all(&tmp_dir)?;
-    let ah_bin = resolve_workspace_binary(&repo, "ah", "ah-cli", "AH_BIN")?;
+    let ah_bin = resolve_or_build_workspace_binary("ah")?.to_string_lossy().into_owned();
     let workspace = prepare_workspace(harness.evidence_dir(), "emacs-m18")?;
     let posted = post_task(harness, "Emacs M18 mux dispatch", &workspace).await?;
     let branch_id = create_branch_for_task(harness, &workspace, &posted.session_id).await?;
@@ -425,65 +425,6 @@ fn prepare_workspace(root: &Path, name: &str) -> Result<PathBuf> {
     )?;
     std::fs::write(workspace.join("src/lib.rs"), "pub fn m18() {}\n")?;
     Ok(workspace)
-}
-
-fn resolve_workspace_binary(
-    repo: &Path,
-    binary_name: &str,
-    _package_name: &str,
-    env_name: &str,
-) -> Result<String> {
-    if let Ok(configured) = std::env::var(env_name) {
-        ensure_executable(Path::new(&configured), env_name)?;
-        return Ok(configured);
-    }
-    let cargo_env = format!("CARGO_BIN_EXE_{binary_name}");
-    if let Some(configured) = std::env::var_os(&cargo_env).map(PathBuf::from) {
-        ensure_executable(&configured, &cargo_env)?;
-        return Ok(configured.to_string_lossy().into_owned());
-    }
-    // Honor CARGO_TARGET_DIR (relative values resolve against the repo root)
-    // so a relocated build directory is still found.
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                repo.join(path)
-            }
-        })
-        .unwrap_or_else(|| repo.join("target"));
-    let candidate = target_dir
-        .join("debug")
-        .join(format!("{binary_name}{}", std::env::consts::EXE_SUFFIX));
-    ensure_executable(&candidate, &format!("target/debug/{binary_name}"))?;
-    Ok(candidate.to_string_lossy().into_owned())
-}
-
-fn ensure_executable(path: &Path, source: &str) -> Result<()> {
-    let metadata = std::fs::metadata(path).with_context(|| {
-        format!(
-            "{source} must point to the prebuilt workspace binary at {}. \
-             Run `just test-rust` or `just build-rust-test-binaries` before this test.",
-            path.display()
-        )
-    })?;
-    ensure!(
-        metadata.is_file(),
-        "{source} must point to a file, got {}",
-        path.display()
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            metadata.permissions().mode() & 0o111 != 0,
-            "{source} is not executable: {}",
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 fn make_executable(path: &Path) -> Result<()> {

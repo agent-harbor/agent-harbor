@@ -38,8 +38,9 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
@@ -48,6 +49,148 @@ use crate::scenario::{
     AGENT_REQUEST_FIXTURE_FILE, canonical_tool_definitions, capture_agent_request,
     declared_tool_definitions,
 };
+
+// ── Personal-content guard ──────────────────────────────────────────────────
+//
+// A capture is a RECORDING: whatever the capturing machine held is what the
+// agent sent, and the committed fixture is that recording verbatim. The first
+// 26 committed fixtures carried the capturing developer's home paths and the
+// complete text of their personal `~/.claude/CLAUDE.md`, because the agent
+// walked its ancestor directories for instruction files — correct agent
+// behavior — from a workspace that sat under `$HOME`
+// (`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`).
+//
+// The guard below is the single rule for "this body may not become a committed
+// fixture", and it REFUSES rather than scrubs. A silently truncated fixture is
+// harder to debug than one that was never written: the canonical `tools.json`
+// a scrub produced would still look plausible, so the capture would be trusted
+// while the recorded wire shape no longer matched what the agent sent. A
+// refusal names the offending content and stops the capture at the point a
+// human can fix the real problem — where the agent was run.
+
+/// Account names that vendor documentation uses as placeholders in example
+/// paths. The corpus legitimately quotes `/home/user/project/file.txt` (qwen)
+/// and `/Users/name` (opencode) from the agents' OWN tool descriptions, so a
+/// bare `/home/<something>` match cannot be the rule — the account component
+/// has to be something no real machine would be named.
+const PLACEHOLDER_ACCOUNT_NAMES: &[&str] = &[
+    "example",
+    "me",
+    "name",
+    "someone",
+    "user",
+    "username",
+    "you",
+    "your-username",
+    "youruser",
+];
+
+/// An absolute path into a user account's home directory, on any of the three
+/// layouts the agents run under.
+static HOME_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:/home/|/Users/|[A-Za-z]:\\Users\\)([A-Za-z0-9_][A-Za-z0-9._-]*)")
+        .expect("static home-path regex compiles")
+});
+
+/// The marker an agent emits when it has quoted an instruction file's BODY into
+/// the request (`Contents of <path>.md (project instructions, …):`). The path
+/// alone is caught by [`HOME_PATH_RE`]; this catches the quote even when the
+/// instruction file was reached by a relative path.
+static INSTRUCTION_QUOTE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Contents of [^\n]{0,300}\.(?:md|mdc|markdown) \(")
+        .expect("static instruction-quote regex compiles")
+});
+
+/// One reason a recorded body may not be written as a committed capture
+/// fixture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalContentFinding {
+    /// Which rule fired, for the error message.
+    pub rule: &'static str,
+    /// The matched text, trimmed to something safe to print in a test failure.
+    pub excerpt: String,
+}
+
+impl std::fmt::Display for PersonalContentFinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.rule, self.excerpt)
+    }
+}
+
+/// Every string leaf of a JSON value, so the scan sees the decoded text rather
+/// than its escaped serialization.
+fn string_leaves<'a>(value: &'a JsonValue, out: &mut Vec<&'a str>) {
+    match value {
+        JsonValue::String(s) => out.push(s.as_str()),
+        JsonValue::Array(items) => {
+            for item in items {
+                string_leaves(item, out);
+            }
+        }
+        JsonValue::Object(map) => {
+            for item in map.values() {
+                string_leaves(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scan a recorded request body for content that belongs to the capturing
+/// machine rather than to the project.
+///
+/// Findings are deduplicated and returned in a stable order so an error message
+/// is reproducible.
+pub fn personal_content_findings(body: &JsonValue) -> Vec<PersonalContentFinding> {
+    let mut leaves = Vec::new();
+    string_leaves(body, &mut leaves);
+
+    let mut findings: Vec<PersonalContentFinding> = Vec::new();
+    let mut push = |rule: &'static str, excerpt: String| {
+        if !findings.iter().any(|f| f.rule == rule && f.excerpt == excerpt) {
+            findings.push(PersonalContentFinding { rule, excerpt });
+        }
+    };
+
+    for leaf in leaves {
+        for capture in HOME_PATH_RE.captures_iter(leaf) {
+            let account = &capture[1];
+            if PLACEHOLDER_ACCOUNT_NAMES.contains(&account.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            push("absolute home path", capture[0].to_string());
+        }
+        for found in INSTRUCTION_QUOTE_RE.find_iter(leaf) {
+            push(
+                "quoted instruction-file body",
+                found.as_str().trim_end().to_string(),
+            );
+        }
+    }
+    findings.sort_by(|a, b| (a.rule, &a.excerpt).cmp(&(b.rule, &b.excerpt)));
+    findings
+}
+
+/// Refuse a body that carries personal content, naming what was found and what
+/// to do about it. `what` identifies the artifact the caller was about to
+/// write.
+pub fn ensure_no_personal_content(body: &JsonValue, what: &str) -> Result<()> {
+    let findings = personal_content_findings(body);
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let detail = findings.iter().map(|f| format!("\n  - {f}")).collect::<String>();
+    Err(Error::Scenario {
+        message: format!(
+            "refusing to write {what}: the recorded request carries content from the \
+             capturing machine, not from the project:{detail}\n\
+             A capture must run with its workspace OUTSIDE $HOME so the agent's \
+             instruction-file walk cannot reach personal configuration — see \
+             docs/contributors/recording-agent-archives.md. Re-run the capture there \
+             rather than editing the fixture by hand."
+        ),
+    })
+}
 
 /// The wire protocol an agent used to declare its tools. The only per-protocol
 /// difference the recorder tracks; every other field is shared.
@@ -333,6 +476,15 @@ pub fn extract_from_log(log: &Path, agent: &str, version: &str, corpus: &Path) -
             message: format!("no tool-bearing request found in {}", log.display()),
         });
     };
+    // The point a recording becomes a committed artifact — refuse here rather
+    // than discover the leak in review (or not at all).
+    ensure_no_personal_content(
+        &body,
+        &format!(
+            "the {agent} {version} corpus entry extracted from {}",
+            log.display()
+        ),
+    )?;
     let tool_count = declared_tool_definitions(&body).map(|t| t.len()).unwrap_or(0);
     let out_dir = corpus.join(agent).join(version);
     std::fs::create_dir_all(&out_dir).map_err(|e| Error::Scenario {
@@ -348,15 +500,28 @@ pub fn extract_from_log(log: &Path, agent: &str, version: &str, corpus: &Path) -
     Ok(tool_count)
 }
 
-/// Canonical tool definitions of a recorded `request.json`.
-fn canonical_of_request(request_file: &Path) -> Result<Option<JsonValue>> {
+/// Read, parse and personal-content-check one corpus `request.json`.
+///
+/// The manual capture recipe copies a `request.json` into the corpus by hand,
+/// which bypasses [`extract_from_log`], so the canonicalization step has to
+/// apply the same rule: a corpus entry carrying personal content never becomes
+/// a committed `tools.json`.
+fn read_corpus_request(request_file: &Path) -> Result<JsonValue> {
     let raw = std::fs::read_to_string(request_file).map_err(|e| Error::Scenario {
         message: format!("failed to read {}: {}", request_file.display(), e),
     })?;
     let body: JsonValue = serde_json::from_str(&raw).map_err(|e| Error::Scenario {
         message: format!("invalid JSON in {}: {}", request_file.display(), e),
     })?;
-    Ok(canonical_tool_definitions(&body))
+    ensure_no_personal_content(&body, &request_file.display().to_string())?;
+    Ok(body)
+}
+
+/// Canonical tool definitions of a recorded `request.json`.
+fn canonical_of_request(request_file: &Path) -> Result<Option<JsonValue>> {
+    Ok(canonical_tool_definitions(&read_corpus_request(
+        request_file,
+    )?))
 }
 
 /// Replay every `{agent}/{version}/request.json` under `corpus` through the
@@ -397,12 +562,7 @@ pub fn project_corpus(
             if !request_file.exists() {
                 continue;
             }
-            let raw = std::fs::read_to_string(&request_file).map_err(|e| Error::Scenario {
-                message: format!("failed to read {}: {}", request_file.display(), e),
-            })?;
-            let body: JsonValue = serde_json::from_str(&raw).map_err(|e| Error::Scenario {
-                message: format!("invalid JSON in {}: {}", request_file.display(), e),
-            })?;
+            let body = read_corpus_request(&request_file)?;
             if capture_agent_request(out, &agent, &version, &body)? {
                 summary.written += 1;
             } else {
@@ -450,12 +610,7 @@ pub fn project_change_points(
             continue;
         }
 
-        let raw = std::fs::read_to_string(&request_file).map_err(|e| Error::Scenario {
-            message: format!("failed to read {}: {}", request_file.display(), e),
-        })?;
-        let body: JsonValue = serde_json::from_str(&raw).map_err(|e| Error::Scenario {
-            message: format!("invalid JSON in {}: {}", request_file.display(), e),
-        })?;
+        let body = read_corpus_request(&request_file)?;
         if capture_agent_request(out, agent, version, &body)? {
             summary.written += 1;
         } else {
@@ -634,6 +789,117 @@ mod tests {
             assert_eq!(record["type"], "request");
             assert_eq!(record["tools"].as_array().unwrap().len(), 3);
         }
+    }
+
+    #[test]
+    fn personal_content_scan_separates_real_accounts_from_placeholders() {
+        // The real leak: an absolute path into a developer's home directory.
+        let findings = personal_content_findings(&json!({
+            "system": [{ "text": "Primary working directory: /home/zahary/ah/wip/agent-harbor" }]
+        }));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "absolute home path");
+        assert_eq!(findings[0].excerpt, "/home/zahary");
+
+        // The same shape on the other two layouts.
+        for path in [
+            "/Users/jdoe/src/agent-harbor",
+            r"C:\Users\jdoe\src\agent-harbor",
+        ] {
+            let findings = personal_content_findings(&json!({ "cwd": path }));
+            assert_eq!(findings.len(), 1, "{path} must be flagged");
+            assert_eq!(findings[0].rule, "absolute home path");
+        }
+
+        // Documentation placeholders the corpus legitimately quotes from the
+        // agents' OWN tool descriptions must NOT fire, or the rule is unusable.
+        let findings = personal_content_findings(&json!({
+            "tools": [{
+                "description": "Reads a file, e.g. /home/user/project/file.txt or /Users/name/notes.md"
+            }]
+        }));
+        assert!(findings.is_empty(), "placeholders flagged: {findings:?}");
+    }
+
+    #[test]
+    fn personal_content_scan_catches_a_quoted_instruction_file() {
+        // The quote marker fires even when the instruction file was reached by
+        // a relative path, so the rule does not depend on the home-path match.
+        let findings = personal_content_findings(&json!({
+            "messages": [{
+                "content": [{
+                    "text": "Contents of ../CLAUDE.md (project instructions, checked into the codebase):\n\n# My setup"
+                }]
+            }]
+        }));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].rule, "quoted instruction-file body");
+
+        // A tool description that merely NAMES an instruction file is fine —
+        // only a quoted body is a leak.
+        let findings = personal_content_findings(&json!({
+            "tools": [{ "description": "Honour the project's CLAUDE.md (if present)." }]
+        }));
+        assert!(findings.is_empty(), "mere mention flagged: {findings:?}");
+    }
+
+    #[test]
+    fn extract_from_log_refuses_a_body_carrying_personal_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("requests.jsonl");
+        let recorder =
+            RequestRecorder::new(Some(sink.to_string_lossy().to_string())).with_minimize(true);
+        let mut body = canned_body();
+        body["system"] = json!("Primary working directory: /home/zahary/ah/wip/agent-harbor");
+        let tools = declared_tool_definitions(&body).cloned().unwrap_or_default();
+        recorder
+            .record(&CapturedRequest::new(
+                "codex",
+                "9.9.9",
+                WireProtocol::Chat,
+                tools,
+                body,
+                "req-1",
+            ))
+            .unwrap();
+
+        let corpus = dir.path().join("corpus");
+        let error = extract_from_log(&sink, "codex", "9.9.9", &corpus)
+            .expect_err("a leaking capture must be refused, not written");
+        let message = error.to_string();
+        assert!(message.contains("/home/zahary"), "{message}");
+        assert!(message.contains("OUTSIDE $HOME"), "{message}");
+        // Refusal means NOTHING is written: a half-scrubbed fixture that still
+        // canonicalizes cleanly is the outcome this guard exists to avoid.
+        assert!(!corpus.join("codex").join("9.9.9").join("request.json").exists());
+    }
+
+    #[test]
+    fn project_corpus_refuses_a_hand_copied_leaking_request() {
+        // The manual recipe copies a request.json into the corpus by hand,
+        // bypassing extract_from_log — canonicalization must apply the same rule.
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = dir.path().join("corpus");
+        let req_dir = corpus.join("codex").join("9.9.9-leak");
+        std::fs::create_dir_all(&req_dir).unwrap();
+        let mut body = canned_body();
+        body["instructions"] =
+            json!("Contents of /home/zahary/.claude/CLAUDE.md (project instructions):\n# secrets");
+        std::fs::write(
+            req_dir.join("request.json"),
+            serde_json::to_string_pretty(&body).unwrap(),
+        )
+        .unwrap();
+        let out = dir.path().join("agent-requests");
+
+        let error = project_corpus(&corpus, &out, None, None)
+            .expect_err("a leaking corpus entry must not canonicalize");
+        let message = error.to_string();
+        assert!(
+            message.contains("quoted instruction-file body"),
+            "{message}"
+        );
+        assert!(!out.join("codex").join("9.9.9-leak").exists());
     }
 
     #[test]

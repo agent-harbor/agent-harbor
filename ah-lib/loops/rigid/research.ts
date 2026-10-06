@@ -194,7 +194,7 @@ export async function executeLoop(deps: LoopDeps = defaultDeps, argv?: string[])
   // available" ever having somewhere to look.
   const projectName = flagString(args, 'project-name', deriveProjectName(description));
   const outputDir = path.resolve(
-    flagString(args, 'output-dir', path.join('specs', 'Public', projectName, 'features')),
+    flagString(args, 'output-dir', path.join('specs', projectName, 'features')),
   );
   const iterations = Math.max(1, flagNumber(args, 'iterations', DEFAULT_ITERATIONS));
   // `--no-auto-halt` keeps every requested pass running even once a pass stops

@@ -9,7 +9,6 @@
 use ah_domain_types::{AgentSoftware, WorkingCopyMode, redact_cli_args_for_diagnostics};
 use ah_local_db::Database;
 use anyhow::Result;
-use chrono::{Datelike, Utc};
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,6 +20,25 @@ pub use process::AgentProcessHandle;
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
 const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// File name of a session's byte-perfect PTY recording inside its recording
+/// directory: `<recordings_dir>/<session_id>/recording.ahr`.
+///
+/// This is one half of a session's recording directory; the other is
+/// `events.ahr`, the structured agent-event stream the daemon owns
+/// (`ah_rest_server::ahr_events`). Both are named in `specs/Local-Mode.md` §3.4
+/// and `specs/ah-agent-record.md`. The two files stay separate because each has
+/// its own single writer — `events.ahr` is appended by the daemon across
+/// processes under an advisory lock, while `recording.ahr` is created and held
+/// open by one recorder — and `AhrWriter` seeks to the end once at open rather
+/// than using `O_APPEND`, so a second long-lived writer on one file would
+/// overwrite the other's blocks.
+///
+/// Shared so the writer (the direct-launcher recorder) and the readers
+/// (`AgentExecutor::find_recording_for_session`,
+/// `ah_rest_server::handlers::recording_rpc`) cannot drift apart: a mismatch
+/// silently orphans the terminal stream instead of failing loudly.
+pub const SESSION_RECORDING_AHR_FILE_NAME: &str = "recording.ahr";
 
 /// Configuration for agent execution
 #[derive(Debug, Clone)]
@@ -248,14 +266,22 @@ fn recording_path_from_agent_env(
     session_id: &str,
 ) -> Option<PathBuf> {
     let ah_home = env_override(env_vars, "AH_HOME")?;
-    let now = Utc::now();
-    Some(
-        PathBuf::from(ah_home)
-            .join("recordings")
-            .join(format!("{:04}", now.year()))
-            .join(format!("{:02}", now.month()))
-            .join(format!("{}.ahr", session_id)),
-    )
+    Some(session_recording_path_in(
+        &PathBuf::from(ah_home).join("recordings"),
+        session_id,
+    ))
+}
+
+/// A session's PTY recording inside `recordings_dir`, in the canonical
+/// local-session layout `<recordings_dir>/<session_id>/recording.ahr`.
+///
+/// Every producer of a local session's recording goes through this so the
+/// readers ([`AgentExecutor::find_recording_for_session`],
+/// `ah_rest_server::handlers::recording_rpc`) can construct the same path from a
+/// session id alone. A producer that invents its own layout writes a recording
+/// nothing can find — see the note on [`SESSION_RECORDING_AHR_FILE_NAME`].
+fn session_recording_path_in(recordings_dir: &Path, session_id: &str) -> PathBuf {
+    recordings_dir.join(session_id).join(SESSION_RECORDING_AHR_FILE_NAME)
 }
 
 fn rewrite_out_file_arg(args: &mut [String], recording_path: &Path) -> bool {
@@ -459,13 +485,25 @@ impl AgentExecutor {
 
     /// Find the AHR recording file for a given session ID.
     ///
-    /// Searches the recordings directory (`{base}/recordings/YYYY/MM/{session_id}.ahr`)
-    /// by scanning all year/month subdirectories for a matching filename.
+    /// Prefers the canonical local-session layout,
+    /// `{base}/recordings/{session_id}/recording.ahr` (see `specs/Local-Mode.md`
+    /// §3.4), which is also the path
+    /// `ah_rest_server::handlers::recording_rpc` resolves a session's terminal
+    /// stream from. Falls back to the historical date-partitioned layout
+    /// (`{base}/recordings/YYYY/MM/{session_id}.ahr`) by scanning all
+    /// year/month subdirectories, so recordings written before the layout
+    /// change stay replayable.
+    ///
     /// Returns the path if found, or `Ok(None)` if no recording exists.
     pub fn find_recording_for_session(session_id: &str) -> Result<Option<PathBuf>> {
         let recordings_dir = Self::get_recordings_dir()?;
-        let filename = format!("{}.ahr", session_id);
 
+        let canonical = session_recording_path_in(&recordings_dir, session_id);
+        if canonical.exists() {
+            return Ok(Some(canonical));
+        }
+
+        let filename = format!("{}.ahr", session_id);
         if recordings_dir.exists() {
             for year_entry in std::fs::read_dir(&recordings_dir)? {
                 let year_path = year_entry?.path();
@@ -697,10 +735,7 @@ impl AgentExecutor {
             // Add --out-file parameter with the default recordings path only when persistence is requested
             if persist_recording {
                 let recordings_dir = Self::get_recordings_dir().map_err(|e| e.to_string())?;
-                let now = Utc::now();
-                let year_month = format!("{:04}/{:02}", now.year(), now.month());
-                let recording_path =
-                    recordings_dir.join(year_month).join(format!("{}.ahr", session_id));
+                let recording_path = session_recording_path_in(&recordings_dir, session_id);
                 cmd_parts.push("--out-file".to_string());
                 cmd_parts.push(recording_path.to_string_lossy().to_string());
             }
@@ -1787,14 +1822,11 @@ else:
         let path =
             recording_path_from_agent_env(&env, "sess-123").expect("path from AH_HOME override");
 
-        let now = Utc::now();
         assert_eq!(
             path,
-            temp.path()
-                .join("recordings")
-                .join(format!("{:04}", now.year()))
-                .join(format!("{:02}", now.month()))
-                .join("sess-123.ahr")
+            temp.path().join("recordings").join("sess-123").join("recording.ahr"),
+            "an `ah agent record` launch must persist into the session's own \
+             recording directory, the one readers resolve from a session id"
         );
     }
 
@@ -1810,7 +1842,7 @@ else:
             "ah".to_string(),
             "codex".to_string(),
         ];
-        let replacement = PathBuf::from("/tmp/isolated/recordings/2026/05/sess.ahr");
+        let replacement = PathBuf::from("/tmp/isolated/recordings/sess/recording.ahr");
 
         assert!(rewrite_out_file_arg(&mut args, &replacement));
 
