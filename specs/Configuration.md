@@ -1112,6 +1112,52 @@ system-prompt-mode = "lite"
 lite-prompt = "ah-lib://roles/planning/lite-prompt.md"
 ```
 
+#### Shared Fragments In Role Prompts
+
+A role prompt may pull in a **shared fragment** with an HTML-comment marker:
+
+```markdown
+<!-- ah-lib:include roles/fragments/session-capabilities.md -->
+```
+
+The path is resolved through the same `ah-lib` overlay → base → embedded chain
+as the prompt itself (so a project replaces a fragment by dropping its own copy
+into an overlay), and the marker is expanded by
+`crates/ah-cli/src/role_prompt.rs::expand_includes` at load time — the one place
+role prompts are read, so one expansion covers all twelve documents.
+
+**Why there is a mechanism at all.** Six roles times two tiers is twelve
+prompts, and what being an Agent Harbor _session_ makes possible — forking
+yourself rather than spending your own context on a side problem, messaging a
+peer, reporting a confirmed defect — belongs in every one of them. Written out
+twelve times it drifts, and that was observed rather than predicted: the
+campaign that added the text added it to `roles/implementation/` first, by hand,
+and two of the three commands it named were already wrong there by the time the
+other five roles were reached. `ah-lib/roles/fragments/` now holds one copy per
+tier and the prompts hold markers.
+
+The rules, each of which exists to prevent a prompt that looks configured and is
+not:
+
+- **One pass.** A fragment may not itself contain a marker; one that does is
+  refused, naming the fragment. Recursion would need a cycle guard and a depth
+  bound to buy a fragment tree nobody has asked for.
+- **An unresolvable fragment refuses the launch** rather than delivering the
+  prompt with the section missing or with the marker left in as literal text.
+  This is the same trade `--role` itself makes for an unknown role.
+- **The marker names an `ah-lib`-relative path and nothing else.** It is routed
+  through `ah-lib://`'s own parser, so `../` is refused at parse time and a
+  marker cannot name an absolute path or another scheme. A role prompt is an
+  overridable asset, so the text driving the expansion is not necessarily text
+  this repository wrote.
+- **Two tiers, two fragments.** `session-capabilities.md` is the full form and
+  `session-capabilities-lite.md` is a deliberately shorter one, because the lite
+  tier is _appended to a vendor's own system prompt_ and competes with it for
+  attention. A capability list that doubled a 21-line prompt would defeat the
+  purpose of there being a lite tier at all, so the lite form is bounded in its
+  own right and asserted to stay a fraction of the full one
+  (`ah-lib/tests/role-prompt-capabilities.test.ts`).
+
 #### Roles and Responsibilities
 
 The role names below are the ones the registry carries, and the registry is

@@ -198,11 +198,15 @@ fn wayvnc_log_path(runtime_dir: &str, host_id: &str) -> String {
     // the sibling provider's helper).
     let safe: String = host_id
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    base.join(format!("wayvnc-{safe}.log"))
-        .to_string_lossy()
-        .into_owned()
+    base.join(format!("wayvnc-{safe}.log")).to_string_lossy().into_owned()
 }
 
 /// wayvnc remote-view provider managing real `wayvnc` + `novnc_proxy` children.
@@ -308,15 +312,9 @@ impl RemoteViewOperations for WayvncProvider {
         // returned error. See `wayvnc_log_path`.
         let log_path = wayvnc_log_path(&runtime_dir, &config.host_id);
         let _ = std::fs::remove_file(&log_path);
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .ok();
+        let log_file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).ok();
         let mut cmd = Command::new("wayvnc");
-        cmd.args(&wl_args)
-            .env("WAYLAND_DISPLAY", &display)
-            .stdin(Stdio::null());
+        cmd.args(&wl_args).env("WAYLAND_DISPLAY", &display).stdin(Stdio::null());
         match log_file.as_ref().and_then(|f| f.try_clone().ok().zip(f.try_clone().ok())) {
             Some((out, err)) => {
                 cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
@@ -352,8 +350,7 @@ impl RemoteViewOperations for WayvncProvider {
             let detail = std::fs::read_to_string(&log_path)
                 .ok()
                 .map(|s| {
-                    let mut lines: Vec<&str> =
-                        s.lines().filter(|l| !l.trim().is_empty()).collect();
+                    let mut lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
                     let tail = lines.split_off(lines.len().saturating_sub(12));
                     tail.join(" | ")
                 })

@@ -826,6 +826,54 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
+#### ah agent command fork
+
+```text
+ah agent command fork --message <TEXT> [OPTIONS]
+
+DESCRIPTION
+  Fork the current session: mark where the agent is now and branch from that moment,
+  carrying a message that tells the fork what it was split off to do. The fork inherits the
+  session's context, so it needs no briefing, and it is copy-on-write, so it costs tens of
+  kilobytes. This is what an agent does with a defect that is not its own task, instead of
+  fixing it inline and spending its own context on it.
+
+  It is the IN-SESSION spelling of `ah session moment` plus `ah session branch`, and from an
+  agent's own shell it is the only one that works. The timeline verbs address the local
+  daemon by name, and an agent's environment is deliberately scrubbed of the coordinates
+  that name it (`AH_HOME`, `AH_DAEMON_DB_PATH`), so from inside a session they resolve a
+  daemon that has never heard of it — or, inside the sandbox, no daemon at all.
+
+OPTIONS
+  --message <TEXT>         What the fork is for. Injected into the fork as its first
+                           instruction. Required, and refused if blank: a fork that inherits
+                           a context and is told nothing does not know what it is for.
+  --label <TEXT>           A label for the moment the fork is taken from, so a human reading
+                           the timeline later sees why it forked here.
+
+OUTPUT
+  The child's session id on stdout, on a line of its own; the route that served the fork,
+  the moment and the fork's workspace on stderr.
+```
+
+Behavior: prefers the **fork capability** its launch bound for it
+(`AH_SESSION_FORK_SOCKET`, `crates/ah-cli/src/session_fork.rs`) and never falls back from
+one — an endpoint bound for *this* launch is the authoritative answer to "which session am
+I", and falling back would turn a refusal into an attempt to fork whatever session the
+ambient environment happened to name. With no endpoint it takes the direct REST route, which
+is what an operator's shell has; either way the command names the route that served it, so an
+agent diagnosing a refusal can tell which was tried.
+
+The capability is a socket rather than a URL for the reason
+[Agent-Notification-Channel.md](../Agent-Notification-Channel.md) gives for the supervisor
+notification endpoint: the daemon's REST surface is the whole local control plane, and what
+the agent needs is "fork the session I am". Everything the endpoint is scoped to — the
+session, the server, the credentials — is fixed when it is bound, outside the sandbox, and
+cannot be named in a request. A request may *repeat* the session it believes it is, and a
+mismatch is refused naming both rather than forking the wrong one. Forks are bounded per
+launch, because a fork materialises a workspace: "forking is cheap" is advice about an
+agent's context, not about the machine.
+
 ### ah agent sandbox
 
 ```text

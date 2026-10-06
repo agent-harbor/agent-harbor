@@ -653,6 +653,9 @@ async fn run() -> Result<()> {
             AgentCommands::Command { ref subcommand } => match subcommand {
                 ah_cli::agent::command::CommandCommands::SwitchOs(args) => args.clone().run().await,
                 ah_cli::agent::command::CommandCommands::Message(args) => args.clone().run().await,
+                ah_cli::agent::command::CommandCommands::Fork(args) => {
+                    args.run(&config_result.config).await
+                }
             },
             AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {

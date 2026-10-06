@@ -1812,3 +1812,21 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "15s" }
 # the thing under test.
 filter = 'package(ah-cli) & binary(launched_sub_session_notifications)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# M10's in-session fork cells (`crates/ah-cli/tests/session_forks_itself.rs`).
+#
+# Each drives a real `ah claude` launch end to end: a recorder, a monitoring
+# daemon, a session registration and a bound fork capability, all before the
+# stand-in agent runs. The first then takes a real fork, which materialises a
+# snapshot into a distinct workspace.
+#
+# Both launches pass `--no-sandbox`: on this host the Linux local-sandbox arm is
+# not the one a `--sandbox` launch reaches, which is the delivery defect
+# `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`
+# records, so no cell here is sandboxed. Measured: ~6s for the binary. The
+# generous window is for the daemon start under load rather than for the fork,
+# because the whole claim of the cell is that the production chain runs —
+# shortening it to fit the 30s default would mean mocking the thing under test.
+filter = 'package(ah-cli) & binary(session_forks_itself)'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }

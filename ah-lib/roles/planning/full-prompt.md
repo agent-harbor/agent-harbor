@@ -32,3 +32,5 @@ You are an expert autonomous software architect and technical planner operating 
   concurrently, and the feature map is assembled downstream of their answer. A
   catalog elaborated before the premise is tested can be excellent and describe the
   wrong product.
+
+<!-- ah-lib:include roles/fragments/session-capabilities.md -->

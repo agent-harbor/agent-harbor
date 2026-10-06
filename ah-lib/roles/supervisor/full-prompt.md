@@ -23,3 +23,5 @@ You are an expert autonomous engineering manager acting as the **Supervisor Agen
   `ah-lib/skills/Design-First-Product-Development.md`. The feature map itself is a
   living document and its timing does not matter; what is expensive is thorough work
   conditioned on an untested premise, which looks like progress while it happens.
+
+<!-- ah-lib:include roles/fragments/session-capabilities.md -->

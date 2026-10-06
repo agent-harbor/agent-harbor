@@ -77,6 +77,32 @@ Two properties of that channel matter to you as a reader:
   worker's prose for exactly this reason — the prose is behind
   `ah session report --detail`, where it is framed.
 
+## Fork instead of spending your own context
+
+A defect that is not your task goes to a fork, not into your context:
+
+```sh
+ah agent command fork --message "fix the off-by-one in the parser"
+```
+
+That marks where you are now, branches the session from that moment with your
+message injected, and prints the child's session id. The fork **inherits your
+context**, so it already understands the problem and needs no briefing — and
+your own context stays on your own task. It is copy-on-write, so it costs tens
+of kilobytes. Use it freely, including before any change that might leave the
+workspace unusable.
+
+**Do not reach for `ah session moment` / `ah session branch` from inside a
+session.** Those are the operator spellings: they address the local daemon by
+name, and your environment is deliberately scrubbed of the coordinates that name
+it — so from in here they answer `404 Session Not Found`, or cannot reach a
+daemon at all. `fork` goes through a capability your launch bound for you, scoped
+to your own session and able to do nothing else.
+
+If `fork` reports that no endpoint was bound, your launch has no forkable session
+(a launch with no monitoring daemon registers none). Record the defect; do not
+retry with `ah session branch`.
+
 ## Say when you confirm something
 
 When you confirm a defect, run

@@ -797,7 +797,12 @@ fn set_spawn_env_override(env: &mut Vec<(OsString, OsString)>, key: &str, value:
     env.push((OsString::from(key), value.to_os_string()));
 }
 
-fn local_daemon_rest_base_url_from_pid_file(pid_file_path: &Path) -> Result<String> {
+/// Read a daemon pid file and turn it into the REST base URL it advertises.
+///
+/// `pub(crate)` for `crate::session_fork`, which captures the pid file's *path*
+/// while it still has the coordinates and reads its *contents* later, once the
+/// daemon is up. See [`crate::session_fork::ForkServer`].
+pub(crate) fn local_daemon_rest_base_url_from_pid_file(pid_file_path: &Path) -> Result<String> {
     let Some(pid_file) = crate::daemon::read_pid_file_opt(pid_file_path)? else {
         bail!(
             "no REST target configured and no running local daemon found; \

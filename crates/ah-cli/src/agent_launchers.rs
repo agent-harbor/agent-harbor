@@ -1958,6 +1958,63 @@ impl AgentLaunch {
 
         let mut env_vars = recording_env_vars_for_agent(agent);
         env_vars.extend(recording_infrastructure_env_vars_for_session(&session_id));
+
+        // THE FORK CAPABILITY's primary host (agentic-UX M10).
+        //
+        // This is the process that generated the session id above, still holds
+        // the daemon's coordinates (`ah agent start` scrubs `AH_HOME` and
+        // `AH_DAEMON_*` further down the chain, deliberately), and awaits the
+        // recorded child below — so it outlives the agent. Every arm that hands
+        // the agent an inherited environment therefore gets a working endpoint
+        // from here.
+        //
+        // The Linux local-sandbox arm builds its child's environment from a
+        // closed allowlist instead, so it **forwards** this one (re-adding the
+        // name and bind-mounting the socket's directory) and binds one of its
+        // own only when there is nothing to forward. Two hosts, one rule: the
+        // innermost process that is actually the agent's parent wins.
+        //
+        // Why not here alone: this function is not always the agent's host —
+        // measured, as a launch whose endpoint was scoped to one session while
+        // the agent ran in another. That is why the request carries the
+        // caller's own `session_id` and a mismatch is a refusal naming both
+        // (`crate::session_fork::SessionForkRequest::session_id`), rather than
+        // a silent fork of the wrong session.
+        #[cfg(unix)]
+        let session_fork_endpoint = monitoring_enabled
+            .then(|| {
+                crate::session_fork::SessionForkEndpoint::bind(
+                    crate::session_fork::SessionForkScope::from_pid_file(
+                        session_id.clone(),
+                        crate::daemon::resolve_active_pid_file_path(),
+                        ah_rest_client::AuthConfig::default(),
+                    ),
+                )
+                .map_err(|error| {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        "could not bind the session fork endpoint, so this agent cannot fork \
+                         itself: {error:#}"
+                    );
+                })
+                .ok()
+            })
+            .flatten();
+        #[cfg(unix)]
+        if let Some(endpoint) = session_fork_endpoint.as_ref() {
+            env_vars.retain(|entry| {
+                !entry.starts_with(&format!(
+                    "{}=",
+                    crate::session_fork::ENV_SESSION_FORK_SOCKET
+                ))
+            });
+            env_vars.push(format!(
+                "{}={}",
+                crate::session_fork::ENV_SESSION_FORK_SOCKET,
+                endpoint.socket_path().display()
+            ));
+        }
+
         if let Some(socket) = notification_socket.as_ref() {
             // The direct launcher records an `ah <agent> --no-record`
             // child. `recording_infrastructure_env_vars` forwards the

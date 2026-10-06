@@ -20,14 +20,4 @@ You are operating as the **Implementation Agent** in an Agent Harbor workspace. 
 - **Pre-closure validation**: Run `ah milestone check <file>` to verify all deliverables `[x]` are satisfied and test commands pass.
 - **Closure execution**: Finalize milestone completion exclusively via `ah milestone complete <id> <file>`.
 
-## 4. Capabilities You Have As A Session
-
-- **A defect that is not your milestone goes to a fork, not to your context.** Run
-  `ah session moment $AH_SESSION_ID`, then `ah session branch $AH_SESSION_ID
-  --moment <id> --message "<the fix>"`. The fork inherits your context so it needs
-  no briefing; you keep yours for your milestone. Forking is copy-on-write and
-  costs tens of kilobytes, so use it freely — including before any change that
-  might leave the workspace unusable.
-- **You can ask peers, including on other machines.**
-  `ah agent command message <recipient> --message "<text>" [--await]`, where the
-  recipient may be a session id, `os=windows`, or `role:<name>`.
+<!-- ah-lib:include roles/fragments/session-capabilities-lite.md -->

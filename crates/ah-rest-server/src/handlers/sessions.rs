@@ -3769,6 +3769,9 @@ async fn create_session_branch_from_request(
 ) -> ServerResult<SessionBranchResponse> {
     use ah_local_db::models::SessionStore as DbSessionStore;
 
+    // THE authorization. Everything read after this is read because the branch
+    // needs it, not to decide whether the caller may have one — which is why
+    // the two reads below may come back empty for a session this one admits.
     let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
     let parent_team = state
         .session_store
@@ -3780,24 +3783,86 @@ async fn create_session_branch_from_request(
         .await
         .map_err(|error| {
             ServerError::Internal(format!("failed to resolve parent session team: {error}"))
-        })?
-        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?
-        .map(ah_local_db::TeamId::new)
-        .transpose()
-        .map_err(|error| {
-            ServerError::Internal(format!(
-                "parent session has invalid team ownership: {error}"
-            ))
         })?;
 
     // The parent's DB row is read UP FRONT rather than just before the insert:
     // admitting a branch needs the task it belongs to, and admission has to
     // happen before the snapshot is materialised.
     let db_session_store = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx);
-    let parent_record = db_session_store
-        .get(parent_session_id)
-        .await?
-        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.to_string()))?;
+    let parent_record = db_session_store.get(parent_session_id).await?;
+
+    // **A timeline fork does not need either of those rows, and requiring them
+    // made the endpoint unusable for exactly the sessions it was built for.**
+    //
+    // Measured (agentic-UX M10) against a real local daemon: a session started
+    // by `ah claude` resolves through `require_tenant_session`'s *legacy
+    // session material* path — on-disk recording state, no `sessions` row — so
+    // `ah session show` and `ah session moment` answer for it while
+    // `ah session branch` answered `404 Session Not Found` for the same id,
+    // with full REST authority and no sandbox anywhere in the picture. The
+    // CLI's own comment calls `ah session branch` "the HUMAN timeline fork",
+    // and the human could not take one.
+    //
+    // Neither read is a check. `require_tenant_session` above is the tenant
+    // boundary and it already passed; `session_team_scope_for_tenant`'s own
+    // first act is that same lookup, so an outer `None` here means "no durable
+    // team metadata", not "not yours" (its real implementation returns an
+    // **error** for the genuinely ambiguous case, which is still propagated);
+    // and `parent_record` is read only for `task_id`, which a session with no
+    // task does not have. So for a fork both resolve to "nothing to carry over"
+    // rather than to a refusal.
+    //
+    // **Work admitted into a task keeps the strict reading**, and gets it from
+    // the envelope rather than from here: `resolve_branch_envelope`'s
+    // `WorkInTask` arm refuses unless `parent_task_id == Some(task_id)`, so a
+    // missing row fails closed there, naming the task it could not confirm.
+    // That is the one place the task matters, which is where the requirement
+    // belongs.
+    //
+    // **And the relaxation is scoped to the deployment it is about** — though
+    // the verification pass measured that the scoping is belt rather than
+    // braces, and the reason is worth stating because it is the actual
+    // argument that multi-tenant behaviour is unchanged.
+    //
+    // A row-less session is a *locally launched* one, and the only way
+    // `require_tenant_session` admits one is its legacy session-material path,
+    // whose own first act is `if !allow_unscoped_sessions(state) { return
+    // Ok(false) }`. So in a hosted deployment a session with no durable row is
+    // not resolvable **at all**, and both arms below are unreachable there
+    // whatever this flag says. `session_team_scope_for_tenant`'s outer `None`
+    // is likewise unreachable once that lookup has succeeded: its real
+    // implementation returns `Some(..)` or an **error** for the ambiguous
+    // cache-before-DB case, never `None`.
+    //
+    // Measured both ways, by
+    // `a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenant_mode`:
+    // with the relaxation and with both 404s restored, a cross-org branch, a
+    // cross-team branch and a task-scoped branch outside its envelope answer
+    // identically. And a mutation making this flag an unconditional `true`
+    // kills nothing — which is not a gap in the cell but the fact that the
+    // flag's arms cannot be reached in the mode it excludes. It is kept
+    // because it is the one line that states the intent locally, and because
+    // a future session store that admitted a row-less session in a hosted
+    // deployment would then find the strict reading still in force here.
+    let relax_for_a_rowless_local_session =
+        matches!(intent, BranchIntent::TimelineFork) && allow_unscoped_sessions(state);
+    let parent_team = match parent_team {
+        Some(scope) => scope,
+        None if relax_for_a_rowless_local_session => None,
+        None => return Err(ServerError::SessionNotFound(parent_session_id.to_string())),
+    }
+    .map(ah_local_db::TeamId::new)
+    .transpose()
+    .map_err(|error| {
+        ServerError::Internal(format!(
+            "parent session has invalid team ownership: {error}"
+        ))
+    })?;
+    let parent_task_id = match parent_record.as_ref() {
+        Some(record) => record.task_id.clone(),
+        None if relax_for_a_rowless_local_session => None,
+        None => return Err(ServerError::SessionNotFound(parent_session_id.to_string())),
+    };
 
     // M35 — what this branch owes, applied before any work starts.
     let envelope = resolve_branch_envelope(
@@ -3805,7 +3870,7 @@ async fn create_session_branch_from_request(
         tenant_ctx,
         &parent,
         parent_session_id,
-        parent_record.task_id.as_deref(),
+        parent_task_id.as_deref(),
         &request,
         &intent,
     )
@@ -3949,7 +4014,7 @@ async fn create_session_branch_from_request(
         .session_store
         .insert_session_for_team(
             child_internal,
-            parent_record.task_id,
+            parent_task_id,
             Some(launch_params),
             parent_team.as_ref(),
         )
@@ -11004,6 +11069,234 @@ mod tests {
                 any(|| async { StatusCode::NO_CONTENT }),
             )
             .layer(from_fn(echo_decoded_session_route_id))
+    }
+
+    /// The branch endpoint's tenant boundary, under the deployment mode where
+    /// a tenant boundary exists.
+    ///
+    /// agentic-UX M10 relaxed `create_session_branch_from_request`'s
+    /// requirement that every branch have a durable `sessions` row, because a
+    /// locally launched session has none and the human timeline fork of one
+    /// answered 404. The relaxation is scoped to `allow_unscoped_sessions`, and
+    /// **that scoping was unmeasured**: the verification pass that found it
+    /// mutated `relax_for_a_rowless_local_session` to an unconditional `true`
+    /// and the whole branch/multi-tenant suite stayed green. This cell is the
+    /// measurement, stated as the three cases a reader of the relaxation
+    /// actually worries about, all in `MultiTenant` mode:
+    ///
+    ///   1. **Another org.** A caller authenticated for org B branching a
+    ///      session that belongs to org A is refused as *not found*, and the
+    ///      refusal comes from [`require_tenant_session`] before either of the
+    ///      two reads the relaxation touches. That is the claim the relaxation
+    ///      rests on — "neither removed read was a check" — and it is asserted
+    ///      here rather than argued: the parent has BOTH rows, so if the org
+    ///      check were the thing those reads were doing, this case would pass.
+    ///   2. **Another team.** A team is an intra-org access *refinement* and
+    ///      not an isolation boundary (`ah_local_db::TeamId`'s own contract), so
+    ///      what matters is that a branch cannot *widen* visibility: the child
+    ///      must inherit the parent's team rather than be created org-level.
+    ///   3. **Outside the envelope.** A task-scoped caller branching a session
+    ///      that belongs to a different task is *forbidden*, and with a
+    ///      row-less parent it is still forbidden rather than admitted —
+    ///      `resolve_branch_envelope`'s `WorkInTask` arm fails closed on the
+    ///      `None` the relaxation produces.
+    ///
+    /// @tag ah-rest-server
+    /// @tag security
+    /// @tag unit
+    #[tokio::test]
+    async fn a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenant_mode() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        // The premise of the whole cell: the relaxation is gated on
+        // `allow_unscoped_sessions`, so a cell that ran in the default mode
+        // would be measuring the relaxed path and calling it the strict one.
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        assert!(
+            !allow_unscoped_sessions(&state),
+            "this cell is about the mode where the relaxation does NOT apply"
+        );
+
+        let org_a = TenantContext::new(
+            ah_local_db::TenantId::new("11111111-1111-4111-8111-111111111111").unwrap(),
+        );
+        let org_b = TenantContext::new(
+            ah_local_db::TenantId::new("22222222-2222-4222-8222-222222222222").unwrap(),
+        );
+        let team_x = ah_local_db::TeamId::new("33333333-3333-4333-8333-333333333333").unwrap();
+        for (org, slug) in [(&org_a, "org-a"), (&org_b, "org-b")] {
+            sqlx::query(
+                "INSERT INTO orgs (id, name, slug, status) VALUES (?, ?, ?, 'active') \
+                 ON CONFLICT(id) DO NOTHING",
+            )
+            .bind(org.org_id().as_str())
+            .bind(slug)
+            .bind(slug)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'Team X', 'team-x', 'active')",
+        )
+        .bind(team_x.as_str())
+        .bind(org_a.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, prompt, status, created_at, updated_at) \
+             VALUES (?, ?, 'org A work', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind("task-org-a")
+        .bind(org_a.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("scope.txt"), "owned by Org A\n").unwrap();
+        let parent_id = "org-a-branch-parent";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            org_a.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE sessions SET team_id = ?, task_id = ?, workspace_path = ? WHERE id = ?",
+        )
+        .bind(team_x.as_str())
+        .bind("task-org-a")
+        .bind(workspace.path().to_string_lossy().as_ref())
+        .bind(parent_id)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let snapshot = state
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: Some(parent_id.to_string()),
+                branch_id: None,
+                name: Some("org-a-branch-point".to_string()),
+                org_id: Some(org_a.org_id().as_str().to_string()),
+            })
+            .unwrap();
+        let request = || SessionBranchRequest {
+            snapshot_id: Some(snapshot.id.clone()),
+            moment_id: None,
+            name: Some("attempted-child".to_string()),
+            injected_message: None,
+            ..SessionBranchRequest::default()
+        };
+
+        // 1. ANOTHER ORG. Both rows exist, so a 404 here can only be the tenant
+        //    boundary and not a missing-row refusal wearing its clothes.
+        let across_orgs = create_session_branch_from_request(
+            &state,
+            &org_b,
+            parent_id,
+            request(),
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect_err("org B must not be able to branch org A's session");
+        assert!(
+            matches!(&across_orgs, ServerError::SessionNotFound(id) if id == parent_id),
+            "a cross-org branch must be refused as not found, not merely fail: {across_orgs:?}"
+        );
+        // And the refusal is `require_tenant_session`'s, reached before either
+        // read: the same caller cannot resolve the session at all.
+        let across_orgs_read = require_tenant_session(&state, &org_b, parent_id)
+            .await
+            .expect_err("org B must not resolve org A's session either");
+        assert!(
+            matches!(&across_orgs_read, ServerError::SessionNotFound(id) if id == parent_id),
+            "the boundary is the session lookup itself: {across_orgs_read:?}"
+        );
+
+        // 3. OUTSIDE THE ENVELOPE. The owning org, with a task-scoped intent
+        //    naming a different task than the parent's, is FORBIDDEN — a
+        //    stronger refusal than the 404 the row requirement used to give,
+        //    and it names the task it could not confirm.
+        let wrong_task = create_session_branch_from_request(
+            &state,
+            &org_a,
+            parent_id,
+            request(),
+            BranchIntent::WorkInTask {
+                task_id: "task-somebody-elses".to_string(),
+            },
+        )
+        .await
+        .expect_err("a task-scoped branch outside its envelope must be refused");
+        assert!(
+            matches!(&wrong_task, ServerError::Forbidden(message)
+                if message.contains("task-somebody-elses") && message.contains(parent_id)),
+            "the envelope refusal must name both the session and the task: {wrong_task:?}"
+        );
+
+        // …and the row-less session the relaxation exists for is not merely
+        // refused here, it is UNRESOLVABLE here: `legacy_session_material_exists`
+        // returns `false` outright when `allow_unscoped_sessions` is false, so
+        // in a hosted deployment `require_tenant_session` never admits a session
+        // with no durable row and the relaxed arms cannot be reached at all.
+        // This is the assertion that makes the relaxation's scoping a fact
+        // rather than a defensive flag nobody tested.
+        let rowless = "org-a-rowless-parent";
+        state
+            .session_store
+            .add_session_event(rowless, SessionEvent::status(SessionStatus::Running, 1))
+            .await
+            .unwrap();
+        assert!(
+            !legacy_session_material_exists(&state, &org_a, rowless).await.unwrap(),
+            "multi-tenant mode must not admit legacy session material at all"
+        );
+        for intent in [
+            BranchIntent::TimelineFork,
+            BranchIntent::WorkInTask {
+                task_id: "task-org-a".to_string(),
+            },
+        ] {
+            let rowless_refusal =
+                create_session_branch_from_request(&state, &org_a, rowless, request(), intent)
+                    .await
+                    .expect_err("a row-less parent is not resolvable in multi-tenant mode");
+            assert!(
+                matches!(&rowless_refusal, ServerError::SessionNotFound(id) if id == rowless),
+                "the refusal must be the session lookup's, not the relaxed arm's: \
+                 {rowless_refusal:?}"
+            );
+        }
+
+        // 2. ANOTHER TEAM. The branch a legitimate caller DOES get must carry
+        //    the parent's team forward rather than be created org-level, which
+        //    is the only way a branch could widen visibility inside the org.
+        let child = create_session_branch_from_request(
+            &state,
+            &org_a,
+            parent_id,
+            request(),
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect("the owning org's timeline fork of its own session is admitted");
+        assert_eq!(
+            DbSessionStore::team_id_for_session(state.db.pool(), &child.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(team_x.as_str()),
+            "a branch must not widen visibility: the child inherits the parent's team"
+        );
     }
 
     #[tokio::test]

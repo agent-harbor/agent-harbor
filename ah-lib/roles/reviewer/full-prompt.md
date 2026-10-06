@@ -20,3 +20,5 @@ Apply the appropriate lens assigned to your review invocation:
 ## 3. Reporting Protocol
 
 Emit structured review reports conforming to the schema defined in `ah-lib/review-agents/Shared-Review-Harness.md`. Classify every issue as `BLOCKING`, `WARNING`, or `NOTE`.
+
+<!-- ah-lib:include roles/fragments/session-capabilities.md -->

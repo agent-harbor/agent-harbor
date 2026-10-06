@@ -5292,6 +5292,27 @@ impl AgentStartArgs {
                 None
             };
 
+        // WHERE THE FORK CAPABILITY'S SERVER WILL BE FOUND, captured before the
+        // scrub because the scrub is what takes it away (agentic-UX M10).
+        //
+        // The path, not its contents: on a cold home the monitoring daemon has
+        // not written this file yet, and an eager read answers "no daemon" and
+        // leaves the launch with no fork capability at all. The path is fixed by
+        // the launch; only the contents arrive late. See
+        // `crate::session_fork::ForkServer`.
+        //
+        // `AH_HOME` and `AH_DAEMON_*` are removed one line below — deliberately,
+        // so an untrusted agent cannot reach the substrate's state by name. The
+        // measured consequence for the agent: its own
+        // `ah session moment $AH_SESSION_ID` resolves whichever daemon the
+        // ambient `HOME` names and answers `404 Session Not Found`, and inside
+        // the sandbox it cannot reach a daemon at all.
+        let session_fork_pid_file = crate::daemon::resolve_active_pid_file_path();
+        // The endpoint this launch was handed, if any. Not scrubbed, because
+        // unlike `AH_HOME` handing it to the agent is the point of it existing;
+        // read here so the sandbox arm can forward it after its allowlist.
+        let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
+
         scrub_internal_env_vars();
 
         // If ACP with socket forwarding, use the special path
@@ -5612,6 +5633,78 @@ impl AgentStartArgs {
                 // `the_supervisor_channel_survives_the_internal_env_scrub`
                 // pins.
                 let supervisor_notify_endpoint = self.bind_supervisor_notify_endpoint(&config);
+                // THE FORK CAPABILITY, forwarded or — failing that — bound
+                // here (agentic-UX M10).
+                //
+                // `agent_launchers::run_with_recording` is the primary host: it
+                // generated the session id, still holds the daemon's
+                // coordinates, and awaits the recorded child. When its endpoint
+                // reached this process it is **forwarded** rather than replaced,
+                // because it is scoped to the same session and two capabilities
+                // where one is wanted is two things to reason about.
+                //
+                // This arm binds one of its own only when nothing arrived, and
+                // it is the right arm to do that in for three reasons that have
+                // to hold together: `self.session_id` is the agent's own (clap
+                // filled it before the scrub), the local-sandbox arm spawns and
+                // waits and returns normally so its host outlives the agent,
+                // and the agent is this process's own child so there is no
+                // question of handing it an endpoint scoped to someone else's
+                // session. M6's notification endpoint is bound in this arm for
+                // the second of those reasons.
+                //
+                // What was tried and measured wrong: binding at the scrub, where
+                // the socket existed and `connect` answered `Connection
+                // refused` because the foreground launch path `exec`s — the
+                // comment on `extras_teardown_guard` says "the foreground
+                // exec/exit paths never unwind", so the listener was gone before
+                // the agent could reach it. And the launcher alone is not
+                // sufficient either: it is not always the agent's host, measured
+                // as an endpoint scoped to a different session from the one the
+                // agent ran in. That residual is guarded rather than fixed —
+                // `SessionForkRequest::session_id` makes a mismatch a refusal
+                // naming both sessions — and filed as
+                // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`.
+                let session_fork_endpoint = if inherited_session_fork_socket.is_some() {
+                    // Already have one from the launcher that owns this launch.
+                    // Forwarded rather than replaced: it is scoped to the same
+                    // session and binding a second would be two capabilities
+                    // where one is wanted.
+                    None
+                } else {
+                    self.session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| {
+                            tracing::warn!(
+                                "this sandboxed launch has no session id of its own, so no session \
+                             fork endpoint was bound"
+                            );
+                            None
+                        })
+                        .and_then(|session_id| {
+                            crate::session_fork::SessionForkEndpoint::bind(
+                            crate::session_fork::SessionForkScope::from_pid_file(
+                                session_id.to_string(),
+                                session_fork_pid_file.clone(),
+                                ah_rest_client::AuthConfig::default(),
+                            ),
+                        )
+                        .map_err(|error| {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                "could not bind the session fork endpoint, so this agent cannot \
+                                 fork itself: {error:#}"
+                            );
+                        })
+                        .ok()
+                        })
+                };
+                let session_fork_socket = session_fork_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_path().to_path_buf())
+                    .or_else(|| inherited_session_fork_socket.clone());
                 if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
                     tracing::info!(
                         socket_dir = %endpoint.socket_dir().display(),
@@ -5619,6 +5712,16 @@ impl AgentStartArgs {
                          to bind mounts"
                     );
                     extended_mount_rw.push(endpoint.socket_dir().to_path_buf());
+                }
+                if let Some(socket) = session_fork_socket.as_ref() {
+                    if let Some(dir) = socket.parent() {
+                        tracing::info!(
+                            socket_dir = %dir.display(),
+                            "Linux sandbox: adding the session fork endpoint's directory to \
+                             bind mounts"
+                        );
+                        extended_mount_rw.push(dir.to_path_buf());
+                    }
                 }
 
                 let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
@@ -5728,6 +5831,20 @@ impl AgentStartArgs {
                     env_vars.push((
                         crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET.to_string(),
                         endpoint.socket_path().to_string_lossy().into_owned(),
+                    ));
+                }
+                // The fork endpoint, re-added after the allowlist. It is not
+                // on `SANDBOX_RUNTIME_PARENT_ENV_VARS`, so without this line a
+                // sandboxed agent — which is what `ah claude`, `ah codex` and
+                // `ah review` launch by default — has no route to its own
+                // timeline at all, which is the measured defect
+                // `crate::session_fork` records. The bind mount above is the
+                // other half: the name alone reaches nothing.
+                env_vars.retain(|(key, _)| key != crate::session_fork::ENV_SESSION_FORK_SOCKET);
+                if let Some(socket) = session_fork_socket.as_ref() {
+                    env_vars.push((
+                        crate::session_fork::ENV_SESSION_FORK_SOCKET.to_string(),
+                        socket.to_string_lossy().into_owned(),
                     ));
                 }
 
@@ -19938,6 +20055,15 @@ trust_level = "trusted"
             "AH_REQUEST_CAPTURE",
             "AH_VM_SESSION_LAUNCH_URL",
             "AH_FLEET_URL",
+            // The fork capability, and the distinction is the point of listing
+            // it here. Every other `AH_*` the substrate uses to find its own
+            // state is scrubbed so an untrusted agent cannot reach it by name;
+            // this one is a *capability* bound for that agent, and handing it
+            // over is the whole reason it exists. Adding it to
+            // `INTERNAL_ENV_VARS` would silently remove the agent's only route
+            // to its own timeline, so the decision is pinned rather than left
+            // to a comment (agentic-UX M10).
+            crate::session_fork::ENV_SESSION_FORK_SOCKET,
         ];
         let preserved_originals: Vec<Option<String>> =
             preserved_vars.iter().map(|var| std::env::var(var).ok()).collect();

@@ -56,6 +56,21 @@ const REVIEWER_NEIGHBOUR: &str = "vacuous tests";
 /// shows `--role` selecting rather than merely injecting something.
 const IMPLEMENTATION_PHRASE: &str = "Milestone Closure Gates";
 
+/// The command the shared session-capability fragment exists to put in front of
+/// a launched agent (`ah-lib/roles/fragments/session-capabilities-lite.md`).
+///
+/// This string is in a *fragment* and in no role prompt: the twelve prompts
+/// carry an `ah-lib:include` marker and `crate` expands it at load time. So its
+/// presence in the request proves the whole chain — the marker was found, the
+/// fragment resolved through the `ah-lib` overlay chain, the expansion ran, and
+/// the assembled text travelled on the system-prompt channel. Its absence is
+/// the one failure a file-level assertion cannot see: text that is in the
+/// repository and never reaches the agent.
+const CAPABILITY_COMMAND: &str = "ah agent command fork";
+/// A second phrase from the same fragment, so a one-command coincidence (say,
+/// an agent that happened to mention forking) cannot carry the cell.
+const CAPABILITY_NEIGHBOUR: &str = "inherits your context";
+
 fn init_logging() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -304,5 +319,68 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
     let _ = run(&["add", "."]);
     let _ = run(&["-c", "commit.gpgsign=false", "commit", "-m", "initial"]);
     let _ = run(&["branch", "-M", "main"]);
+    Ok(())
+}
+
+/// The shared session-capability fragment reaches a launched role session as
+/// part of its system prompt.
+///
+/// M10's fourth-from-last deliverable, asserted where it can actually fail:
+/// `ah-lib/tests/role-prompt-capabilities.test.ts` proves every role prompt
+/// carries the include marker and
+/// `role_prompt::tests::test_every_working_role_prompt_states_the_in_session_capabilities`
+/// proves the marker expands — but neither can see the gap this cell exists
+/// for, which is capability text that is present in the repository and absent
+/// from what the agent was told. Read off the LLM API Proxy's capture, so "the
+/// agent was told" is asserted from the request the agent *sent* rather than
+/// from a file on disk.
+///
+/// `implementation` rather than `reviewer`, deliberately: it is the role whose
+/// prompt this campaign measured as missing the capabilities in the first
+/// place, and using the other role here means the two cells in this file are
+/// not two readings of one launch.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[tokio::test]
+async fn test_the_capability_fragment_reaches_a_launched_session_as_its_system_prompt() -> Result<()>
+{
+    init_logging();
+    if which::which("claude").is_err() {
+        bail!(
+            "`claude` is not installed, and this cell's whole claim is about the request a \
+             real agent sends; it cannot be satisfied by a stand-in"
+        );
+    }
+    let root = TempDir::new()?;
+    let requests = drive_launch(root.path(), "capability-fragment", Some("implementation")).await?;
+    assert!(
+        !requests.is_empty(),
+        "no upstream request was captured, so there is nothing to read the system prompt out of"
+    );
+    let system = joined_system_prompts(&requests);
+    assert!(
+        !system.is_empty(),
+        "the captured requests carry no system surface, so an absence below would prove nothing"
+    );
+    assert!(
+        system.contains(CAPABILITY_COMMAND),
+        "the launched session was never told it can fork itself: {CAPABILITY_COMMAND:?} is in \
+         the shared fragment and not in what the agent sent upstream"
+    );
+    assert!(
+        system.contains(CAPABILITY_NEIGHBOUR),
+        "only one phrase of the fragment arrived, which a coincidence could explain; \
+         {CAPABILITY_NEIGHBOUR:?} is from the same fragment and must be there too"
+    );
+    // And the include marker itself must NOT be there: a prompt delivered with
+    // the marker unexpanded is the failure mode the expansion refuses, and it
+    // would otherwise satisfy a naive "the role prompt arrived" assertion.
+    assert!(
+        !system.contains("ah-lib:include"),
+        "an unexpanded include marker reached the agent, which means it was handed a prompt \
+         with the section cut out of it"
+    );
     Ok(())
 }
