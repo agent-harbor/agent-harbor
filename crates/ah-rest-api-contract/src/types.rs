@@ -8276,6 +8276,69 @@ pub struct CreateLoginRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub expires_at: Option<String>,
+
+    /// What this login is for (Hard-Credential-Enrollment). Defaults to
+    /// `SessionOnly` so existing callers are unaffected.
+    #[serde(default)]
+    pub purpose: LoginPurpose,
+
+    /// The autonomy level AH may use for unattended re-authentication of this
+    /// account. Defaults to `HumanAlways` (re-login escalates to a human).
+    #[serde(default)]
+    pub autonomy: LoginAutonomy,
+
+    /// Hard-credential factors AH should enroll during/after this login so it
+    /// can re-authenticate unattended later. Empty = session only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enroll: Vec<EnrollFactor>,
+}
+
+/// What a login request is ultimately for — drives the post-login capture path.
+///
+/// See `specs/Hard-Credential-Enrollment-and-Transfer.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LoginPurpose {
+    /// Just establish an authenticated session; re-login escalates to a human.
+    #[default]
+    SessionOnly,
+    /// Establish a reusable account and enroll the requested hard-credential
+    /// factors so AH can re-authenticate it unattended.
+    PersistentAccount,
+    /// After authenticating, mint a long-lived issued token (e.g. Claude
+    /// `setup-token`) and store that as the credential.
+    MintIssuedToken,
+}
+
+/// Autonomy level AH may use when re-authenticating an account unattended.
+/// Mirrors `ah_credentials::two_factor::AutonomyLevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LoginAutonomy {
+    /// Never act unattended; always ask a human to complete the login.
+    #[default]
+    HumanAlways,
+    /// May use stored factors (TOTP seed, AH-held soft-passkey).
+    StoredFactors,
+    /// Stored factors plus the email magic-link / OTP channel.
+    PlusEmail,
+    /// All of the above plus the SMS channel.
+    PlusSms,
+}
+
+/// A hard-credential factor AH enrolls so it can re-authenticate unattended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EnrollFactor {
+    /// Register an AH-managed software passkey on the provider account.
+    Passkey,
+    /// Store a TOTP seed captured during sign-in.
+    Totp,
+    /// Set up a scoped inbound email channel for magic-link / OTP sign-in.
+    EmailChannel,
 }
 
 impl CreateLoginRequest {
@@ -8289,6 +8352,67 @@ impl CreateLoginRequest {
         }
         Ok(())
     }
+}
+
+/// The "keep signed in automatically" grant for a provider.
+///
+/// `GET /api/v1/login-capabilities/{provider}` → `keepSignedIn`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct KeepSignedInCapability {
+    /// Whether unattended re-authentication is possible for this provider.
+    pub available: bool,
+    /// Enrollment methods, most-autonomous first (e.g. `["passkey","totp"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<EnrollFactor>,
+    /// The method AH selects by default when the grant is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<EnrollFactor>,
+}
+
+/// The "mint a long-lived token" grant for a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedTokenCapability {
+    /// Whether this provider supports minting a long-lived issued token.
+    pub available: bool,
+    /// Human label for the token, e.g. "setup-token" / "API key".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Approximate lifetime, e.g. "~1 year".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<String>,
+    /// Whether this is the recommended path for the provider (e.g. Claude).
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// Per-provider login capabilities that drive the Add-account consent UX.
+///
+/// `GET /api/v1/login-capabilities/{provider}`. See
+/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginCapabilitiesResponse {
+    /// The provider these capabilities describe.
+    pub provider: String,
+    /// Human display name (e.g. "ChatGPT").
+    pub display_name: String,
+    /// Benefit bullets shown under the headline (provider-specific catalog).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub benefits: Vec<String>,
+    /// The "keep this account signed in automatically" grant.
+    pub keep_signed_in: KeepSignedInCapability,
+    /// The "create a long-lived access token" grant.
+    pub issued_token: IssuedTokenCapability,
+    /// Plain-language notice shown when a grant is unavailable (e.g. Google/DBSC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The autonomy level applied when "keep signed in" is checked.
+    pub default_autonomy: LoginAutonomy,
 }
 
 /// Links for login request resources.

@@ -163,16 +163,46 @@ pub(crate) fn pick_free_vnc_port(host: &str, requested: u16) -> u16 {
         .unwrap_or(requested)
 }
 
-/// Poll until `host:port` accepts a TCP connection (wayvnc is serving), for up
-/// to ~3 seconds. Returns false if the listener never came up.
+/// Poll until `host:port` accepts a TCP connection (wayvnc is serving).
+///
+/// Budget defaults to ~8 seconds (was 3s) because wayvnc's compositor attach +
+/// listen can legitimately take several seconds on a heavily-loaded host, and a
+/// too-short deadline reports a spurious "failed to attach". Override with
+/// `AH_WAYVNC_LISTEN_TIMEOUT_MS`. Returns false if the listener never came up.
 fn wait_for_listener(host: &str, port: u16) -> bool {
-    for _ in 0..30 {
+    let total_ms: u64 = std::env::var("AH_WAYVNC_LISTEN_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(8000);
+    let attempts = (total_ms / 100).max(1);
+    for _ in 0..attempts {
         if std::net::TcpStream::connect((host, port)).is_ok() {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     false
+}
+
+/// Per-host wayvnc log file path (sibling to its control socket under the
+/// runtime dir). Captures wayvnc's stdout+stderr so a failed compositor attach
+/// is diagnosable. Falls back to the system temp dir when no runtime dir.
+fn wayvnc_log_path(runtime_dir: &str, host_id: &str) -> String {
+    let base = if runtime_dir.is_empty() {
+        std::env::temp_dir()
+    } else {
+        std::path::PathBuf::from(runtime_dir)
+    };
+    // Sanitize the host id into a single safe path segment (no external dep on
+    // the sibling provider's helper).
+    let safe: String = host_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    base.join(format!("wayvnc-{safe}.log"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// wayvnc remote-view provider managing real `wayvnc` + `novnc_proxy` children.
@@ -270,13 +300,31 @@ impl RemoteViewOperations for WayvncProvider {
         self.control_socket = Some(control_socket.clone());
         let wl_args = wayvnc_args(&control_socket, &vnc_host, vnc_port);
 
-        // Launch wayvnc attached to the session compositor.
+        // Launch wayvnc attached to the session compositor. Capture its
+        // stdout+stderr to a per-host log file rather than discarding them: when
+        // wayvnc fails to attach (no outputs, unsupported screencopy, a crash,
+        // or just slow startup under load), its own message is the only way to
+        // know *why*, and the failure path below reads this log back into the
+        // returned error. See `wayvnc_log_path`.
+        let log_path = wayvnc_log_path(&runtime_dir, &config.host_id);
+        let _ = std::fs::remove_file(&log_path);
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
         let mut cmd = Command::new("wayvnc");
         cmd.args(&wl_args)
             .env("WAYLAND_DISPLAY", &display)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdin(Stdio::null());
+        match log_file.as_ref().and_then(|f| f.try_clone().ok().zip(f.try_clone().ok())) {
+            Some((out, err)) => {
+                cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
+            }
+            None => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
         if !runtime_dir.is_empty() {
             cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
         }
@@ -299,9 +347,24 @@ impl RemoteViewOperations for WayvncProvider {
             if let Some(path) = self.control_socket.take() {
                 let _ = std::fs::remove_file(&path);
             }
+            // Surface wayvnc's own last words so the failure is diagnosable
+            // instead of a bare inference. Keeps the log on disk for inspection.
+            let detail = std::fs::read_to_string(&log_path)
+                .ok()
+                .map(|s| {
+                    let mut lines: Vec<&str> =
+                        s.lines().filter(|l| !l.trim().is_empty()).collect();
+                    let tail = lines.split_off(lines.len().saturating_sub(12));
+                    tail.join(" | ")
+                })
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("; wayvnc said: {t}"))
+                .unwrap_or_default();
             return Err(format!(
                 "wayvnc did not start listening on {vnc_host}:{vnc_port}; \
-                 it likely failed to attach to the Wayland compositor"
+                 it likely failed to attach to the Wayland compositor{detail} \
+                 (full log: {})",
+                log_path
             ));
         }
 

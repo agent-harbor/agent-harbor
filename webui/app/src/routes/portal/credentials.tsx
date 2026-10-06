@@ -11,11 +11,15 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { createEffect, createResource, createSignal, Show } from 'solid-js';
+import { createEffect, createResource, createSignal, For, onMount, Show } from 'solid-js';
 import type {
   CredentialHealthView,
   CredentialFactorView,
   CredentialBrowserSessionView,
+  LoginCapabilitiesResponse,
+  EnrollFactor,
+  LoginAutonomy,
+  LoginPurpose,
 } from '@agent-harbor/rest-client';
 
 import { CredentialsManager } from '~/components/portal';
@@ -35,6 +39,218 @@ export default function PortalCredentialsPage() {
     {},
   );
   const [error, setError] = createSignal<string | undefined>(undefined);
+
+  // ---- Add-account (new-login) flow -------------------------------------
+  // The accounts area lets a viewer add a new agent account: pick a provider,
+  // choose (benefit-led) whether Agent Harbor should set up hard credentials for
+  // unattended re-auth, then sign in through a real system Chromium embedded as a
+  // RemoteView (noVNC) <iframe>. The consent step is rendered from the per-provider
+  // capability descriptor (GET /login-capabilities/{provider}) so copy + options
+  // are data, not hardcoded. See specs/Hard-Credential-Enrollment-and-Transfer.md.
+  const PROVIDERS: { id: string; label: string; hint: string }[] = [
+    { id: 'chatgpt', label: 'ChatGPT', hint: 'OpenAI' },
+    { id: 'claude', label: 'Claude', hint: 'Anthropic' },
+    { id: 'gemini', label: 'Gemini', hint: 'Google' },
+    { id: 'cursor', label: 'Cursor', hint: 'Cursor' },
+    { id: 'grok', label: 'Grok', hint: 'xAI' },
+  ];
+
+  const METHOD_LABEL: Record<EnrollFactor, string> = {
+    passkey: 'Register an Agent Harbor passkey',
+    totp: 'Save your authenticator (2FA) code',
+    email_channel: 'Receive sign-in links by email',
+  };
+  const METHOD_HINT: Record<EnrollFactor, string> = {
+    passkey: 'One approval now; unattended forever. Revoke by removing it from your account.',
+    totp: "You'll scan a new code or paste your setup key during sign-in.",
+    email_channel: 'A private, revocable forwarding address — sign-in emails only.',
+  };
+
+  type ActiveLogin = {
+    id: string;
+    provider: string;
+    status: string;
+    handle?: string;
+  };
+  const [showPicker, setShowPicker] = createSignal(false);
+  const [adding, setAdding] = createSignal(false);
+  const [activeLogin, setActiveLogin] = createSignal<ActiveLogin | null>(null);
+
+  // Element refs for the live surface (used for fullscreen + keyboard capture).
+  let surfaceIframeRef: HTMLIFrameElement | undefined;
+
+  // Consent step state (between provider pick and sign-in).
+  const [caps, setCaps] = createSignal<LoginCapabilitiesResponse | null>(null);
+  const [capsLoading, setCapsLoading] = createSignal(false);
+  const [keepSignedIn, setKeepSignedIn] = createSignal(false);
+  const [unattended, setUnattended] = createSignal(false);
+  const [mintToken, setMintToken] = createSignal(false);
+  const [method, setMethod] = createSignal<EnrollFactor | undefined>(undefined);
+  const [showAdvanced, setShowAdvanced] = createSignal(false);
+  const [showDetails, setShowDetails] = createSignal(false);
+
+  const openConsent = (provider: string) =>
+    run(async () => {
+      setShowPicker(false);
+      setCaps(null);
+      setCapsLoading(true);
+      try {
+        const c = await apiClient.getLoginCapabilities(provider);
+        setCaps(c);
+        // Sensible defaults: recommend keeping signed in where possible; pick the
+        // most-autonomous method; pre-check the token mint when it's recommended.
+        setKeepSignedIn(c.keepSignedIn.available);
+        setUnattended(c.keepSignedIn.available);
+        setMintToken(c.issuedToken.available && !!c.issuedToken.recommended);
+        setMethod(c.keepSignedIn.default ?? c.keepSignedIn.methods?.[0]);
+        setShowAdvanced(false);
+        setShowDetails(false);
+      } finally {
+        setCapsLoading(false);
+      }
+    });
+
+  const confirmConsent = () => {
+    const c = caps();
+    if (!c) return;
+    const keep = keepSignedIn() && c.keepSignedIn.available;
+    const enroll: EnrollFactor[] = keep && method() ? [method() as EnrollFactor] : [];
+    const purpose = mintToken() && c.issuedToken.available
+      ? 'mint_issued_token'
+      : keep
+        ? 'persistent_account'
+        : 'session_only';
+    const autonomy = keep
+      ? unattended()
+        ? c.defaultAutonomy
+        : 'stored_factors'
+      : 'human_always';
+    void startAdd(c.provider, { purpose, autonomy, enroll });
+  };
+
+  const cancelConsent = () => {
+    setCaps(null);
+    setShowPicker(false);
+  };
+
+  let pollCancelled = false;
+
+  const pollSurfaceAndStatus = async (requestId: string) => {
+    pollCancelled = false;
+    // Resolve the viewer-reachable surface (remote_view → /novnc/{id}/ handle).
+    for (let i = 0; i < 40 && !pollCancelled; i++) {
+      try {
+        const surface = await apiClient.getLoginSurface(requestId, {
+          onAhHost: false,
+          hasLocalDisplay: false,
+        });
+        if (surface.handle) {
+          setActiveLogin(prev => (prev && prev.id === requestId ? { ...prev, handle: surface.handle } : prev));
+          break;
+        }
+      } catch {
+        /* surface not ready yet; keep polling */
+      }
+      await new Promise(r => setTimeout(r, 750));
+    }
+    // Watch the request advance to a terminal state, then refresh credentials.
+    for (let i = 0; i < 600 && !pollCancelled; i++) {
+      await new Promise(r => setTimeout(r, 1500));
+      if (pollCancelled) break;
+      try {
+        const req = await apiClient.getLoginRequest(requestId);
+        setActiveLogin(prev => (prev && prev.id === requestId ? { ...prev, status: req.status } : prev));
+        if (req.status === 'completed') {
+          await refetch();
+          break;
+        }
+        if (req.status === 'expired' || req.status === 'withdrawn') {
+          break;
+        }
+      } catch {
+        /* transient; keep polling */
+      }
+    }
+  };
+
+  const startAdd = (
+    provider: string,
+    opts?: { purpose?: LoginPurpose; autonomy?: LoginAutonomy; enroll?: EnrollFactor[] },
+  ) =>
+    run(async () => {
+      setAdding(true);
+      try {
+        const resp = await apiClient.createLoginRequest({
+          provider,
+          profilePath: `~/.local/share/agent-browser-profiles/${provider}`,
+          purpose: opts?.purpose,
+          autonomy: opts?.autonomy,
+          enroll: opts?.enroll,
+        });
+        setActiveLogin({ id: resp.id, provider, status: resp.status });
+        setCaps(null);
+        setShowPicker(false);
+        void pollSurfaceAndStatus(resp.id);
+      } finally {
+        setAdding(false);
+      }
+    });
+
+  const closeLogin = () =>
+    run(async () => {
+      pollCancelled = true;
+      const active = activeLogin();
+      setActiveLogin(null);
+      if (active && active.status === 'pending') {
+        try {
+          await apiClient.transitionLoginRequest(active.id, { status: 'withdrawn' });
+        } catch {
+          /* best-effort teardown */
+        }
+      }
+      await refetch();
+    });
+
+  // Resume-on-refresh: a login request is a durable resource (no leaks), so a
+  // page reload must re-attach to an in-flight sign-in rather than abandon it.
+  // On mount, if a pending login request exists, re-open its surface panel and
+  // resume polling. Picks the most recently created pending request.
+  const resumePendingLogin = async () => {
+    if (activeLogin()) return;
+    try {
+      const resp = await apiClient.listLoginRequests('pending');
+      const items = resp?.items ?? [];
+      if (items.length === 0) return;
+      const latest = [...items].sort((a, b) =>
+        (a.createdAt || '').localeCompare(b.createdAt || ''),
+      )[items.length - 1];
+      setActiveLogin({ id: latest.id, provider: latest.provider, status: latest.status });
+      void pollSurfaceAndStatus(latest.id);
+    } catch {
+      /* nothing to resume */
+    }
+  };
+  onMount(() => {
+    void resumePendingLogin();
+  });
+
+  // Fullscreen + keyboard capture for the live surface. Browser-reserved
+  // shortcuts (Ctrl+W/T/N, Esc) are intercepted by the local browser unless the
+  // page holds a keyboard lock, which the Keyboard Lock API grants only in
+  // fullscreen. This routes those keys to the remote session instead of closing
+  // the Agent Harbor tab. Chromium/Edge only; a no-op where unavailable.
+  const enterFullscreenCapture = async () => {
+    const el = surfaceIframeRef;
+    if (!el) return;
+    try {
+      if (el.requestFullscreen) await el.requestFullscreen();
+      const kb = (navigator as unknown as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })
+        .keyboard;
+      if (kb?.lock) await kb.lock();
+    } catch {
+      /* fullscreen / keyboard-lock unavailable in this browser */
+    }
+  };
 
   const loadFactors = async (id: string) => {
     try {
@@ -75,11 +291,22 @@ export default function PortalCredentialsPage() {
     <>
       <Title>Credentials - Agent Harbor Portal</Title>
       <div class="space-y-6">
-        <div>
-          <h1 class="text-2xl font-bold text-heading">Credentials &amp; Sessions</h1>
-          <p class="mt-1 text-sm text-secondary">
-            Manage agent authentication: per-executor health, 2FA factors, and browser sessions.
-          </p>
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <h1 class="text-2xl font-bold text-heading">Credentials &amp; Sessions</h1>
+            <p class="mt-1 text-sm text-secondary">
+              Manage agent authentication: per-executor health, 2FA factors, and browser sessions.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="shrink-0 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+            data-testid="add-account-button"
+            disabled={adding() || activeLogin() !== null}
+            onClick={() => setShowPicker(v => !v)}
+          >
+            + Add account
+          </button>
         </div>
 
         <Show when={error()}>
@@ -89,6 +316,303 @@ export default function PortalCredentialsPage() {
           >
             {error()}
           </div>
+        </Show>
+
+        {/* Provider picker: choose which agent account to add. */}
+        <Show when={showPicker()}>
+          <div
+            class="rounded-lg border border-white/10 bg-white/5 p-4"
+            data-testid="add-account-picker"
+          >
+            <p class="mb-3 text-sm font-medium text-heading">Choose a provider to sign into</p>
+            <div class="flex flex-wrap gap-3">
+              {PROVIDERS.map(p => (
+                <button
+                  type="button"
+                  class="rounded-lg border border-white/15 bg-white/5 px-4 py-3 text-left hover:border-blue-500/60 hover:bg-blue-500/10 disabled:opacity-50"
+                  data-testid={`add-account-provider-${p.id}`}
+                  disabled={adding()}
+                  onClick={() => openConsent(p.id)}
+                >
+                  <div class="text-sm font-semibold text-heading">{p.label}</div>
+                  <div class="text-xs text-secondary">{p.hint}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </Show>
+
+        {/* Consent step: benefit headline + hard-credential grant checkboxes,
+            rendered from the per-provider capability descriptor. */}
+        <Show when={capsLoading()}>
+          <div class="rounded-lg border border-white/10 bg-white/5 p-4 text-sm text-secondary">
+            Loading options…
+          </div>
+        </Show>
+        <Show when={caps() && !activeLogin()}>
+          {() => {
+            const c = () => caps() as LoginCapabilitiesResponse;
+            return (
+              <div
+                class="space-y-4 rounded-lg border border-white/10 bg-white/5 p-4"
+                data-testid="add-account-consent"
+              >
+                <div>
+                  <p class="text-base font-semibold text-heading">
+                    Connect your {c().displayName} account
+                  </p>
+                  <Show when={(c().benefits ?? []).length > 0}>
+                    <p class="mt-1 text-sm text-secondary">
+                      Your agents will be able to use {(c().benefits ?? []).join(', ')}.
+                    </p>
+                  </Show>
+                </div>
+
+                {/* Keep signed in automatically */}
+                <Show
+                  when={c().keepSignedIn.available}
+                  fallback={
+                    <Show when={c().notice}>
+                      <div
+                        class="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200"
+                        data-testid="consent-notice"
+                      >
+                        {c().notice}
+                      </div>
+                    </Show>
+                  }
+                >
+                  <label class="flex cursor-pointer items-start gap-3">
+                    <input
+                      type="checkbox"
+                      class="mt-1"
+                      data-testid="consent-keep-signed-in"
+                      checked={keepSignedIn()}
+                      onChange={e => setKeepSignedIn(e.currentTarget.checked)}
+                    />
+                    <span>
+                      <span class="text-sm font-medium text-heading">
+                        Keep this account signed in automatically
+                      </span>
+                      <span class="ml-2 rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-blue-300">
+                        recommended
+                      </span>
+                      <span class="block text-xs text-secondary">
+                        Agent Harbor renews access on its own when your session expires — your
+                        agents won't stall waiting for you to log back in. You'll approve one quick
+                        extra step during sign-in.
+                      </span>
+                    </span>
+                  </label>
+
+                  {/* Advanced: method picker */}
+                  <Show when={keepSignedIn() && (c().keepSignedIn.methods ?? []).length > 1}>
+                    <div class="ml-7">
+                      <button
+                        type="button"
+                        class="text-xs text-blue-300 hover:underline"
+                        data-testid="consent-advanced-toggle"
+                        onClick={() => setShowAdvanced(v => !v)}
+                      >
+                        {showAdvanced() ? 'Hide method ▴' : 'Advanced: choose method ▾'}
+                      </button>
+                      <Show when={showAdvanced()}>
+                        <div class="mt-2 space-y-2">
+                          <For each={c().keepSignedIn.methods ?? []}>
+                            {m => (
+                              <label class="flex cursor-pointer items-start gap-2">
+                                <input
+                                  type="radio"
+                                  name="enroll-method"
+                                  class="mt-1"
+                                  data-testid={`consent-method-${m}`}
+                                  checked={method() === m}
+                                  onChange={() => setMethod(m)}
+                                />
+                                <span>
+                                  <span class="text-xs font-medium text-heading">
+                                    {METHOD_LABEL[m]}
+                                  </span>
+                                  <span class="block text-[11px] text-secondary">
+                                    {METHOD_HINT[m]}
+                                  </span>
+                                </span>
+                              </label>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  </Show>
+
+                  <label class="flex cursor-pointer items-start gap-3">
+                    <input
+                      type="checkbox"
+                      class="mt-1"
+                      data-testid="consent-unattended"
+                      checked={unattended()}
+                      disabled={!keepSignedIn()}
+                      onChange={e => setUnattended(e.currentTarget.checked)}
+                    />
+                    <span>
+                      <span class="text-sm font-medium text-heading">
+                        Allow unattended &amp; scheduled runs
+                      </span>
+                      <span class="block text-xs text-secondary">
+                        Let agents use this account during overnight/scheduled runs when you're not
+                        around to approve prompts.
+                      </span>
+                    </span>
+                  </label>
+                </Show>
+
+                {/* Mint a long-lived token */}
+                <Show when={c().issuedToken.available}>
+                  <label class="flex cursor-pointer items-start gap-3">
+                    <input
+                      type="checkbox"
+                      class="mt-1"
+                      data-testid="consent-mint-token"
+                      checked={mintToken()}
+                      onChange={e => setMintToken(e.currentTarget.checked)}
+                    />
+                    <span>
+                      <span class="text-sm font-medium text-heading">
+                        Create a long-lived access token
+                        <Show when={c().issuedToken.label}>
+                          {' '}
+                          <span class="text-xs font-normal text-secondary">
+                            ({c().issuedToken.label}
+                            <Show when={c().issuedToken.lifetime}>, {c().issuedToken.lifetime}</Show>)
+                          </span>
+                        </Show>
+                        <Show when={c().issuedToken.recommended}>
+                          <span class="ml-2 rounded bg-green-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-green-300">
+                            recommended
+                          </span>
+                        </Show>
+                      </span>
+                      <span class="block text-xs text-secondary">
+                        Mint a token so headless agents run without storing your login at all.
+                      </span>
+                    </span>
+                  </label>
+                </Show>
+
+                {/* Transparency expander */}
+                <div>
+                  <button
+                    type="button"
+                    class="text-xs text-secondary hover:underline"
+                    data-testid="consent-details-toggle"
+                    onClick={() => setShowDetails(v => !v)}
+                  >
+                    {showDetails() ? 'Hide details ▴' : "What's stored & how to revoke ▾"}
+                  </button>
+                  <Show when={showDetails()}>
+                    <div class="mt-2 rounded-md border border-white/10 bg-black/20 p-3 text-xs text-secondary">
+                      <p>
+                        Agent Harbor stores only what the selected method needs (a passkey it
+                        controls, your 2FA code generator, or a private forwarding address), sealed
+                        in your vault. It will re-sign-in to {c().displayName} when needed and never
+                        changes your account settings.
+                      </p>
+                      <p class="mt-2">
+                        Revoke anytime by turning this off (which wipes the stored factor), or by
+                        removing the Agent Harbor passkey / forwarding address from your account.
+                      </p>
+                    </div>
+                  </Show>
+                </div>
+
+                <div class="flex items-center gap-3">
+                  <button
+                    type="button"
+                    class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                    data-testid="consent-continue"
+                    disabled={adding()}
+                    onClick={confirmConsent}
+                  >
+                    Continue to sign in →
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-lg border border-white/15 px-3 py-2 text-xs font-medium text-secondary hover:bg-white/10"
+                    data-testid="consent-cancel"
+                    onClick={cancelConsent}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            );
+          }}
+        </Show>
+
+        {/* Live login surface: the real browser the viewer signs into. */}
+        <Show when={activeLogin()}>
+          {login => (
+            <div
+              class="rounded-lg border border-blue-500/30 bg-blue-500/5 p-4"
+              data-testid="login-surface-panel"
+            >
+              <div class="mb-3 flex items-center justify-between gap-4">
+                <div>
+                  <p class="text-sm font-semibold text-heading">
+                    Signing into {login().provider}
+                  </p>
+                  <p class="text-xs text-secondary">
+                    Request {login().id} — status: <span data-testid="login-surface-status">{login().status}</span>
+                  </p>
+                </div>
+                <div class="flex items-center gap-2">
+                  <Show when={login().handle}>
+                    <button
+                      type="button"
+                      class="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                      data-testid="login-surface-fullscreen"
+                      title="Fullscreen the remote browser and capture keyboard shortcuts (Ctrl+W, Ctrl+T…) so they go to the remote session instead of this tab."
+                      onClick={enterFullscreenCapture}
+                    >
+                      ⛶ Fullscreen &amp; capture keys
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="rounded-lg border border-white/15 px-3 py-1.5 text-xs font-medium text-secondary hover:bg-white/10"
+                    data-testid="login-surface-close"
+                    onClick={closeLogin}
+                  >
+                    {login().status === 'completed' ? 'Done' : 'Cancel'}
+                  </button>
+                </div>
+              </div>
+              <Show
+                when={login().handle}
+                fallback={
+                  <div
+                    class="flex h-64 items-center justify-center rounded-md border border-white/10 bg-black/20 text-sm text-secondary"
+                    data-testid="login-surface-loading"
+                  >
+                    Starting a secure browser session…
+                  </div>
+                }
+              >
+                <p class="mb-2 text-[11px] text-secondary">
+                  Tip: click the remote view, then use <strong>Fullscreen &amp; capture keys</strong> so
+                  shortcuts like Ctrl+W act inside the remote browser — not on this tab.
+                </p>
+                <iframe
+                  ref={surfaceIframeRef}
+                  src={login().handle}
+                  title={`Login surface for ${login().provider}`}
+                  class="h-[70vh] w-full rounded-md border border-white/10 bg-black"
+                  data-testid="login-surface-iframe"
+                  allow="clipboard-read; clipboard-write; fullscreen"
+                />
+              </Show>
+            </div>
+          )}
         </Show>
 
         <Show when={credentials.state === 'ready' || credentials.state === 'refreshing'}>

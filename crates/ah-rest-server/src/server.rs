@@ -976,6 +976,12 @@ impl Server {
                 "/login-requests/:id/surface",
                 get(handlers::login::get_login_surface),
             )
+            // GET /login-capabilities/{provider} - per-provider Add-account consent
+            // descriptor (benefit headline + hard-credential grant options).
+            .route(
+                "/login-capabilities/:provider",
+                get(handlers::login::get_login_capabilities),
+            )
             // POST /login-requests/{id}/transition - complete/withdraw/expire
             .route(
                 "/login-requests/:id/transition",

@@ -5375,6 +5375,122 @@ export interface TransitionLoginResponse {
   message?: string;
 }
 
+/**
+ * Request body for creating a top-level login request.
+ * `POST /api/v1/login-requests`. Creating a `pending` request provisions a live
+ * login surface (a real system Chromium) that the WebUI presents to the viewer;
+ * mirrors the Rust `CreateLoginRequest` contract.
+ */
+export interface CreateLoginRequest {
+  /** Target chat service to sign into (`chatgpt` / `gemini` / `claude` / …). */
+  provider: string;
+  /** The managed automation profile the login must land in. */
+  profilePath: string;
+  /** Optional owning task (absent for a bare, standalone account add). */
+  taskId?: string;
+  /** Optional parked session to resume through `Session::deliver`. */
+  sessionId?: string;
+  /** Optional generous outer bound (ISO 8601). Absent = alive while waited on. */
+  expiresAt?: string;
+  /** What this login is for (default `session_only`). */
+  purpose?: LoginPurpose;
+  /** Autonomy level for unattended re-auth (default `human_always`). */
+  autonomy?: LoginAutonomy;
+  /** Hard-credential factors to enroll (default: none = session only). */
+  enroll?: EnrollFactor[];
+}
+
+/** What a login request is ultimately for. Mirrors the Rust `LoginPurpose`. */
+export type LoginPurpose = 'session_only' | 'persistent_account' | 'mint_issued_token';
+
+/** Autonomy level for unattended re-auth. Mirrors the Rust `LoginAutonomy`. */
+export type LoginAutonomy = 'human_always' | 'stored_factors' | 'plus_email' | 'plus_sms';
+
+/** A hard-credential factor AH enrolls for unattended re-auth. */
+export type EnrollFactor = 'passkey' | 'totp' | 'email_channel';
+
+/** The "keep signed in automatically" grant for a provider. */
+export interface KeepSignedInCapability {
+  /** Whether unattended re-authentication is possible for this provider. */
+  available: boolean;
+  /** Enrollment methods, most-autonomous first. */
+  methods?: EnrollFactor[];
+  /** The method selected by default when the grant is checked. */
+  default?: EnrollFactor;
+}
+
+/** The "mint a long-lived token" grant for a provider. */
+export interface IssuedTokenCapability {
+  /** Whether this provider supports minting a long-lived issued token. */
+  available: boolean;
+  /** Human label, e.g. "setup-token" / "API key". */
+  label?: string;
+  /** Approximate lifetime, e.g. "~1 year". */
+  lifetime?: string;
+  /** Whether this is the recommended path for the provider. */
+  recommended?: boolean;
+}
+
+/**
+ * Per-provider login capabilities that drive the Add-account consent UX.
+ * `GET /api/v1/login-capabilities/{provider}`. Mirrors the Rust
+ * `LoginCapabilitiesResponse`.
+ */
+export interface LoginCapabilitiesResponse {
+  /** The provider these capabilities describe. */
+  provider: string;
+  /** Human display name (e.g. "ChatGPT"). */
+  displayName: string;
+  /** Benefit bullets shown under the headline. */
+  benefits?: string[];
+  /** The "keep this account signed in automatically" grant. */
+  keepSignedIn: KeepSignedInCapability;
+  /** The "create a long-lived access token" grant. */
+  issuedToken: IssuedTokenCapability;
+  /** Plain-language notice when a grant is unavailable (e.g. Google/DBSC). */
+  notice?: string;
+  /** The autonomy level applied when "keep signed in" is checked. */
+  defaultAutonomy: LoginAutonomy;
+}
+
+/** Response body for `POST /api/v1/login-requests`. */
+export interface CreateLoginResponse {
+  /** Unique identifier for the created login request. */
+  id: string;
+  /** Target provider to sign into. */
+  provider: string;
+  /** Current status (initially `pending`). */
+  status: LoginStatus;
+  /** Links to related resources. */
+  links: LoginRequestLinks;
+}
+
+/**
+ * Viewer-environment hints for surface selection.
+ * Query params for `GET /api/v1/login-requests/{id}/surface`.
+ */
+export interface LoginSurfaceViewerQuery {
+  /** The viewer is opening the item on the Agent Harbor host itself. */
+  onAhHost?: boolean;
+  /** The viewer's environment has a usable interactive display server. */
+  hasLocalDisplay?: boolean;
+}
+
+/**
+ * Response body describing the surface a viewer should present for a login
+ * request. `GET /api/v1/login-requests/{id}/surface`. For a `remote_view`
+ * surface `handle` is the request-scoped, same-origin `/novnc/{id}/…` path to
+ * load in an `<iframe>`; for `local_desktop` it is absent (window handoff).
+ */
+export interface LoginSurfaceResponse {
+  /** The owning login request id (the surface registry key). */
+  requestId: string;
+  /** Surface kind decided for this viewer (`local_desktop` | `remote_view`). */
+  kind: 'local_desktop' | 'remote_view';
+  /** The viewer-reachable handle (a `/novnc/…` path), or absent for a handoff. */
+  handle?: string;
+}
+
 // ===========================================================================
 // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve)
 // ===========================================================================

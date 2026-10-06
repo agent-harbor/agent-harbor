@@ -167,6 +167,11 @@ import type {
   LoginRequestListResponse,
   TransitionLoginRequest,
   TransitionLoginResponse,
+  CreateLoginRequest,
+  CreateLoginResponse,
+  LoginSurfaceViewerQuery,
+  LoginSurfaceResponse,
+  LoginCapabilitiesResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
   ListSuggestionsResponse,
@@ -5407,6 +5412,62 @@ export class ApiClient {
       method: 'POST',
       body: JSON.stringify(request),
     });
+  }
+
+  /**
+   * Creates a top-level login request, provisioning a live login surface.
+   *
+   * Backed by `POST /api/v1/login-requests`. The WebUI "Add account" flow calls
+   * this after the viewer picks a provider; the daemon marks the request
+   * `pending` and (when auto-provisioning is enabled) spawns a real system
+   * Chromium the viewer drives via the returned {@link LoginSurfaceResponse}.
+   *
+   * @param request - Provider + managed profile the login must land in
+   * @returns The created login request id, provider, status, and links
+   */
+  async createLoginRequest(request: CreateLoginRequest): Promise<CreateLoginResponse> {
+    return this.request(`/login-requests`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
+   * Resolves the viewer-centric surface for a pending login request.
+   *
+   * Backed by `GET /api/v1/login-requests/{id}/surface`. For a `remote_view`
+   * surface the `handle` is the request-scoped, same-origin `/novnc/{id}/…`
+   * path the WebUI loads in an `<iframe>`. Poll this after
+   * {@link createLoginRequest} until a `handle` appears (the surface is live).
+   *
+   * @param requestId - Login request id
+   * @param viewer - Optional viewer-environment hints for surface selection
+   * @returns The selected surface kind and (for remote view) its handle
+   */
+  async getLoginSurface(
+    requestId: string,
+    viewer?: LoginSurfaceViewerQuery,
+  ): Promise<LoginSurfaceResponse> {
+    const params = new URLSearchParams();
+    if (viewer?.onAhHost) params.set('onAhHost', 'true');
+    if (viewer?.hasLocalDisplay) params.set('hasLocalDisplay', 'true');
+    const query = params.toString() ? `?${params.toString()}` : '';
+    return this.request(`/login-requests/${requestId}/surface${query}`);
+  }
+
+  /**
+   * Fetches the per-provider login capabilities that drive the Add-account
+   * consent step (benefit headline + hard-credential grant options).
+   *
+   * Backed by `GET /api/v1/login-capabilities/{provider}`. The WebUI renders its
+   * checkboxes from this descriptor so copy and available options are data, not
+   * hardcoded UI. See `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.
+   *
+   * @param provider - Provider key (`chatgpt` / `claude` / `gemini` / …)
+   * @returns The provider's consent descriptor
+   */
+  async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
+    return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
   }
 
   // ===========================================================================

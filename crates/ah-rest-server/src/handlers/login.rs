@@ -25,10 +25,11 @@ use ah_local_db::{
     LoginRequestStore, LoginStatus as DbLoginStatus, TenantContext,
 };
 use ah_rest_api_contract::{
-    CreateLoginRequest, CreateLoginResponse, LoginRequest as LoginRequestResponse,
-    LoginRequestFilterQuery, LoginRequestLinks, LoginRequestListResponse,
-    LoginStatus as ContractLoginStatus, LoginSurfaceResponse, LoginSurfaceViewerQuery,
-    TransitionLoginRequest, TransitionLoginResponse,
+    CreateLoginRequest, CreateLoginResponse, EnrollFactor, IssuedTokenCapability,
+    KeepSignedInCapability, LoginAutonomy, LoginCapabilitiesResponse, LoginPurpose,
+    LoginRequest as LoginRequestResponse, LoginRequestFilterQuery, LoginRequestLinks,
+    LoginRequestListResponse, LoginStatus as ContractLoginStatus, LoginSurfaceResponse,
+    LoginSurfaceViewerQuery, TransitionLoginRequest, TransitionLoginResponse,
 };
 use axum::{
     Extension, Json,
@@ -131,6 +132,14 @@ async fn create_login_request_inner(
     let store = LoginRequestStore::new(state.db.as_ref(), tenant_ctx);
     let record = store.create(&params).await?;
 
+    // Persist the hard-credential enrollment intent (Hard-Credential-Enrollment
+    // H1) as a request-scoped sidecar, so the completion driver (H3) knows what
+    // to enroll (passkey / TOTP / email channel / issued token) and at what
+    // autonomy. Written next to the surface registry; best-effort, so a write
+    // failure never affects the create. Only persisted when the request asks for
+    // something beyond a plain session-only login.
+    persist_enrollment_intent(&record, &request);
+
     // Close the raise → provision loop (Credential-Automation M6): on a freshly
     // created Pending request, optionally spawn the interactive login surface so
     // the request-scoped `/novnc/{id}/` RemoteView the WebUI embeds actually has a
@@ -150,6 +159,94 @@ async fn create_login_request_inner(
         status: db_to_contract_status(&record.status),
         links: build_login_links(&id_str),
     })
+}
+
+/// The hard-credential enrollment intent captured at raise time, persisted as a
+/// request-scoped sidecar and consumed by the completion driver.
+///
+/// See `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.4–1.5.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct EnrollmentIntent {
+    pub request_id: String,
+    pub provider: String,
+    pub profile_path: String,
+    pub owner: String,
+    pub purpose: LoginPurpose,
+    pub autonomy: LoginAutonomy,
+    pub enroll: Vec<EnrollFactor>,
+}
+
+impl EnrollmentIntent {
+    /// Whether this intent asks for anything beyond a plain session-only login.
+    pub fn is_actionable(&self) -> bool {
+        self.purpose != LoginPurpose::SessionOnly
+            || self.autonomy != LoginAutonomy::HumanAlways
+            || !self.enroll.is_empty()
+    }
+}
+
+/// On-disk path for a request's enrollment-intent sidecar (alongside the surface
+/// registry). Returns `None` for a `request_id` that could escape the directory.
+fn enrollment_intent_path(request_id: &str) -> Option<std::path::PathBuf> {
+    if request_id.is_empty()
+        || request_id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
+        || request_id == ".."
+        || request_id == "."
+    {
+        return None;
+    }
+    Some(
+        ah_domain_types::login_surface::registry_dir()
+            .join(format!("login-enrollment-{request_id}.json")),
+    )
+}
+
+/// Persist the enrollment intent for a freshly-created request (best-effort).
+fn persist_enrollment_intent(record: &LoginRequestRecord, request: &CreateLoginRequest) {
+    let intent = EnrollmentIntent {
+        request_id: record.id.0.to_string(),
+        provider: record.provider.clone(),
+        profile_path: record.profile_path.clone(),
+        owner: record.owner.clone().unwrap_or_default(),
+        purpose: request.purpose,
+        autonomy: request.autonomy,
+        enroll: request.enroll.clone(),
+    };
+    if !intent.is_actionable() {
+        return; // plain session-only login — nothing to enroll
+    }
+    let Some(path) = enrollment_intent_path(&intent.request_id) else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string_pretty(&intent) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(&path, json) {
+        Ok(()) => tracing::info!(
+            request_id = %intent.request_id,
+            provider = %intent.provider,
+            enroll = ?intent.enroll,
+            "persisted hard-credential enrollment intent"
+        ),
+        Err(e) => tracing::warn!(
+            request_id = %intent.request_id,
+            error = %e,
+            "failed to persist enrollment intent (non-fatal)"
+        ),
+    }
+}
+
+/// Load the enrollment intent for a request, if one was persisted. Used by the
+/// completion driver (H3) to decide what hard credentials to enroll.
+pub fn load_enrollment_intent(request_id: &str) -> Option<EnrollmentIntent> {
+    let path = enrollment_intent_path(request_id)?;
+    let data = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&data).ok()
 }
 
 /// Build the `ah desktop login-session` argument vector that provisions the
@@ -205,13 +302,35 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
     };
     let login_id = record.id.0;
     let args = build_login_session_args(&login_id.to_string(), owner, &record.provider, &browser);
-    match tokio::process::Command::new(&exe).args(&args).spawn() {
+
+    // Capture the login-session's stdout+stderr to a durable, per-request log
+    // file rather than letting it inherit the daemon's fds (ephemeral, shared,
+    // and lost on every daemon restart). This is the record of each desktop /
+    // surface launch attempt — including the wayvnc compositor-attach errors —
+    // so a failed launch is diagnosable after the fact.
+    let log_path = login_session_log_path(&login_id.to_string());
+    let mut command = tokio::process::Command::new(&exe);
+    command.args(&args);
+    if let Some(path) = &log_path {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let (Ok(out), Ok(err)) = (file.try_clone(), file.try_clone()) {
+                command
+                    .stdout(std::process::Stdio::from(out))
+                    .stderr(std::process::Stdio::from(err));
+            }
+        }
+    }
+    match command.spawn() {
         Ok(child) => {
             // Detach: the login-session outlives this request and reaps itself on
             // completion. We deliberately do not await the child here.
             drop(child);
             tracing::info!(
                 login_id = %login_id,
+                log = ?log_path,
                 "auto-provisioned interactive login surface via `ah desktop login-session`"
             );
         }
@@ -219,6 +338,23 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
             warn!(login_id = %login_id, error = %err, "auto-provision: failed to spawn `ah desktop login-session`");
         }
     }
+}
+
+/// Durable per-request log path for an auto-provisioned login-session. Under
+/// `$AH_HOME/logs/` when `AH_HOME` is set, otherwise the system temp dir.
+fn login_session_log_path(request_id: &str) -> Option<std::path::PathBuf> {
+    // Guard against a request_id that could escape the directory.
+    if request_id.is_empty()
+        || request_id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
+    {
+        return None;
+    }
+    let base = std::env::var_os("AH_HOME")
+        .map(|h| std::path::PathBuf::from(h).join("logs"))
+        .unwrap_or_else(std::env::temp_dir);
+    Some(base.join(format!("login-session-{request_id}.log")))
 }
 
 /// Deliver a synthetic "login completed / authenticated" message into the bound
@@ -421,6 +557,223 @@ pub async fn get_login_surface(
         kind: kind.to_string(),
         handle: surface.handle,
     }))
+}
+
+/// Normalize a free-form login provider string to a canonical key.
+fn canonical_provider(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "chatgpt" | "openai" | "codex" => "chatgpt",
+        "claude" | "anthropic" => "claude",
+        "gemini" | "google" => "gemini",
+        "cursor" => "cursor",
+        "grok" | "xai" => "grok",
+        _ => "unknown",
+    }
+}
+
+/// Per-provider login capabilities that drive the WebUI Add-account consent UX.
+///
+/// Pure (no I/O) so it is unit-testable and cheap. Source of the matrix is
+/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2 (derived from the
+/// Credential-Automation-Discovery D2 findings). Copy is intentionally editable
+/// here as a catalog.
+pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
+    let key = canonical_provider(provider);
+    let bullets = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match key {
+        "chatgpt" => LoginCapabilitiesResponse {
+            provider: "chatgpt".into(),
+            display_name: "ChatGPT".into(),
+            benefits: bullets(&["Deep Research", "Pro models", "Projects", "your plan's limits"]),
+            // TOTP is the confirmed unattended factor (Discovery D2). An
+            // AH-managed soft-passkey is NOT offered yet: whether a provider
+            // accepts a non-attested soft-passkey is an unconfirmed M15 open
+            // question, so offering it would mislead (see the Claude case).
+            keep_signed_in: KeepSignedInCapability {
+                available: true,
+                methods: vec![EnrollFactor::Totp],
+                default: Some(EnrollFactor::Totp),
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: None,
+            default_autonomy: LoginAutonomy::StoredFactors,
+        },
+        "claude" => LoginCapabilitiesResponse {
+            provider: "claude".into(),
+            display_name: "Claude".into(),
+            benefits: bullets(&["Claude Max limits", "Projects", "Claude Code access"]),
+            // Anthropic sign-in is passwordless email magic-link/code (Discovery
+            // D2) — the email channel IS the factor. No passkey: it is not a
+            // documented Anthropic login method and soft-passkey acceptance is
+            // unconfirmed (M15), so it must not be offered here.
+            keep_signed_in: KeepSignedInCapability {
+                available: true,
+                methods: vec![EnrollFactor::EmailChannel],
+                default: Some(EnrollFactor::EmailChannel),
+            },
+            issued_token: IssuedTokenCapability {
+                available: true,
+                label: Some("setup-token".into()),
+                lifetime: Some("~1 year".into()),
+                recommended: true,
+            },
+            notice: None,
+            default_autonomy: LoginAutonomy::PlusEmail,
+        },
+        "cursor" => LoginCapabilitiesResponse {
+            provider: "cursor".into(),
+            display_name: "Cursor".into(),
+            benefits: bullets(&["Cursor Pro model pool"]),
+            keep_signed_in: KeepSignedInCapability {
+                available: true,
+                methods: vec![EnrollFactor::Totp],
+                default: Some(EnrollFactor::Totp),
+            },
+            issued_token: IssuedTokenCapability {
+                available: true,
+                label: Some("API key".into()),
+                lifetime: Some("long-lived".into()),
+                recommended: false,
+            },
+            notice: None,
+            default_autonomy: LoginAutonomy::StoredFactors,
+        },
+        "grok" => LoginCapabilitiesResponse {
+            provider: "grok".into(),
+            display_name: "Grok".into(),
+            benefits: bullets(&["SuperGrok models", "DeepSearch"]),
+            keep_signed_in: KeepSignedInCapability {
+                available: true,
+                methods: vec![EnrollFactor::Totp],
+                default: Some(EnrollFactor::Totp),
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: None,
+            default_autonomy: LoginAutonomy::StoredFactors,
+        },
+        "gemini" => LoginCapabilitiesResponse {
+            provider: "gemini".into(),
+            display_name: "Gemini".into(),
+            benefits: bullets(&["Gemini Advanced", "Deep Research"]),
+            keep_signed_in: KeepSignedInCapability {
+                available: false,
+                methods: vec![],
+                default: None,
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: Some(
+                "Google requires you to approve sign-ins yourself. Agent Harbor will notify you \
+                 when it needs a quick sign-in; it can't keep this account signed in unattended."
+                    .into(),
+            ),
+            default_autonomy: LoginAutonomy::HumanAlways,
+        },
+        _ => LoginCapabilitiesResponse {
+            provider: provider.to_string(),
+            display_name: provider.to_string(),
+            benefits: vec![],
+            keep_signed_in: KeepSignedInCapability {
+                available: false,
+                methods: vec![],
+                default: None,
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: Some(
+                "Unattended sign-in isn't configured for this provider yet; re-login will ask you."
+                    .into(),
+            ),
+            default_autonomy: LoginAutonomy::HumanAlways,
+        },
+    }
+}
+
+/// GET /api/v1/login-capabilities/{provider}
+///
+/// Returns the per-provider consent descriptor the WebUI Add-account flow renders
+/// its benefit headline + grant checkboxes from. Pure/read-only; no tenant state.
+pub async fn get_login_capabilities(
+    Path(provider): Path<String>,
+) -> ServerResult<Json<LoginCapabilitiesResponse>> {
+    Ok(Json(login_capabilities_for(&provider)))
+}
+
+#[cfg(test)]
+mod login_capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn claude_recommends_setup_token_and_email_channel() {
+        let caps = login_capabilities_for("claude");
+        assert!(caps.issued_token.available);
+        assert!(caps.issued_token.recommended);
+        assert_eq!(caps.keep_signed_in.default, Some(EnrollFactor::EmailChannel));
+        assert_eq!(caps.default_autonomy, LoginAutonomy::PlusEmail);
+    }
+
+    #[test]
+    fn chatgpt_offers_totp_not_passkey() {
+        // Passkey is withheld until per-provider soft-passkey acceptance is
+        // confirmed (M15); TOTP is the confirmed unattended factor (Discovery D2).
+        let caps = login_capabilities_for("chatgpt");
+        assert!(caps.keep_signed_in.available);
+        assert_eq!(caps.keep_signed_in.methods, vec![EnrollFactor::Totp]);
+        assert!(!caps.keep_signed_in.methods.contains(&EnrollFactor::Passkey));
+        assert!(!caps.issued_token.available);
+    }
+
+    #[test]
+    fn no_provider_offers_passkey_until_confirmed() {
+        for p in ["chatgpt", "claude", "cursor", "grok", "gemini"] {
+            let caps = login_capabilities_for(p);
+            assert!(
+                !caps.keep_signed_in.methods.contains(&EnrollFactor::Passkey),
+                "provider {p} must not offer an unconfirmed soft-passkey"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_is_escalation_first_with_a_notice() {
+        let caps = login_capabilities_for("gemini");
+        assert!(!caps.keep_signed_in.available);
+        assert!(caps.notice.is_some());
+        assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
+    }
+
+    #[test]
+    fn provider_aliases_normalize() {
+        assert_eq!(login_capabilities_for("openai").provider, "chatgpt");
+        assert_eq!(login_capabilities_for("anthropic").provider, "claude");
+        assert_eq!(login_capabilities_for("google").provider, "gemini");
+        assert_eq!(login_capabilities_for("xai").provider, "grok");
+    }
+
+    #[test]
+    fn unknown_provider_is_human_always() {
+        let caps = login_capabilities_for("some-new-service");
+        assert!(!caps.keep_signed_in.available);
+        assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
+    }
 }
 
 /// Transition a login request into a terminal state (complete / withdraw /

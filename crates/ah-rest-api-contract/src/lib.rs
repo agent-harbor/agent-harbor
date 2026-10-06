@@ -282,6 +282,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             TransitionLoginRequest,
             TransitionLoginResponse,
             LoginRequestFilterQuery,
+            // Hard-credential enrollment + capabilities
+            LoginPurpose,
+            LoginAutonomy,
+            EnrollFactor,
+            KeepSignedInCapability,
+            IssuedTokenCapability,
+            LoginCapabilitiesResponse,
             // Fleet shape types
             FleetMode,
             OsRequirement,
