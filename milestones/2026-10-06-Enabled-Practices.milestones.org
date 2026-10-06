@@ -1,0 +1,105 @@
+#+TITLE: Enabled Practices Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review proposed Enabled-Practices.md requirements and design before implementation.
+  :last_updated: 2026-10-06
+  :current_milestone: EP1
+  :executive_summary: Proposed typed practices, dynamic system prompts, repo initialization, and milestone landing-branch publication.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Configure agent development practices and record milestone landing branches at implementation start.
+  :related_specs: [[file:../specs/ah-lib/Enabled-Practices.md][Enabled Practices]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/Configuration.md][Configuration]]
+  :END:
+
+  Implementation is pending specification review. Verification names below are
+  planned integration tests, not claims of existing coverage. The optional
+  landing branch is intentionally absent until implementation begins.
+
+* Milestones
+
+** EP1: Typed practice configuration and definitions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Review requirements and design; register typed practices and their defaults.
+    - [ ] Resolve boolean, choice, and scalar values with existing scopes, origins, and pins.
+    - [ ] Validate active dependencies and conflicts; explain inactive parameters.
+
+*** Verification
+    - test_name: e2e_practices_config_types_precedence_and_pins
+      description: Load real scoped TOML files, round-trip types, verify origins and pins, and reject invalid active selections.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Confirm initial compatibility defaults and definition schema during review.
+
+** EP2: Shared prompt assembly and optional model assets
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Assemble base, role, and enabled practice fragments through existing asset resolution.
+    - [ ] Route workflow and agent launchers through the shared assembly contract.
+    - [ ] Extract selectable instructions; preserve mandatory platform and protocol boundaries.
+    - [ ] Package independently selectable agents branch workflow and reprobuild guidance.
+    - [ ] Record resolved snapshots for resumed and delegated sessions.
+
+*** Verification
+    - test_name: e2e_practices_prompt_assembly_and_session_snapshot
+      description: Render actual full/lite assets and overlays; verify deterministic output, disabled-rule absence, delegation and resume snapshots, and missing-asset refusal.
+      status: pending
+    - test_name: e2e_practices_branching_build_independent_selection
+      description: Verify agents branch workflow repository-class rules and reprobuild guidance appear independently only when selected.
+      status: pending
+
+** EP3: Milestone branch assignment and publication
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP1, EP2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Parse optional document landing branches in inline, indexed, and split-only plans.
+    - [ ] Assign missing designations at actual implementation dispatch; validate existing assignments and inheritance.
+    - [ ] Implement configurable commit and publication through the owning repository's permitted landing flow.
+    - [ ] Preserve unrelated work; handle concurrent starts and retries without duplicate commits.
+
+*** Verification
+    - test_name: e2e_practices_milestone_landing_branch_layouts
+      description: Use real Org fixtures to verify absence, subset selection, inheritance, overrides, conflicts, review and dry-run behavior.
+      status: pending
+    - test_name: e2e_practices_milestone_start_git_publication
+      description: Use local Git repositories and bare remotes to verify metadata-only commits, default local edits, hook rejection, failed-push retry, concurrent assignment, and dispatch gating.
+      status: pending
+    - test_name: e2e_practices_milestone_start_pr_gated_landing
+      description: Exercise the existing PR landing boundary to verify protected destinations use required checks and merge commits before dispatch.
+      status: pending
+
+** EP4: Repo init configuration and documentation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP1, EP2, EP3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Populate repository practice selections through the configuration writer and map supported tooling flags.
+    - [ ] Preserve existing selections on rerun; explain inferred choices and pin conflicts.
+    - [ ] Display configuration delta and assembled prompt on dry run without writes or launch.
+    - [ ] Update specs to implemented behavior and add implementation and integration-test links.
+
+*** Verification
+    - test_name: e2e_practices_repo_init_persistence_and_dry_run
+      description: Initialize a temporary repository, reload its config for a later launch, rerun with pinned selections, and verify dry run leaves filesystem and VCS unchanged.
+      status: pending

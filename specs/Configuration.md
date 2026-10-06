@@ -2160,3 +2160,20 @@ This automatically creates the nested JSON structure:
 
 - [`crates/config-core/tests/cfg1_db_layers.rs`](../crates/config-core/tests/cfg1_db_layers.rs): Layered configuration precedence (system, user, repo, CLI flags) verification
 - [`crates/ah-credentials/tests/config_precedence_integration.rs`](../crates/ah-credentials/tests/config_precedence_integration.rs): Precedence resolution between credential stores and environment variables
+
+## Planned Changes: Enabled Practices
+
+☐ Add typed `[practices]` settings for dynamically assembled ah-lib prompts.
+Practices include independent booleans, mutually exclusive choices (such as
+branching model and build tool), and scalar parameters for selected practices.
+They use the existing configuration scopes, precedence, validation, origin
+reporting, and non-overridable pins. `ah repo init` populates repository-scope
+selections; subsequent configuration edits control new sessions.
+
+☐ Add `practices.milestones.publish-landing-branch-on-start` (boolean, default
+`false`) to control immediate commit and publication of the optional milestone
+`:landing_branch:` assignment at actual implementation start.
+
+The proposed schema, prompt assembly, and publication semantics are defined in
+[Enabled Practices](ah-lib/Enabled-Practices.md). These keys are planned, not
+part of the implemented configuration inventory.

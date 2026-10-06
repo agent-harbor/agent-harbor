@@ -313,6 +313,20 @@ Behavior and defaults:
 
 The whole repo initialization is performed as an agentic task. The `ah repo` tool combines automated steps with prompt engineering to adapt to the specifics of the user project.
 
+### Planned Changes: Enabled Practices
+
+☐ Make `ah repo init` populate typed enabled practices in the repository's
+`.agents/config.toml`, using the existing configuration writer. Setup supports
+boolean practices, choices (branching model, build tool), and scalar parameters.
+The optional agents branch workflow and reprobuild are independent choices.
+
+Existing tooling flags map to registered practices as they become available.
+Preserve explicit selections on rerun, respect configuration pins, and show
+inferred selections for user choice. Dry run displays the proposed configuration
+delta and assembled prompt without writes or task launch. Subsequent sessions
+assemble their prompts from effective configuration. See
+[Enabled Practices](../ah-lib/Enabled-Practices.md#repository-initialization).
+
 ### Repo init templates — Provisional
 
 Template loading and arbitrary template-declared flag expansion are not implemented in the current CLI. The accepted behavior today is ah-lib workflow prompt composition as described above. The following template model is retained as provisional design material:

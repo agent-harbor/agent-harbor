@@ -841,3 +841,18 @@ ah implement --agent codex --file specs/MVP.milestones.org
 ---
 
 [← Back to CLI Overview](README.md)
+
+## Planned Changes: Milestone Landing Branch at Implementation Start
+
+☐ Before `ah implement` dispatches implementation, resolve the optional
+`:landing_branch:` in the milestone file's `* Document` drawer and assign it
+if absent. Use the enabled branching practice and explicit task input to
+designate a feature or integration branch. Existing assignments are retained;
+conflicts require explicit reassignment.
+
+☐ When `practices.milestones.publish-landing-branch-on-start` is enabled, commit
+and publish that metadata transition before dispatch through the permitted
+landing flow. The default leaves the edit for normal landing. Dry runs and
+standalone review do not assign or publish it. See
+[Enabled Practices](../ah-lib/Enabled-Practices.md#milestone-landing-branch-and-implementation-start)
+for wiki inheritance, retries, failures, and policy constraints.

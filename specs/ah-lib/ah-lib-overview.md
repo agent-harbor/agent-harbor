@@ -225,3 +225,16 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 | **Milestone File Schema**              | [`ah-lib/specs/Milestones-Files.md`](../../ah-lib/specs/Milestones-Files.md)                                 |
 | **Testing Philosophy**                 | [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md)     |
 | **Implementation Campaign**            | [`milestones/AH-Lib-Prompt-Delivery.milestones.org`](../../milestones/AH-Lib-Prompt-Delivery.milestones.org) |
+
+## Planned Changes: Practice-Based System Prompts
+
+☐ Assemble system prompts at session creation from the base full/lite prompt,
+role prompt, and typed enabled practices resolved through Agent Harbor
+configuration. The assembled prefix remains stable across turns in that session.
+Branching policies, build tools, and selectable methodology guidance become
+practice contributions; mandatory platform and workflow rules remain in the base.
+
+☐ Ship the agents branch workflow and reprobuild guidance as independently
+selectable practices. Project-specific infrastructure stays in overlays.
+`ah repo init` populates the same typed selections used by later launchers.
+See [Enabled Practices](Enabled-Practices.md) for the proposed contract.
