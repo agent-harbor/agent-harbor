@@ -71,7 +71,7 @@ publish-landing-branch-on-start = true
 A practice definition declares its stable identifier, value type, default,
 allowed choices or scalar bounds, applicability, dependencies, conflicts, and
 contributions: prompt resources, schedule templates, or persistent controller
-definitions (scope, condition, workflow, completion predicate). Scalars may be strings, integers, numbers, or durations as
+definitions (scope, condition, pinned workflow revision, completion predicate). Scalars may be strings, integers, numbers, or durations as
 appropriate; they MUST NOT be coerced into booleans or treated as practice IDs.
 Choices select exactly one variant. Boolean `false` and choice `none` suppress
 all contributions from that practice, including inherited contributions.
@@ -99,6 +99,8 @@ the invoking session; durable server contributions require persisted configurati
 - Use stable `(tenant, practice, contribution, scope)` identities. Upsert owned
   schedules/controllers; never duplicate or modify manually created resources.
 - Practice-owned schedules use [Scheduled Tasks](../Scheduled-Tasks.md).
+  Sources and workflow references use [Trigger Bindings](../Trigger-Bindings.md);
+  graph/program definitions share [Graph Workflows](../Graph-Workflows.md).
   Persistent controllers use [Server-Initiated Workflows](../Server-Initiated-Workflows.md).
 - Enabling the practice authorizes its declared automation within the configured
   principal's existing permissions and budgets. No approval per campaign is needed;

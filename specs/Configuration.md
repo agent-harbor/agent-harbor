@@ -2184,3 +2184,12 @@ enrolled product repositories.
 The proposed schema, contribution lifecycle, and publication semantics are defined in
 [Enabled Practices](ah-lib/Enabled-Practices.md). These keys are planned, not
 part of the implemented configuration inventory.
+
+## Planned Changes: Reusable Workflows and Trigger Bindings
+
+☐ Add scoped `[triggers.<id>]` definitions with pinned workflow/source revisions,
+typed input mapping, mode, credentials references, authority, concurrency,
+budgets, retention, and enabled state. Reuse precedence, pins, and origins;
+persisted selections reconcile enrolled server scopes. Practices may own bindings.
+CLI previews do not register automation. See
+[Trigger Bindings](Trigger-Bindings.md#definition-and-configuration).

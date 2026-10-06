@@ -2835,3 +2835,12 @@ See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon
 - [REST-Service/API.md](REST-Service/API.md) - REST API specification for session management
 - [AI Development Guide](../ah-lib/guides/AI-Development-Guide.md) - Planning and implementation best practices for agents
 - [Sub-Agent Milestone Execution](../ah-lib/workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern
+
+## Planned Changes: Graph-Backed Loop Modes
+
+☐ Implement rigid/smart control flow as shipped graph templates without changing
+phase order, quality gates, defaults, consent, or decision-agent costs. Add
+`--loop=custom`: the Manager chooses/adapts/authors a graph program in a prepared
+SDK workspace. Keep program mode's general code path on the same operation API;
+compare both before deciding on consolidation. See
+[Graph Workflows](Graph-Workflows.md#loop-modes-and-shipped-graphs).

@@ -147,6 +147,14 @@ replays unacknowledged events and deduplicates interventions by event/recipient.
 - Coordinator replay preserves session identity, feed cursor, and bounded context;
   enabling/disabling it does not change Auditor or promotion behavior.
 
+## Planned Changes: Generalized Workflow Bindings
+
+☐ Bind conditions and actions to pinned graph/program workflow revisions through
+[Trigger Bindings](Trigger-Bindings.md). The shared operation API supplies script
+observations, durable waits, and effect receipts. Shipped promotion control may
+use a graph; retain this spec's fixed cuts, fenced ownership, and recovery rules.
+Per-event and scheduled runs keep their separate identities.
+
 ## Related Specifications
 
 - [Enabled Practices](ah-lib/Enabled-Practices.md)

@@ -1553,3 +1553,12 @@ answer.
   this SDK's snapshot/branch capabilities.
 - [Complete-REST-API.milestones.org](../milestones/Complete-REST-API.milestones.org)
   §M19 — the implementation milestone for the SDK surface.
+
+## Planned Changes: Shared Operations and Visual Workflows
+
+☐ Add durable session/script/action/workflow/wait operations shared by program
+execution and graph constructors. Preserve task authority, operation identity,
+placement, result schemas, and completion gates. Structured loops materialize
+acyclic rounds through the existing task graph scheduler; free cycles remain
+invalid. Version non-session node kinds and advertise capabilities. See
+[Graph Workflows](Graph-Workflows.md#shared-operation-api).

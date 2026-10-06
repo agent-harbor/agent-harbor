@@ -856,3 +856,13 @@ landing flow. The default leaves the edit for normal landing. Dry runs and
 standalone review do not assign or publish it. See
 [Enabled Practices](../ah-lib/Enabled-Practices.md#milestone-landing-branch-and-implementation-start)
 for wiki inheritance, retries, failures, and policy constraints.
+
+## Planned Changes: Custom Graph Loop Mode
+
+☐ Add `--loop=custom` to compatible workflow commands, starting with
+`ah implement`. The Manager authors a graph the WebUI can render using the same SDK and
+workspace preparation as program mode. Rigid/smart modes use shipped graph
+templates; preserve their defaults and behavior. Other commands advertise
+support only after their operation adapters and completion gates are ready.
+See [Graph Workflows](../Graph-Workflows.md#commands-and-compatibility) for the
+command matrix, reusable workflow commands, artifacts, and read-only dry runs.

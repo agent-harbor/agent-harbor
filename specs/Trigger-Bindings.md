@@ -1,0 +1,190 @@
+# Trigger Bindings and External Event Sources
+
+> **Status:** ☐ Proposed source adapters, workflow bindings, and integration bridges.
+
+## Overview
+
+A trigger binding connects a source to a pinned Agent Harbor workflow revision.
+The incoming payload is typed workflow input; it is not the workflow definition.
+Sources include external webhooks, polling, internal events, schedules, and
+custom observation workflows. Execution uses [Graph Workflows](Graph-Workflows.md)
+and the existing task/session runtime.
+
+## Goals [status:proposed]
+
+- React to external stimuli through extensible source adapters and generic webhooks.
+- Bind stimuli to graph, program, or registered script-backed workflows.
+- Distinguish per-event, scheduled, and level-triggered execution semantics.
+- Let agents author bindings that users can inspect and manage in the WebUI.
+- Preserve accepted events, authority, and execution identity across interruption.
+
+## Planned Changes
+
+### Definition and configuration
+
+A binding declares its stable ID, source/version, scope, execution mode, pinned
+workflow revision, input schema/mapping, filter or condition, principal, credential
+references, concurrency/budget policy, retention, and enabled state. Resolve
+configuration through existing scopes, pins, and origin reporting. Separate
+configuration, generated runtime state, and immutable workflow artifacts.
+
+Illustrative repository configuration:
+
+```toml
+[triggers.alerts]
+enabled = true
+source = "http-webhook"
+mode = "per-event"
+workflow = "investigate-alert"
+revision = "published-revision-id"
+credential = "alerts-webhook"
+input-mapping = { alert = "$.payload" }
+concurrency = "queue"
+```
+
+Persisted bindings in enrolled scopes are reconciled by the server; transient
+CLI overrides do not install listeners. Practices may contribute bindings through
+stable owned identities. Disable stops acceptance/dispatch as configured and
+pauses owned work; retain pending events and checkpoints for explicit replay or
+re-enable. Removing a source must not delete its run history or external artifacts.
+
+### Source adapters
+
+An adapter declares configuration/payload schemas, version, supported delivery
+semantics, authentication, subscription/poll capabilities, and checkpoint format.
+Package adapters through [Extensions](Extensions.md), reusing credential references,
+capability grants, option validation, and existing installation/activation authority.
+
+| Source          | Behavior                                                                                            |
+| --------------- | --------------------------------------------------------------------------------------------------- |
+| HTTP webhook    | Validate sender/credential, normalize an event, persist acceptance, and acknowledge.                |
+| Internal event  | Subscribe to the durable workspace/server feed with its cursor.                                     |
+| Polling         | Query an external service, emit observations/events, and advance a durable cursor after acceptance. |
+| Schedule        | Reuse Scheduled Tasks recurrence, timezone, misfire, and run identity.                              |
+| Custom workflow | Run a bounded graph/program observation workflow through the shared operation API.                  |
+
+First delivery: generic authenticated inbound webhooks and an outbound HTTP
+integration action, demonstrated with IFTTT and n8n. Provider-specific adapters
+can add subscription setup, payload normalization, or richer authentication.
+Neither service is required for native bindings; do not assume their workflow
+formats or delivery guarantees match Agent Harbor's.
+
+A custom source returns validated observations/events and a next checkpoint;
+a custom level predicate returns `true`, `false`, or `unknown`, scope key,
+observation revision, and supporting references. Observation workflows receive
+read-only capabilities and separate bounded budgets; arbitrary scripts remain
+usable within those declared capabilities. Evaluation failure is unknown,
+never an event to execute or a false convergence result.
+
+### Event envelope and mapping
+
+Normalize accepted events with `tenant`, `sourceId`, `sourceVersion`, `eventId`,
+`receivedAt`, optional provider occurrence time/sequence, `subject`, `payload`,
+and authentication provenance. Large payloads use immutable artifact references.
+Treat provider content as external data; authentication does not make its prose
+instructions authoritative.
+
+Validate size/schema, source identity, scope, and credentials before acceptance.
+Mappings use typed field selection/pure expressions, not shell interpolation or
+arbitrary evaluation. Binding configuration fixes the workflow and authority;
+payload fields cannot select credentials, replace code, or route to another tenant.
+Persist the envelope, binding revision, and mapped input before acknowledging
+accepted delivery. Invalid delivery receives a diagnostic without task creation.
+Bound durable intake with configured quotas/backpressure; return a retryable
+refusal before acceptance when full. Do not acknowledge events that cannot be
+retained. Adapter guarantees state whether a provider retries such refusals.
+Preserve source sequence when available; occurrence timestamps alone do not
+establish causal order. Bindings declare ordering/serialization where required.
+
+Deduplicate by `(tenant, sourceId, providerEventId)` when the source provides a
+stable ID. Otherwise assign an ingestion ID and declare the adapter's weaker
+redelivery guarantees. A configured payload-hash/time-window policy may coalesce
+repeats, but identical payloads are not inherently the same event.
+
+### Dispatch semantics
+
+| Mode            | Durable identity and behavior                                                                                               |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Per-event       | One run per accepted event/binding revision; retries reuse that run.                                                        |
+| Scheduled       | One run per schedule occurrence, using the scheduler's existing policies.                                                   |
+| Level-triggered | One unfinished campaign per binding/scope while its authoritative condition requires work; events only wake reconciliation. |
+
+For per-event runs, persist launch intent and idempotency key before ordinary task
+creation. Source redelivery, server restart, or ambiguous creation must recover
+that task. Concurrency is explicit: queue, bounded parallelism, or coalescing
+where declared. Never replace an in-flight task merely because another event arrives.
+
+Level-triggered bindings reuse
+[Server-Initiated Workflows](Server-Initiated-Workflows.md): fenced ownership,
+unknown observations, startup/periodic repair, resumable obligations, and verified
+completion. A promotion webhook causes an observation of current remote refs;
+it does not create a promotion per push. Conditions and action workflows can
+both use the shared SDK; condition evaluation does not grant action authority.
+
+Wait nodes correlate events by binding/run and a declared key. Persist wait
+registration before checking/delivering buffered events; consuming one event
+acknowledges its durable receipt. Fan-out requires explicit subscriptions rather
+than destructive consumption of the only copy. Events arriving before a wait
+or while its executor is down remain discoverable within configured retention.
+
+### Authority, revisions, and replay
+
+- Activation uses an existing execution principal, permissions, credentials, and
+  budget envelope. A public endpoint or repository file cannot grant more authority.
+- Resolve source credentials through the credential system; redact them in URLs,
+  graphs, logs, and history. Validate sender authentication according to adapter
+  capabilities and rotate/revoke through ordinary credential management.
+- Pin workflow, adapter, and binding revisions at acceptance. New configuration
+  applies to future acceptance; pending work keeps its recorded revision unless
+  explicitly migrated. Current revocation/disable still governs dispatch/writes.
+- Record delivery, acceptance, mapping, dispatch, and effect receipts separately.
+  External actions follow shared operation retry/reconciliation rules; no claim
+  of exactly-once effects across providers without suitable idempotency/status APIs.
+- Replay is explicit: resume an existing run, or create a labelled new run with
+  a new invocation key. Do not silently repeat effects when viewing history or
+  testing an input mapping. Retention expires payloads only under the configured
+  policy; unresolved obligations retain needed references.
+
+### CLI, REST, and WebUI
+
+Use `ah config` for scoped `[triggers]` settings. Add
+`ah trigger show <ID>` for effective configuration/state and
+`ah trigger test <ID> --input <FILE>` for schema/filter/mapping preview without
+network calls, registration, scripts, or dispatch. Executing an observation or
+replaying a run is an explicit workflow invocation, not a preview side effect.
+
+Proposed REST contract, using existing authentication and ETags:
+
+| Endpoint                                     | Contract                                                                                 |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `POST /api/v1/trigger-sources/{id}/events`   | Adapter-authenticated ingestion; accepted event ID/receipt after durable persistence.    |
+| `GET /api/v1/trigger-bindings/{id}`          | Effective binding/revision, source health, backlog, and owned controller/schedule state. |
+| `GET /api/v1/trigger-bindings/{id}/events`   | Scoped delivery history with redacted payload/artifact links and task/run IDs.           |
+| `POST /api/v1/trigger-bindings/{id}/preview` | Pure validation/mapping; no dispatch.                                                    |
+| `POST /api/v1/trigger-bindings/{id}/replay`  | Authorized explicit resume/new-run selection with an idempotency key.                    |
+
+Binding mutation uses the normal scoped configuration API. The WebUI shows
+source → filter/condition → workflow, effective origins, revisions, credentials
+references, delivery guarantees, backlog, waits, blockers, and run links.
+Agents can propose workflow/binding drafts; activation is a separate configuration
+change governed by existing authority. Preview never enables a draft implicitly.
+
+## Acceptance Criteria
+
+- Real authenticated HTTP delivery survives restart/redelivery without duplicate tasks.
+- Real local integration endpoints verify IFTTT/n8n-shaped webhook-to-workflow
+  execution and outbound actions without depending on vendor accounts in every test.
+- Custom script/graph observation workflows feed typed events/conditions through
+  the same operation API and fail unknown without action dispatch.
+- Per-event, schedule, and level-triggered identities remain distinct; buffered
+  waits, revisions, credential rotation, disable/re-enable, and replay are tested.
+- WebUI rendering and agent-authored drafts use the same configuration and
+  pinned workflow definitions as CLI/REST execution.
+
+## Related Specifications
+
+- [Graph Workflows](Graph-Workflows.md)
+- [Server-Initiated Workflows](Server-Initiated-Workflows.md)
+- [Scheduled Tasks](Scheduled-Tasks.md)
+- [Enabled Practices](ah-lib/Enabled-Practices.md)
+- [Implementation campaign](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)

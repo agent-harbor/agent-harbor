@@ -241,3 +241,10 @@ also contribute owned schedules and persistent controllers: automatic promotion
 for the agents branch workflow and an independently enabled workspace Coordinator.
 See [Enabled Practices](Enabled-Practices.md) and
 [Server-Initiated Workflows](../Server-Initiated-Workflows.md).
+
+## Planned Changes: Graph Templates and Custom Authoring
+
+☐ Ship rigid/smart graph templates, typed builders, operation adapters, and a
+custom authoring workspace using program mode's SDK/example preparation. Both
+custom graphs and general programs use shared durable operations; scripts remain
+opaque graph nodes. See [Graph Workflows](../Graph-Workflows.md).

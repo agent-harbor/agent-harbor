@@ -1,0 +1,236 @@
+#+TITLE: Graph Workflows and Triggers Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review Graph-Workflows.md and Trigger-Bindings.md, then implement GW1.
+  :last_updated: 2026-10-06
+  :current_milestone: GW1
+  :executive_summary: Proposed shared operations, visual rigid/smart/custom graphs, external triggers, and WebUI workflow inspection.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Share durable operations across program and graph workflows; visualize shipped and custom loops; bind external stimuli to pinned workflow revisions.
+  :related_specs: [[file:../specs/Graph-Workflows.md][Graph Workflows]], [[file:../specs/Trigger-Bindings.md][Trigger Bindings]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration SDK]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]]
+  :END:
+
+  Implementation awaits specification review. Tests below are planned, not existing
+  coverage. Reuse the existing engine, SDK, session supervision, placement, and
+  scheduler. Enabled-Practices EP5 owns the level-triggered reconciler; EP6/EP7 own
+  promotion and Coordinator lifecycles. This campaign adds graph/operation adapters
+  and external event intake, not second implementations of those controllers.
+
+* Milestones
+
+** GW1: Versioned contracts and shared durable operation API
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Define operation, WorkflowGraph, registry revision, and typed error wire contracts with capability negotiation.
+    - [ ] Add scoped create/read/wait/lifecycle operations and durable keys/receipts; adopt existing session identities.
+    - [ ] Preserve SDK role gates, placement envelopes, budgets, and legacy graph endpoints.
+
+*** Verification
+    - test_name: e2e_gw_operation_contract_and_idempotency
+      description: Real task storage verifies compatible SDK clients, same-key recovery, conflicting-input rejection, authority, and placement errors.
+      status: pending
+
+** GW2: Script, workflow, integration, and wait operations
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Execute pinned script assets and registered workflow/command invocations through ordinary task/executor boundaries.
+    - [ ] Add integration effects and durable event/deadline/feedback waits with validated results.
+    - [ ] Record ambiguous external effects and reconcile before retry; isolate node output from engine directives.
+
+*** Verification
+    - test_name: e2e_gw_script_action_and_wait_recovery
+      description: Real executors and local HTTP endpoints verify typed results, crash/receipt recovery, buffered waits, limits, and directive-shaped output as data.
+      status: pending
+
+** GW3: Typed graph builder and structured control
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add typed constructors for session/action/workflow, conditions, joins, for-each, waits, and repeat-until.
+    - [ ] Serialize canonical semantic graphs separately from layout; validate IDs, references, schemas, assets, and limits.
+    - [ ] Reject free dependency cycles, unserializable closures, and unsupported capability versions with field/node diagnostics.
+
+*** Verification
+    - test_name: e2e_gw_builder_validation_and_roundtrip
+      description: Compile actual builder programs; validate nested scopes, typed ports, unknown observations, canonical round trips, and rejected cycles/closures.
+      status: pending
+
+** GW4: Durable graph lowering and execution
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW2, GW3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Lower structured control into acyclic rounds and versioned operation nodes through the existing scheduler.
+    - [ ] Persist node instances, iterations/items, operation/session IDs, results, and completion evidence.
+    - [ ] Recover owners and waits; enforce isolation/concurrency and command-specific gates without counting skipped reviews as clean.
+
+*** Verification
+    - test_name: e2e_gw_structured_execution_restart_and_gates
+      description: Real server/executor restarts at joins, repeats, dispatch, and completion verify stable instances, no duplicate effects, and retained integrity/review gates.
+      status: pending
+
+** GW5: Visual shipped rigid/smart loops
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Express current rigid and smart loops as versioned shipped graph templates.
+    - [ ] Preserve phase order, Auditor verification role, reviewer strategy, Manager decision points, consent, defaults, and LLM costs.
+    - [ ] Retain legacy command adapters until behavioral parity is verified.
+
+*** Verification
+    - test_name: e2e_gw_rigid_smart_behavioral_parity
+      description: Run existing fixtures through old and graph-backed adapters; compare ordered operations, prompts, gates, outputs, and decision-agent invocation counts.
+      status: pending
+
+** GW6: Custom authoring and program-mode integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW4, GW5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Prepare custom authoring workspaces with the same SDK/examples as program mode; choose/adapt/write graph programs the WebUI can render.
+    - [ ] Validate/build without execution credentials; persist provenance and repair invalid artifacts within budget.
+    - [ ] Add --loop=custom to compatible descriptors, starting with ah implement; make program mode use the shared operation API.
+    - [ ] Preserve edited/reused campaign artifacts, unverified import controls, dry runs, and existing program interfaces.
+
+*** Verification
+    - test_name: e2e_gw_custom_authoring_and_program_shared_runtime
+      description: Real prepared workspaces and engine verify graph construction, opaque scripts, dry-run purity, provenance, reuse/edits, and equivalent operation behavior in both modes.
+      status: pending
+
+** GW7: Reusable definitions and workflow command adapters
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW6
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Add validate/publish/read/invoke registry revisions and workflow create/run commands with typed inputs.
+    - [ ] Adapt review, refinement domains, and design to shared graph/program authoring while preserving their completion contracts.
+    - [ ] Expose command capabilities uniformly; reject unsupported mode/command combinations before launch.
+
+*** Verification
+    - test_name: e2e_gw_registry_revision_and_command_matrix
+      description: Real CLI/REST/SDK runs verify pinned assets, optimistic edits, script-backed custom commands, compatibility defaults, and command-specific gates.
+      status: pending
+
+** GW8: Trigger definitions, adapters, and durable intake
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW2, GW7
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Define scoped triggers configuration, adapter manifests, event envelopes, mapping, schemas, and credential references.
+    - [ ] Implement authenticated webhook intake, polling/internal-feed cursors, per-event launch intents, backlog, concurrency, and retention.
+    - [ ] Persist acceptance before acknowledgement; preserve identity across redelivery and ambiguous task creation.
+
+*** Verification
+    - test_name: e2e_gw_trigger_intake_redelivery_and_authority
+      description: Real HTTP delivery/storage/execution verifies duplicate and distinct events, schema/auth refusal, scoped credentials, restart recovery, and backlog policies.
+      status: pending
+
+** GW9: Triggered graphs, bridges, and practice integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW8
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Execute custom observation workflows and map per-event, schedule, and level conditions to their existing runtimes.
+    - [ ] Integrate Enabled-Practices EP5 controllers; fail visibly until required controller capabilities are available.
+    - [ ] Provide inbound/outbound IFTTT/n8n bridges using generic HTTP adapters, with declared delivery guarantees.
+    - [ ] Pin accepted revisions, correlate buffered waits, and support disable/re-enable and explicit replay.
+
+*** Verification
+    - test_name: e2e_gw_trigger_modes_and_integration_bridges
+      description: Local real integration endpoints verify vendor-shaped payloads, outbound effects, unknown custom conditions, replay, revision pinning, and distinct trigger modes.
+      status: pending
+    - test_name: e2e_gw_practice_graph_promotion_adapter
+      description: Real Git remotes and the EP5/EP6 controllers verify graph-driven promotion recovery and zero divergence without a campaign per push.
+      status: pending
+
+** GW10: WebUI graph and binding inspection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW5, GW7, GW9
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Render stored definitions and triggers separately from the session-parentage DAG.
+    - [ ] Show typed ports, opaque code and nested workflows, loop instances, statuses, budgets, waits, artifacts, and exact historical revisions.
+    - [ ] Expose agent-authored drafts, validation, publication, activation, and run links with redacted credentials.
+
+*** Verification
+    - test_name: e2e_gw_webui_graph_and_trigger_history
+      description: Playwright against the real server verifies shipped/custom graph rendering, historical revisions, opaque script inspection, errors, blockers, and trigger/run navigation.
+      status: pending
+
+** GW11: Visual editing and concurrent authoring
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW10
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Edit supported nodes/bindings through the canonical graph/config schema; preserve unknown extension nodes.
+    - [ ] Apply ETags, revision diffs, safe checkpoint migration, and immutable running definitions.
+    - [ ] Separate pure previews from observation execution, registration, activation, and replay.
+
+*** Verification
+    - test_name: e2e_gw_visual_edit_revision_conflicts_and_preview
+      description: Concurrent agent/UI edits verify conflict diagnostics, schema round trips, pinned active runs, migration records, and previews with no runtime side effects.
+      status: pending
+
+** GW12: End-to-end acceptance and mode evaluation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: GW11
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Run agent-authored external-event automation and shipped/custom development campaigns through restart/recovery and WebUI inspection.
+    - [ ] Measure custom/program authoring success, cost, latency, editing, expressiveness, and operational recovery.
+    - [ ] Record evidence and unresolved tradeoffs before proposing mode consolidation; retain both until a separate decision.
+    - [ ] Update implemented specs with exact source/test links and remove completed planned sections.
+
+*** Verification
+    - test_name: e2e_gw_agent_authored_trigger_to_workflow
+      description: Drive authoring with scripted LLM responses and real SDK/server/executor/WebUI, then deliver an external event and verify completed artifacts and history.
+      status: pending
+    - test_name: e2e_gw_custom_program_comparison_campaign
+      description: Run the same representative tasks through both modes; capture outcomes and measured cost/latency without weakening completion gates.
+      status: pending

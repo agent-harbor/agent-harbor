@@ -1040,7 +1040,7 @@ tenant's `ScheduledTask` rows.
 
 | Column             | Description                                                                       |
 | ------------------ | --------------------------------------------------------------------------------- |
-| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                    |
+| Status badge       | `●` Enabled (green) / `⏸` Paused (gray) / `✕` Disabled (red).                     |
 | Name               | The scheduled task's name; clickable, navigates to the detail page.               |
 | Schedule echo      | Canonical echo of the schedule (`Cron 0 * * * * UTC`, `Interval PT2H UTC`, etc.). |
 | Timezone           | IANA timezone string.                                                             |
@@ -1858,3 +1858,14 @@ Planning and status tracking for this WebUI implementation live in [WebUI.status
   - Hidden panels: Agents, Runtimes, Hosts, multi-tenant Settings.
   - Task feed, Create Task, and basic Settings remain.
   - Delivery flows (PR/branch/patch) are available; features gated by what the local service advertises via `/api/v1/*` capability endpoints.
+
+## Planned Changes: Workflow Graphs and Trigger Bindings
+
+☐ Render shipped rigid/smart and agent-authored custom graphs from their stored
+definitions. Show typed ports, opaque scripts, loops and nested workflows, run overlays,
+waits/blockers, session/artifact links, and exact historical revisions. Keep
+workflow control separate from the session-parentage DAG. Inspect agent drafts,
+validate/publish, edit supported nodes with ETags, and manage trigger bindings
+through the same configuration APIs as CLI. See
+[Graph Workflows](Graph-Workflows.md#webui) and
+[Trigger Bindings](Trigger-Bindings.md#cli-rest-and-webui).

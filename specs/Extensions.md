@@ -945,7 +945,7 @@ Surfaces:
 - **CLI** — `ah extensions options <name> --set key=value [--scope
 org|team|workspace|repo]` writes the `extensions.<name>.options.<key>` keys;
   per-task `--with <name>:key=value` overrides at launch. `ah config
-  <key> --explain` surfaces the owning `extensions` fragment and any pins for these
+<key> --explain` surfaces the owning `extensions` fragment and any pins for these
   keys.
 - **REST** — `ExtensionsRequest` extends so `with` carries a structured
   `{name, version?, options?}` rather than a bare name; the management
@@ -1351,3 +1351,11 @@ netns) closes that gap and is the ultimate hardening step.
 - [Agent-Capability-Model.md](Agent-Capability-Model.md) — consumed for per-agent feasibility.
 - [Organizational-Context.md](Organizational-Context.md) — `publication.approve` gate.
 - [Inbound-Agent-Policies.md](Inbound-Agent-Policies.md) — sandbox posture for third-party Extensions.
+
+## Planned Changes: Trigger and Action Adapters
+
+☐ Extensions may supply versioned event-source and integration-action adapters
+with option/payload schemas, credentials references, capability grants,
+subscription/polling lifecycle, and declared delivery guarantees. Use existing
+installation/update authorization; source removal preserves binding history and
+unfinished obligations. See [Trigger Bindings](Trigger-Bindings.md#source-adapters).

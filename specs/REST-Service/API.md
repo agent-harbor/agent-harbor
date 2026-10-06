@@ -1934,12 +1934,8 @@ A feedback request flows through four stages:
     "type": "options",
     "status": "pending",
     "question": "Which dashboard layout should we implement?",
-    "attachments": [
-      /* echoed */
-    ],
-    "options": [
-      /* echoed */
-    ],
+    "attachments": [/* echoed */],
+    "options": [/* echoed */],
     "createdAt": "2026-05-12T10:00:00Z",
     "expiresAt": "2026-05-13T10:00:00Z",
     "links": {
@@ -5097,3 +5093,13 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
+
+## Planned Changes: Workflow Operations, Revisions, and Triggers
+
+☐ Extend the task-scoped SDK with durable operation lifecycle APIs and a
+versioned graph node union, preserving existing task graph routes and clients.
+Add workflow validation/publication/invocation and trigger ingestion/history,
+pure preview, and explicit replay. Reuse authentication, task capabilities,
+ETags, configuration mutation, and idempotency. Contracts are proposed in
+[Graph Workflows](../Graph-Workflows.md#shared-operation-api) and
+[Trigger Bindings](../Trigger-Bindings.md#cli-rest-and-webui).

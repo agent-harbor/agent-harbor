@@ -440,3 +440,11 @@ The implementation includes comprehensive test coverage in `test/test_workflows.
 4. **Cross-Platform Compatibility**: Robust script execution on Windows, Linux, and macOS
 5. **Error Resilience**: Comprehensive error handling with detailed diagnostics
 6. **Extensibility**: Easy to add new workflow commands without modifying core code
+
+## Planned Changes: Shared Graph Workflows
+
+☐ Represent rigid/smart loops as shipped graphs and add `--loop=custom` for
+agent-authored graphs the WebUI can render. Program mode and graph execution share durable
+SDK operations; existing script/text commands and engine directives remain
+compatible. Reusable definitions can be bound to external triggers. See
+[Graph Workflows](Graph-Workflows.md) and [Trigger Bindings](Trigger-Bindings.md).
