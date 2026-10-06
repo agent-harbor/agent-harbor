@@ -2299,6 +2299,7 @@
     "sess",
     "setattr",
     "setattrlist",
+    "setattrs",
     "setcontrol",
     "setfattr",
     "SETFL",

@@ -2,7 +2,7 @@
 
 |             |                                                                                                            |
 | ----------- | ---------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                       |
+| Status      | in-progress (fix on the `attrs-fix` branch of agent-harbor)                                                |
 | Recorded    | 2026-10-05                                                                                                 |
 | Observed in | agent-harbor @ 9f1dbaff9 (`agents`)                                                                        |
 | Area        | `crates/agentharborfs-winfsp-host/src/main.rs`, `crates/agentharborfs-interpose-shim/src/windows/links.rs` |
@@ -42,6 +42,74 @@ A consequence measured in the workspace: a hidden file is replaced by
 workspace copy has no hidden attribute to protect it. Read-only host files
 (`FILE_ATTRIBUTE_READONLY`) are likewise reported writable; whether a write
 then fails depends on which layer opens the host file.
+
+### Re-measured on b079d924c (`agents`, 2026-10-06), every read and set route
+
+`drive_alias_probe` gained `attrs` (every route a program reads an object's
+attributes by: `GetFileAttributesW`, `GetFileAttributesExW`,
+`FindFirstFileW`, a `FileIdBothDirectoryInfo` listing of the parent,
+`GetFileInformationByHandle` and `FileBasicInfo` on a handle), `setattrs`
+(`SetFileAttributesW`, `SetFileInformationByHandle(FileBasicInfo)`) and
+`semantics` (a write open, a read open, a delete-on-close set on a handle,
+`DeleteFileW`, a file added to a directory). The new
+`e2e_windows_sandbox_files_report_and_keep_their_attributes` runs them in a
+workspace, a `--mount-rw` carve-out and a read-only directory against the
+same calls on an identical host directory: **610 violations** (305 per
+transport, interpose with the map on and WinFsp alike), and the extended
+`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host` (which now
+compares the `_ATTRS` it printed) **36**. What the sandbox reports, against
+the host:
+
+| Object (host attributes)       | Carve-out / read-only dir, every route | Workspace path query, listing | Workspace handle |
+| ------------------------------ | -------------------------------------- | ----------------------------- | ---------------- |
+| plain file (`0x20`)            | `0x20`                                 | `0x80`                        | `0x20`           |
+| read-only (`0x21`)             | `0x20`                                 | `0x80`                        | `0x20`           |
+| hidden (`0x22`)                | `0x20`                                 | `0x80`                        | `0x20`           |
+| system (`0x24`)                | `0x20`                                 | `0x80`                        | `0x20`           |
+| not-content-indexed (`0x2020`) | `0x20`                                 | `0x80`                        | `0x20`           |
+| hidden directory (`0x12`)      | `0x10`                                 | `0x10`                        | `0x10`           |
+| read-only directory (`0x11`)   | `0x10`                                 | `0x10`                        | `0x10`           |
+
+The workspace handle is on the object's backstore copy, which the copy-up
+created without the object's attributes (a clone is created
+`FILE_ATTRIBUTE_NORMAL`); the path queries and listings are the shim's
+synthetic `FILE_ATTRIBUTE_NORMAL` / `FILE_ATTRIBUTE_DIRECTORY`.
+
+Setting them:
+
+- **Carve-out:** `SetFileAttributesW` and `FILE_BASIC_INFO` succeed and
+  change nothing — the adapter's `SetBasicInfo` is a no-op for a passthrough
+  object (the host file keeps `0x20`; times are not set either).
+- **Workspace:** `SetFileAttributesW` succeeds and changes nothing a Windows
+  query reports (the shim's hook sends a POSIX `chmod`); `FILE_BASIC_INFO`
+  reaches the backstore copy, so a handle then reports `0x2004` while the
+  path and the listing still report `0x80`.
+- **Read-only directory:** every set is refused (`ERROR_ACCESS_DENIED`), as
+  required.
+
+What the attributes decide:
+
+- **A read-only carve-out file is deleted on the host.** A delete-on-close
+  (`FileDispositionInfo`) succeeds and the file is gone after the session,
+  where the host refuses it (`ERROR_ACCESS_DENIED`); a write open of a file
+  made read-only in the session succeeds. WinFsp's own read-only checks
+  see the `FILE_ATTRIBUTE_ARCHIVE` `GetSecurityByName` reports.
+- **A read-only workspace file** opens for writing, and a delete-on-close
+  deletes it (`DeleteFileW` then fails `ERROR_FILE_NOT_FOUND`), where the
+  host refuses both with `ERROR_ACCESS_DENIED`; so does one made read-only
+  with `SetFileAttributesW` in the session.
+- **A hidden workspace file** is replaced by `CREATE_ALWAYS` without naming
+  it hidden (`OK`), where the host refuses it (`ERROR_ACCESS_DENIED`).
+- **Read-only directories** behave as on the host in every class: a write
+  open and a file added inside succeed (NTFS does not honour the attribute on
+  a directory).
+
+Evidence: `just test-rust-package-focused ah-cli --test
+sandbox_workspace_agentharborfs_windows
+e2e_windows_sandbox_files_report_and_keep_their_attributes
+e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host --no-capture`
+on b079d924c with the new probe and test (the violation lists name every
+route and object).
 
 ## Expected
 
