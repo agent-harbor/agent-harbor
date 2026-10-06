@@ -40,6 +40,7 @@ pub mod holder;
 mod metering;
 mod request_policy;
 mod routing;
+mod stall_guard;
 mod stream_start;
 
 #[cfg(test)]
@@ -2404,7 +2405,7 @@ async fn forward(
                     overload_retries: served.overload_retries,
                 };
                 let mut downstream = Response::new(Body::from_stream(LeasedStream {
-                    inner: served.body,
+                    inner: Box::pin(stall_guard::StallGuard::new(served.body, thread)),
                     lease,
                     record,
                     meter: metering::UsageMeter::new(),
