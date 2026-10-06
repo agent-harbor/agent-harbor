@@ -454,6 +454,28 @@ loads by construction, spawn may need its own mechanism. Unresolved.
 > toolchain paths that child names. See the 2026-09-23 entry. That walk is
 > removed as of 2026-09-24.
 
+### H4 — Measure the recent lookup costs
+
+Three transparency fixes each added per-lookup work and recorded it as "not
+benchmarked". None is known to be expensive; none has been measured:
+
+- **WinFsp passthrough lookups** pay one `std::fs::canonicalize` of the
+  parent (an open, a final-path query, a close) so `GetSecurityByName` can
+  answer `STATUS_REPARSE` for a path through a link (8fc2cbcb1; the
+  2026-10-03 M4 entry). It is on the bench-nim toolchain path.
+- **Carve-out paths** pay one `GetFileAttributesW` per component below the
+  carve-out root, plus one `FSCTL_GET_REPARSE_POINT` per link found
+  (`resolve_carveout_links`, 4484bfc30; the 2026-10-03 M3 entry). Carve-outs
+  are not on the bench-nim path, so this needs a workload that has one.
+- **Workspace listings** through `NtQueryDirectoryFile` pay one extra
+  enumeration of the lower directory (`LowerFs::identities_in`) when an entry
+  is not yet in the branch, to report each entry's file identity (aab70be62;
+  the 2026-10-05 "A workspace object reports the overlay's identity" entry).
+
+The check: a bench-nim cell on each transport against the tree before and
+after each change (state the samples; hazards 1–2 apply), and a carve-out
+workload for the second.
+
 ---
 
 ## Measurement hazards
