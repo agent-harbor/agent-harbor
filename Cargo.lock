@@ -5731,6 +5731,8 @@ name = "browser-credentials-migration"
 version = "0.6.1"
 dependencies = [
  "aes",
+ "ah-authenticator",
+ "ah-cred-test-server",
  "ah-credentials",
  "cbc",
  "chrono",
@@ -5744,6 +5746,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
 ]
 

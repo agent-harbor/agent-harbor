@@ -1,0 +1,130 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Credential-Automation M15 — gated full-stack LIVE verification (Tier 2).
+#
+# Runs the two gated live tests
+#   * e2e_live_unattended_relogin_all_providers
+#   * e2e_live_session_migration_non_device_bound
+# against dedicated per-provider live accounts. These are NOT run on every PR:
+# they are gated behind a `run-cred-live` label (per-PR opt-in), a nightly cron,
+# and release-tag pushes (pre-release verification) — mirroring the
+# schedule/opt-in convention of sc15-e2e-incus.yml.
+#
+# The tests self-skip cleanly (and are reported as skipped, not failed) unless
+# BOTH conditions hold on the runner:
+#   1. AH_LIVE_CRED_TESTS=1, and
+#   2. the age-encrypted per-provider secrets from the sibling `infra` repo are
+#      decrypted (on a trusted self-hosted runner only) into the directory the
+#      `ah_cred_test_server::live_secret` resolver probes (AH_CRED_LIVE_DIR).
+# No live secret ever lands in this repo or in CI logs.
+
+name: Credential Live Verification (M15)
+
+on:
+  # Per-PR opt-in: add the `run-cred-live` label to a PR.
+  pull_request:
+    branches: [dev, stable]
+    types: [labeled]
+  # Nightly run at 05:30 UTC (after sc15 at 05:00, before the 06:00 crons).
+  schedule:
+    - cron: '30 5 * * *'
+  # Pre-release verification: release tags.
+  push:
+    tags:
+      - 'v*'
+      - 'release-*'
+  # Manual trigger.
+  workflow_dispatch:
+
+concurrency:
+  group: cred-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
+  # "The CI_RUNNER_MODE runner-mode switch").
+  choose-runner:
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
+    with:
+      preferred: ubuntu-latest
+      fallback: '["self-hosted","linux","x64"]'
+
+  detect:
+    needs: choose-runner
+    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+    steps:
+      - id: gate
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "pull_request" ] \
+               && [ "${{ github.event.label.name }}" = "run-cred-live" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  live:
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
+    # Trusted self-hosted runner pre-baked with the agenix identity that can
+    # decrypt the cred-live secrets. On GitHub-hosted runners the decrypt step
+    # is a no-op and both tests self-skip.
+    runs-on: [self-hosted, linux, cred-live]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Decrypt the per-provider live secrets from the sibling `infra` repo into
+      # a per-run tmpfs directory. This step is the ONLY place secrets touch the
+      # runner; it exists only on the trusted `cred-live` runner. If the agenix
+      # identity or the infra checkout is absent, the directory stays empty and
+      # the tests self-skip (NOT fail).
+      - name: Decrypt cred-live secrets (trusted runner only)
+        id: secrets
+        run: |
+          set -euo pipefail
+          CRED_DIR="$(mktemp -d)"
+          echo "AH_CRED_LIVE_DIR=${CRED_DIR}" >> "$GITHUB_ENV"
+          if command -v ah-cred-live-decrypt >/dev/null 2>&1; then
+            # The infra-provided helper decrypts machines/ci/secrets/cred-live/*.age
+            # into $AH_CRED_LIVE_DIR using the runner's agenix identity.
+            ah-cred-live-decrypt "${CRED_DIR}" || {
+              echo "decrypt failed; tests will self-skip"; true;
+            }
+            echo "AH_LIVE_CRED_TESTS=1" >> "$GITHUB_ENV"
+          else
+            echo "no cred-live decrypt helper on this runner; tests will self-skip"
+          fi
+
+      - name: Run gated live credential tests
+        run: |
+          # The two tests read AH_LIVE_CRED_TESTS + AH_CRED_LIVE_DIR and self-skip
+          # when secrets are absent. `--no-capture` surfaces the literal SKIP lines.
+          dev-exec just test-rust-package-focused browser-credentials-migration \
+            -E 'test(e2e_live_unattended_relogin_all_providers) + test(e2e_live_session_migration_non_device_bound)' \
+            --no-capture
+
+      - name: Collect skipped-test report (always)
+        if: always()
+        run: |
+          ./scripts/collect-skipped-tests.sh --format=text 2>/dev/null || true
+
+      # Scrub the decrypted secrets regardless of outcome.
+      - name: Scrub secrets (always)
+        if: always()
+        run: |
+          if [ -n "${AH_CRED_LIVE_DIR:-}" ] && [ -d "${AH_CRED_LIVE_DIR}" ]; then
+            find "${AH_CRED_LIVE_DIR}" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf "${AH_CRED_LIVE_DIR}" || true
+          fi

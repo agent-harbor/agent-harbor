@@ -34,5 +34,12 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# M15 gated live verification (tests/e2e_live_fullstack_m15.rs): the live gate +
+# retry/quarantine helper + live-account registry live in ah-cred-test-server;
+# ah-authenticator backs the real-TOTP vault factor that drives unattended
+# re-login when live secrets are present; tokio drives the async orchestrator.
+ah-authenticator = { workspace = true }
+ah-cred-test-server = { path = "../ah-cred-test-server" }
 ci-skip-tracker = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true }

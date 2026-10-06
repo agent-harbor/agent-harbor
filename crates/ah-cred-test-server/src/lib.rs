@@ -26,6 +26,7 @@
 //! are absent. No secret material is ever written by this crate.
 
 pub mod live_secret;
+pub mod quarantine;
 pub mod registry;
 pub mod webauthn_rp;
 
@@ -42,6 +43,10 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 pub use live_secret::{LiveGateDecision, SkipReason, evaluate_live_gate, live_gate_from_env};
+pub use quarantine::{
+    FlakeClassifier, ProviderError, QuarantineLedger, RetryOutcome, RetryPolicy,
+    run_with_retry_and_quarantine,
+};
 pub use registry::{TestAccount, TestAccountsRegistry};
 
 /// The provider-class login shapes the mock can serve.
