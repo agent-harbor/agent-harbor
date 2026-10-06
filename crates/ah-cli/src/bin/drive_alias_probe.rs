@@ -87,6 +87,13 @@
 //!   (into a running child that has used the workspace); `<key>_<HOW>` is
 //!   the child's exit. The child half is `handle-identity <k> <handle|->
 //!   [<path> <event>]`.
+//! * `handoff-move <key> <dir> <other>` — does a handle this process gives
+//!   up (moved into another process or within this one with
+//!   `DUPLICATE_CLOSE_SOURCE`, or closed while a duplicate lives on) leave
+//!   anything behind at its value? Opens `<other>` (or another file in
+//!   `<dir>`) until an open lands on the freed value and reports what that
+//!   handle names and what a rename or a close through it does; see
+//!   `handoff_move` for the keys.
 //! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
 //!   <attributes-hex> <payload>` — replace the existing file `path` with an
 //!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
@@ -2433,6 +2440,574 @@ mod win {
         unsafe { CloseHandle(h) };
     }
 
+    // ── A handle value that names something else later (`handoff-move`) ──
+
+    const DUPLICATE_CLOSE_SOURCE_: u32 = 0x1;
+    const DELETE_ACCESS_: u32 = 0x0001_0000;
+    /// `FILE_INFO_BY_HANDLE_CLASS` values (`minwinbase.h`).
+    const FILE_RENAME_INFO_CLASS: u32 = 3;
+    const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+    /// How many opens `open_at_value` tries before giving up on a value.
+    const REUSE_ATTEMPTS: usize = 64;
+    /// How many times the `MV` case moves a handle before giving up on an
+    /// open landing on its value.
+    const MOVE_ATTEMPTS: usize = 8;
+
+    /// `<path>:present` or `<path>:ERR:<code>` for the name `path`.
+    fn presence(path: &str) -> String {
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        match attributes(path) {
+            Ok(_) => format!("{name}:present"),
+            Err(code) => format!("{name}:ERR:{code}"),
+        }
+    }
+
+    /// `GetFinalPathNameByHandleW(VOLUME_NAME_DOS)` of the open handle `h`.
+    fn final_path_of(h: HANDLE) -> Result<String, u32> {
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `h` is a handle value; the buffer length is in characters.
+        let len = unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if len == 0 || len as usize >= buf.len() {
+            return Err(last_error());
+        }
+        Ok(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// `SetFileInformationByHandle(FileRenameInfo)`: rename what `h` names to
+    /// the absolute path `to`, not replacing an existing file.
+    fn rename_by_handle(h: HANDLE, to: &str) -> Result<String, u32> {
+        // FILE_RENAME_INFO (x64): Flags/ReplaceIfExists @0, RootDirectory
+        // @8, FileNameLength @16, FileName @20.
+        let name: Vec<u16> = std::ffi::OsStr::new(to).encode_wide().collect();
+        let mut buf = vec![0u8; 20 + name.len() * 2 + 2];
+        buf[16..20].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
+        for (i, unit) in name.iter().enumerate() {
+            buf[20 + i * 2..22 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        // SAFETY: `buf` is a FILE_RENAME_INFO of its length.
+        bool_result(unsafe {
+            SetFileInformationByHandle(
+                h,
+                FILE_RENAME_INFO_CLASS,
+                buf.as_ptr().cast(),
+                buf.len() as u32,
+            )
+        })
+    }
+
+    /// Open `path` for `access` until an open returns the handle value
+    /// `value` (the kernel hands out a freed value again); the handle at
+    /// `value`, if one landed there, and every other handle opened on the
+    /// way, which the caller closes with [`close_all`].
+    fn open_at_value(path: &str, access: u32, value: HANDLE) -> (Option<HANDLE>, Vec<HANDLE>) {
+        let mut others = Vec::new();
+        for _ in 0..REUSE_ATTEMPTS {
+            match open_with(path, access, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS_) {
+                Ok(h) if h == value => return (Some(h), others),
+                Ok(h) => others.push(h),
+                Err(_) => break,
+            }
+        }
+        (None, others)
+    }
+
+    fn close_all(handles: &[HANDLE]) {
+        for &h in handles {
+            // SAFETY: each is a handle this process opened and still owns.
+            unsafe { CloseHandle(h) };
+        }
+    }
+
+    /// How a handle is moved into another process.
+    #[derive(Clone, Copy)]
+    enum MoveWith {
+        /// `kernel32!DuplicateHandle`.
+        DuplicateHandle,
+        /// `ntdll!NtDuplicateObject`, as a program that skips kernel32 calls it.
+        NtDuplicateObject,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtDuplicateObject(
+            source_process: HANDLE,
+            source: HANDLE,
+            target_process: HANDLE,
+            target: *mut HANDLE,
+            access: u32,
+            attributes: u32,
+            options: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    /// `PROCESS_DUP_HANDLE` (`winnt.h`).
+    const PROCESS_DUP_HANDLE_: u32 = 0x40;
+
+    /// Start `handle-identity <k> -` suspended, move `h` into it `with`
+    /// `DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE` and tell it the value;
+    /// `<k>_DUP` is the call's result and `<k>_VALUES`
+    /// `<value here>-><value there>`. Returns the child's process and thread
+    /// handles (still suspended) for [`wait_child`].
+    fn move_into_suspended_child(
+        exe: &str,
+        k: &str,
+        h: HANDLE,
+        with: MoveWith,
+    ) -> Result<(HANDLE, HANDLE), u32> {
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        // SAFETY: `GetStdHandle` only reads this process's parameters.
+        let (stdout, stderr) = unsafe {
+            (
+                GetStdHandle(STD_OUTPUT_HANDLE_),
+                GetStdHandle(STD_ERROR_HANDLE_),
+            )
+        };
+        let (stdin_read, stdin_write) = anonymous_pipe(&inheritable)?;
+        // SAFETY: the child must not inherit this process's end.
+        unsafe { SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT_, 0) };
+        let spawned = spawn_probe_child(
+            exe,
+            &format!("handle-identity {k} -"),
+            [stdin_read, stdout, stderr],
+            CREATE_SUSPENDED_,
+        );
+        // SAFETY: the child holds its own copy of its end.
+        unsafe { CloseHandle(stdin_read) };
+        let (process, thread) = match spawned {
+            Ok(child) => child,
+            Err(code) => {
+                // SAFETY: closes the pipe end made above.
+                unsafe { CloseHandle(stdin_write) };
+                return Err(code);
+            }
+        };
+        let mut in_child: HANDLE = std::ptr::null_mut();
+        let options = DUPLICATE_SAME_ACCESS_ | DUPLICATE_CLOSE_SOURCE_;
+        // SAFETY: `h` and `process` are live; `in_child` is writable.
+        let ok = match with {
+            MoveWith::DuplicateHandle => bool_result(unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    h,
+                    process,
+                    &mut in_child,
+                    0,
+                    0,
+                    options,
+                )
+            }),
+            MoveWith::NtDuplicateObject => {
+                let status = unsafe {
+                    NtDuplicateObject(
+                        GetCurrentProcess(),
+                        h,
+                        process,
+                        &mut in_child,
+                        0,
+                        0,
+                        options,
+                    )
+                };
+                if status < 0 {
+                    Err(status as u32)
+                } else {
+                    Ok(String::new())
+                }
+            }
+        };
+        print_result(&format!("{k}_DUP"), ok);
+        println!("{k}_VALUES={}->{}", h as usize, in_child as usize);
+        let line = format!("{}\n", in_child as usize);
+        let mut written = 0u32;
+        // SAFETY: `line` is live for its length.
+        unsafe {
+            WriteFile(
+                stdin_write,
+                line.as_ptr(),
+                line.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(stdin_write);
+        }
+        Ok((process, thread))
+    }
+
+    /// Resume a child [`move_into_suspended_child`] started and wait for it;
+    /// `<k>` is its exit.
+    fn finish_child(k: &str, child: Result<(HANDLE, HANDLE), u32>) {
+        let result = child.and_then(|child| {
+            wait_child(child, |(_, thread)| {
+                // SAFETY: `thread` is the suspended child's primary thread.
+                unsafe { ResumeThread(thread) };
+                Ok(())
+            })
+        });
+        print_result(k, result.map(|code| format!("exit={code}")));
+    }
+
+    /// One move-then-reuse case of [`handoff_move`], keyed `<k>`: open
+    /// `path`, give the handle up — moved into a suspended child `with`
+    /// `DUPLICATE_CLOSE_SOURCE`, or, for `None`, pulled out of this process by
+    /// a running child that duplicates it into itself with
+    /// `DUPLICATE_CLOSE_SOURCE` (`pull-handle`) — and open `other` until an
+    /// open lands on the value. The shim may itself take the freed value
+    /// while it handles the move (a connection to its daemon), so the move is
+    /// repeated, `_ATTEMPTS` times at most [`MOVE_ATTEMPTS`], until an open
+    /// lands on it. Then: the identity and final path at the value
+    /// (`_REUSED_*`), a rename through it to `rename_to` (`_RENAME`), and
+    /// which of the two names exist afterwards (`_AFTER`).
+    fn move_case(
+        exe: &str,
+        k: &str,
+        path: &str,
+        other: &str,
+        rename_to: &str,
+        with: Option<MoveWith>,
+    ) {
+        let read = GENERIC_READ | FILE_READ_ATTRIBUTES_;
+        for attempt in 1..=MOVE_ATTEMPTS {
+            let h = match open_with(path, read, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS_) {
+                Ok(h) => h,
+                Err(code) => {
+                    println!("{k}=ERR:{code}");
+                    break;
+                }
+            };
+            print_handle_identity(&format!("{k}_OWNER"), h);
+            let child_key = format!("{k}_CHILD");
+            let child = match with {
+                Some(with) => move_into_suspended_child(exe, &child_key, h, with),
+                None => {
+                    // SAFETY: reads this process's id.
+                    let pid = unsafe { GetCurrentProcessId() };
+                    let args = format!("pull-handle {child_key} {pid} {}", h as usize);
+                    // SAFETY: `GetStdHandle` only reads this process's parameters.
+                    let std = unsafe {
+                        [
+                            std::ptr::null_mut(),
+                            GetStdHandle(STD_OUTPUT_HANDLE_),
+                            GetStdHandle(STD_ERROR_HANDLE_),
+                        ]
+                    };
+                    let pulled = spawn_probe_child(exe, &args, std, 0)
+                        .and_then(|child| wait_child(child, |_| Ok(())));
+                    print_result(&child_key, pulled.map(|code| format!("exit={code}")));
+                    let mut flags = 0u32;
+                    // SAFETY: only reads this process's handle table.
+                    if unsafe { GetHandleInformation(h, &mut flags) } != 0 {
+                        // The child could not pull it (`<k>_CHILD_DUP` says
+                        // why): the handle is still this process's.
+                        println!("{k}_PULLED=no");
+                        close_all(&[h]);
+                        break;
+                    }
+                    Err(0)
+                }
+            };
+            let (reused, others) = open_at_value(other, read, h);
+            let finish = |child: Result<(HANDLE, HANDLE), u32>| {
+                if with.is_some() {
+                    finish_child(&child_key, child);
+                }
+            };
+            let Some(r) = reused else {
+                close_all(&others);
+                finish(child);
+                if attempt == MOVE_ATTEMPTS {
+                    println!("{k}_REUSED=no");
+                }
+                continue;
+            };
+            println!("{k}_REUSED=yes");
+            println!("{k}_ATTEMPTS={attempt}");
+            print_handle_identity(&format!("{k}_REUSED"), r);
+            print_result(&format!("{k}_REUSED_PATH"), final_path_of(r));
+            print_result(&format!("{k}_RENAME"), rename_by_handle(r, rename_to));
+            close_all(&[r]);
+            close_all(&others);
+            finish(child);
+            break;
+        }
+        println!("{k}_AFTER={},{}", presence(path), presence(rename_to));
+    }
+
+    /// `pull-handle <k> <pid> <value>` — the child half of `handoff-move`'s
+    /// `PL` case: duplicate the handle `<value>` of process `<pid>` into this
+    /// process with `DUPLICATE_CLOSE_SOURCE`, which closes it there
+    /// (`<k>_DUP`), and report the identity of the copy (`<k>_*`).
+    fn pull_handle(k: &str, pid: &str, value: &str) {
+        let (Ok(pid), Ok(value)) = (pid.parse::<u32>(), value.parse::<usize>()) else {
+            println!("{k}_DUP=ERR:87");
+            return;
+        };
+        // SAFETY: plain call; a null result is checked.
+        let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE_, 0, pid) };
+        if process.is_null() {
+            println!("{k}_DUP=ERR:open:{}", last_error());
+            return;
+        }
+        let mut pulled: HANDLE = std::ptr::null_mut();
+        // SAFETY: `process` is live; `pulled` is writable.
+        let ok = unsafe {
+            DuplicateHandle(
+                process,
+                value as HANDLE,
+                GetCurrentProcess(),
+                &mut pulled,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS_ | DUPLICATE_CLOSE_SOURCE_,
+            )
+        };
+        print_result(&format!("{k}_DUP"), bool_result(ok));
+        if ok != 0 {
+            print_handle_identity(k, pulled);
+            close_all(&[pulled]);
+        }
+        close_all(&[process]);
+    }
+
+    /// `handoff-move <key> <dir> <other>` — a handle this process gives up
+    /// leaves nothing behind at its value
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File identity"). Every
+    /// case frees a handle on a file in `<dir>` and then opens another object
+    /// until an open lands on the freed value, and reports what the new
+    /// handle names and what operations through it do:
+    ///
+    /// * `<key>_MV` — `move.txt` moved into a suspended child with
+    ///   `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`: the child's identity of
+    ///   it (`_CHILD_{INFO,ID128,INTERNAL}`, against `_OWNER_*`); then
+    ///   `<other>` opened at the value (`_REUSED`; see [`move_case`]): its
+    ///   identity and final path (`_REUSED_*`, against `<key>_OTHER_*` from
+    ///   an open elsewhere), a rename of it to `<dir>\moved-away.txt`
+    ///   (`_RENAME`) and which of the two names exist afterwards (`_AFTER`).
+    /// * `<key>_NT` — the same for `ntmove.txt` moved with
+    ///   `NtDuplicateObject(DUPLICATE_CLOSE_SOURCE)`.
+    /// * `<key>_PL` — the same for `pull.txt` pulled out of this process by a
+    ///   running child with `DuplicateHandle(<this process>, …,
+    ///   DUPLICATE_CLOSE_SOURCE)`; `_PULLED=no` when the child could not
+    ///   (`_CHILD_DUP`: a sandboxed process may not open this one for
+    ///   `PROCESS_DUP_HANDLE`).
+    /// * `<key>_MD` — `movedel.txt`, opened for `DELETE` and marked
+    ///   delete-on-close (`_SET`), moved into a suspended child the same way;
+    ///   `<other>` opened at the value and closed (`_REUSED`); whether
+    ///   `movedel.txt` exists while the child still holds it (`_HELD`) and
+    ///   after the child has closed it (`_AFTER`).
+    /// * `<key>_SM` — `same.txt` moved within this process
+    ///   (`DUPLICATE_CLOSE_SOURCE` into this process): `_VALUES`, the moved
+    ///   handle's identity (`_MOVED_*`, against `_OWNER_*`), and, when the
+    ///   value changed, `<other>` opened at the old value (`_REUSED_*`).
+    /// * `<key>_RU` — `reuse1.txt` duplicated within this process and its
+    ///   first handle closed; `reuse2.txt` opened at the freed value
+    ///   (`_REUSED`): its identity (`_REUSED_*`, against `_TWO_*`), a rename
+    ///   of it to `<dir>\reuse-renamed.txt` (`_RENAME`), and afterwards the
+    ///   content of `reuse-renamed.txt` (`_RENAMED`: which file moved) and of
+    ///   `reuse1.txt` (`_ONE`). Every file holds its own name.
+    ///
+    /// The `_DUP` results are keyed `<key>_<case>_CHILD_DUP`. The `_RENAME`, `_AFTER`, `_RENAMED` and `_ONE`
+    /// results are compared with a host run on identical files.
+    fn handoff_move(key: &str, dir: &str, other: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe.to_string_lossy().into_owned(),
+            Err(e) => {
+                println!("{key}=ERR:{}", e.raw_os_error().unwrap_or(0));
+                return;
+            }
+        };
+        let file = |name: &str| format!(r"{dir}\{name}");
+        let read = GENERIC_READ | FILE_READ_ATTRIBUTES_;
+        // The other object's own identity and final path, at whatever value.
+        match open_with(other, read, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS_) {
+            Ok(h) => {
+                print_handle_identity(&format!("{key}_OTHER"), h);
+                print_result(&format!("{key}_OTHER_PATH"), final_path_of(h));
+                close_all(&[h]);
+            }
+            Err(code) => println!("{key}_OTHER=ERR:{code}"),
+        }
+
+        // MV: moved into another process, the value then reused.
+        move_case(
+            &exe,
+            &format!("{key}_MV"),
+            &file("move.txt"),
+            other,
+            &file("moved-away.txt"),
+            Some(MoveWith::DuplicateHandle),
+        );
+        // NT: the same move through `NtDuplicateObject`.
+        move_case(
+            &exe,
+            &format!("{key}_NT"),
+            &file("ntmove.txt"),
+            other,
+            &file("nt-moved-away.txt"),
+            Some(MoveWith::NtDuplicateObject),
+        );
+        // PL: pulled out of this process by another.
+        move_case(
+            &exe,
+            &format!("{key}_PL"),
+            &file("pull.txt"),
+            other,
+            &file("pulled-away.txt"),
+            None,
+        );
+
+        // MD: moved with a delete pending, the value reused and closed.
+        let k = format!("{key}_MD");
+        match open_with(
+            &file("movedel.txt"),
+            read | DELETE_ACCESS_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        ) {
+            Ok(h) => {
+                let delete: u8 = 1;
+                // SAFETY: `h` is live; the buffer is one BOOLEAN.
+                let set = bool_result(unsafe {
+                    SetFileInformationByHandle(
+                        h,
+                        FILE_DISPOSITION_INFO_CLASS,
+                        (&delete as *const u8).cast(),
+                        1,
+                    )
+                });
+                print_result(&format!("{k}_SET"), set);
+                let child = move_into_suspended_child(
+                    &exe,
+                    &format!("{k}_CHILD"),
+                    h,
+                    MoveWith::DuplicateHandle,
+                );
+                let (reused, others) = open_at_value(other, read, h);
+                println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
+                close_all(reused.as_slice());
+                close_all(&others);
+                println!("{k}_HELD={}", presence(&file("movedel.txt")));
+                finish_child(&format!("{k}_CHILD"), child);
+                println!("{k}_AFTER={}", presence(&file("movedel.txt")));
+            }
+            Err(code) => println!("{k}=ERR:{code}"),
+        }
+
+        // SM: moved within this process.
+        let k = format!("{key}_SM");
+        match open_with(
+            &file("same.txt"),
+            read,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        ) {
+            Ok(h) => {
+                print_handle_identity(&format!("{k}_OWNER"), h);
+                let mut moved: HANDLE = std::ptr::null_mut();
+                // SAFETY: `h` is live; `moved` is writable.
+                let ok = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        h,
+                        GetCurrentProcess(),
+                        &mut moved,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS_ | DUPLICATE_CLOSE_SOURCE_,
+                    )
+                };
+                print_result(&format!("{k}_DUP"), bool_result(ok));
+                println!("{k}_VALUES={}->{}", h as usize, moved as usize);
+                if ok != 0 {
+                    print_handle_identity(&format!("{k}_MOVED"), moved);
+                    if moved != h {
+                        let (reused, others) = open_at_value(other, read, h);
+                        println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
+                        if let Some(r) = reused {
+                            print_handle_identity(&format!("{k}_REUSED"), r);
+                        }
+                        close_all(reused.as_slice());
+                        close_all(&others);
+                    }
+                    close_all(&[moved]);
+                }
+            }
+            Err(code) => println!("{k}=ERR:{code}"),
+        }
+
+        // RU: a workspace file opened at the value a closed duplicate's
+        // first handle had.
+        let k = format!("{key}_RU");
+        let rw = read | DELETE_ACCESS_;
+        match open_with(
+            &file("reuse2.txt"),
+            read,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        ) {
+            Ok(h) => {
+                print_handle_identity(&format!("{k}_TWO"), h);
+                close_all(&[h]);
+            }
+            Err(code) => println!("{k}_TWO=ERR:{code}"),
+        }
+        match open_with(
+            &file("reuse1.txt"),
+            rw,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        ) {
+            Ok(h) => {
+                let mut copy: HANDLE = std::ptr::null_mut();
+                // SAFETY: `h` is live; `copy` is writable.
+                let ok = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        h,
+                        GetCurrentProcess(),
+                        &mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS_,
+                    )
+                };
+                print_result(&format!("{k}_DUP"), bool_result(ok));
+                close_all(&[h]);
+                let (reused, others) = open_at_value(&file("reuse2.txt"), rw, h);
+                println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
+                if let Some(r) = reused {
+                    print_handle_identity(&format!("{k}_REUSED"), r);
+                    print_result(
+                        &format!("{k}_RENAME"),
+                        rename_by_handle(r, &file("reuse-renamed.txt")),
+                    );
+                    close_all(&[r]);
+                }
+                close_all(&others);
+                if ok != 0 {
+                    close_all(&[copy]);
+                }
+                // Which file the rename moved: the new name's content, and
+                // the duplicate's file's.
+                print_result(
+                    &format!("{k}_RENAMED"),
+                    read_file(&file("reuse-renamed.txt")),
+                );
+                print_result(&format!("{k}_ONE"), read_file(&file("reuse1.txt")));
+            }
+            Err(code) => println!("{k}=ERR:{code}"),
+        }
+    }
+
     // ── Opening with a disposition (`replace`, `open`) ──────────────────
 
     const CREATE_NEW: u32 = 1;
@@ -3072,6 +3647,14 @@ mod win {
             }
             "handoff" => {
                 handoff(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "pull-handle" => {
+                pull_handle(&arg(2), &arg(3), &arg(4));
+                std::process::ExitCode::SUCCESS
+            }
+            "handoff-move" => {
+                handoff_move(&arg(2), &arg(3), &arg(4));
                 std::process::ExitCode::SUCCESS
             }
             "handle-identity" => {
