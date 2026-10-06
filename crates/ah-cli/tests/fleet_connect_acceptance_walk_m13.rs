@@ -169,16 +169,15 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // ---------------------------------------------------------------------
     // 1. Fresh install, onboarding with sign-in and both run modes defaulted
     // ---------------------------------------------------------------------
-    // The daemon comes FIRST. It is the process that claims the executor gateway
-    // (`spawn_user_daemon` is what M2 and M3 rely on for exactly that), and
-    // starting it before `ah login` also avoids the collision the other order
-    // produces: login starts its own, and the explicit spawn then fails with
-    // `daemon already running at …/client.pid`.
-    let _daemon_a = harness::spawn_user_daemon(&host_a.inner, &mut log).await?;
-
+    // No explicit daemon spawn: `ah login` returns only after
+    // `ensure_daemon_running` has a live control connection, so it starts the
+    // per-user daemon itself and THAT daemon is the one which redeems the
+    // bootstrap capability and claims the gateway. This is M2's sequence
+    // exactly; spawning one first instead collides with login's own
+    // (`daemon already running at …/client.pid`).
+    //
     // `--device-code --json` is the flow the M2/M3 suites drive, and the proxy
-    // only implements the device-code endpoints — a plain `login` takes another
-    // path through the same proxy.
+    // only implements the device-code endpoints.
     let a_login = host_a.run_ah(
         &["login", "--server", &server_url, "--device-code", "--json"],
         &mut log,
@@ -190,6 +189,37 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         "ah login on A failed: {}",
         a_login.stderr
     );
+
+    // Login must have started the daemon. Asserted on its own line so a
+    // regression that drops the spawn fails here rather than 180 seconds later
+    // in a gateway wait that cannot possibly succeed without it.
+    let a_pid = harness::wait_for_pid_file(&host_a.inner.pid_file, harness::READY_TIMEOUT, false)
+        .await
+        .with_context(|| {
+            format!(
+                "`ah login` on host A must spawn the per-user daemon; {}",
+                log.context()
+            )
+        })?;
+    log.record(format!("A daemon pid={}", a_pid.pid));
+
+    // The daemon writes a `source = auto` row carrying the fleet URL it was
+    // handed. This is the step between "signed in" and "holds a gateway", and
+    // checking it separates a redemption that never started from one that
+    // started and was refused — the distinction the first runs could not make.
+    let a_auto = harness::wait_until(FLEET_TIMEOUT, || {
+        host_a.inner.registry().enrollments.iter().any(|row| row.fleet_url.is_some())
+    })
+    .await;
+    let a_registry = host_a.inner.registry();
+    step!(
+        log,
+        "A's daemon recorded an enrollment carrying the fleet URL",
+        a_auto,
+        "the daemon must write an enrollment row with the fleet URL the mint returned,          otherwise it has nothing to dial; registry={:?}",
+        a_registry.enrollments
+    );
+    log.record(format!("A's enrollments={:?}", a_registry.enrollments));
 
     // A's gateway is observed BEFORE B signs in, so B's identity afterwards is
     // the one that was not there before. Learning it by difference beats

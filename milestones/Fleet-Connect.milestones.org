@@ -2717,23 +2717,42 @@
          It now sits beside the test log.
 
       *** Where it stops, precisely
-      Host A self-enrolls and is issued a bootstrap capability, and then:
+      Everything up to the fleet channel works, and the walk now proves each
+      step separately rather than inferring from one distant failure:
+
+      - `ah login` spawns host A's per-user daemon (observed: `A daemon pid=…`).
+        No explicit spawn is needed or wanted; login returns only after
+        `ensure_daemon_running` has a live control connection.
+      - That daemon writes an enrollment row carrying the right address:
+        `fleet_url: Some("https://192.168.100.160:54626")`,
+        `identity_provider: Spiffe`. So the mint succeeded and the daemon knows
+        what to dial — the advertised LAN address reached it intact.
+      - The server minted a self-enrollment bootstrap capability
+        (`executor_self_enrolled executor_id=byo-…`) against an authenticated
+        bearer-JWT request.
+
+      And then, repeating until the deadline:
 
         WARN ah_cli::agent::access_point: Failed to establish fleet connection
              error=aborted by peer
 
-      repeating, with ZERO `redeem`/`svid` activity anywhere in the server's
-      tracing. So the chain is: self-enroll succeeds → bootstrap capability
-      minted → *redemption never happens* → the daemon has no SVID → the fleet
-      QUIC handshake is aborted by the peer → no `executor_gateways` row → the
-      walk's step 2 cannot pass, and steps 3-7 are unreached.
+      with ZERO `redeem`/`svid` lines anywhere in the server's tracing. So the
+      bootstrap capability is never redeemed into an SVID, the daemon brings no
+      client identity to an mTLS handshake, the peer aborts, no
+      `executor_gateways` row is ever written, and step 2 cannot pass. Steps 3-7
+      are unreached.
 
-      The fleet listener authenticates by SPIFFE URI SAN rather than hostname, so
-      this is an identity rejection and not an address mismatch — the advertised
-      LAN address is not the problem. The open question is why redemption is
-      never attempted when the same daemon path redeems in M2's loopback suite.
-      That is the next thing to pull on, and it is a product question rather than
-      a harness one.
+      What this is NOT: an address problem. The enrollment row carries the LAN
+      fleet URL correctly, and the listener authenticates by SPIFFE URI SAN
+      rather than hostname, so there is no name to mismatch. It is an identity
+      gap — the handshake has no SVID to present.
+
+      The open question for whoever picks this up: why is redemption never
+      attempted here when the same daemon code path redeems and claims a gateway
+      in M2's loopback suite? The difference between the two runs is the bind
+      (`0.0.0.0` + advertised LAN address, with `AH_API_KEY`/`AH_JWT_SECRET` set)
+      and nothing else in the daemon's configuration. That is a product question
+      in the M1/M2 enrollment path, not a harness one.
 
   *** What it took to get the guest that far
       Recorded because every one of these was a real obstacle and none of
