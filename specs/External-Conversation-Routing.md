@@ -1192,3 +1192,12 @@ variant uniformly.
   channel sender becomes an attributed `ChannelParticipant` when its message is
   delivered into an agent session (buffered ambient messages render as attributed
   lines; trust follows the RBAC mapping).
+
+## Planned Changes: Shared Processing Execution Profile
+
+☐ Messaging, email, and issue-handler bindings reference
+[Execution Profiles](Execution-Profiles.md) for launch settings and admission.
+Keep install/sender identity, attention, context, reply destination, ordering, and
+session reuse here. Profile selection never comes from incoming message text;
+shared webhook delivery uses one receipt and launcher. Persist active contract
+revisions across reuse and require explicit migration for changes.

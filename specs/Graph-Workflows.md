@@ -96,9 +96,9 @@ Proposed REST operations under `/api/v1/tasks/{taskId}/operations` support
 create, read/list, events, and explicit lifecycle actions. Creation carries the
 stable operation key; conflicting requests return `409`. Reuse task-scoped SDK
 authorization and ETags for mutations. Add a versioned workflow registry with
-validate/publish/read revisions and invoke operations; invocation pins a revision
-and input before dispatch. Return typed errors for schema, asset, placement,
-policy, and idempotency conflicts. Advertise these capabilities to both SDKs.
+validate/publish/read revisions and invoke operations; invocation pins a revision,
+input, and resolved [Execution Profile](Execution-Profiles.md) before dispatch.
+Return typed errors for schema, asset, placement, policy, and idempotency conflicts. Advertise these capabilities to both SDKs.
 
 A restarted program reconstructs control flow from durable state and reuses
 stable operation keys. Graph execution reconstructs its position from node
@@ -262,10 +262,14 @@ script construction, registration, scheduling, agent launch, or external action.
 Render the stored execution definition, not a graph guessed from JavaScript.
 Show triggers/bindings separately from the reusable workflow body. Support:
 
+- Automatic layout, zoom/minimap/search, keyboard navigation and equivalent list
+  view; collapse nested bodies and separate compact definitions from expanded instances.
 - Draft authoring by an agent, graph/code inspection, validation, revision diff,
   publication, trigger activation, and disable/pause.
 - Nodes with typed ports and concise labels; expandable scripts, nested workflows,
   repeat bodies, and effective capabilities/credential references (never secrets).
+- Node inspector for inputs/results, script assets, effective execution profile,
+  workspace selection, capabilities, configuration origins, and preparation evidence.
 - Run overlays showing node/iteration status, wait/block reasons, artifacts,
   session links, attempts, timestamps, and consumed budgets.
 - Selecting a historical run displays its exact pinned definition and assets.

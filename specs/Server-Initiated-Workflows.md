@@ -162,3 +162,11 @@ Per-event and scheduled runs keep their separate identities.
 - [Manager invocations](Manager-Agent-Invocations.md)
 - [Coordinator](Coordinator-Agent.md)
 - [Implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org)
+
+## Planned Changes: Shared Execution Profile
+
+☐ Controllers and persistent agents reference [Execution Profiles](Execution-Profiles.md)
+for sandbox, workspace/repo scope, capabilities, credentials, placement, and budgets.
+Retain feed/condition, fencing, context, checkpoints, and verified convergence here.
+Profile changes require explicit restart/migration; revocation governs further
+privileged operations. Coordinator use retains its messaging-only authority.

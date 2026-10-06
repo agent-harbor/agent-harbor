@@ -1397,3 +1397,11 @@ property; together they prove the layered safety architecture.
 - [Browser Automation](Browser-Automation/README.md) and
   [Computer Use](Computer-Use/Computer-Use.md) — the primitives a
   UI-automation adapter consumes inside the delegated-agent sandbox
+
+## Planned Changes: Shared Execution Profile
+
+☐ Normalize sandbox/workspace-template/tool/budget launch settings through
+[Execution Profiles](Execution-Profiles.md), retaining delegated-agent content,
+conversation lifecycle, draft approvals, and existing inline API compatibility.
+Workspace templates may use [Workspace Repositories](Workspace-Repositories.md)
+and selected full-workspace starting points within the same grants.

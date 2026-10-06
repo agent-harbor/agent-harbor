@@ -1188,3 +1188,12 @@ Validation expectations for VM/devcontainer review sessions:
 - [Local-Mode.md](Local-Mode.md): Local mode operation
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md): Long-horizon session management
 - [Configuration.md](Configuration.md): Configuration file format
+
+## Planned Changes: Full Workspace Baselines and Session Subsets
+
+☐ Prepare starting points keyed by workspace source, repository commit map,
+materializer/build inputs, platform, and access partition. Derive private session
+views by moving excluded repositories out of the workspace and agent access;
+preserve shared baselines, warm artifacts, dependency closure, and linked Git metadata.
+Journal moves/recovery and use safe provider fallbacks across filesystems. See
+[Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-views).

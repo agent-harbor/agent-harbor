@@ -19,6 +19,9 @@
   scheduler. Enabled-Practices EP5 owns the level-triggered reconciler; EP6/EP7 own
   promotion and Coordinator lifecycles. This campaign adds graph/operation adapters
   and external event intake, not second implementations of those controllers.
+  Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract;
+  coordinate GW1/GW2 admission with that contract and use WA7's execution panel.
+  Platform Webhooks and Automation owns commercial connections and managed ingress.
 
 * Milestones
 
@@ -189,6 +192,7 @@
 
 *** Deliverables
     - [ ] Render stored definitions and triggers separately from the session-parentage DAG.
+    - [ ] Add automatic layout, zoom/minimap/search, collapsible bodies, node inspector, keyboard/list access, and compact versus expanded execution views.
     - [ ] Show typed ports, opaque code and nested workflows, loop instances, statuses, budgets, waits, artifacts, and exact historical revisions.
     - [ ] Expose agent-authored drafts, validation, publication, activation, and run links with redacted credentials.
 

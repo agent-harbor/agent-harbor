@@ -23,8 +23,11 @@ and the existing task/session runtime.
 ### Definition and configuration
 
 A binding declares its stable ID, source/version, scope, execution mode, pinned
-workflow revision, input schema/mapping, filter or condition, principal, credential
-references, concurrency/budget policy, retention, and enabled state. Resolve
+workflow revision, input schema/mapping, filter or condition, execution-profile
+revision, delivery/concurrency policy, retention, and enabled state.
+[Execution Profiles](Execution-Profiles.md) owns sandbox, workspace/repositories,
+capabilities, execution credentials, principal authorization, placement, and budgets.
+Source authentication/connection references remain adapter-specific. Resolve
 configuration through existing scopes, pins, and origin reporting. Separate
 configuration, generated runtime state, and immutable workflow artifacts.
 
@@ -37,6 +40,7 @@ source = "http-webhook"
 mode = "per-event"
 workflow = "investigate-alert"
 revision = "published-revision-id"
+execution-profile = "alert-investigation"
 credential = "alerts-webhook"
 input-mapping = { alert = "$.payload" }
 concurrency = "queue"
@@ -129,8 +133,8 @@ or while its executor is down remain discoverable within configured retention.
 
 ### Authority, revisions, and replay
 
-- Activation uses an existing execution principal, permissions, credentials, and
-  budget envelope. A public endpoint or repository file cannot grant more authority.
+- Activation resolves the shared execution profile against an existing principal,
+  permissions, credentials, and budget envelope. A public endpoint or repository file cannot grant more authority.
 - Resolve source credentials through the credential system; redact them in URLs,
   graphs, logs, and history. Validate sender authentication according to adapter
   capabilities and rotate/revoke through ordinary credential management.

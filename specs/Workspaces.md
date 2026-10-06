@@ -271,3 +271,12 @@ When `auto_register` is `false`, workspaces are tracked locally but not sent to 
 - [Semantic-Index](Semantic-Index.md) — per-repo search index; workspace searches fan out to all repos
 - [Repository-Layout](Repository-Layout.md) — crate architecture
 - [Configuration](Configuration.md) — config scoping
+
+## Planned Changes: Workspace Repositories and Project Materialization
+
+☐ Support explicitly enrolled root/dedicated workspace repositories and DB-only
+workspace configuration. Keep identity stable across project selections and migrate
+existing remote-set-derived IDs. Add a standard project-materializer CLI protocol
+with Reprobuild and plain Git adapters; cloning/preparation become explicit operations.
+See [Workspace Repositories](Workspace-Repositories.md) for source selection,
+configuration precedence, protocol, and session views.

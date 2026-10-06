@@ -914,3 +914,11 @@ practice/scope identity; preserve manually created schedules. See
 
 Level-triggered conditions use
 [Server-Initiated Workflows](Server-Initiated-Workflows.md), not schedule occurrences.
+
+## Planned Changes: Shared Execution Profile
+
+☐ Reference [Execution Profiles](Execution-Profiles.md) for task-launch settings
+and admission. Keep recurrence, timezone, misfire, occurrence identity, and
+scheduler concurrency semantics here. Existing inline launch fields normalize
+compatibly; profile updates do not reset run history or budgets. WebUI uses the
+same execution editor as webhook, persistent-agent, and conversation bindings.

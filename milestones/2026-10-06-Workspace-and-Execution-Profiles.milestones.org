@@ -1,0 +1,160 @@
+#+TITLE: Workspace Repositories and Shared Execution Profiles Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review the proposed contracts, then implement WA1.
+  :last_updated: 2026-10-06
+  :current_milestone: WA1
+  :executive_summary: Explicit workspace sources, project materializers, full starting points, and shared execution contracts.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Explicit workspace sources, project materializers, full starting points, and shared execution contracts.
+  :related_specs: [[file:../specs/Workspace-Repositories.md][Workspace Repositories]], [[file:../specs/Execution-Profiles.md][Execution Profiles]], [[file:../specs/Session-Starting-Points.md][Starting Points]]
+  :END:
+
+  WA1-WA3 deliver workspace preparation; WA4 starts the independent profile-contract
+  track. WA5 joins both. Coordinate with Graph-Workflows GW1/GW2/GW8 and
+  Enabled-Practices EP5-EP7: reuse their operation, trigger, and controller engines.
+  The platform Webhooks and Automation campaign owns connected accounts and managed
+  ingress. WA7 owns the shared execution panel, not a second graph renderer.
+  All milestones and tests below are planned; no implementation coverage is claimed.
+
+* Milestones
+
+** WA1: Workspace identity and configuration source
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add explicit root/dedicated/DB workspace sources and workspace-file scope with pins/origins.
+    - [ ] Keep identity stable across project selections; migrate existing registrations and legacy local config explicitly.
+    - [ ] Separate root repository config, authored workspace config, local Reprobuild state, grants, and runtime data.
+
+*** Verification
+    - test_name: e2e_wa_workspace_source_scope_and_identity
+      description: Real Git/local database and server registration verify root/dedicated/DB sources, any-CWD resolution, migration conflicts, precedence, and unchanged task history after repo selection.
+      status: pending
+
+** WA2: Materializer protocol and adapters
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Publish versioned describe/plan/materialize requests and capability/config schemas with safe argv invocation.
+    - [ ] Implement Reprobuild and plain Git adapters in isolated destinations; resolve closure and commits before admission.
+    - [ ] Journal partial materialization and enforce path, grant, cancellation, and retry contracts.
+
+*** Verification
+    - test_name: e2e_wa_materializer_protocol_repro_and_git
+      description: Real CLI processes and local Git remotes verify adapter parity, project dependency closure, pinned layouts, unsupported versions, path refusal, pure plans, and unchanged developer project state.
+      status: pending
+
+** WA3: Full workspace baselines and selected session views
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Extend starting-point identity to workspace source/commit map/materializer/build/access partition.
+    - [ ] Derive private views by same-filesystem moves of excluded repos into inaccessible storage; provide safe provider fallbacks.
+    - [ ] Recover journals, preserve warm artifacts and linked Git metadata, and enforce selection through sandbox access.
+
+*** Verification
+    - test_name: e2e_wa_full_workspace_subset_restart_and_isolation
+      description: Real filesystem/sandbox processes derive two subsets from one immutable baseline; inject crashes and cross-filesystem fallback, probe parked repos/alternates, and verify developer checkout safety.
+      status: pending
+
+** WA4: Shared execution-profile schema and revisions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Factor task-launch settings into a versioned schema with config origins, references, override rules, and immutable resolved contracts.
+    - [ ] Define repository/tool/network/credential requests, placement, sandbox, model, budgets, and delivery consistently.
+    - [ ] Publish pure preview and compatibility normalization for existing inline fields.
+
+*** Verification
+    - test_name: e2e_wa_execution_profile_resolution_contract
+      description: Real config/SDK/REST boundaries verify profile references, inline normalization, conflict diagnostics, schema versions, pins, and previews with no provider or preparation effects.
+      status: pending
+
+** WA5: Unified admission and caller adapters
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA1, WA4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Authorize the resolved contract using current grants, connection scopes, policy, closure, credential release, placement, and spending rights.
+    - [ ] Adapt manual/workflow, schedules, delegated agents, persistent controllers, and message/email/issue dispatch to one admission path.
+    - [ ] Pin active contracts and preserve message ordering, controller checkpoints, occurrence identities, and child budget accounting.
+
+*** Verification
+    - test_name: e2e_wa_all_callers_admission_revocation_and_recovery
+      description: Real server/executor and local message/event sources compare equivalent launches from all callers; revoke grants during waits, reject widened child scope, and verify preserved cursors, ordering, and budgets.
+      status: pending
+
+** WA6: Workspace source publication and Git editing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA1, WA4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Add reviewed Git draft/commit or PR editing and explicit source revision activation beside DB-backed editing.
+    - [ ] Report DB overrides, profile/workflow source digests, policy origins, and concurrent revision conflicts.
+    - [ ] Keep grants/secrets/runtime state outside Git and reject fetched content as implicit activation.
+
+*** Verification
+    - test_name: e2e_wa_git_db_workspace_drafts_and_activation
+      description: Real repositories and configuration API verify source selection, draft/activation separation, pinned revisions, DB conflicts, concurrent edits, and no implicit automation from a checkout.
+      status: pending
+
+** WA7: Shared execution panel and lifecycle updates
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3, WA5, WA6
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Embed one execution panel and pure preview in all source editors; expose selected repos, closure reasons, sandbox, capabilities, connections, and budgets.
+    - [ ] Apply explicit restart/migration semantics for persistent/conversation reuse; show all profile consumers before revision activation.
+    - [ ] Integrate workspace/source preparation evidence into the canonical graph inspector supplied by GW10.
+
+*** Verification
+    - test_name: e2e_wa_shared_execution_panel_and_profile_consumers
+      description: Playwright with the real server verifies identical fields/diagnostics across caller editors, profile consumer impact, permission refusals, and safe active-session updates.
+      status: pending
+
+** WA8: Cross-repo acceptance and compatibility
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA7
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Exercise hosted and local workspace sources, Reprobuild/Git preparation, and webhook/schedule/message/persistent launches end to end.
+    - [ ] Integrate platform connection grants and GW graph contracts without a second launcher or graph schema.
+    - [ ] Record source/test evidence and implemented capability matrix while retaining unsupported adapter diagnostics.
+
+*** Verification
+    - test_name: e2e_wa_workspace_profile_cross_repo_acceptance
+      description: Real platform/product/executor boundaries verify full-to-subset preparation, legacy inline APIs, all caller admission, tenant isolation, and restart recovery with exact source/profile revisions.
+      status: pending

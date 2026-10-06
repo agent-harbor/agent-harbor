@@ -2193,3 +2193,13 @@ budgets, retention, and enabled state. Reuse precedence, pins, and origins;
 persisted selections reconcile enrolled server scopes. Practices may own bindings.
 CLI previews do not register automation. See
 [Trigger Bindings](Trigger-Bindings.md#definition-and-configuration).
+
+## Planned Changes: Workspace Sources and Shared Execution Profiles
+
+☐ Add explicitly selected workspace-repository configuration in
+`.agents/workspace.toml`, above DB workspace scope and below repo scope. Keep
+repository config distinct, preserve pins/security policy, and migrate legacy
+local workspace overrides explicitly. Add versioned `[execution-profiles]` using
+this resolver for every task-launch source. See
+[Workspace Repositories](Workspace-Repositories.md) and
+[Execution Profiles](Execution-Profiles.md).

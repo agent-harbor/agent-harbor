@@ -1869,3 +1869,12 @@ validate/publish, edit supported nodes with ETags, and manage trigger bindings
 through the same configuration APIs as CLI. See
 [Graph Workflows](Graph-Workflows.md#webui) and
 [Trigger Bindings](Trigger-Bindings.md#cli-rest-and-webui).
+
+## Planned Changes: Workspace Sources and Shared Automation Setup
+
+☐ Embed one [Execution Profiles](Execution-Profiles.md) editor across webhook,
+schedule, persistent-agent, messaging/email/issue, and manual-workflow forms.
+Expose workspace configuration origins, project/repo closure, sandbox, connections,
+capabilities, and limits; distinguish pure previews from live tests/activation.
+Git-backed workspace edits produce reviewed drafts; hosted DB-only setup remains
+available. See [Workspace Repositories](Workspace-Repositories.md).
