@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: **The campaign is complete bar one deliverable: M1-M9 have landed and M10 is partially_completed.** What it set out to do is done -- Agent Harbor is drivable by an agent caller, a fan-out is visible and truthful, a launch is returnable, a confirmed defect reaches the agent that launched the session which found it, a run tells the truth about its own outcome, a session can start empty in a branch and be driven incrementally, executors are discoverable and usable as targets, and a launched agent is now *told* what being a session makes possible instead of having to guess. Three things are handed on rather than finished, and each has a home outside this file. (1) **The fork capability's delivery does not work on any launch path measured here, and is M10's one un-ticked deliverable** -- the mechanism is pinned end to end and the wiring is not merely unpinned but dead: `AH_SESSION_FORK_SOCKET` was absent from the agent's environment on all three hand runs the verification pass made (two `--no-sandbox`, one default `--sandbox`), the endpoint was scoped to a different session than the agent's on every one, and deleting either delivery site -- the launcher's export, or the sandbox arm's re-add plus its bind mount -- kills no cell. The cause is that no process in a launch chain is reliably both the agent's parent and still holding the substrate's coordinates; the identified correct host is the recorder, which needs `session_fork` moved below `ah-tui`, and the alternative is a `ForkSession` message on the task-manager socket, which is the one control channel measured present inside every sandboxed launch. Filed as `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`. (2) **`public-repo/api/openapi.json` is behind the contract** and two openapi-golden cells keep failing until somebody regenerates it, which is a release act and not a milestone's call -- M9's residual, unchanged. (3) **The producer/consumer asymmetry** in `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md` now has four producers behind it and still one rule in one place, deliberately. Everything else this campaign measured and could not fix is in `** Known testing limitations`, which is the document a successor should read before planning anything adjacent: it is longer than the milestones and it is where the campaign's actual findings are.
+  :next_steps: **The campaign is complete: M1-M10 have all landed.** What it set out to do is done -- Agent Harbor is drivable by an agent caller, a fan-out is visible and truthful, a launch is returnable, a confirmed defect reaches the agent that launched the session which found it, a run tells the truth about its own outcome, a session can start empty in a branch and be driven incrementally, executors are discoverable and usable as targets, a launched agent is now *told* what being a session makes possible instead of having to guess, and the fork that text names is reachable from inside a launch on both sandbox postures, pinned by two cells that take the socket's name out of the agent's own recorded environment rather than supplying it. Three things are handed on rather than finished, and each has a home outside this file. (1) **A session the daemon launches -- which is every forked child -- still gets no fork capability**, so an agent can fork once but its fork cannot fork again. It is refused honestly rather than forking the wrong session, and the identified host is the recorder, which needs `session_fork` moved below `ah-tui`; the alternative is a `ForkSession` message on the task-manager socket. Narrowed in `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`. The issue's original claim -- that the capability reaches the agent on no path and that both delivery sites are dead -- was a fixture artefact and is corrected there and in `** Known testing limitations`: a fork works, so one launch runs the stand-in agent twice, and the child's recorded environment was overwriting its parent's. (2) **`public-repo/api/openapi.json` is behind the contract** and two openapi-golden cells keep failing until somebody regenerates it, which is a release act and not a milestone's call -- M9's residual, unchanged. (3) **The producer/consumer asymmetry** in `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md` now has four producers behind it and still one rule in one place, deliberately. Everything else this campaign measured and could not fix is in `** Known testing limitations`, which is the document a successor should read before planning anything adjacent: it is longer than the milestones and it is where the campaign's actual findings are.
   :last_updated: 2026-10-06
   :current_milestone: M10
-  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6), and a run now tells the truth about its own outcome: six phases rather than three booleans, a phase that has not resolved is not a success, and the exit status, the published `session.finished` and the stored report are three views of one run that agree -- with the retries a run spent, and the resources it did not give back, in the one interface a reader is told to use (M7, complete). And M8 is complete, which is the milestone an agent caller needs before it can use Agent Harbor at all: `ah claude --branch <id> --role implementation --non-interactive` with no prompt is a live session with an id that has run no turn, `ah session new` resolves its agent from a `default-agents` entry a caller can actually write, in any shape the specification documents, from the user, repository or `--config` layer, and refuses rather than defaulting when nothing configures one, `ah session prompt <id> "…"` drives it with no special case for how it began, and the person-versus-agent split is M4's `auto` parameter rather than a second mechanism -- with the role prompt registry read for the first time since it was specified, and delivered into a real agent's upstream system prompt. And M10 closes the loop the other nine opened: a launched agent is **told** what being a session makes possible, from one shared fragment per tier rather than twelve hand-maintained copies, with an include mechanism in the one place role prompts are read -- and the claim was checked rather than asserted, which is the point. It did not hold: an agent's own shell could not fork its session, for three measured reasons and not the authority the plan suspected, and `ah session branch` 404'd even for the human the route was built for because it required a durable row a locally launched session does not have. The route is fixed, the agent gets a bounded fork capability rather than the coordinates (a socket is a capability where a URL is the whole local control plane), and the prompt text now names the command that works and says what its absence means. **M10's fourth deliverable is un-ticked rather than closed**, and that is the verification pass overruling the implementing pass on a judgement it explicitly offered for overrule: the discovery was decisive and the server defect is fixed and pinned, but the deliverable's verb is "reachable from inside a session", and re-measured three times the capability reaches the agent on no launch path at all. What would earn it is two assertions in a fixture that already exists -- that the launched agent's own recorded environment carries the socket name, and that the name is scoped to the session the agent is running as.
+  :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6), and a run now tells the truth about its own outcome: six phases rather than three booleans, a phase that has not resolved is not a success, and the exit status, the published `session.finished` and the stored report are three views of one run that agree -- with the retries a run spent, and the resources it did not give back, in the one interface a reader is told to use (M7, complete). And M8 is complete, which is the milestone an agent caller needs before it can use Agent Harbor at all: `ah claude --branch <id> --role implementation --non-interactive` with no prompt is a live session with an id that has run no turn, `ah session new` resolves its agent from a `default-agents` entry a caller can actually write, in any shape the specification documents, from the user, repository or `--config` layer, and refuses rather than defaulting when nothing configures one, `ah session prompt <id> "…"` drives it with no special case for how it began, and the person-versus-agent split is M4's `auto` parameter rather than a second mechanism -- with the role prompt registry read for the first time since it was specified, and delivered into a real agent's upstream system prompt. And M10 closes the loop the other nine opened: a launched agent is **told** what being a session makes possible, from one shared fragment per tier rather than twelve hand-maintained copies, with an include mechanism in the one place role prompts are read -- and the claim was checked rather than asserted, which is the point. It did not hold: an agent's own shell could not fork its session, for three measured reasons and not the authority the plan suspected, and `ah session branch` 404'd even for the human the route was built for because it required a durable row a locally launched session does not have. The route is fixed, the agent gets a bounded fork capability rather than the coordinates (a socket is a capability where a URL is the whole local control plane), and the prompt text now names the command that works and says what its absence means. **M10's fourth deliverable is now closed on its own verb.** It was un-ticked once, by a verification pass that re-measured three launches and found `AH_SESSION_FORK_SOCKET` absent and the endpoint scoped to some other session every time; what those runs were measuring was the forked child's agent, because a fork works and one launch therefore runs the stand-in agent twice, and the child -- launched by the daemon, correctly without an endpoint -- was overwriting its parent's recorded environment. With the fixture's own agent claiming its record atomically, the delivery is what it was built to be: an unsandboxed launch and a default sandboxed one both hand the launch's own agent a socket scoped to the session that agent is running as, and that agent forks itself through it. Both are pinned from the agent's own recorded environment, and each delivery site -- the launcher's export, the sandbox arm's allowlist re-add -- kills its own cell when deleted. What is left is narrower and is filed: a session the daemon launches gets no capability, so a fork cannot fork again.
   :END:
 
 * Introduction
@@ -192,49 +192,55 @@
     cannot reach the session from in there, and says what to do when no endpoint
     was bound. That last clause is what keeps the text true in the
     configurations where the capability is absent.
-  - *M10's fork capability works and its **delivery** is path-dependent; this is
-    the campaign's one open residual.* Filed as
-    =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md=
-    with the full measurement table. The short form: no single process in a
-    launch chain is reliably both the agent's parent and still holding the
-    substrate's coordinates. =agent_launchers::run_with_recording= holds the
-    session id and the coordinates and awaits the recorded child, but is not
-    always the agent's host — measured, as one launch binding an endpoint for
-    session =53feed7c…= while the agent ran as =7d606c11…=. The foreground
-    launch path =exec=s, so an endpoint bound there answers =Connection refused=
-    with its socket file still on disk — measured, and the reason the bind is
-    not there. The Linux local-sandbox arm does spawn and wait and is the
-    agent's parent, which is why M6's notification endpoint lives there, but
-    under =scripts/run-test-suite.sh='s environment a =--sandbox= launch does
-    not reach that arm, so it can be neither relied on nor exercised by a cell.
-    M10 binds in **both** the launcher and that arm (the arm forwards an
-    inherited endpoint and binds its own only when there is none), and the
-    residual risk — an inherited endpoint forking the enclosing session — is
-    closed by a *guard* rather than by a fix:
-    =SessionForkRequest::session_id= lets the caller repeat the session it
-    believes it is and a mismatch is **refused naming both**, pinned by its own
-    cell and again against a live endpoint. The identified correct host is the
-    **recorder**, which is the agent's parent on every path and already owns the
-    session id; it is not done here because =session_fork= lives in =ah-cli=
-    and =ah-tui= cannot depend on it. *A default-sandboxed launch forking itself
-    from the agent's own shell was measured working by hand, twice, on cold
-    homes — and that measurement has no cell*, which was offered as the honest
-    statement of what this milestone ships: the mechanism pinned end to end, the
-    wiring not.
-    *The verification pass could not reproduce that measurement, and un-ticked
-    the deliverable on the strength of three runs that contradict it.* Replaying
-    =session_forks_itself.rs='s fixture by hand — twice at =--no-sandbox=, once
-    at the default =--sandbox=, each on a cold =AH_HOME= with the binary rebuilt
-    first — gave =AH_SESSION_FORK_SOCKET= **absent** from the agent's
-    environment all three times, an endpoint scoped to a different session all
-    three times, and a 404 from the fallback route all three times. The
-    =--sandbox= run did not reach the Linux local-sandbox arm at all (nothing in
-    its launch log names the arm or its bind mounts), which points at that arm
-    being unreachable in the Nix dev shell rather than at the arm being wrong —
-    but it is also why no cell can exercise it. Both delivery sites were then
-    mutated away, separately, and killed nothing. So the wiring is not merely
-    unpinned: as far as any measurement in this repository goes, it does not
-    work, and the two lines of code that would deliver it are dead.
+  - *M10's fork capability reaches the agent on every launcher-started path,
+    and not on a daemon-started one; that last case is the campaign's one open
+    residual.* Narrowed in
+    =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md=.
+    Two postures are pinned and nothing in either cell supplies the coordinate:
+    =--no-sandbox= travels by =agent_launchers::run_with_recording='s export,
+    and the default =--sandbox= by =agent::start='s Linux local-sandbox arm,
+    which drops the name with the rest of the parent environment and has to
+    re-add it after the allowlist. Deleting either site kills its own cell and
+    not the other's, which is why there are two. The same arm also bind-mounts
+    the socket's directory; that line is **unpinned**, for exactly the reason
+    M6's twin site above it is — the dynamic posture keeps the host view
+    writable — and a pass that recorded it as "killed in combination" was
+    corrected on re-measurement (M10's mutation row 11).
+    *The earlier reading of this entry — "delivery is path-dependent", "the
+    endpoint was scoped to a different session than the agent's", "the two
+    lines of code that would deliver it are dead" — was measuring the wrong
+    agent, and the correction is worth more than the conclusion it replaced.* A
+    fork works, so one launch runs the stand-in agent **twice**: once as itself,
+    and once as the child session the fork creates. That child is launched by
+    the daemon, correctly gets no endpoint, and while every invocation wrote the
+    same fixture files it overwrote its parent's record. Everything the
+    verification pass saw follows from that one fact: the socket absent, the
+    session id different from the endpoint's, and a 404 from the fallback route.
+    Neutralising the fixture's atomic claim reproduces all three on demand.
+    Two further claims in the old entry do not survive measurement either.
+    =agent_launchers::run_with_recording= **is** the agent's host on an
+    unsandboxed launch — measured by walking =/proc= from inside the stand-in
+    agent, whose parent chain is the launcher directly — and the
+    =53feed7c…=/=7d606c11…= mismatch recorded here was the same parent/child
+    confusion. And a =--sandbox= launch under =scripts/run-test-suite.sh=
+    **does** reach the Linux local-sandbox arm: the agent's PID namespace
+    differs from the test process's, which is that arm's signature, and the
+    sandboxed cell asserts it before it asserts anything else.
+    *What is actually left.* A session the **daemon** launches gets no fork
+    capability: =ah agent record= spawns and waits and is the agent's parent on
+    that path, but the launcher that holds the coordinates is not in the chain,
+    and the foreground =ah agent start= path =exec=s so an endpoint bound there
+    answers =Connection refused= with its socket still on disk (measured, and
+    the reason the bind is not there). So a forked child cannot itself fork. It
+    is refused honestly — "no session fork endpoint was bound for this launch" —
+    rather than forking the wrong session, and =SessionForkRequest::session_id=
+    still makes an inherited endpoint a refusal naming both. The identified host
+    is the **recorder**, which is the agent's parent on every path and already
+    owns the session id; it is not done here because =session_fork= lives in
+    =ah-cli= and =ah-tui= cannot depend on it, so it means moving the module
+    down a crate. The alternative is a =ForkSession= message on the task-manager
+    socket, which is the one control channel present inside every sandboxed
+    launch and which the daemon already owns.
   - *=ah agent command message= needs an upstream server, so the peer-messaging
     capability the role prompts advertise is unreachable from a purely local
     session.* Measured from inside a launch: "session X has no upstream server
@@ -1028,13 +1034,17 @@
     parameter instead. The first three are access-control facts; the general
     lesson is the campaign's own, met again: *a field a test reads back from
     the caller's own input is not evidence about what left the process.*
-  - *M10's mutation table, with its three outcomes kept apart.* Nine rows over
-    the production call sites this milestone adds, every one applied against a
+  - *M10's mutation table, with its three outcomes kept apart.* Twelve rows over
+    the production call sites this milestone adds, extended to twelve by
+    the pass that closed the fourth deliverable, every one applied against a
     rebuilt =ah= binary with the mtime bumped on revert (M8's lesson, applied
-    from the start rather than after seven re-measurements). **Eight killed, one
-    not measured, none semantically equivalent.**
+    from the start rather than after seven re-measurements). **Eleven killed,
+    and one — the sandbox arm's bind mount — equivalent in every combination
+    this environment can reach, which the pass before this one recorded as a
+    kill and this one could not reproduce. Row 11 is the correction.**
     1. =create_session_branch_from_request= requires the team scope again →
-       **killed** (=test_a_session_forks_itself_through_its_bound_endpoint=).
+       **killed**
+       (=test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_through_it=).
     2. …requires the durable =sessions= row again → **killed**, same cell.
     3. …**both** at once → **killed**. Run deliberately, because M9's pass
        found two guards that masked each other and looked pinned while neither
@@ -1065,10 +1075,61 @@
        and the direct route cannot reach the daemon from a shell with no
        coordinates. A cell that only asserted "a fork happened" would not have
        told these two apart.
-    9. **Not measured** — the launcher's and the sandbox arm's export of
-       =AH_SESSION_FORK_SOCKET=. No cell reaches it (see the delivery entry
-       above), so nothing was applied: *"not measured" is weaker than
-       "unpinned", and these are not unpinned — nothing was tried.*
+    9. The launcher's export of =AH_SESSION_FORK_SOCKET=
+       (=agent_launchers::run_with_recording=) → **killed** by
+       =test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_through_it=,
+       on the premise rather than the conclusion. The sandboxed cell *survives*
+       this one, because with nothing to forward =agent::start='s arm binds an
+       endpoint of its own — the two sites cover for each other and that is why
+       there are two cells rather than one.
+    10. The sandbox arm's allowlist re-add of =AH_SESSION_FORK_SOCKET=
+       (=agent::start=) → **killed** by
+       =test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary=.
+       The unsandboxed cell survives it, symmetrically.
+    11. The sandbox arm's bind mount of the fork socket's directory →
+       **semantically equivalent in this environment, and the site is pinned by
+       nothing.** All three states were measured, and the result corrects what
+       the previous pass recorded. Removing the fork mount alone: *3 passed*.
+       Removing **both** it and the task-manager socket's mount: *3 passed*,
+       re-run six times because the claim being checked was that this
+       combination kills. Removing only the task-manager mount: *3 passed*. The
+       earlier table said "killed in combination"; that does not reproduce, and
+       the reason it cannot is structural rather than a flake. =ah agent start='s
+       local-sandbox arm always builds its sandbox through
+       =crate::sandbox::create_sandbox_from_args_with_cgroup_root=, which
+       hardcodes =static_mode: false= — there is no =static_mode= anywhere in
+       =agent/start.rs= — and a =mount_rw= entry is a **self-bind** of a path to
+       itself (=crates/ah-cli/src/sandbox.rs=). In the dynamic posture nothing
+       is sealed (=sandbox_fs::policy::plan_write_policy= returns early with no
+       writable set), so self-binding an already-visible directory is a no-op.
+       =mount_rw= is what *re-opens* paths in **static** mode, which this call
+       site cannot select.
+       **This file had already measured exactly this, for the twin site, and
+       the M10 row contradicted it.** M6's own mutation table ends with
+       "=the sandbox arm stops bind-mounting the socket's directory= →
+       *nothing* — see the deliverable", and M6's deliverable gives the same
+       reason in the same words: § 5.4.1's dynamic posture keeps the host view
+       writable, =/run/user/1000= is mounted whole in the =mountinfo= dump taken
+       from inside the sandbox, and the line matters for the **static** posture,
+       which =create_sandbox_from_args_with_cgroup_root= hard-codes away. M10's
+       fork endpoint is the same shape of endpoint behind the same arm, so it is
+       the same unpinned site, and it is now recorded the same way. (A second
+       layout would also make it load bearing: the private =/tmp=.
+       =mount_private_tmp_carrying_mounts= clones bind targets under =/tmp=
+       across the tmpfs it mounts there, so a socket directory under the host
+       =/tmp= — the production fallback when =XDG_RUNTIME_DIR= is unset,
+       =ah_core::task_manager_wire::configured_socket_dir= — needs the mount to
+       survive it. No cell here can reach that layout either, because the fixture
+       must repoint =AH_SOCKET_DIR= into its own temporary directory to fix its
+       own flake; see the Verification note.) The line is kept, its job is named
+       at the site, and it is unpinned — not killed.
+    12. The fixture's own premise, mutated because a cell that passed by
+       recording the wrong agent is the defect this milestone spent a pass on:
+       neutralising the stand-in agent's atomic =mkdir= claim → **both delivery
+       cells fail**, on "the launch must hand its own agent the name of the fork
+       endpoint it bound", reproducing the verification pass's three-run
+       measurement exactly. That is the evidence that the absent socket was this
+       fixture and not the product.
     *One invented mutation attacked a premise rather than a line, and it is the
     reason the server-side defect is fixed at all.* The question was "is the
     authority I was told about the authority this code path uses?" — the
@@ -1091,6 +1152,45 @@
     rebuild the =ah= binary explicitly before any suite that drives the
     prebuilt one, because =resolve_or_build_binary= will happily reuse a stale
     build.
+  - *=acp-client-runs-scenario= hangs as a whole suite, so every entry in it is
+    run per-binary.* M10's verification note pointed here for this and this
+    section did not say it; recorded now that the campaign is closing. The
+    package's binaries have to be named individually
+    (=cargo nextest run -p acp-client-runs-scenario --test <binary>=); the
+    unfiltered package run does not terminate, which predates this campaign and
+    is in the standing list of known failures rather than being anything M10
+    introduced. The consequence for a reader is procedural rather than a gap in
+    coverage: =role_prompt_delivery= and =local_task_harness_tests= are the two
+    binaries this file's entries live in, and both pass when named.
+  - *The failures this campaign hands on are recorded in prose and deliberately
+    carry no =status: failing= entry.* All 151 catalog entries in this file read
+    =status: passing=, and the schema would admit =failing=
+    (=specs/Milestones-Files.md= § the =status:= field). Four known-failing
+    cells are named in this document's prose instead —
+    =platform_submodule_api_surface_stays_in_sync= (the =flake.lock=/gitlink
+    drift, which predates the campaign), the two openapi-golden cells
+    =test_generated_openapi_output_validates_current_contract_types= and
+    =verify_extras_request_carries_structured_with= (M9's residual, needing a
+    release act), and =acp-client-runs-scenario='s unfiltered package run above.
+    None of them is a cell that earns a tick in this file, and an entry in a
+    =*** Verification= list asserts the opposite — that the cell is what pins
+    the deliverable above it. Adding =status: failing= rows for cells this
+    campaign neither wrote nor owns would make a completed milestone read as
+    having failing deliverables. The decision is recorded here rather than
+    re-litigated: the prose is the record, =:next_steps:= carries the hand-off,
+    and a successor that adopts one of these as its own deliverable is the one
+    that should give it a structured entry.
+    *Two pointer problems in this file were real and are fixed; one remaining
+    error is the linter's.* =just lint-milestone-files= rejected M10's two
+    TypeScript pointers, which were spelled =describe > it= — a composite that
+    resolves against nothing, because =verify_test_exists= matches a
+    =describe()=, =it()= or =test()= title **verbatim**. Both now name their
+    =describe= title and the file is clean except for M2's
+    =test_a_prompt_prefix_is_sent_under_the_name_the_server_documents=, which
+    **does** exist (=python-libs/agent-harbor-sdk/tests/test_sdk.py:305=) as a
+    method inside a =unittest= class; the linter's Python form does not find an
+    indented =def=. Left as a linter gap rather than papered over by moving a
+    passing test out of its class.
 * Milestones
 
 ** M1: One parentage path, taken by every spawn
@@ -3575,7 +3675,7 @@
 
 ** M10: A launched agent knows the capabilities it has as a session
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :complexity: medium
    :END:
 
@@ -3611,40 +3711,52 @@
       precedent for shared prompt text
     - [X] The lite variants stay lite. They exist to be small, so the fragment has a
       short form; a capability list that doubles a 21-line prompt defeats its purpose
-    - [ ] Verify the capability is actually reachable from inside a session. The CLI
+    - [X] Verify the capability is actually reachable from inside a session. The CLI
       comment at =crates/ah-cli/src/session_cmd.rs:950= says =ah session branch= is
       "the HUMAN timeline fork: it holds REST authority, not a task-scoped SDK
       token" — so whether an agent's own shell may invoke it is unestablished. If it
       may not, the prompt text is a lie and the fix is an agent-reachable path, not
       better wording
-      *Un-ticked by M10's verification pass, overruling the judgement the
-      implementing pass explicitly offered for overrule.* The discovery half of
-      this deliverable is done and done well: the answer was measured, it was
-      "an agent may not", the diagnosis found three environmental causes and one
-      product defect, and the product defect is fixed and pinned. What is not
-      done is the deliverable's own verb. "Reachable from inside a session" is a
-      property of a *launch*, and on this host the capability reaches the agent
-      on **no** launch path. Re-measured three times by the verification pass
-      (two =--no-sandbox=, one default =--sandbox=, cold =AH_HOME=, =ah= rebuilt
-      first): =AH_SESSION_FORK_SOCKET= was **absent** from the agent's
-      environment every time, the endpoint was scoped to a *different* session
-      from the agent's every time, and the agent's =ah agent command fork= fell
-      through to the direct route and answered 404 every time. The table is in
-      the filed issue. Nor is the delivery merely unpinned: deleting
-      =agent_launchers::run_with_recording='s export, and deleting the sandbox
-      arm's re-add *together with* its bind mount, each leave every =ah-cli=
-      cell green — so nothing measures either site, and the one positive cell
-      supplies the coordinate itself and says so.
-      *What would earn the tick:* one cell that drives a launch the way
-      production launches and asserts, from the agent's own recorded
-      environment, that =AH_SESSION_FORK_SOCKET= is present **and** names the
-      session the agent is running as — and then forks through it. The fixture
-      for that already exists: =session_forks_itself.rs='s stand-in agent
-      already records its environment to a file, and the first cell already
-      reads =AH_SESSION_ID= out of it; the two assertions are three lines, and
-      they fail today. Nothing short of that distinguishes "the capability
-      exists" from "the capability is reachable", which is the whole distinction
-      this deliverable was written to force
+      *Closed by measurement, after the verification pass un-ticked it and the
+      pass after that found the un-ticking was measuring the wrong agent.* The
+      verification pass's three hand runs recorded =AH_SESSION_FORK_SOCKET=
+      absent and an endpoint scoped to a different session than the agent's. Both
+      observations were real and neither was a product defect: **a fork works,
+      so one launch runs the stand-in agent twice.** The child session a fork
+      creates is launched by the *daemon*, correctly gets no endpoint of its
+      own, and — because every invocation of the fixture's stand-in agent wrote
+      the same files — its environment overwrote its parent's. What was left on
+      disk was the child's: no socket, and a session id that is not the one the
+      endpoint was bound for. Measured by having the stand-in agent claim a
+      directory atomically (=mkdir=) before any fork of it exists, so only the
+      launch's own agent writes what a cell reads; and confirmed by neutralising
+      that claim, which reproduces the absent socket exactly.
+      *What the launch actually delivers, measured three times with =ah=
+      rebuilt first:* =--no-sandbox= — socket present, scoped to the session the
+      agent ran as, fork succeeded; default =--sandbox= — the same, across the
+      sandbox boundary, in a launch whose agent is provably in an unshared PID
+      namespace; and the forked child's own agent — no socket, and an honest
+      "no session fork endpoint was bound for this launch" rather than a silent
+      fork of something else. That last row is the real residual and the issue
+      file is narrowed to it.
+      *What earns the tick is now pinned rather than claimed.*
+      =test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_through_it=
+      and =test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary=
+      read the socket's name **out of the stand-in agent's own recorded
+      environment** — nothing in either cell sets it — and then assert the fork
+      that agent itself took through it, by route name and by the session id the
+      endpoint named. Both delivery sites are now load bearing: deleting
+      =agent_launchers::run_with_recording='s export kills the unsandboxed cell,
+      and deleting the sandbox arm's allowlist re-add kills the sandboxed one.
+      The arm's **bind mount is pinned by nothing**: removed alone, removed
+      together with the task-manager socket's mount, and with only that one
+      removed, all three cells stay green — the "killed in combination" this
+      file recorded one pass ago does not reproduce, because the arm's sandbox
+      is always the *dynamic* posture, in which a =mount_rw= self-bind of an
+      already-visible directory is a no-op. The line is kept and its real job
+      named at the site (carrying the directory across the private =/tmp=, which
+      only matters when =XDG_RUNTIME_DIR= is unset), and recorded as unmeasured
+      rather than as a kill — row 11 of the mutation table
     - [X] A confirmed issue is reportable from inside a session, so the M6
       =issue.confirmed= event has a producer an agent can trigger
 
@@ -3756,11 +3868,21 @@
      =ah-lib/guides/Driving-The-AH-CLI.md= § "Fork instead of spending your own
      context".
 
-     *What is not closed, and it is the campaign's one residual.* The capability
-     works; its **delivery** is path-dependent, and that is filed as
+     *The delivery is closed, and what is left is narrower than it looked.*
+     Measured, with =ah= rebuilt before each run and the fixture's stand-in
+     agent recording its own environment: a =--no-sandbox= launch and a default
+     =--sandbox= launch both hand the launch's own agent an
+     =AH_SESSION_FORK_SOCKET= scoped to the session that agent is running as,
+     and that agent forks itself through it. Both are pinned, each by the
+     delivery site that carries it. What does **not** get a capability is a
+     session the *daemon* launches rather than a launcher — which is every
+     forked child, and is why one launch runs the stand-in agent twice. Such an
+     agent is refused honestly ("no session fork endpoint was bound for this
+     launch") rather than forking the wrong thing, and the host that would fix
+     it is the **recorder**, which is the agent's parent on every path and
+     needs =session_fork= moved below =ah-tui=. That is what
      =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md=
-     with the whole measurement table. See the entry in
-     § "Known testing limitations".
+     is now narrowed to. See the entry in § "Known testing limitations".
 
 **** The fifth deliverable was already closed, and M10 owes it the prompt text
 
@@ -3794,6 +3916,20 @@
     the production =AH_CLAUDE_BINARY= override — no LLM, no credentials, no
     network.
 
+    One flake was found and fixed rather than retried, and it is this file's own
+    rather than the product's. =session_forks_itself.rs= repointed the suite's
+    daemon identity into its fixture but left =AH_SOCKET_DIR= alone, and the
+    task-manager socket inside it has the same name for every launch — so with
+    a *second* daemon-starting cell in the binary, two concurrent launches
+    registered their sessions over one socket and a launch could have its
+    session registered with the other cell's daemon. Measured as one run in
+    eight failing on the premise "the launched session must be resolvable from
+    outside" with a =404= for a session whose own launch had just succeeded.
+    =AH_SOCKET_DIR= is now repointed into the fixture too, which is what the
+    file's own rule for the daemon identity already said; fifteen consecutive
+    runs of the binary are green, and the sandboxed cell still asserts its
+    unshared PID namespace, so the repointing did not cost the arm it reaches.
+
     Commands, since the entries carry no =command= field in this file's schema:
     =cd ah-lib && node ../node_modules/vitest/vitest.mjs run tests/role-prompt-capabilities.test.ts=
     for the two TypeScript entries;
@@ -3805,13 +3941,13 @@
     for the delivery entry — per-binary, because =acp-client-runs-scenario= as a
     whole suite hangs (see =** Known testing limitations=).
 
-    - test_name: the session-capability fragment > is carried by every working role prompt, at both tiers, as a marker and not a copy
-      description: Each role prompt that performs work includes the shared fragment, asserted over the role set discovered from `roles/` rather than over one file, and asserted together with the ABSENCE of a pasted copy — so a role added later without the marker fails, and so does a role that inlines the text again. Renamed from the plan's `test_every_working_role_prompt_carries_the_session_capability_fragment` because the file is a Vitest suite and prose `it` names are that suite's convention
+    - test_name: the session-capability fragment
+      description: The `describe` block, covering both its cells — `is carried by every working role prompt, at both tiers, as a marker and not a copy` and `exists at both tiers and says what it is for`. Each role prompt that performs work includes the shared fragment, asserted over the role set discovered from `roles/` rather than over one file, and asserted together with the ABSENCE of a pasted copy — so a role added later without the marker fails, and so does a role that inlines the text again. Renamed from the plan's `test_every_working_role_prompt_carries_the_session_capability_fragment` because the file is a Vitest suite and prose block names are that suite's convention. The pointer is the `describe` title VERBATIM rather than a `describe > it` path, because that composite form resolves against nothing — `just lint-milestone-files` rejected the earlier spelling and the final pass corrected it
       status: passing
       file: ah-lib/tests/role-prompt-capabilities.test.ts
 
-    - test_name: the lite variant stays lite > is bounded in its own right / is a third of the full form rather than a copy of it / leaves every lite prompt inside its size budget once expanded
-      description: The lite form of the fragment is bounded absolutely (bytes and content lines), bounded RELATIVE to the full form (so two forms that converged in size would fail while each stayed under its own cap), and every lite prompt stays inside its budget once the fragment is spliced in and stays smaller than its own full sibling. Renamed from the plan's `test_the_lite_variant_stays_short` for the same reason as the entry above
+    - test_name: the lite variant stays lite
+      description: The `describe` block, covering its three cells — `is bounded in its own right`, `is a third of the full form rather than a copy of it` and `leaves every lite prompt inside its size budget once expanded`. The lite form of the fragment is bounded absolutely (bytes and content lines), bounded RELATIVE to the full form (so two forms that converged in size would fail while each stayed under its own cap), and every lite prompt stays inside its budget once the fragment is spliced in and stays smaller than its own full sibling. Renamed from the plan's `test_the_lite_variant_stays_short` for the same reason as the entry above, and respelled as the bare `describe` title for the same linter reason
       status: passing
       file: ah-lib/tests/role-prompt-capabilities.test.ts
 
@@ -3835,8 +3971,13 @@
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/role_prompt_delivery.rs
 
-    - test_name: test_a_session_forks_itself_through_its_bound_endpoint
-      description: An agent holding the fork capability and nothing else — no `AH_HOME`, no daemon pointers, no base URL — marks a moment and forks the session it is in, through the real `ah` binary against a real daemon holding a real launched session, and the child is a session `ah session show` resolves and carries the message it was forked with. The same live endpoint then refuses a request naming another session, naming both. Replaces the plan's `test_a_session_can_fork_itself_from_its_own_shell` (and its sibling in `session_cmd.rs`), whose premise — that the question was authority — the measurement disproved
+    - test_name: test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_through_it
+      description: Replaces `test_a_session_forks_itself_through_its_bound_endpoint`, which supplied `AH_SESSION_FORK_SOCKET` itself and so proved the mechanism while saying nothing about the wiring — and both delivery sites were then measured dead. This cell reads the socket's name out of the stand-in agent's OWN recorded environment (nothing here sets it), asserts the launched session resolves from outside as its premise, and then asserts the fork that agent itself took through the delivered endpoint: by route name, so the direct REST fallback cannot carry the cell, and by `forked session <the agent's own AH_SESSION_ID>`, which is what proves the endpoint is scoped to the session the agent is running as rather than to an enclosing launch's. The child is a session `ah session show` resolves and carries the message it was forked with, and the SAME live delivered endpoint refuses the same agent claiming another session, naming both. Deleting `agent_launchers::run_with_recording`'s export kills it on the premise
+      status: passing
+      file: crates/ah-cli/tests/session_forks_itself.rs
+
+    - test_name: test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary
+      description: Added by the pass that closed the fourth deliverable. The default posture for `ah claude`, `ah codex` and `ah review`, and a different delivery site: the Linux local sandbox builds the agent's environment from a closed allowlist that drops `AH_SESSION_FORK_SOCKET`, so the name only arrives because `agent::start`'s arm re-adds it. That re-add was reached by no cell, which is the hole M6's supervisor endpoint had for the same reason — every other cell passed `--no-sandbox`. The same arm also bind-mounts the socket's directory; that line is NOT pinned by this cell and the mutation table says so as row 11, because the arm's sandbox is always the dynamic posture, where a `mount_rw` self-bind of a directory that is already visible changes nothing. The agent's own PID namespace is asserted DIFFERENT from the test process's before anything else, because a `--sandbox` launch that fell through to the plain spawn would make this a second copy of the unsandboxed cell; the campaign had measured exactly that and read it as the arm being wrong. Deleting the allowlist re-add kills it
       status: passing
       file: crates/ah-cli/tests/session_forks_itself.rs
 

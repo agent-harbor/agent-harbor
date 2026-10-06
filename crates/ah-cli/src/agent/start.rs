@@ -5658,13 +5658,43 @@ impl AgentStartArgs {
                 // refused` because the foreground launch path `exec`s — the
                 // comment on `extras_teardown_guard` says "the foreground
                 // exec/exit paths never unwind", so the listener was gone before
-                // the agent could reach it. And the launcher alone is not
-                // sufficient either: it is not always the agent's host, measured
-                // as an endpoint scoped to a different session from the one the
-                // agent ran in. That residual is guarded rather than fixed —
+                // the agent could reach it. That is also why a session the
+                // **daemon** launches — every forked child — gets no capability
+                // at all: `ah agent record` is its agent's parent but holds no
+                // coordinates, and this arm is not the one such a launch takes.
+                // Filed as
+                // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`,
+                // and refused loudly in the meantime —
                 // `SessionForkRequest::session_id` makes a mismatch a refusal
-                // naming both sessions — and filed as
-                // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`.
+                // naming both sessions.
+                //
+                // That the re-add below carries this across the sandbox
+                // boundary is measured, from the stand-in agent's own recorded
+                // environment, by `session_forks_itself.rs`'s
+                // `test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary`
+                // — which asserts the agent's PID namespace differs from the
+                // test's first, because a `--sandbox` launch that fell through
+                // to the plain spawn would make it a second copy of the
+                // unsandboxed cell. Deleting the re-add kills it.
+                //
+                // The bind mount below is NOT measured, and saying so here is
+                // the point: removing it, removing it together with the
+                // task-manager socket's mount, and removing only that one all
+                // leave the suite green. This arm's sandbox is always the
+                // *dynamic* posture — `create_sandbox_from_args_with_cgroup_root`
+                // hardcodes `static_mode: false` — where a `mount_rw` entry is
+                // a self-bind of a path to itself and nothing is sealed, so
+                // binding an already-visible directory changes nothing.
+                // `mount_rw` re-opens paths in *static* mode, which this call
+                // site cannot select. What the mount is actually for is the
+                // private `/tmp`: `mount_private_tmp_carrying_mounts` clones
+                // bind targets under `/tmp` across the tmpfs it mounts there,
+                // so the line is load bearing exactly when the socket directory
+                // lands under the host `/tmp` — the production fallback with
+                // `XDG_RUNTIME_DIR` unset. A fixture cannot reach that case and
+                // repoint `AH_SOCKET_DIR` to isolate its own daemon at the same
+                // time, so it is kept, documented and unpinned rather than
+                // claimed.
                 let session_fork_endpoint = if inherited_session_fork_socket.is_some() {
                     // Already have one from the launcher that owns this launch.
                     // Forwarded rather than replaced: it is scoped to the same
@@ -5838,8 +5868,10 @@ impl AgentStartArgs {
                 // sandboxed agent — which is what `ah claude`, `ah codex` and
                 // `ah review` launch by default — has no route to its own
                 // timeline at all, which is the measured defect
-                // `crate::session_fork` records. The bind mount above is the
-                // other half: the name alone reaches nothing.
+                // `crate::session_fork` records. THIS is the line
+                // `session_forks_itself.rs`'s sandboxed cell kills; the bind
+                // mount above is a second, unmeasured half that matters only
+                // for a socket under the host `/tmp` (see its own comment).
                 env_vars.retain(|(key, _)| key != crate::session_fork::ENV_SESSION_FORK_SOCKET);
                 if let Some(socket) = session_fork_socket.as_ref() {
                     env_vars.push((

@@ -26,27 +26,42 @@
 //!      `ah review` — there is no reachable daemon at all: `ah` tries to start
 //!      one and it dies binding a socket under an unusable runtime directory.
 //!
-//! (1) is fixed by M10 and is what the first cell here would fail on if it were
-//! reverted. (2) and (3) are why the capability exists at all.
+//! (1) is fixed by M10 and is what the delivery cells here would fail on if it
+//! were reverted. (2) and (3) are why the capability exists at all.
 //!
-//! ## What these cells do and do not claim
+//! ## What these cells claim, and why nothing here is supplied
 //!
-//! The session a launch produces, the daemon that holds it, the endpoint, the
-//! two REST calls a fork is, the `ah` binary that makes the request and the
-//! reader that resolves the child are all real. What the first cell **supplies**
-//! is `AH_SESSION_FORK_SOCKET`: it binds the endpoint itself rather than taking
-//! the one a launch exports. That is stated rather than glossed, because the
-//! campaign's own rule says to — "an end-to-end cell that supplies the very
-//! coordinate production has to produce proves the mechanism and not the
-//! wiring".
+//! Everything is the launch's: the session it produces, the daemon that holds
+//! it, the endpoint the launch binds, **the delivery of that endpoint's name to
+//! the agent**, the two REST calls a fork is, the `ah` binary the agent runs,
+//! and the reader that resolves the child. No cell sets
+//! `AH_SESSION_FORK_SOCKET` — each one reads it back out of the stand-in
+//! agent's own recorded environment and asserts the fork that agent itself took
+//! through it. An earlier version of this suite bound the endpoint itself and
+//! said so, which made it a proof of the mechanism and silent about the wiring;
+//! both delivery sites were then measured dead, and that is the hole these
+//! cells close. Two postures, because two different sites carry the name:
+//! `agent_launchers::run_with_recording`'s export for an unsandboxed launch,
+//! and `agent::start`'s Linux local-sandbox arm's allowlist re-add for the
+//! default sandboxed one. (That arm also bind-mounts the socket's directory.
+//! That line is *not* pinned here and the milestone's mutation table records it
+//! as unmeasured: the arm's sandbox is always the dynamic posture, where a
+//! `mount_rw` self-bind of an already-visible directory is a no-op. It matters
+//! only when the socket lands under the host `/tmp`, which a fixture that has
+//! to repoint `AH_SOCKET_DIR` cannot arrange.)
 //!
-//! So: the **mechanism** is pinned here (an agent holding this capability, and
-//! nothing else, forks the session it is in, and cannot fork another). The
-//! **wiring** — that a launch hands the name to its own agent — is measured by
-//! hand against a default sandboxed `ah claude` launch and recorded as a known
-//! limitation of this milestone, because under `scripts/run-test-suite.sh`'s
-//! environment the recorder's env-var delivery does not reach the agent and the
-//! difference was not run to ground.
+//! ## One launch is two agents, and that cost the campaign its measurement
+//!
+//! A fork works, so the stand-in agent is also the agent of the child session
+//! the fork creates. The daemon launches that child, which correctly gives it
+//! no fork endpoint of its own. While every invocation wrote the same fixture
+//! files the child's environment overwrote its parent's, and what was left
+//! behind looked exactly like a capability that never arrives: a socket
+//! recorded absent, and a session id different from the one the endpoint was
+//! bound for. M10's verification pass measured that three times and recorded it
+//! as two product defects; it was this fixture. [`Launch::write_fake_agent`]
+//! now has the launch's own agent claim a directory atomically, before any fork
+//! of it exists, and only that invocation writes what the cells assert on.
 //!
 //! The agent is a deterministic shell script behind the production
 //! `AH_CLAUDE_BINARY` override: no real LLM, no credentials, no network.
@@ -70,12 +85,30 @@ const DEADLINE: Duration = Duration::from_secs(300);
 /// variable and an empty one are distinguishable in an assertion.
 const UNSET: &str = "<unset>";
 
+/// The key the stand-in agent records its own PID namespace under. Not an
+/// environment variable: it is the witness that a `--sandbox` launch really
+/// reached the **Linux local sandbox** arm rather than falling through to the
+/// plain spawn, which the campaign measured happening and mistook for the arm
+/// being wrong. A different namespace from the test process's own is that arm's
+/// unforgeable signature.
+const PID_NAMESPACE: &str = "PID_NAMESPACE";
+
 /// What the fork's injected message says, asserted end to end so the cell is
 /// about *this* fork rather than about any branch existing.
 const FORK_MESSAGE: &str = "fix the off-by-one in the parser";
 /// The label the moment is taken with, which is how a human reading the
 /// timeline later learns why it forked here.
 const FORK_LABEL: &str = "a side problem";
+/// A session id that is not the launch's, which the launch's own agent claims
+/// once so the delivered endpoint's refusal is measured against a live endpoint
+/// rather than one a cell bound for itself.
+const OTHER_SESSION: &str = "ses-not-this-one";
+/// The route `ah agent command fork` names when the delivered endpoint served
+/// it. Asserted, because the command falls back to a direct REST route when no
+/// endpoint was delivered and that route can succeed from a shell that holds
+/// the daemon's coordinates — so a cell that only checked "the fork worked"
+/// could pass with the delivery dead.
+const ENDPOINT_ROUTE: &str = "via this launch's own session fork endpoint";
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
@@ -89,9 +122,27 @@ struct Launch {
     work: PathBuf,
     bin: PathBuf,
     agent_env: PathBuf,
+    /// The directory the launch's **own** agent claims, atomically, before any
+    /// fork of it exists. See [`Launch::write_fake_agent`].
+    claim: PathBuf,
+    /// Where every *later* agent invocation records its environment — the
+    /// agents of the child sessions a fork produces, which this script is also
+    /// the stand-in for.
+    other_agents: PathBuf,
+    /// This launch's own socket directory. Short, and directly under the
+    /// fixture root, because a Unix socket path is bounded at 108 bytes and
+    /// the names allocated inside it (`fork-<12>/fork.sock`,
+    /// `sess-<19>.sock`, `tm-<pid>-<8>.sock`) spend most of the budget.
+    sockets: PathBuf,
     fork_stdout: PathBuf,
     fork_stderr: PathBuf,
     fork_status: PathBuf,
+    /// What the delivered endpoint answered the launch's own agent when that
+    /// agent claimed to be a *different* session — the narrowness of the
+    /// capability, measured against the live endpoint a launch really bound
+    /// rather than one the cell bound for itself.
+    wrong_session_stderr: PathBuf,
+    wrong_session_status: PathBuf,
     operator_route: PathBuf,
     log: PathBuf,
 }
@@ -102,7 +153,8 @@ impl Launch {
         let ah_home = root.path().join("ah-home");
         let work = root.path().join("work");
         let bin = root.path().join("bin");
-        for dir in [&ah_home, &work, &bin] {
+        let sockets = root.path().join("s");
+        for dir in [&ah_home, &work, &bin, &sockets] {
             std::fs::create_dir_all(dir).expect("create fixture directory");
         }
         // A real repository with two commits, the same shape M6's
@@ -123,6 +175,10 @@ impl Launch {
         git(&work, &["commit", "-qm", "the change under review"]);
         Self {
             agent_env: root.path().join("agent-environment.txt"),
+            claim: root.path().join("the-launchs-own-agent"),
+            other_agents: root.path().join("later-agents.txt"),
+            wrong_session_stderr: root.path().join("wrong-session.stderr"),
+            wrong_session_status: root.path().join("wrong-session.status"),
             fork_stdout: root.path().join("fork.stdout"),
             fork_stderr: root.path().join("fork.stderr"),
             fork_status: root.path().join("fork.status"),
@@ -132,6 +188,7 @@ impl Launch {
             ah_home,
             work,
             bin,
+            sockets,
         }
     }
 
@@ -139,6 +196,27 @@ impl Launch {
     /// records the capability coordinates it was given, runs
     /// `ah agent command fork`, and then runs the **operator** spelling so the
     /// cell can assert the premise as well as the conclusion.
+    ///
+    /// ## Why the first line of it is a `mkdir`
+    ///
+    /// A fork **works**, which means this script is the stand-in agent of more
+    /// than one session per launch: the launch's own, and then the child
+    /// session the fork produces, which the daemon launches with the same
+    /// `AH_CLAUDE_BINARY`. That child is launched by the daemon rather than by
+    /// the launcher, so it correctly gets **no** fork endpoint of its own — and
+    /// when every invocation wrote the same files, the child's environment
+    /// overwrote its parent's and left behind exactly the evidence of a
+    /// capability that never arrives: a socket recorded as absent, and a
+    /// session id different from the one the endpoint was bound for.
+    ///
+    /// That is what M10's verification pass measured three times and recorded
+    /// as two product defects. It is an artefact of this fixture. `mkdir` is
+    /// atomic and cannot succeed twice, so the one invocation that claims it is
+    /// the one that ran **before any fork of it existed** — the launch's own
+    /// agent — and only that invocation writes the files the cells read. Later
+    /// invocations record into [`Launch::other_agents`], which is diagnostics
+    /// and never an assertion, and take no fork, so one launch costs one fork
+    /// rather than a cascade.
     fn write_fake_agent(&self) -> PathBuf {
         let path = self.bin.join("claude");
         let ah = ah_bin().display().to_string();
@@ -149,27 +227,44 @@ impl Launch {
                  case \"$1\" in\n\
                  --version) echo '1.2.3 (Claude Code)'; exit 0 ;;\n\
                  esac\n\
+                 if mkdir {claim} 2>/dev/null; then\n\
+                 recorded={agent_env}; mine=yes\n\
+                 else\n\
+                 recorded={other_agents}; mine=no\n\
+                 fi\n\
                  {{\n\
                  printf 'AH_SESSION_FORK_SOCKET=%s\\n' \"${{AH_SESSION_FORK_SOCKET-{UNSET}}}\"\n\
                  printf 'AH_SESSION_ID=%s\\n' \"${{AH_SESSION_ID-{UNSET}}}\"\n\
                  printf 'AH_HOME=%s\\n' \"${{AH_HOME-{UNSET}}}\"\n\
                  printf 'AH_DAEMON_DB_PATH=%s\\n' \"${{AH_DAEMON_DB_PATH-{UNSET}}}\"\n\
-                 }} > {agent_env}\n\
+                 printf '{PID_NS}=%s\\n' \
+                 \"$(readlink /proc/self/ns/pid 2>/dev/null || echo '{UNSET}')\"\n\
+                 }} >> $recorded\n\
+                 if [ \"$mine\" != yes ]; then exit 0; fi\n\
                  \"{ah}\" agent command fork --message '{message}' --label '{label}' \
                  > {stdout} 2> {stderr}\n\
                  printf '%s' \"$?\" > {status}\n\
+                 AH_SESSION_ID={other_session} \"{ah}\" agent command fork \
+                 --message '{message}' > /dev/null 2> {wrong_stderr}\n\
+                 printf '%s' \"$?\" > {wrong_status}\n\
                  \"{ah}\" session branch \"${{AH_SESSION_ID-none}}\" --message '{message}' \
                  > {operator} 2>&1\n\
                  printf '\\noperator-exit=%s\\n' \"$?\" >> {operator}\n\
                  exit 0\n",
                 UNSET = UNSET,
+                PID_NS = PID_NAMESPACE,
+                claim = self.claim.display(),
                 agent_env = self.agent_env.display(),
+                other_agents = self.other_agents.display(),
                 ah = ah,
                 message = FORK_MESSAGE,
                 label = FORK_LABEL,
                 stdout = self.fork_stdout.display(),
                 stderr = self.fork_stderr.display(),
                 status = self.fork_status.display(),
+                other_session = OTHER_SESSION,
+                wrong_stderr = self.wrong_session_stderr.display(),
+                wrong_status = self.wrong_session_status.display(),
                 operator = self.operator_route.display(),
             ),
         )
@@ -226,9 +321,19 @@ impl Launch {
             // Not removed, because `AH_SOCKET_DIR` is the suite's own and
             // *removing* it took the launch down a path that never reached the
             // Linux local-sandbox arm at all — no endpoint bound, no sandbox,
-            // and a cell that looked like a product defect. `AH_SOCKET_DIR` is
-            // therefore left exactly as the harness set it, which is also what
-            // M6's `launched_sub_session_notifications.rs` does.
+            // and a cell that looked like a product defect.
+            //
+            // `AH_SOCKET_DIR` is therefore repointed too rather than left
+            // alone, and that is this file's own flake fixed rather than a
+            // tidy-up. The task-manager socket lives in it under a name that is
+            // the *same* for every launch, so two cells in this binary running
+            // at once both register their sessions over one socket and a launch
+            // can have its session registered with the other cell's daemon.
+            // Measured as exactly that: one run in eight failed on "the
+            // launched session must be resolvable from outside" with a 404 for
+            // a session whose own launch had just succeeded. It did not show up
+            // while only one cell here started a daemon.
+            .env("AH_SOCKET_DIR", &self.sockets)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
@@ -241,7 +346,8 @@ impl Launch {
         command
     }
 
-    /// What the agent saw in its own environment.
+    /// What **the launch's own agent** saw in its own environment — the one
+    /// invocation that claimed [`Launch::claim`], so never a child session's.
     fn agent_environment(&self) -> BTreeMap<String, String> {
         let text = std::fs::read_to_string(&self.agent_env).unwrap_or_else(|error| {
             panic!(
@@ -264,6 +370,18 @@ impl Launch {
                 .to_string(),
             std::fs::read_to_string(&self.fork_stdout).unwrap_or_default(),
             std::fs::read_to_string(&self.fork_stderr).unwrap_or_default(),
+        )
+    }
+
+    /// `(status, stderr)` of the launch's own agent claiming to be
+    /// [`OTHER_SESSION`] through the endpoint its launch delivered.
+    fn wrong_session_attempt(&self) -> (String, String) {
+        (
+            std::fs::read_to_string(&self.wrong_session_status)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            std::fs::read_to_string(&self.wrong_session_stderr).unwrap_or_default(),
         )
     }
 
@@ -290,8 +408,12 @@ impl Launch {
         format!(
             "\n--- agent environment ---\n{:#?}\n--- fork status ---\n{status}\n\
              --- fork stdout ---\n{stdout}\n--- fork stderr ---\n{stderr}\n\
+             --- later agents (the forks' own, no endpoint expected) ---\n{}\n\
+             --- claiming another session ---\n{:?}\n\
              --- operator route ---\n{}\n--- launch log (session_fork) ---\n{}\n",
             self.agent_environment(),
+            std::fs::read_to_string(&self.other_agents).unwrap_or_default(),
+            self.wrong_session_attempt(),
             std::fs::read_to_string(&self.operator_route).unwrap_or_default(),
             std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
@@ -380,61 +502,28 @@ fn stop_daemon(ah_home: &Path) {
     }
 }
 
-/// An agent forks itself through the capability its launch bound for it, and
-/// the fork is a real session the substrate resolves.
+/// Everything one launch must have delivered, asserted off what the launch's
+/// **own agent** recorded about itself and what that agent's own
+/// `ah agent command fork` did — never off anything a cell supplied.
 ///
-/// ## What is real here and what is supplied
+/// Shared by the two postures because the claim is identical and the postures
+/// differ only in which delivery site has to carry it: the unsandboxed launch
+/// travels by `agent_launchers::run_with_recording`'s export, and the sandboxed
+/// one by `agent::start`'s Linux local-sandbox arm, which drops the name with
+/// the rest of the parent environment and has to re-add it after the allowlist.
+/// One site covering for the other is exactly the masking this campaign has
+/// been bitten by twice, so both postures are measured rather than one.
 ///
-/// Real: the launcher, the recorder, the monitoring daemon, the session
-/// registration, the `sessions`-row-less *legacy session material* that a
-/// locally launched session actually is, the `SessionForkEndpoint`, the two REST
-/// calls a fork is, the `ah` binary that makes the request, and the reader that
-/// resolves the child afterwards.
-///
-/// Supplied: `AH_SESSION_FORK_SOCKET`. The cell binds the endpoint itself
-/// rather than taking the one a launch hands over, and says so because the
-/// campaign's own rule says to — "an end-to-end cell that supplies the very
-/// coordinate production has to produce proves the mechanism and not the
-/// wiring". What is proved here is the mechanism: that an agent holding this
-/// capability, and nothing else, can fork the session it is in. The wiring —
-/// that a launch hands the name to its agent — is measured by hand and recorded
-/// as a known limitation rather than claimed here.
-///
-/// ## Why this cell fails without M10's server-side fix
-///
-/// The session it forks is one the launcher created, and such a session has no
-/// durable `sessions` row: it resolves through `require_tenant_session`'s legacy
-/// session-material path. `create_session_branch_from_request` used to require
-/// that row for every branch, so this fork answered `404 Session Not Found`
-/// with full REST authority and no sandbox in the picture. Reverting that fix
-/// fails this cell at the fork, not at the endpoint.
-///
-/// @tag ah-cli
-/// @tag cli
-/// @tag e2e
-//
-// `multi_thread`, and that is load-bearing rather than a default: the endpoint
-// serves on a task of this runtime while the assertions block the thread
-// waiting on a child process, so a current-thread runtime never polls the
-// listener and the fork hangs until the deadline. Measured as exactly that —
-// one timed-out cell.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_a_session_forks_itself_through_its_bound_endpoint() {
-    let launch = Launch::new();
-    launch.write_fake_agent();
-    // One real launch, only to produce a real session on a real daemon. The
-    // fork the agent attempted inside it is irrelevant here; what is kept is
-    // the session it ran as and the daemon that holds it.
-    let output = run_bounded(launch.command(false), "the direct launcher");
-    let launcher = format!(
-        "\n--- launcher stdout ---\n{}\n--- launcher stderr ---\n{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-        launch.diagnostics(),
-    );
-    assert!(output.status.success(), "the launch must succeed{launcher}");
-
+/// Returns the launch's own session id, so a caller can keep asserting.
+fn assert_the_launch_delivered_a_working_fork_capability(
+    launch: &Launch,
+    launcher: &str,
+) -> String {
     let env = launch.agent_environment();
+
+    // PREMISE, before any conclusion: the launch really ran an agent, and that
+    // agent really was a session. Without this the rest could be vacuously
+    // true of a launch that never got as far as an agent.
     let session = env
         .get("AH_SESSION_ID")
         .map(String::as_str)
@@ -442,8 +531,26 @@ async fn test_a_session_forks_itself_through_its_bound_endpoint() {
         .unwrap_or_else(|| panic!("the launch must have run the agent as some session{launcher}"))
         .to_string();
 
-    // The premise that makes the endpoint necessary: the session is one the
-    // daemon serves for `show` …
+    // PREMISE: the capability's name reached that agent's own environment.
+    // This is the assertion the campaign's own rule said was missing — the cell
+    // this replaces supplied `AH_SESSION_FORK_SOCKET` itself, so it could not
+    // have failed when the delivery did.
+    let socket = env
+        .get(ah_cli::session_fork::ENV_SESSION_FORK_SOCKET)
+        .map(String::as_str)
+        .filter(|value| *value != UNSET && !value.is_empty())
+        .unwrap_or_else(|| {
+            panic!(
+                "the launch must hand its own agent the name of the fork endpoint it bound. \
+                 Every role prompt tells its agent it can fork itself, so a launch that binds \
+                 an endpoint and does not deliver the name costs that agent a turn and some \
+                 context to discover nothing is there{launcher}"
+            )
+        })
+        .to_string();
+
+    // PREMISE: the session is one the substrate serves, so a fork of it is a
+    // fork of something real rather than of an id.
     let shown = launch.show(&session);
     assert!(
         shown.status.success(),
@@ -451,60 +558,32 @@ async fn test_a_session_forks_itself_through_its_bound_endpoint() {
         String::from_utf8_lossy(&shown.stderr)
     );
 
-    // … and the capability, bound exactly as production binds it: scoped to
-    // that session, pointed at the daemon by its PID FILE rather than a URL
-    // (the production shape — the file's contents arrive after the bind).
-    let endpoint = ah_cli::session_fork::SessionForkEndpoint::bind(
-        ah_cli::session_fork::SessionForkScope::from_pid_file(
-            session.clone(),
-            launch.ah_home.join("server.pid"),
-            Default::default(),
-        ),
-    )
-    .expect("bind a fork endpoint for the launched session");
-
-    // The real CLI, holding the capability and NOTHING else: no `AH_HOME`, no
-    // daemon pointers, no base URL. If any of those reached it, a passing cell
-    // would not be about the endpoint.
-    let mut cmd = Command::new(ah_bin());
-    cmd.args([
-        "agent",
-        "command",
-        "fork",
-        "--message",
-        FORK_MESSAGE,
-        "--label",
-        FORK_LABEL,
-    ])
-    .current_dir(&launch.work)
-    .env("HOME", launch.root.path())
-    .env("AH_SESSION_ID", &session)
-    .env("AH_SESSION_FORK_SOCKET", endpoint.socket_path())
-    .env_remove("AH_HOME")
-    .env_remove("AH_DAEMON_DB_PATH")
-    .env_remove("AH_DAEMON_PID_FILE")
-    .env_remove("AH_DAEMON_CONTROL_SOCK")
-    .env_remove("AH_API_BASE_URL")
-    .env_remove("AH_REMOTE_SERVER")
-    .env_remove("AH_REST_BASE_URL")
-    .stdin(Stdio::null());
-    let forked = run_bounded(cmd, "ah agent command fork");
-    let stdout = String::from_utf8_lossy(&forked.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&forked.stderr).to_string();
-    let forking =
-        format!("\n--- fork stdout ---\n{stdout}\n--- fork stderr ---\n{stderr}{launcher}");
-    assert!(
-        forked.status.success(),
-        "the fork must succeed through the endpoint alone{forking}"
+    // CONCLUSION: that agent forked itself through that name.
+    let (status, stdout, stderr) = launch.fork();
+    let forking = format!(
+        "\n--- the agent's own socket ---\n{socket}\n--- fork status ---\n{status}\n\
+         --- fork stdout ---\n{stdout}\n--- fork stderr ---\n{stderr}{launcher}"
+    );
+    assert_eq!(
+        status, "0",
+        "the agent's own `ah agent command fork` must succeed{forking}"
     );
     assert!(
-        stderr.contains("via this launch's own session fork endpoint"),
-        "the fork must name the route that served it, so a cell cannot pass by the direct \
-         route{forking}"
+        stderr.contains(ENDPOINT_ROUTE),
+        "the fork must have been served by the delivered endpoint and not by the direct REST \
+         route the command falls back to when no endpoint arrived{forking}"
     );
+    // The endpoint NAMES THE SESSION THE AGENT IS RUNNING AS, which is the half
+    // of the claim a present socket alone does not carry: `ah agent command
+    // fork` states its own `AH_SESSION_ID` in the request, and
+    // `SessionForkScope::answer` refuses a mismatch naming both sessions rather
+    // than forking. So an endpoint scoped to an enclosing launch's session —
+    // which is the shape this campaign measured and could not previously
+    // distinguish — fails here instead of passing.
     assert!(
         stderr.contains(&format!("forked session {session}")),
-        "the fork must be of the session the endpoint is scoped to{forking}"
+        "the delivered endpoint must be scoped to the session the agent is running as, not to \
+         some enclosing launch's{forking}"
     );
 
     let child = stdout.trim().to_string();
@@ -532,32 +611,157 @@ async fn test_a_session_forks_itself_through_its_bound_endpoint() {
         "the fork must carry the message it was forked with: {child_text}{forking}"
     );
 
-    // And the capability really is narrow: the same endpoint refuses a request
-    // that names another session rather than redirecting the fork. Asserted
-    // here, against a LIVE endpoint and a real server, because the unit cell
-    // for this rule cannot reach a server at all — so only this one shows that
-    // the refusal happens before any work.
-    let mut other = Command::new(ah_bin());
-    other
-        .args(["agent", "command", "fork", "--message", FORK_MESSAGE])
-        .current_dir(&launch.work)
-        .env("HOME", launch.root.path())
-        .env("AH_SESSION_ID", "ses-not-this-one")
-        .env("AH_SESSION_FORK_SOCKET", endpoint.socket_path())
-        .env_remove("AH_HOME")
-        .stdin(Stdio::null());
-    let refused = run_bounded(other, "ah agent command fork (wrong session)");
-    let refusal = String::from_utf8_lossy(&refused.stderr).to_string();
-    assert!(
-        !refused.status.success(),
-        "a request naming another session must fail: {refusal}{forking}"
+    // And the delivered capability really is narrow: the SAME live endpoint,
+    // reached by the same agent inside the same launch, refuses a request that
+    // names another session rather than redirecting the fork. Measured through
+    // the delivered socket rather than one this cell bound, so it is the
+    // production endpoint's own refusal.
+    let (wrong_status, wrong_stderr) = launch.wrong_session_attempt();
+    assert_ne!(
+        wrong_status, "0",
+        "claiming another session through the delivered endpoint must fail: \
+         {wrong_stderr}{forking}"
     );
     assert!(
-        refusal.contains("ses-not-this-one") && refusal.contains(&session),
-        "the refusal must name both sessions: {refusal}{forking}"
+        wrong_stderr.contains(OTHER_SESSION) && wrong_stderr.contains(&session),
+        "the refusal must name both sessions, so an agent handed an inherited endpoint can see \
+         which one it got: {wrong_stderr}{forking}"
     );
 
-    drop(endpoint);
+    session
+}
+
+/// An **unsandboxed** launch delivers the fork endpoint it bound to its own
+/// agent, and that agent forks itself through it.
+///
+/// ## Nothing here is supplied
+///
+/// The cell this replaces bound the endpoint itself and set
+/// `AH_SESSION_FORK_SOCKET` for the forking process, and said so — which made
+/// it a proof of the mechanism and silent about the wiring. Both delivery sites
+/// were then measured dead: deleting `agent_launchers::run_with_recording`'s
+/// export left every cell in `ah-cli` green. This cell asserts the socket's
+/// name **out of the stand-in agent's own recorded environment** and then
+/// asserts the fork that agent itself took through it, so the export is load
+/// bearing: delete it and the premise fails before the conclusion is reached.
+///
+/// Real here: the launcher, the recorder, the monitoring daemon, the session
+/// registration, the `sessions`-row-less *legacy session material* that a
+/// locally launched session actually is, the endpoint the launcher bound, its
+/// delivery, the two REST calls a fork is, the `ah` binary the agent ran, and
+/// the reader that resolves the child afterwards.
+///
+/// ## Why this cell fails without M10's server-side fix
+///
+/// The session it forks is one the launcher created, and such a session has no
+/// durable `sessions` row: it resolves through `require_tenant_session`'s legacy
+/// session-material path. `create_session_branch_from_request` used to require
+/// that row for every branch, so this fork answered `404 Session Not Found`
+/// with full REST authority and no sandbox in the picture. Reverting that fix
+/// fails this cell at the fork, not at the endpoint.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+//
+// `multi_thread`, and that is load-bearing rather than a default: `ah session
+// show` is awaited while a launch's own processes are still winding down, so a
+// current-thread runtime that is blocked on a child process never polls
+// anything else. Measured as exactly that — one timed-out cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_through_it() {
+    let launch = Launch::new();
+    launch.write_fake_agent();
+    let output = run_bounded(launch.command(false), "the direct launcher");
+    let launcher = format!(
+        "\n--- launcher stdout ---\n{}\n--- launcher stderr ---\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        launch.diagnostics(),
+    );
+    assert!(output.status.success(), "the launch must succeed{launcher}");
+
+    assert_the_launch_delivered_a_working_fork_capability(&launch, &launcher);
+
+    stop_daemon(&launch.ah_home);
+}
+
+/// A **sandboxed** launch — the default for `ah claude`, `ah codex` and
+/// `ah review` — delivers the same capability across the sandbox boundary.
+///
+/// ## Why the default posture needs its own cell
+///
+/// The Linux local sandbox builds an untrusted agent's environment from a
+/// closed allowlist (`agent::start::build_sandbox_process_environment`), and
+/// `AH_SESSION_FORK_SOCKET` is not on it. So the name only arrives because
+/// `agent::start`'s arm re-adds it after the allowlist, and **that line was
+/// reached by no cell**: deleting it left `ah-cli` green, which is the same hole
+/// M6's supervisor endpoint had
+/// (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`)
+/// and for the same reason — every other cell passed `--no-sandbox`. Deleting
+/// the re-add kills this cell.
+///
+/// The same arm also pushes the socket's directory onto `extended_mount_rw`,
+/// and this cell does **not** pin that: removing it, removing it together with
+/// the task-manager socket's mount, and removing only that one all leave the
+/// suite green. The arm's sandbox is always the dynamic posture
+/// (`create_sandbox_from_args_with_cgroup_root` hardcodes `static_mode: false`),
+/// where a `mount_rw` entry is a self-bind of a path to itself and nothing is
+/// sealed. The mount is for the private `/tmp` — `mount_private_tmp_carrying_mounts`
+/// carries bind targets under `/tmp` across the tmpfs — so it matters when the
+/// socket directory lands under the host `/tmp`, and this fixture cannot both
+/// reach that layout and repoint `AH_SOCKET_DIR` to isolate its own daemon.
+///
+/// The cell also asserts it really took that arm, because the campaign measured
+/// a `--sandbox` launch that never reached it and read the result as the arm
+/// being wrong. The witness is the agent's own PID namespace: the local sandbox
+/// unshares one, so an agent in this test process's namespace did not go
+/// through it and a green cell would be green about the wrong thing.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_sandboxed_launch_delivers_its_fork_endpoint_across_the_boundary() {
+    let launch = Launch::new();
+    launch.write_fake_agent();
+    // No `--no-sandbox`. That one absence is what this cell is for.
+    let output = run_bounded(launch.command(true), "the direct launcher (sandboxed)");
+    let launcher = format!(
+        "\n--- launcher stdout ---\n{}\n--- launcher stderr ---\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        launch.diagnostics(),
+    );
+    assert!(
+        output.status.success(),
+        "the sandboxed launch must succeed{launcher}"
+    );
+
+    // PREMISE first: this launch really is the sandboxed one. Asserted before
+    // the capability, because a `--sandbox` launch that silently fell through
+    // to the plain spawn would make every assertion below a second copy of the
+    // unsandboxed cell.
+    let env = launch.agent_environment();
+    let ours = std::fs::read_link("/proc/self/ns/pid")
+        .map(|target| target.to_string_lossy().into_owned())
+        .expect("read this process's own PID namespace");
+    let theirs = env
+        .get(PID_NAMESPACE)
+        .map(String::as_str)
+        .filter(|value| *value != UNSET && !value.is_empty())
+        .unwrap_or_else(|| {
+            panic!("the stand-in agent must record its own PID namespace{launcher}")
+        });
+    assert_ne!(
+        theirs, ours,
+        "a default `ah claude` launch must reach the Linux local sandbox, which unshares a PID \
+         namespace — an agent in this process's own namespace means the launch took another arm \
+         and this cell would be measuring the unsandboxed delivery twice{launcher}"
+    );
+
+    assert_the_launch_delivered_a_working_fork_capability(&launch, &launcher);
+
     stop_daemon(&launch.ah_home);
 }
 

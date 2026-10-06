@@ -1974,12 +1974,27 @@ impl AgentLaunch {
         // own only when there is nothing to forward. Two hosts, one rule: the
         // innermost process that is actually the agent's parent wins.
         //
-        // Why not here alone: this function is not always the agent's host —
-        // measured, as a launch whose endpoint was scoped to one session while
-        // the agent ran in another. That is why the request carries the
-        // caller's own `session_id` and a mismatch is a refusal naming both
-        // (`crate::session_fork::SessionForkRequest::session_id`), rather than
-        // a silent fork of the wrong session.
+        // Why not here alone: a session the **daemon** launches — which is
+        // every forked child — has no launcher in its chain at all, so nothing
+        // here can host its endpoint. That residual is filed as
+        // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`.
+        // The request carries the caller's own `session_id` and a mismatch is a
+        // refusal naming both
+        // (`crate::session_fork::SessionForkRequest::session_id`) rather than a
+        // silent fork of the wrong session, which is what keeps an endpoint
+        // inherited from an enclosing launch loud.
+        //
+        // Measured here, from the stand-in agent's own recorded environment and
+        // its `/proc` ancestry: on an unsandboxed launch this function IS the
+        // agent's host, the socket it exports reaches the agent, and the agent
+        // forks itself through it
+        // (`session_forks_itself.rs`'s
+        // `test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_through_it`,
+        // which dies if this export is deleted). An earlier comment here said
+        // this function is "not always the agent's host — measured, as a launch
+        // whose endpoint was scoped to one session while the agent ran in
+        // another"; that measurement was reading the *forked child's* agent,
+        // because a fork works and so one launch runs the agent twice.
         #[cfg(unix)]
         let session_fork_endpoint = monitoring_enabled
             .then(|| {
