@@ -341,6 +341,102 @@ fn fs_error_to_errno(e: &agentharborfs_core::error::FsError) -> u32 {
     }
 }
 
+/// The wire errno of `e`, the error of a request that names `path`.
+///
+/// On Windows a path that names nothing is answered as the host answers it
+/// (`Local-Sandboxing-on-Windows.md` § 1.2): when the component the lookup
+/// stopped at is not the last one — a directory on the way is missing, or
+/// is a file — the error travels as
+/// [`agentharborfs_proto::PATH_NOT_FOUND_ERRNO`], which the shim reports as
+/// `ERROR_PATH_NOT_FOUND` / `STATUS_OBJECT_PATH_NOT_FOUND`; a missing last
+/// component stays `ENOENT` (`ERROR_FILE_NOT_FOUND` /
+/// `STATUS_OBJECT_NAME_NOT_FOUND`). See [`FsCore::missing_component`]. The
+/// Unix daemons keep POSIX's answer, which does not tell the two apart.
+///
+/// Called with the core still locked from the operation that failed, so
+/// the classification reads the view the operation saw.
+fn path_error_to_errno(
+    core: &FsCore,
+    pid: &PID,
+    e: &agentharborfs_core::error::FsError,
+    path: &std::path::Path,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        use agentharborfs_core::error::FsError;
+        if matches!(e, FsError::NotFound | FsError::NotADirectory)
+            && core.missing_component(pid, path) == agentharborfs_core::MissingComponent::Directory
+        {
+            return agentharborfs_proto::PATH_NOT_FOUND_ERRNO;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (core, pid, path);
+    fs_error_to_errno(e)
+}
+
+/// [`path_error_to_errno`] for a request that names two paths, `from` (an
+/// object that must exist: a rename's source, a hard link's target) and
+/// `to` (the name it is given). As on the host, `from` is looked up first:
+/// a missing directory on its way is a missing path, a missing `from`
+/// itself a missing name; once `from` exists, a failure to find something
+/// is about `to`'s directory, and a missing path.
+fn two_path_error_to_errno(
+    core: &FsCore,
+    pid: &PID,
+    e: &agentharborfs_core::error::FsError,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        use agentharborfs_core::error::FsError;
+        if matches!(e, FsError::NotFound | FsError::NotADirectory) {
+            if core.lstat(pid, from).is_err() {
+                return path_error_to_errno(core, pid, e, from);
+            }
+            return path_error_to_errno(core, pid, e, to);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (from, to);
+    path_error_to_errno(core, pid, e, from)
+}
+
+/// [`two_path_error_to_errno`] for a rename. One case differs from the
+/// rule: a rename whose new name is below an existing *file*
+/// (`MoveFileExW("a.txt", "file.txt\\x")`) fails `ERROR_INVALID_PARAMETER`
+/// (87) / `STATUS_INVALID_PARAMETER` on the host — the target's directory is
+/// opened as a directory and is not one — where every other call says the
+/// path is missing. Measured on NTFS by
+/// `e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name`
+/// (`UNDER_FILE_MOVE_TO`).
+fn rename_error_to_errno(
+    core: &FsCore,
+    pid: &PID,
+    e: &agentharborfs_core::error::FsError,
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> u32 {
+    #[cfg(windows)]
+    {
+        use agentharborfs_core::error::FsError;
+        use agentharborfs_core::platform::{S_IFDIR, S_IFMT};
+        let to_is_below_a_file = || {
+            to.parent()
+                .and_then(|dir| core.stat(pid, dir).ok())
+                .is_some_and(|stat| stat.st_mode & S_IFMT != S_IFDIR)
+        };
+        if matches!(e, FsError::NotFound | FsError::NotADirectory)
+            && core.lstat(pid, from).is_ok()
+            && to_is_below_a_file()
+        {
+            return posix_errno::EINVAL;
+        }
+    }
+    two_path_error_to_errno(core, pid, e, from, to)
+}
+
 /// Map a string-based error (from fd_open) to an errno value.
 #[cfg(unix)]
 fn string_error_to_errno(msg: &str) -> u32 {
@@ -3612,7 +3708,11 @@ pub fn handle_client_connection_with_options(
                             Request::DirOpen((_version, dir_open_req)) => {
                                 let path = String::from_utf8_lossy(&dir_open_req.path).to_string();
                                 let mut daemon = daemon.lock().unwrap();
-                                match daemon.handle_dir_open(path, client_pid, "unused-session") {
+                                match daemon.handle_dir_open(
+                                    path.clone(),
+                                    client_pid,
+                                    "unused-session",
+                                ) {
                                     Ok(handle) => {
                                         let response = Response::dir_open(handle);
                                         send_response(&mut stream, &response);
@@ -3621,9 +3721,15 @@ pub fn handle_client_connection_with_options(
                                         // Translate the structured error, not a
                                         // re-parsed message — see the doc comment
                                         // on `handle_dir_open`.
+                                        let errno = path_error_to_errno(
+                                            &daemon.core.lock().unwrap(),
+                                            &PID::new(client_pid),
+                                            &e,
+                                            path.as_ref(),
+                                        );
                                         let response = Response::error(
                                             format!("dir_open failed: {e}"),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -3896,22 +4002,24 @@ pub fn handle_client_connection_with_options(
                                     }
                                 }
                                 let pid = get_client_pid_helper(&daemon, client_pid);
-                                match daemon
-                                    .lock()
-                                    .unwrap()
-                                    .core
-                                    .lock()
-                                    .unwrap()
-                                    .stat(&pid, path.as_ref())
-                                {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.stat(&pid, path.as_ref()).map_err(|e| {
+                                        let errno =
+                                            path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                        (e, errno)
+                                    })
+                                };
+                                match result {
                                     Ok(stat_data) => {
                                         let response = Response::stat(stat_data);
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("stat failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -3927,13 +4035,18 @@ pub fn handle_client_connection_with_options(
                                     // the object reports as its attributes
                                     // (`Local-Sandboxing-on-Windows.md`
                                     // § 1.2); 0 where there are none.
-                                    if cfg!(windows) {
+                                    let looked_up = if cfg!(windows) {
                                         core.lstat_with_file_attributes(&pid, path.as_ref()).map(
                                             |(stat, attributes)| (stat, attributes.unwrap_or(0)),
                                         )
                                     } else {
                                         core.lstat(&pid, path.as_ref()).map(|stat| (stat, 0))
-                                    }
+                                    };
+                                    looked_up.map_err(|e| {
+                                        let errno =
+                                            path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                        (e, errno)
+                                    })
                                 };
                                 match result {
                                     Ok((stat_data, attributes)) => {
@@ -3941,10 +4054,10 @@ pub fn handle_client_connection_with_options(
                                             Response::lstat_with_attributes(stat_data, attributes);
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("lstat failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4001,19 +4114,26 @@ pub fn handle_client_connection_with_options(
                             Request::Chmod((_version, chmod_req)) => {
                                 let path = String::from_utf8_lossy(&chmod_req.path).to_string();
                                 let pid = get_client_pid_helper(&daemon, client_pid);
-                                match daemon.lock().unwrap().core.lock().unwrap().set_mode(
-                                    &pid,
-                                    path.as_ref(),
-                                    chmod_req.mode,
-                                ) {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.set_mode(&pid, path.as_ref(), chmod_req.mode).map_err(
+                                        |e| {
+                                            let errno =
+                                                path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                            (e, errno)
+                                        },
+                                    )
+                                };
+                                match result {
                                     Ok(()) => {
                                         let response = Response::chmod();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("chmod failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4303,22 +4423,24 @@ pub fn handle_client_connection_with_options(
                             Request::Unlink((_version, unlink_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let path = String::from_utf8_lossy(&unlink_req.path).to_string();
-                                match daemon
-                                    .lock()
-                                    .unwrap()
-                                    .core
-                                    .lock()
-                                    .unwrap()
-                                    .unlink(&pid, path.as_ref())
-                                {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.unlink(&pid, path.as_ref()).map_err(|e| {
+                                        let errno =
+                                            path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                        (e, errno)
+                                    })
+                                };
+                                match result {
                                     Ok(()) => {
                                         let response = Response::unlink();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("unlink failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4377,16 +4499,21 @@ pub fn handle_client_connection_with_options(
                                         }
                                         other => other,
                                     }
+                                    .map_err(|e| {
+                                        let errno =
+                                            path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                        (e, errno)
+                                    })
                                 };
                                 match result {
                                     Ok(()) => {
                                         let response = Response::remove();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("remove failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4395,22 +4522,24 @@ pub fn handle_client_connection_with_options(
                             Request::Rmdir((_version, rmdir_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let path = String::from_utf8_lossy(&rmdir_req.path).to_string();
-                                match daemon
-                                    .lock()
-                                    .unwrap()
-                                    .core
-                                    .lock()
-                                    .unwrap()
-                                    .rmdir(&pid, path.as_ref())
-                                {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.rmdir(&pid, path.as_ref()).map_err(|e| {
+                                        let errno =
+                                            path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                        (e, errno)
+                                    })
+                                };
+                                match result {
                                     Ok(()) => {
                                         let response = Response::rmdir();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("rmdir failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4419,19 +4548,24 @@ pub fn handle_client_connection_with_options(
                             Request::Mkdir((_version, mkdir_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let path = String::from_utf8_lossy(&mkdir_req.path).to_string();
-                                match daemon.lock().unwrap().core.lock().unwrap().mkdir(
-                                    &pid,
-                                    path.as_ref(),
-                                    mkdir_req.mode,
-                                ) {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.mkdir(&pid, path.as_ref(), mkdir_req.mode).map_err(|e| {
+                                        let errno =
+                                            path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                        (e, errno)
+                                    })
+                                };
+                                match result {
                                     Ok(()) => {
                                         let response = Response::mkdir();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("mkdir failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4721,19 +4855,31 @@ pub fn handle_client_connection_with_options(
                                     break 'dispatch;
                                 }
 
-                                match daemon.lock().unwrap().core.lock().unwrap().rename(
-                                    &pid,
-                                    old_path.as_ref(),
-                                    new_path.as_ref(),
-                                ) {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.rename(&pid, old_path.as_ref(), new_path.as_ref()).map_err(
+                                        |e| {
+                                            let errno = rename_error_to_errno(
+                                                &core,
+                                                &pid,
+                                                &e,
+                                                old_path.as_ref(),
+                                                new_path.as_ref(),
+                                            );
+                                            (e, errno)
+                                        },
+                                    )
+                                };
+                                match result {
                                     Ok(()) => {
                                         let response = Response::rename();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("rename failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4787,19 +4933,31 @@ pub fn handle_client_connection_with_options(
                                     String::from_utf8_lossy(&link_req.old_path).to_string();
                                 let new_path =
                                     String::from_utf8_lossy(&link_req.new_path).to_string();
-                                match daemon.lock().unwrap().core.lock().unwrap().link(
-                                    &pid,
-                                    old_path.as_ref(),
-                                    new_path.as_ref(),
-                                ) {
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    core.link(&pid, old_path.as_ref(), new_path.as_ref()).map_err(
+                                        |e| {
+                                            let errno = two_path_error_to_errno(
+                                                &core,
+                                                &pid,
+                                                &e,
+                                                old_path.as_ref(),
+                                                new_path.as_ref(),
+                                            );
+                                            (e, errno)
+                                        },
+                                    )
+                                };
+                                match result {
                                     Ok(()) => {
                                         let response = Response::link();
                                         send_response(&mut stream, &response);
                                     }
-                                    Err(e) => {
+                                    Err((e, errno)) => {
                                         let response = Response::error(
                                             format!("link failed: {}", e),
-                                            Some(fs_error_to_errno(&e)),
+                                            Some(errno),
                                         );
                                         send_response(&mut stream, &response);
                                     }
@@ -4842,23 +5000,32 @@ pub fn handle_client_connection_with_options(
                                     link_req.kind,
                                 ) {
                                     Some(kind) => {
-                                        daemon.lock().unwrap().core.lock().unwrap().create_link(
+                                        let daemon_guard = daemon.lock().unwrap();
+                                        let core = daemon_guard.core.lock().unwrap();
+                                        core.create_link(
                                             &pid,
                                             path.as_ref(),
                                             &target,
                                             kind,
                                             link_req.on_existing,
                                         )
+                                        .map_err(|e| {
+                                            let errno =
+                                                path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                            (e, errno)
+                                        })
                                     }
                                     None => {
-                                        Err(agentharborfs_core::error::FsError::InvalidArgument)
+                                        let e = agentharborfs_core::error::FsError::InvalidArgument;
+                                        let errno = fs_error_to_errno(&e);
+                                        Err((e, errno))
                                     }
                                 };
                                 let response = match result {
                                     Ok(()) => Response::link_create(),
-                                    Err(e) => Response::error(
+                                    Err((e, errno)) => Response::error(
                                         format!("link_create failed: {}", e),
-                                        Some(fs_error_to_errno(&e)),
+                                        Some(errno),
                                     ),
                                 };
                                 send_response(&mut stream, &response);
@@ -5890,6 +6057,23 @@ pub(crate) fn windows_fd_open(
         ),
         Err(e) => {
             use agentharborfs_core::error::FsError;
+            // A missing directory on the way — not a missing last
+            // component — is a missing path on Windows
+            // (`STATUS_OBJECT_PATH_NOT_FOUND`); see `path_error_to_errno`.
+            let errno = {
+                let daemon_guard = daemon.lock().unwrap();
+                let core_guard = daemon_guard.core.lock().unwrap();
+                path_error_to_errno(&core_guard, &PID::new(caller_pid), &e, &host_path)
+            };
+            if errno == agentharborfs_proto::PATH_NOT_FOUND_ERRNO {
+                return Response::error(
+                    format!(
+                        "fd_open(windows): a directory on the way to '{}' is missing",
+                        path_str
+                    ),
+                    Some(errno),
+                );
+            }
             // Translate the structured FsError into the same POSIX errno the
             // Unix flow uses on the wire.  The shim translates from POSIX
             // errno to Win32 GetLastError on its end.
@@ -6507,5 +6691,150 @@ mod error_translation_tests {
                  a per-file KBP fallback request"
             );
         }
+    }
+}
+
+/// What the daemon sends for a path that names nothing: a missing last
+/// component stays `ENOENT`, a missing directory on the way is
+/// `PATH_NOT_FOUND_ERRNO` on Windows (`Local-Sandboxing-on-Windows.md`
+/// § 1.2; `issues/2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found.md`).
+#[cfg(test)]
+mod path_not_found_tests {
+    use super::{fs_error_to_errno, path_error_to_errno, rename_error_to_errno};
+    use agentharborfs_core::FsCore;
+    use agentharborfs_core::config::{
+        BackstoreMode, CopyUpMode, FsConfig, InterposeConfig, MaterializationMode,
+        OutsideWorkspacePolicy, OverlayConfig, PathPolicyConfig,
+    };
+    use agentharborfs_core::error::{FORWARDING_UNAVAILABLE_ERRNO, FsError};
+    use agentharborfs_proto::PATH_NOT_FOUND_ERRNO;
+
+    /// The refined code is its own: no `FsError` travels on it, and it is
+    /// not the forwarding decline.
+    #[test]
+    fn path_not_found_errno_is_unique() {
+        let all = [
+            FsError::NotFound,
+            FsError::AlreadyExists,
+            FsError::AccessDenied,
+            FsError::OperationNotPermitted,
+            FsError::InvalidArgument,
+            FsError::InvalidName,
+            FsError::NotADirectory,
+            FsError::IsADirectory,
+            FsError::Busy,
+            FsError::DirectoryNotEmpty,
+            FsError::TooManyOpenFiles,
+            FsError::BadFileDescriptor,
+            FsError::NoSpace,
+            FsError::Unsupported,
+            FsError::NotImplemented,
+            FsError::PathOutsideWorkspace,
+            FsError::ReadOnlyFilesystem,
+            FsError::TooManySymlinks,
+            FsError::NameTooLong,
+            FsError::CrossDeviceLink,
+            FsError::ForwardingUnavailable,
+            FsError::Io(std::io::Error::other("x")),
+        ];
+        assert_ne!(PATH_NOT_FOUND_ERRNO, FORWARDING_UNAVAILABLE_ERRNO);
+        for e in &all {
+            assert_ne!(fs_error_to_errno(e), PATH_NOT_FOUND_ERRNO, "{e:?}");
+        }
+    }
+
+    /// An interpose core over a workspace holding `rd/file.txt` and
+    /// `rd/spare.txt`, as the Windows daemon runs it.
+    fn interpose_core() -> (tempfile::TempDir, tempfile::TempDir, FsCore) {
+        let ws = tempfile::tempdir().expect("workspace");
+        let bs = tempfile::tempdir().expect("backstore");
+        std::fs::create_dir_all(ws.path().join("rd")).expect("rd");
+        std::fs::write(ws.path().join("rd").join("file.txt"), "FILE").expect("file.txt");
+        std::fs::write(ws.path().join("rd").join("spare.txt"), "SPARE").expect("spare.txt");
+        let core = FsCore::new(FsConfig {
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+                safety_net_subst: true,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(ws.path().to_path_buf()),
+                copyup_mode: CopyUpMode::Lazy,
+                visible_subdir: None,
+                materialization: MaterializationMode::Lazy,
+                require_reflink: false,
+                path_policy: PathPolicyConfig {
+                    workspace_roots: vec![ws.path().to_path_buf()],
+                    writable_carveouts: vec![],
+                    overlay_paths: vec![],
+                    blacklisted_paths: vec![],
+                    default_outside_policy: OutsideWorkspacePolicy::ReadOnly,
+                },
+            },
+            backstore: BackstoreMode::HostFs {
+                root: bs.path().to_path_buf(),
+                prefer_native_snapshots: false,
+            },
+            case_sensitivity: agentharborfs_core::config::default_case_sensitivity_for_host(),
+            ..Default::default()
+        })
+        .expect("FsCore");
+        (ws, bs, core)
+    }
+
+    #[test]
+    fn a_missing_directory_on_the_way_is_sent_as_a_missing_path_on_windows() {
+        let (ws, _bs, core) = interpose_core();
+        let pid = core.register_process(4242, 0, 0, 0);
+        let at = |rel: &str| ws.path().join(rel);
+        // On Windows the host tells a missing path from a missing name; the
+        // Unix daemons keep POSIX's answer (`fs_error_to_errno`).
+        for (rel, want) in [
+            ("rd/never", 2),
+            ("never", 2),
+            ("rd/never/x.txt", PATH_NOT_FOUND_ERRNO),
+            ("never/deeper/x.txt", PATH_NOT_FOUND_ERRNO),
+            ("rd/file.txt/x", PATH_NOT_FOUND_ERRNO),
+        ] {
+            let e = core.lstat(&pid, &at(rel)).expect_err(rel);
+            let want = if cfg!(windows) {
+                want
+            } else {
+                fs_error_to_errno(&e)
+            };
+            assert_eq!(
+                path_error_to_errno(&core, &pid, &e, &at(rel)),
+                want,
+                "{rel}: {e:?}"
+            );
+        }
+
+        // A rename: the source is looked up first, then the new name's
+        // directory; a new name below a file is `EINVAL` on the host.
+        let spare = at("rd/spare.txt");
+        for (from, to, want) in [
+            (at("rd/never.txt"), at("rd/x.txt"), 2),
+            (at("rd/never/x.txt"), at("rd/x.txt"), PATH_NOT_FOUND_ERRNO),
+            (spare.clone(), at("rd/never/x.txt"), PATH_NOT_FOUND_ERRNO),
+            (spare.clone(), at("rd/file.txt/x"), 22),
+        ] {
+            let e = core.rename(&pid, &from, &to).expect_err("rename");
+            let want = if cfg!(windows) {
+                want
+            } else {
+                fs_error_to_errno(&e)
+            };
+            assert_eq!(
+                rename_error_to_errno(&core, &pid, &e, &from, &to),
+                want,
+                "{} -> {}: {e:?}",
+                from.display(),
+                to.display()
+            );
+        }
+        assert!(spare.is_file(), "the host keeps its file");
     }
 }

@@ -136,10 +136,30 @@
 //!   sorted and joined with `,`.
 //! * `delete <key> <path>` — `DeleteFileW`.
 //! * `rmdir <key> <path>` — `RemoveDirectoryW`.
+//! * `mkdir <key> <path>` — `CreateDirectoryW`.
 //! * `rmdir-disposition <key> <path>` — remove a directory as the native API
 //!   (and MSYS/Cygwin `rmdir`) does: open it for `DELETE`, set
 //!   `FileDispositionInfo` (`<key>_SET`), close, and report whether the
 //!   name is still there (`<key>_AFTER`, its attributes or `ERR:2`).
+//! * `missing <key> <path> <spare>` — every path-based call a program makes
+//!   on a name, run on `path`, which does not exist
+//!   (`Local-Sandboxing-on-Windows.md` § 1.2). Windows tells a missing
+//!   *name* (`ERROR_FILE_NOT_FOUND`, `STATUS_OBJECT_NAME_NOT_FOUND`) from a
+//!   missing *path* — a component before the last that is not there or is
+//!   not a directory (`ERROR_PATH_NOT_FOUND`, `STATUS_OBJECT_PATH_NOT_FOUND`)
+//!   — and `mkdir -p`, build scripts and runtimes branch on the difference.
+//!   Keys `<key>_<CALL>`: `FIND_IN` (`FindFirstFileW` of `<path>\*`), `FIND`
+//!   (`FindFirstFileW` of `<path>`), `ATTRS` (`GetFileAttributesW`),
+//!   `ATTRS_EX` (`GetFileAttributesExW`), `OPEN` (`CreateFileW`
+//!   `OPEN_EXISTING`, backup semantics), `NT_OPEN` / `NT_OPEN_DIR`
+//!   (`NtOpenFile`, the second with `FILE_DIRECTORY_FILE`), `NT_ATTRS`
+//!   (`NtQueryAttributesFile`), `RMDIR` (`RemoveDirectoryW`), `DELETE`
+//!   (`DeleteFileW`), `MOVE_FROM` (`MoveFileExW` of `<path>` to a free name
+//!   beside `<spare>`), and the calls that make `<path>`, each undone when it
+//!   succeeds: `MOVE_TO` (`MoveFileExW` of the existing file `<spare>` to
+//!   `<path>`), `MKDIR` (`CreateDirectoryW`), `CREATE_NEW` (`CreateFileW`
+//!   `CREATE_NEW`) and `NT_CREATE` (`NtCreateFile` `FILE_CREATE`). A Win32
+//!   failure is `ERR:<code>`, an NT one `ERR:<NTSTATUS hex>`.
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -3590,6 +3610,237 @@ mod win {
         );
     }
 
+    // ─── `missing`: what each path-based call says about a name that is not there
+
+    /// `FILE_READ_ATTRIBUTES`, the least access an open can ask for.
+    const MISSING_READ_ATTRIBUTES: u32 = 0x80;
+    /// `FILE_OPEN_FOR_BACKUP_INTENT`: an open that may name a directory.
+    const MISSING_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
+    /// `FILE_DIRECTORY_FILE`.
+    const MISSING_DIRECTORY_FILE: u32 = 0x1;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtOpenFile(
+            handle: *mut HANDLE,
+            access: u32,
+            object_attributes: *mut ObjectAttributes,
+            iosb: *mut IoStatusBlock,
+            share: u32,
+            options: u32,
+        ) -> i32;
+        fn NtQueryAttributesFile(
+            object_attributes: *mut ObjectAttributes,
+            basic_information: *mut core::ffi::c_void,
+        ) -> i32;
+        fn NtClose(handle: HANDLE) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesExW(path: *const u16, level: u32, info: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Run `f` with the `OBJECT_ATTRIBUTES` of the NT name `\??\<path>`
+    /// (case-insensitive, as the Win32 layer opens it) and return what it
+    /// returns: `Ok` for a success `NTSTATUS`, the status in hex otherwise.
+    fn nt_call(path: &str, f: impl FnOnce(*mut ObjectAttributes) -> i32) -> Result<(), String> {
+        let mut name: Vec<u16> = format!(r"\??\{path}").encode_utf16().collect();
+        let mut name_us = UnicodeString {
+            length: (name.len() * 2) as u16,
+            maximum_length: (name.len() * 2) as u16,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut object = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: std::ptr::null_mut(),
+            object_name: &mut name_us,
+            attributes: OBJ_CASE_INSENSITIVE_,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let status = f(&mut object);
+        if status < 0 {
+            Err(format!("{:#010x}", status as u32))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Print `<key>=OK` or `<key>=ERR:<status>` for an NT call's result.
+    fn print_nt(key: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => println!("{key}=OK"),
+            Err(status) => println!("{key}=ERR:{status}"),
+        }
+    }
+
+    /// `NtOpenFile(path)` with `access` and `options` (plus synchronous I/O
+    /// and backup intent), the handle closed again on success.
+    fn nt_open(path: &str, access: u32, options: u32) -> Result<(), String> {
+        nt_call(path, |object| {
+            let mut handle: HANDLE = std::ptr::null_mut();
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: every pointer is live for the call.
+            let status = unsafe {
+                NtOpenFile(
+                    &mut handle,
+                    access | SYNCHRONIZE_,
+                    object,
+                    &mut iosb,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_SYNCHRONOUS_IO_NONALERT | MISSING_OPEN_FOR_BACKUP_INTENT | options,
+                )
+            };
+            if status >= 0 {
+                // SAFETY: closes the handle opened above.
+                unsafe { NtClose(handle) };
+            }
+            status
+        })
+    }
+
+    /// `FindFirstFileW(pattern)`: `Ok` (the handle closed again) or the
+    /// last-error value.
+    fn find_first(pattern: &str) -> Result<String, u32> {
+        let wide = to_wide(pattern);
+        // SAFETY: an all-zero WIN32_FIND_DATAW is a valid output buffer.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated; `data` is writable.
+        let h = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: closes the find handle opened above.
+        unsafe { FindClose(h) };
+        Ok(String::new())
+    }
+
+    /// `missing <key> <path> <spare>`: see the module documentation. A call
+    /// that makes `path` is undone when it succeeds, so the calls after it
+    /// still find nothing there.
+    fn missing(key: &str, path: &str, spare: &str) {
+        let k = |call: &str| format!("{key}_{call}");
+        let wide = to_wide(path);
+        print_result(&k("FIND_IN"), find_first(&format!(r"{path}\*")));
+        print_result(&k("FIND"), find_first(path));
+        print_result(&k("ATTRS"), attributes(path).map(|_| String::new()));
+        // WIN32_FILE_ATTRIBUTE_DATA (GetFileExInfoStandard) is 36 bytes.
+        let mut data = [0u8; 36];
+        // SAFETY: `wide` is NUL-terminated; `data` holds the reply.
+        let attrs_ex = unsafe { GetFileAttributesExW(wide.as_ptr(), 0, data.as_mut_ptr().cast()) };
+        print_result(&k("ATTRS_EX"), bool_result(attrs_ex));
+        let opened = open_with(
+            path,
+            MISSING_READ_ATTRIBUTES,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        )
+        .map(|h| {
+            // SAFETY: closes the handle opened above.
+            unsafe { CloseHandle(h) };
+            String::new()
+        });
+        print_result(&k("OPEN"), opened);
+        print_nt(&k("NT_OPEN"), nt_open(path, MISSING_READ_ATTRIBUTES, 0));
+        print_nt(
+            &k("NT_OPEN_DIR"),
+            nt_open(path, FILE_LIST_DIRECTORY_, MISSING_DIRECTORY_FILE),
+        );
+        print_nt(
+            &k("NT_ATTRS"),
+            nt_call(path, |object| {
+                // FILE_BASIC_INFORMATION is 40 bytes.
+                let mut basic = [0u8; 40];
+                // SAFETY: `object` is live; `basic` holds the reply.
+                unsafe { NtQueryAttributesFile(object, basic.as_mut_ptr().cast()) }
+            }),
+        );
+        // SAFETY: `wide` is NUL-terminated.
+        print_result(
+            &k("RMDIR"),
+            bool_result(unsafe { RemoveDirectoryW(wide.as_ptr()) }),
+        );
+        // SAFETY: `wide` is NUL-terminated.
+        print_result(
+            &k("DELETE"),
+            bool_result(unsafe { DeleteFileW(wide.as_ptr()) }),
+        );
+
+        let spare_w = to_wide(spare);
+        let aside = to_wide(&format!("{spare}.moved-from-{key}"));
+        // SAFETY: both names are NUL-terminated.
+        let moved_from = bool_result(unsafe { MoveFileExW(wide.as_ptr(), aside.as_ptr(), 0) });
+        if moved_from.is_ok() {
+            // SAFETY: both names are NUL-terminated.
+            unsafe { MoveFileExW(aside.as_ptr(), wide.as_ptr(), 0) };
+        }
+        print_result(&k("MOVE_FROM"), moved_from);
+        // SAFETY: both names are NUL-terminated.
+        let moved_to = bool_result(unsafe { MoveFileExW(spare_w.as_ptr(), wide.as_ptr(), 0) });
+        if moved_to.is_ok() {
+            // SAFETY: both names are NUL-terminated.
+            let back = bool_result(unsafe { MoveFileExW(wide.as_ptr(), spare_w.as_ptr(), 0) });
+            print_result(&k("MOVE_BACK"), back);
+        }
+        print_result(&k("MOVE_TO"), moved_to);
+
+        // SAFETY: `wide` is NUL-terminated; no security attributes.
+        let made = bool_result(unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) });
+        if made.is_ok() {
+            // SAFETY: `wide` is NUL-terminated.
+            unsafe { RemoveDirectoryW(wide.as_ptr()) };
+        }
+        print_result(&k("MKDIR"), made);
+        let created = open_with(path, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
+            // SAFETY: closes the handle opened above; `wide` is NUL-terminated.
+            unsafe {
+                CloseHandle(h);
+                DeleteFileW(wide.as_ptr());
+            }
+            String::new()
+        });
+        print_result(&k("CREATE_NEW"), created);
+        print_nt(
+            &k("NT_CREATE"),
+            nt_call(path, |object| {
+                let mut handle: HANDLE = std::ptr::null_mut();
+                let mut iosb = IoStatusBlock {
+                    status: 0,
+                    information: 0,
+                };
+                // SAFETY: every pointer is live for the call.
+                let status = unsafe {
+                    NtCreateFile(
+                        &mut handle,
+                        GENERIC_WRITE | DELETE_ | SYNCHRONIZE_,
+                        object,
+                        &mut iosb,
+                        std::ptr::null(),
+                        FILE_ATTRIBUTE_NORMAL,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        FILE_CREATE,
+                        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if status >= 0 {
+                    // SAFETY: closes the handle opened above; `wide` is
+                    // NUL-terminated.
+                    unsafe {
+                        NtClose(handle);
+                        DeleteFileW(wide.as_ptr());
+                    }
+                }
+                status
+            }),
+        );
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -3688,6 +3939,19 @@ mod win {
                 print_result(
                     &arg(2),
                     bool_result(unsafe { RemoveDirectoryW(wide.as_ptr()) }),
+                );
+                std::process::ExitCode::SUCCESS
+            }
+            "missing" => {
+                missing(&arg(2), &arg(3), &arg(4));
+                std::process::ExitCode::SUCCESS
+            }
+            "mkdir" => {
+                let wide = to_wide(&arg(3));
+                // SAFETY: `wide` is NUL-terminated; no security attributes.
+                print_result(
+                    &arg(2),
+                    bool_result(unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) }),
                 );
                 std::process::ExitCode::SUCCESS
             }

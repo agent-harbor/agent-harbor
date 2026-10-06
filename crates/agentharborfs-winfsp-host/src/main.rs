@@ -71,10 +71,10 @@ use {
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DIRECTORY_NOT_EMPTY,
-        STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_DEVICE_REQUEST,
-        STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION,
-        STATUS_OBJECT_NAME_NOT_FOUND,
+        ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
+        STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
+        STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
+        STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
@@ -1708,6 +1708,13 @@ impl AgentHarborFsWinFsp {
     }
 
     fn passthrough_io_error(err: &std::io::Error) -> FspError {
+        // Rust folds `ERROR_FILE_NOT_FOUND` and `ERROR_PATH_NOT_FOUND` into
+        // one `NotFound` kind; the host told them apart — a missing name
+        // versus a missing directory on the way — and so must the answer
+        // (`Local-Sandboxing-on-Windows.md` § 1.2).
+        if err.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) {
+            return FspError::NTSTATUS(STATUS_OBJECT_PATH_NOT_FOUND);
+        }
         match err.kind() {
             std::io::ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
             std::io::ErrorKind::PermissionDenied => FspError::NTSTATUS(STATUS_ACCESS_DENIED),
@@ -2087,6 +2094,29 @@ impl AgentHarborFsWinFsp {
 
     fn fs_not_found<T>() -> WinFspResult<T> {
         Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))
+    }
+
+    /// [`Self::map_fs_error`] for an error of a lookup of `path` in
+    /// `branch`: a path that names nothing because a directory on the way is
+    /// missing (or is a file) is `STATUS_OBJECT_PATH_NOT_FOUND`, as NTFS
+    /// reports it, and a missing last component
+    /// `STATUS_OBJECT_NAME_NOT_FOUND` (`FsCore::missing_component_in_branch`;
+    /// `Local-Sandboxing-on-Windows.md` § 1.2).
+    fn map_branch_fs_error(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        err: agentharborfs_core::FsError,
+    ) -> FspError {
+        use agentharborfs_core::MissingComponent;
+        if matches!(err, FsError::NotFound | FsError::NotADirectory)
+            && self.core.missing_component_in_branch(branch, pid, path)
+                == MissingComponent::Directory
+        {
+            return FspError::NTSTATUS(STATUS_OBJECT_PATH_NOT_FOUND);
+        }
+        Self::map_fs_error(err)
     }
 
     fn map_fs_error(err: agentharborfs_core::FsError) -> FspError {
@@ -2861,7 +2891,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let attrs = self
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                    .map_err(|e| self.map_branch_fs_error(branch_id, &pid, &branch_path, e))?;
                 Ok(FileSecurity {
                     reparse: false,
                     sz_security_descriptor: 0,
@@ -3046,7 +3076,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let attrs = self
                     .core
                     .getattr_in_branch(branch_id, &pid, &branch_path)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                    .map_err(|e| self.map_branch_fs_error(branch_id, &pid, &branch_path, e))?;
                 let info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
                 if attrs.is_symlink {
                     // The link node itself (M4): WinFsp resolves a link for an
@@ -3252,7 +3282,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let handle_id = if is_dir_create {
                     self.core
                         .mkdir_in_branch(branch_id, &pid, &branch_path, 0o755)
-                        .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                        .map_err(|e| self.map_branch_fs_error(branch_id, &pid, &branch_path, e))?;
                     self.core
                         .opendir_in_branch(branch_id, &pid, &branch_path)
                         .map_err(AgentHarborFsWinFsp::map_fs_error)?
@@ -3265,7 +3295,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     opts.create = true;
                     self.core
                         .create_in_branch(branch_id, &pid, &branch_path, &opts)
-                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                        .map_err(|e| self.map_branch_fs_error(branch_id, &pid, &branch_path, e))?
                 };
 
                 let attrs = self
@@ -6928,6 +6958,36 @@ mod passthrough_write_policy_tests {
                  classifier and resolver disagree, so fail closed"
             );
         }
+    }
+
+    /// A host path the adapter passes through answers a missing directory
+    /// on the way as the host does — `STATUS_OBJECT_PATH_NOT_FOUND` — and a
+    /// missing last component as `STATUS_OBJECT_NAME_NOT_FOUND`
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2). Until 2026-10-06 both were
+    /// the latter: Rust's `NotFound` kind covers both host codes.
+    #[test]
+    fn a_missing_host_path_is_told_from_a_missing_host_name() {
+        let status = |path: &std::path::Path| {
+            let err = std::fs::metadata(path).expect_err("nothing is there");
+            match AgentHarborFsWinFsp::passthrough_io_error(&err) {
+                FspError::NTSTATUS(status) => status,
+                _ => panic!("{}: not an NTSTATUS", path.display()),
+            }
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file.txt"), "FILE").expect("file.txt");
+        assert_eq!(
+            status(&dir.path().join("never")),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+        assert_eq!(
+            status(&dir.path().join("never").join("x.txt")),
+            STATUS_OBJECT_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            status(&dir.path().join("file.txt").join("x")),
+            STATUS_OBJECT_PATH_NOT_FOUND
+        );
     }
 }
 

@@ -11796,6 +11796,272 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
     );
 }
 
+/// **A call on a name that is not there says whether the name or the path to
+/// it is missing, as on the host** (`Local-Sandboxing-on-Windows.md` § 1.2 —
+/// the APIs that report on an operation answer as they would outside the
+/// sandbox).
+///
+/// Windows resolves a path one component at a time and tells the two
+/// failures apart: a missing last component is `ERROR_FILE_NOT_FOUND` (2) /
+/// `STATUS_OBJECT_NAME_NOT_FOUND`, and a component before it that is missing
+/// or is not a directory is `ERROR_PATH_NOT_FOUND` (3) /
+/// `STATUS_OBJECT_PATH_NOT_FOUND`
+/// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>,
+/// "Return value"; <https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499->).
+/// `FindFirstFileW` opens the directory part of its pattern, so a pattern in
+/// a directory that is not there is `ERROR_PATH_NOT_FOUND`
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilew>).
+/// Programs branch on the difference: `mkdir -p` creates the parents on
+/// `ERROR_PATH_NOT_FOUND`, MSYS2/Cygwin turn the two into `ENOENT` and
+/// `ENOTDIR`-like answers, build scripts tell "no such directory" from "no
+/// such file".
+///
+/// The host workspace holds `rd\file.txt`, `rd\spare.txt` and
+/// `rd\two\one.txt`. On an identical host copy and, in the session, on the
+/// interpose transport (§ 5.8 map on) and the WinFsp transport, the same
+/// sequence first removes `two` (its file, then itself) and creates the
+/// directory `made` — so the branch holds a removed lower directory and a
+/// directory of its own — and then runs `drive_alias_probe missing` (every
+/// path-based call: `FindFirstFileW` on `<path>\*` and on `<path>`,
+/// `GetFileAttributes{,Ex}W`, `CreateFileW(OPEN_EXISTING)`, `NtOpenFile`,
+/// `NtQueryAttributesFile`, `RemoveDirectoryW`, `DeleteFileW`, `MoveFileExW`
+/// from and to the name, `CreateDirectoryW`, `CreateFileW(CREATE_NEW)`,
+/// `NtCreateFile(FILE_CREATE)`) on names whose last component is missing and
+/// on names below a missing directory or below a file — in the lower layer,
+/// in the removed directory, in the branch's own directory and at the
+/// workspace root — and, for the calls that only look, on names beside the
+/// workspace (read-only passthrough, served by the WinFsp adapter through
+/// the § 5.8 map). Every answer must be the host's.
+///
+/// Measured on `origin/agents` ec3e088bb, both transports alike: 114 of the cells
+/// differed from the host. A name below a missing directory reported a
+/// missing *name* on every call (`ERR:2`, `0xc0000034`), and so did a
+/// `FindFirstFileW` in a missing directory; a name below a file reported
+/// `ERROR_DIRECTORY` or `STATUS_NOT_A_DIRECTORY` (and its
+/// `FindFirstFileW` `ERROR_IO_DEVICE`); a host path beside the workspace
+/// below a missing directory `ERR:2`; and `CreateFileW(CREATE_NEW)` /
+/// `NtCreateFile(FILE_CREATE)` below a missing directory inside one the
+/// session made *succeeded*, making the missing directory in the backstore
+/// (`issues/2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found.md`,
+/// closed by this test's commit).
+#[test]
+fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
+    const TEST: &str = "a_missing_path_is_told_from_a_missing_name";
+    /// The steps that shape the tree before the probes: (subcommand, key,
+    /// path relative to the base).
+    const SETUP: &[(&str, &str, &str)] = &[
+        ("delete", "SETUP_DEL_ONE", r"rd\two\one.txt"),
+        ("rmdir", "SETUP_RM_TWO", r"rd\two"),
+        ("mkdir", "SETUP_MADE", r"rd\made"),
+    ];
+    /// The names probed: (key, path relative to the base). None exists.
+    const CASES: &[(&str, &str)] = &[
+        // The last component is missing.
+        ("LEAF", r"rd\never"),
+        // Not `rd\two` itself: an open of the removed directory brings it
+        // back (`issues/2026-10-06-opening-a-removed-workspace-directory-brings-it-back.md`).
+        ("LEAF_IN_MADE", r"rd\made\x.txt"),
+        ("LEAF_TOP", "top-never"),
+        // A component before the last is missing.
+        ("PARENT", r"rd\never\x.txt"),
+        ("PARENT_DEEP", r"rd\never\deeper\x.txt"),
+        ("PARENT_REMOVED", r"rd\two\one.txt"),
+        ("PARENT_IN_MADE", r"rd\made\gone\x.txt"),
+        ("PARENT_TOP", r"top-never\x.txt"),
+        // A component before the last is a file.
+        ("UNDER_FILE", r"rd\file.txt\x"),
+        ("UNDER_FILE_DEEP", r"rd\file.txt\x\y"),
+        // Outside the workspace, on the same drive: `@out` is a name beside
+        // the workspace directory that does not exist.
+        ("OUT_LEAF", "@out"),
+        ("OUT_PARENT", r"@out\x.txt"),
+    ];
+    /// The calls compared for the `OUT_` cases: those that only look. A host
+    /// path outside the workspace is read-only passthrough in the session
+    /// (§ 5.2), so a call that would change it is denied there by design.
+    const LOOKUPS: &[&str] = &[
+        "FIND_IN",
+        "FIND",
+        "ATTRS",
+        "ATTRS_EX",
+        "OPEN",
+        "NT_OPEN",
+        "NT_OPEN_DIR",
+        "NT_ATTRS",
+    ];
+
+    /// The tree every run starts from, under `base`.
+    fn make_tree(base: &std::path::Path) {
+        std::fs::create_dir_all(base.join(r"rd\two")).expect("tree directory");
+        for (file, content) in [
+            (r"rd\file.txt", "FILE"),
+            (r"rd\spare.txt", "SPARE"),
+            (r"rd\two\one.txt", "ONE"),
+        ] {
+            std::fs::write(base.join(file), content).expect("tree file");
+        }
+    }
+
+    /// The probe invocations, in order, on the tree under `base`.
+    fn invocations(base: &std::path::Path) -> Vec<Vec<String>> {
+        let out = {
+            let name = base.file_name().expect("base name").to_string_lossy();
+            base.with_file_name(format!("{name}-never"))
+        };
+        let at = |rel: &str| match rel.strip_prefix("@out") {
+            Some(rest) => format!("{}{rest}", out.display()),
+            None => base.join(rel).to_string_lossy().into_owned(),
+        };
+        let mut calls: Vec<Vec<String>> = SETUP
+            .iter()
+            .map(|(sub, key, rel)| vec![sub.to_string(), key.to_string(), at(rel)])
+            .collect();
+        calls.extend(CASES.iter().map(|(key, rel)| {
+            vec![
+                "missing".to_string(),
+                key.to_string(),
+                at(rel),
+                at(r"rd\spare.txt"),
+            ]
+        }));
+        calls
+    }
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+
+    // The host's answers, on a copy of the tree.
+    let host_copy = tempfile::tempdir().expect("host copy");
+    make_tree(host_copy.path());
+    let mut host = std::collections::BTreeMap::new();
+    for call in invocations(host_copy.path()) {
+        let args: Vec<&std::ffi::OsStr> = call.iter().map(std::ffi::OsStr::new).collect();
+        host.extend(host_probe_report(&args));
+    }
+    // The rule is stated against the host: the matrix must hold both
+    // answers there, on every route a program takes.
+    for (key, want) in [
+        ("SETUP_RM_TWO", "OK"),
+        ("SETUP_MADE", "OK"),
+        ("LEAF_ATTRS", "ERR:2"),
+        ("LEAF_OPEN", "ERR:2"),
+        ("LEAF_NT_OPEN", "ERR:0xc0000034"),
+        ("LEAF_FIND_IN", "ERR:3"),
+        ("LEAF_FIND", "ERR:2"),
+        ("LEAF_MKDIR", "OK"),
+        ("PARENT_ATTRS", "ERR:3"),
+        ("PARENT_OPEN", "ERR:3"),
+        ("PARENT_NT_OPEN", "ERR:0xc000003a"),
+        ("PARENT_FIND_IN", "ERR:3"),
+        ("PARENT_DELETE", "ERR:3"),
+        ("PARENT_RMDIR", "ERR:3"),
+        ("PARENT_MOVE_FROM", "ERR:3"),
+        ("PARENT_MOVE_TO", "ERR:3"),
+        ("PARENT_MKDIR", "ERR:3"),
+        ("PARENT_CREATE_NEW", "ERR:3"),
+        ("PARENT_NT_CREATE", "ERR:0xc000003a"),
+        ("UNDER_FILE_ATTRS", "ERR:3"),
+        ("UNDER_FILE_NT_OPEN", "ERR:0xc000003a"),
+    ] {
+        assert_eq!(
+            host.get(key).map(String::as_str),
+            Some(want),
+            "{TEST}: the host answered {key} unexpectedly: {host:?}"
+        );
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        make_tree(workspace.path());
+        let calls: String = invocations(workspace.path())
+            .iter()
+            .map(|call| {
+                let quoted: Vec<String> = call.iter().map(|a| bash_single_quote(a)).collect();
+                format!("\"$P\" {}; ", quoted.join(" "))
+            })
+            .collect();
+        let script = format!(
+            "P={probe}; {calls}echo MISSING_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let mut lines = Vec::new();
+        if !output.stdout.contains("MISSING_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        for (key, want) in &host {
+            let cell = got.get(key).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {key}: host={want} sandbox={cell}"));
+            let compared = match key.strip_prefix("OUT_") {
+                Some(rest) => LOOKUPS
+                    .iter()
+                    .any(|call| rest.strip_suffix(call).is_some_and(|case| case.ends_with('_'))),
+                None => true,
+            };
+            if compared && cell != want {
+                violations.push(format!(
+                    "({label}) {key}: the sandbox reports `{cell}`, the host `{want}`"
+                ));
+            }
+        }
+
+        // Nothing reached the host workspace.
+        for file in [r"rd\file.txt", r"rd\spare.txt", r"rd\two\one.txt"] {
+            if !workspace.path().join(file).is_file() {
+                violations.push(format!("({label}) the host's {file} is gone"));
+            }
+        }
+        if workspace.path().join(r"rd\made").exists() {
+            violations.push(format!("({label}) rd\\made reached the host"));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A session whose roots span two drives runs like a single-drive one.**
 ///
 /// `Local-Sandboxing-on-Windows.md` § 5.8 redirects every drive a session's

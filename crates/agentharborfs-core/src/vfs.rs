@@ -55,8 +55,8 @@ use crate::storage::StorageBackend;
 use crate::{
     AgentHarborFsSnapshotIdentifier, AgentHarborFsSnapshotMetadata, Attributes, BackstoreInfo,
     BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig,
-    FsStats, HandleId, LinkKind, LockKind, LockRange, OpenOptions, ShareMode, SnapshotId,
-    SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
+    FsStats, HandleId, LinkKind, LockKind, LockRange, MissingComponent, OpenOptions, ShareMode,
+    SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
 };
 
 use crate::{Backstore, LowerFs, ObjectIdentity};
@@ -9306,6 +9306,12 @@ impl FsCore {
                             // ENOENT even though the file is sitting in
                             // the backstore.
                             if create {
+                                // A name is made only in a directory that is there: a
+                                // create below a missing directory (or a file) fails as
+                                // on the host, where it is `STATUS_OBJECT_PATH_NOT_FOUND`
+                                // (`Local-Sandboxing-on-Windows.md` § 1.2), instead of
+                                // making the missing directories in the backstore.
+                                self.require_parent_directory(&pid_struct, path)?;
                                 let want_dir = (flags & platform::O_DIRECTORY) != 0;
                                 ensure_parent(&upper_path)?;
                                 if want_dir {
@@ -9333,6 +9339,12 @@ impl FsCore {
                         }
                     }
                 } else if create {
+                    // A name is made only in a directory that is there: a
+                    // create below a missing directory (or a file) fails as
+                    // on the host, where it is `STATUS_OBJECT_PATH_NOT_FOUND`
+                    // (`Local-Sandboxing-on-Windows.md` § 1.2), instead of
+                    // making the missing directories in the backstore.
+                    self.require_parent_directory(&pid_struct, path)?;
                     let want_dir = (flags & platform::O_DIRECTORY) != 0;
                     ensure_parent(&upper_path)?;
                     if want_dir {
@@ -11290,8 +11302,17 @@ impl FsCore {
             }
         }
 
-        // Read directory entries
-        let entries = self.readdir_plus(pid, path)?;
+        // Read directory entries. A file of the lower layer fails the host
+        // directory read with `ENOTDIR` / `ERROR_DIRECTORY`: report it as
+        // the structured `NotADirectory` it is, as a file node of the branch
+        // is, not as an I/O error — `FindFirstFileW("<file>\*")` answers
+        // `ERROR_DIRECTORY` (267) on the host, not `ERROR_IO_DEVICE`.
+        let entries = self.readdir_plus(pid, path).map_err(|e| match e {
+            FsError::Io(err) if err.kind() == io::ErrorKind::NotADirectory => {
+                FsError::NotADirectory
+            }
+            other => other,
+        })?;
 
         // Create directory handle
         let handle_id = self.allocate_handle_id();
@@ -12730,6 +12751,88 @@ impl FsCore {
         let _ = new_mode;
 
         Ok(())
+    }
+
+    /// Which component of `path` a lookup stopped at, for a path that names
+    /// nothing (an operation on it failed [`FsError::NotFound`] or
+    /// [`FsError::NotADirectory`]), in `pid`'s own view of the branch.
+    ///
+    /// POSIX reports both as `ENOENT` (or `ENOTDIR` for a file on the way),
+    /// but Windows tells them apart and programs branch on the difference: a
+    /// missing last component is `STATUS_OBJECT_NAME_NOT_FOUND` /
+    /// `ERROR_FILE_NOT_FOUND`, and a component before it that is missing or
+    /// is not a directory is `STATUS_OBJECT_PATH_NOT_FOUND` /
+    /// `ERROR_PATH_NOT_FOUND`
+    /// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>,
+    /// "Return value"). The Windows interpose daemon and the WinFsp adapter
+    /// answer with this so a sandboxed program hears what the host would tell
+    /// it (`Local-Sandboxing-on-Windows.md` § 1.2).
+    ///
+    /// The answer is [`MissingComponent::Directory`] when the directory part
+    /// of `path` (after `.` and `..` are resolved lexically) does not resolve
+    /// to a directory — it is missing, a component on the way to it is, or
+    /// it is a file — and [`MissingComponent::Name`] otherwise, including
+    /// when that cannot be decided (an access check, an I/O error): the
+    /// caller then keeps the error it has.
+    pub fn missing_component(&self, pid: &PID, path: &Path) -> MissingComponent {
+        Self::missing_component_by(path, |dir| {
+            self.stat(pid, dir)
+                .map(|stat| stat.st_mode & platform::S_IFMT == platform::S_IFDIR)
+        })
+    }
+
+    /// `Ok` when the directory that would hold `path` is there in `pid`'s
+    /// view — or in the session upper, where an unhooked call may have made
+    /// it without the overlay hearing of it — and [`FsError::NotFound`]
+    /// otherwise: the answer to a create of `path`, which the Windows daemon
+    /// reports as a missing path ([`Self::missing_component`]).
+    fn require_parent_directory(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        if self.missing_component(pid, path) == MissingComponent::Name {
+            return Ok(());
+        }
+        let upper_parent = self
+            .backstore_path_for_workspace_path(path)
+            .and_then(|upper| upper.parent().map(Path::to_path_buf));
+        if upper_parent.is_some_and(|parent| parent.is_dir()) {
+            return Ok(());
+        }
+        Err(FsError::NotFound)
+    }
+
+    /// [`Self::missing_component`] for a path of `branch` as the
+    /// branch-explicit entry points (`*_in_branch`, which the WinFsp adapter
+    /// serves `\branches\<id>\…` through) name it.
+    pub fn missing_component_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> MissingComponent {
+        Self::missing_component_by(path, |dir| {
+            self.getattr_in_branch(branch, pid, dir).map(|attrs| attrs.is_dir)
+        })
+    }
+
+    /// The rule of [`Self::missing_component`], given how to ask whether a
+    /// directory part is a directory.
+    fn missing_component_by(
+        path: &Path,
+        is_directory: impl FnOnce(&Path) -> FsResult<bool>,
+    ) -> MissingComponent {
+        let normalized = Self::lexically_normalize_path(path);
+        let Some(parent) = normalized.parent() else {
+            return MissingComponent::Name;
+        };
+        if parent.as_os_str().is_empty() {
+            return MissingComponent::Name;
+        }
+        match is_directory(parent) {
+            Ok(true) => MissingComponent::Name,
+            Ok(false) | Err(FsError::NotFound | FsError::NotADirectory) => {
+                MissingComponent::Directory
+            }
+            Err(_) => MissingComponent::Name,
+        }
     }
 
     /// Get file status (stat) for a path - follows symlinks

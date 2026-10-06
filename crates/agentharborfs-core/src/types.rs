@@ -540,6 +540,23 @@ impl Attributes {
     }
 }
 
+/// Which component of a path that names nothing a lookup stopped at
+/// (`FsCore::missing_component`).
+///
+/// POSIX answers `ENOENT` either way; Windows tells the two apart —
+/// `STATUS_OBJECT_NAME_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` for
+/// [`Self::Name`], `STATUS_OBJECT_PATH_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`
+/// for [`Self::Directory`]
+/// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissingComponent {
+    /// The last component: the directory that would hold it is there.
+    Name,
+    /// A component before the last: a directory on the way is missing, or
+    /// is not a directory.
+    Directory,
+}
+
 /// The kind of a link node (a `NodeKind::Symlink` in the branch).
 ///
 /// POSIX has one kind of symbolic link.  Windows has three link objects that

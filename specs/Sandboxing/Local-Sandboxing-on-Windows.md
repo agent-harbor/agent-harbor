@@ -83,6 +83,24 @@ workspace directory that is not empty there — lower-layer entries the session 
 entries it created — fails `ERROR_DIR_NOT_EMPTY` (145) as on the host, and one the session has
 emptied is removed ([AgentHarborFS.md § Copy-up Triggers & Whiteouts](../AgentHarborFS/AgentHarborFS.md#copy-up-triggers--whiteouts)).
 
+A name that is not there is reported as on the host, judged against the same view. Windows tells a
+missing **name** — the last component: `ERROR_FILE_NOT_FOUND` (2) / `STATUS_OBJECT_NAME_NOT_FOUND`
+— from a missing **path** — a component before it that is missing or is a file:
+`ERROR_PATH_NOT_FOUND` (3) / `STATUS_OBJECT_PATH_NOT_FOUND`
+([NtCreateFile](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile)),
+and `mkdir -p`, build scripts and runtimes branch on the difference. Every path-based call answers so
+in the workspace — `FindFirstFileW` (whose pattern's directory is never its last component, so a
+missing one is a missing path), `GetFileAttributes{,Ex}W`, `CreateFileW`, `NtCreateFile` /
+`NtOpenFile`, `NtQueryAttributesFile`, `RemoveDirectoryW`, `DeleteFileW`, `MoveFileExW` (a new name
+below a file is `ERROR_INVALID_PARAMETER`, as on NTFS), `CreateDirectoryW` — and so do host paths the
+WinFsp adapter passes through. A create below a missing directory fails, and makes nothing.
+POSIX has one `ENOENT` for both, so the core decides which component is missing in the session's
+view (`FsCore::missing_component`) and the Windows daemon sends the second as
+`agentharborfs_proto::PATH_NOT_FOUND_ERRNO`. Until 2026-10-06 every such name was a missing name, a
+listing of a file failed `ERROR_IO_DEVICE`, and a create below a missing directory inside one the
+session made succeeded (`e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name`, both
+transports: 114 of the cells it compares differed from the host on ec3e088bb, on each).
+
 **Refusal is the exception.** It is allowed only where virtualization is not possible, and then:
 
 - it fails closed, with the error the operating system itself returns for a denied operation;

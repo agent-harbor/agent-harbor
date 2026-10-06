@@ -57,6 +57,33 @@ pub mod volume_features;
 /// `AgentHarborFS-Core-Testing.md` T8 could not be implemented there.
 pub const FORWARDING_UNAVAILABLE_ERRNO: u32 = 66;
 
+/// Wire errno for a path that names nothing because a component **before
+/// the last** is missing or is not a directory — what Windows reports as
+/// `ERROR_PATH_NOT_FOUND` (3) / `STATUS_OBJECT_PATH_NOT_FOUND`, as opposed
+/// to a missing last component, `ERROR_FILE_NOT_FOUND` (2) /
+/// `STATUS_OBJECT_NAME_NOT_FOUND`
+/// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>,
+/// "Return value").
+///
+/// POSIX has no such errno — `ENOENT` covers both, `ENOTDIR` a file on the
+/// way — so the Windows interpose daemon sends this in its place when
+/// `FsCore::missing_component` says the lookup stopped before the last
+/// component, and the Windows shim reports it as the host would
+/// (`Local-Sandboxing-on-Windows.md` § 1.2). Programs branch on the
+/// difference: `mkdir -p` creates the parents on `ERROR_PATH_NOT_FOUND`,
+/// build scripts tell "no such directory" from "no such file".
+///
+/// ## Why this value
+///
+/// It must not be an errno the daemon sends for anything else, and no
+/// POSIX errno means "path, not name". `ENOENT` (2) with bit 16 set reads
+/// as what it is — a refined `ENOENT` — and lies outside every platform's
+/// errno range, so it cannot collide with a real one. Only the Windows
+/// daemon emits it; the Unix daemons keep POSIX's answer.
+/// `agentharborfs-daemon`'s `wire_errnos_are_unique` test pins the
+/// uniqueness.
+pub const PATH_NOT_FOUND_ERRNO: u32 = 0x0001_0002;
+
 // Re-export key types
 pub use messages::{
     BackstoreStatus,

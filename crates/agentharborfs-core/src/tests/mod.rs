@@ -30,6 +30,11 @@ mod windows_overlay_cache_open;
 /// branch's merged view (lower entries minus whiteouts plus branch entries).
 mod overlay_rmdir;
 
+/// Which component of a path that names nothing a lookup stopped at: the
+/// last one (a missing name) or one before it (a missing path), as Windows
+/// reports them (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).
+mod missing_component;
+
 /// Object identities: the host's file index for lower objects and their
 /// copies, node ids for objects created in the branch (§ 5.8 "File identity").
 #[cfg(windows)]

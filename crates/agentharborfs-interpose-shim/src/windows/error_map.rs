@@ -19,6 +19,8 @@
 //! callers receive `ERROR_GEN_FAILURE` and `STATUS_INTERNAL_ERROR`
 //! respectively.
 
+use agentharborfs_proto::PATH_NOT_FOUND_ERRNO;
+
 /// Win32 `ERROR_GEN_FAILURE` — used by the shim when the daemon is unreachable
 /// or returns a non-decodable error. Per `AgentHarborFS.md`:127-134 and
 /// `Windows-FS-Hooks.md` "No Fallback to Real Syscalls", the shim must fail
@@ -62,8 +64,12 @@ pub const ERROR_GEN_FAILURE: u32 = 31;
 #[allow(dead_code)]
 pub fn posix_errno_to_win32(errno: u32) -> u32 {
     match errno {
-        1 => 5,     // EPERM -> ERROR_ACCESS_DENIED
-        2 => 2,     // ENOENT -> ERROR_FILE_NOT_FOUND
+        1 => 5, // EPERM -> ERROR_ACCESS_DENIED
+        2 => 2, // ENOENT -> ERROR_FILE_NOT_FOUND
+        // A component before the last is missing or is not a directory:
+        // ERROR_PATH_NOT_FOUND, as the host reports it
+        // (`agentharborfs_proto::PATH_NOT_FOUND_ERRNO`).
+        PATH_NOT_FOUND_ERRNO => 3,
         5 => 1117,  // EIO -> ERROR_IO_DEVICE (see the note below on 1359)
         9 => 6,     // EBADF -> ERROR_INVALID_HANDLE
         13 => 5,    // EACCES -> ERROR_ACCESS_DENIED
@@ -177,6 +183,8 @@ pub fn posix_errno_to_ntstatus(errno: u32) -> i32 {
     match errno {
         1 => STATUS_ACCESS_DENIED, // EPERM
         2 => STATUS_OBJECT_NAME_NOT_FOUND,
+        // See the Win32 twin above.
+        PATH_NOT_FOUND_ERRNO => STATUS_OBJECT_PATH_NOT_FOUND,
         5 => STATUS_INTERNAL_ERROR,
         9 => STATUS_INVALID_HANDLE,
         13 => STATUS_ACCESS_DENIED,
@@ -321,6 +329,12 @@ mod tests {
                 label: "ENOENT (NotFound)",
                 win32: 2,
                 ntstatus: STATUS_OBJECT_NAME_NOT_FOUND,
+            },
+            Case {
+                errno: PATH_NOT_FOUND_ERRNO,
+                label: "PATH_NOT_FOUND_ERRNO (a missing directory on the way)",
+                win32: 3,
+                ntstatus: STATUS_OBJECT_PATH_NOT_FOUND,
             },
             Case {
                 errno: 5,

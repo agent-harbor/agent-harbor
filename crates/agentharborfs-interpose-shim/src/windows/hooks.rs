@@ -46,6 +46,8 @@ use super::skiplist::is_path_skipped_normalized;
 use super::links::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+/// `ERROR_PATH_NOT_FOUND` — a component before the last is missing.
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 /// `ERROR_ACCESS_DENIED` — the M4 write-deny result.
 const ERROR_ACCESS_DENIED: u32 = 5;
 /// `ERROR_ALREADY_EXISTS` — what the real `CreateDirectoryW` returns for
@@ -2728,6 +2730,26 @@ unsafe fn dir_iter_close(daemon_handle: u64) {
     let _ = send_daemon_request(request);
 }
 
+/// The last-error value of a `FindFirstFile{,Ex}W` whose directory part
+/// could not be opened with the Win32 error `code`.
+///
+/// The search opens the directory of its pattern, so that directory is
+/// never the last component of the name looked up: when it is missing the
+/// host reports `ERROR_PATH_NOT_FOUND` (3), not the `ERROR_FILE_NOT_FOUND`
+/// (2) an open of the directory itself reports
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilew>;
+/// measured on NTFS by
+/// `e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name`, cells
+/// `*_FIND_IN`). A pattern whose directory exists but holds no match is
+/// `ERROR_FILE_NOT_FOUND`, and is answered after the listing.
+fn find_directory_open_error(code: u32) -> u32 {
+    if code == ERROR_FILE_NOT_FOUND {
+        ERROR_PATH_NOT_FOUND
+    } else {
+        code
+    }
+}
+
 /// Shared implementation of `FindFirstFile{,Ex}W`. Returns either a valid
 /// synthetic HANDLE (registered in `DIR_ITERATORS`) or `INVALID_HANDLE_VALUE`
 /// after setting the appropriate `SetLastError` value. Returns `None` when
@@ -2760,7 +2782,7 @@ unsafe fn find_first_via_daemon(
 
     let raw_path_for_log = path.clone();
     let log_path = abs_path.clone();
-    let daemon_handle = match dir_iter_open(&abs_path) {
+    let daemon_handle = match dir_iter_open(&abs_path).map_err(find_directory_open_error) {
         Ok(h) => h,
         Err(code) => {
             // Log BEFORE the SetLastError because `log_hook_str` calls
@@ -3638,6 +3660,27 @@ mod tests {
         assert!(account_for_duplicate(open, true, None, true).is_none());
         assert!(map.lookup(open).is_some());
         map.unregister(open);
+    }
+
+    /// `FindFirstFileW` on a pattern in a directory that is not there is a
+    /// missing path on the host (`ERROR_PATH_NOT_FOUND`), whatever the open
+    /// of that directory said; every other failure is passed on.
+    #[test]
+    fn a_find_in_a_missing_directory_is_a_missing_path() {
+        assert_eq!(
+            find_directory_open_error(ERROR_FILE_NOT_FOUND),
+            ERROR_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            find_directory_open_error(ERROR_PATH_NOT_FOUND),
+            ERROR_PATH_NOT_FOUND
+        );
+        // A file where the directory should be: `ERROR_DIRECTORY`, as listed.
+        assert_eq!(find_directory_open_error(267), 267);
+        assert_eq!(
+            find_directory_open_error(ERROR_ACCESS_DENIED),
+            ERROR_ACCESS_DENIED
+        );
     }
 
     /// The inheritance a `CreateFile*` open asks for, as the shim reads it.
