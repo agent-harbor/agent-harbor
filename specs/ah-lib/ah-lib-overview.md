@@ -167,7 +167,8 @@ In Program Mode (`ah implement --loop=program`), the Manager agent does not auth
 
 ```
 .ah/program-authoring/
-├── package.json              # Runnable npm scripts: "start", "research", "implement", etc.
+├── package.json              # Runnable npm scripts: "start", "build:ui", "test", etc.
+├── vite.ui.config.ts         # Vite bundler config compiling src/ui into dist/ui.js
 ├── README.md                 # Architecture guide for the Manager agent
 ├── src/
 │   ├── index.mjs             # Default campaign orchestrator (wires the lifecycle together)
@@ -176,8 +177,15 @@ In Program Mode (`ah implement --loop=program`), the Manager agent does not auth
 │   ├── plan.mjs              # Milestone planning & topological dependency sequencing
 │   ├── implement.mjs         # Milestone loop (implementer turn, coordinator audit, reviewer round, supervisor gate)
 │   ├── review.mjs            # Multi-lens adversarial review harness (Shared-Review-Harness)
-│   └── common.mjs            # SDK helpers and role system prompt resolution
-├── node_modules/             # @agent-harbor/sdk, @agent-harbor/workflow-sdk
+│   ├── common.mjs            # SDK helpers and role system prompt resolution
+│   └── ui/                   # Custom SolidJS task progress indicator components
+│       ├── index.tsx         # Exports TopBarIndicator and ProgressPopup
+│       ├── TopBarIndicator.tsx # Compact status indicator mounted in top breadcrumb bar
+│       ├── ProgressPopup.tsx   # Expanded detail modal mounted on user demand
+│       └── types.ts          # Strongly typed custom state interface
+├── dist/
+│   └── ui.js                 # Compiled standalone ESM bundle served to WebUI
+├── node_modules/             # @agent-harbor/sdk, @agent-harbor/workflow-sdk, solid-js
 └── (checked-out ah-lib/)     # workflows/, review-agents/, roles/, guides/, specs/
 ```
 
@@ -187,6 +195,14 @@ The source files under `src/` implement the [AI Development Guide](../../ah-lib/
 
 1. **Understand Patterns**: The Manager agent reads `src/` to learn how to drive Agent Harbor using `@agent-harbor/workflow-sdk`.
 2. **Execute or Augment**: The Manager can execute the default workflow immediately (`npm start`) or modify specific modules (e.g. customizing reviewer lenses or supervisor decision thresholds) before launching.
+
+### Custom SolidJS Progress Indicator Components (`src/ui/`)
+
+Workflows running under `--loop=program` can provide bespoke visual representations of their custom execution topology ([`specs/UI-Introspection-and-Steering-Broker.md`](../UI-Introspection-and-Steering-Broker.md) §5):
+
+1. **TopBarIndicator (`src/ui/TopBarIndicator.tsx`)**: Mounted into the compact indicator slot in the WebUI's top breadcrumb bar. Renders custom stage chips, micro progress meters, or live test counters.
+2. **ProgressPopup (`src/ui/ProgressPopup.tsx`)**: Mounted inside the expanded modal when the operator clicks the top-bar indicator. Renders custom DAG visualizers, stage-by-stage status cards, and interactive controls.
+3. **Reactive State Channel**: The workflow script calls `workflow.setIndicatorState(data)` in `@agent-harbor/workflow-sdk`, which streams updates over SSE (`/api/v1/ui/stream`) directly into the SolidJS component's reactive `props.state()` signal accessor without full page reloads.
 
 ---
 

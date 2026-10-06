@@ -309,9 +309,9 @@ loops/
 │   └── design.ts       # Agentic design iteration campaign
 │
 └── program/            # Transparent Program Mode
-    ├── implement.ts    # Prepares scaffold workspace and executes task-loop.mjs
-    ├── workspace.ts    # Sets up .ah/program-authoring/ project structure
-    └── artifact.ts     # Verifies, hashes, and caches authored program artifacts
+    ├── implement.ts    # Prepares scaffold workspace, triggers UI build, and executes task-loop.mjs
+    ├── workspace.ts    # Scaffolds .ah/program-authoring/ project structure (including src/ui/ SolidJS indicator templates and bundler config)
+    └── artifact.ts     # Verifies, hashes, bundles (dist/ui.js), and caches authored program artifacts
 ```
 
 ### Shared Engine Utilities & Subcommands

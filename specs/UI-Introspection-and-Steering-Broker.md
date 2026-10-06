@@ -6,7 +6,7 @@ last_updated: 2026-10-06
 
 # UI Introspection and Steering Broker
 
-<!-- cspell:words webview webviews neovim emacs ratatui unentitled FQDN codelens -->
+<!-- cspell:words webview webviews neovim emacs ratatui unentitled FQDN codelens sparklines -->
 
 ## 1. Overview & First-Principles Motivation
 
@@ -175,23 +175,174 @@ Returns the complete record: original prompt, target file and line range, diff c
 
 ---
 
-## 5. Top-Bar Progress Indicator & Session Summary Pipeline
-
-### Pluggable Per-Task Status Indicator
+## 5. Pluggable Progress Indicator & Popup Architecture
 
 In multi-milestone and complex tasks ([`specs/WebUI-PRD.md`](WebUI-PRD.md) § "Breadcrumb Bar"):
 
 1. The top bar displays a compact, clickable progress indicator (e.g. `2/5 milestones`).
-2. Clicking the indicator opens the **Task Progress Viewer** popup showing detailed per-milestone checklists, passing/pending tests, and child sessions.
-3. **Pluggable Surface in Program Mode**: When an agent runs in `--loop=program` ([`ah-lib/specs/ah-lib-overview.md`](../ah-lib/specs/ah-lib-overview.md) §5), the authoring script (`.ah/program-authoring/src/index.mjs`) can define a custom `statusIndicator` definition:
+2. Clicking the indicator opens an expanded **Task Progress Viewer** popup showing detailed per-milestone checklists, passing/pending tests, and child sessions.
+
+### Custom SolidJS Components in Program Mode (`--loop=program`)
+
+When an agent runs in `--loop=program` ([`specs/ah-lib/ah-lib-overview.md`](ah-lib/ah-lib-overview.md) §5), the authoring agent is not limited to static metadata. The agent can **implement custom SolidJS components** that the host WebUI dynamically mounts into both indicator surfaces:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ WebUI Top Breadcrumb Bar                                                    │
+│ [Task: Auth] [Branch: auth-fix]  ┌───────────────────────┐  [Running]  [⚙]  │
+│                                  │ TopBarIndicator (Slot)│                  │
+│                                  └───────────┬───────────┘                  │
+└──────────────────────────────────────────────┼──────────────────────────────┘
+                                               │ (click triggers)
+                                               ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ On-Demand Detail Modal / Popup                                              │
+│ ┌─────────────────────────────────────────────────────────────────────────┐ │
+│ │ ProgressPopup (Slot)                                                    │ │
+│ │                                                                         │ │
+│ │  Custom Stage DAG / Live Verification Matrix / Interactive Telemetry   │ │
+│ │                                                                         │ │
+│ └─────────────────────────────────────────────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+#### 1. The Two Mounting Slots
+
+- **Slot 1: Top-Bar Indicator (`TopBarIndicator`)**:
+  A compact SolidJS component mounted directly in the top breadcrumb bar.
+  - Height: ~28–32px inline area.
+  - Ideal for custom progress meters, multi-stage step pills, mini sparklines, or live test counter badges.
+  - Must remain unobtrusive and avoid layout shifts.
+- **Slot 2: On-Demand Detail Popup (`ProgressPopup`)**:
+  A rich SolidJS component mounted inside the popup modal when the user clicks or invokes the top-bar indicator.
+  - Dimensions: up to `max-w-2xl` and `max-h-[80vh]` scrollable container.
+  - Ideal for interactive DAG visualization, phase-by-phase status cards, live test output logs, and actionable buttons.
+
+#### 2. Authoring Workspace Structure (`.ah/program-authoring/`)
+
+When `prepareAuthoringWorkspace()` scaffolds the authoring directory, it provides ready-to-edit SolidJS components:
+
+```
+.ah/program-authoring/
+├── package.json              # Includes "build:ui": "vite build --config vite.ui.config.ts"
+├── vite.ui.config.ts         # Bundles src/ui into dist/ui.js (formats as ESM, externalizes "solid-js")
+├── src/
+│   ├── index.mjs             # Workflow program orchestrator
+│   └── ui/
+│       ├── index.tsx         # Exports TopBarIndicator and ProgressPopup
+│       ├── TopBarIndicator.tsx # Compact SolidJS top-bar component
+│       ├── ProgressPopup.tsx   # Expanded SolidJS modal component
+│       └── types.ts          # Shared custom state interface
+└── dist/
+    └── ui.js                 # Compiled standalone ESM module
+```
+
+#### 3. Component Contract & Props Specification
+
+Custom components import SolidJS primitives from standard `'solid-js'` and receive strongly-typed props:
+
+```typescript
+import type { JSX, Accessor } from 'solid-js';
+
+export interface TaskIndicatorProps<TState = unknown> {
+  task: {
+    id: string;
+    name: string;
+    status: 'running' | 'paused' | 'completed' | 'failed';
+    workingCopy: string;
+  };
+  /** Reactive accessor returning custom state emitted by the workflow program */
+  state: Accessor<TState>;
+  /** Trigger opening the detailed ProgressPopup */
+  openPopup: () => void;
+}
+
+export interface TaskPopupProps<TState = unknown> {
+  task: {
+    id: string;
+    name: string;
+    status: 'running' | 'paused' | 'completed' | 'failed';
+    workingCopy: string;
+  };
+  /** Reactive accessor returning custom state emitted by the workflow program */
+  state: Accessor<TState>;
+  /** Close the modal popup */
+  close: () => void;
+  /** Action helpers dispatched through the Agent Harbor UI Broker */
+  actions: {
+    revealFile: (path: string, line?: number) => void;
+    openDiff: (baseRevision: string, headRevision: string) => void;
+    dispatchWorkflowAction: (action: string, payload?: unknown) => Promise<void>;
+  };
+}
+
+// Example TopBarIndicator export:
+export function TopBarIndicator(props: TaskIndicatorProps<MyState>): JSX.Element {
+  return (
+    <button
+      onClick={props.openPopup}
+      class="flex items-center gap-2 px-2.5 py-1 rounded-md bg-surface-base hover:bg-surface-hover border border-bdr text-xs font-mono transition-colors"
+    >
+      <span class="text-cyan-400">{props.state()?.currentStage ?? 'Running'}</span>
+      <span class="text-muted">({props.state()?.passedTests ?? 0}/{props.state()?.totalTests ?? 0})</span>
+    </button>
+  );
+}
+
+// Example ProgressPopup export:
+export function ProgressPopup(props: TaskPopupProps<MyState>): JSX.Element {
+  return (
+    <div class="p-6 space-y-4">
+      <div class="flex items-center justify-between border-b border-bdr pb-3">
+        <h3 class="text-sm font-semibold text-primary">Custom Workflow Telemetry</h3>
+        <button onClick={props.close} class="text-muted hover:text-primary">✕</button>
+      </div>
+      {/* Custom DAG, interactive cards, or stage metrics */}
+    </div>
+  );
+}
+```
+
+#### 4. Real-Time State Synchronization Pipeline
+
+The running program workflow publishes custom indicator state without touching UI bundle files:
+
+1. **Workflow Emits State**:
+   Inside the program script (e.g. `task-loop.mjs`), the workflow invokes the SDK:
+
    ```javascript
-   export const statusIndicator = {
-     type: 'stepped-pipeline',
-     stages: ['Research', 'Specification', 'Implementation', 'Review'],
-     currentStage: 2,
-     metrics: { passedTests: 24, totalTests: 24 },
-   };
+   import { workflow } from '@agent-harbor/workflow-sdk';
+
+   await workflow.setIndicatorState({
+     currentStage: 'Security Review',
+     passedTests: 18,
+     totalTests: 18,
+     activeReviewers: ['Security-Reviewer', 'Architecture-Layering-Reviewer'],
+   });
    ```
+
+2. **Server Ingestion**: The state payload is posted to `POST /api/v1/tasks/{id}/ui/indicator-state`.
+3. **SSE Broadcast**: The server broadcasts an `indicator_state_updated` event over `/api/v1/ui/stream`.
+4. **Reactive SolidJS Signal**: The WebUI updates the internal `state` signal driving `props.state()`. The custom SolidJS components reactively update DOM nodes with zero full-component re-renders.
+
+#### 5. Dynamic Module Serving & WebUI Mounting
+
+1. **Serving the Bundle**:
+   The compiled bundle is served by the Agent Harbor REST server at `GET /api/v1/tasks/{id}/ui/indicator.js` with content type `application/javascript`.
+2. **Shared SolidJS Runtime**:
+   The bundle externalizes `solid-js` (`import { createSignal } from 'solid-js'`). When imported in the browser, the WebUI provides its shared SolidJS module instance via browser import maps or dynamic loader bindings, ensuring signals and reactive graphs share the identical runtime context.
+3. **Resilience & Error Boundary**:
+   The host WebUI mounts custom components wrapped in a SolidJS `<ErrorBoundary>`:
+   ```tsx
+   <ErrorBoundary fallback={err => <DefaultMilestoneIndicator error={err} />}>
+     <Dynamic component={customModule()?.TopBarIndicator} {...props} />
+   </ErrorBoundary>
+   ```
+   If a custom component throws an exception during rendering, the top bar logs the failure to session diagnostics and immediately falls back to the default `MilestoneTracker` indicator. The WebUI never crashes.
+4. **Headless & Non-Web Fallback**:
+   In environments that do not render web UI (VS Code native status bar, Neovim, CLI/TUI), the UI Broker reads the optional `state.summaryText` string or resolves via the deterministic summary precedence.
+
+---
 
 ### Deterministic Session Summary Precedence
 
@@ -234,6 +385,9 @@ Because status and summaries are managed deterministically through these channel
 | `POST` | `/api/v1/sessions/{id}/ui/open-diff`            | Open a side-by-side or inline diff comparison in user's active UI.    |
 | `POST` | `/api/v1/sessions/{id}/ui/notify`               | Show non-intrusive notification toast.                                |
 | `GET`  | `/api/v1/sessions/{id}/questions/{question_id}` | Fetch full details, coordinates, and reply history for a question.    |
+| `GET`  | `/api/v1/tasks/{id}/ui/indicator.js`            | Serve compiled SolidJS ESM module for custom indicator and popup.     |
+| `POST` | `/api/v1/tasks/{id}/ui/indicator-state`         | Publish real-time custom indicator state from running workflow.       |
+| `GET`  | `/api/v1/tasks/{id}/ui/indicator-state`         | Query current custom indicator state snapshot.                        |
 | `GET`  | `/api/v1/ui/stream`                             | SSE stream used by UI client adapters for telemetry and viewing RPCs. |
 
 ---

@@ -14,7 +14,7 @@ All commands automatically detect the active session context via `AH_SESSION_ID`
 > **First-Principles Constraints**:
 >
 > - **Focus manipulation is disallowed**: Commands never steal active keyboard focus or switch active editor tabs while the user is typing.
-> - **Status line writes are disallowed**: Top-bar progress indicators and session summaries are structurally managed by milestone executive summaries or proxy-intercepted agent recaps. Agents cannot arbitrarily overwrite the status line.
+> - **Status line writes are disallowed**: Top-bar progress indicators and session summaries are structurally managed by milestone executive summaries, proxy-intercepted agent recaps, or custom SolidJS indicator components authored in `--loop=program` (which mount into designated top-bar and popup slots). Agents cannot arbitrarily overwrite the status line with raw strings.
 
 ---
 

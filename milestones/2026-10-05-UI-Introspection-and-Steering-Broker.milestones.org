@@ -5,13 +5,13 @@
   :next_steps: Implement M1: UI Presence Ingestion & File/Diff Viewing
   :last_updated: 2026-10-06
   :current_milestone: M1
-  :executive_summary: Implements first-principles UI introspection and code-anchored steering broker, enabling agent sessions (e.g. manager agents) to query real-time user presence, non-intrusively reveal files and diffs, anchor interactive question threads to code ranges, and display pluggable top-bar indicators with milestone/proxy summary precedence.
+  :executive_summary: Implements first-principles UI introspection and code-anchored steering broker, enabling agent sessions (e.g. manager agents) to query real-time user presence, non-intrusively reveal files and diffs, anchor interactive question threads to code ranges, mount custom SolidJS components in top-bar and on-demand popup indicator areas, and enforce milestone/proxy summary precedence.
   :status: active
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Provide a secure, remote-capable broker for user presence introspection, non-intrusive file/diff viewing, code-anchored feedback threads, and pluggable top-bar indicators in Agent Harbor.
+  :initiative_goals: Provide a secure, remote-capable broker for user presence introspection, non-intrusive file/diff viewing, code-anchored feedback threads, and pluggable SolidJS progress indicators in Agent Harbor.
   :related_specs: [[file:../specs/UI-Introspection-and-Steering-Broker.md][UI-Introspection-and-Steering-Broker.md]], [[file:../specs/CLI/agent-ui.md][CLI/agent-ui.md]], [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
   :END:
 
@@ -24,7 +24,7 @@
   1. **Disallowance of Focus Manipulation**: No stealing active keyboard focus or switching active tabs.
   2. **Non-Intrusive File & Diff Viewing**: Displaying files in preview/split mode and opening side-by-side diffs.
   3. **Code-Anchored Feedback Threads**: Extending the async feedback system with target file/diff coordinates, rendering inline reply threads, and providing a question detail retrieval API for context recovery.
-  4. **Pluggable Top-Bar Status & Summary Precedence**: Pluggable indicator surfaces for `--loop=program`, with milestone `:executive_summary:` trumping intercepted proxy recaps, while disallowing arbitrary status-bar writes by agents.
+  4. **Pluggable SolidJS Progress Indicators & Summary Precedence**: Custom SolidJS components mounted in the top-bar and on-demand popup for `--loop=program`, with milestone `:executive_summary:` trumping intercepted proxy recaps, while disallowing arbitrary status-bar writes by agents.
 
 * Milestones
 
@@ -103,19 +103,28 @@
    :END:
 
 *** Goal
-    Implement pluggable task status indicator surfaces for `--loop=program`, proxy interception of upstream
-    agent recaps, and deterministic summary precedence (executive summary > proxy recap).
+    Implement custom SolidJS component mounting for `--loop=program` task progress indicator surfaces
+    (compact top-bar indicator and expanded on-demand popup), real-time indicator state streaming,
+    proxy interception of upstream agent recaps, and deterministic summary precedence.
 
 *** Deliverables
-    - [ ] Pluggable `TaskStatusIndicator` definition schema in `ah-rest-api-contract`
-    - [ ] Program Mode (`--loop=program`) status indicator override registration
+    - [ ] SolidJS component mounting contract (`TopBarIndicator`, `ProgressPopup`, `TaskIndicatorProps`, `TaskPopupProps`)
+    - [ ] REST endpoint `GET /api/v1/tasks/{id}/ui/indicator.js` serving compiled SolidJS ESM module
+    - [ ] REST endpoint `POST /api/v1/tasks/{id}/ui/indicator-state` broadcasting updates over SSE (`/api/v1/ui/stream`)
+    - [ ] WebUI dynamic mounting slots (`TopBarIndicatorSlot`, `ProgressPopupSlot`) with `ErrorBoundary` and fallback
+    - [ ] Workflow SDK API `workflow.setIndicatorState(data)` in `@agent-harbor/workflow-sdk`
     - [ ] `llm-api-proxy` interception of upstream session recaps from Claude Code and Codex streams
     - [ ] Top-bar summary resolver enforcing precedence: milestone `:executive_summary:` trumps proxy recap
     - [ ] Invariant enforcement: reject arbitrary agent status-line write attempts
 
 *** Verification
-    - test_name: test_program_loop_custom_status_indicator_registration
-      description: Verifies that a program mode orchestrator can register a custom stepped-pipeline status indicator for the task.
+    - test_name: test_program_loop_serves_custom_solidjs_indicator_bundle
+      description: Verifies that GET /api/v1/tasks/{id}/ui/indicator.js serves the compiled SolidJS ESM module for custom top-bar and popup components.
+      status: pending
+      file: crates/ah-rest-server/src/handlers/editor_support.rs
+
+    - test_name: test_workflow_publishes_reactive_indicator_state_over_sse
+      description: Verifies that POST /api/v1/tasks/{id}/ui/indicator-state broadcasts indicator_state_updated over the UI SSE stream with the custom payload.
       status: pending
       file: crates/ah-rest-server/src/handlers/editor_support.rs
 
