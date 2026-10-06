@@ -1539,6 +1539,26 @@ filter = 'package(acp-client-runs-scenario) & (binary(manager_reply_multi_sessio
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "300s", terminate-after = 4, grace-period = "30s" }
 
+# The review recording-cleanup regressions have the acp-spawn-heavy SHAPE — an
+# LLM proxy plus real agent subprocesses, and no host PTY — even though they
+# live in another package. Each runs one `ah review codebase` with a review
+# recording daemon and the real `claude` binary against the mocked provider, and
+# the reviewer-failure case relaunches that agent four times to exhaust the
+# schema-gate nudge budget (REVIEWER_NUDGE_BUDGET, `crates/ah-cli/src/review.rs`).
+# Measured alone they take 26s and 39s, so they fit the 60s default ceiling with
+# room; what killed them both at exactly 60s in the full run was being scheduled
+# shoulder-to-shoulder with each other and with the rest of the real-agent
+# families (`launcher-commands-e2e` and six `loop-modes-e2e` cases were over 60s
+# at that same moment).
+#
+# So this is admission control, deliberately with NO slow-timeout of its own:
+# queueing before process start costs a test nothing, while a wider ceiling would
+# buy the same green at the price of no longer noticing when a reviewer launch
+# becomes genuinely slow.
+[[profile.default.overrides]]
+filter = 'package(review-harness) & binary(review_recording_cleanup)'
+test-group = 'acp-spawn-heavy'
+
 # The reference-devcontainer test does a `docker run` whose first invocation
 # must pull a large base image (mcr.microsoft.com/devcontainers/base:ubuntu)
 # over the network. Even with the in-test pre-pull step, a cold pull on a
