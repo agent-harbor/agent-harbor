@@ -6,7 +6,127 @@
 
 ## 12) Executor Management (`ah executor ...`)
 
-Commands for provisioning and managing remote executor machines. The primary subcommand is `ah executor provision`, which installs Agent Harbor on a remote machine via SSH or WinRM and optionally enrolls it as an executor.
+Commands for discovering the executors you may use, and for provisioning and managing remote executor machines.
+
+`ah executor list` and `ah executor show` are the discovery surface: they answer "which machines may I run on, and what can each do?" over `GET /api/v1/executors`. `ah executor provision` installs Agent Harbor on a remote machine via SSH or WinRM and optionally enrolls it as an executor.
+
+### ah executor list
+
+```text
+ah executor list [OPTIONS]
+
+DESCRIPTION
+  List the executors this caller may discover, with the capabilities an agent
+  can match a target against.
+
+  Three outcomes, and the first two are deliberately different answers because
+  they have opposite remedies:
+
+  * **The fleet is empty.** "no executors: this fleet has none enrolled."
+    Remedy: enroll a machine.
+  * **You may not enumerate the fleet.** "you are not entitled to see this
+    fleet's executors", naming the entitlement you lack (`org.view`) and the
+    role the request resolved to. This says nothing about how many executors
+    exist. Remedy: obtain membership.
+  * **Here they are**, one row each, and each row says whether YOU may use it.
+
+OPTIONS
+  --page <PAGE>               Page of the fleet to report (1-based; default 1).
+  --per-page <PER_PAGE>       Executors per page (the server clamps to 200).
+  --os <OS>                   Only executors whose advertised OS is this one.
+                              An executor whose platform the server does not
+                              know does NOT match: absent is not a wildcard.
+  --snapshot-provider <NAME>  Only executors advertising this snapshot provider
+                              (`zfs`, `btrfs`, `agentharborfs`, `git`, ...).
+  --entitled                  Only executors this caller may use.
+  --remote-server <URL>       Agent Harbor REST service base URL.
+  --api-key <API_KEY>         API key for `Authorization: ApiKey ...`.
+  --bearer-token <TOKEN>      Bearer token for `Authorization: Bearer ...`.
+  --team <TEAM>               Active team id for team-scoped requests.
+```
+
+WITH `--json`, each executor carries a `capabilities` object whose every field
+is an enumerable value or a list of them, never prose:
+
+```json
+{
+  "executors": [
+    {
+      "id": "linux-01",
+      "capabilities": {
+        "os": "linux",
+        "arch": "x86_64",
+        "snapshotProviders": ["git", "zfs"],
+        "sandboxProfiles": ["devcontainer", "disabled", "local"],
+        "entitled": true
+      }
+    }
+  ],
+  "count": 1,
+  "total": 1,
+  "page": 1,
+  "perPage": 200,
+  "entitlement": { "status": "entitled" }
+}
+```
+
+An **unknown capability is absent, not `"unknown"`**: `os` and `arch` are
+omitted when the server holds no durable evidence of the executor's platform,
+because a matcher cannot tell a sentinel from a value. `entitled: false` is
+accompanied by `entitlementReason`, one of `no-fleet-entitlement`,
+`other-organization` or `owned-by-another-principal`. `total` is the fleet
+before this command's filters and `count` after them, so "nothing matched my
+filter" is distinguishable from "nothing is there".
+
+When the caller may not enumerate, `entitlement` is
+`{"status": "not-entitled", "missingEntitlement": "org.view", "role": "..."}`
+and `total` is `0` — a count is exactly what the refusal withholds.
+
+### ah executor show
+
+```text
+ah executor show <EXECUTOR_ID> [OPTIONS]
+
+DESCRIPTION
+  Show one executor's capabilities and whether you may use it. Reads the same
+  inventory `ah executor list` reads, so the two cannot report different
+  projections for one machine.
+
+  An id that is not there names itself and the ids that are. An id missing from
+  a PAGED window says so rather than claiming the executor is unknown.
+
+OPTIONS
+  --remote-server <URL>       Agent Harbor REST service base URL.
+  --api-key <API_KEY>         API key for `Authorization: ApiKey ...`.
+  --bearer-token <TOKEN>      Bearer token for `Authorization: Bearer ...`.
+  --team <TEAM>               Active team id for team-scoped requests.
+```
+
+### Using an executor as a target
+
+`ah branch create --executor <id>` and `ah session new --executor <id>` (and
+every per-agent launcher, which share one flag struct) take an executor id as
+a target.
+
+Both run the **capability gate before anything is provisioned**: the target is
+resolved through the same discovery endpoint `ah executor list` reads, and the
+request's `--working-copy` (and `--sandbox-type`, when the sandbox is on) is
+matched against what the executor advertises. A mismatch is refused up front
+and names the unmet requirement:
+
+```text
+executor 'exec-git-only' cannot satisfy 1 requirement(s) of this request, so
+nothing was provisioned:
+  - cow-overlay needs one of: snapshot.agentharborfs, snapshot.btrfs,
+    snapshot.zfs; this executor advertises: snapshot.git
+Run `ah executor list --json` to pick an executor that advertises what you need.
+```
+
+Naming an executor on `ah branch create` routes the creation through the
+server's `POST /api/v1/branches?executorId=<id>`, which refuses a target the
+caller may not use before provisioning the branch. On a session launch the
+target rides the `agentHarbor.executorId` placement label, which hosted
+placement already reads.
 
 ### ah executor provision
 

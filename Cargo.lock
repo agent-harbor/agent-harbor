@@ -1178,6 +1178,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-enroll-config",
  "ah-executor-control-proto",
+ "ah-executor-features",
  "ah-extensions",
  "ah-file-ref",
  "ah-fleetctl",
@@ -8590,6 +8591,29 @@ name = "fleet-connect-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+]
+
+[[package]]
+name = "fleet-e2e"
+version = "0.6.1"
+dependencies = [
+ "ah-domain-types",
+ "ah-fleet-orchestrator",
+ "ah-rest-api-contract",
+ "ah-rest-server",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

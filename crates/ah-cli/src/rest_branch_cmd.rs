@@ -161,6 +161,22 @@ pub struct RestBranchCreateArgs {
     pub name: Option<String>,
     #[arg(long = "session")]
     pub session_id: Option<String>,
+    /// Create the branch for the named executor instead of on this machine.
+    ///
+    /// Takes an executor id as `ah executor list` reports it. The target is
+    /// resolved and its capabilities matched against `--working-copy`
+    /// **before** anything is provisioned — no hook runs, no snapshot is
+    /// taken, no workspace is allocated — so an executor with no
+    /// copy-on-write provider is refused up front, naming the unmet
+    /// requirement, which is the failure shape this campaign met as
+    /// "packaged daemon cannot serve cow-overlay".
+    ///
+    /// Naming an executor routes the creation through the server's
+    /// `POST /api/v1/branches`, because a branch for another machine is not
+    /// this machine's to provision. The server refuses a target that is not
+    /// an active executor of the caller's tenant, again before provisioning.
+    #[arg(long = "executor", value_name = "ID")]
+    pub executor: Option<String>,
 
     // ---- Provider-agnostic local provisioning (M17; supersedes the removed
     // `ah agent workspace prepare`). Active when no `--remote-server` is given. ----
@@ -768,6 +784,27 @@ impl RestBranchListArgs {
 
 impl RestBranchCreateArgs {
     async fn run(self, config_result: &ConfigResult, json: bool) -> Result<()> {
+        // Agentic-UX M9: an `--executor` target is resolved and gated FIRST,
+        // ahead of every branch of the routing below, so a request that
+        // cannot be served costs the caller nothing at all. This is the
+        // earliest point in the command, deliberately: the local path's own
+        // "check the name before the pre-create hook" ordering exists for the
+        // same reason, and a capability mismatch is cheaper to detect than a
+        // name collision.
+        if let Some(executor_id) = self.executor.clone() {
+            crate::executor::discovery::resolve_executor_target(
+                &self.rest,
+                &config_result.config,
+                &executor_id,
+                &ah_executor_features::manifest::RequestedCapabilities {
+                    working_copy: self.working_copy,
+                    operating_system: None,
+                    sandbox_profile: None,
+                },
+            )
+            .await?;
+            return self.run_remote(&config_result.config, json).await;
+        }
         // Route to the REST AgentHarborFS branch-from-snapshot endpoint only when an
         // explicit `--remote-server` target is given (per CLI.md: "when
         // --remote-server is given, against a server's /api/v1/branches
@@ -785,17 +822,39 @@ impl RestBranchCreateArgs {
         let from_snapshot = self.from_snapshot.clone().ok_or_else(|| {
             anyhow::anyhow!("--from-snapshot is required when creating a branch on a remote server")
         })?;
-        let target = self.rest.client(config)?;
+        let executor_id = self.executor.clone();
+        let target = if executor_id.is_some() {
+            // An `--executor` target names a machine, not a server, so the
+            // REST endpoint is resolved the way every other discovery-backed
+            // command resolves it — an explicit target if there is one, the
+            // local resident daemon otherwise. `self.rest.client` would have
+            // demanded `--remote-server` and made `--executor` unusable
+            // without it.
+            self.rest.client_or_observe_local_daemon(config).await?
+        } else {
+            self.rest.client(config)?
+        };
         let response = target
             .rest_client()
-            .create_agentharborfs_branch(&CreateAgentHarborFsBranchRequest {
-                from_snapshot,
-                name: self.name,
-                session_id: self.session_id,
-            })
+            .create_agentharborfs_branch_on(
+                &CreateAgentHarborFsBranchRequest {
+                    from_snapshot,
+                    name: self.name,
+                    session_id: self.session_id,
+                },
+                executor_id.as_deref(),
+            )
             .await?;
         if json {
-            print_json(&response)
+            // The executor the branch was created for is a fact a `--json`
+            // caller cannot otherwise recover, and it is the coordinate the
+            // following `ah session new --executor` needs.
+            let mut value =
+                serde_json::to_value(&response).context("failed to serialize the branch")?;
+            if let (Some(object), Some(executor_id)) = (value.as_object_mut(), executor_id) {
+                object.insert("executor_id".to_string(), json!(executor_id));
+            }
+            print_json(&value)
         } else {
             write_stdout_line(response.id)
         }

@@ -55,21 +55,113 @@ work real rather than theoretical: you do not need a Windows machine, you need a
 session on one.
 
 ```sh
+# Everything here is through a server: an executor is another machine, so point
+# the commands at the Agent Harbor server that knows about it.
+export AH_API_BASE_URL=https://harbor.example          # or pass --api-base-url
+
 ah executor list --json                  # what you may use
 ah executor show <id> --json             # OS, architecture, providers, entitlement
-ah branch create --executor <id>         # a workspace over there
-ah session new --branch <branch>         # an agent in it, driven as any other
+
+# A workspace FOR that executor. --json adds "executor_id" so you can see which
+# one it was created for. The target is validated before anything is
+# provisioned; the bytes still live on the server (see Current gaps).
+ah branch create --executor <id> --from-snapshot <snap> --json
+
+# An agent on it. Three things are load-bearing and were measured, not guessed:
+#   * a PROMPT is required -- a remote launch creates a task, and the REST
+#     contract rejects an empty one, so the empty-start trick does not apply here;
+#   * --no-record, because the recorder is for a human at a terminal: without
+#     it you either get "Failed to setup terminal: No such device or address",
+#     or -- in a shell where headless recording does start -- a few seconds of
+#     recorder startup and terminal escape sequences written after the JSON,
+#     which breaks any parser you point at stdout;
+#   * --no-sandbox, because a remote launch refuses to create a task whose
+#     sandbox policy it cannot forward faithfully.
+# With those, it returns in well under a second and prints "session_ids".
+ah session new "Summarize the token refresh path." \
+  --executor <id> --agent claude --no-record --no-sandbox --json
 ```
 
-(`ah executor list` / `show` are the one part of this flow not implemented yet —
-see **Current gaps** at the end.)
+`list` gives you rows you can **match against** rather than read. Every field is a
+value or a list of values:
+
+```json
+{
+  "id": "linux-01",
+  "capabilities": {
+    "os": "linux",
+    "arch": "x86_64",
+    "snapshotProviders": ["git", "zfs"],
+    "sandboxProfiles": ["devcontainer", "disabled", "local"],
+    "entitled": true
+  }
+}
+```
+
+That is the shape when the server knows everything. It usually does not, and
+the missing keys are the point rather than a flaw in the example — a real
+fleet today answers closer to this, with `arch` and `snapshotProviders`
+absent or empty because nothing has told the server otherwise:
+
+```json
+{
+  "id": "linux-01",
+  "os": "linux",
+  "arch": "x86_64",
+  "capabilities": {
+    "os": "linux",
+    "snapshotProviders": [],
+    "sandboxProfiles": ["disabled", "local"],
+    "entitled": true
+  }
+}
+```
+
+Note the two `arch` fields: the top-level one is a display string with a
+default in it, and `capabilities.arch` — the one to match on — is **absent**,
+because the server holds no record of this machine's architecture. Read
+capabilities out of `capabilities`, never out of the row beside it.
+
+Three things about that shape are worth knowing, because they are what make it
+safe to select a target automatically:
+
+- **An unknown capability is absent, not `"unknown"`.** If `os` is missing the
+  server does not know the platform. Do not treat a missing field as a wildcard;
+  `--os linux` deliberately skips those machines rather than hoping.
+- **`entitled` is per executor.** An executor can be visible and not usable —
+  someone else's laptop, or another organization's machine. When it is `false`,
+  `entitlementReason` is one of `no-fleet-entitlement`, `other-organization`,
+  `owned-by-another-principal`. Filter with `ah executor list --entitled`.
+- **`total` is the fleet, `count` is what matched your filters.** So "nothing
+  matched" and "nothing is there" are different answers.
+
+Match capabilities before provisioning — asking for `cow-overlay` from an executor
+with no suitable provider fails up front and names the unmet requirement, which
+beats discovering it when a session is half-built:
+
+```text
+executor 'exec-git-only' cannot satisfy 1 requirement(s) of this request, so
+nothing was provisioned:
+  - cow-overlay needs one of: snapshot.agentharborfs, snapshot.btrfs,
+    snapshot.zfs; this executor advertises: snapshot.git
+```
+
+And read discovery output carefully: "no executors exist" and "you are not entitled
+to see any" are different answers with opposite remedies. The CLI says which:
+
+```sh
+# entitled, and the fleet is empty -> enroll a machine
+no executors: this fleet has none enrolled. You are entitled to see them, ...
+# not entitled -> ask for access; this tells you NOTHING about the fleet's size
+you are not entitled to see this fleet's executors: your role 'billing_admin' ...
+```
+
+In `--json` the same distinction is a field: `.entitlement.status` is `entitled`
+or `not-entitled`, and the latter carries `missingEntitlement`. Branch on the
+field, not on an empty list.
 
 One branch per executor, one session per branch, the same prompt to each, then
-compare. Match capabilities before provisioning — asking for `cow-overlay` from an
-executor with no suitable provider fails up front and names the unmet requirement,
-which beats discovering it when a session is half-built. And read discovery output
-carefully: "no executors exist" and "you are not entitled to see any" are different
-answers with opposite remedies.
+compare.
 
 ---
 
@@ -265,16 +357,43 @@ will reclaim. Fork without hesitation; clean up on the way out.
 
 ## Current gaps
 
-One part of the flow above is not implemented yet: **`ah executor list` and
-`ah executor show`**, which is how you would discover other machines. Until they
-land you can only run sessions on this host, so treat the "Other machines are
-available" section as a plan rather than a capability. In the Agent Harbor
-repository the gap is tracked in
-`milestones/2026-10-01-agentic-ux-improvements.milestones.org`.
+`ah executor list` and `ah executor show` exist, so nothing in the flow above
+is missing any more. Five narrower limits remain worth knowing, because they
+are the shape of the thing rather than a missing command:
 
-Two narrower limits worth knowing, because they are the shape of the thing
-rather than a missing command:
-
+- **A remote session is not an empty start, and it is not recorded.** The
+  three flags in the core loop above are the difference between a command that
+  works and one that does not, and all three were measured by running the
+  line: without a prompt the REST contract refuses the task
+  ("the REST contract rejects an empty prompt"); without `--no-record` the
+  recorder either cannot open a terminal or, where headless recording starts,
+  appends terminal escape sequences to your JSON; without `--no-sandbox` the
+  launch refuses outright ("refusing to create a task with weaker
+  protection"), because it cannot forward a sandbox policy it cannot reproduce
+  remotely. If the executor's platform is unknown to the server you get the
+  capability gate's refusal first instead -- `sandbox=local needs one of:
+  sandbox.local` -- which is the same answer with a better explanation. So the incremental "start empty, then `ah session
+prompt`" shape in the core loop is a **local** capability, and a remote
+  session takes its work up front.
+- **What a remote session's workspace is provisioned _on_ is the executor
+  gateway's business.** `--executor` is resolved, capability-gated and carried
+  to the server as a placement target, and a hosted deployment with BYO
+  executors enabled runs the session on that machine. `ah branch create
+--executor` validates the target the same way and refuses an unusable one
+  before provisioning, but the branch's bytes are still provisioned by the
+  server's own filesystem — remote branch provisioning is not built yet.
+- **Only a hosted deployment with BYO executors enabled honours
+  `--executor`, and one that does not will not tell you.** The placement
+  label is read behind a gate that needs multi-tenant mode with the platform
+  and BYO executors on. Anywhere else — including a single-user `ah server
+start` or `ah webui`, which is what you get if you stand a server up
+  yourself — the target is accepted, validated against the real inventory,
+  carried to the server, recorded on the task, and then **ignored**: the
+  session runs on the server's own machine with no warning. If you need to
+  know where a session actually went, read it back (`runtime` and
+  `workspace.mountPath` on `GET /api/v1/sessions/{id}`) rather than trusting
+  that the flag was honoured. Tracked in the Agent Harbor repository as
+  `issues/2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments.md`.
 - **An empty start needs an agent with an ACP flavour** (`codex`, `claude`,
   `opencode`, `goose`, `grok`), because `ah session prompt` is delivered over
   the ACP session's reverse channel. Asking for one with another agent is

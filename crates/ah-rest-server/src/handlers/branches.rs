@@ -18,11 +18,12 @@ use crate::{
     handlers::tasks::validate_workspace_path,
     state::AppState,
 };
-use ah_local_db::{TenantContext, TenantResourceIntentStore};
+use ah_local_db::{TeamContext, TenantContext, TenantResourceIntentStore};
 use ah_rest_api_contract::{
     AgentHarborFsBranchDiffResponse, AgentHarborFsBranchInfo, BranchFsMoveRequest,
-    BranchFsMutationResponse, CreateAgentHarborFsBranchRequest, DeleteAgentHarborFsBranchResponse,
-    ListAgentHarborFsBranchesQuery, ListAgentHarborFsBranchesResponse,
+    BranchFsMutationResponse, CreateAgentHarborFsBranchRequest, CreateAgentHarborFsBranchTarget,
+    DeleteAgentHarborFsBranchResponse, ListAgentHarborFsBranchesQuery,
+    ListAgentHarborFsBranchesResponse,
 };
 use axum::{
     Json,
@@ -55,11 +56,52 @@ pub async fn list_branches(
     ))
 }
 
+/// Refuse a `?executorId=` target the caller may not use, **before** the
+/// caller's branch is provisioned.
+///
+/// Agentic-UX M9: `ah branch create --executor <id>` names a machine, and the
+/// cost of discovering too late that it was the wrong machine is a workspace
+/// that has to be torn down. The authority is
+/// [`crate::handlers::executors::resolve_executor_target`] — the one place the
+/// union of the host registry and the durable gateway leases is computed — so
+/// this route cannot refuse a target `ah executor list` had just offered.
+///
+/// `Ok(None)` means the caller named no executor, which is the ordinary case.
+async fn resolve_branch_executor_target(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    target: &CreateAgentHarborFsBranchTarget,
+) -> ServerResult<Option<String>> {
+    let Some(executor_id) =
+        target.executor_id.as_deref().map(str::trim).filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    crate::handlers::executors::resolve_executor_target(state, tenant_ctx, team_ctx, executor_id)
+        .await
+        .map(Some)
+}
+
 pub async fn create_branch(
     axum::Extension(tenant_ctx): axum::Extension<TenantContext>,
+    axum::Extension(team_ctx): axum::Extension<TeamContext>,
     State(state): State<AppState>,
+    Query(target): Query<CreateAgentHarborFsBranchTarget>,
     Json(request): Json<CreateAgentHarborFsBranchRequest>,
 ) -> ServerResult<(StatusCode, Json<AgentHarborFsBranchInfo>)> {
+    // Before `require_agentharborfs_snapshot_access` and before any
+    // provisioning: an executor target that cannot be honoured costs the
+    // caller nothing.
+    let executor_target =
+        resolve_branch_executor_target(&state, &tenant_ctx, &team_ctx, &target).await?;
+    if let Some(executor_id) = executor_target.as_deref() {
+        tracing::info!(
+            executor_id,
+            org_id = %tenant_ctx.org_id(),
+            "creating a branch for an executor target"
+        );
+    }
     require_agentharborfs_snapshot_access(&state, &tenant_ctx, &request.from_snapshot)?;
     if let Some(session_id) = request.session_id.as_deref() {
         let visible = state

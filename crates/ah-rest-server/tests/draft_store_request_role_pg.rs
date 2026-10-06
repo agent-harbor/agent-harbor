@@ -2859,7 +2859,12 @@ async fn hosted_branch_create_and_delete_record_the_owning_org_obligation_throug
         .unwrap_or_else(|error| panic!("org A snapshot: {error:?}"));
     let (status, Json(branch)) = create_branch(
         Extension(tenant_of(&org_a)),
+        // Agentic-UX M9 added the team context (the executor-target authority
+        // is team-scoped) and the `?executorId=` query. No executor is named
+        // here, so the route behaves exactly as it did.
+        Extension(ah_local_db::TeamContext::new(tenant_of(&org_a), None)),
         State(state.clone()),
+        axum::extract::Query(Default::default()),
         Json(CreateAgentHarborFsBranchRequest {
             from_snapshot: snapshot.id.clone(),
             name: Some("feature".to_string()),

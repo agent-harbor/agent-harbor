@@ -3783,10 +3783,16 @@ Accepted event types (minimum set):
 
 - `GET /api/v1/executors` → Execution hosts (terminology aligned with CLI.md).
   - Response entries include: `id`, `os`, `arch`, `snapshotCapabilities` (e.g., `zfs`, `btrfs`, `overlay`, `copy`), and health.
+  - Each entry also carries `capabilities`, the **machine-matchable** projection an agent selects a target with (`ah executor list`, [CLI/executor.md](../CLI/executor.md)): `os`, `arch`, `snapshotProviders`, `sandboxProfiles`, `entitled`, and `entitlementReason` when `entitled` is false. `os` and `arch` are **omitted** here when the server holds no durable evidence of the executor's platform — the display-only `os`/`arch` strings beside them carry the literal `"unknown"` for compatibility, and an absent field is the only rendering of "we do not know" a matcher cannot misread as a value. `entitlementReason` is one of `no-fleet-entitlement`, `other-organization`, `owned-by-another-principal`, so an executor that is visible and unusable says which.
+  - The response envelope carries `entitlement`, which makes an empty `items` legible: `{"status": "entitled"}` means the fleet really is that size, and `{"status": "not-entitled", "missingEntitlement": "org.view", "role": "<role>"}` means the caller may not enumerate it and the list says nothing about how many executors exist. `total` is `0` for an unentitled caller, because a count is what the refusal withholds. The two have opposite remedies (enroll a machine, versus obtain membership), and collapsing them to an empty array is what this field exists to prevent.
   - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
     - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).
+
+- `GET /api/v1/executors?features=<names>` → the feature-filtered view of the same route ([Executor-Enrollment.md §"REST endpoints"](../Executor-Enrollment.md)), which answers `{"executors": [ids]}` and has no field for a verdict. It therefore refuses an unentitled caller with `403` naming `org.view` rather than with an empty array: both arms of `GET /api/v1/executors` apply the fleet entitlement, because it is a property of the route and not of one of its code paths.
+
+- `POST /api/v1/branches?executorId=<id>` → the executor a branch is for (`ah branch create --executor`). Optional; a target that is not an executor the caller may use is refused with `400` naming it, **before** the branch is provisioned. The authority is the union of the in-memory host registry and the durable BYO gateway leases — the same set `GET /api/v1/executors` lists — so this route cannot refuse a target the caller was just shown.
 
 - `GET /api/v1/executors/fleet-availability` → Check current fleet availability for multi-OS task planning.
 

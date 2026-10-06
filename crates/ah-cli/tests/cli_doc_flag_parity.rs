@@ -111,6 +111,17 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "remote-tasks"],
     },
+    // Agentic-UX M9's discovery surface. Listed because these two commands are
+    // what an agent reads to choose a machine, and a flag the document promises
+    // and the binary refuses would send it to a filter that does not exist.
+    DocumentedCommand {
+        heading: "ah executor list",
+        argv: &["executor", "list"],
+    },
+    DocumentedCommand {
+        heading: "ah executor show",
+        argv: &["executor", "show"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

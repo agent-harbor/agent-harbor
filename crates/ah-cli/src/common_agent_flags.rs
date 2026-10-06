@@ -277,6 +277,23 @@ pub struct CommonAgentFlags {
     #[arg(long = "branch", value_name = "BRANCH")]
     pub branch: Option<String>,
 
+    /// Run this session on the named executor instead of on this machine.
+    ///
+    /// Takes an executor id as `ah executor list` reports it. The target is
+    /// resolved and its capabilities matched against what this launch is about
+    /// to ask for **before** anything is provisioned, so an executor that
+    /// cannot serve the requested `--working-copy` is refused up front, naming
+    /// the unmet requirement, rather than half-way through building a
+    /// workspace.
+    ///
+    /// Carried to the server as the `agentHarbor.executorId` placement label,
+    /// which is the key hosted placement already reads
+    /// (`handlers::tasks::requested_hosted_executor_id`), so the target is
+    /// honoured by the mechanism that was already there rather than by a
+    /// second one.
+    #[arg(long = "executor", value_name = "ID")]
+    pub executor: Option<String>,
+
     /// Select this role's system prompt from the registry
     /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
     ///
@@ -658,6 +675,7 @@ impl CommonAgentFlags {
             output_format: self.output_format,
             non_interactive: self.non_interactive,
             branch: self.branch,
+            executor: self.executor,
             role: self.role,
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
@@ -1959,6 +1977,7 @@ mod tests {
         CommonAgentFlags {
             model: None,
             grok_model: None,
+            executor: None,
             cloud: false,
             acp: false,
             no_sandbox: false,

@@ -7,11 +7,19 @@ use std::collections::HashSet;
 
 use crate::config::DeploymentMode;
 use crate::fleet_assignment::HostRegistry;
+use crate::handlers::executors::{
+    ExecutorBinding, FleetCaller, executor_inventory, executor_use_entitlement, fleet_entitlement,
+    project_executor_capabilities,
+};
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use crate::{ServerError, ServerResult};
-use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore, TeamContext, TenantContext};
+use ah_domain_types::executor_features::FeatureDescriptor;
+use ah_local_db::{
+    DEFAULT_CELL_ID, ExecutorFeaturesStore, ExecutorGatewayStore, TeamContext, TenantContext,
+};
 use ah_rest_api_contract::{
-    AgentCapability, Executor, PaginationQuery, RuntimeCapability, RuntimeType,
+    AgentCapability, Executor, ExecutorInventory, PaginationQuery, RuntimeCapability, RuntimeType,
 };
 use axum::Json;
 use axum::extract::{Extension, Query, State};
@@ -32,18 +40,15 @@ pub struct RuntimesListResponse {
     pub items: Vec<RuntimeCapability>,
 }
 
-/// Response wrapper for executors list endpoint
-#[derive(Serialize)]
-pub struct ExecutorsListResponse {
-    pub items: Vec<Executor>,
-    /// Total number of executors (before pagination).
-    pub total: usize,
-    /// Current page (1-based).
-    pub page: u32,
-    /// Items per page.
-    #[serde(rename = "perPage")]
-    pub per_page: u32,
-}
+/// Response wrapper for the executors list endpoint.
+///
+/// Agentic-UX M9 moved this to [`ExecutorInventory`] in the contract crate,
+/// because three readers need the same shape: the handler that writes it, the
+/// REST client `ah executor list` reads it with, and the stub the CLI suite
+/// answers with. A local struct would have let the stub drift from the server
+/// and made the CLI cells assert against a shape nothing serves. The alias is
+/// kept so existing callers of the name still resolve.
+pub type ExecutorsListResponse = ExecutorInventory;
 
 /// List available agents
 pub async fn list_agents() -> ServerResult<Json<AgentsListResponse>> {
@@ -126,6 +131,7 @@ pub struct ExecutorsListQuery {
 pub async fn list_executors(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Query(query): Query<ExecutorsListQuery>,
 ) -> axum::response::Response {
@@ -142,6 +148,38 @@ pub async fn list_executors(
     let dispatch_to_features = query.features.is_some();
 
     if dispatch_to_features {
+        // Agentic-UX M9: the fleet-level entitlement is a property of the
+        // ROUTE, not of one of its two arms. The legacy arm below applies the
+        // verdict where it assembles its envelope (`executor_inventory`), and
+        // before this guard the M8.g arm applied none at all -- so a caller
+        // whose credential resolved no organization membership was refused
+        // `GET /api/v1/executors` and served the very same inventory by
+        // `GET /api/v1/executors?features=`, which is the "show me everyone
+        // you know about" form. One extra query parameter is not an
+        // authorization boundary.
+        //
+        // The refusal is a status and not an empty list on purpose: this arm's
+        // shape is a bare `{ "executors": [ids] }` with nowhere to carry a
+        // verdict, and an empty list is exactly the answer M9 exists to stop
+        // conflating with "you may not look".
+        let entitlement =
+            fleet_entitlement(state.config.deployment_mode, principal.role.as_deref());
+        if let ah_rest_api_contract::FleetEntitlement::NotEntitled {
+            missing_entitlement,
+            role,
+        } = &entitlement
+        {
+            return ServerError::Forbidden(format!(
+                "not entitled to enumerate this organization's executors: {} grants no \
+                 '{missing_entitlement}'. This says nothing about how many executors exist.",
+                match role {
+                    Some(role) => format!("the role '{role}'"),
+                    None =>
+                        "this credential, which carries no organization membership,".to_string(),
+                }
+            ))
+            .into_response();
+        }
         return crate::handlers::executor_features::list_executors_by_features(
             Extension(tenant_ctx),
             State(state),
@@ -158,38 +196,110 @@ pub async fn list_executors(
         page: query.page,
         per_page: query.per_page,
     };
-    match list_executors_legacy(team_ctx, state, pagination).await {
+    match list_executors_legacy(team_ctx, principal, state, pagination).await {
         Ok(json) => json.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
-async fn list_executors_legacy(
+pub(crate) async fn list_executors_legacy(
     team_ctx: TeamContext,
+    principal: AuthenticatedTenantPrincipal,
     state: AppState,
     pagination: PaginationQuery,
 ) -> ServerResult<Json<ExecutorsListResponse>> {
     let org_id = team_ctx.org_id().as_str();
     let team_id = team_ctx.team().map(|team| team.as_str());
-    let hosts = state.host_registry.get_available_hosts();
+
+    // Agentic-UX M9: resolve the fleet-level entitlement FIRST, so an empty
+    // list and a forbidden one are different responses rather than the same
+    // bytes. A caller who may not enumerate is not asked about, either: the
+    // reads below are skipped entirely.
+    let entitlement = fleet_entitlement(state.config.deployment_mode, principal.role.as_deref());
+    let caller = FleetCaller {
+        mode: state.config.deployment_mode,
+        org_id,
+        user_id: principal.user_id.as_deref(),
+    };
+    let page = pagination.page.unwrap_or(1).max(1);
+    let per_page = pagination.per_page.unwrap_or(50).clamp(1, 200);
+    // A caller who may not enumerate is not asked about either: neither read
+    // below runs for one.
+    //
+    // **This guard and `executor_inventory`'s own check mask each other, and
+    // the verification pass measured it rather than reasoning about it.**
+    // Removing this guard alone changes nothing a caller sees (every cell
+    // stays green) because the assembler still empties the list; removing the
+    // assembler's check alone changes nothing *this handler's* cell sees,
+    // because the list reaching it is already empty. Only removing BOTH
+    // discloses an executor id, and only then does the disclosure assertion in
+    // `test_the_list_handler_applies_the_requests_own_entitlement` fail. So
+    // the assembler is not "the one place the verdict is applied": it is one
+    // of two, and the safety of an unentitled response rests on both. Each is
+    // separately pinned -- the assembler by
+    // `test_an_empty_fleet_and_an_unentitled_caller_are_different_responses`,
+    // which calls it directly with a NON-empty vector, and this guard by
+    // nothing, which is why it is documented as a cost guard rather than
+    // claimed as an enforcement point.
+    //
+    // What a single *decision* buys is still real, and it is what the mutation
+    // pass found: the verdict used to be re-DECIDED at an early return beside
+    // a final `executor_inventory` call, so each site was observationally
+    // identical to a constant on its own and a build in which entitlement was
+    // a constant `entitled` passed every cell. There is one `fleet_entitlement`
+    // call on this path now, and mutating it is observable.
+    let hosts = if entitlement.is_entitled() {
+        state.host_registry.get_available_hosts()
+    } else {
+        Vec::new()
+    };
     let mut all_executors: Vec<Executor> = hosts
         .into_iter()
         .filter(|host| {
             state.config.deployment_mode == DeploymentMode::SingleUser
                 || host.org_id.as_deref() == Some(org_id)
         })
-        .map(|h| Executor {
-            id: h.name.clone(),
-            os: format!("{:?}", h.os).to_lowercase(),
-            arch: "x86_64".to_string(),
-            snapshot_capabilities: vec![],
-            health: "healthy".to_string(),
-            overlay: None,
-            org_id: h.org_id.clone(),
-            // The in-memory host registry predates enrollment provenance and
-            // holds no evidence either way; saying nothing is the honest
-            // answer, and Fleet Connect M2 does not invent one.
-            source: None,
+        .map(|h| {
+            let os = format!("{:?}", h.os).to_lowercase();
+            // `Ok(())` at this site, **by construction**, and the mutation
+            // campaign measured that: replacing the verdict here with a
+            // constant killed nothing. The filter above has already dropped a
+            // host of another organization in multi-tenant mode, registry
+            // hosts carry no owner, and an unentitled caller never reaches
+            // this mapping — so none of the three denials is reachable. The
+            // call is kept rather than short-circuited so that the visibility
+            // filter and the entitlement verdict cannot develop two answers
+            // if the filter is ever widened; it is documented as constant so
+            // nobody reads it as a live check.
+            let binding = ExecutorBinding {
+                org_id: h.org_id.as_deref(),
+                owner_user_id: None,
+            };
+            Executor {
+                id: h.name.clone(),
+                // Agentic-UX M9: the legacy display strings are unchanged for
+                // the readers that already parse them, and the matchable
+                // projection beside them tells the truth about the arch — the
+                // in-memory registry records an OS and NOT an architecture, so
+                // `capabilities.arch` is absent while this field keeps the
+                // `x86_64` the WebUI has always been shown.
+                capabilities: project_executor_capabilities(
+                    Some(&os),
+                    None,
+                    &[],
+                    executor_use_entitlement(&entitlement, caller, binding),
+                ),
+                os,
+                arch: "x86_64".to_string(),
+                snapshot_capabilities: vec![],
+                health: "healthy".to_string(),
+                overlay: None,
+                org_id: h.org_id.clone(),
+                // The in-memory host registry predates enrollment provenance and
+                // holds no evidence either way; saying nothing is the honest
+                // answer, and Fleet Connect M2 does not invent one.
+                source: None,
+            }
         })
         .collect();
 
@@ -214,7 +324,7 @@ async fn list_executors_legacy(
     // PostgreSQL, so an executor authorized into the active team is invisible
     // on the bare request pool), and the provenance lookup reads the SVID
     // qualified by the same org. The transaction only reads.
-    if state.config.platform.byo_executor_enabled {
+    if entitlement.is_entitled() && state.config.platform.byo_executor_enabled {
         let inventory_unavailable = |err: String| {
             tracing::error!(
                 org_id,
@@ -256,19 +366,19 @@ async fn list_executors_legacy(
             // `EnrollmentProvenance`, which the presence registry also uses, so
             // the provenance a user READS here and the provenance an operator
             // alert hangs off (§6.7.1) cannot develop two answers.
-            let source = match gateway.svid_serial.as_deref() {
+            // Agentic-UX M9 reads the SVID row once for TWO facts, not one:
+            // the provenance Fleet Connect M3 derives from a bound owner, and
+            // the owner id itself, which is what decides whether this caller
+            // may *use* the executor or is merely looking at somebody else's
+            // laptop. Reading it twice would let the fleet listing and the
+            // entitlement verdict disagree about the same row.
+            let owner_user_id = match gateway.svid_serial.as_deref() {
                 Some(serial) => match ah_local_db::IssuedSvidStore::get_by_serial_for_tenant_on(
                     &mut tx, org_id, serial,
                 )
                 .await
                 {
-                    Ok(Some(row)) => {
-                        crate::executor_presence::EnrollmentProvenance::from_owner_user_id(
-                            row.owner_user_id.as_deref(),
-                        )
-                        .as_wire_str()
-                        .map(str::to_string)
-                    }
+                    Ok(Some(row)) => row.owner_user_id.clone(),
                     // No row, or an unreadable one: report nothing rather than
                     // guessing. A wrong provenance is worse than none, because
                     // §2.4.4 hangs an alerting decision off it.
@@ -285,11 +395,55 @@ async fn list_executors_legacy(
                 },
                 None => None,
             };
+            let source = crate::executor_presence::EnrollmentProvenance::from_owner_user_id(
+                owner_user_id.as_deref(),
+            )
+            .as_wire_str()
+            .map(str::to_string);
+
+            // The executor's own advertised capabilities (Executor-Enrollment
+            // §6.8), read in the SAME signed transaction as the gateway lease
+            // so the capability list and the lease cannot describe different
+            // moments. An executor that has announced nothing yields an empty
+            // feature set, which projects to an empty provider list rather
+            // than to a guess.
+            let features: Vec<FeatureDescriptor> =
+                match ExecutorFeaturesStore::list_for_executor_on(&mut tx, &gateway.executor_id)
+                    .await
+                {
+                    Ok(features) => features,
+                    Err(err) => {
+                        tracing::warn!(
+                            executor_id = %gateway.executor_id,
+                            error = %err,
+                            "could not read this executor's advertised features; \
+                             reporting no capabilities rather than guessing"
+                        );
+                        Vec::new()
+                    }
+                };
+
+            let binding = ExecutorBinding {
+                org_id: Some(org_id),
+                owner_user_id: owner_user_id.as_deref(),
+            };
             all_executors.push(Executor {
                 id: gateway.executor_id,
                 // Gateway ownership does not yet durably persist the
                 // Hello platform labels. Keep those display-only fields
                 // honest instead of guessing from the REST server host.
+                //
+                // Agentic-UX M9: `capabilities` turns that honesty into
+                // something a machine can act on. The display fields keep the
+                // literal `"unknown"` their readers expect; the projection
+                // OMITS the field, because a matcher cannot tell a sentinel
+                // from a value.
+                capabilities: project_executor_capabilities(
+                    None,
+                    None,
+                    &features,
+                    executor_use_entitlement(&entitlement, caller, binding),
+                ),
                 os: "unknown".to_string(),
                 arch: "unknown".to_string(),
                 snapshot_capabilities: vec![],
@@ -304,20 +458,12 @@ async fn list_executors_legacy(
         tx.commit().await.map_err(|err| inventory_unavailable(err.to_string()))?;
     }
 
-    let total = all_executors.len();
-    let page = pagination.page.unwrap_or(1).max(1);
-    let per_page = pagination.per_page.unwrap_or(50).clamp(1, 200);
-
-    let start = ((page - 1) as usize) * (per_page as usize);
-    let items: Vec<Executor> =
-        all_executors.into_iter().skip(start).take(per_page as usize).collect();
-
-    Ok(Json(ExecutorsListResponse {
-        items,
-        total,
+    Ok(Json(executor_inventory(
+        entitlement,
+        all_executors,
         page,
         per_page,
-    }))
+    )))
 }
 
 #[cfg(test)]
@@ -332,6 +478,126 @@ mod tests {
                 agent.agent_type == "codex" && agent.versions.iter().any(|v| v == "latest")
             }),
             "the WebUI catalog must expose Codex latest for an enrolled BYO executor"
+        );
+    }
+
+    /// **Claim 2, measured on the route rather than on one of its two arms.**
+    ///
+    /// `GET /api/v1/executors` has two code paths behind one URL: the legacy
+    /// inventory view, and the M8.g feature-filtered view that
+    /// `?features=` dispatches to. The entitlement verdict is applied in the
+    /// first and the dispatch happens *before* it, so a caller whose
+    /// credential resolved no organization membership could ask the same
+    /// route for the same inventory with one extra query parameter and be
+    /// answered. `?features=` with an empty value is the "show me everyone
+    /// you know about" form, so it is the whole inventory.
+    ///
+    /// Fails if an unentitled caller receives any executor id from either
+    /// arm. The control -- a member role on the same arm -- is what makes
+    /// that assertion about entitlement rather than about an empty store.
+    ///
+    /// @tag ah-rest-server
+    /// @tag fleet-connect
+    #[tokio::test]
+    async fn an_unentitled_caller_receives_no_inventory_from_either_arm_of_the_route() {
+        use ah_domain_types::executor_features::{
+            FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+        };
+        use axum::body::to_bytes;
+
+        let org = ah_local_db::TenantId::default().to_string();
+        let mut config = crate::config::ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            ..Default::default()
+        };
+        config.platform.byo_executor_enabled = false;
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies");
+        let state = deps.into_state();
+
+        // One executor in the org's own §6.8 inventory, which is what the
+        // `?features=` arm reads.
+        ExecutorFeaturesStore::new(state.db.pool())
+            .replace_features_for_org(
+                "exec-secret-01",
+                &org,
+                &[FeatureDescriptor {
+                    name: FeatureName::new("vm.kvm").expect("feature name"),
+                    version: "1.0.0".to_string(),
+                    attributes: std::collections::BTreeMap::new(),
+                    scope: FeatureScope::SystemWide,
+                    health: FeatureHealth::Available,
+                }],
+            )
+            .await
+            .expect("advertise a feature");
+
+        let tenant = TenantContext::new(ah_local_db::TenantId::new(&org).expect("tenant id"));
+        let team_ctx = TeamContext::new(tenant.clone(), None);
+        let ask = |role: Option<&'static str>, features: Option<&'static str>| {
+            let state = state.clone();
+            let tenant = tenant.clone();
+            let team_ctx = team_ctx.clone();
+            async move {
+                let response = list_executors(
+                    Extension(tenant),
+                    Extension(team_ctx),
+                    Extension(AuthenticatedTenantPrincipal {
+                        user_id: Some("user-me".to_string()),
+                        role: role.map(str::to_string),
+                    }),
+                    State(state),
+                    Query(ExecutorsListQuery {
+                        features: features.map(str::to_string),
+                        ..Default::default()
+                    }),
+                )
+                .await;
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+                (status, String::from_utf8_lossy(&bytes).to_string())
+            }
+        };
+
+        // The premise: a member really is served this executor from the
+        // `?features=` arm. Without it the refusal below would be true of an
+        // empty store.
+        let (status, body) = ask(Some("viewer"), Some("")).await;
+        assert!(
+            status.is_success(),
+            "a member must be served: {status} {body}"
+        );
+        assert!(
+            body.contains("exec-secret-01"),
+            "the premise fails: the feature arm served a member nothing: {body}"
+        );
+
+        // The conclusion, on both arms of the one route.
+        for features in [None, Some("")] {
+            let (status, body) = ask(None, features).await;
+            assert!(
+                !body.contains("exec-secret-01"),
+                "an unentitled caller received an executor id from \
+                 `GET /api/v1/executors{}`: {status} {body}",
+                features.map(|_| "?features=").unwrap_or("")
+            );
+        }
+
+        // The feature arm refuses with a STATUS, and names the verb to ask
+        // for. Asserted separately from the disclosure above because an
+        // empty-list 200 would satisfy that assertion while re-creating
+        // exactly the ambiguity this milestone exists to remove -- and
+        // because a 500 would satisfy it too.
+        let (status, body) = ask(None, Some("")).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "the feature arm must refuse an unentitled caller outright: {body}"
+        );
+        assert!(
+            body.contains(super::super::executors::FLEET_VIEW_ENTITLEMENT),
+            "the refusal must name the entitlement the caller lacks: {body}"
         );
     }
 }

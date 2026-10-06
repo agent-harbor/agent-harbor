@@ -27,10 +27,14 @@ use crate::error::{ServerError, ServerResult};
 use crate::fleet_assignment::{AvailableHost, HostRegistry, MockHostRegistry, assign_fleet};
 use crate::state::AppState;
 use ah_domain_types::OperatingSystem;
+use ah_domain_types::executor_features::FeatureDescriptor;
+use ah_domain_types::executor_features::capability_vocabulary;
 use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore, TeamContext, TenantContext};
 use ah_rest_api_contract::{
+    Executor, ExecutorCapabilities, ExecutorEntitlementDenial, ExecutorInventory,
     ExecutorSummaryResponse, FleetAvailabilityCheckRequest, FleetAvailabilityCheckResponse,
-    FleetAvailabilityQuery, FleetAvailabilityResponse, OsAvailability, OsExecutorCount,
+    FleetAvailabilityQuery, FleetAvailabilityResponse, FleetEntitlement, OsAvailability,
+    OsExecutorCount,
 };
 use axum::{
     Json,
@@ -71,6 +75,265 @@ fn all_hosts_for_request(state: &AppState, tenant_ctx: &TenantContext) -> Vec<Av
         .into_iter()
         .filter(|host| tenant_visible_host(host, state, tenant_ctx))
         .collect()
+}
+
+// =============================================================================
+// Capability projection and entitlement (agentic-UX M9)
+// =============================================================================
+
+/// The entitlement verb a caller needs to enumerate a fleet, as the central
+/// permission matrix names it.
+///
+/// `ViewOrg` and not `ManageExecutors`: reading what is in the fleet is
+/// ordinary membership, and requiring an administrative verb to *look* would
+/// make every agent caller an operator. Reported as a stable token so a
+/// refusal tells the reader which verb to ask for.
+pub const FLEET_VIEW_ENTITLEMENT: &str = "org.view";
+
+/// Is this caller entitled to enumerate the fleet at all?
+///
+/// **Why this has to be answered here and not in the CLI.** An empty list and
+/// a forbidden list are the same bytes, so a client cannot tell them apart
+/// however carefully it words its output — the distinction has to exist at the
+/// source or it does not exist. The two have opposite remedies (provision a
+/// machine, versus obtain access), and this campaign's hosted-inventory issues
+/// are what happens when a reader guesses which one they are looking at.
+///
+/// A missing role is **not** entitlement. `AuthenticatedTenantPrincipal`'s own
+/// documentation states the rule this follows: "A missing role grants nothing:
+/// single-user/local requests are assigned the explicit owner role above,
+/// while an SDK or upstream context must not acquire organization-level
+/// authority merely because no role was resolved."
+///
+/// Single-user mode is unconditionally entitled: there is one user and the
+/// fleet is theirs.
+#[must_use]
+pub fn fleet_entitlement(mode: DeploymentMode, role: Option<&str>) -> FleetEntitlement {
+    if mode == DeploymentMode::SingleUser {
+        return FleetEntitlement::Entitled;
+    }
+    let entitled = role.is_some_and(|role| {
+        ah_platform_api::middleware::role_grants(
+            role,
+            ah_platform_api::middleware::Permission::ViewOrg,
+        ) || matches!(role, "admin" | "platform_admin")
+    });
+    if entitled {
+        FleetEntitlement::Entitled
+    } else {
+        FleetEntitlement::NotEntitled {
+            missing_entitlement: FLEET_VIEW_ENTITLEMENT.to_string(),
+            role: role.map(str::to_string),
+        }
+    }
+}
+
+/// Who the caller is, for the per-executor entitlement decision.
+///
+/// A struct rather than five positional arguments because the three facts it
+/// carries are all optional-ish and swapping two `Option<&str>` arguments is
+/// a defect no compiler catches.
+#[derive(Debug, Clone, Copy)]
+pub struct FleetCaller<'a> {
+    /// The deployment's tenancy model.
+    pub mode: DeploymentMode,
+    /// The organization the request is signed for.
+    pub org_id: &'a str,
+    /// The authenticated user, when one resolved.
+    pub user_id: Option<&'a str>,
+}
+
+/// One executor's facts, as the entitlement decision needs them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecutorBinding<'a> {
+    /// The organization the executor is bound to, when the server has
+    /// durable evidence. `None` for the in-memory host-registry rows, which
+    /// predate enrollment provenance.
+    pub org_id: Option<&'a str>,
+    /// The principal who self-enrolled this executor, when it is
+    /// owner-scoped (`Executor-Enrollment.md` §2.4.5). `None` means the
+    /// executor is not somebody's personal machine.
+    pub owner_user_id: Option<&'a str>,
+}
+
+/// May this caller run work on this executor?
+///
+/// `Ok(())` is "yes"; the error names which of the three refusals applies, and
+/// each one has a different remedy — which is the reason this returns a closed
+/// enumeration rather than a bool.
+///
+/// The owner rule is the one the placement matcher already applies
+/// (`OWNER_SCOPE_PREDICATE` in `ah_local_db::placement`): an executor someone
+/// else self-enrolled is not a placement target for anybody else until its
+/// owner widens it to a shared team. Reporting it here means an agent learns
+/// that from the fleet listing instead of from a placement failure.
+pub fn executor_use_entitlement(
+    fleet: &FleetEntitlement,
+    caller: FleetCaller<'_>,
+    executor: ExecutorBinding<'_>,
+) -> Result<(), ExecutorEntitlementDenial> {
+    if !fleet.is_entitled() {
+        return Err(ExecutorEntitlementDenial::NoFleetEntitlement);
+    }
+    if caller.mode == DeploymentMode::MultiTenant
+        && executor.org_id.is_some_and(|org| org != caller.org_id)
+    {
+        return Err(ExecutorEntitlementDenial::OtherOrganization);
+    }
+    if let Some(owner) = executor.owner_user_id {
+        if caller.user_id != Some(owner) {
+            return Err(ExecutorEntitlementDenial::OwnedByAnotherPrincipal);
+        }
+    }
+    Ok(())
+}
+
+/// Is `executor_id` an executor this caller may target?
+///
+/// **One authority, read by every route that accepts an executor target.**
+/// The inventory a caller reads from `GET /api/v1/executors` is the union of
+/// two sources — the in-memory host registry and the durable BYO gateway
+/// leases — and a route that validated against only one of them would refuse a
+/// target the caller had just been shown. That is the same class of confusion
+/// M9 exists to remove, read from the other end, so the union is computed here
+/// and not at each site.
+///
+/// Returns the canonical executor id on success.
+pub async fn resolve_executor_target(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    executor_id: &str,
+) -> ServerResult<String> {
+    let executor_id = executor_id.trim();
+    if executor_id.is_empty() {
+        return Err(ServerError::BadRequest(
+            "an executor target must not be empty".to_string(),
+        ));
+    }
+
+    // 1. The in-memory host registry, under the same tenant-visibility rule
+    //    the listing applies. This is the source a single-user deployment and
+    //    the multi-OS fixtures answer from.
+    if let Some(host) = state.host_registry.get_host(executor_id) {
+        if tenant_visible_host(&host, state, tenant_ctx) {
+            return Ok(host.name);
+        }
+    }
+
+    // 2. The durable gateway authority, in the caller's signed org
+    //    transaction — the same read hosted task placement performs.
+    let org_id = tenant_ctx.org_id().as_str();
+    let team_id = team_ctx.team().map(|team| team.as_str());
+    let unavailable = |error: String| {
+        tracing::error!(
+            org_id,
+            executor_id,
+            error = %error,
+            "executor-target authority is unavailable"
+        );
+        ServerError::ServiceUnavailable(
+            "Executor placement authority is temporarily unavailable".to_string(),
+        )
+    };
+    let mut tx = state
+        .db
+        .begin_tenant_tx(org_id)
+        .await
+        .map_err(|error| unavailable(error.to_string()))?;
+    let active = ExecutorGatewayStore::active_for_team_on(
+        &mut tx,
+        DEFAULT_CELL_ID,
+        org_id,
+        team_id,
+        chrono::Utc::now().timestamp(),
+        Some(executor_id),
+    )
+    .await
+    .map_err(|error| unavailable(error.to_string()))?;
+    tx.commit().await.map_err(|error| unavailable(error.to_string()))?;
+    match active {
+        Some(active) => Ok(active.executor_id),
+        // Named in the refusal, because "which executor" is the one fact the
+        // caller can act on, and pointed at the command that answers it.
+        None => Err(ServerError::BadRequest(format!(
+            "Requested executor '{executor_id}' is not an executor you may use; \
+             run `ah executor list` to see the ones you may"
+        ))),
+    }
+}
+
+/// Project an executor's platform labels and advertised features into the
+/// shape an agent matches against.
+///
+/// **`os` and `arch` are `Option`, and that is the point of this function.**
+/// The legacy inventory view writes the literal string `"unknown"` into both
+/// for a hosted gateway row, because gateway ownership does not durably
+/// persist the executor's Hello labels. A human reads `"unknown"` correctly; a
+/// matcher asking "is this executor Linux?" reads it as "no", and a matcher
+/// asking "what operating systems are in my fleet?" learns there is one called
+/// unknown. An **absent** field is the only rendering of "we do not know" that
+/// a machine cannot misread, so an unknown capability is omitted here rather
+/// than spelled out.
+#[must_use]
+pub fn project_executor_capabilities(
+    os: Option<&str>,
+    arch: Option<&str>,
+    features: &[FeatureDescriptor],
+    entitlement: Result<(), ExecutorEntitlementDenial>,
+) -> ExecutorCapabilities {
+    // Normalize the two platform labels the same way, through one closure, so
+    // the sentinels the registry and the gateway rows use cannot be treated as
+    // real values by one field and not the other.
+    let known = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("unknown"))
+            .map(|value| value.to_lowercase())
+    };
+    let os = known(os);
+    ExecutorCapabilities {
+        snapshot_providers: capability_vocabulary::snapshot_providers(features),
+        sandbox_profiles: capability_vocabulary::sandbox_profiles(os.as_deref(), features),
+        arch: known(arch),
+        os,
+        entitled: entitlement.is_ok(),
+        entitlement_reason: entitlement.err(),
+    }
+}
+
+/// Assemble the discovery response, with the entitlement verdict that makes an
+/// empty `items` legible.
+///
+/// Pagination is applied here rather than by the caller so that `total` is the
+/// count *before* paging in every code path — a caller that asked for page 2
+/// of an empty fleet must still be able to tell "empty" from "forbidden".
+#[must_use]
+pub fn executor_inventory(
+    entitlement: FleetEntitlement,
+    executors: Vec<Executor>,
+    page: u32,
+    per_page: u32,
+) -> ExecutorInventory {
+    // A caller who may not enumerate is told nothing about the fleet's size,
+    // because `total` would leak exactly what the refusal withholds.
+    let (items, total) = if entitlement.is_entitled() {
+        let total = executors.len();
+        let start = ((page.max(1) - 1) as usize) * (per_page as usize);
+        (
+            executors.into_iter().skip(start).take(per_page as usize).collect(),
+            total,
+        )
+    } else {
+        (Vec::new(), 0)
+    };
+    ExecutorInventory {
+        items,
+        total,
+        page: page.max(1),
+        per_page,
+        entitlement,
+    }
 }
 
 // =============================================================================
@@ -438,6 +701,7 @@ pub async fn get_executor_summary(
 mod tests {
     use super::*;
     use crate::fleet_assignment::MockHostRegistry;
+    use ah_domain_types::executor_features::FeatureHealth;
     use ah_rest_api_contract::{FleetConfig, FleetShape, OsRequirement};
 
     // =========================================================================
@@ -760,6 +1024,465 @@ mod tests {
         assert_eq!(summary.total, 0);
         assert_eq!(summary.available, 0);
         assert!(summary.by_os.is_empty());
+    }
+
+    // =========================================================================
+    // Unit Tests: Capability projection and entitlement (agentic-UX M9)
+    // =========================================================================
+
+    fn feature(name: &str, health: FeatureHealth) -> FeatureDescriptor {
+        FeatureDescriptor {
+            name: ah_domain_types::executor_features::FeatureName::new(name).expect("valid name"),
+            version: "1.0.0".to_string(),
+            attributes: std::collections::BTreeMap::new(),
+            scope: ah_domain_types::executor_features::FeatureScope::SystemWide,
+            health,
+        }
+    }
+
+    fn sample_executor(capabilities: ExecutorCapabilities) -> Executor {
+        Executor {
+            id: "exec-1".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            snapshot_capabilities: vec![],
+            health: "healthy".to_string(),
+            overlay: None,
+            org_id: None,
+            source: None,
+            capabilities,
+        }
+    }
+
+    /// @tag ah-rest-server
+    /// @tag fleet-connect
+    ///
+    /// The executors handler projects OS, architecture, snapshot providers,
+    /// sandbox profiles and entitlement as enumerable fields, and an unknown
+    /// capability is **absent** rather than rendered as the prose `"unknown"`.
+    /// Fails if capabilities come back as text an agent must parse, which makes
+    /// automated target selection guesswork.
+    #[test]
+    fn test_the_executor_capability_projection_is_machine_matchable() {
+        // An executor that advertises everything: each field is a value or a
+        // list of values, and the wire form carries no sentence.
+        let advertised = vec![
+            feature("snapshot.zfs", FeatureHealth::Available),
+            feature("snapshot.git", FeatureHealth::Available),
+            feature("container.docker", FeatureHealth::Available),
+            feature("vm.kvm", FeatureHealth::Available),
+        ];
+        let full =
+            project_executor_capabilities(Some("Linux"), Some("x86_64"), &advertised, Ok(()));
+        assert_eq!(
+            full.os.as_deref(),
+            Some("linux"),
+            "OS is normalized, not echoed"
+        );
+        assert_eq!(full.arch.as_deref(), Some("x86_64"));
+        assert_eq!(
+            full.snapshot_providers,
+            vec!["git".to_string(), "zfs".to_string()],
+            "providers are reported by the bare name --fs-snapshots takes"
+        );
+        assert_eq!(
+            full.sandbox_profiles,
+            vec![
+                "devcontainer".to_string(),
+                "disabled".to_string(),
+                "local".to_string(),
+                "vm".to_string(),
+            ],
+            "every reachable sandbox profile is enumerated"
+        );
+        assert!(full.entitled);
+        assert_eq!(full.entitlement_reason, None);
+
+        // The serialized form is what an agent actually matches against, so
+        // assert the WIRE shape and not only the struct: every value is a
+        // string token or an array of them, and `entitled` is a boolean.
+        let wire = serde_json::to_value(&full).expect("capabilities serialize");
+        assert_eq!(wire["os"], serde_json::json!("linux"));
+        assert_eq!(wire["arch"], serde_json::json!("x86_64"));
+        assert_eq!(wire["snapshotProviders"], serde_json::json!(["git", "zfs"]));
+        assert_eq!(wire["entitled"], serde_json::json!(true));
+
+        // The hosted gateway row: no durable platform labels. The projection
+        // OMITS both fields rather than writing the `"unknown"` the display
+        // strings carry — this is the whole defect the entry names, so it is
+        // asserted on the wire form, where a matcher reads it.
+        let unknown = project_executor_capabilities(Some("unknown"), Some("unknown"), &[], Ok(()));
+        assert_eq!(unknown.os, None);
+        assert_eq!(unknown.arch, None);
+        let wire = serde_json::to_value(&unknown).expect("capabilities serialize");
+        assert!(
+            wire.get("os").is_none() && wire.get("arch").is_none(),
+            "an unknown capability must be ABSENT, not rendered: {wire}"
+        );
+        assert!(
+            !wire.to_string().contains("unknown"),
+            "no field may carry the prose sentinel: {wire}"
+        );
+        assert_eq!(
+            unknown.sandbox_profiles,
+            vec!["disabled".to_string()],
+            "`local` is a per-OS implementation and must not be claimed for an unknown OS"
+        );
+        // The premise behind that last assertion: `local` IS claimed when the
+        // OS is known, so its absence above is about the unknown OS and not
+        // about an empty feature list.
+        assert!(
+            project_executor_capabilities(Some("linux"), None, &[], Ok(()))
+                .sandbox_profiles
+                .contains(&"local".to_string()),
+            "a known Linux executor must offer the local sandbox"
+        );
+        // An empty and a blank label are the same unknown.
+        for sentinel in ["", "  ", "UNKNOWN"] {
+            assert_eq!(
+                project_executor_capabilities(Some(sentinel), None, &[], Ok(())).os,
+                None,
+                "{sentinel:?} must not be reported as an operating system"
+            );
+        }
+
+        // An unavailable provider is not advertised; a degraded one is.
+        let unhealthy = vec![
+            feature(
+                "snapshot.zfs",
+                FeatureHealth::Unavailable {
+                    reason: "systemd denies this service system mounts".to_string(),
+                },
+            ),
+            feature(
+                "snapshot.btrfs",
+                FeatureHealth::Degraded {
+                    reason: "nearly full".to_string(),
+                },
+            ),
+        ];
+        let projected = project_executor_capabilities(Some("linux"), None, &unhealthy, Ok(()));
+        assert_eq!(
+            projected.snapshot_providers,
+            vec!["btrfs".to_string()],
+            "an unavailable provider must not be offered, a degraded one must"
+        );
+
+        // Entitlement rides the same projection, as a boolean plus a closed
+        // token — never a message.
+        let denied = project_executor_capabilities(
+            Some("linux"),
+            None,
+            &[],
+            Err(ExecutorEntitlementDenial::OwnedByAnotherPrincipal),
+        );
+        assert!(!denied.entitled);
+        assert_eq!(
+            denied.entitlement_reason,
+            Some(ExecutorEntitlementDenial::OwnedByAnotherPrincipal)
+        );
+        let wire = serde_json::to_value(&denied).expect("capabilities serialize");
+        assert_eq!(
+            wire["entitlementReason"],
+            serde_json::json!("owned-by-another-principal"),
+            "the denial is a stable kebab-case token a caller can branch on"
+        );
+    }
+
+    /// @tag ah-rest-server
+    /// @tag fleet-connect
+    ///
+    /// A caller with no executors and a caller not entitled to see them get
+    /// distinguishable responses from the handler. Fails if both render as an
+    /// empty list at the source, in which case no CLI wording can tell them
+    /// apart.
+    #[test]
+    fn test_an_empty_fleet_and_an_unentitled_caller_are_different_responses() {
+        // An entitled caller with an empty fleet.
+        let entitled = fleet_entitlement(DeploymentMode::MultiTenant, Some("viewer"));
+        assert_eq!(entitled, FleetEntitlement::Entitled);
+        let empty = executor_inventory(entitled, Vec::new(), 1, 50);
+
+        // A caller whose credential resolved no organization membership.
+        let anonymous = fleet_entitlement(DeploymentMode::MultiTenant, None);
+        let forbidden = executor_inventory(anonymous, Vec::new(), 1, 50);
+
+        // Both list zero executors — that is the premise, and it is why the
+        // distinction has to live somewhere other than `items`.
+        assert!(empty.items.is_empty() && forbidden.items.is_empty());
+
+        // And the two responses are different, on the wire, in a field a
+        // machine reads.
+        let empty_wire = serde_json::to_value(&empty).expect("inventory serializes");
+        let forbidden_wire = serde_json::to_value(&forbidden).expect("inventory serializes");
+        assert_ne!(
+            empty_wire, forbidden_wire,
+            "an empty fleet and a forbidden one must not be the same bytes"
+        );
+        assert_eq!(
+            empty_wire["entitlement"]["status"],
+            serde_json::json!("entitled")
+        );
+        assert_eq!(
+            forbidden_wire["entitlement"]["status"],
+            serde_json::json!("not-entitled")
+        );
+        assert_eq!(
+            forbidden_wire["entitlement"]["missingEntitlement"],
+            serde_json::json!("org.view"),
+            "the refusal must name the verb to ask for"
+        );
+        assert!(
+            forbidden_wire["entitlement"].get("role").is_none(),
+            "a credential with no membership must not be reported as holding a role: {forbidden_wire}"
+        );
+
+        // A role that exists and does not grant the view verb is a THIRD
+        // answer, and reports the role so the reader knows which one to change.
+        let wrong_role = fleet_entitlement(DeploymentMode::MultiTenant, Some("no_such_role"));
+        let wire = serde_json::to_value(executor_inventory(wrong_role, Vec::new(), 1, 50))
+            .expect("inventory serializes");
+        assert_eq!(
+            wire["entitlement"]["status"],
+            serde_json::json!("not-entitled")
+        );
+        assert_eq!(
+            wire["entitlement"]["role"],
+            serde_json::json!("no_such_role")
+        );
+
+        // A single-user deployment is entitled with no role at all: there is
+        // one user and the fleet is theirs. Without this the local CLI would
+        // be told it may not see its own machine.
+        assert_eq!(
+            fleet_entitlement(DeploymentMode::SingleUser, None),
+            FleetEntitlement::Entitled
+        );
+
+        // An unentitled response reports no `total` either, because a count is
+        // exactly what the refusal withholds.
+        let hidden = executor_inventory(
+            fleet_entitlement(DeploymentMode::MultiTenant, None),
+            vec![sample_executor(project_executor_capabilities(
+                Some("linux"),
+                None,
+                &[],
+                Ok(()),
+            ))],
+            1,
+            50,
+        );
+        assert_eq!(hidden.total, 0, "a refusal must not leak the fleet's size");
+        assert!(hidden.items.is_empty());
+
+        // An entitled response with executors does report them, so the two
+        // assertions above are about the refusal and not about the assembler
+        // dropping everything.
+        let visible = executor_inventory(
+            FleetEntitlement::Entitled,
+            vec![sample_executor(project_executor_capabilities(
+                Some("linux"),
+                None,
+                &[],
+                Ok(()),
+            ))],
+            1,
+            50,
+        );
+        assert_eq!(visible.total, 1);
+        assert_eq!(visible.items.len(), 1);
+
+        // Per-executor entitlement is the second half of the distinction: an
+        // executor can be visible and unusable, and each refusal is named.
+        let caller = FleetCaller {
+            mode: DeploymentMode::MultiTenant,
+            org_id: "org-mine",
+            user_id: Some("user-me"),
+        };
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller,
+                ExecutorBinding::default()
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller,
+                ExecutorBinding {
+                    org_id: Some("org-theirs"),
+                    owner_user_id: None,
+                }
+            ),
+            Err(ExecutorEntitlementDenial::OtherOrganization)
+        );
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller,
+                ExecutorBinding {
+                    org_id: Some("org-mine"),
+                    owner_user_id: Some("user-someone-else"),
+                }
+            ),
+            Err(ExecutorEntitlementDenial::OwnedByAnotherPrincipal)
+        );
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                caller,
+                ExecutorBinding {
+                    org_id: Some("org-mine"),
+                    owner_user_id: Some("user-me"),
+                }
+            ),
+            Ok(()),
+            "an owner may use the machine they enrolled"
+        );
+        assert_eq!(
+            executor_use_entitlement(
+                &fleet_entitlement(DeploymentMode::MultiTenant, None),
+                caller,
+                ExecutorBinding::default()
+            ),
+            Err(ExecutorEntitlementDenial::NoFleetEntitlement)
+        );
+        // Single-user mode does not apply the cross-organization refusal: the
+        // one org is the caller's, and the in-memory registry rows carry no
+        // org at all.
+        assert_eq!(
+            executor_use_entitlement(
+                &FleetEntitlement::Entitled,
+                FleetCaller {
+                    mode: DeploymentMode::SingleUser,
+                    org_id: "org-mine",
+                    user_id: None,
+                },
+                ExecutorBinding {
+                    org_id: Some("org-whatever"),
+                    owner_user_id: None,
+                }
+            ),
+            Ok(())
+        );
+    }
+
+    /// @tag ah-rest-server
+    /// @tag fleet-connect
+    ///
+    /// The **list handler** applies the entitlement of the *request's own*
+    /// principal, and applies it in exactly one place. Fails if entitlement is
+    /// a constant, or is computed for a role the request did not carry -- the
+    /// shape M9's mutation pass found, where four separate sites could each be
+    /// replaced by a constant "yes" with every other cell still green.
+    ///
+    /// Multi-tenant mode with BYO executors **off** is the configuration this
+    /// needs and the reason it is a cell rather than a request: single-user
+    /// mode short-circuits `fleet_entitlement` to `Entitled`, so in the only
+    /// deployment a portable fixture can serve over HTTP the role argument is
+    /// ignored and the mutation is observationally identical. Switching the
+    /// deployment mode in-process is what makes the reader observable at all.
+    #[tokio::test]
+    async fn test_the_list_handler_applies_the_requests_own_entitlement() {
+        use crate::fleet_assignment::DynamicHostRegistry;
+        use crate::handlers::capabilities::list_executors_legacy;
+        use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+        use ah_rest_api_contract::PaginationQuery;
+
+        let org = ah_local_db::TenantId::default().to_string();
+        let mut config = crate::config::ServerConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            ..Default::default()
+        };
+        // BYO off: the gateway read is the half that needs a hosted
+        // PostgreSQL catalog, and what is under test here is the verdict.
+        config.platform.byo_executor_enabled = false;
+        let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies");
+        let mut state = deps.into_state();
+        let registry = DynamicHostRegistry::new();
+        registry.register(
+            AvailableHost::new("linux-01", OperatingSystem::Linux).with_tenant_id(org.clone()),
+        );
+        state.host_registry = std::sync::Arc::new(registry);
+
+        let tenant = TenantContext::new(ah_local_db::TenantId::new(&org).expect("tenant id"));
+        let team_ctx = TeamContext::new(tenant, None);
+        let list = |role: Option<&'static str>| {
+            let state = state.clone();
+            let team_ctx = team_ctx.clone();
+            async move {
+                let principal = AuthenticatedTenantPrincipal {
+                    user_id: Some("user-me".to_string()),
+                    role: role.map(str::to_string),
+                };
+                let Json(inventory) = list_executors_legacy(
+                    team_ctx,
+                    principal,
+                    state,
+                    PaginationQuery {
+                        page: None,
+                        per_page: None,
+                    },
+                )
+                .await
+                .expect("the list handler answers");
+                inventory
+            }
+        };
+
+        // The premise: a member role sees the fleet. Without this the refusal
+        // below would be true of a handler that refuses everybody.
+        let seen = list(Some("viewer")).await;
+        assert_eq!(seen.entitlement, FleetEntitlement::Entitled);
+        assert_eq!(seen.total, 1, "a member must see the registry host");
+        assert_eq!(seen.items.len(), 1);
+        assert!(
+            seen.items[0].capabilities.entitled,
+            "a member must be told it may use the executor it can see"
+        );
+
+        // The conclusion: a credential that resolved no organization
+        // membership is refused, by name, and is told nothing about the size
+        // of the fleet.
+        let hidden = list(None).await;
+        assert_eq!(
+            hidden.entitlement,
+            FleetEntitlement::NotEntitled {
+                missing_entitlement: FLEET_VIEW_ENTITLEMENT.to_string(),
+                role: None,
+            },
+            "a role-less request must be refused, naming the verb it lacks"
+        );
+        assert!(hidden.items.is_empty(), "a refusal lists nothing");
+        assert_eq!(hidden.total, 0, "a refusal must not leak the fleet's size");
+        // Disclosure, asserted on the serialized response rather than inferred
+        // from the two assertions above. This is what makes the cost guard in
+        // the handler *a cost guard*: with it removed the registry is read and
+        // every row is mapped, and the caller must still receive none of it.
+        // The mutation campaign measured both halves — removing the guard
+        // changes nothing a caller sees, while removing `executor_inventory`'s
+        // own verdict check fails this assertion.
+        let wire = serde_json::to_string(&hidden).expect("inventory serializes");
+        assert!(
+            !wire.contains("linux-01"),
+            "an unentitled caller must receive no executor id at all: {wire}"
+        );
+
+        // And a role that exists without granting the verb is the third
+        // answer, carrying the role so the reader knows which one to change.
+        let wrong_role = list(Some("no_such_role")).await;
+        assert_eq!(
+            wrong_role.entitlement,
+            FleetEntitlement::NotEntitled {
+                missing_entitlement: FLEET_VIEW_ENTITLEMENT.to_string(),
+                role: Some("no_such_role".to_string()),
+            }
+        );
+        assert_eq!(wrong_role.total, 0);
     }
 
     /// Verifies pagination on executor list (unit-level logic test).

@@ -359,6 +359,10 @@ ah-enroll-config = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
 # inside `server::pull_rpc_dispatcher`).
 ah-executor-control-proto = { workspace = true }
+# Agentic-UX M9 — the requirement matcher behind `--executor`'s capability
+# gate. One decision procedure, shared with the executor-side manifest reader,
+# so a fleet listing and a refusal cannot disagree about what a machine can do.
+ah-executor-features = { workspace = true }
 # EX3: Extension model (`ExtensionRef` parsing + privilege classification) for the
 # layered-defaults resolver and the monotonic policy floor.
 ah-extensions = { workspace = true }

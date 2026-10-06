@@ -787,3 +787,350 @@ fn test_scenario_empty_workspace() {
 
     assert!(result.success);
 }
+
+// ============================================================================
+// Agentic-UX M9 — an executor as a target for a branch and a session
+// ============================================================================
+
+/// Resolve the `ah` binary this cell drives.
+///
+/// `fleet-e2e` does not own the binary, so `CARGO_BIN_EXE_ah` is unavailable
+/// here; the repository's convention for a suite in this position is
+/// `AH_CLI_BINARY` (and `AH_BIN`), which the test runner exports inside the
+/// development shell. A missing binary **fails** rather than skipping: a cell
+/// that silently passed because it could not find the product would be worth
+/// nothing.
+fn ah_cli_binary() -> std::path::PathBuf {
+    for key in ["AH_CLI_BINARY", "AH_BIN"] {
+        if let Ok(path) = std::env::var(key) {
+            let path = std::path::PathBuf::from(path);
+            if path.exists() {
+                return path;
+            }
+        }
+    }
+    panic!(
+        "set AH_CLI_BINARY (or AH_BIN) to the `ah` binary under test; this cell drives the real \
+         CLI against a real REST access point and cannot stand in for it"
+    );
+}
+
+/// With an executor target, a branch request and a session launch both reach
+/// the access point naming that executor; an executor the fleet does not offer
+/// is refused before either provisions anything, and the session's printed id
+/// drives it from here.
+///
+/// ## Why this cell is here and not in a `crates/ah-cli` test file
+///
+/// The subject is a *second machine* — the thing a `crates/ah-cli` file cannot
+/// honestly imply. The fleet harness owns an access point with an executor
+/// inventory, which is the nearest determinate stand-in, and this cell drives
+/// the real `ah` binary against it. Nothing provisions cloud capacity and no
+/// real remote host is contacted, per this milestone's determinism note.
+///
+/// ## What is asserted, and what is deliberately not
+///
+/// Asserted: the executor is discoverable with a machine-matchable projection;
+/// a branch request carrying it is **admitted** past the executor gate (it
+/// then fails on the snapshot it names, which is the *proof of ordering* — the
+/// executor target was resolved first); an unknown executor is refused by that
+/// gate instead, naming itself; a session launch carries the target to the
+/// server's own placement key and the printed session id resolves through
+/// `ah session show`.
+///
+/// Not asserted: that the workspace bytes were materialized on the executor's
+/// own filesystem. That is the executor gateway's work, it needs a connected
+/// BYO executor, and M9 records it as outstanding rather than claiming it.
+///
+/// @tag ah-cli
+/// @tag fleet-connect
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(fleet_e2e_scenarios)]
+async fn test_a_branch_and_session_can_be_created_on_a_remote_executor() {
+    let mut orchestrator = FleetTestOrchestrator::new(FleetTestConfig::default())
+        .await
+        .expect("create the fleet orchestrator");
+    let base_url = {
+        let handle = orchestrator.start_access_point().await.expect("start the access point");
+        format!("http://{}", handle.rest_addr())
+    };
+    let scratch = tempfile::tempdir().expect("scratch home");
+
+    // 1. Discovery: the access point's own inventory, read over HTTP. The
+    //    executor this cell targets is whichever Linux host the fleet offers,
+    //    so the cell cannot pass by naming a host that is not there.
+    let http = reqwest::Client::new();
+    let inventory: serde_json::Value = http
+        .get(format!("{base_url}/api/v1/executors"))
+        .send()
+        .await
+        .expect("list the fleet")
+        .json()
+        .await
+        .expect("the inventory is JSON");
+    assert_eq!(
+        inventory["entitlement"]["status"],
+        serde_json::json!("entitled"),
+        "a single-user access point must report the caller as entitled: {inventory}"
+    );
+    let target = inventory["items"]
+        .as_array()
+        .expect("items is an array")
+        .iter()
+        .find(|item| item["capabilities"]["os"] == serde_json::json!("linux"))
+        .unwrap_or_else(|| panic!("the fleet offers no Linux executor: {inventory}"))
+        .clone();
+    let executor_id = target["id"].as_str().expect("an executor id").to_string();
+    assert_eq!(
+        target["capabilities"]["entitled"],
+        serde_json::json!(true),
+        "the target must be reported as usable by this caller: {target}"
+    );
+    // The projection's "unknown is absent" rule, measured off the REAL handler
+    // rather than a stub: the in-memory host registry records an OS and NOT an
+    // architecture, so `capabilities.arch` is omitted while the display-only
+    // `arch` beside it still carries the `x86_64` its readers expect. A
+    // projection that echoed the display field would be caught here.
+    assert!(
+        target["capabilities"].get("arch").is_none(),
+        "an architecture the registry does not record must be ABSENT: {target}"
+    );
+    assert_eq!(
+        target["arch"],
+        serde_json::json!("x86_64"),
+        "the display-only field keeps what its readers have always been shown: {target}"
+    );
+    assert_eq!(
+        target["capabilities"]["sandboxProfiles"],
+        serde_json::json!(["disabled", "local"]),
+        "a known-Linux executor offers the local sandbox and, advertising no \
+         container or hypervisor features, nothing else: {target}"
+    );
+    assert_eq!(
+        target["capabilities"]["snapshotProviders"],
+        serde_json::json!([]),
+        "a registry host advertises no §6.8 features, so its provider list is \
+         empty rather than guessed: {target}"
+    );
+
+    // 2. The branch route, with a snapshot that REALLY EXISTS, so that
+    //    "nothing was provisioned" is a measurement and not a tautology.
+    //
+    //    The first version of this cell posted a nonexistent snapshot and
+    //    asserted that the refusals were distinguishable. The mutation pass
+    //    showed what that was worth: `require_agentharborfs_snapshot_access`
+    //    does not reject an unknown snapshot, so the gate could be moved
+    //    across it with every assertion still green, and a refused request
+    //    would have provisioned nothing in any case. With a real snapshot a
+    //    request that is *not* refused creates a branch, so the branch count
+    //    is a direct observation of whether the gate prevented the work.
+    let workspace = scratch.path().join("branch-source");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+    std::fs::write(workspace.join("README.md"), b"m9\n").expect("workspace file");
+    let workspace_path = workspace.to_string_lossy().to_string();
+    let snapshot: serde_json::Value = http
+        .post(format!("{base_url}/api/v1/snapshots"))
+        .json(&serde_json::json!({ "workspacePath": workspace_path, "name": "m9-base" }))
+        .send()
+        .await
+        .expect("create a snapshot")
+        .json()
+        .await
+        .expect("the snapshot is JSON");
+    let snapshot_id = snapshot["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the snapshot must have an id: {snapshot}"))
+        .to_string();
+    let branch_body = serde_json::json!({ "fromSnapshot": snapshot_id });
+
+    let branch_count = |http: reqwest::Client, base_url: String, workspace_path: String| async move {
+        let listed: serde_json::Value = http
+            .get(format!("{base_url}/api/v1/branches"))
+            .query(&[("workspacePath", workspace_path.as_str())])
+            .send()
+            .await
+            .expect("list branches")
+            .json()
+            .await
+            .expect("the branch list is JSON");
+        listed["branches"].as_array().map(Vec::len).unwrap_or(0)
+    };
+    let before = branch_count(http.clone(), base_url.clone(), workspace_path.clone()).await;
+
+    // An executor the fleet does not offer: refused, by name, and NOTHING was
+    // provisioned -- which is the deliverable's guarantee, read off the
+    // server's own branch inventory rather than inferred from a message.
+    let refused = http
+        .post(format!(
+            "{base_url}/api/v1/branches?executorId=exec-not-in-this-fleet"
+        ))
+        .json(&branch_body)
+        .send()
+        .await
+        .expect("post a branch for an unknown executor");
+    let refused_status = refused.status();
+    let refused_body = refused.text().await.unwrap_or_default();
+    assert_eq!(
+        refused_status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "an unknown executor target must be a client error: {refused_body}"
+    );
+    assert!(
+        refused_body.contains("exec-not-in-this-fleet")
+            && refused_body.contains("ah executor list"),
+        "the refusal must name the executor and the command that lists the real ones: \
+         {refused_body}"
+    );
+    assert_eq!(
+        branch_count(http.clone(), base_url.clone(), workspace_path.clone()).await,
+        before,
+        "a refused executor target must leave the branch inventory untouched"
+    );
+
+    // The control that makes that zero mean something: the SAME request with
+    // an executor the fleet does offer provisions a branch. Without this, a
+    // route that refused everything would pass.
+    let admitted = http
+        .post(format!(
+            "{base_url}/api/v1/branches?executorId={executor_id}"
+        ))
+        .json(&branch_body)
+        .send()
+        .await
+        .expect("post a branch for a valid executor");
+    let admitted_status = admitted.status();
+    let admitted_body = admitted.text().await.unwrap_or_default();
+    assert!(
+        admitted_status.is_success(),
+        "a branch for an executor the fleet offers must be created, got {admitted_status}: \
+         {admitted_body}"
+    );
+    assert_eq!(
+        branch_count(http.clone(), base_url.clone(), workspace_path.clone()).await,
+        before + 1,
+        "an admitted executor target must provision the branch: {admitted_body}"
+    );
+    assert_ne!(
+        admitted_body, refused_body,
+        "an admitted target and a refused one must not produce the same answer"
+    );
+
+    // 3. The session launch, through the real `ah` binary, with the executor
+    //    named. The launch is a Direct-API dispatch, so what reaches the
+    //    server is a task creation carrying the executor as its placement
+    //    label, and what comes back is a session id.
+    let output = std::process::Command::new(ah_cli_binary())
+        .args([
+            "session",
+            "new",
+            "summarize the token refresh path",
+            "--agent",
+            "claude",
+            "--executor",
+            &executor_id,
+            // `--no-record` keeps the recorder out of a cell whose subject is
+            // the dispatch, and `--non-interactive` says no terminal of ours
+            // is attached — the same pair an agent caller passes.
+            "--no-record",
+            "--non-interactive",
+            // `--no-sandbox` is not a preference here: a Direct-API launch
+            // refuses to create a task it cannot faithfully forward the
+            // sandbox policy for ("refusing to create a task with weaker
+            // protection", `build_direct_remote_task_request`), so a
+            // sandboxed remote launch is refused before the executor target
+            // is ever reached. What this cell is about is the target, so it
+            // passes the one posture the remote dispatch admits.
+            "--no-sandbox",
+            "--json",
+        ])
+        .env("AH_API_BASE_URL", &base_url)
+        .env("HOME", scratch.path())
+        .env("AH_HOME", scratch.path())
+        .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+        .env("XDG_DATA_HOME", scratch.path().join("data"))
+        .env("XDG_STATE_HOME", scratch.path().join("state"))
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .current_dir(scratch.path())
+        .output()
+        .expect("run `ah session new --executor`");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(
+        output.status.success(),
+        "`ah session new --executor {executor_id}` failed: {stdout}{stderr}"
+    );
+    let launched: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|err| panic!("`--json` must be parseable ({err}): {stdout}"));
+    let session_id = launched["session_ids"]
+        .as_array()
+        .and_then(|ids| ids.first())
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| panic!("the launch must print a session id as a field: {launched}"))
+        .to_string();
+    assert!(
+        !session_id.is_empty(),
+        "the printed session id must not be empty"
+    );
+
+    // 4. That id drives the session from here, which is the half of the
+    //    deliverable a caller actually depends on.
+    let shown = std::process::Command::new(ah_cli_binary())
+        .args(["session", "show", &session_id, "--json"])
+        .env("AH_API_BASE_URL", &base_url)
+        .env("HOME", scratch.path())
+        .env("AH_HOME", scratch.path())
+        .current_dir(scratch.path())
+        .output()
+        .expect("run `ah session show`");
+    let shown_stdout = String::from_utf8_lossy(&shown.stdout).to_string();
+    assert!(
+        shown.status.success(),
+        "the printed session id must resolve: {shown_stdout}{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    assert!(
+        shown_stdout.contains(&session_id),
+        "`ah session show` must report the session it was asked about: {shown_stdout}"
+    );
+
+    // 5. An executor the fleet does not offer is refused by the CLI gate
+    //    before a task is created at all — the same ordering claim as (2), on
+    //    the launch path.
+    let refused = std::process::Command::new(ah_cli_binary())
+        .args([
+            "session",
+            "new",
+            "this must never run",
+            "--agent",
+            "claude",
+            "--executor",
+            "exec-not-in-this-fleet",
+            "--no-record",
+            "--non-interactive",
+            "--no-sandbox",
+            "--json",
+        ])
+        .env("AH_API_BASE_URL", &base_url)
+        .env("HOME", scratch.path())
+        .env("AH_HOME", scratch.path())
+        .current_dir(scratch.path())
+        .output()
+        .expect("run `ah session new` with an unknown executor");
+    let refusal = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !refused.status.success(),
+        "a launch naming an executor the fleet does not offer must fail: {refusal}"
+    );
+    assert!(
+        refusal.contains("exec-not-in-this-fleet"),
+        "the refusal must name the executor: {refusal}"
+    );
+
+    orchestrator.cleanup().await.expect("tear the fleet down");
+}

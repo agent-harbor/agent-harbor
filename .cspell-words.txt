@@ -20,6 +20,7 @@ HKLM
 httpmock
 localstripe
 lxdbr
+matchable
 mountprobe
 nestedvirt
 norestart
@@ -33,6 +34,7 @@ serverd
 Skippability
 Tabnine
 uncollectible
+unentitled
 unittests
 userprop
 whsec

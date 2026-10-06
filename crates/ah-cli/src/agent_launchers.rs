@@ -1760,6 +1760,52 @@ impl AgentLaunch {
             // for an agent that would then fail.
             self.common.acp = true;
         }
+        // Agentic-UX M9: on a Direct-API dispatch the command's own output IS
+        // its output — there is no local agent process whose format
+        // `--output-format` would govern — and the global `--json` documents
+        // itself as "sets --output-format=json for agent commands"
+        // (`Cli::json`). On this path alone, honour it, so an agent caller
+        // that targeted an executor reads the session id as a FIELD instead
+        // of parsing it out of "Task … created on … (sessions: …)". The local
+        // path is deliberately untouched: there `--json` is consumed by the
+        // detach branch, because what a launcher prints is the agent's.
+        if json && crate::common_agent_flags::rest_base_url_is_configured() {
+            self.common.output_format = ah_domain_types::OutputFormat::Json;
+        }
+
+        // Agentic-UX M9's capability gate, and it runs HERE — before the
+        // detach decision, before the recorder, before any workspace is
+        // prepared — because "fails before provisioning" is the deliverable
+        // and not a nicety. A `--detach` launch that resolved its target
+        // later would have handed the caller coordinates for a session that
+        // was going to be refused.
+        if let Some(executor_id) = self.common.executor.clone() {
+            // A configuration that will not load must not silently become an
+            // unconfigured one here: the REST target is resolved out of it, so
+            // reading a default would quietly point the gate at the wrong
+            // server. Fail with the loader's own error instead.
+            let config = crate::config::load_config(
+                self.common.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+                None,
+                None,
+            )?
+            .config;
+            crate::executor::discovery::resolve_executor_target(
+                &crate::rest_cli::RestTargetArgs::default(),
+                &config,
+                &executor_id,
+                &ah_executor_features::manifest::RequestedCapabilities {
+                    working_copy: Some(self.common.working_copy),
+                    operating_system: None,
+                    // `--sandbox-type` is only a request when the sandbox is
+                    // on; `--no-sandbox` asks the executor for nothing.
+                    sandbox_profile: (!self.common.no_sandbox)
+                        .then(|| self.common.sandbox_type.clone()),
+                },
+            )
+            .await?;
+        }
+
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
         // detached launch costs the caller a liveness grace and not an

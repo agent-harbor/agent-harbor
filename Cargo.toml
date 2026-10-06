@@ -329,6 +329,11 @@ members = [
   "tests/fleet-connect-e2e",
   "tests/fleet-connectivity-harness-local",
   "tests/fleet-connectivity-harness-local",
+  # Agentic-UX M9: `tests/fleet-e2e` declares `version.workspace = true` and was
+  # never listed here, so nothing in the repository built it and none of its
+  # five test binaries had ever run. M9's remote-target cell lives in it, so it
+  # is a member now.
+  "tests/fleet-e2e",
   "tests/fs-snapshots-test-harness",
   "tests/ide-e2e/emacs",
   "tests/ide-e2e/harness",

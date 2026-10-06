@@ -1587,6 +1587,21 @@ that registers the name, version, and attribute schema. Executors may
 also advertise non-canonical names (see § Executor-side manifest); the
 scheduler accepts them but the WebUI shows a "non-canonical" tag.
 
+**The `snapshot.*` group is a non-canonical convention in use today.**
+`ah executor list` reports an executor's snapshot providers so that a caller
+can match a requested `--working-copy` against them before anything is
+provisioned, and it reads them from features named `snapshot.<provider>`
+(`snapshot.zfs`, `snapshot.btrfs`, `snapshot.agentharborfs`, `snapshot.git`,
+`snapshot.copy`) — advertised through the executor-side manifest, not by a
+probe. The group is deliberately **not** in the table below: adding it is an
+RFC with an attribute schema of its own (a provider's dataset root, its
+delegation state, whether its mounts are observable by clients), and the
+agentic-UX campaign needed the reporting before the schema. A caller that
+asks for `cow-overlay` is told which of `snapshot.zfs`, `snapshot.btrfs` and
+`snapshot.agentharborfs` would have satisfied it, which of them the executor
+advertises, and — separately, because the remedy differs — which are present
+and `unavailable` with the reason the operator gave.
+
 | Group       | Name                   | Attributes                                                                                                                                  | Notes                                                                            |
 | ----------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | `browser`   | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                 | Backed by `ah browser`.                                                          |
@@ -1799,6 +1814,19 @@ POST   /api/v1/executors/{id}/features/reannounce           — admin RPC trigge
 
 Authorization: tenant admins see executors in their tenant; the
 catalog is global.
+
+`GET /api/v1/executors` is one URL over two code paths — the paginated
+inventory view, and this feature-filtered view, which `?features=` selects
+(an **empty** value is the "every executor you know about" form). The
+fleet-level entitlement is a property of the route, so **both** arms apply it:
+a caller whose credential resolves no organization role that grants `org.view`
+is refused. The inventory view carries the verdict in its `entitlement`
+envelope ([REST-Service/API.md](REST-Service/API.md)); this view has no field
+for one, so it answers `403` naming `org.view`. An empty `executors` array
+from this endpoint therefore means the organization advertises nothing — never
+"you may not look", which is the distinction the inventory view's `entitlement`
+field exists to keep. A single-user deployment has one organization and is
+always entitled.
 
 On the hosted backend every inventory read is org-scoped in the database, not
 only in the handler. It runs inside the requesting org's signed transaction and

@@ -1504,6 +1504,11 @@ pub struct AgentStartArgs {
     #[arg(long = "branch", value_name = "BRANCH")]
     pub branch: Option<String>,
 
+    /// Run on the named executor instead of this machine
+    /// (`crate::common_agent_flags::CommonAgentFlags::executor`).
+    #[arg(long = "executor", value_name = "ID")]
+    pub executor: Option<String>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -4557,7 +4562,19 @@ impl AgentStartArgs {
             task_executor,
             extras: None,
             manager: None,
-            labels: std::collections::HashMap::new(),
+            // Agentic-UX M9: `--executor <id>` rides the placement label the
+            // hosted task path already reads
+            // (`handlers::tasks::requested_hosted_executor_id`), so a session
+            // really is created on the named machine by the mechanism that was
+            // already there. Inventing a second field would have given the
+            // server two places to look and the two a chance to disagree.
+            labels: match self.executor.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                Some(executor_id) => std::collections::HashMap::from([(
+                    crate::executor::discovery::EXECUTOR_PLACEMENT_LABEL.to_string(),
+                    executor_id.to_string(),
+                )]),
+                None => std::collections::HashMap::new(),
+            },
             webhooks: vec![],
             fleet: None,
             requires: Vec::new(),
@@ -19217,6 +19234,7 @@ trust_level = "trusted"
             accounts_strategy: None,
             non_interactive: false,
             branch: None,
+            executor: None,
             role: None,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -19336,6 +19354,7 @@ trust_level = "trusted"
             accounts_strategy: None,
             non_interactive: false,
             branch: None,
+            executor: None,
             role: None,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -21938,6 +21957,7 @@ trust_level = "trusted"
             accounts_strategy: None,
             non_interactive: false,
             branch: None,
+            executor: None,
             role: None,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,

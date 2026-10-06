@@ -359,7 +359,29 @@ impl RestClient {
         &self,
         request: &CreateAgentHarborFsBranchRequest,
     ) -> RestClientResult<AgentHarborFsBranchInfo> {
-        self.post("/api/v1/branches", request).await
+        self.create_agentharborfs_branch_on(request, None).await
+    }
+
+    /// Create a task-management AgentHarborFS branch, optionally naming the
+    /// executor it is for (agentic-UX M9's `ah branch create --executor`).
+    ///
+    /// The target rides the query string rather than the body; see
+    /// [`ah_rest_api_contract::CreateAgentHarborFsBranchTarget`] for why.
+    pub async fn create_agentharborfs_branch_on(
+        &self,
+        request: &CreateAgentHarborFsBranchRequest,
+        executor_id: Option<&str>,
+    ) -> RestClientResult<AgentHarborFsBranchInfo> {
+        match executor_id {
+            Some(executor_id) => {
+                let mut path = url::Url::parse("http://localhost/api/v1/branches")
+                    .expect("static path parses");
+                path.query_pairs_mut().append_pair("executorId", executor_id);
+                let path = format!("{}?{}", path.path(), path.query().unwrap_or_default());
+                self.post(&path, request).await
+            }
+            None => self.post("/api/v1/branches", request).await,
+        }
     }
 
     /// Fetch task-management AgentHarborFS branch metadata.
@@ -1843,6 +1865,35 @@ impl RestClient {
         }
         let response: ExecutorListResponse = self.get("/api/v1/executors").await?;
         Ok(response.items)
+    }
+
+    /// `GET /api/v1/executors` — the full discovery envelope.
+    ///
+    /// Distinct from [`Self::list_executors`], which throws away everything but
+    /// the items and so cannot tell an empty fleet from a forbidden one. Agentic
+    /// UX M9's `ah executor list` needs the [`FleetEntitlement`] verdict, so it
+    /// reads the whole response; the older accessor is kept for the callers that
+    /// only ever wanted the rows.
+    ///
+    /// [`FleetEntitlement`]: ah_rest_api_contract::FleetEntitlement
+    pub async fn list_executor_inventory(
+        &self,
+        page: Option<u32>,
+        per_page: Option<u32>,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutorInventory> {
+        let mut query = Vec::new();
+        if let Some(page) = page {
+            query.push(format!("page={page}"));
+        }
+        if let Some(per_page) = per_page {
+            query.push(format!("perPage={per_page}"));
+        }
+        let path = if query.is_empty() {
+            "/api/v1/executors".to_string()
+        } else {
+            format!("/api/v1/executors?{}", query.join("&"))
+        };
+        self.get(&path).await
     }
 
     /// List projects

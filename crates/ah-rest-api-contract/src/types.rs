@@ -5662,6 +5662,140 @@ pub struct Executor {
     /// in-memory host-registry rows, which predate enrollment provenance).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+
+    /// The machine-matchable projection of what this executor can do, and
+    /// whether the caller may use it (agentic-UX M9).
+    ///
+    /// Separate from the display-only `os` / `arch` / `health` strings beside
+    /// it rather than replacing them, because those have a decade of readers
+    /// (the WebUI badge, the fleet pane) that expect a string and render
+    /// `"unknown"` happily. An agent selecting a target must not: see
+    /// [`ExecutorCapabilities`] for why an unknown capability is *absent*
+    /// here instead.
+    pub capabilities: ExecutorCapabilities,
+}
+
+/// What an agent matches an executor against before choosing it as a target.
+///
+/// Every field is an enumerable value or a list of them, never a sentence.
+/// The reason is a measured one: `ah executor` exists so an agent can pick a
+/// machine without a human in the loop, and an agent that has to parse prose
+/// to learn an executor's OS will get it wrong on the first deployment that
+/// words it differently.
+///
+/// **An unknown capability is absent, not `"unknown"`.** `os` and `arch` are
+/// optional because the hosted gateway authority does not durably persist an
+/// executor's platform labels, and the string `"unknown"` in a field typed as
+/// an OS is indistinguishable (to a matcher) from an OS called "unknown". An
+/// absent field makes "we do not know" unambiguous, and a caller that needs
+/// Linux then skips the executor instead of being told it is not Linux.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExecutorCapabilities {
+    /// Operating system family, lowercase (`linux`, `macos`, `windows`).
+    /// Absent when the server holds no durable evidence.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub os: Option<String>,
+    /// CPU architecture (`x86_64`, `aarch64`). Absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub arch: Option<String>,
+    /// Snapshot providers this executor advertises as usable, by their bare
+    /// provider name — the same spelling `--fs-snapshots` takes.
+    #[serde(rename = "snapshotProviders", default)]
+    pub snapshot_providers: Vec<String>,
+    /// Sandbox profiles a session here could select (`disabled`, `local`,
+    /// `devcontainer`, `vm`).
+    #[serde(rename = "sandboxProfiles", default)]
+    pub sandbox_profiles: Vec<String>,
+    /// Whether the caller may run work on this executor. `false` means the
+    /// executor is visible and not usable, which is a different remedy from
+    /// "it is not there".
+    pub entitled: bool,
+    /// Why not, when `entitled` is false. A stable token, not a sentence.
+    #[serde(
+        rename = "entitlementReason",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub entitlement_reason: Option<ExecutorEntitlementDenial>,
+}
+
+/// Why a visible executor may not be used by this caller.
+///
+/// A closed enumeration rather than a message, for the same reason the rest of
+/// [`ExecutorCapabilities`] is: the caller has to *branch* on it. Each variant
+/// has a different remedy, which is the whole value of naming them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ExecutorEntitlementDenial {
+    /// The caller's credential carries no entitlement to this fleet at all,
+    /// so nothing in it is usable. Remedy: obtain membership.
+    NoFleetEntitlement,
+    /// The executor is bound to a different organization. Remedy: none from
+    /// here — it is somebody else's machine.
+    OtherOrganization,
+    /// The executor is somebody else's self-enrolled personal machine
+    /// (`Executor-Enrollment.md` §2.4.5 owner scoping). Remedy: its owner
+    /// widens it to a team the caller belongs to.
+    OwnedByAnotherPrincipal,
+}
+
+/// Whether the caller is entitled to enumerate this fleet at all.
+///
+/// The distinction M9 exists for: an empty `items` list means "there are no
+/// executors" only when the caller was entitled to see them. Collapsing the
+/// two sends a reader to the wrong remedy — provision a machine, versus ask
+/// for access — and no CLI wording can recover a distinction the response did
+/// not carry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum FleetEntitlement {
+    /// The caller may enumerate the fleet. An empty list therefore means the
+    /// fleet is empty.
+    Entitled,
+    /// The caller may not enumerate the fleet, so the list says nothing about
+    /// how many executors exist.
+    NotEntitled {
+        /// The entitlement the caller lacks, as a stable verb token
+        /// (`org.view`).
+        #[serde(rename = "missingEntitlement")]
+        missing_entitlement: String,
+        /// The organization role the request resolved to, when it resolved to
+        /// one at all. Absent means the credential carried no membership,
+        /// which is a different remedy from holding the wrong role.
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        role: Option<String>,
+    },
+}
+
+impl FleetEntitlement {
+    /// Whether this verdict permits enumeration.
+    #[must_use]
+    pub fn is_entitled(&self) -> bool {
+        matches!(self, FleetEntitlement::Entitled)
+    }
+}
+
+/// `GET /api/v1/executors` — the discovery response.
+///
+/// Carries the pagination envelope the WebUI already reads plus the
+/// [`FleetEntitlement`] verdict that makes an empty `items` legible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ExecutorInventory {
+    /// The executors visible to this caller, after pagination.
+    pub items: Vec<Executor>,
+    /// Total number of visible executors, before pagination.
+    pub total: usize,
+    /// Current page (1-based).
+    pub page: u32,
+    /// Items per page.
+    #[serde(rename = "perPage")]
+    pub per_page: u32,
+    /// Whether the caller was entitled to enumerate at all.
+    pub entitlement: FleetEntitlement,
 }
 
 /// Overlay information for executors
@@ -9143,6 +9277,29 @@ pub struct CreateAgentHarborFsBranchRequest {
     /// Optional session association. Defaults to the source snapshot session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+/// `POST /api/v1/branches?executorId=<id>` — the executor a branch is for
+/// (agentic-UX M9's `ah branch create --executor`).
+///
+/// A **query** parameter rather than a body field, deliberately. The body type
+/// is constructed as a struct literal in twenty test files and three
+/// production call sites, and a new body field would have meant editing every
+/// one of them to say `executor_id: None` — twenty-three edits whose only
+/// content is "this caller does not name an executor", which is exactly what
+/// an absent query parameter already says. The route's meaning is the same
+/// either way: the target is optional, and naming one the caller may not use
+/// is refused before anything is provisioned.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct CreateAgentHarborFsBranchTarget {
+    /// The executor id this branch is for, or `None` for an unpinned branch.
+    #[serde(
+        rename = "executorId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub executor_id: Option<String>,
 }
 
 /// How a caller names the agent a spawned or branched session should run.

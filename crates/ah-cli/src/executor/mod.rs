@@ -27,6 +27,7 @@
 //! ah executor provision --host user@host --enroll --access-point https://ap.example.com
 //! ```
 
+pub mod discovery;
 pub mod provision;
 
 use crate::agent;
@@ -49,6 +50,13 @@ pub struct ExecutorArgs {
 /// Available executor subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum ExecutorCommands {
+    /// List the executors this caller may discover, with their capabilities
+    ///
+    /// An empty fleet and a fleet you are not entitled to see are different
+    /// answers with opposite remedies, and this command says which one it is.
+    List(discovery::ExecutorListArgs),
+    /// Show one executor's capabilities and whether you may use it
+    Show(discovery::ExecutorShowArgs),
     /// Provision a remote machine with Agent Harbor
     Provision(provision::ProvisionArgs),
     /// Enroll this machine as an executor with an Agent Harbor server
@@ -62,8 +70,10 @@ impl ExecutorArgs {
     /// Dispatch to the appropriate executor subcommand.
     ///
     /// This is the production entry point called from `main.rs`.
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(self, config: &crate::config::Config, json: bool) -> anyhow::Result<()> {
         match self.command {
+            ExecutorCommands::List(args) => args.run(config, json).await,
+            ExecutorCommands::Show(args) => args.run(config, json).await,
             ExecutorCommands::Provision(args) => args.run().await,
             ExecutorCommands::Enroll(args) => run_deprecated_enroll(*args).await,
         }

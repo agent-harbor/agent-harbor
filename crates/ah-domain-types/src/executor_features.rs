@@ -1083,3 +1083,120 @@ mod tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Capability vocabulary (agentic-UX M9)
+// ---------------------------------------------------------------------
+
+/// The vocabulary an *agent* matches an executor against.
+///
+/// §6.8's [`FeatureDescriptor`] list is the executor's own vocabulary:
+/// namespaced names, a version, an attribute bag and a health. That is the
+/// right shape for the placement matcher and the wrong shape for "can I ask
+/// this machine for a `cow-overlay` workspace?", because the answer is spread
+/// across several feature names and a caller would have to know which.
+///
+/// This module is the one place that translates between the two. It lives in
+/// `ah-domain-types` rather than in either consumer because *both* ends read
+/// it: the REST server projects an executor's advertised features into the
+/// discovery shape with it, and `ah-executor-features`' requirement matcher
+/// decides a refusal with it. Two copies of the mapping would let the fleet
+/// view and the refusal disagree about what an executor can do, which is the
+/// confusion M9 exists to remove.
+pub mod capability_vocabulary {
+    use super::{FeatureDescriptor, FeatureHealth};
+
+    /// The group prefix snapshot-provider features live under
+    /// (`snapshot.zfs`, `snapshot.btrfs`, …).
+    ///
+    /// Deliberately **not** in [`super::canonical`]: the §6.8 catalog table
+    /// is a published list of 25 names and growing it is a specification
+    /// change, while the manifest already supports executor-specific names
+    /// (an unknown manifest feature is appended). A deployment advertises its
+    /// snapshot providers through the manifest today; promoting them to the
+    /// canonical catalog is `Executor-Enrollment.md`'s decision, not this
+    /// milestone's.
+    pub const SNAPSHOT_GROUP: &str = "snapshot";
+
+    /// Snapshot providers that can serve a copy-on-write overlay working
+    /// copy, in preference order.
+    ///
+    /// Read off the providers that implement it rather than guessed: `zfs`
+    /// and `btrfs` are the two CoW filesystems
+    /// `specs/FS-Snapshots/FS-Snapshots-Overview.md` names for Linux, and
+    /// `agentharborfs` is Agent Harbor's own user-space provider. `git` and
+    /// `copy` cannot: a git worktree is a checkout and a copy is a copy.
+    pub const COW_OVERLAY_PROVIDERS: &[&str] = &["zfs", "btrfs", "agentharborfs"];
+
+    /// Container runtimes that make the `devcontainer` sandbox reachable.
+    pub const DEVCONTAINER_FEATURES: &[&str] = &["container.docker", "container.podman"];
+
+    /// Hypervisors that make the `vm` sandbox reachable.
+    pub const VM_SANDBOX_FEATURES: &[&str] =
+        &["vm.kvm", "vm.apple_virtualization", "vm.hyperv", "vm.wsl2"];
+
+    /// Operating systems with a local (process-level) sandbox implementation.
+    pub const LOCAL_SANDBOX_OPERATING_SYSTEMS: &[&str] = &["linux", "macos"];
+
+    /// Is this feature usable right now?
+    ///
+    /// `Degraded` counts as usable — it is a working feature with a caveat —
+    /// while `Unavailable` does not. A capability list that advertised an
+    /// unavailable provider would send a caller to a refusal it could have
+    /// been spared, which is the whole point of advertising capabilities.
+    #[must_use]
+    pub fn is_usable(feature: &FeatureDescriptor) -> bool {
+        !matches!(feature.health, FeatureHealth::Unavailable { .. })
+    }
+
+    /// The snapshot providers this feature set advertises as usable, by their
+    /// bare provider name (`zfs`, not `snapshot.zfs`), sorted and deduplicated.
+    ///
+    /// The bare name is what the CLI's `--fs-snapshots` and
+    /// `WorkspacePrepareOutput::provider` already spell, so a caller matches
+    /// the discovery output against the flag it is about to pass rather than
+    /// against a namespace it has to strip.
+    #[must_use]
+    pub fn snapshot_providers(features: &[FeatureDescriptor]) -> Vec<String> {
+        let mut providers: Vec<String> = features
+            .iter()
+            .filter(|feature| feature.name.group() == SNAPSHOT_GROUP)
+            .filter(|feature| is_usable(feature))
+            .map(|feature| feature.name.name().to_string())
+            .collect();
+        providers.sort();
+        providers.dedup();
+        providers
+    }
+
+    /// The sandbox profiles a session on this executor could select.
+    ///
+    /// `os` is `None` when the server holds no durable evidence of the
+    /// executor's platform, and then `local` is **absent** rather than
+    /// guessed: the local sandbox is a per-OS implementation, so claiming it
+    /// for a machine whose OS is unknown is exactly the prose-shaped answer
+    /// M9 refuses to emit.
+    ///
+    /// `disabled` is unconditional, because running without a sandbox needs
+    /// nothing from the host.
+    #[must_use]
+    pub fn sandbox_profiles(os: Option<&str>, features: &[FeatureDescriptor]) -> Vec<String> {
+        let advertises = |names: &[&str]| {
+            features
+                .iter()
+                .any(|feature| names.contains(&feature.name.as_str()) && is_usable(feature))
+        };
+        let mut profiles = vec!["disabled".to_string()];
+        if os.is_some_and(|os| LOCAL_SANDBOX_OPERATING_SYSTEMS.contains(&os)) {
+            profiles.push("local".to_string());
+        }
+        if advertises(DEVCONTAINER_FEATURES) {
+            profiles.push("devcontainer".to_string());
+        }
+        if advertises(VM_SANDBOX_FEATURES) {
+            profiles.push("vm".to_string());
+        }
+        profiles.sort();
+        profiles
+    }
+}
