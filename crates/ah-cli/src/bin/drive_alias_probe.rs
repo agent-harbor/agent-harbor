@@ -112,8 +112,10 @@
 //!   successful `NtCreateFile` (`FILE_SUPERSEDED`, `FILE_OPENED`,
 //!   `FILE_CREATED`, `FILE_OVERWRITTEN`); a failure's code otherwise. The
 //!   pseudo-disposition `WRITE` writes `BRANCH` into `path` instead (as
-//!   `write` does). One process runs a whole matrix: a sandboxed process
-//!   costs far more to start than its opens.
+//!   `write` does), and `READ` reports what `path` holds afterwards (as
+//!   `read` does) — what an open left of a file's content. One process runs
+//!   a whole matrix: a sandboxed process costs far more to start than its
+//!   opens.
 //! * `attrs <step> <prefix>=<path>…` — for each path, every way a program
 //!   reads its `FILE_ATTRIBUTE_*` bits, keyed `<prefix>_<step>_…`:
 //!   `GetFileAttributesW`, `GetFileAttributesExW`, `FindFirstFileW`, a
@@ -3705,6 +3707,8 @@ mod win {
                     };
                     if how.as_str() == "WRITE" {
                         print_result(key, write_file(path, b"BRANCH").map(|()| String::new()));
+                    } else if how.as_str() == "READ" {
+                        print_result(key, read_file(path));
                     } else {
                         open_reporting(key, path, how);
                     }

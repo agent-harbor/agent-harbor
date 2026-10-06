@@ -665,10 +665,11 @@ pub struct WindowsOpenTarget {
     /// copy in the backstore, materialised before it is opened; the shim
     /// reports it as the host would (`CreateFileW`'s `ERROR_ALREADY_EXISTS`,
     /// `NtCreateFile`'s `IoStatusBlock.Information`;
-    /// `Local-Sandboxing-on-Windows.md` § 1.2).  `None` when `path` is the
-    /// object the open names (a passthrough or carve-out host object) or
-    /// the copy a write of an overlay-backed cache lands in: whether the
-    /// daemon's own open of `path` created it is then the answer.
+    /// `Local-Sandboxing-on-Windows.md` § 1.2).  An overlay-backed cache
+    /// object (§ 5.2 row 2) is decided the same way, by its session copy and
+    /// the host cache together.  `None` when `path` is the object the open
+    /// names (a passthrough or carve-out host object): whether the daemon's
+    /// own open of `path` created it is then the answer.
     pub created: Option<bool>,
 }
 

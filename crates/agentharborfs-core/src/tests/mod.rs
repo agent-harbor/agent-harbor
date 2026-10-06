@@ -22,6 +22,9 @@ mod windows_links;
 /// shim reports as the host would (`ERROR_ALREADY_EXISTS`,
 /// `IoStatusBlock.Information`).
 mod windows_open_created;
+/// A Windows interpose open of an overlay-backed cache object (§ 5.2 row 2):
+/// host content kept, exclusive creates collide, nothing reaches the host.
+mod windows_overlay_cache_open;
 
 /// Removing a directory the lower layer provides: empty means empty in the
 /// branch's merged view (lower entries minus whiteouts plus branch entries).

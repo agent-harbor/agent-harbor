@@ -8733,11 +8733,21 @@ impl FsCore {
         self.backstore.as_ref().map(|b| b.supports_native_reflink()).unwrap_or(false)
     }
 
+    /// Copy `lower_path` up to `upper_path` for a forwarded open: a clone
+    /// when the backstore can make one, else a byte copy bounded by
+    /// `interpose.max_copy_bytes` (`FORWARDING_UNAVAILABLE` past it).
+    ///
+    /// `may_decline` is false for a copy-up no fallback can replace — an
+    /// overlay-backed cache object (§ 5.2 row 2), which the mounted volume
+    /// does not serve for writing (`passthrough_write_allowed` in the WinFsp
+    /// adapter): the copy is then made whatever its size, because declining
+    /// would turn the caller's open into a failure the host never reports.
     fn fd_open_copy_up(
         &self,
         lower_path: &Path,
         upper_path: &Path,
         lower_len: u64,
+        may_decline: bool,
     ) -> Result<(), FsError> {
         let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
         // One cached probe per backstore root over the process lifetime;
@@ -8772,7 +8782,7 @@ impl FsCore {
                     );
                 }
             }
-        } else if self.config.interpose.require_reflink {
+        } else if may_decline && self.config.interpose.require_reflink {
             // Forwarding Declined (Policy): the operator asked for
             // O(metadata) copy-up only.
             debug!(
@@ -8783,7 +8793,7 @@ impl FsCore {
             return Err(FsError::ForwardingUnavailable);
         }
 
-        if lower_len > self.config.interpose.max_copy_bytes {
+        if may_decline && lower_len > self.config.interpose.max_copy_bytes {
             debug!(
                 lower = ?lower_path,
                 len = lower_len,
@@ -8807,6 +8817,134 @@ impl FsCore {
         flags: u32,
     ) -> Result<PathBuf, FsError> {
         self.fd_open_windows_resolve_target(pid, path, flags).map(|target| target.path)
+    }
+
+    /// The session copy of the overlay-backed cache object `path` (§ 5.2
+    /// row 2): the same path under the backstore root, without its drive or
+    /// UNC prefix.
+    ///
+    /// `Path::join` with an absolute right-hand side REPLACES the left-hand
+    /// side, and on Windows `C:\…` has no leading separator to strip, so the
+    /// prefix and root are dropped component by component: a naive
+    /// `backstore.join(path)` names the host object itself, and a write
+    /// through it would land in the host cache — the leak § 5.2 row 2
+    /// forbids.
+    fn overlay_cache_upper_path(&self, path: &Path) -> Result<PathBuf, FsError> {
+        let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
+        if backstore.root_path().as_os_str().is_empty() {
+            return Ok(path.to_path_buf());
+        }
+        let mut rel = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    rel.pop();
+                }
+                std::path::Component::Normal(name) => rel.push(name),
+            }
+        }
+        Ok(backstore.root_path().join(rel))
+    }
+
+    /// [`Self::fd_open_windows_resolve_target`] for an overlay-backed cache
+    /// object (§ 5.2 row 2: "Read existing host data at same path; writes
+    /// copy-up into session upper; discarded at teardown").
+    ///
+    /// The cache is an overlay of two layers, as the workspace is: the
+    /// object an open names is its session copy when there is one, and
+    /// otherwise the host cache's. The open is honoured as on the host
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2; the dispositions of
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
+    /// and
+    /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>):
+    ///
+    /// * an exclusive create (`O_CREAT | O_EXCL`: `CREATE_NEW`,
+    ///   `FILE_CREATE`) of an object either layer has fails `AlreadyExists`,
+    ///   and of a missing one makes it in the session;
+    /// * an open without `O_CREAT` of a missing object fails `NotFound`;
+    /// * an open that may change the object — write access, `O_CREAT`,
+    ///   `O_TRUNC`, `O_APPEND` — of one only the host cache has is served on
+    ///   a session copy holding the host content, which the daemon's own
+    ///   open then truncates if, and only if, the open asked for that;
+    /// * any other open is served from the layer that has the object.
+    ///
+    /// A file or directory the open makes gets the attributes it names, as
+    /// in the workspace. Returns the path the daemon opens and whether the
+    /// open made the object ([`WindowsOpenTarget::created`]). Every path that can be
+    /// opened to change or create something is in the session: the daemon
+    /// never opens a host object of the cache with such a disposition.
+    fn fd_open_windows_overlay_cache(
+        &self,
+        path: &Path,
+        flags: u32,
+        attributes: u32,
+    ) -> Result<(PathBuf, Option<bool>), FsError> {
+        let write = (flags & (platform::O_WRONLY | platform::O_RDWR)) != 0;
+        let create = (flags & platform::O_CREAT) != 0;
+        let excl = (flags & platform::O_EXCL) != 0;
+        let may_change = write || create || (flags & (platform::O_TRUNC | platform::O_APPEND)) != 0;
+        let want_dir = (flags & platform::O_DIRECTORY) != 0;
+
+        let upper_path = self.overlay_cache_upper_path(path)?;
+        let in_session = std::fs::symlink_metadata(&upper_path).is_ok();
+        let on_host = if in_session {
+            None
+        } else {
+            std::fs::metadata(path).ok()
+        };
+        let ensure_parent = |target: &Path| -> Result<(), FsError> {
+            match target.parent() {
+                Some(parent) => std::fs::create_dir_all(parent).map_err(FsError::Io),
+                None => Ok(()),
+            }
+        };
+
+        if !in_session && on_host.is_none() {
+            // Neither layer has it.
+            if !create {
+                return Err(FsError::NotFound);
+            }
+            ensure_parent(&upper_path)?;
+            let made = if want_dir {
+                std::fs::create_dir(&upper_path)
+            } else {
+                StdOpenOptions::new().write(true).create_new(true).open(&upper_path).map(drop)
+            };
+            return match made {
+                Ok(()) => {
+                    // The attributes the open named, as a workspace create
+                    // gives them (`give_new_object_attributes`).
+                    Self::give_new_object_attributes(&upper_path, attributes, want_dir);
+                    Ok((upper_path, Some(true)))
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(FsError::AlreadyExists),
+                Err(e) => Err(FsError::Io(e)),
+            };
+        }
+        if create && excl {
+            return Err(FsError::AlreadyExists);
+        }
+        let Some(host) = on_host else {
+            // The session has it.
+            return Ok((upper_path, Some(false)));
+        };
+
+        // Only the host cache has it.
+        if !may_change {
+            return Ok((path.to_path_buf(), Some(false)));
+        }
+        ensure_parent(&upper_path)?;
+        if host.is_dir() {
+            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+        } else {
+            // The host content, whatever its size: no fallback serves an
+            // overlay-cache write (see `fd_open_copy_up`).
+            self.fd_open_copy_up(path, &upper_path, host.len(), false)?;
+        }
+        Ok((upper_path, Some(false)))
     }
 
     /// [`Self::fd_open_windows_resolve`], also reporting whether the open
@@ -8902,7 +9040,9 @@ impl FsCore {
     /// object ([`WindowsOpenTarget::created`]): decided here for a workspace
     /// object — which exists when the branch has a node for it, the session
     /// upper an unhooked entry for it, or the lower layer the object — and
-    /// left to the daemon's own open (`None`) for every other class.
+    /// for an overlay-backed cache object
+    /// ([`Self::fd_open_windows_overlay_cache`]), and left to the daemon's own
+    /// open (`None`) for every other class.
     fn fd_open_windows_resolve_expanded(
         &self,
         pid: u32,
@@ -8943,59 +9083,7 @@ impl FsCore {
         match category {
             PathCategory::Workspace => {}
             PathCategory::OverlayBackedCache => {
-                // Spec §5.2 row 2: reads from host, writes copy-up into
-                // session upper.  For reads (no write intent), return the
-                // upper path if it already exists, otherwise pass through
-                // to the host path so pre-existing cache data is visible.
-                // For writes, resolve the same backstore-rooted upper path
-                // the workspace branch would use — the daemon then opens
-                // that path with the write-capable CreateFileW below,
-                // materializing the write into the session upper.  The
-                // caller-facing WinFsp adapter (M3/M4) is responsible for
-                // seeding the upper with host content on first write; this
-                // resolver just names the backstore file.
-                let backstore = self.backstore.as_ref().ok_or(FsError::Unsupported)?;
-                let upper_path = if backstore.root_path().as_os_str().is_empty() {
-                    path.to_path_buf()
-                } else {
-                    // Windows note: `Path::join` with an absolute right-
-                    // hand side REPLACES the left-hand side (per Rust
-                    // stdlib docs).  For an input like
-                    // `C:\Users\…\Temp\XXXX\file.txt`, a naive
-                    // `strip_prefix(MAIN_SEPARATOR_STR)` fails (there
-                    // is no leading `\` — the path starts with the
-                    // drive-letter prefix) and `backstore_root.join(path)`
-                    // yields the ORIGINAL host path.  A write would then
-                    // land on the host cache — a spec violation.  Walk
-                    // components explicitly and drop the Prefix (drive
-                    // letter / UNC) plus RootDir so the resulting
-                    // relative path always resolves under the backstore
-                    // root, regardless of platform.
-                    let mut rel = std::path::PathBuf::new();
-                    for comp in path.components() {
-                        match comp {
-                            std::path::Component::Prefix(_) | std::path::Component::RootDir => {}
-                            std::path::Component::CurDir => {}
-                            std::path::Component::ParentDir => {
-                                rel.pop();
-                            }
-                            std::path::Component::Normal(name) => rel.push(name),
-                        }
-                    }
-                    backstore.root_path().join(rel)
-                };
-                if write {
-                    if let Some(parent) = upper_path.parent() {
-                        if let Err(e) = std::fs::create_dir_all(parent) {
-                            return Err(FsError::Io(e));
-                        }
-                    }
-                    return Ok((upper_path, None));
-                }
-                if upper_path.exists() {
-                    return Ok((upper_path, None));
-                }
-                return Ok((path.to_path_buf(), None));
+                return self.fd_open_windows_overlay_cache(path, flags, attributes);
             }
             PathCategory::ReadOnlyPassthrough => {
                 if write {
@@ -9197,7 +9285,7 @@ impl FsCore {
                             // bounded copy, then decline.  Replaces a bare
                             // size gate that returned `Unsupported` (→ EIO)
                             // and never consulted reflink at all.
-                            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len)?;
+                            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, true)?;
                             // Register the new upper node so subsequent
                             // resolve_path() calls see it as an upper entry
                             // rather than re-copying from lower.  We do this

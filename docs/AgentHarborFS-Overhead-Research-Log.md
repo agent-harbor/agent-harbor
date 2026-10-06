@@ -4960,3 +4960,51 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   workspace object, up to two directory enumerations per listing, one
   `SetFileAttributesW` per copy-up and one extra daemon `lstat` per
   `DeleteFileW`. Not benchmarked.
+
+### 2026-10-06 — An overlay-cache open keeps the host content and an exclusive create collides
+
+- **Measured.** `drive_alias_probe open` with a read of the file after each
+  open (`READ`), every `CreateFileW` and `NtCreateFile` disposition on a file
+  of an `--overlay` cache only the host has, one the program wrote and a
+  missing one, on `origin/agents` ec3e088bb, both transports alike (29
+  violations each of the new
+  `e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host`): an
+  `OPEN_ALWAYS` / `FILE_OPEN_IF` open of a host-cache file succeeded on an
+  EMPTY file and reported having created it (`OK:0`, `OK:2`); `OPEN_EXISTING`,
+  `TRUNCATE_EXISTING`, `FILE_OPEN` and `FILE_OVERWRITE` of it failed 1359 /
+  `0xc00000e5`; `CREATE_ALWAYS`, `FILE_SUPERSEDE`, `FILE_OVERWRITE_IF` reported
+  a new file; a missing file was 1359 instead of 2; an exclusive create
+  (`CREATE_NEW`, `FILE_CREATE`) of a missing file failed 1359 / `0xc00000e5`,
+  and of a file the session wrote succeeded (`OK:0`, `OK:1`) where the host
+  fails 80 / `0xc0000035`. The host cache itself was never changed.
+- **Cause.** `FsCore::fd_open_windows_resolve_target`'s overlay-cache arm
+  returned, for any write intent, the session path under the backstore without
+  copying the host file there, and `created: None`; the daemon then opened
+  that missing path itself — `OPEN_ALWAYS` made it empty, `OPEN_EXISTING`
+  failed and the failure was sent as `EIO` — and opened `O_CREAT | O_EXCL`
+  `OPEN_EXISTING` on the premise, true only of the workspace arm, that the
+  resolver had made the file.
+- **The rule.** `FsCore::fd_open_windows_overlay_cache` treats the cache as an
+  overlay of two layers: an exclusive create collides with either layer and
+  makes a missing file in the session; an open without `O_CREAT` of a missing
+  file is `NotFound`; an open that may change a host-only file is served on a
+  copy of it (`fd_open_copy_up`, now with `may_decline = false`: no fallback
+  serves an overlay-cache write, so the copy-up bound does not apply); and it
+  says whether the open made the file. The daemon opens a resolver-decided
+  exclusive create `OPEN_EXISTING` and one of an object it opens itself
+  `CREATE_NEW`, whose collision `create_file_error_errno` reports as
+  `EEXIST`.
+- **Proof.** The e2e test passes on both transports with the change, as do
+  `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`,
+  `e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host` and
+  `sandbox_path_classes::overlay_cache_reads_host_data_writes_stay_session_local`.
+  With the resolver as before, all five `agentharborfs-core`
+  `windows_overlay_cache_open` tests fail; with only the copy-up bound
+  restored (`may_decline = true`) on a backstore declared unable to clone,
+  `a_large_host_cache_file_is_copied_whatever_the_copy_up_bound` fails
+  `ForwardingUnavailable`; with the daemon's `CREATE_NEW` answer as before,
+  `open_created_tests::the_daemons_own_open_answers_for_an_object_it_opens_itself`
+  fails; `a_failed_open_keeps_its_cause` pins `create_file_error_errno`'s
+  mapping, which `EEXIST` for a collision depends on.
+- **What it costs.** One copy of a host-cache file on its first
+  write-capable open in a session, which is what § 5.2 row 2 specifies.

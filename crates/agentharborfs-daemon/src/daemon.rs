@@ -5812,7 +5812,7 @@ pub(crate) fn windows_fd_open(
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        CREATE_ALWAYS, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
         TRUNCATE_EXISTING,
     };
@@ -5993,10 +5993,18 @@ pub(crate) fn windows_fd_open(
     }
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let creation_disposition = if create && excl {
-        // The path resolver already created the file in the backstore for
-        // O_CREAT|O_EXCL when the path didn't exist; if we get here the file
-        // is guaranteed to exist so OPEN_EXISTING is correct.
-        OPEN_EXISTING
+        if overlay_created.is_some() {
+            // The overlay decided the exclusive create — a workspace or an
+            // overlay-backed cache object: it failed `AlreadyExists` for an
+            // object either layer has and made a missing one at
+            // `backstore_path`, so the file is there to open.
+            OPEN_EXISTING
+        } else {
+            // An object the daemon opens itself: the exclusivity is its own
+            // open's to honour (`ERROR_FILE_EXISTS` for an existing file,
+            // reported as `EEXIST` below).
+            CREATE_NEW
+        }
     } else if create && truncate {
         CREATE_ALWAYS
     } else if create {
@@ -6262,7 +6270,8 @@ fn create_file_error_errno(error: &std::io::Error) -> u32 {
 /// `OPEN_ALWAYS` leave `ERROR_ALREADY_EXISTS` as the last-error value when
 /// the file existed and 0 when they created it
 /// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>);
-/// every other disposition the daemon uses opens an existing object only.
+/// a successful `CREATE_NEW` always made it; every other disposition the
+/// daemon uses opens an existing object only.
 #[cfg(windows)]
 pub(crate) fn open_created(
     overlay_created: Option<bool>,
@@ -6270,10 +6279,11 @@ pub(crate) fn open_created(
     open_last_error: u32,
 ) -> bool {
     use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
-    use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, OPEN_ALWAYS};
+    use windows_sys::Win32::Storage::FileSystem::{CREATE_ALWAYS, CREATE_NEW, OPEN_ALWAYS};
     overlay_created.unwrap_or(
-        matches!(creation_disposition, CREATE_ALWAYS | OPEN_ALWAYS)
-            && open_last_error != ERROR_ALREADY_EXISTS,
+        creation_disposition == CREATE_NEW
+            || (matches!(creation_disposition, CREATE_ALWAYS | OPEN_ALWAYS)
+                && open_last_error != ERROR_ALREADY_EXISTS),
     )
 }
 
@@ -6284,7 +6294,7 @@ mod open_created_tests {
     use super::open_created;
     use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_ALWAYS, OPEN_ALWAYS, OPEN_EXISTING, TRUNCATE_EXISTING,
+        CREATE_ALWAYS, CREATE_NEW, OPEN_ALWAYS, OPEN_EXISTING, TRUNCATE_EXISTING,
     };
 
     /// The overlay's answer for a workspace object wins over the daemon's
@@ -6314,6 +6324,30 @@ mod open_created_tests {
         for disposition in [OPEN_EXISTING, TRUNCATE_EXISTING] {
             assert!(!open_created(None, disposition, 0));
         }
+        // An exclusive create the daemon opens itself made the file when it
+        // succeeded at all.
+        assert!(open_created(None, CREATE_NEW, 0));
+    }
+
+    /// A failed open of an object the daemon opens itself is reported as the
+    /// host reports it, not as an I/O error: an exclusive create of an
+    /// existing file collides (`EEXIST`, which the shim reports as
+    /// `ERROR_FILE_EXISTS` / `STATUS_OBJECT_NAME_COLLISION`).
+    #[test]
+    fn a_failed_open_keeps_its_cause() {
+        use super::create_file_error_errno;
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        };
+        let failure = |code: u32| std::io::Error::from_raw_os_error(code as i32);
+        assert_eq!(create_file_error_errno(&failure(ERROR_FILE_EXISTS)), 17);
+        assert_eq!(create_file_error_errno(&failure(ERROR_ALREADY_EXISTS)), 17);
+        assert_eq!(create_file_error_errno(&failure(ERROR_FILE_NOT_FOUND)), 2);
+        assert_eq!(create_file_error_errno(&failure(ERROR_ACCESS_DENIED)), 13);
+        assert_eq!(
+            create_file_error_errno(&failure(ERROR_SHARING_VIOLATION)),
+            5
+        );
     }
 }
 

@@ -12978,3 +12978,191 @@ fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
         contexts.join("\n")
     );
 }
+
+/// `drive_alias_probe open`'s arguments for the overlay-backed cache matrix of
+/// [`e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host`] in
+/// `dir`: every [`OPEN_DISPOSITIONS`] disposition in every [`OPEN_STATES`]
+/// state, keyed `<key>_<how>_<state>`, each followed by a read of what the
+/// file holds after the open (`…_DATA`). A `BRANCH` file is written just
+/// before it is opened.
+fn overlay_cache_open_matrix(key: &str, dir: &str) -> Vec<String> {
+    let mut args = vec!["open".to_string()];
+    for how in OPEN_DISPOSITIONS {
+        for state in OPEN_STATES {
+            let path = format!(r"{dir}\{}", open_case_file(how, state));
+            if state == "BRANCH" {
+                args.extend([format!("{key}_SEED"), path.clone(), "WRITE".to_string()]);
+            }
+            args.extend([
+                format!("{key}_{how}_{state}"),
+                path.clone(),
+                how.to_string(),
+            ]);
+            args.extend([
+                format!("{key}_{how}_{state}_DATA"),
+                path,
+                "READ".to_string(),
+            ]);
+        }
+    }
+    args
+}
+
+/// **An open of an overlay-backed cache file behaves as on the host, and
+/// leaves the host's file as it was** (`Local-Sandboxing-on-Windows.md`
+/// § 1.2 transparency and isolation, § 5.2 row 2 "Overlay-backed cache":
+/// "Read existing host data at same path; writes copy-up into session
+/// upper; discarded at teardown").
+///
+/// A package-manager cache passed with `--overlay` is read from the host and
+/// written in the session. On the interpose transport (§ 5.8 map on) and the
+/// WinFsp transport, the probe opens a file of the cache for reading and
+/// writing with every [`OPEN_DISPOSITIONS`] disposition in every
+/// [`OPEN_STATES`] state — one of the host cache (`HOST`), one the program
+/// wrote (`BRANCH`) and a missing one (`NONE`) — and reads what the file
+/// holds afterwards; the host does the same in an identical directory.
+/// Required: each open reports what the host's reports (success with the
+/// same last-error value or `Information`, or failure with the same code),
+/// the file then holds what it holds on the host — an open that does not
+/// truncate keeps the host cache's content, one that does empties it, and
+/// an exclusive create of an existing file collides — and after the session
+/// the host cache holds exactly what it held before.
+///
+/// Measured before the fix (`origin/agents` ec3e088bb, both transports alike,
+/// 29 violations each): a write-capable open of a file only the host cache
+/// has was served on an EMPTY session copy reported as created
+/// (`OPEN_ALWAYS`, `FILE_OPEN_IF`) or failed with an I/O error
+/// (`OPEN_EXISTING`, `TRUNCATE_EXISTING`, `FILE_OPEN`, `FILE_OVERWRITE`; 1359
+/// / `0xc00000e5`), and a missing file was an I/O error rather than not found
+/// (`issues/2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content.md`);
+/// an exclusive create (`CREATE_NEW`, `FILE_CREATE`) of a missing file failed
+/// and of one the session had written succeeded instead of colliding
+/// (`issues/2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing.md`).
+/// Both issues are closed by this test's commit.
+#[test]
+fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
+    const TEST: &str = "an_overlay_cache_open_behaves_as_on_the_host";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let seed = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).expect("open fixture dir");
+        for how in OPEN_DISPOSITIONS {
+            std::fs::write(dir.join(open_case_file(how, "HOST")), "HOST").expect("seed");
+        }
+    };
+    // What the host cache holds: the name and content of every file.
+    let snapshot = |dir: &std::path::Path| -> std::collections::BTreeMap<String, String> {
+        std::fs::read_dir(dir)
+            .expect("list the overlay cache")
+            .map(|entry| {
+                let entry = entry.expect("overlay cache entry");
+                let content = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                (entry.file_name().to_string_lossy().into_owned(), content)
+            })
+            .collect()
+    };
+
+    // The host's answers, from an identical directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("op");
+    seed(&host_dir);
+    let host_args = overlay_cache_open_matrix("HOST", &host_dir.to_string_lossy());
+    let host_args: Vec<&std::ffi::OsStr> = host_args.iter().map(AsRef::as_ref).collect();
+    let host = host_probe_report(&host_args);
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let cache = tempfile::tempdir().expect("overlay cache");
+        let dir = cache.path().join("op");
+        seed(&dir);
+        let before = snapshot(&dir);
+
+        let mut script = format!(
+            "P={}; D={}; \"$P\"",
+            bash_single_quote(&path_for_bash(&probe)),
+            bash_single_quote(&dir.to_string_lossy())
+        );
+        for arg in overlay_cache_open_matrix("OVL", "$D") {
+            script.push_str(&format!(" \"{arg}\""));
+        }
+        script.push_str("; echo OPEN_PROBE_DONE");
+
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--overlay")
+            .arg(cache.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("OPEN_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let mut lines = Vec::new();
+        for how in OPEN_DISPOSITIONS {
+            for state in OPEN_STATES {
+                for suffix in ["", "_DATA"] {
+                    let want = host
+                        .get(&format!("HOST_{how}_{state}{suffix}"))
+                        .map(String::as_str)
+                        .unwrap_or("<missing>");
+                    let name = format!("OVL_{how}_{state}{suffix}");
+                    let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+                    lines.push(format!("  {name}: host={want} sandbox={got}"));
+                    if got != want {
+                        violations.push(format!(
+                            "({label}) {name}: the sandbox reports `{got}`, the host `{want}`"
+                        ));
+                    }
+                }
+            }
+        }
+        // Isolation: whatever the session did, the host cache is as it was.
+        let after = snapshot(&dir);
+        if after != before {
+            violations.push(format!(
+                "({label}) the session changed the host cache: before {before:?}, after {after:?}"
+            ));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
