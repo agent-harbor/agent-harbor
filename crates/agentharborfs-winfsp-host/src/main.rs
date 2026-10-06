@@ -1587,6 +1587,9 @@ impl AgentHarborFsWinFsp {
         match err.kind() {
             std::io::ErrorKind::NotFound => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
             std::io::ErrorKind::PermissionDenied => FspError::NTSTATUS(STATUS_ACCESS_DENIED),
+            // A name that is taken (`ERROR_FILE_EXISTS`,
+            // `ERROR_ALREADY_EXISTS`): what NTFS reports for it.
+            std::io::ErrorKind::AlreadyExists => FspError::NTSTATUS(STATUS_OBJECT_NAME_COLLISION),
             _ => FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND),
         }
     }
@@ -3202,16 +3205,23 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     std::fs::create_dir(&host).map_err(|e| Self::passthrough_io_error(&e))?;
                     None
                 } else {
-                    // `create` is dispatched only for a target that does not
-                    // exist, so the resulting file starts empty; truncating
-                    // covers a host file another process created since
-                    // (an existing one is `overwrite`'s).
+                    // `create` makes a new file and never opens an existing
+                    // one: WinFsp dispatches an exclusive create
+                    // (`FILE_CREATE`, `CreateFileW`'s `CREATE_NEW`) here
+                    // whether or not the target exists, and expects
+                    // `STATUS_OBJECT_NAME_COLLISION` when it does
+                    // (<https://winfsp.dev/apiref/struct_f_s_p___f_i_l_e___s_y_s_t_e_m___i_n_t_e_r_f_a_c_e/>,
+                    // `Create`); the other creating dispositions reach it
+                    // only after `open` found nothing, and a host file
+                    // another process made since is equally a collision.
+                    // Opening it truncated instead let an exclusive create
+                    // of an existing carve-out file succeed, truncating it
+                    // and reporting `FILE_CREATED`.
                     Some(
                         std::fs::OpenOptions::new()
                             .read(true)
                             .write(true)
-                            .create(true)
-                            .truncate(true)
+                            .create_new(true)
                             .open(&host)
                             .map_err(|e| Self::passthrough_io_error(&e))?,
                     )
@@ -7969,33 +7979,62 @@ mod overwrite_tests {
         assert_ne!(ok, 0, "SetFileAttributesW {}", path.display());
     }
 
+    /// Call `op` with an `OpenFileInfo` as WinFsp hands one to `Open` and
+    /// `Create`.
+    fn with_open_file_info<R>(op: impl FnOnce(&mut OpenFileInfo) -> R) -> R {
+        /// `OpenFileInfo`'s layout (`#[repr(C)]` in the `winfsp` crate),
+        /// which has no public constructor.
+        #[repr(C)]
+        struct RawOpenFileInfo {
+            file_info: FileInfo,
+            normalized_name: *mut u16,
+            normalized_name_len: u16,
+        }
+        let mut name_buffer = vec![0u16; 4096];
+        let raw = RawOpenFileInfo {
+            file_info: FileInfo::default(),
+            normalized_name: name_buffer.as_mut_ptr(),
+            normalized_name_len: (name_buffer.len() * 2) as u16,
+        };
+        // SAFETY: the same `#[repr(C)]` layout; the name buffer outlives
+        // the call that writes to it.
+        let mut info: OpenFileInfo = unsafe { std::mem::transmute(raw) };
+        let result = op(&mut info);
+        drop(name_buffer);
+        result
+    }
+
     impl Fixture {
+        /// The name WinFsp hands the adapter for the host path `host`.
+        fn branch_name(&self, host: &Path) -> U16CString {
+            let s = host.to_string_lossy();
+            let (_, rest) = s.split_once(':').expect("drive-letter path");
+            U16CString::from_str(format!("{}{rest}", self.branch_dir)).expect("no NUL")
+        }
+
         /// `Open` of the host path `host` with `access`, as WinFsp hands it
         /// to the adapter: the handle and the `FileInfo` the open reported.
         fn open(&self, host: &Path, access: FILE_ACCESS_RIGHTS) -> WinFspResult<FileContext> {
-            /// `OpenFileInfo`'s layout (`#[repr(C)]` in the `winfsp` crate),
-            /// which has no public constructor.
-            #[repr(C)]
-            struct RawOpenFileInfo {
-                file_info: FileInfo,
-                normalized_name: *mut u16,
-                normalized_name_len: u16,
-            }
-            let mut name_buffer = vec![0u16; 4096];
-            let raw = RawOpenFileInfo {
-                file_info: FileInfo::default(),
-                normalized_name: name_buffer.as_mut_ptr(),
-                normalized_name_len: (name_buffer.len() * 2) as u16,
-            };
-            // SAFETY: the same `#[repr(C)]` layout; the name buffer outlives
-            // the call that writes to it.
-            let mut info: OpenFileInfo = unsafe { std::mem::transmute(raw) };
-            let s = host.to_string_lossy();
-            let (_, rest) = s.split_once(':').expect("drive-letter path");
-            let name = U16CString::from_str(format!("{}{rest}", self.branch_dir)).expect("no NUL");
-            let context = self.host.open(&name, 0, access, &mut info);
-            drop(name_buffer);
-            context
+            let name = self.branch_name(host);
+            with_open_file_info(|info| self.host.open(&name, 0, access, info))
+        }
+
+        /// `Create` of the file `host`, as WinFsp hands it to the adapter.
+        fn create(&self, host: &Path) -> WinFspResult<FileContext> {
+            let name = self.branch_name(host);
+            with_open_file_info(|info| {
+                self.host.create(
+                    &name,
+                    0,
+                    FILE_READ_DATA | FILE_WRITE_DATA,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                    0,
+                    None,
+                    false,
+                    info,
+                )
+            })
         }
 
         fn overwrite(
@@ -8056,6 +8095,29 @@ mod overwrite_tests {
             hidden | system
         ));
         assert!(!overwrite_hides_attributes(nci | archive, 0));
+    }
+
+    /// WinFsp dispatches an exclusive create (`FILE_CREATE`, `CreateFileW`'s
+    /// `CREATE_NEW`) to `Create` whether or not the file exists, and `Create`
+    /// must then answer `STATUS_OBJECT_NAME_COLLISION`, as NTFS does
+    /// (<https://winfsp.dev/apiref/struct_f_s_p___f_i_l_e___s_y_s_t_e_m___i_n_t_e_r_f_a_c_e/>).
+    /// Until 2026-10-06 a carve-out file was opened truncated instead: the
+    /// exclusive create succeeded and reported `FILE_CREATED` (measured by
+    /// `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`).
+    #[test]
+    fn an_exclusive_create_of_an_existing_carveout_file_collides_and_leaves_it() {
+        let f = fixture();
+        let existing = f.carveout.join("f.txt");
+        match f.create(&existing) {
+            Err(FspError::NTSTATUS(status)) => assert_eq!(status, STATUS_OBJECT_NAME_COLLISION),
+            Err(other) => panic!("expected STATUS_OBJECT_NAME_COLLISION, got {other:?}"),
+            Ok(_) => panic!("an exclusive create of an existing file must fail"),
+        }
+        assert_eq!(std::fs::read_to_string(&existing).expect("read"), OLD);
+
+        let new = f.carveout.join("new.txt");
+        f.create(&new).expect("create a new carve-out file");
+        assert_eq!(std::fs::read_to_string(&new).expect("read"), "");
     }
 
     #[test]
