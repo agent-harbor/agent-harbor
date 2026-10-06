@@ -311,6 +311,16 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
     let log_path = login_session_log_path(&login_id.to_string());
     let mut command = tokio::process::Command::new(&exe);
     command.args(&args);
+    // Force a DEDICATED nested compositor for the login surface. The daemon
+    // usually runs inside the operator's graphical session, so it inherits a
+    // `WAYLAND_DISPLAY`/`DISPLAY`; if the login-session inherits those too, its
+    // `DisplaySession::ensure` reuses that ambient display and the RemoteView
+    // then streams the whole multi-window host desktop (and Chromium opens as
+    // just one more window on it). Clearing them makes the login-session spin up
+    // its own headless Sway (single 1920x1080 kiosk output, `default_border
+    // none`) so the viewer sees exactly one browser filling the surface.
+    command.env_remove("WAYLAND_DISPLAY");
+    command.env_remove("DISPLAY");
     if let Some(path) = &log_path {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
