@@ -32,11 +32,6 @@ name = "session_load"
 path = "tests/session_load.rs"
 harness = true
 
-[[test]]
-name = "assertions"
-path = "tests/assertions.rs"
-harness = true
-
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-proc-contain = { workspace = true }
 
@@ -47,6 +42,11 @@ ah-proc-contain = { workspace = true }
 # `src/native_tui_harness.rs`.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem"] }
+
+[[test]]
+name = "assertions"
+path = "tests/assertions.rs"
+harness = true
 
 [[test]]
 name = "api_styles"
