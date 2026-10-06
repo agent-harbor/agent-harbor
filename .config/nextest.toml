@@ -298,6 +298,17 @@ filter = '''
 test-group = 'shared-pgcrypto-authority'
 
 [[profile.default.overrides]]
+# Fleet-Connect M13's two-machine walk. It signs in on two real machines over
+# SSH, waits for a real fleet to settle twice (180s budget each), restarts a
+# remote daemon and waits again, so the default 60s kill
+# (`period = 30s`, `terminate-after = 2`) terminates it mid-walk — measured:
+# `Summary [60.085s] 0 passed, 1 timed out`. It also binds a port and reserves
+# the advertised LAN address, so it cannot share the runner.
+filter = 'package(=ah-cli) & binary(=fleet_connect_acceptance_walk_m13)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+
+[[profile.default.overrides]]
 # Building the shipped NixOS Layer-2 archive cold compiles the complete AH
 # closure before streaming a multi-gigabyte gzip/tar image for structural
 # inspection. Reserve the runner so unrelated tests cannot starve that build,

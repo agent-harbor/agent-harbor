@@ -223,6 +223,19 @@ pub struct Platform {
     /// only the listener banner; everything else `ah` emits goes through the
     /// file logger.
     pub server_log: PathBuf,
+    /// The JWT signing secret, when one was required to bind.
+    ///
+    /// The auth proxy has to sign its session tokens with THIS value, or the
+    /// token host B presents to `self-enroll` is rejected as malformed.
+    pub jwt_secret: Option<String>,
+    /// The REST API key, when one was required to bind.
+    ///
+    /// `ah server start` refuses to expose an unauthenticated REST listener on
+    /// a non-loopback host, so a run whose second machine must reach the server
+    /// has to carry a key — and every client then has to present it. `None` on
+    /// loopback, where the daemon allows unauthenticated REST and the
+    /// single-machine suites expect no key.
+    pub api_key: Option<String>,
 }
 
 impl Platform {
@@ -248,6 +261,22 @@ impl Platform {
 pub struct PlatformBind {
     pub bind_host: String,
     pub advertise_host: String,
+}
+
+impl PlatformBind {
+    /// Whether this bind obliges the server to have a REST credential.
+    ///
+    /// Mirrors the daemon's own test (`!rest_host.is_loopback()`), parsed the
+    /// same way: `0.0.0.0` is not loopback, and neither is a LAN address, so
+    /// both require a key. A hostname that does not parse is treated as
+    /// non-loopback, which errs toward configuring auth that is not needed
+    /// rather than omitting auth that is.
+    pub fn requires_rest_auth(&self) -> bool {
+        match self.bind_host.parse::<std::net::IpAddr>() {
+            Ok(ip) => !ip.is_loopback(),
+            Err(_) => self.bind_host != "localhost",
+        }
+    }
 }
 
 impl Default for PlatformBind {
@@ -284,7 +313,10 @@ pub async fn start_platform_bound(
     std::fs::create_dir_all(&state).context("create server state dir")?;
 
     let server_log_path = log.path.with_extension("server.log");
-    let tracing_log = root.join("server-tracing.log");
+    // Beside the test log, NOT inside the temp root: the root is a `tempdir`
+    // that is removed when the test ends, so a failure took its own explanation
+    // with it and every diagnosis started by re-running the test.
+    let tracing_log = log.path.with_extension("server-tracing.log");
     let server_log = std::fs::OpenOptions::new()
         .create_new(true)
         .append(true)
@@ -294,6 +326,46 @@ pub async fn start_platform_bound(
     let fleet_port = reserve_udp_port()?;
     let fleet_url = format!("https://{}:{fleet_port}", bind.advertise_host);
     log.record(format!("fleet_url={fleet_url} bind={bind:?}"));
+
+    // `ah server start` refuses a non-loopback REST listener without auth:
+    //
+    //   refusing to bind unauthenticated daemon REST to non-loopback host
+    //   0.0.0.0; set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1
+    //
+    // That guard is correct, and it is a real difference between one machine
+    // and two: a second machine can only reach the server over a non-loopback
+    // address, so a two-machine deployment MUST configure a credential, while
+    // every single-machine suite gets away without one. So the key is minted
+    // exactly when the bind requires it, rather than always — setting one on
+    // loopback would hide the unauthenticated path the other suites cover.
+    // BOTH credentials, because the bind guard and the enrollment path do not
+    // want the same one. The guard is satisfied by either
+    // (`env_jwt_secret.is_some() || env_api_key.is_some()`), but self-enrollment
+    // presents the JWT that `ah login` obtained, so with only an API key set the
+    // second machine signs in, reaches `source=auto`, and is then refused:
+    //
+    //   self-enroll refused: HTTP 401 Unauthorized: {"error":"unauthorized",
+    //   "message":"Invalid JWT token: Authentication error: JWT authentication
+    //   not configured"}
+    //
+    // The API key is still minted because the harness's own REST reads use
+    // `Authorization: ApiKey`, which is not a session and has no JWT to present.
+    // Both are unique per run: a fixed secret shared between two concurrent runs
+    // would let one run's client authenticate against the other's server.
+    let (api_key, jwt_secret) = if bind.requires_rest_auth() {
+        (
+            Some(format!("walk-key-{}", uuid::Uuid::new_v4())),
+            Some(format!("walk-jwt-{}", uuid::Uuid::new_v4())),
+        )
+    } else {
+        (None, None)
+    };
+    if api_key.is_some() {
+        log.record(
+            "rest auth: AH_API_KEY + AH_JWT_SECRET minted for a non-loopback bind              (the guard takes either; self-enroll needs the JWT)"
+                .to_string(),
+        );
+    }
 
     let mut cmd = Command::new(ah_bin());
     cmd
@@ -350,6 +422,12 @@ pub async fn start_platform_bound(
             server_log.try_clone().context("clone server log")?,
         ))
         .stderr(Stdio::from(server_log));
+    if let Some(key) = &api_key {
+        cmd.env("AH_API_KEY", key);
+    }
+    if let Some(secret) = &jwt_secret {
+        cmd.env("AH_JWT_SECRET", secret);
+    }
     let server =
         ChildGuard(Some(cmd.spawn().with_context(|| {
             format!("spawn ah server start; {}", log.context())
@@ -368,13 +446,24 @@ pub async fn start_platform_bound(
         "the fleet listener must be on the port the gateway URL advertises; {}",
         log.context()
     );
-    let rest_base = format!("http://{}:{}", rest.host, rest.port);
+    // The PID file reports what the listener BOUND to, which for a wildcard
+    // bind is `0.0.0.0` — fine to listen on, not a thing to dial, and useless
+    // to a second machine. Substitute the advertised host in that case; a
+    // loopback bind is unchanged, so the single-machine suites see exactly what
+    // they saw before.
+    let rest_host = match rest.host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => bind.advertise_host.clone(),
+        _ => rest.host.clone(),
+    };
+    let rest_base = format!("http://{}:{}", rest_host, rest.port);
     log.record(format!("rest_base={rest_base}"));
     wait_for_health(&rest_base, Duration::from_secs(120))
         .await
         .with_context(|| format!("REST must be healthy; {}", log.context()))?;
 
     Ok(Platform {
+        api_key,
+        jwt_secret,
         rest_base,
         fleet_url,
         db_path,
@@ -397,6 +486,8 @@ struct ProxyState {
     /// the wire is the only way to hold the daemon to that.
     mints: Arc<AtomicUsize>,
     tokens_issued: Arc<AtomicUsize>,
+    /// Set when the server validates JWTs, i.e. when it bound non-loopback.
+    jwt_secret: Option<String>,
 }
 
 pub struct AuthProxy {
@@ -416,6 +507,35 @@ impl AuthProxy {
 }
 
 pub async fn start_auth_proxy(upstream: &str) -> Result<AuthProxy> {
+    start_auth_proxy_bound(upstream, &PlatformBind::default()).await
+}
+
+/// Start the auth proxy on a given bind.
+///
+/// Host B signs in THROUGH this proxy, not directly against the platform, so a
+/// loopback-only proxy is unreachable from a second machine however well the
+/// platform itself is bound — the walk's `ah login` on B would dial
+/// `127.0.0.1` and hit its own loopback. The bind therefore has to match the
+/// platform's, and `base` has to carry the advertised address rather than the
+/// bound one.
+pub async fn start_auth_proxy_bound(upstream: &str, bind: &PlatformBind) -> Result<AuthProxy> {
+    start_auth_proxy_signed(upstream, bind, None).await
+}
+
+/// Start the auth proxy, signing its session tokens with `jwt_secret`.
+///
+/// The device-code flow this proxy stands in for returns an opaque string in
+/// the single-machine suites, and nothing ever validates it there. A server
+/// bound non-loopback DOES validate it: host B signs in, presents the token to
+/// `/executors/self-enroll`, and is refused with
+/// `Invalid JWT token: Authentication error: JWT token is malformed` unless the
+/// token is a real HS256 JWT signed with the secret the server was given. So
+/// when there is a secret, the proxy mints properly signed tokens.
+pub async fn start_auth_proxy_signed(
+    upstream: &str,
+    bind: &PlatformBind,
+    jwt_secret: Option<&str>,
+) -> Result<AuthProxy> {
     let state = ProxyState {
         upstream: upstream.trim_end_matches('/').to_string(),
         client: reqwest::Client::builder()
@@ -424,6 +544,7 @@ pub async fn start_auth_proxy(upstream: &str) -> Result<AuthProxy> {
             .context("build proxy HTTP client")?,
         mints: Arc::new(AtomicUsize::new(0)),
         tokens_issued: Arc::new(AtomicUsize::new(0)),
+        jwt_secret: jwt_secret.map(str::to_string),
     };
     let app = Router::new()
         .route("/api/v1/auth/device/code", post(device_code))
@@ -431,15 +552,17 @@ pub async fn start_auth_proxy(upstream: &str) -> Result<AuthProxy> {
         .route("/api/v1/auth/refresh", post(refresh))
         .fallback(proxy_to_upstream)
         .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind(format!("{}:0", bind.bind_host))
         .await
-        .context("bind the auth proxy")?;
+        .with_context(|| format!("bind the auth proxy on {}", bind.bind_host))?;
     let addr: SocketAddr = listener.local_addr().context("auth proxy addr")?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     Ok(AuthProxy {
-        base: format!("http://{addr}"),
+        // The advertised host, not the bound one: a wildcard bind reports
+        // `0.0.0.0`, which is an address to listen on and not one to dial.
+        base: format!("http://{}:{}", bind.advertise_host, addr.port()),
         mints: state.mints,
         handle,
     })
@@ -456,10 +579,42 @@ async fn device_code() -> Json<Value> {
     }))
 }
 
+/// The access token to hand back: a signed JWT when the server validates one,
+/// otherwise the opaque string the single-machine suites have always seen.
+///
+/// Kept as one function so the two shapes cannot drift, and so a run that
+/// should be signing cannot quietly fall back to the opaque form.
+fn mint_access_token(state: &ProxyState, n: usize) -> String {
+    let Some(secret) = &state.jwt_secret else {
+        return format!("m2-access-{n}");
+    };
+    #[derive(serde::Serialize)]
+    struct Claims {
+        sub: String,
+        exp: usize,
+        org_id: Option<String>,
+        roles: Vec<String>,
+    }
+    let claims = Claims {
+        // One subject for the whole walk: both machines are the SAME user
+        // signing in twice, which is the premise of "both appear in one fleet".
+        sub: "walk-user".to_string(),
+        exp: (chrono::Utc::now().timestamp() + 3600) as usize,
+        org_id: None,
+        roles: Vec::new(),
+    };
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap_or_else(|_| format!("m2-access-{n}"))
+}
+
 async fn device_token(State(state): State<ProxyState>) -> Json<Value> {
     let n = state.tokens_issued.fetch_add(1, Ordering::SeqCst);
     Json(json!({
-        "access_token": format!("m2-access-{n}"),
+        "access_token": mint_access_token(&state, n),
         "refresh_token": format!("m2-refresh-{n}"),
         "token_type": "Bearer",
         "expires_in": 3600,
@@ -469,7 +624,7 @@ async fn device_token(State(state): State<ProxyState>) -> Json<Value> {
 async fn refresh(State(state): State<ProxyState>) -> Json<Value> {
     let n = state.tokens_issued.fetch_add(1, Ordering::SeqCst);
     Json(json!({
-        "accessToken": format!("m2-access-{n}"),
+        "accessToken": mint_access_token(&state, n),
         "refreshToken": format!("m2-refresh-{n}"),
     }))
 }
@@ -558,6 +713,8 @@ pub struct UserHost {
     pub db_path: PathBuf,
     pub shim: PathBuf,
     pub invocations: PathBuf,
+    /// The REST API key to present, when the server required one.
+    api_key: Option<String>,
 }
 
 impl UserHost {
@@ -628,11 +785,25 @@ impl UserHost {
             db_path: root.join("client.sqlite"),
             shim,
             invocations,
+            api_key: None,
         })
+    }
+
+    /// Present this REST API key on every `ah` this host runs.
+    ///
+    /// Needed only when the server had to bind non-loopback, which obliges it
+    /// to require a credential — see `Platform::api_key`. Returns `self` so a
+    /// caller can build the host in one expression.
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
     }
 
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.shim);
+        if let Some(key) = &self.api_key {
+            cmd.env("AH_API_KEY", key);
+        }
         cmd.env("HOME", &self.home)
             .env("AH_HOME", &self.ah_home)
             .env("XDG_STATE_HOME", &self.state)
@@ -768,12 +939,29 @@ pub async fn wait_for_claimed_gateway(
 
 /// The executors the REST fleet view reports.
 pub async fn list_executors(rest_base: &str) -> Result<Vec<Value>> {
-    let body: Value = reqwest::get(format!("{rest_base}/api/v1/executors"))
-        .await
-        .context("GET /api/v1/executors")?
-        .json()
-        .await
-        .context("decode /api/v1/executors")?;
+    list_executors_authed(rest_base, None).await
+}
+
+/// `GET /api/v1/executors`, presenting an API key when the server requires one.
+///
+/// A non-loopback server rejects unauthenticated reads, and a rejection
+/// deserializes to a body with no `items` — i.e. it is indistinguishable from
+/// "the fleet is empty" unless the status is checked. So the status is checked:
+/// an auth failure must not be reportable as a fleet that never filled.
+pub async fn list_executors_authed(rest_base: &str, api_key: Option<&str>) -> Result<Vec<Value>> {
+    let mut req = reqwest::Client::new().get(format!("{rest_base}/api/v1/executors"));
+    if let Some(key) = api_key {
+        req = req.header("authorization", format!("ApiKey {key}"));
+    }
+    let response = req.send().await.context("GET /api/v1/executors")?;
+    let status = response.status();
+    let body = response.text().await.context("read /api/v1/executors")?;
+    anyhow::ensure!(
+        status.is_success(),
+        "GET /api/v1/executors returned {status}: {body}"
+    );
+    let body: Value =
+        serde_json::from_str(&body).with_context(|| format!("decode /api/v1/executors: {body}"))?;
     Ok(body.get("items").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 

@@ -921,8 +921,15 @@ test-fleet-connect-e2e *args:
     echo "Fleet-Connect acceptance gate — harness guard"
     just test-rust-package-focused fleet-connect-e2e {{args}}
     echo "Fleet-Connect acceptance gate — two-machine walk"
-    echo "  The walk requires a second container-backed host; see" \
-         "tests/fleet-connect-e2e/src/lib.rs for what the harness must provide."
+    # The walk is `#[ignore]`d, so it needs `--run-ignored`: without it nextest
+    # reports a green run having executed nothing, which is the one outcome a
+    # gate must never produce. It fails loudly when host B is unconfigured —
+    # see `RemoteHostConfig::from_env` for the variables and why it refuses to
+    # skip. `{{args}}` is deliberately NOT forwarded here: a filter meant for
+    # the guard package matches nothing in this binary, and nextest's exit 4
+    # for "no tests to run" would fail the recipe for the wrong reason.
+    just test-rust-package-focused ah-cli \
+      --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
 
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'

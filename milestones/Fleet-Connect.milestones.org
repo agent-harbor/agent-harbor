@@ -2631,22 +2631,109 @@
       does not have (no passwordless sudo — the same constraint that makes
       every seeding step a host-side push).
 
-      **So: the guest needs a bigger disk.** `diskSize` on the host's
-      `linux-builder` — 20 GB today, and this wants roughly 60 GB to hold the
-      seeded closure, the target directory and its duplicate with headroom.
-      That is a host-provisioning change (edit the nix-darwin config, rebuild,
-      recreate the VM); the host has ~350 GB free, so the capacity exists. It
-      is deliberately left to the operator rather than done under a milestone
-      commit.
+      **So the guest needed a bigger disk, and it has one.** It is now 80 GB
+      and the binary builds: `ah 0.6.1-dev` runs on the guest from
+      `…-agent-harbor-cli-0.1.0/bin/ah`.
 
-      Everything else needed to build `ah` for this guest is solved and
-      recorded below. After the disk grows, the retry is: re-copy whatever the
-      guest's auto-GC has reclaimed from the seed, then `nix-store --realise`
-      the derivation, which is already on the guest. Expect to re-copy a large
-      part of it — the guest collected 646 of the 1,672 seeded paths while the
+      Growing it needed no `diskSize` edit and no VM recreation, which is worth
+      recording because the obvious route is the wrong one. This builder is not
+      declared in the host's nix config at all — it is an unmanaged
+      `/Library/LaunchDaemons/org.nixos.linux-builder.plist` pointing at fixed
+      store paths. Two facts make an in-place resize safe:
+
+      - `run-nixos-vm` creates the disk only when it is ABSENT
+        (`if test -n "$NIX_DISK_IMAGE" && ! test -e "$NIX_DISK_IMAGE"`). It
+        never resizes an existing image, so a larger one survives restarts.
+      - `/dev/vda` is a bare ext4 with no partition table, and the NixOS system
+        itself lives on the read-only `/dev/vdb` (`/nix/.ro-store`). The root
+        disk is only writable overlay, so there is no partition to grow and
+        nothing irreplaceable on it.
+
+      So: `launchctl bootout`, `qemu-img resize … 80G`, convert to raw,
+      `e2fsck -f` then `resize2fs` (both from the `e2fsprogs` already in the
+      store — they run natively on the host), convert back, `launchctl
+      bootstrap`. The guest's 6,509 store paths survived. `autoResize` does NOT
+      do this for you: the guest came back seeing `vda 80G` with a 20 GB
+      filesystem until `resize2fs` ran.
+
+      The retry after any such reset is re-copy-then-realise, not just a
+      realise: the guest reclaimed 646 of the 1,672 seeded paths while the
       failing build pushed it against `min-free`, and nothing in the guest
-      roots them. Re-copying is cheap because the host side is gcrooted, so it
-      is transfer only, with no re-fetching and no crates.io work.
+      roots them. Re-copying is transfer only, because the host side is
+      gcrooted — no re-fetching and no crates.io work. All 646 came back with
+      zero failures, and then the single remaining derivation built.
+
+  *** What the walk found on its first real runs
+      The walk now RUNS against two real machines. It does not pass yet, and
+      what it found getting this far is the milestone's actual yield — every one
+      of these is a two-machine fact that twelve single-machine milestones could
+      not reach.
+
+      Confirmed working, machine-to-machine:
+      - The two hosts are genuinely distinct machines (different platform ids,
+        read from each kernel).
+      - Both sign in over the LAN, host B using the cross-built Linux `ah`.
+      - Host A self-enrolls: `auth_success … path=/api/v1/executors/self-enroll
+        auth_mode="bearer-jwt"` followed by `executor_self_enrolled
+        executor_id=byo-…`.
+
+      Found and fixed — real two-machine requirements:
+      1. *A non-loopback REST listener requires a credential.* `ah server start`
+         refuses otherwise ("refusing to bind unauthenticated daemon REST to
+         non-loopback host"). A second machine can only reach the server off
+         loopback, so a two-machine deployment MUST configure one while every
+         single-machine suite gets away without.
+      2. *The credential has to be a JWT secret, not just an API key.* The bind
+         guard takes either (`env_jwt_secret.is_some() || env_api_key.is_some()`),
+         but self-enrollment presents the session token from `ah login`, so with
+         only `AH_API_KEY` host B signs in, reaches `source=auto`, and is then
+         refused: "Invalid JWT token: … JWT authentication not configured".
+      3. *The session token has to be a real signed JWT.* With the secret set but
+         the harness's device-code proxy still returning an opaque string, the
+         refusal becomes "JWT token is malformed". Nothing validated that token
+         on loopback, so it had never had to be real.
+      4. *The auth proxy has to be reachable from host B.* It bound
+         `127.0.0.1:0`; host B signs in THROUGH it, so a loopback proxy is
+         unreachable however well the platform itself is bound.
+      5. *An advertised address is not a bind address.* The PID file reports what
+         the listener bound, which for a wildcard bind is `0.0.0.0` — fine to
+         listen on, useless to dial, and meaningless to a second machine.
+
+      Found and fixed — defects in the walk itself, each of which would have let
+      it pass or fail for the wrong reason:
+      6. The walk spawned a per-user daemon after `ah login` had already started
+         one (`daemon already running at …/client.pid`). The daemon must come
+         FIRST, as in the M2/M3 suites: it is the process that claims the
+         gateway, and starting it first also avoids the collision.
+      7. The fleet poll used `.unwrap_or_default()`, so an HTTP 401 was reported
+         as "the fleet never settled" — an authentication failure wearing the
+         costume of a missing executor.
+      8. The fleet observable was `GET /api/v1/executors`, which without a
+         `features=` query answers the legacy host-registry view: a fixed set of
+         demo hosts (`linux-01`, `macos-01`, …) that reflects neither real
+         machine and never settles. The gateway table is what enrollment writes.
+      9. The server's tracing log lived inside the test's `tempdir`, so every
+         failure deleted its own explanation and diagnosis began by re-running.
+         It now sits beside the test log.
+
+      *** Where it stops, precisely
+      Host A self-enrolls and is issued a bootstrap capability, and then:
+
+        WARN ah_cli::agent::access_point: Failed to establish fleet connection
+             error=aborted by peer
+
+      repeating, with ZERO `redeem`/`svid` activity anywhere in the server's
+      tracing. So the chain is: self-enroll succeeds → bootstrap capability
+      minted → *redemption never happens* → the daemon has no SVID → the fleet
+      QUIC handshake is aborted by the peer → no `executor_gateways` row → the
+      walk's step 2 cannot pass, and steps 3-7 are unreached.
+
+      The fleet listener authenticates by SPIFFE URI SAN rather than hostname, so
+      this is an identity rejection and not an address mismatch — the advertised
+      LAN address is not the problem. The open question is why redemption is
+      never attempted when the same daemon path redeems in M2's loopback suite.
+      That is the next thing to pull on, and it is a product question rather than
+      a harness one.
 
   *** What it took to get the guest that far
       Recorded because every one of these was a real obstacle and none of

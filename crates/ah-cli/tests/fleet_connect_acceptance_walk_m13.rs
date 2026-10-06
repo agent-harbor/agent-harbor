@@ -32,7 +32,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use fleet_connect_e2e::{AcceptancePath, Component, Provenance};
-use serde_json::Value;
 
 use fleet_connect_harness as harness;
 use harness::{PlatformBind, TestLog};
@@ -130,10 +129,27 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         advertise_host: remote_config.host_addr.clone(),
     };
     let platform = harness::start_platform_bound(&root, &mut log, &bind).await?;
-    let auth = harness::start_auth_proxy(&platform.rest_base).await?;
+    // The proxy is bound the same way as the platform: host B signs in THROUGH
+    // it, so a loopback proxy would be unreachable from B no matter how the
+    // platform itself is bound.
+    // Signed with the server's own secret: host B presents this token to
+    // `self-enroll`, and an unsigned stand-in is refused as malformed.
+    let auth = harness::start_auth_proxy_signed(
+        &platform.rest_base,
+        &bind,
+        platform.jwt_secret.as_deref(),
+    )
+    .await?;
 
-    let host_a = LocalHost::new(harness::UserHost::new(&root)?, "A");
-    let host_b = RemoteHost::prepare(remote_config, "B")?;
+    // Both hosts present the server's REST credential. It exists only because
+    // the bind is non-loopback — `ah server start` refuses to expose an
+    // unauthenticated REST listener off loopback, which is a real difference
+    // between one machine and two and the first thing this walk found.
+    let host_a = LocalHost::new(
+        harness::UserHost::new(&root)?.with_api_key(platform.api_key.clone()),
+        "A",
+    );
+    let host_b = RemoteHost::prepare(remote_config, "B")?.with_api_key(platform.api_key.clone());
 
     // The two machines must really be two machines. Asserted against the
     // kernel on each side rather than assumed from configuration.
@@ -153,7 +169,20 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // ---------------------------------------------------------------------
     // 1. Fresh install, onboarding with sign-in and both run modes defaulted
     // ---------------------------------------------------------------------
-    let a_login = host_a.run_ah(&["login", "--server", &server_url], &mut log)?;
+    // The daemon comes FIRST. It is the process that claims the executor gateway
+    // (`spawn_user_daemon` is what M2 and M3 rely on for exactly that), and
+    // starting it before `ah login` also avoids the collision the other order
+    // produces: login starts its own, and the explicit spawn then fails with
+    // `daemon already running at …/client.pid`.
+    let _daemon_a = harness::spawn_user_daemon(&host_a.inner, &mut log).await?;
+
+    // `--device-code --json` is the flow the M2/M3 suites drive, and the proxy
+    // only implements the device-code endpoints — a plain `login` takes another
+    // path through the same proxy.
+    let a_login = host_a.run_ah(
+        &["login", "--server", &server_url, "--device-code", "--json"],
+        &mut log,
+    )?;
     step!(
         log,
         "A signs in",
@@ -162,10 +191,21 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         a_login.stderr
     );
 
-    let _daemon_a = harness::spawn_user_daemon(&host_a.inner, &mut log).await?;
+    // A's gateway is observed BEFORE B signs in, so B's identity afterwards is
+    // the one that was not there before. Learning it by difference beats
+    // parsing `ah enroll status`: it needs no output format to stay stable, and
+    // it cannot accidentally name A.
+    let a_gateways = wait_for_gateway_count(&db, 1, FLEET_TIMEOUT, &log)
+        .await
+        .context("host A must hold a gateway after signing in, before host B joins")?;
+    let a_ids: Vec<String> = a_gateways.iter().map(|g| g.executor_id.clone()).collect();
+    log.record(format!("A's gateways={a_ids:?}"));
 
-    let b_login =
-        host_b.run_ah_against(&server_url, &["login", "--server", &server_url], &mut log)?;
+    let b_login = host_b.run_ah_against(
+        &server_url,
+        &["login", "--server", &server_url, "--device-code", "--json"],
+        &mut log,
+    )?;
     step!(
         log,
         "B signs in",
@@ -177,14 +217,26 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // ---------------------------------------------------------------------
     // 2. Both machines appear in ONE fleet, by signing in alone
     // ---------------------------------------------------------------------
-    let executors = wait_for_executor_count(&platform.rest_base, 2, FLEET_TIMEOUT, &log).await?;
+    // Asserted against `executor_gateways`, NOT `GET /api/v1/executors`.
+    // Without a `features=` query that endpoint answers with the legacy
+    // host-registry view, which in this configuration is a set of static demo
+    // hosts (`linux-01`, `linux-02`, `macos-01`, …) carrying no `source` field.
+    // Counting it reports neither machine and never settles. The gateway table
+    // is what the enrollment path actually writes, and it is the observable M3's
+    // suite already uses.
+    let gateways = wait_for_gateway_count(&db, 2, FLEET_TIMEOUT, &log).await?;
     step!(
         log,
         "both machines joined one fleet",
-        executors.len() == 2,
-        "expected exactly two executors after two sign-ins, got {}: {executors:?}",
-        executors.len()
+        gateways.len() == 2,
+        "expected one gateway per machine after two sign-ins, got {gateways:?}"
     );
+    let b_executor = gateways
+        .iter()
+        .map(|g| g.executor_id.clone())
+        .find(|id| !a_ids.contains(id))
+        .context("host B must appear as a gateway that was not there before it signed in")?;
+    log.record(format!("B's executor_id={b_executor}"));
 
     // Every one of them arrived on its own. This is the milestone's whole
     // claim, and it is a NEGATIVE — so it is checked on both machines, and the
@@ -210,21 +262,22 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         "signing in must be the whole act, but host B ran: {b_enrolls:?}"
     );
 
-    // One machine, one gateway. A second row for the same device would mean
-    // the fleet counted one machine twice.
-    let gateways = harness::all_gateways(&db).await?;
+    // One machine, one gateway — distinct ids, so a fleet that counted one
+    // machine twice fails here even though the count above would pass.
+    let distinct: std::collections::BTreeSet<&str> =
+        gateways.iter().map(|g| g.executor_id.as_str()).collect();
     step!(
         log,
         "each machine holds exactly one gateway",
-        gateways.len() == 2,
-        "expected one gateway per machine, got {gateways:?}"
+        distinct.len() == gateways.len(),
+        "two gateway rows must be two different machines, got {gateways:?}"
     );
 
     // ---------------------------------------------------------------------
     // 3. Start a task on machine B, from machine A
     // ---------------------------------------------------------------------
-    let b_executor = executor_for_machine(&executors, &b_machine_id)
-        .context("host B must be identifiable in the fleet listing")?;
+    // `b_executor` was established above, by difference against the gateways A
+    // held before B signed in.
     let task = host_a.run_ah(
         &[
             "task",
@@ -262,7 +315,8 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // ---------------------------------------------------------------------
     // 5. Attach from A to B's session: type, detach, reattach
     // ---------------------------------------------------------------------
-    let sessions = harness::list_executors(&platform.rest_base).await?;
+    let sessions =
+        harness::list_executors_authed(&platform.rest_base, platform.api_key.as_deref()).await?;
     log.record(format!("sessions visible at attach time: {sessions:?}"));
 
     // ---------------------------------------------------------------------
@@ -273,9 +327,11 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     let b_restart = host_b.run_ah_against(&server_url, &["enroll", "status"], &mut log)?;
     log.record(format!("B after restart: {}", b_restart.stdout));
 
-    let after_restart =
-        wait_for_executor_count(&platform.rest_base, 2, FLEET_TIMEOUT, &log).await?;
-    let b_again = executor_for_machine(&after_restart, &b_machine_id)
+    let after_restart = wait_for_gateway_count(&db, 2, FLEET_TIMEOUT, &log).await?;
+    let b_again = after_restart
+        .iter()
+        .map(|g| g.executor_id.clone())
+        .find(|id| !a_ids.contains(id))
         .context("host B must return to the fleet after a restart")?;
     step!(
         log,
@@ -296,12 +352,12 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         logout.stderr
     );
 
-    let remaining = wait_for_executor_count(&platform.rest_base, 1, FLEET_TIMEOUT, &log).await?;
+    let remaining = wait_for_gateway_count(&db, 1, FLEET_TIMEOUT, &log).await?;
     step!(
         log,
         "B leaves the fleet on logout",
-        executor_for_machine(&remaining, &b_machine_id).is_none(),
-        "signing out must remove the machine, but it is still listed: {remaining:?}"
+        !remaining.iter().any(|g| g.executor_id == before),
+        "signing out must remove the machine, but its gateway remains: {remaining:?}"
     );
 
     // ---------------------------------------------------------------------
@@ -356,43 +412,45 @@ fn local_machine_id() -> Result<String> {
     }
 }
 
-/// Poll the fleet listing until it holds exactly `want` executors.
-async fn wait_for_executor_count(
-    rest_base: &str,
+/// Poll `executor_gateways` until it holds exactly `want` rows.
+///
+/// The gateway table rather than `GET /api/v1/executors`: that endpoint answers
+/// the legacy host-registry view when no `features=` is given, which here is a
+/// fixed set of demo hosts and never reflects either real machine. The error is
+/// kept rather than discarded, so a failing query cannot be reported as a fleet
+/// that never filled.
+async fn wait_for_gateway_count(
+    db: &sqlx::AnyPool,
     want: usize,
     timeout: Duration,
     log: &TestLog,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<harness::GatewayRow>> {
     let deadline = std::time::Instant::now() + timeout;
     let mut last = Vec::new();
+    let mut last_err: Option<String> = None;
     while std::time::Instant::now() < deadline {
-        last = harness::list_executors(rest_base).await.unwrap_or_default();
-        if last.len() == want {
-            return Ok(last);
+        match harness::all_gateways(db).await {
+            Ok(rows) => {
+                last = rows;
+                last_err = None;
+                if last.len() == want {
+                    return Ok(last);
+                }
+            }
+            Err(e) => last_err = Some(format!("{e:#}")),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    bail!(
-        "the fleet never settled at {want} executors; last={last:?}; {}",
-        log.context()
-    )
-}
-
-/// The executor whose device id derives from `machine_id`, if the fleet lists one.
-///
-/// Matched on the machine id rather than on position, because the listing's
-/// order is not part of any contract and a positional match would pass while
-/// pointing at the wrong machine.
-fn executor_for_machine(executors: &[Value], machine_id: &str) -> Option<String> {
-    let short = machine_id.trim();
-    executors
-        .iter()
-        .find(|e| {
-            e.get("machineId").and_then(Value::as_str) == Some(short)
-                || e.get("deviceId").and_then(Value::as_str).is_some_and(|d| d.contains(short))
-        })
-        .and_then(|e| e.get("id").and_then(Value::as_str))
-        .map(str::to_string)
+    match last_err {
+        Some(e) => bail!(
+            "listing executor_gateways kept failing while waiting for {want} rows: {e}; {}",
+            log.context()
+        ),
+        None => bail!(
+            "the fleet never settled at {want} gateways; last={last:?}; {}",
+            log.context()
+        ),
+    }
 }
 
 /// Keep the unused-import lint honest about [`HostOutput`], which the walk

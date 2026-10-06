@@ -270,6 +270,8 @@ pub struct RemoteHost {
     db_path: String,
     shim: String,
     invocations: String,
+    /// The REST API key, when the server required one to bind non-loopback.
+    api_key: Option<String>,
 }
 
 impl RemoteHost {
@@ -288,6 +290,7 @@ impl RemoteHost {
             db_path: format!("{root}/client.sqlite"),
             shim: format!("{root}/ah-shim"),
             invocations: format!("{root}/ah-invocations.log"),
+            api_key: None,
             config,
             label,
         };
@@ -325,6 +328,16 @@ impl RemoteHost {
         .context("prepare the remote walk root")?;
 
         Ok(host)
+    }
+
+    /// Present this REST API key on every `ah` host B runs.
+    ///
+    /// Host B reaches the server over a non-loopback address by definition,
+    /// which is exactly the case where `ah server start` requires a credential,
+    /// so without this every request from B is unauthenticated.
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
     }
 
     /// The address host B should be pointed at to reach this machine's server.
@@ -387,6 +400,13 @@ impl RemoteHost {
             // origin they sign in to. It is NOT told an executor id, a bootstrap
             // token or a QUIC URL — M6's anti-requirements apply to the walk too.
             prefix.push_str(&format!(" AH_REST_BASE_URL={url}"));
+        }
+        if let Some(key) = &self.api_key {
+            // A credential is not an enrollment shortcut: it authenticates the
+            // request, and host B still has to sign in and be admitted on its
+            // own. M6's anti-requirements are about skipping the JOIN, not about
+            // reaching the server unauthenticated.
+            prefix.push_str(&format!(" AH_API_KEY={}", shell_quote(key)));
         }
         prefix
     }
