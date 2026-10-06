@@ -32,6 +32,12 @@ mod overlay_rmdir;
 #[cfg(windows)]
 mod windows_identity;
 
+/// Windows file attributes of workspace objects in interpose mode: the
+/// host object's until the session changes them, kept on the object's copy
+/// in the backstore (§ 1.2).
+#[cfg(windows)]
+mod windows_attributes;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

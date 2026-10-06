@@ -72,6 +72,27 @@ pub(crate) fn link_file_attributes(kind: u8) -> u32 {
         }
 }
 
+/// The `FILE_ATTRIBUTE_*` set an object that is no link reports, from the
+/// attributes the daemon gave for it (`LstatResponse::file_attributes`,
+/// `DirEntry::attributes`): the object's own — a read-only, hidden, system,
+/// not-content-indexed … file is that in the sandbox, as on the host
+/// (`Local-Sandboxing-on-Windows.md` § 1.2) — with the kind bits the
+/// daemon's answer decides: `FILE_ATTRIBUTE_DIRECTORY` exactly for a
+/// directory, never `FILE_ATTRIBUTE_REPARSE_POINT` (a link is reported by
+/// [`link_file_attributes`]). `reported == 0` — the daemon does not know
+/// them — is a directory or a normal file, as before attributes were
+/// reported. `FILE_ATTRIBUTE_NORMAL` is valid only alone.
+pub(crate) fn object_attributes(is_dir: bool, reported: u32) -> u32 {
+    let own = reported & !(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    if is_dir {
+        return (own & !FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_DIRECTORY;
+    }
+    match own & !FILE_ATTRIBUTE_NORMAL {
+        0 => FILE_ATTRIBUTE_NORMAL,
+        set => set,
+    }
+}
+
 /// How a directory listing describes an entry the daemon reported
 /// (Windows-Sandbox-Transparency M3): `(FileAttributes, reparse tag)`.
 ///
@@ -82,18 +103,14 @@ pub(crate) fn link_file_attributes(kind: u8) -> u32 {
 /// — both hold the tag exactly when `FILE_ATTRIBUTE_REPARSE_POINT` is set
 /// (<https://learn.microsoft.com/windows/win32/api/minwinbase/ns-minwinbase-win32_find_dataw>,
 /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_full_dir_information>).
-/// Anything else is a directory or a normal file with no tag, as before.
-pub(crate) fn listing_attributes(is_dir: bool, link_kind: u8) -> (u32, u32) {
+/// Anything else is listed with its own attributes ([`object_attributes`]
+/// of `attributes`, `DirEntry::attributes`) and no tag.
+pub(crate) fn listing_attributes(is_dir: bool, link_kind: u8, attributes: u32) -> (u32, u32) {
     let tag = agentharborfs_proto::messages::reparse_tag_for_link_kind(link_kind);
     if tag != 0 {
         return (link_file_attributes(link_kind), tag);
     }
-    let attributes = if is_dir {
-        FILE_ATTRIBUTE_DIRECTORY
-    } else {
-        FILE_ATTRIBUTE_NORMAL
-    };
-    (attributes, 0)
+    (object_attributes(is_dir, attributes), 0)
 }
 
 /// Does a daemon `lstat` answer describe a link (`S_IFLNK`)?
@@ -101,10 +118,12 @@ pub(crate) fn stat_is_link(stat: &StatData) -> bool {
     stat.st_mode & S_IFMT == S_IFLNK
 }
 
-/// The `FILE_ATTRIBUTE_*` set for a daemon `lstat` answer about `abs_path`:
-/// a link is asked about once more ([`query_link`]) for its kind; anything
-/// else is a directory or a normal file, as before links existed.
-pub(crate) fn file_attributes_for(stat: &StatData, abs_path: &str) -> u32 {
+/// The `FILE_ATTRIBUTE_*` set for a daemon `lstat` answer about `abs_path`
+/// (`stat`, with the object's attributes `reported`,
+/// `LstatResponse::file_attributes`): a link is asked about once more
+/// ([`query_link`]) for its kind; anything else reports its own attributes
+/// ([`object_attributes`]).
+pub(crate) fn file_attributes_for(stat: &StatData, abs_path: &str, reported: u32) -> u32 {
     if stat_is_link(stat) {
         return match query_link(abs_path) {
             LinkAnswer::Link { kind, .. } => link_file_attributes(kind),
@@ -113,11 +132,7 @@ pub(crate) fn file_attributes_for(stat: &StatData, abs_path: &str) -> u32 {
             _ => FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ARCHIVE,
         };
     }
-    if stat.st_mode & S_IFMT == S_IFDIR {
-        FILE_ATTRIBUTE_DIRECTORY
-    } else {
-        FILE_ATTRIBUTE_NORMAL
-    }
+    object_attributes(stat.st_mode & S_IFMT == S_IFDIR, reported)
 }
 
 /// `NtQueryInformationFile` information classes whose reply carries the
@@ -320,20 +335,52 @@ mod tests {
     #[test]
     fn listings_report_links_as_ntfs_does() {
         assert_eq!(
-            listing_attributes(false, LINK_KIND_JUNCTION),
+            listing_attributes(false, LINK_KIND_JUNCTION, 0),
             (0x410, IO_REPARSE_TAG_MOUNT_POINT)
         );
         assert_eq!(
-            listing_attributes(false, LINK_KIND_DIRECTORY_SYMLINK),
+            listing_attributes(false, LINK_KIND_DIRECTORY_SYMLINK, 0),
             (0x410, IO_REPARSE_TAG_SYMLINK)
         );
         assert_eq!(
-            listing_attributes(false, LINK_KIND_SYMLINK),
+            listing_attributes(false, LINK_KIND_SYMLINK, 0),
             (0x420, IO_REPARSE_TAG_SYMLINK)
         );
-        // Not a link: as before, and no tag.
-        assert_eq!(listing_attributes(true, 0), (FILE_ATTRIBUTE_DIRECTORY, 0));
-        assert_eq!(listing_attributes(false, 0), (FILE_ATTRIBUTE_NORMAL, 0));
+        // A link is the link whatever attributes come with it.
+        assert_eq!(
+            listing_attributes(false, LINK_KIND_SYMLINK, 0x2),
+            (0x420, IO_REPARSE_TAG_SYMLINK)
+        );
+        // Not a link, attributes unknown: as before, and no tag.
+        assert_eq!(
+            listing_attributes(true, 0, 0),
+            (FILE_ATTRIBUTE_DIRECTORY, 0)
+        );
+        assert_eq!(listing_attributes(false, 0, 0), (FILE_ATTRIBUTE_NORMAL, 0));
+        // Not a link: its own attributes.
+        assert_eq!(listing_attributes(false, 0, 0x2021), (0x2021, 0));
+        assert_eq!(listing_attributes(true, 0, 0x12), (0x12, 0));
+    }
+
+    /// An object reports its own attributes, the daemon's answer deciding
+    /// only its kind (`Local-Sandboxing-on-Windows.md` § 1.2).
+    #[test]
+    fn an_object_reports_its_own_attributes_with_the_kind_the_daemon_decides() {
+        // Read-only | archive, hidden | archive, not-content-indexed alone.
+        for reported in [0x21, 0x22, 0x24, 0x2000, 0x120] {
+            assert_eq!(object_attributes(false, reported), reported);
+        }
+        // `FILE_ATTRIBUTE_NORMAL` only alone; nothing is normal.
+        assert_eq!(object_attributes(false, FILE_ATTRIBUTE_NORMAL), 0x80);
+        assert_eq!(object_attributes(false, 0x20 | FILE_ATTRIBUTE_NORMAL), 0x20);
+        assert_eq!(object_attributes(false, 0), FILE_ATTRIBUTE_NORMAL);
+        // A directory is one, and a file is none, whatever came with them.
+        assert_eq!(object_attributes(true, 0x2), 0x12);
+        assert_eq!(object_attributes(true, 0), FILE_ATTRIBUTE_DIRECTORY);
+        assert_eq!(object_attributes(true, FILE_ATTRIBUTE_NORMAL), 0x10);
+        assert_eq!(object_attributes(false, 0x12), 0x2);
+        // A reparse point is reported only for a link (`link_file_attributes`).
+        assert_eq!(object_attributes(false, 0x420), 0x20);
     }
 
     fn delete_request(tag: u32, data_length: u16, total: usize) -> Vec<u8> {

@@ -244,6 +244,8 @@ pub struct PendingDirEntry {
     pub link_kind: u8,
     /// The file index of the object the entry names (`DirEntry::file_index`).
     pub file_index: u64,
+    /// The object's `FILE_ATTRIBUTE_*` bits (`DirEntry::attributes`).
+    pub attributes: u32,
 }
 
 /// A read-only view of a `HandleEntry` reconstructed from the
@@ -677,6 +679,15 @@ impl HandleMap {
     /// for the NT "cancel pending delete" case.  Returns `false` if
     /// the HANDLE isn't registered (the caller should already have
     /// gated on `lookup` returning `Some`, but this is defensive).
+    /// The `pending_delete` flag of the FdState the HANDLE points at;
+    /// `None` for an unregistered handle.
+    pub fn pending_delete(&self, handle: HANDLE) -> Option<bool> {
+        let fd_id = self.lookup_fd_id(handle)?;
+        let state_arc = self.lookup_state(fd_id)?;
+        let state = state_arc.lock().expect("FdState mutex poisoned");
+        Some(state.pending_delete)
+    }
+
     pub fn set_pending_delete(&self, handle: HANDLE, flag: bool) -> bool {
         let Some(fd_id) = self.lookup_fd_id(handle) else {
             return false;
@@ -1332,6 +1343,7 @@ mod tests {
                 len: 5,
                 link_kind: 0,
                 file_index: 0x6000_0000_0000_0001,
+                attributes: 0x22,
             },
             PendingDirEntry {
                 name_utf16: "sub".encode_utf16().collect(),
@@ -1339,6 +1351,7 @@ mod tests {
                 len: 0,
                 link_kind: 0,
                 file_index: 0x8000_0000_0002,
+                attributes: 0x10,
             },
         ];
         map.set_pending_dir_entries(7, surplus.clone());

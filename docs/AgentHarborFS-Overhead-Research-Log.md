@@ -4891,3 +4891,50 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   `an_open_reports_what_it_did_in_its_information`, and the adapter's
   `an_exclusive_create_of_an_existing_carveout_file_collides_and_leaves_it`.
 - **What it costs.** Nothing measurable: one byte per open reply.
+
+### 2026-10-06 — Sandboxed files report and keep their own attributes
+
+- **Measured.** With `drive_alias_probe attrs` / `setattrs` / `semantics` and
+  `e2e_windows_sandbox_files_report_and_keep_their_attributes` on b079d924c,
+  both transports (305 violations each; the replace test, now comparing the
+  attributes it printed, 36): a carve-out or read-only object reported
+  `0x20` (`0x10` for a directory) on every route whatever the host's were; a
+  workspace object `0x80` on path queries and listings and its backstore
+  copy's `0x20` on a handle — the copy-up's clone is created
+  `FILE_ATTRIBUTE_NORMAL`. `SetBasicInfo` on a carve-out object did nothing;
+  `SetFileAttributesW` on a workspace object sent a POSIX `chmod` no Windows
+  query reads. A read-only carve-out file was deleted on the host by a
+  delete-on-close; a read-only workspace file opened for writing and was
+  deleted; a hidden workspace file was replaced by an open that did not name
+  it hidden (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+- **Where the branch keeps them.** On the workspace object's copy in the
+  backstore, with its data and times — not in the `FsCore` node. The
+  forwarded handle is on the copy, so a handle query, `FILE_BASIC_INFO` and
+  NTFS's own enforcement (read-only, hidden/system on overwrite) all work on
+  it without the shim patching replies or keeping a second record in step.
+  The interposed copy-up copies the lower object's attributes onto it
+  (`FsCore::copy_lower_attributes_to_upper`, parents too); a create applies
+  the open's (`fd_open_windows_resolve_target_with_attributes`; read-only
+  only after the creating open has the copy). Path queries and listings read
+  the copy's, or the lower object's while nothing copied it up
+  (`interposed_file_attributes`, `listing_file_attributes`: at most one
+  backstore and one lower listing per directory read).
+- **Opens.** The shim now sends what the caller asked `NtCreateFile` for
+  (`FdOpenRequest::windows`); the daemon opens the copy without data access
+  for a metadata-only write (so a read-only attribute can be cleared and a
+  delete reaches NTFS's refusal), passes the named attributes (NTFS merges
+  them and refuses a hidden/system overwrite that does not name them),
+  replaces them for `FILE_SUPERSEDE`, and reports `ERROR_ACCESS_DENIED` as
+  `EACCES` instead of `EIO`. A delete-on-close the copy refuses no longer
+  leaves the shim's pending-delete flag set.
+- **Passthrough.** The WinFsp adapter reports the host object's attributes
+  (`GetSecurityByName` too, minus a directory's read-only bit, which NTFS
+  does not honour and WinFsp would) and `SetBasicInfo` sets attributes and
+  times on a carve-out's host object.
+- **Not done.** A branch object the adapter serves (reached past the shim)
+  still reports `FILE_ATTRIBUTE_ARCHIVE`: the adapter's `FsCore` keeps no
+  Windows attributes for its own nodes.
+- **What it costs.** One `GetFileAttributesW` per interposed path query of a
+  workspace object, up to two directory enumerations per listing, one
+  `SetFileAttributesW` per copy-up and one extra daemon `lstat` per
+  `DeleteFileW`. Not benchmarked.

@@ -666,3 +666,84 @@ fn test_dir_read_carries_identities_on_request() {
         other => panic!("expected DirRead, got {:?}", other),
     }
 }
+
+/// `Local-Sandboxing-on-Windows.md` § 1.2: a path query and a directory
+/// entry report the object's Windows attributes, appended after the fields
+/// that were there, which keep their bytes.
+#[test]
+fn test_lstat_and_dir_entries_carry_windows_attributes() {
+    let stat = agentharborfs_proto::messages::StatData {
+        st_dev: 1,
+        st_ino: 2,
+        st_mode: 0o100644,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        st_size: 5,
+        st_blksize: 4096,
+        st_blocks: 1,
+        st_atime: 0,
+        st_atime_nsec: 0,
+        st_mtime: 0,
+        st_mtime_nsec: 0,
+        st_ctime: 0,
+        st_ctime_nsec: 0,
+    };
+    let plain = Response::lstat(stat.clone()).as_ssz_bytes();
+    let attributed = Response::lstat_with_attributes(stat.clone(), 0x2022).as_ssz_bytes();
+    assert_eq!(attributed.len(), plain.len());
+    assert_eq!(attributed[..plain.len() - 4], plain[..plain.len() - 4]);
+    assert_eq!(
+        u32::from_le_bytes(attributed[plain.len() - 4..].try_into().unwrap()),
+        0x2022
+    );
+    match Response::from_ssz_bytes(&attributed).expect("round-trip") {
+        Response::Lstat(r) => {
+            assert_eq!(r.stat, stat);
+            assert_eq!(r.file_attributes, 0x2022);
+        }
+        other => panic!("expected Lstat, got {:?}", other),
+    }
+    match Response::from_ssz_bytes(&plain).expect("round-trip") {
+        Response::Lstat(r) => assert_eq!(r.file_attributes, 0, "no attributes known"),
+        other => panic!("expected Lstat, got {:?}", other),
+    }
+
+    let mut entry = agentharborfs_proto::messages::DirEntry::file("h.txt".to_string());
+    assert_eq!(entry.attributes, 0);
+    entry.attributes = 0x22;
+    let response = Response::dir_read(vec![entry.clone()]);
+    match Response::from_ssz_bytes(&response.as_ssz_bytes()).expect("round-trip") {
+        Response::DirRead(r) => assert_eq!(r.entries, vec![entry]),
+        other => panic!("expected DirRead, got {:?}", other),
+    }
+}
+
+/// A Windows open carries what the caller asked `NtCreateFile` for; a POSIX
+/// open carries none of it.
+#[test]
+fn test_fd_open_carries_the_windows_open_on_request() {
+    use agentharborfs_proto::messages::WindowsOpen;
+    let windows = WindowsOpen {
+        desired_access: 0x0010_0100,
+        file_attributes: 0x2,
+        create_disposition: 5,
+    };
+    for (request, want) in [
+        (Request::fd_open("C:\\w\\a".into(), 1, 0o644), None),
+        (
+            Request::fd_open_windows("C:\\w\\a".into(), 1, 0o644, windows),
+            Some(windows),
+        ),
+    ] {
+        match Request::from_ssz_bytes(&request.as_ssz_bytes()).expect("round-trip") {
+            Request::FdOpen((_, r)) => {
+                assert_eq!(r.path, b"C:\\w\\a");
+                assert_eq!(r.flags, 1);
+                assert_eq!(r.windows, want);
+            }
+            other => panic!("expected FdOpen, got {:?}", other),
+        }
+    }
+}

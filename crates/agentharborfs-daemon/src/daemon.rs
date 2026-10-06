@@ -1569,12 +1569,32 @@ impl AgentHarborFsDaemon {
         // remaining entry list at once.
         let listing = {
             let core = self.core.lock().unwrap();
-            if with_identities {
+            let listing = if with_identities {
                 core.readdir_all_with_identities(&pid, handle_id)
             } else {
                 core.readdir_all(&pid, handle_id)
                     .map(|entries| entries.into_iter().map(|entry| (entry, None)).collect())
-            }
+            };
+            // Every Windows listing class reports each entry's attributes
+            // (`FindFirstFileW`, every `FILE_*_DIR_INFORMATION`), so a
+            // Windows daemon always gives them: the object's own, as a path
+            // query of it reports them (`Local-Sandboxing-on-Windows.md`
+            // § 1.2; `FsCore::listing_file_attributes`).
+            listing.map(|entries| {
+                let attributes = if cfg!(windows) {
+                    let names: Vec<&str> = entries.iter().map(|(e, _)| e.name.as_str()).collect();
+                    core.listing_file_attributes(&pid, handle_id, &names).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (entry, identity))| {
+                        (entry, identity, attributes.get(i).copied().flatten())
+                    })
+                    .collect::<Vec<_>>()
+            })
         };
         match listing {
             Ok(entries) => {
@@ -1585,7 +1605,7 @@ impl AgentHarborFsDaemon {
                 );
                 let proto_entries: Vec<DirEntry> = entries
                     .into_iter()
-                    .map(|(entry, identity)| DirEntry {
+                    .map(|(entry, identity, attributes)| DirEntry {
                         name: entry.name.into_bytes(),
                         kind: if entry.is_dir {
                             1 // directory
@@ -1601,6 +1621,7 @@ impl AgentHarborFsDaemon {
                         link_kind: entry.link_kind.map_or(0, |kind| kind.wire_code()),
                         file_index: identity
                             .map_or(0, agentharborfs_core::ObjectIdentity::file_index),
+                        attributes: attributes.unwrap_or(0),
                     })
                     .collect();
                 Ok(proto_entries)
@@ -3899,16 +3920,25 @@ pub fn handle_client_connection_with_options(
                             Request::Lstat((_version, lstat_req)) => {
                                 let path = String::from_utf8_lossy(&lstat_req.path).to_string();
                                 let pid = get_client_pid_helper(&daemon, client_pid);
-                                match daemon
-                                    .lock()
-                                    .unwrap()
-                                    .core
-                                    .lock()
-                                    .unwrap()
-                                    .lstat(&pid, path.as_ref())
-                                {
-                                    Ok(stat_data) => {
-                                        let response = Response::lstat(stat_data);
+                                let result = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    // On Windows, with what a path query of
+                                    // the object reports as its attributes
+                                    // (`Local-Sandboxing-on-Windows.md`
+                                    // § 1.2); 0 where there are none.
+                                    if cfg!(windows) {
+                                        core.lstat_with_file_attributes(&pid, path.as_ref()).map(
+                                            |(stat, attributes)| (stat, attributes.unwrap_or(0)),
+                                        )
+                                    } else {
+                                        core.lstat(&pid, path.as_ref()).map(|stat| (stat, 0))
+                                    }
+                                };
+                                match result {
+                                    Ok((stat_data, attributes)) => {
+                                        let response =
+                                            Response::lstat_with_attributes(stat_data, attributes);
                                         send_response(&mut stream, &response);
                                     }
                                     Err(e) => {
@@ -5812,6 +5842,9 @@ pub(crate) fn windows_fd_open(
 
     let path_str = String::from_utf8_lossy(&fd_open_req.path).to_string();
     let flags = fd_open_req.flags;
+    // What the caller asked `NtCreateFile` for, when the shim says
+    // (`FdOpenRequest::windows`).
+    let windows_open = fd_open_req.windows;
 
     // 1. Determine caller PID from the kernel-attested
     //    GetNamedPipeClientProcessId — we deliberately do NOT trust whatever
@@ -5841,7 +5874,12 @@ pub(crate) fn windows_fd_open(
     let open_target = {
         let daemon_guard = daemon.lock().unwrap();
         let core_guard = daemon_guard.core.lock().unwrap();
-        core_guard.fd_open_windows_resolve_target(caller_pid, &host_path, flags)
+        core_guard.fd_open_windows_resolve_target_with_attributes(
+            caller_pid,
+            &host_path,
+            flags,
+            windows_open.map_or(0, |open| open.file_attributes),
+        )
     };
     let (backstore_path, reparse_tag, file_index, overlay_created) = match open_target {
         Ok(target) => (
@@ -5939,6 +5977,20 @@ pub(crate) fn windows_fd_open(
         // overlay unlink is allowed.
         desired_access |= GENERIC_WRITE_W | READ_CONTROL_W | WRITE_DAC_W | WRITE_OWNER_W | DELETE_W;
     }
+    // An open that writes only an object's metadata — its attributes, EAs,
+    // security, its deletion — is asked of the copy as that, without data
+    // access: the file system refuses a data-write open of a read-only file
+    // and allows the others, as on the host
+    // (`Local-Sandboxing-on-Windows.md` § 1.2), so `SetFileAttributesW` can
+    // clear a read-only attribute and `DeleteFileW` reaches the file
+    // system's own refusal. An overwriting open writes data whatever it
+    // asked for (a `FILE_SUPERSEDE` one may ask only for `DELETE`), so it
+    // keeps it.
+    if let Some(open) = windows_open {
+        if write && !truncate && !windows_open_writes_data(open.desired_access) {
+            desired_access = (desired_access & !GENERIC_WRITE_W) | METADATA_WRITE_ACCESS;
+        }
+    }
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let creation_disposition = if create && excl {
         // The path resolver already created the file in the backstore for
@@ -5972,12 +6024,20 @@ pub(crate) fn windows_fd_open(
     // `NtQueryDirectoryFile` on a daemon-proxied directory HANDLE saw
     // raw backstore entries.
     let is_directory = std::fs::metadata(&backstore_path).map(|m| m.is_dir()).unwrap_or(false);
-    let create_flags = FILE_ATTRIBUTE_NORMAL
-        | if is_directory {
-            FILE_FLAG_BACKUP_SEMANTICS
-        } else {
-            0
-        };
+    // The attributes the open names go to the file system with it: an
+    // overwrite merges them into the file's, and refuses a hidden or system
+    // file whose attributes it does not name, as `CreateFileW` documents
+    // (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew>).
+    let named_attributes = windows_open.map_or(0, |open| settable_attributes(open.file_attributes));
+    let create_flags = if named_attributes == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        named_attributes
+    } | if is_directory {
+        FILE_FLAG_BACKUP_SEMANTICS
+    } else {
+        0
+    };
 
     // 4. Open a daemon-local HANDLE against the backstore file.
     let daemon_handle: HANDLE = unsafe {
@@ -5999,7 +6059,7 @@ pub(crate) fn windows_fd_open(
                 backstore_path.display(),
                 err
             ),
-            Some(posix_errno::EIO),
+            Some(create_file_error_errno(&err)),
         );
     }
     // Whether the open made the object, for the shim to report as the host
@@ -6008,6 +6068,30 @@ pub(crate) fn windows_fd_open(
     // SAFETY: reads the calling thread's last-error value.
     let open_last_error = unsafe { GetLastError() };
     let created = open_created(overlay_created, creation_disposition, open_last_error);
+    // `FILE_SUPERSEDE` replaces the attributes of the file it supersedes
+    // with the ones it names, where `CREATE_ALWAYS` (`FILE_OVERWRITE_IF`)
+    // merges them (WinFsp's `Overwrite` contract,
+    // <https://winfsp.dev/apiref/struct_f_s_p___f_i_l_e___s_y_s_t_e_m___i_n_t_e_r_f_a_c_e/>);
+    // the file is new content either way, so it is archive too.
+    // A file the open created is read-only once it is open, if the open
+    // named that: the open itself may write it, as on the host.
+    let supersede = windows_open
+        .is_some_and(|open| open.create_disposition == NT_FILE_SUPERSEDE && !is_directory);
+    let created_read_only =
+        created && !is_directory && named_attributes & FILE_ATTRIBUTE_READONLY_W != 0;
+    if supersede || created_read_only {
+        if let Err(error) = agentharborfs_core::win_host_object::set_attributes(
+            &backstore_path,
+            named_attributes | FILE_ATTRIBUTE_ARCHIVE_W,
+        ) {
+            debug!(
+                component = COMPONENT,
+                path = %backstore_path.display(),
+                %error,
+                "fd_open(windows): could not give the file the attributes its open named"
+            );
+        }
+    }
 
     // 5. Open the requesting process with PROCESS_DUP_HANDLE so we can
     //    DuplicateHandle into its handle table.
@@ -6109,6 +6193,62 @@ pub(crate) fn windows_fd_open(
         file_index,
         created,
     )
+}
+
+/// `GENERIC_WRITE`.
+#[cfg(windows)]
+const NT_GENERIC_WRITE: u32 = 0x4000_0000;
+/// `FILE_ATTRIBUTE_ARCHIVE`.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_ARCHIVE_W: u32 = 0x20;
+/// `FILE_ATTRIBUTE_READONLY`.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_READONLY_W: u32 = 0x1;
+/// `FILE_SUPERSEDE`, the `NtCreateFile` disposition no Win32 one maps to.
+#[cfg(windows)]
+const NT_FILE_SUPERSEDE: u32 = 0;
+/// The access an open that writes only an object's metadata is given on its
+/// copy ([`windows_open_writes_data`]): reading and writing its attributes
+/// and EAs, its security and owner, deleting it, synchronous I/O
+/// (`winnt.h`: `FILE_READ_ATTRIBUTES` | `FILE_WRITE_ATTRIBUTES` |
+/// `FILE_WRITE_EA` | `READ_CONTROL` | `WRITE_DAC` | `WRITE_OWNER` | `DELETE` |
+/// `SYNCHRONIZE`) — what the daemon has always given a write open, but the
+/// data.
+#[cfg(windows)]
+const METADATA_WRITE_ACCESS: u32 =
+    0x0080 | 0x0100 | 0x0010 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0001_0000 | 0x0010_0000;
+
+/// Whether an `NtCreateFile` `DesiredAccess` asks to write an object's data
+/// (`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `GENERIC_WRITE`, `GENERIC_ALL`) —
+/// what NTFS refuses on a read-only file — rather than only its metadata.
+#[cfg(windows)]
+fn windows_open_writes_data(desired_access: u32) -> bool {
+    const DATA_WRITE: u32 = 0x0002 | 0x0004 | NT_GENERIC_WRITE | 0x1000_0000;
+    desired_access & DATA_WRITE != 0
+}
+
+/// The `FILE_ATTRIBUTE_*` bits of `attributes` a caller may set
+/// (`FILE_ATTRIBUTE_VALID_SET_FLAGS`), without `FILE_ATTRIBUTE_NORMAL`,
+/// which says "none": `0` when the open names none.
+#[cfg(windows)]
+fn settable_attributes(attributes: u32) -> u32 {
+    use agentharborfs_core::win_host_object::{ATTRIBUTE_NORMAL, SETTABLE_ATTRIBUTES};
+    attributes & SETTABLE_ATTRIBUTES & !ATTRIBUTE_NORMAL
+}
+
+/// The errno a failed `CreateFileW` of an object's copy is reported with:
+/// the file system's refusal as itself — `ERROR_ACCESS_DENIED` (a write
+/// open of a read-only file, a hidden file replaced without naming it) is
+/// `EACCES`, which the shim reports as `STATUS_ACCESS_DENIED`, as the host
+/// does — and anything unforeseen as `EIO`.
+#[cfg(windows)]
+fn create_file_error_errno(error: &std::io::Error) -> u32 {
+    match error.raw_os_error() {
+        Some(5) => 13,              // ERROR_ACCESS_DENIED → EACCES
+        Some(2) | Some(3) => 2,     // ERROR_{FILE,PATH}_NOT_FOUND → ENOENT
+        Some(80) | Some(183) => 17, // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS → EEXIST
+        _ => posix_errno::EIO,
+    }
 }
 
 /// Whether a Windows `FdOpen` made the object it opened

@@ -296,6 +296,7 @@ stackable_hooks::hook! {
                 }
                 // Mirror the flag into the HANDLE map's per-fd_id
                 // FdState so the close-site hook can read it.
+                let was_pending = super::handle_map::get().pending_delete(hFile).unwrap_or(false);
                 let updated = super::handle_map::get().set_pending_delete(hFile, delete);
                 if !updated {
                     log_hook_str(
@@ -316,9 +317,16 @@ stackable_hooks::hook! {
                     if delete { "FileDispositionInfo[mark-pending]" } else { "FileDispositionInfo[cancel]" },
                     Outcome::Ok,
                 );
-                stackable_hooks::call_next!(
+                let ok = stackable_hooks::call_next!(
                     hFile, FileInformationClass, lpFileInformation, dwBufferSize
-                )
+                );
+                // Refused by the file system (a read-only file, as on the
+                // host): nothing is pending, and the last close must not
+                // delete the object.
+                if ok == 0 {
+                    super::handle_map::get().set_pending_delete(hFile, was_pending);
+                }
+                ok
             }
 
             // ── FileEndOfFileInfo / FileAllocationInfo: log + pass

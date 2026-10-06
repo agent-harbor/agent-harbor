@@ -720,6 +720,31 @@ pub struct FdOpenRequest {
     pub path: Vec<u8>,
     pub flags: u32,
     pub mode: u32,
+    /// The Windows open this request carries out, when it is one
+    /// ([`WindowsOpen`]): what the caller asked `NtCreateFile` for, which
+    /// `flags` (POSIX) cannot say. `None` for a POSIX open. Appended at the
+    /// END so the earlier fields keep their wire offsets.
+    pub windows: Option<WindowsOpen>,
+}
+
+/// What a Windows caller asked `NtCreateFile` / `NtOpenFile` for, beyond
+/// the POSIX access mode and creation flags of [`FdOpenRequest::flags`]:
+/// the daemon opens the object's copy with them, so the file system decides
+/// what it decides on the host — a write open of a read-only file is
+/// refused while an open for its attributes only is not, a hidden or system
+/// file is replaced only by an open that names those attributes, and a new
+/// object gets the attributes the open names
+/// (`Local-Sandboxing-on-Windows.md` § 1.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct WindowsOpen {
+    /// `DesiredAccess` (`ACCESS_MASK`).
+    pub desired_access: u32,
+    /// `FileAttributes`: the `FILE_ATTRIBUTE_*` bits the open names (0 for
+    /// none, and for `NtOpenFile`).
+    pub file_attributes: u32,
+    /// `CreateDisposition` (`FILE_SUPERSEDE` = 0 … `FILE_OVERWRITE_IF` = 5;
+    /// `FILE_OPEN` for `NtOpenFile`).
+    pub create_disposition: u32,
 }
 
 /// FdOpen response payload with file descriptor
@@ -1154,6 +1179,14 @@ pub struct LstatRequest {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct LstatResponse {
     pub stat: StatData,
+    /// The object's Windows `FILE_ATTRIBUTE_*` bits, as its path queries
+    /// report them (`GetFileAttributesW`; `FsCore::interposed_file_attributes`):
+    /// the host object's for one the session has not changed, its copy's in
+    /// the branch otherwise (`Local-Sandboxing-on-Windows.md` § 1.2). `0`
+    /// where the platform has none (everywhere but Windows) or the daemon
+    /// does not know them; the caller then reports what `stat`'s file type
+    /// implies. Appended at the END so `stat` keeps its wire offset.
+    pub file_attributes: u32,
 }
 
 /// Fstat request payload
@@ -1873,6 +1906,12 @@ pub struct DirEntry {
     /// asked for identities ([`DirReadRequest::with_identities`]); `0`
     /// otherwise, and for an entry with no identity.  Appended at the END.
     pub file_index: u64,
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the object the entry names, as
+    /// a path query of it reports them ([`LstatResponse::file_attributes`]);
+    /// `0` where the platform has none or the daemon does not know them —
+    /// the caller then lists what `kind` and `link_kind` imply.  Appended at
+    /// the END.
+    pub attributes: u32,
 }
 
 /// Empty struct for queries without parameters
@@ -2374,6 +2413,21 @@ impl Request {
                 path: path.into_bytes(),
                 flags,
                 mode,
+                windows: None,
+            },
+        ))
+    }
+
+    /// [`Self::fd_open`] for a Windows open, carrying what the caller asked
+    /// `NtCreateFile` for ([`FdOpenRequest::windows`]).
+    pub fn fd_open_windows(path: String, flags: u32, mode: u32, windows: WindowsOpen) -> Self {
+        Self::FdOpen((
+            b"1".to_vec(),
+            FdOpenRequest {
+                path: path.into_bytes(),
+                flags,
+                mode,
+                windows: Some(windows),
             },
         ))
     }
@@ -3213,7 +3267,16 @@ impl Response {
     }
 
     pub fn lstat(stat: StatData) -> Self {
-        Self::Lstat(LstatResponse { stat })
+        Self::lstat_with_attributes(stat, 0)
+    }
+
+    /// [`Self::lstat`] with the object's Windows attributes
+    /// ([`LstatResponse::file_attributes`]).
+    pub fn lstat_with_attributes(stat: StatData, file_attributes: u32) -> Self {
+        Self::Lstat(LstatResponse {
+            stat,
+            file_attributes,
+        })
     }
 
     pub fn fstat(stat: StatData) -> Self {
@@ -3615,6 +3678,7 @@ impl DirEntry {
             len,
             link_kind: 0,
             file_index: 0,
+            attributes: 0,
         }
     }
 

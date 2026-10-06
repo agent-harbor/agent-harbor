@@ -283,6 +283,20 @@ impl LowerFs for HostLowerFs {
         }
     }
 
+    #[cfg(windows)]
+    fn file_attributes(&self, abs_path: &Path) -> FsResult<Option<u32>> {
+        crate::win_host_object::attributes(&self.to_host_path(abs_path))
+            .map(Some)
+            .map_err(host_error)
+    }
+
+    #[cfg(windows)]
+    fn file_attributes_in(&self, abs_dir: &Path) -> FsResult<Vec<(String, u32)>> {
+        crate::win_host_object::list_dir(&self.to_host_path(abs_dir))
+            .map(|entries| entries.into_iter().map(|e| (e.name, e.attributes)).collect())
+            .map_err(host_error)
+    }
+
     /// One attribute query on Windows decides every name that is no
     /// reparse point — the common case — and only a reparse point pays for
     /// reading its reparse data.

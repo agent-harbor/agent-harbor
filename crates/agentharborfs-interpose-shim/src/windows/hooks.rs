@@ -654,6 +654,36 @@ pub(super) enum FdOpenOutcome {
     Declined,
 }
 
+/// A `CreateFileW` call as the `NtCreateFile` call it becomes
+/// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew>):
+/// its access, the `FILE_ATTRIBUTE_*` bits of `dwFlagsAndAttributes` (the
+/// low 16; the rest are flags) and its disposition — `CREATE_NEW` is
+/// `FILE_CREATE`, `CREATE_ALWAYS` `FILE_OVERWRITE_IF`, `OPEN_ALWAYS`
+/// `FILE_OPEN_IF`, `TRUNCATE_EXISTING` `FILE_OVERWRITE`, anything else
+/// `FILE_OPEN`.
+fn win32_windows_open(
+    desired_access: u32,
+    creation_disposition: u32,
+    flags_and_attributes: u32,
+) -> agentharborfs_proto::messages::WindowsOpen {
+    const FILE_OPEN: u32 = 1;
+    const FILE_CREATE: u32 = 2;
+    const FILE_OPEN_IF: u32 = 3;
+    const FILE_OVERWRITE: u32 = 4;
+    const FILE_OVERWRITE_IF: u32 = 5;
+    agentharborfs_proto::messages::WindowsOpen {
+        desired_access,
+        file_attributes: flags_and_attributes & 0xFFFF,
+        create_disposition: match creation_disposition {
+            CREATE_NEW => FILE_CREATE,
+            CREATE_ALWAYS => FILE_OVERWRITE_IF,
+            OPEN_ALWAYS => FILE_OPEN_IF,
+            TRUNCATE_EXISTING => FILE_OVERWRITE,
+            _ => FILE_OPEN,
+        },
+    }
+}
+
 unsafe fn fd_open_via_daemon(
     api: &'static str,
     raw_path: &str,
@@ -669,7 +699,16 @@ unsafe fn fd_open_via_daemon(
     if (flags_and_attributes & FILE_FLAG_OPEN_REPARSE_POINT) != 0 {
         posix_flags |= O_NOFOLLOW;
     }
-    let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
+    // What the caller asked for beyond the POSIX flags, in `NtCreateFile`'s
+    // terms: the daemon opens the object's copy with it, so the file system
+    // decides what it decides on the host (`Local-Sandboxing-on-Windows.md`
+    // § 1.2).
+    let request = Request::fd_open_windows(
+        abs_path.to_string(),
+        posix_flags,
+        0o644,
+        win32_windows_open(desired_access, creation_disposition, flags_and_attributes),
+    );
     match send_daemon_request(request) {
         Some(Ok(Response::FdOpenWindows(resp))) => {
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
@@ -1354,7 +1393,8 @@ stackable_hooks::hook! {
                 }
 
                 let mut stat = stat_resp.stat;
-                let file_attributes = super::links::file_attributes_for(&stat, &abs_path);
+                let file_attributes =
+                    super::links::file_attributes_for(&stat, &abs_path, stat_resp.file_attributes);
                 if super::links::stat_is_link(&stat) {
                     stat.st_size = 0; // a link has no data of its own
                 }
@@ -1430,7 +1470,11 @@ stackable_hooks::hook! {
         match send_daemon_request(request) {
             Some(Ok(Response::Lstat(stat_resp))) => {
                 log_hook_str("GetFileAttributesW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Ok);
-                super::links::file_attributes_for(&stat_resp.stat, &abs_path)
+                super::links::file_attributes_for(
+                    &stat_resp.stat,
+                    &abs_path,
+                    stat_resp.file_attributes,
+                )
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
                 let code = daemon_error_to_win32(resp);
@@ -1472,35 +1516,82 @@ stackable_hooks::hook! {
             }
         };
 
-        // Translate Win32 attributes into a POSIX-ish mode. We can't faithfully
-        // round-trip every bit, but we can convey read-only via 0o444 vs 0o644.
-        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-        let mode = if dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
-            0o444
-        } else {
-            0o644
-        };
-
+        // The object's attributes are the ones its copy in the branch has
+        // (`Local-Sandboxing-on-Windows.md` § 1.2): set them there, as the
+        // real `SetFileAttributesW` sets them — the object opened for
+        // `FILE_WRITE_ATTRIBUTES` only (which a read-only file grants), a
+        // link itself rather than its target, and `FILE_BASIC_INFO` with the
+        // settable bits, `FILE_ATTRIBUTE_NORMAL` or-ed in so that "none" is
+        // never 0 ("unchanged").
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_OPEN: u32 = 1;
+        const SETTABLE: u32 = 0x31a7;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
         let raw_path = path.clone();
         let log_path = abs_path.clone();
-        let request = Request::chmod(abs_path, mode);
-        match send_daemon_request(request) {
-            Some(Ok(Response::Chmod(_))) => {
-                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "Chmod", Outcome::Ok);
-                1
+        let request = Request::fd_open_windows(
+            abs_path,
+            O_WRONLY | O_NOFOLLOW,
+            0o644,
+            agentharborfs_proto::messages::WindowsOpen {
+                desired_access: FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                file_attributes: 0,
+                create_disposition: FILE_OPEN,
+            },
+        );
+        let handle = match send_daemon_request(request) {
+            Some(Ok(Response::FdOpenWindows(resp))) => {
+                // A directory's open also opened a daemon-side listing
+                // stream, which this open will never read.
+                if resp.fd_id != 0 {
+                    let _ = send_daemon_request(Request::dir_close(resp.fd_id));
+                }
+                resp.handle as usize as HANDLE
             }
             Some(Ok(ref resp @ Response::Error(_))) => {
                 let code = daemon_error_to_win32(resp);
-                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "Chmod", Outcome::Error(code));
+                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "FdOpen", Outcome::Error(code));
                 set_last_error(code);
-                0
+                return 0;
             }
             Some(Ok(_)) | Some(Err(_)) | None => {
-                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "Chmod", Outcome::Error(ERROR_GEN_FAILURE));
+                log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "FdOpen", Outcome::Error(ERROR_GEN_FAILURE));
                 set_last_error(ERROR_GEN_FAILURE);
-                0
+                return 0;
             }
+        };
+        let basic = windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: (dwFileAttributes & SETTABLE) | FILE_ATTRIBUTE_NORMAL,
+        };
+        // The handle is the daemon's, on the copy, and never registered:
+        // set and close it on the unhooked functions.
+        let _guard = stackable_hooks::HookGuard::new();
+        // SAFETY: `handle` is live; `basic` is readable for its size.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                handle,
+                windows_sys::Win32::Storage::FileSystem::FileBasicInfo,
+                (&basic as *const windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO>()
+                    as u32,
+            )
+        };
+        // SAFETY: reads this thread's last-error value.
+        let code = if ok == 0 { unsafe { windows_sys::Win32::Foundation::GetLastError() } } else { 0 };
+        // SAFETY: closes the handle the daemon duplicated into this process.
+        unsafe { win32_CloseHandle(handle) };
+        if ok == 0 {
+            log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "SetBasicInfo", Outcome::Error(code));
+            set_last_error(code);
+            return 0;
         }
+        log_hook_str("SetFileAttributesW", Some(&raw_path), Some(&log_path), "SetBasicInfo", Outcome::Ok);
+        1
     }
 }
 
@@ -1528,6 +1619,24 @@ stackable_hooks::hook! {
 
         let raw_path = path.clone();
         let log_path = abs_path.clone();
+        // A read-only file is not deleted: NTFS refuses it
+        // (`STATUS_CANNOT_DELETE`, which `DeleteFileW` reports as
+        // `ERROR_ACCESS_DENIED`,
+        // <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-deletefilew>),
+        // and the object's attributes are what a path query of it reports
+        // (`Local-Sandboxing-on-Windows.md` § 1.2).
+        if let Some(Ok(Response::Lstat(stat_resp))) =
+            send_daemon_request(Request::lstat(abs_path.clone()))
+        {
+            const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+            if !super::links::stat_is_link(&stat_resp.stat)
+                && stat_resp.file_attributes & FILE_ATTRIBUTE_READONLY != 0
+            {
+                log_hook_str("DeleteFileW", Some(&raw_path), Some(&log_path), "Unlink", Outcome::Error(ERROR_ACCESS_DENIED));
+                set_last_error(ERROR_ACCESS_DENIED);
+                return 0;
+            }
+        }
         let request = Request::unlink(abs_path);
         match send_daemon_request(request) {
             Some(Ok(Response::Unlink(_))) => {
@@ -2385,6 +2494,9 @@ struct FindEntry {
     len: u64,
     /// `DirEntry::link_kind`: a link's `LINK_KIND_*` wire code, else `0`.
     link_kind: u8,
+    /// `DirEntry::attributes`: the object's own `FILE_ATTRIBUTE_*` bits,
+    /// `0` when the daemon does not know them.
+    attributes: u32,
 }
 
 struct DirIterState {
@@ -2430,7 +2542,8 @@ fn write_find_data(data: *mut WIN32_FIND_DATAW, entry: &FindEntry) {
         // A link is listed with `FILE_ATTRIBUTE_REPARSE_POINT` and its tag
         // in `dwReserved0`, as NTFS lists it (Windows-Sandbox-Transparency
         // M3; see `links::listing_attributes`).
-        let (attrs, reparse_tag) = super::links::listing_attributes(is_dir, entry.link_kind);
+        let (attrs, reparse_tag) =
+            super::links::listing_attributes(is_dir, entry.link_kind, entry.attributes);
         (*data).dwFileAttributes = attrs;
         (*data).ftCreationTime = std::mem::zeroed();
         (*data).ftLastAccessTime = std::mem::zeroed();
@@ -2570,6 +2683,7 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<FindEntry>, u32> {
                     // `FindFirstFileW` size.
                     len: e.len,
                     link_kind: e.link_kind,
+                    attributes: e.attributes,
                 })
                 .collect();
             Ok(entries)
@@ -2697,12 +2811,14 @@ unsafe fn find_first_via_daemon(
                 kind: 1,
                 len: 0,
                 link_kind: 0,
+                attributes: 0,
             },
             FindEntry {
                 name: "..".to_string(),
                 kind: 1,
                 len: 0,
                 link_kind: 0,
+                attributes: 0,
             },
         ];
         with_dot_entries.extend(entries);
@@ -3498,6 +3614,7 @@ mod tests {
             kind: 0,
             len: SIZE,
             link_kind: 0,
+            attributes: 0,
         };
         let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
@@ -3527,6 +3644,7 @@ mod tests {
             kind: 1,
             len: 4096,
             link_kind: 0,
+            attributes: 0,
         };
         let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
@@ -3550,6 +3668,7 @@ mod tests {
             kind: 2,
             len: 40,
             link_kind: LINK_KIND_JUNCTION,
+            attributes: 0,
         };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &junction);
         assert_eq!(data.dwFileAttributes, 0x410);
@@ -3561,6 +3680,7 @@ mod tests {
             kind: 2,
             len: 9,
             link_kind: LINK_KIND_SYMLINK,
+            attributes: 0,
         };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &symfile);
         assert_eq!(data.dwFileAttributes, 0x420);
@@ -3575,18 +3695,21 @@ mod tests {
                 kind: 1,
                 len: 0,
                 link_kind: 0,
+                attributes: 0,
             },
             FindEntry {
                 name: "pure".to_string(),
                 kind: 1,
                 len: 0,
                 link_kind: 0,
+                attributes: 0,
             },
             FindEntry {
                 name: "stdlib.nimble".to_string(),
                 kind: 0,
                 len: 1234,
                 link_kind: 0,
+                attributes: 0,
             },
         ];
         assert_eq!(
@@ -3596,6 +3719,7 @@ mod tests {
                 kind: 0,
                 len: 1234,
                 link_kind: 0,
+                attributes: 0,
             }]
         );
     }

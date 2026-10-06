@@ -333,6 +333,41 @@ pub fn attributes(path: &Path) -> std::io::Result<u32> {
     Ok(attributes)
 }
 
+/// The `FILE_ATTRIBUTE_*` bits a program may set
+/// (`FILE_ATTRIBUTE_VALID_SET_FLAGS`, `ntifs.h`): read-only, hidden, system,
+/// archive, normal, temporary, offline and not-content-indexed. The others
+/// (directory, reparse point, sparse, compressed, encrypted, …) describe how
+/// an object is stored, and only the file system sets them.
+pub const SETTABLE_ATTRIBUTES: u32 = 0x0000_31a7;
+
+/// `FILE_ATTRIBUTE_NORMAL`: no attribute set; valid only alone.
+pub const ATTRIBUTE_NORMAL: u32 = 0x80;
+
+/// Give the host object at `path` exactly the settable attributes of
+/// `attributes` ([`SETTABLE_ATTRIBUTES`]; none is `FILE_ATTRIBUTE_NORMAL`) —
+/// `SetFileAttributesW`, which needs only `FILE_WRITE_ATTRIBUTES` and so
+/// works on a read-only file too. A final link is changed itself.
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-setfileattributesw>
+pub fn set_attributes(path: &Path, attributes: u32) -> std::io::Result<()> {
+    let settable = attributes & SETTABLE_ATTRIBUTES & !ATTRIBUTE_NORMAL;
+    let name = wide(path);
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+            name.as_ptr(),
+            if settable == 0 {
+                ATTRIBUTE_NORMAL
+            } else {
+                settable
+            },
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `MAXIMUM_REPARSE_DATA_BUFFER_SIZE` (16 KiB).
 const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
 /// `FSCTL_GET_REPARSE_POINT` — `CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42,

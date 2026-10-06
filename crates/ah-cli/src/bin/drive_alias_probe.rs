@@ -107,6 +107,18 @@
 //!   pseudo-disposition `WRITE` writes `BRANCH` into `path` instead (as
 //!   `write` does). One process runs a whole matrix: a sandboxed process
 //!   costs far more to start than its opens.
+//! * `attrs <step> <prefix>=<path>…` — for each path, every way a program
+//!   reads its `FILE_ATTRIBUTE_*` bits, keyed `<prefix>_<step>_…`:
+//!   `GetFileAttributesW`, `GetFileAttributesExW`, `FindFirstFileW`, a
+//!   `FileIdBothDirectoryInfo` listing of the parent,
+//!   `GetFileInformationByHandle` and `FileBasicInfo` on a handle.
+//! * `setattrs <prefix>=<API|BASIC>=<attributes-hex>=<path>…` — set them with
+//!   `SetFileAttributesW` or `SetFileInformationByHandle(FileBasicInfo)`,
+//!   keyed `<prefix>_SET`.
+//! * `semantics <prefix>=<path>…` — what the attributes decide, keyed
+//!   `<prefix>_SEM_…`: a write open, a read open, a delete-on-close and
+//!   `DeleteFileW` (refused for a read-only file on NTFS), a file added to a
+//!   directory.
 //! * `link <key> <path>` — how the link `path` is reported — its
 //!   `FindFirstFileW` entry, `FileAttributeTagInfo` and
 //!   `FSCTL_GET_REPARSE_POINT` on the link itself — and what a
@@ -2626,6 +2638,223 @@ mod win {
         print_result(&format!("{key}_SAME"), same);
     }
 
+    // ── File attributes (`attrs`, `setattrs`, `semantics`) ──────────────
+
+    /// `FILE_INFO_BY_HANDLE_CLASS::FileBasicInfo`: a `FILE_BASIC_INFO` —
+    /// four `LARGE_INTEGER` times, then `DWORD FileAttributes` at 32.
+    const FILE_BASIC_INFO_CLASS: u32 = 0;
+    const FILE_WRITE_ATTRIBUTES_: u32 = 0x100;
+
+    /// `GetFileAttributesExW(GetFileExInfoStandard)` — the
+    /// `NtQueryFullAttributesFile` route, where `GetFileAttributesW` is
+    /// `NtQueryAttributesFile`'s.
+    fn attributes_ex(path: &str) -> Result<u32, u32> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+        };
+        let wide = to_wide(path);
+        // SAFETY: plain-data out structure.
+        let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated; `data` is writable.
+        let ok = unsafe {
+            GetFileAttributesExW(
+                wide.as_ptr(),
+                GetFileExInfoStandard,
+                (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        Ok(data.dwFileAttributes)
+    }
+
+    /// `FindFirstFileW(path)`: the attributes of the entry the parent's
+    /// listing returns for `path`'s last component.
+    fn attributes_found(path: &str) -> Result<u32, u32> {
+        let wide = to_wide(path);
+        // SAFETY: plain-data out structure.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated; `data` is writable.
+        let find = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+        if find == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: closes the search handle opened above.
+        unsafe { FindClose(find) };
+        Ok(data.dwFileAttributes)
+    }
+
+    /// `GetFileInformationByHandle` and `GetFileInformationByHandleEx
+    /// (FileBasicInfo)` on one handle opened for `FILE_READ_ATTRIBUTES` only.
+    fn attributes_by_handle(path: &str) -> (Result<u32, u32>, Result<u32, u32>) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let h = match open_with(
+            path,
+            FILE_READ_ATTRIBUTES_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        ) {
+            Ok(h) => h,
+            Err(code) => return (Err(code), Err(code)),
+        };
+        // SAFETY: plain-data out structure.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `h` is live and `info` writable.
+        let by_handle = if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            Err(last_error())
+        } else {
+            Ok(info.dwFileAttributes)
+        };
+        let mut basic = [0u64; 5];
+        // SAFETY: `basic` is writable for 40 bytes.
+        let basic_attrs = if unsafe {
+            GetFileInformationByHandleEx(h, FILE_BASIC_INFO_CLASS, basic.as_mut_ptr().cast(), 40)
+        } == 0
+        {
+            Err(last_error())
+        } else {
+            Ok(basic[4] as u32)
+        };
+        // SAFETY: closes the handle opened above.
+        unsafe { CloseHandle(h) };
+        (by_handle, basic_attrs)
+    }
+
+    /// The attributes the parent directory's `FileIdBothDirectoryInfo`
+    /// listing (`NtQueryDirectoryFile`) reports for `path`'s last component.
+    fn attributes_listed(path: &str) -> Result<u32, u32> {
+        // FILE_ID_BOTH_DIR_INFO: FileAttributes @56, FileName @104.
+        let bytes = listed_file_id(
+            path,
+            (
+                FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS,
+                FILE_ID_BOTH_DIRECTORY_INFO_CLASS,
+            ),
+            56,
+            104,
+        )?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// `attrs <key> <path>`: every way a program reads the attributes of
+    /// `path` — `<key>_PATH` (`GetFileAttributesW`), `<key>_PATHEX`
+    /// (`GetFileAttributesExW`), `<key>_FIND` (`FindFirstFileW`),
+    /// `<key>_LIST` (a `FileIdBothDirectoryInfo` listing of the parent),
+    /// `<key>_HANDLE` (`GetFileInformationByHandle`) and `<key>_BASIC`
+    /// (`GetFileInformationByHandleEx(FileBasicInfo)`), each in hex. The
+    /// path-based answers come first, so a workspace object nothing opened
+    /// before is asked about before anything opens it.
+    fn attrs(key: &str, path: &str) {
+        let hex = |r: Result<u32, u32>| r.map(|a| format!("{a:#x}"));
+        print_result(&format!("{key}_PATH"), hex(attributes(path)));
+        print_result(&format!("{key}_PATHEX"), hex(attributes_ex(path)));
+        print_result(&format!("{key}_FIND"), hex(attributes_found(path)));
+        print_result(&format!("{key}_LIST"), hex(attributes_listed(path)));
+        let (by_handle, basic) = attributes_by_handle(path);
+        print_result(&format!("{key}_HANDLE"), hex(by_handle));
+        print_result(&format!("{key}_BASIC"), hex(basic));
+    }
+
+    /// `setattrs <key> <path> <API|BASIC> <attributes-hex>`: set the
+    /// attributes of `path` with `SetFileAttributesW` (`API`) or with
+    /// `SetFileInformationByHandle(FileBasicInfo)` on a handle opened for
+    /// `FILE_WRITE_ATTRIBUTES` (`BASIC`, the times left as they are).
+    fn setattrs(key: &str, path: &str, how: &str, attributes: u32) {
+        use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+        let result = match how {
+            "API" => {
+                let wide = to_wide(path);
+                // SAFETY: `wide` is NUL-terminated.
+                bool_result(unsafe { SetFileAttributesW(wide.as_ptr(), attributes) })
+            }
+            "BASIC" => with_handle(
+                path,
+                FILE_WRITE_ATTRIBUTES_ | FILE_READ_ATTRIBUTES_,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+                |h| {
+                    // Zero times leave the times as they are.
+                    let basic = [0u64, 0, 0, 0, u64::from(attributes)];
+                    // SAFETY: `basic` is readable for 40 bytes.
+                    bool_result(unsafe {
+                        SetFileInformationByHandle(
+                            h,
+                            FILE_BASIC_INFO_CLASS,
+                            basic.as_ptr().cast(),
+                            40,
+                        )
+                    })
+                },
+            ),
+            other => Ok(format!("unknown method {other}")),
+        };
+        print_result(key, result);
+    }
+
+    /// `semantics <key> <path>`: the operations an object's attributes
+    /// decide on NTFS — `<key>_OPENW` (`CreateFileW(GENERIC_WRITE,
+    /// OPEN_EXISTING)`, refused for a read-only file and allowed for a
+    /// read-only directory, whose read-only attribute NTFS does not honour),
+    /// `<key>_OPENR` (a read open); then for a file `<key>_DISPOSE`
+    /// (delete-on-close set on an open handle, `FileDispositionInfo`) and
+    /// `<key>_DELETE` (`DeleteFileW`), both refused for a read-only file, and
+    /// `<key>_GONE` (whether the name is gone after them); for a directory
+    /// `<key>_ADD` (a new file written in it).
+    fn semantics(key: &str, path: &str) {
+        let is_dir = attributes(path).is_ok_and(|a| a & 0x10 != 0);
+        let open_close = |access: u32| {
+            open_with(path, access, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS_).map(|h| {
+                // SAFETY: closes the handle just opened.
+                unsafe { CloseHandle(h) };
+                String::new()
+            })
+        };
+        print_result(&format!("{key}_OPENW"), open_close(GENERIC_WRITE));
+        print_result(&format!("{key}_OPENR"), open_close(GENERIC_READ));
+        if is_dir {
+            print_result(
+                &format!("{key}_ADD"),
+                write_file(&format!(r"{path}\added.txt"), b"ADDED").map(|()| String::new()),
+            );
+            return;
+        }
+        // Delete-on-close asked of an open handle (`FileDispositionInfo`),
+        // the route `DeleteFileW` does not take: refused for a read-only
+        // file, which is then still there.
+        print_result(
+            &format!("{key}_DISPOSE"),
+            with_handle(path, DELETE_ | SYNCHRONIZE_, OPEN_EXISTING, 0, |h| {
+                const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+                let delete: u32 = 1;
+                // SAFETY: `delete` is readable for the 4 bytes of a
+                // `FILE_DISPOSITION_INFO` (a `BOOLEAN` padded to 4).
+                bool_result(unsafe {
+                    SetFileInformationByHandle(
+                        h,
+                        FILE_DISPOSITION_INFO_CLASS,
+                        (&delete as *const u32).cast(),
+                        4,
+                    )
+                })
+            }),
+        );
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated.
+        print_result(
+            &format!("{key}_DELETE"),
+            bool_result(unsafe { DeleteFileW(wide.as_ptr()) }),
+        );
+        let gone = match attributes(path) {
+            Err(2) => "yes".to_string(),
+            Err(code) => format!("err:{code}"),
+            Ok(_) => "no".to_string(),
+        };
+        println!("{key}_GONE={gone}");
+    }
+
     /// `FILE_INFO_BY_HANDLE_CLASS::FileAttributeTagInfo`.
     const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
     const FILE_FLAG_OPEN_REPARSE_POINT_: u32 = 0x0020_0000;
@@ -2903,6 +3132,35 @@ mod win {
                 let attributes =
                     u32::from_str_radix(arg(5).trim_start_matches("0x"), 16).unwrap_or(0);
                 replace(&arg(2), &arg(3), &arg(4), attributes, arg(6).as_bytes());
+                std::process::ExitCode::SUCCESS
+            }
+            "attrs" => {
+                let step = arg(2);
+                for item in args.get(3..).unwrap_or_default() {
+                    if let Some((prefix, path)) = item.split_once('=') {
+                        attrs(&format!("{prefix}_{step}"), path);
+                    }
+                }
+                std::process::ExitCode::SUCCESS
+            }
+            "setattrs" => {
+                for item in args.get(2..).unwrap_or_default() {
+                    let parts: Vec<&str> = item.splitn(4, '=').collect();
+                    if let [prefix, how, attributes, path] = parts[..] {
+                        let attributes =
+                            u32::from_str_radix(attributes.trim_start_matches("0x"), 16)
+                                .unwrap_or(0);
+                        setattrs(&format!("{prefix}_SET"), path, how, attributes);
+                    }
+                }
+                std::process::ExitCode::SUCCESS
+            }
+            "semantics" => {
+                for item in args.get(2..).unwrap_or_default() {
+                    if let Some((prefix, path)) = item.split_once('=') {
+                        semantics(&format!("{prefix}_SEM"), path);
+                    }
+                }
                 std::process::ExitCode::SUCCESS
             }
             "write" => {

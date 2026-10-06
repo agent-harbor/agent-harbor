@@ -937,6 +937,25 @@ pub trait LowerFs: Send + Sync {
         let _ = abs_dir;
         Ok(Vec::new())
     }
+
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the object at `abs_path`, a
+    /// final link not followed (`GetFileAttributesW`): `Ok(None)` when it
+    /// exists but the platform has no such attributes (everywhere but
+    /// Windows), `FsError::NotFound` when it does not exist.
+    fn file_attributes(&self, abs_path: &std::path::Path) -> crate::error::FsResult<Option<u32>> {
+        self.stat(abs_path).map(|_| None)
+    }
+
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the entries of the directory
+    /// at `abs_dir`, by name, from one listing; empty where the platform has
+    /// none.
+    fn file_attributes_in(
+        &self,
+        abs_dir: &std::path::Path,
+    ) -> crate::error::FsResult<Vec<(String, u32)>> {
+        let _ = abs_dir;
+        Ok(Vec::new())
+    }
 }
 
 /// Backstore trait for managing upper layer storage

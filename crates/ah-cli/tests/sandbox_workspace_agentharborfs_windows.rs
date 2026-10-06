@@ -11898,23 +11898,6 @@ fn replace_fixture_dir(dir: &std::path::Path) {
     }
 }
 
-/// The part of a workspace replacement's probe answer
-/// [`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`] compares
-/// with the host's, or `None` when none is. A workspace object is a
-/// forwarded handle on the backstore copy, opened by the interpose shim — the
-/// WinFsp adapter never sees it — and a workspace file has no hidden
-/// attribute to protect it (every one reports `FILE_ATTRIBUTE_NORMAL`), so
-/// the hidden file replaced without naming it hidden is not compared
-/// (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
-/// Every other answer is compared whole, the open's detail included
-/// (`ERROR_ALREADY_EXISTS`, `FILE_SUPERSEDED`).
-fn workspace_replace_compared<'a>(case: &ReplaceCase, answer: &'a str) -> Option<&'a str> {
-    if case.initial & ATTR_HIDDEN != 0 && case.requested & ATTR_HIDDEN == 0 {
-        return None;
-    }
-    Some(answer)
-}
-
 /// `cmd.exe /c "echo CMD> <file>"` on the host: the redirection replaces the
 /// existing file with `CREATE_ALWAYS`.
 fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Option<i32> {
@@ -11948,17 +11931,21 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 ///    replaced without naming it hidden), the content left and that the file
 ///    is still the one it was; `cmd`'s redirection succeeds and leaves what
 ///    it leaves on the host. A workspace object is the shim's, not the
-///    adapter's, and one of its answers is not compared
-///    ([`workspace_replace_compared`]);
+///    adapter's, and every one of its answers is compared too (since
+///    2026-10-06 the hidden file replaced without naming it hidden as
+///    well);
 ///  * the carve-out's host files end as the host's own replaced files do,
 ///    attributes included (replace or merge);
 ///  * read-only directory: every replacement is denied (`ERROR_ACCESS_DENIED`,
 ///    `STATUS_ACCESS_DENIED` for `NtCreateFile`), and the host files are
 ///    untouched, as are the workspace's.
 ///
-/// The attributes the sandbox reports for a replaced file are printed, not
-/// compared: a passthrough object reports its class's attributes rather than
-/// the host's, and a workspace object `FILE_ATTRIBUTE_NORMAL`
+/// The attributes the sandbox then reports for each file are the host's
+/// (replaced or merged as there; a read-only file's untouched). Until
+/// 2026-10-06 they were printed, not compared: a passthrough object reported
+/// `FILE_ATTRIBUTE_ARCHIVE` and a workspace object `FILE_ATTRIBUTE_NORMAL`
+/// whatever the file's were, and a hidden workspace file was replaced by an
+/// open that did not name it hidden, which the host refuses
 /// (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
 ///
 /// Measured before the fix (9f1dbaff9, both transports): in the
@@ -12089,22 +12076,8 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
                         .map(String::as_str)
                         .unwrap_or("<missing>");
                     lines.push(format!("  {name}: host={want} sandbox={}", got(&name)));
-                    if suffix == "_ATTRS" {
-                        continue;
-                    }
                     if *as_on_host {
-                        let (sandbox_part, host_part) = if *key == "WS" {
-                            match (
-                                workspace_replace_compared(case, got(&name)),
-                                workspace_replace_compared(case, want),
-                            ) {
-                                (Some(s), Some(h)) => (s, h),
-                                _ => continue,
-                            }
-                        } else {
-                            (got(&name), want)
-                        };
-                        if sandbox_part != host_part {
+                        if got(&name) != want {
                             violations.push(format!(
                                 "({label}) {name}: the sandbox reports `{}`, the host `{want}`",
                                 got(&name)
@@ -12112,10 +12085,12 @@ fn e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host() {
                         }
                         continue;
                     }
-                    // Read-only: denied, and nothing changed.
+                    // Read-only: denied, and nothing changed — the file has
+                    // the attributes it started with.
                     let ok = match suffix {
                         "" => matches!(got(&name), "ERR:5" | "ERR:0xc0000022"),
                         "_DATA" => got(&name) == format!("OK:{REPLACE_OLD}"),
+                        "_ATTRS" => got(&name) == format!("OK:{:#x}", case.initial | ATTR_ARCHIVE),
                         _ => true,
                     };
                     if !ok {
@@ -12365,6 +12340,400 @@ fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
                     }
                 }
             }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// One object [`e2e_windows_sandbox_files_report_and_keep_their_attributes`]
+/// looks at: its probe label and name, whether it is a directory, the
+/// attributes the fixture gives it (beyond `FILE_ATTRIBUTE_ARCHIVE`, which a
+/// written file has), the attributes the sandbox then sets on it and how
+/// (`drive_alias_probe setattrs`), and whether the operations its
+/// attributes decide are tried on it (`drive_alias_probe semantics`).
+struct AttrCase {
+    label: &'static str,
+    name: &'static str,
+    dir: bool,
+    initial: u32,
+    set: Option<(&'static str, u32)>,
+    semantics: bool,
+}
+
+const ATTR_READONLY: u32 = 0x1;
+const ATTR_SYSTEM: u32 = 0x4;
+const ATTR_DIRECTORY: u32 = 0x10;
+
+/// The attribute bits a program reads and sets, and the operations they
+/// decide: read-only (a write open and a delete are refused), hidden and
+/// system, not-content-indexed, a hidden directory, a read-only directory
+/// (which NTFS does not hold read-only); set through
+/// `SetFileAttributesW` and through `FILE_BASIC_INFO`, and cleared.
+const ATTR_CASES: [AttrCase; 10] = [
+    AttrCase {
+        label: "PLAIN",
+        name: "plain.txt",
+        dir: false,
+        initial: 0,
+        set: None,
+        semantics: false,
+    },
+    AttrCase {
+        label: "RDONLY",
+        name: "readonly.txt",
+        dir: false,
+        initial: ATTR_READONLY,
+        set: None,
+        semantics: true,
+    },
+    AttrCase {
+        label: "HIDDEN",
+        name: "hidden.txt",
+        dir: false,
+        initial: ATTR_HIDDEN,
+        set: None,
+        semantics: false,
+    },
+    AttrCase {
+        label: "SYSTEM",
+        name: "system.txt",
+        dir: false,
+        initial: ATTR_SYSTEM,
+        set: None,
+        semantics: false,
+    },
+    AttrCase {
+        label: "NCI",
+        name: "nci.txt",
+        dir: false,
+        initial: ATTR_NOT_CONTENT_INDEXED,
+        set: None,
+        semantics: false,
+    },
+    AttrCase {
+        label: "HDIR",
+        name: "hdir",
+        dir: true,
+        initial: ATTR_HIDDEN,
+        set: None,
+        semantics: false,
+    },
+    AttrCase {
+        label: "RODIR",
+        name: "rodir",
+        dir: true,
+        initial: ATTR_READONLY,
+        set: None,
+        semantics: true,
+    },
+    AttrCase {
+        label: "SETAPI",
+        name: "set-api.txt",
+        dir: false,
+        initial: 0,
+        set: Some(("API", ATTR_HIDDEN | ATTR_READONLY | ATTR_ARCHIVE)),
+        semantics: true,
+    },
+    AttrCase {
+        label: "SETBASIC",
+        name: "set-basic.txt",
+        dir: false,
+        initial: 0,
+        set: Some(("BASIC", ATTR_NOT_CONTENT_INDEXED | ATTR_SYSTEM)),
+        semantics: false,
+    },
+    AttrCase {
+        label: "CLEAR",
+        name: "clear.txt",
+        dir: false,
+        initial: ATTR_READONLY | ATTR_HIDDEN,
+        set: Some(("API", ATTR_NORMAL)),
+        semantics: true,
+    },
+];
+
+/// Populate `dir` with every [`ATTR_CASES`] object, each file holding
+/// [`REPLACE_OLD`], with its initial attributes.
+fn attr_fixture_dir(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).expect("attribute fixture dir");
+    for case in &ATTR_CASES {
+        let path = dir.join(case.name);
+        let attributes = if case.dir {
+            std::fs::create_dir(&path).expect("seed directory");
+            case.initial
+        } else {
+            std::fs::write(&path, REPLACE_OLD).expect("seed");
+            case.initial | ATTR_ARCHIVE
+        };
+        if case.initial != 0 {
+            set_host_attributes(&path, attributes);
+        }
+    }
+}
+
+/// `SetFileAttributesW` on the host, which must succeed.
+fn set_host_attributes(path: &std::path::Path, attributes: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::SetFileAttributesW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attributes) };
+    assert_ne!(ok, 0, "SetFileAttributesW {}", path.display());
+}
+
+/// Clear the attributes that keep a fixture from being removed (read-only),
+/// so the temporary directory it lives in can be deleted.
+fn clear_attr_fixture(dir: &std::path::Path) {
+    for case in &ATTR_CASES {
+        let path = dir.join(case.name);
+        if host_attributes(&path).is_some() {
+            set_host_attributes(&path, if case.dir { 0 } else { ATTR_NORMAL });
+        }
+    }
+}
+
+/// The `drive_alias_probe` invocations that make up one pass of
+/// [`e2e_windows_sandbox_files_report_and_keep_their_attributes`] over the
+/// objects of `dir`, keyed `<key>_<label>_…`, each the argument list of one
+/// process: every attribute read before anything opens the objects
+/// (`_R1`), the sets (`_SET`), every read again (`_R2`), then the
+/// operations the attributes decide (`_SEM`).
+fn attr_probe_commands(key: &str, dir: &std::path::Path) -> Vec<Vec<String>> {
+    let item = |case: &AttrCase| {
+        format!(
+            "{key}_{}={}",
+            case.label,
+            dir.join(case.name).to_string_lossy()
+        )
+    };
+    let reads = |step: &str| {
+        std::iter::once("attrs".to_string())
+            .chain(std::iter::once(step.to_string()))
+            .chain(ATTR_CASES.iter().map(item))
+            .collect::<Vec<_>>()
+    };
+    let sets = std::iter::once("setattrs".to_string())
+        .chain(ATTR_CASES.iter().filter_map(|case| {
+            case.set.map(|(how, attributes)| {
+                format!(
+                    "{key}_{}={how}={attributes:x}={}",
+                    case.label,
+                    dir.join(case.name).to_string_lossy()
+                )
+            })
+        }))
+        .collect();
+    let semantics = std::iter::once("semantics".to_string())
+        .chain(ATTR_CASES.iter().filter(|case| case.semantics).map(item))
+        .collect();
+    vec![reads("R1"), sets, reads("R2"), semantics]
+}
+
+/// What a class that may not change anything (a read-only directory) must
+/// answer where the host answered `want` for the probe key `rest`
+/// (`<label>_<step>_<what>`): every change is denied, so a set, a write
+/// open and a delete fail `ERROR_ACCESS_DENIED`, the object is still there,
+/// and a read after the set is the read before it.
+fn unchanged_class_answer<'a>(
+    host: &'a std::collections::BTreeMap<String, String>,
+    rest: &str,
+    want: &'a str,
+) -> &'a str {
+    if rest.ends_with("_SET")
+        || rest.ends_with("_OPENW")
+        || rest.ends_with("_DELETE")
+        || rest.ends_with("_DISPOSE")
+        || rest.ends_with("_ADD")
+    {
+        return "ERR:5";
+    }
+    if rest.ends_with("_GONE") {
+        return "no";
+    }
+    if rest.contains("_R2_") {
+        if let Some(first) = host.get(&format!("HOST_{}", rest.replace("_R2_", "_R1_"))) {
+            return first;
+        }
+    }
+    want
+}
+
+/// **Sandboxed files report and keep their own attributes, as on the host**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.2, § 5.8).
+///
+/// A program reads an object's `FILE_ATTRIBUTE_*` bits through its path
+/// (`GetFileAttributesW` → `NtQueryAttributesFile`, `GetFileAttributesExW` →
+/// `NtQueryFullAttributesFile`), through a listing of its directory
+/// (`FindFirstFileW`, `NtQueryDirectoryFile`) and through a handle
+/// (`GetFileInformationByHandle`, `FileBasicInfo`), and sets them through
+/// `SetFileAttributesW` or `FILE_BASIC_INFO`; NTFS then refuses a write open
+/// and a delete of a read-only file (and the replacement of a hidden or
+/// system one without naming it,
+/// [`e2e_windows_sandbox_replacing_a_file_behaves_as_on_the_host`]).
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
+/// probe reads, sets and reads again every [`ATTR_CASES`] object, and tries a
+/// write open and a delete of the read-only ones, in a workspace directory, a
+/// `--mount-rw` carve-out and a read-only directory; the host does the same to
+/// an identical directory. Required:
+///
+///  * workspace and carve-out: every answer is the host's — the attributes
+///    each read reports before and after the set, the set's result, and what
+///    a read-only file refuses;
+///  * read-only directory: the reads are the host's, every set is denied
+///    (`ERROR_ACCESS_DENIED`) and so are the write opens and deletes;
+///  * on the host afterwards: the carve-out ends as the host's own directory
+///    did; the workspace and the read-only directory are as the fixture left
+///    them — what the session set on a workspace object is the branch's
+///    (§ 5.2).
+///
+/// Measured before the fix: see
+/// `issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`,
+/// closed by this test's commit.
+#[test]
+fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
+    const TEST: &str = "files_report_and_keep_their_attributes";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+
+    // The host's answers, from an identical directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("at");
+    attr_fixture_dir(&host_dir);
+    let mut host = std::collections::BTreeMap::new();
+    for command in attr_probe_commands("HOST", &host_dir) {
+        let args: Vec<&std::ffi::OsStr> = command.iter().map(std::ffi::OsStr::new).collect();
+        host.extend(host_probe_report(&args));
+    }
+    let host_final: std::collections::BTreeMap<&str, Option<u32>> = ATTR_CASES
+        .iter()
+        .map(|case| (case.name, host_attributes(&host_dir.join(case.name))))
+        .collect();
+    clear_attr_fixture(&host_dir);
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let carveout = tempfile::tempdir().expect("carve-out");
+        let readonly = tempfile::tempdir().expect("read-only dir");
+        // (key, directory, may the session change it?)
+        let dirs: [(&str, PathBuf, bool); 3] = [
+            ("WS", workspace.path().join("at"), true),
+            ("CARVE", carveout.path().join("at"), true),
+            ("RO", readonly.path().join("at"), false),
+        ];
+        for (_, dir, _) in &dirs {
+            attr_fixture_dir(dir);
+        }
+        let mut script = format!(
+            "P={probe}; ",
+            probe = bash_single_quote(&path_for_bash(&probe))
+        );
+        for (key, dir, _) in &dirs {
+            for command in attr_probe_commands(key, dir) {
+                script.push_str("\"$P\"");
+                for arg in command {
+                    script.push(' ');
+                    script.push_str(&bash_single_quote(&arg));
+                }
+                script.push_str("; ");
+            }
+        }
+        script.push_str("echo ATTR_PROBE_DONE");
+
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("ATTR_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let got = |name: &str| sandboxed.get(name).map(String::as_str).unwrap_or("<missing>");
+        let mut lines = Vec::new();
+        for (key, dir, may_change) in &dirs {
+            // Every answer the host gave, under this class's key.
+            for (host_key, want) in &host {
+                let Some(rest) = host_key.strip_prefix("HOST_") else {
+                    continue;
+                };
+                let name = format!("{key}_{rest}");
+                let sandbox = got(&name);
+                lines.push(format!("  {name}: host={want} sandbox={sandbox}"));
+                let expected = if *may_change {
+                    want.as_str()
+                } else {
+                    unchanged_class_answer(&host, rest, want)
+                };
+                if sandbox != expected {
+                    violations.push(format!(
+                        "({label}) {name}: the sandbox reports `{sandbox}`, expected \
+                         `{expected}` (host `{want}`)"
+                    ));
+                }
+            }
+            // What is left on the host.
+            for case in &ATTR_CASES {
+                let left = host_attributes(&dir.join(case.name));
+                let want = if *key == "CARVE" {
+                    host_final[case.name]
+                } else if case.dir {
+                    Some(case.initial | ATTR_DIRECTORY)
+                } else {
+                    Some(case.initial | ATTR_ARCHIVE)
+                };
+                if left != want {
+                    violations.push(format!(
+                        "({label}) {key} {}: the host object has attributes {left:x?}, \
+                         expected {want:x?}",
+                        case.name
+                    ));
+                }
+            }
+        }
+        for (_, dir, _) in &dirs {
+            clear_attr_fixture(dir);
         }
         contexts.push(format!(
             "[{label}] exit {:?}, capture: {}\n{}",

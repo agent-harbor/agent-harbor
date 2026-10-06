@@ -247,6 +247,7 @@ fn send_fd_open(
             path: path.as_bytes().to_vec(),
             flags,
             mode,
+            windows: None,
         },
     ));
     let bytes = req.as_ssz_bytes();
@@ -1423,4 +1424,285 @@ fn test_daemon_windows_open_says_whether_it_made_the_object() {
     assert!(!fd_open_reply(&mut stream, &new, replace).created);
     let excl = lower.path().join("excl.txt");
     assert!(fd_open_reply(&mut stream, &excl, o::O_WRONLY | o::O_CREAT | o::O_EXCL).created);
+}
+
+// ── Windows file attributes (`Local-Sandboxing-on-Windows.md` § 1.2) ──────
+
+/// `FILE_ATTRIBUTE_*` bits the attribute test uses.
+mod attr {
+    pub const READONLY: u32 = 0x1;
+    pub const HIDDEN: u32 = 0x2;
+    pub const DIRECTORY: u32 = 0x10;
+    pub const ARCHIVE: u32 = 0x20;
+    pub const NORMAL: u32 = 0x80;
+    pub const NOT_CONTENT_INDEXED: u32 = 0x2000;
+}
+
+/// `NtCreateFile` access and dispositions the attribute test asks for.
+mod nt {
+    pub const GENERIC_READ: u32 = 0x8000_0000;
+    pub const GENERIC_WRITE: u32 = 0x4000_0000;
+    pub const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    pub const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const FILE_OPEN: u32 = 1;
+    pub const FILE_CREATE: u32 = 2;
+    pub const FILE_OVERWRITE_IF: u32 = 5;
+}
+
+fn host_attributes(path: &Path) -> u32 {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated and live for the call.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetFileAttributesW(wide.as_ptr()) }
+}
+
+fn set_host_attributes(path: &Path, attributes: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated and live for the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(wide.as_ptr(), attributes)
+    };
+    assert_ne!(ok, 0, "SetFileAttributesW {}", path.display());
+}
+
+/// The attributes of the object a forwarded HANDLE is on
+/// (`GetFileInformationByHandle`); the HANDLE is closed.
+fn handle_attributes(handle: u64) -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: plain-data out structure.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the daemon duplicated the HANDLE into this process.
+    let ok = unsafe { GetFileInformationByHandle(handle as _, &mut info) };
+    // SAFETY: as above; closed once.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
+    assert_ne!(ok, 0, "GetFileInformationByHandle");
+    info.dwFileAttributes
+}
+
+/// A Windows open: the reply, or the errno it was refused with.
+fn windows_open(
+    stream: &mut SyncNamedPipeStream,
+    path: &Path,
+    flags: u32,
+    windows: agentharborfs_proto::messages::WindowsOpen,
+) -> Result<FdOpenWindowsResponse, u32> {
+    let request =
+        Request::fd_open_windows(path.to_string_lossy().into_owned(), flags, 0o644, windows);
+    match send_request(stream, &request).expect("FdOpen round-trip") {
+        Response::FdOpenWindows(reply) => Ok(reply),
+        Response::Error(e) => Err(e.code.unwrap_or(0)),
+        other => panic!(
+            "expected FdOpenWindows for {}, got {:?}",
+            path.display(),
+            other
+        ),
+    }
+}
+
+/// What a path query of `path` reports as its attributes.
+fn lstat_attributes(stream: &mut SyncNamedPipeStream, path: &Path) -> u32 {
+    match send_request(stream, &Request::lstat(path.to_string_lossy().into_owned()))
+        .expect("Lstat round-trip")
+    {
+        Response::Lstat(reply) => reply.file_attributes,
+        other => panic!("expected Lstat for {}, got {:?}", path.display(), other),
+    }
+}
+
+/// Every entry of the directory `dir` from a fresh `FdOpen` dir stream, by
+/// name: its attributes.
+fn dir_read_attributes(
+    stream: &mut SyncNamedPipeStream,
+    dir: &Path,
+) -> std::collections::HashMap<String, u32> {
+    let fd_id = fd_open_reply(stream, dir, o::O_RDONLY).fd_id;
+    match send_request(stream, &Request::dir_read(fd_id)).expect("DirRead round-trip") {
+        Response::DirRead(reply) => reply
+            .entries
+            .into_iter()
+            .map(|e| (String::from_utf8_lossy(&e.name).into_owned(), e.attributes))
+            .collect(),
+        other => panic!("expected DirRead, got {:?}", other),
+    }
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 1.2: a workspace object reports its
+/// own Windows attributes — the host object's until the session changes
+/// them — through a path query, a listing and the forwarded HANDLE (whose
+/// copy the open's copy-up gave them), and the file system enforces them
+/// as on the host: a read-only file refuses a data-write open (`EACCES`)
+/// and allows one for its attributes only, a hidden file refuses an
+/// overwrite that does not name it hidden, and a file the open creates
+/// gets the attributes the open names. Until 2026-10-06 every path query
+/// and listing reported no attributes (the shim's `FILE_ATTRIBUTE_NORMAL`),
+/// the copy-up dropped them, and every refused open was `EIO`.
+#[test]
+fn test_daemon_windows_paths_listings_and_opens_report_and_keep_attributes() {
+    use agentharborfs_proto::messages::WindowsOpen;
+    const TEST: &str = "test_daemon_windows_paths_listings_and_opens_report_and_keep_attributes";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let seeded = [
+        ("ro.txt", attr::READONLY | attr::ARCHIVE),
+        ("hidden.txt", attr::HIDDEN | attr::ARCHIVE),
+        ("nci.txt", attr::NOT_CONTENT_INDEXED),
+    ];
+    for (name, attributes) in seeded {
+        std::fs::write(lower.path().join(name), name).expect("seed");
+        set_host_attributes(&lower.path().join(name), attributes);
+    }
+    std::fs::create_dir(lower.path().join("hdir")).expect("seed hdir");
+    set_host_attributes(&lower.path().join("hdir"), attr::HIDDEN);
+
+    let Some((_daemon, pipe_path)) = start_daemon(&daemon_bin, lower.path(), backstore.path())
+    else {
+        skip(TEST, "agentharborfs-daemon failed to start");
+        return;
+    };
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+    let ws = |name: &str| lower.path().join(name);
+
+    // Before anything opens them: the host objects' attributes.
+    let listed = dir_read_attributes(&mut stream, lower.path());
+    for (name, attributes) in seeded {
+        assert_eq!(
+            lstat_attributes(&mut stream, &ws(name)),
+            attributes,
+            "{name}"
+        );
+        assert_eq!(listed.get(name), Some(&attributes), "{name}: {listed:?}");
+    }
+    assert_eq!(
+        lstat_attributes(&mut stream, &ws("hdir")),
+        attr::HIDDEN | attr::DIRECTORY
+    );
+
+    // A read-only file: no data-write open, an attribute-only one.
+    let write = WindowsOpen {
+        desired_access: nt::GENERIC_READ | nt::GENERIC_WRITE | nt::SYNCHRONIZE,
+        file_attributes: 0,
+        create_disposition: nt::FILE_OPEN,
+    };
+    assert_eq!(
+        windows_open(&mut stream, &ws("ro.txt"), o::O_RDWR, write).map(|r| r.handle),
+        Err(13),
+        "a read-only file refuses a data write"
+    );
+    let attributes_only = WindowsOpen {
+        desired_access: nt::FILE_READ_ATTRIBUTES | nt::FILE_WRITE_ATTRIBUTES | nt::SYNCHRONIZE,
+        file_attributes: 0,
+        create_disposition: nt::FILE_OPEN,
+    };
+    let reply = windows_open(&mut stream, &ws("ro.txt"), o::O_WRONLY, attributes_only)
+        .expect("a read-only file allows an open for its attributes");
+    assert_eq!(
+        handle_attributes(reply.handle),
+        attr::READONLY | attr::ARCHIVE,
+        "the copy has the object's attributes"
+    );
+
+    // A hidden file is overwritten only by an open that names it hidden.
+    let overwrite = |attributes: u32| WindowsOpen {
+        desired_access: nt::GENERIC_READ | nt::GENERIC_WRITE | nt::SYNCHRONIZE,
+        file_attributes: attributes,
+        create_disposition: nt::FILE_OVERWRITE_IF,
+    };
+    let replace = o::O_RDWR | o::O_CREAT | o::O_TRUNC;
+    assert_eq!(
+        windows_open(
+            &mut stream,
+            &ws("hidden.txt"),
+            replace,
+            overwrite(attr::NORMAL)
+        )
+        .map(|r| r.handle),
+        Err(13)
+    );
+    let reply = windows_open(
+        &mut stream,
+        &ws("hidden.txt"),
+        replace,
+        overwrite(attr::HIDDEN),
+    )
+    .expect("named hidden");
+    assert_eq!(
+        handle_attributes(reply.handle),
+        attr::HIDDEN | attr::ARCHIVE
+    );
+
+    // A created file has the attributes its open names.
+    let create = WindowsOpen {
+        desired_access: nt::GENERIC_READ | nt::GENERIC_WRITE | nt::SYNCHRONIZE,
+        file_attributes: attr::HIDDEN | attr::NORMAL,
+        create_disposition: nt::FILE_CREATE,
+    };
+    let reply = windows_open(
+        &mut stream,
+        &ws("new.txt"),
+        o::O_RDWR | o::O_CREAT | o::O_EXCL,
+        create,
+    )
+    .expect("create");
+    assert_eq!(
+        handle_attributes(reply.handle),
+        attr::HIDDEN | attr::ARCHIVE
+    );
+    // A file created read-only is written by the open that created it.
+    let create_read_only = WindowsOpen {
+        file_attributes: attr::READONLY,
+        ..create
+    };
+    let reply = windows_open(
+        &mut stream,
+        &ws("new-ro.txt"),
+        o::O_RDWR | o::O_CREAT | o::O_EXCL,
+        create_read_only,
+    )
+    .expect("create read-only");
+    {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        // SAFETY: the daemon duplicated the HANDLE into this process.
+        let owned = unsafe { OwnedHandle::from_raw_handle(reply.handle as _) };
+        let mut file = std::fs::File::from(owned);
+        file.write_all(b"RO").expect("the creating open writes a read-only file");
+    }
+
+    // After the opens: the copies' attributes, through every route; the
+    // host objects are as they were.
+    let listed = dir_read_attributes(&mut stream, lower.path());
+    for (name, attributes) in [
+        ("ro.txt", attr::READONLY | attr::ARCHIVE),
+        ("hidden.txt", attr::HIDDEN | attr::ARCHIVE),
+        ("nci.txt", attr::NOT_CONTENT_INDEXED),
+        ("new.txt", attr::HIDDEN | attr::ARCHIVE),
+        ("new-ro.txt", attr::READONLY | attr::ARCHIVE),
+    ] {
+        assert_eq!(
+            lstat_attributes(&mut stream, &ws(name)),
+            attributes,
+            "{name}"
+        );
+        assert_eq!(listed.get(name), Some(&attributes), "{name}: {listed:?}");
+    }
+    for (name, attributes) in seeded {
+        assert_eq!(host_attributes(&ws(name)), attributes, "host {name}");
+    }
+    assert!(!ws("new.txt").exists(), "a created file is the branch's");
+    for name in ["ro.txt", "hidden.txt", "nci.txt"] {
+        set_host_attributes(&ws(name), attr::NORMAL);
+    }
 }

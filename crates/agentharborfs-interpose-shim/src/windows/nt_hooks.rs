@@ -898,6 +898,7 @@ unsafe fn nt_fd_open_via_daemon(
     create_disposition: u32,
     create_options: u32,
     inherit: bool,
+    file_attributes: u32,
 ) -> Option<NTSTATUS> {
     if file_handle.is_null() {
         log_hook_str(
@@ -912,7 +913,21 @@ unsafe fn nt_fd_open_via_daemon(
     }
 
     let posix_flags = nt_to_posix_flags(desired_access, create_disposition, create_options);
-    let request = Request::fd_open(abs_path.to_string(), posix_flags, 0o644);
+    // What the caller asked for beyond the POSIX flags: the daemon opens the
+    // object's copy with it, so the file system decides what it decides on
+    // the host — a read-only file refuses a data write, a hidden one an
+    // overwrite that does not name it (`Local-Sandboxing-on-Windows.md`
+    // § 1.2).
+    let request = Request::fd_open_windows(
+        abs_path.to_string(),
+        posix_flags,
+        0o644,
+        agentharborfs_proto::messages::WindowsOpen {
+            desired_access,
+            file_attributes,
+            create_disposition,
+        },
+    );
     match send_daemon_request(request) {
         Some(Ok(Response::FdOpenWindows(resp))) => {
             let handle = resp.handle as usize as HANDLE;
@@ -1114,6 +1129,7 @@ stackable_hooks::hook! {
                             FileHandle, IoStatusBlock, &abs,
                             DesiredAccess, CreateDisposition, CreateOptions,
                             object_attributes_inherit(ObjectAttributes),
+                            FileAttributes,
                         ) {
                             Some(status) => status,
                             None => stackable_hooks::call_next!(
@@ -1236,13 +1252,14 @@ stackable_hooks::hook! {
             }
         };
 
-        let _ = (AllocationSize, FileAttributes, ShareAccess, EaBuffer, EaLength);
+        let _ = (AllocationSize, ShareAccess, EaBuffer, EaLength);
 
         match nt_fd_open_via_daemon(
             "NtCreateFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, CreateDisposition, CreateOptions,
             object_attributes_inherit(ObjectAttributes),
+            FileAttributes,
         ) {
             Some(status) => status,
             None => stackable_hooks::call_next!(
@@ -1313,6 +1330,7 @@ stackable_hooks::hook! {
                             FileHandle, IoStatusBlock, &abs,
                             DesiredAccess, FILE_OPEN, OpenOptions,
                             object_attributes_inherit(ObjectAttributes),
+                            0,
                         ) {
                             Some(status) => status,
                             None => stackable_hooks::call_next!(
@@ -1386,6 +1404,7 @@ stackable_hooks::hook! {
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, FILE_OPEN, OpenOptions,
             object_attributes_inherit(ObjectAttributes),
+            0,
         ) {
             Some(status) => status,
             None => stackable_hooks::call_next!(
@@ -1397,9 +1416,10 @@ stackable_hooks::hook! {
 }
 
 /// Shared core for the two attribute-query hooks. Returns
-/// `(NTSTATUS, Option<StatData>)` — on success the stat snapshot is in the
-/// second element; on error the second element is None and the NTSTATUS
-/// carries the failure code.
+/// `(NTSTATUS, Option<(StatData, attributes)>)` — on success the stat
+/// snapshot and the object's attributes as the daemon reports them
+/// (`LstatResponse::file_attributes`) are in the second element; on error
+/// the second element is None and the NTSTATUS carries the failure code.
 ///
 /// Emits a structured log line under the calling API's name; the caller
 /// is responsible only for filling the result struct (`FILE_BASIC_INFORMATION`
@@ -1408,14 +1428,20 @@ unsafe fn nt_query_attrs_via_daemon(
     api: &'static str,
     raw_path: &str,
     abs_path: &str,
-) -> (NTSTATUS, Option<agentharborfs_proto::messages::StatData>) {
+) -> (
+    NTSTATUS,
+    Option<(agentharborfs_proto::messages::StatData, u32)>,
+) {
     // `lstat`: like NTFS, the attribute queries describe a link itself, not
     // its target (Windows-Sandbox-Transparency M2).
     let request = Request::lstat(abs_path.to_string());
     match send_daemon_request(request) {
         Some(Ok(Response::Lstat(stat_resp))) => {
             log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Ok);
-            (STATUS_SUCCESS, Some(stat_resp.stat))
+            (
+                STATUS_SUCCESS,
+                Some((stat_resp.stat, stat_resp.file_attributes)),
+            )
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
             let status = daemon_error_to_ntstatus(resp);
@@ -1509,8 +1535,8 @@ stackable_hooks::hook! {
         }
 
         let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryAttributesFile", &raw_path, &abs_path);
-        if let Some(stat) = maybe_stat {
-            let file_attributes = super::links::file_attributes_for(&stat, &abs_path);
+        if let Some((stat, reported)) = maybe_stat {
+            let file_attributes = super::links::file_attributes_for(&stat, &abs_path, reported);
             unsafe { fill_basic_info(&mut *FileInformation, &stat, file_attributes); }
             STATUS_SUCCESS
         } else {
@@ -1562,8 +1588,8 @@ stackable_hooks::hook! {
         }
 
         let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryFullAttributesFile", &raw_path, &abs_path);
-        if let Some(mut stat) = maybe_stat {
-            let file_attributes = super::links::file_attributes_for(&stat, &abs_path);
+        if let Some((mut stat, reported)) = maybe_stat {
+            let file_attributes = super::links::file_attributes_for(&stat, &abs_path, reported);
             if super::links::stat_is_link(&stat) {
                 stat.st_size = 0; // a link has no data of its own
             }
@@ -1851,6 +1877,8 @@ stackable_hooks::hook! {
                 // yet flipped delete-on-close on the backing-store
                 // HANDLE — but the daemon Unlink at close-time still
                 // happens, so the workspace-side state is correct).
+                let was_pending =
+                    super::handle_map::get().pending_delete(FileHandle).unwrap_or(false);
                 let updated = super::handle_map::get().set_pending_delete(FileHandle, delete);
                 if !updated {
                     // HANDLE disappeared from the map between lookup
@@ -1876,9 +1904,18 @@ stackable_hooks::hook! {
                 );
                 // Pass through so the kernel updates its FCB.  The
                 // daemon Unlink runs at last-close.
-                stackable_hooks::call_next!(
+                let status = stackable_hooks::call_next!(
                     FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
-                )
+                );
+                // The file system refused it — a read-only file
+                // (`STATUS_CANNOT_DELETE`, as on the host,
+                // `Local-Sandboxing-on-Windows.md` § 1.2): nothing is
+                // pending, so the last close must not delete the object
+                // either.
+                if status < 0 {
+                    super::handle_map::get().set_pending_delete(FileHandle, was_pending);
+                }
+                status
             }
 
             // ── Truncate (FileEndOfFileInformation) ───────────────
@@ -2261,6 +2298,10 @@ pub(crate) struct DirEntryView {
     /// carry one (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity";
     /// `super::file_identity`).  `0` for an entry with no identity.
     pub file_index: u64,
+    /// The object's own `FILE_ATTRIBUTE_*` bits (`DirEntry::attributes`),
+    /// which the entry is listed with (`links::listing_attributes`); `0`
+    /// when the daemon does not know them.
+    pub attributes: u32,
 }
 
 impl From<PendingDirEntry> for DirEntryView {
@@ -2271,6 +2312,7 @@ impl From<PendingDirEntry> for DirEntryView {
             len: e.len,
             link_kind: e.link_kind,
             file_index: e.file_index,
+            attributes: e.attributes,
         }
     }
 }
@@ -2283,6 +2325,7 @@ impl From<&DirEntryView> for PendingDirEntry {
             len: e.len,
             link_kind: e.link_kind,
             file_index: e.file_index,
+            attributes: e.attributes,
         }
     }
 }
@@ -2364,7 +2407,8 @@ pub(crate) unsafe fn write_one_entry(
     // `ea_size` is the reparse tag for a link: the `EaSize` member of the
     // classes that have one holds the tag whenever `FileAttributes` carries
     // `FILE_ATTRIBUTE_REPARSE_POINT` (see `links::listing_attributes`).
-    let (attrs, ea_size) = super::links::listing_attributes(entry.is_dir, entry.link_kind);
+    let (attrs, ea_size) =
+        super::links::listing_attributes(entry.is_dir, entry.link_kind, entry.attributes);
     let end_of_file = if entry.is_dir || entry.link_kind != 0 {
         0
     } else {
@@ -2708,6 +2752,7 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
                         len: e.len,
                         link_kind: e.link_kind,
                         file_index: e.file_index,
+                        attributes: e.attributes,
                     });
                 }
             }
@@ -4405,6 +4450,7 @@ mod tests {
             len,
             link_kind: 0,
             file_index: 0,
+            attributes: 0,
         }
     }
 

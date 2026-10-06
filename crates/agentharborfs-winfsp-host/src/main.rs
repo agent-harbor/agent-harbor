@@ -78,9 +78,9 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
     },
 };
 
@@ -162,6 +162,48 @@ fn object_attributes(is_dir: bool, reparse_tag: u32) -> u32 {
     }
 }
 
+/// The `FILE_ATTRIBUTE_*` set a host object passed through reports: the
+/// host's own (`attributes`, as `GetFileAttributesW` or a listing of its
+/// directory reads them), so a read-only, hidden, system, not-content-indexed
+/// or temporary file is that in the sandbox too
+/// (`Local-Sandboxing-on-Windows.md` § 1.2; a passthrough object is "the
+/// real host object", § 5.2). What the adapter decides itself is what kind
+/// of object it serves: `FILE_ATTRIBUTE_DIRECTORY` as `is_dir` says, and
+/// `FILE_ATTRIBUTE_REPARSE_POINT` only for a link it reports as one
+/// (`reparse_tag != 0`, as [`object_attributes`]) — a reparse point of
+/// another kind is served as the object it stands for. `FILE_ATTRIBUTE_NORMAL`
+/// is valid only alone, so it is the answer when nothing else is left.
+#[cfg(target_os = "windows")]
+fn host_object_attributes(attributes: u32, is_dir: bool, reparse_tag: u32) -> u32 {
+    let mut own = attributes
+        & !(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL);
+    if is_dir {
+        own |= FILE_ATTRIBUTE_DIRECTORY;
+    }
+    if reparse_tag != 0 {
+        own |= FILE_ATTRIBUTE_REPARSE_POINT;
+    }
+    if own == 0 { FILE_ATTRIBUTE_NORMAL } else { own }
+}
+
+/// The attributes `GetSecurityByName` reports for a host object passed
+/// through, for WinFsp's own access checks (`FspAccessCheckEx`): the object's
+/// ([`host_object_attributes`]) — so WinFsp refuses a write open of a
+/// read-only file and the replacement of a hidden or system one as NTFS
+/// does — except a directory's `FILE_ATTRIBUTE_READONLY`, which NTFS does not
+/// honour ("This attribute is not honored on directories",
+/// <https://learn.microsoft.com/windows/win32/fileio/file-attribute-constants>)
+/// and WinFsp would.
+#[cfg(target_os = "windows")]
+fn host_object_access_attributes(attributes: u32, is_dir: bool, reparse_tag: u32) -> u32 {
+    let reported = host_object_attributes(attributes, is_dir, reparse_tag);
+    if is_dir {
+        reported & !FILE_ATTRIBUTE_READONLY
+    } else {
+        reported
+    }
+}
+
 /// One entry of a directory listing this adapter serves.
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +223,22 @@ struct ListEntry {
     /// an open of the entry reports (`Local-Sandboxing-on-Windows.md` § 5.8
     /// "File identity"). 0 for the adapter's own virtual entries.
     index_number: u64,
+    /// The host object's own `FILE_ATTRIBUTE_*` bits, for an entry of a
+    /// host directory passed through ([`host_object_attributes`]); `None`
+    /// for an entry of the adapter's own or of a branch, which is listed
+    /// with [`object_attributes`].
+    host_attributes: Option<u32>,
+}
+
+#[cfg(target_os = "windows")]
+impl ListEntry {
+    /// The `FILE_ATTRIBUTE_*` set the listing reports for this entry.
+    fn attributes(&self) -> u32 {
+        match self.host_attributes {
+            Some(attributes) => host_object_attributes(attributes, self.is_dir, self.reparse_tag),
+            None => object_attributes(self.is_dir, self.reparse_tag),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -192,6 +250,7 @@ impl From<(String, bool, u64)> for ListEntry {
             len,
             reparse_tag: 0,
             index_number: 0,
+            host_attributes: None,
         }
     }
 }
@@ -209,6 +268,7 @@ impl From<agentharborfs_core::DirEntry> for ListEntry {
             name: entry.name,
             reparse_tag,
             index_number: 0,
+            host_attributes: None,
         }
     }
 }
@@ -889,6 +949,70 @@ fn overwrite_host_file(file: &std::fs::File, requested: u32, replace: bool) -> W
     Ok(())
 }
 
+/// Set the times and attributes of the host object at `host` as WinFsp's
+/// `SetBasicInfo` asks: `attributes` as given (`INVALID_FILE_ATTRIBUTES`
+/// leaves them as they are; 0 or `FILE_ATTRIBUTE_NORMAL` clears them), each
+/// time of `times` (creation, last access, last write, change) that is not
+/// 0 (<https://winfsp.dev/apiref/struct_f_s_p___f_i_l_e___s_y_s_t_e_m___i_n_t_e_r_f_a_c_e/>).
+/// One `SetFileInformationByHandle(FileBasicInfo)` on a handle opened for
+/// `FILE_WRITE_ATTRIBUTES` only — which a read-only file grants, so its
+/// read-only attribute can be cleared — where `FILE_BASIC_INFO`'s zero
+/// times and attributes mean "unchanged" as WinFsp's do
+/// (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_basic_info>).
+/// A link is changed itself, as it was opened. NTFS decides what may be
+/// set, and its error is the caller's.
+#[cfg(target_os = "windows")]
+fn set_host_basic_info(host: &Path, attributes: u32, times: [u64; 4]) -> WinFspResult<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        INVALID_FILE_ATTRIBUTES, SetFileInformationByHandle,
+    };
+    // WinFsp's "unchanged" is `INVALID_FILE_ATTRIBUTES`, and it hands a
+    // caller's `FILE_ATTRIBUTE_NORMAL` ("none") over as 0; `FILE_BASIC_INFO`'s
+    // "unchanged" is 0, and its "none" `FILE_ATTRIBUTE_NORMAL`.
+    let attributes = if attributes == INVALID_FILE_ATTRIBUTES {
+        0
+    } else {
+        match attributes & FILE_ATTRIBUTE_VALID_SET_FLAGS & !FILE_ATTRIBUTE_NORMAL {
+            0 => FILE_ATTRIBUTE_NORMAL,
+            set => set,
+        }
+    };
+    let [creation, access, write, change] = times;
+    if attributes == 0 && times == [0; 4] {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(host)
+        .map_err(|e| AgentHarborFsWinFsp::host_io_error(&e))?;
+    let update = FILE_BASIC_INFO {
+        CreationTime: creation as i64,
+        LastAccessTime: access as i64,
+        LastWriteTime: write as i64,
+        ChangeTime: change as i64,
+        FileAttributes: attributes,
+    };
+    // SAFETY: `file` owns a live handle; `update` is readable for its size.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&update as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(AgentHarborFsWinFsp::host_io_error(
+            &std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn resolve_winfsp_path(
     path: &Path,
@@ -1379,7 +1503,7 @@ impl AgentHarborFsWinFsp {
         // SAFETY: `FileInfo` is plain data; every field is set or zero.
         let mut info: FileInfo = unsafe { std::mem::zeroed() };
         let is_dir = Self::host_is_dir(meta);
-        info.file_attributes = object_attributes(is_dir, reparse_tag);
+        info.file_attributes = host_object_attributes(meta.attributes, is_dir, reparse_tag);
         info.reparse_tag = reparse_tag;
         let size = if is_dir || reparse_tag != 0 {
             0
@@ -1617,6 +1741,7 @@ impl AgentHarborFsWinFsp {
                     is_dir,
                     reparse_tag,
                     index_number: entry.file_index,
+                    host_attributes: Some(entry.attributes),
                 }
             })
             .collect())
@@ -1711,7 +1836,7 @@ impl AgentHarborFsWinFsp {
             let mut dir_info = DirInfo::<255>::new();
             AgentHarborFsWinFsp::set_dir_entry_name(&mut dir_info, entry.name.as_str())?;
             let f = dir_info.file_info_mut();
-            f.file_attributes = object_attributes(entry.is_dir, entry.reparse_tag);
+            f.file_attributes = entry.attributes();
             f.reparse_tag = entry.reparse_tag;
             f.file_size = entry.len;
             f.allocation_size = entry.len;
@@ -2754,7 +2879,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 Ok(FileSecurity {
                     reparse: false,
                     sz_security_descriptor: 0,
-                    attributes: object_attributes(Self::host_is_dir(&meta), tag),
+                    attributes: host_object_access_attributes(
+                        meta.attributes,
+                        Self::host_is_dir(&meta),
+                        tag,
+                    ),
                 })
             }
             ResolvedPath::ControlFile => Ok(FileSecurity {
@@ -3201,8 +3330,15 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                // The object is created with the attributes the open names
+                // (read-only, hidden, …: the settable ones), as on the host.
+                let requested =
+                    file_attributes & FILE_ATTRIBUTE_VALID_SET_FLAGS & !FILE_ATTRIBUTE_NORMAL;
                 let file = if is_dir_create {
                     std::fs::create_dir(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                    if requested != 0 {
+                        set_host_basic_info(&host, requested, [0; 4])?;
+                    }
                     None
                 } else {
                     // `create` makes a new file and never opens an existing
@@ -3217,11 +3353,13 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     // Opening it truncated instead let an exclusive create
                     // of an existing carve-out file succeed, truncating it
                     // and reporting `FILE_CREATED`.
+                    use std::os::windows::fs::OpenOptionsExt;
                     Some(
                         std::fs::OpenOptions::new()
                             .read(true)
                             .write(true)
                             .create_new(true)
+                            .attributes(requested)
                             .open(&host)
                             .map_err(|e| Self::passthrough_io_error(&e))?,
                     )
@@ -3879,7 +4017,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     fn set_basic_info(
         &self,
         context: &Self::FileContext,
-        _file_attributes: u32,
+        file_attributes: u32,
         creation_time: u64,
         last_access_time: u64,
         last_write_time: u64,
@@ -3900,6 +4038,24 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         let resolved_for_m4 =
             resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id));
         self.deny_if_readonly_write(&resolved_for_m4)?;
+        // A writable carve-out's object is the host's: its times and
+        // attributes are set on the host object itself.
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
+            }
+            set_host_basic_info(
+                &pt.host_path,
+                file_attributes,
+                [
+                    creation_time,
+                    last_access_time,
+                    last_write_time,
+                    last_change_time,
+                ],
+            )?;
+            return self.get_file_info(context, file_info);
+        }
         let pid = self.get_client_pid();
 
         // Fetch current times so the "0 means leave alone" semantics are honored
@@ -7886,6 +8042,202 @@ mod file_identity_tests {
 }
 
 #[cfg(all(test, target_os = "windows"))]
+mod passthrough_attribute_tests {
+    //! A host object passed through — a carve-out's, a read-only
+    //! directory's — reports the host object's own attributes, through an
+    //! open, `GetFileInfo` and its directory's listing, and a carve-out's are
+    //! set on the host object (`Local-Sandboxing-on-Windows.md` § 1.2). Until
+    //! 2026-10-06 every such file reported `FILE_ATTRIBUTE_ARCHIVE` whatever
+    //! the host's were, and `SetBasicInfo` on one did nothing at all
+    //! (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+    use super::overwrite_tests::{attributes, fixture, set_attributes, with_open_file_info};
+    use super::*;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_TEMPORARY, FILE_READ_ATTRIBUTES,
+        FILE_WRITE_ATTRIBUTES,
+    };
+
+    #[test]
+    fn host_attributes_are_reported_with_the_kind_the_adapter_serves() {
+        let (ro, hidden, archive) = (
+            FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_ARCHIVE,
+        );
+        assert_eq!(
+            host_object_attributes(ro | hidden | archive, false, 0),
+            0x23
+        );
+        assert_eq!(
+            host_object_attributes(FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, false, 0),
+            FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+        );
+        assert_eq!(
+            host_object_attributes(FILE_ATTRIBUTE_NORMAL, false, 0),
+            0x80
+        );
+        assert_eq!(host_object_attributes(0, false, 0), FILE_ATTRIBUTE_NORMAL);
+        assert_eq!(
+            host_object_attributes(hidden | FILE_ATTRIBUTE_DIRECTORY, true, 0),
+            0x12
+        );
+        // A link is reported as the link the adapter serves; a reparse
+        // point of another kind as the object it stands for.
+        assert_eq!(
+            host_object_attributes(archive | FILE_ATTRIBUTE_REPARSE_POINT, false, 0),
+            archive
+        );
+        assert_eq!(host_object_attributes(hidden, false, 0xA000_000C), 0x402);
+        // WinFsp's access checks see a directory's read-only attribute as
+        // NTFS does: not at all. A file's they see.
+        assert_eq!(
+            host_object_access_attributes(ro | FILE_ATTRIBUTE_DIRECTORY, true, 0),
+            FILE_ATTRIBUTE_DIRECTORY
+        );
+        assert_eq!(host_object_access_attributes(ro | archive, false, 0), 0x21);
+    }
+
+    #[test]
+    fn a_passthrough_object_reports_the_host_objects_attributes() {
+        let f = fixture();
+        let carve = f.carveout.join("f.txt");
+        let outside = f.outside.join("f.txt");
+        set_attributes(
+            &carve,
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE,
+        );
+        set_attributes(&outside, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+        set_attributes(&f.outside, FILE_ATTRIBUTE_HIDDEN);
+        for path in [&carve, &outside, &f.outside] {
+            let want = attributes(path);
+            let context = f.open(path, FILE_READ_ATTRIBUTES).expect("open");
+            let mut info = FileInfo::default();
+            f.host.get_file_info(&context, &mut info).expect("GetFileInfo");
+            assert_eq!(info.file_attributes, want, "{}", path.display());
+            f.host.close(context);
+        }
+        let listed = AgentHarborFsWinFsp::read_host_dir_entries(&f.outside).expect("listing");
+        let entry = listed.iter().find(|e| e.name == "f.txt").expect("f.txt listed");
+        assert_eq!(entry.attributes(), FILE_ATTRIBUTE_NOT_CONTENT_INDEXED);
+        set_attributes(&carve, FILE_ATTRIBUTE_NORMAL);
+    }
+
+    /// `SetBasicInfo` on a carve-out object sets the host object's
+    /// attributes and times, a read-only one included; a read-only
+    /// passthrough object refuses it.
+    #[test]
+    fn a_carveout_objects_attributes_and_times_are_set_on_the_host() {
+        let f = fixture();
+        let carve = f.carveout.join("f.txt");
+        set_attributes(&carve, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE);
+        let context = f.open(&carve, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).expect("open");
+        let mut info = FileInfo::default();
+        f.host
+            .set_basic_info(
+                &context,
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY,
+                0,
+                0,
+                0,
+                0,
+                &mut info,
+            )
+            .expect("a carve-out object is the host's");
+        assert_eq!(
+            attributes(&carve),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY
+        );
+        assert_eq!(
+            info.file_attributes,
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY
+        );
+        // `INVALID_FILE_ATTRIBUTES` leaves them; a time is set.
+        const WRITE_TIME: u64 = 133_000_000_000_000_000;
+        f.host
+            .set_basic_info(&context, u32::MAX, 0, 0, WRITE_TIME, 0, &mut info)
+            .expect("times");
+        assert_eq!(
+            attributes(&carve),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY
+        );
+        assert_eq!(
+            win_host_object::query(&carve).expect("host").last_write_time,
+            WRITE_TIME
+        );
+        f.host
+            .set_basic_info(&context, FILE_ATTRIBUTE_NORMAL, 0, 0, 0, 0, &mut info)
+            .expect("cleared");
+        assert_eq!(attributes(&carve), FILE_ATTRIBUTE_NORMAL);
+        // WinFsp hands `SetFileAttributesW(FILE_ATTRIBUTE_NORMAL)` over as 0:
+        // every attribute cleared, a read-only one included.
+        set_attributes(&carve, FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+        f.host.set_basic_info(&context, 0, 0, 0, 0, 0, &mut info).expect("cleared by 0");
+        assert_eq!(attributes(&carve), FILE_ATTRIBUTE_NORMAL);
+        f.host.close(context);
+
+        let outside = f.outside.join("f.txt");
+        let before = attributes(&outside);
+        let context = f.open(&outside, FILE_READ_ATTRIBUTES).expect("open");
+        assert!(matches!(
+            f.host.set_basic_info(&context, FILE_ATTRIBUTE_HIDDEN, 0, 0, 0, 0, &mut info),
+            Err(FspError::NTSTATUS(status)) if status == STATUS_ACCESS_DENIED
+        ));
+        assert_eq!(
+            attributes(&outside),
+            before,
+            "a read-only object is untouched"
+        );
+        f.host.close(context);
+    }
+
+    /// A carve-out object an open creates gets the attributes it names.
+    #[test]
+    fn a_carveout_object_is_created_with_the_attributes_the_open_names() {
+        let f = fixture();
+        for (name, attributes_named, is_dir, want) in [
+            (
+                "new-hidden.txt",
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL,
+                false,
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE,
+            ),
+            (
+                "new-plain.txt",
+                FILE_ATTRIBUTE_NORMAL,
+                false,
+                FILE_ATTRIBUTE_ARCHIVE,
+            ),
+            (
+                "new-dir",
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY,
+                true,
+                FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_DIRECTORY,
+            ),
+        ] {
+            let path = f.carveout.join(name);
+            let create_options = if is_dir { 0x1 } else { 0x40 };
+            let name_w = f.branch_name(&path);
+            let context = with_open_file_info(|info| {
+                f.host.create(
+                    &name_w,
+                    create_options,
+                    FILE_READ_DATA | FILE_WRITE_DATA,
+                    attributes_named,
+                    None,
+                    0,
+                    None,
+                    false,
+                    info,
+                )
+            })
+            .expect("create in a carve-out");
+            assert_eq!(attributes(&path), want, "{name}");
+            f.host.close(context);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
 mod overwrite_tests {
     //! WinFsp's `Overwrite` (an open of an existing file with `FILE_SUPERSEDE`,
     //! `FILE_OVERWRITE` or `FILE_OVERWRITE_IF`): the object is emptied and keeps
@@ -7911,16 +8263,16 @@ mod overwrite_tests {
     /// A workspace (the overlay's lower layer) holding `w.txt`, a writable
     /// carve-out and a read-only directory each holding `f.txt`, and a host
     /// serving a branch over them.
-    struct Fixture {
+    pub(super) struct Fixture {
         _dir: tempfile::TempDir,
-        workspace: PathBuf,
-        carveout: PathBuf,
-        outside: PathBuf,
-        host: AgentHarborFsWinFsp,
+        pub(super) workspace: PathBuf,
+        pub(super) carveout: PathBuf,
+        pub(super) outside: PathBuf,
+        pub(super) host: AgentHarborFsWinFsp,
         branch_dir: String,
     }
 
-    fn fixture() -> Fixture {
+    pub(super) fn fixture() -> Fixture {
         // `Open` reads the share mask from WinFsp's operation context, which
         // needs the WinFsp DLL loaded.
         let _init = winfsp_init().expect("WinFsp is installed");
@@ -7968,12 +8320,12 @@ mod overwrite_tests {
         path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn attributes(path: &Path) -> u32 {
+    pub(super) fn attributes(path: &Path) -> u32 {
         // SAFETY: NUL-terminated and live for the call.
         unsafe { GetFileAttributesW(wide(path).as_ptr()) }
     }
 
-    fn set_attributes(path: &Path, attributes: u32) {
+    pub(super) fn set_attributes(path: &Path, attributes: u32) {
         // SAFETY: NUL-terminated and live for the call.
         let ok = unsafe { SetFileAttributesW(wide(path).as_ptr(), attributes) };
         assert_ne!(ok, 0, "SetFileAttributesW {}", path.display());
@@ -7981,7 +8333,7 @@ mod overwrite_tests {
 
     /// Call `op` with an `OpenFileInfo` as WinFsp hands one to `Open` and
     /// `Create`.
-    fn with_open_file_info<R>(op: impl FnOnce(&mut OpenFileInfo) -> R) -> R {
+    pub(super) fn with_open_file_info<R>(op: impl FnOnce(&mut OpenFileInfo) -> R) -> R {
         /// `OpenFileInfo`'s layout (`#[repr(C)]` in the `winfsp` crate),
         /// which has no public constructor.
         #[repr(C)]
@@ -8006,7 +8358,7 @@ mod overwrite_tests {
 
     impl Fixture {
         /// The name WinFsp hands the adapter for the host path `host`.
-        fn branch_name(&self, host: &Path) -> U16CString {
+        pub(super) fn branch_name(&self, host: &Path) -> U16CString {
             let s = host.to_string_lossy();
             let (_, rest) = s.split_once(':').expect("drive-letter path");
             U16CString::from_str(format!("{}{rest}", self.branch_dir)).expect("no NUL")
@@ -8014,7 +8366,11 @@ mod overwrite_tests {
 
         /// `Open` of the host path `host` with `access`, as WinFsp hands it
         /// to the adapter: the handle and the `FileInfo` the open reported.
-        fn open(&self, host: &Path, access: FILE_ACCESS_RIGHTS) -> WinFspResult<FileContext> {
+        pub(super) fn open(
+            &self,
+            host: &Path,
+            access: FILE_ACCESS_RIGHTS,
+        ) -> WinFspResult<FileContext> {
             let name = self.branch_name(host);
             with_open_file_info(|info| self.host.open(&name, 0, access, info))
         }

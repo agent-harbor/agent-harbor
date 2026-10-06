@@ -1213,7 +1213,83 @@ impl FsCore {
             .lower_fs
             .as_deref()
             .and_then(|lower_fs| Self::pinned_host_identity(lower_fs, vfs_path, attrs.is_dir));
-        self.register_fd_node(pid, host_path, vfs_path, attrs, host_identity)
+        let new = self.resolve_path(pid, host_path).is_err();
+        self.register_fd_node(pid, host_path, vfs_path, attrs, host_identity)?;
+        if new {
+            self.copy_lower_attributes_to_upper(vfs_path);
+        }
+        Ok(())
+    }
+
+    /// Give the backstore copy of the lower-layer object at `vfs_path` that
+    /// object's Windows attributes (`Local-Sandboxing-on-Windows.md` § 1.2):
+    /// a copy-up keeps a read-only, hidden, system, not-content-indexed or
+    /// temporary file what it was, as it keeps its data.
+    ///
+    /// In interpose mode the copy **is** where the branch keeps the object's
+    /// attributes, as it keeps its data and times: the forwarded handle is
+    /// on it, so `GetFileInformationByHandle` and `SetFileAttributesW` read
+    /// and set them there and the file system enforces them (a read-only
+    /// copy refuses a write open and a delete), and
+    /// [`Self::interposed_file_attributes`] reads them back for path queries
+    /// and listings. Best-effort: a copy whose attributes cannot be set keeps
+    /// the ones it was made with. A no-op off Windows and outside interpose
+    /// mode, where no copy is a host file of its own.
+    fn copy_lower_attributes_to_upper(&self, vfs_path: &Path) {
+        #[cfg(windows)]
+        {
+            if !self.config.interpose.enabled {
+                return;
+            }
+            let Some(lower) = self
+                .lower_fs
+                .as_deref()
+                .and_then(|lower_fs| lower_fs.file_attributes(vfs_path).ok().flatten())
+            else {
+                return;
+            };
+            if let Some(upper) = self.backstore_path_for_vfs_path(vfs_path) {
+                if let Err(error) = crate::win_host_object::set_attributes(&upper, lower) {
+                    debug!(?upper, lower, %error, "copy-up: could not give the copy its attributes");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = vfs_path;
+    }
+
+    /// Give the backstore object an interposed open has just created at
+    /// `upper` the attributes the open named (`attributes`, `NtCreateFile`'s
+    /// `FileAttributes`; 0 names none), as the host's file system gives them
+    /// to a new object: the settable ones, and `FILE_ATTRIBUTE_ARCHIVE` for a
+    /// file, which a new file has — but a file's `FILE_ATTRIBUTE_READONLY`,
+    /// which would refuse the open that created it
+    /// ([`WindowsOpenTarget::created`]). Best-effort, like a copy-up's
+    /// ([`Self::copy_lower_attributes_to_upper`]). A no-op off Windows.
+    fn give_new_object_attributes(upper: &Path, attributes: u32, is_dir: bool) {
+        #[cfg(windows)]
+        {
+            use crate::win_host_object::{ATTRIBUTE_NORMAL, SETTABLE_ATTRIBUTES};
+            const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+            const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
+            let mut named = attributes & SETTABLE_ATTRIBUTES & !ATTRIBUTE_NORMAL;
+            if !is_dir {
+                named &= !FILE_ATTRIBUTE_READONLY;
+            }
+            if named == 0 {
+                return;
+            }
+            let attributes = if is_dir {
+                named
+            } else {
+                named | FILE_ATTRIBUTE_ARCHIVE
+            };
+            if let Err(error) = crate::win_host_object::set_attributes(upper, attributes) {
+                debug!(?upper, attributes, %error, "create: could not give the object its attributes");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (upper, attributes, is_dir);
     }
 
     /// The host identity a node copied up from the lower-layer object at
@@ -3955,6 +4031,217 @@ impl FsCore {
                 }
             })
             .collect()
+    }
+
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the workspace object `path`
+    /// names in `branch` (a path of the branch, as
+    /// [`Self::object_identity_in_branch`] takes it), as the host reports an
+    /// object's own (`Local-Sandboxing-on-Windows.md` § 1.2): a lower-layer
+    /// object nothing in the session has copied up reports the host
+    /// object's; an object of the branch reports its copy's in the backstore,
+    /// where an interposed copy-up put the host object's
+    /// ([`Self::copy_lower_attributes_to_upper`]), an interposed create the
+    /// open's, and where the session's own changes are made — through the
+    /// forwarded handle, on that copy. The branch root is the workspace
+    /// directory the program reaches it as, and reports that directory's.
+    ///
+    /// `None` when the platform has no such attributes (everywhere but
+    /// Windows), for an object with no copy of its own (outside interpose
+    /// mode, or a link node — whose attributes are the link's), and for a
+    /// name that does not exist; the caller then reports what the object's
+    /// kind implies.
+    pub fn file_attributes_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> Option<u32> {
+        let user_opt = self.user_for_process(pid);
+        let is_root = path.components().all(|c| matches!(c, std::path::Component::RootDir));
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok(_) if is_root => self.lower_fs.as_ref()?.file_attributes(path).ok().flatten(),
+            Ok(_) => self.upper_file_attributes(path),
+            Err(FsError::NotFound) => {
+                if !self.should_fallback_to_lower_for_branch(branch)
+                    || self.is_whiteout_in_branch(branch, path)
+                {
+                    return None;
+                }
+                self.lower_fs.as_ref()?.file_attributes(path).ok().flatten()
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// [`Self::file_attributes_in_branch`] for each of `names` in the
+    /// directory `dir`, in order, from at most two listings — the
+    /// directory's copy in the backstore for the entries of the branch, the
+    /// lower directory for the others — not from one query per entry.
+    pub fn child_file_attributes_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        dir: &Path,
+        names: &[&str],
+    ) -> Vec<Option<u32>> {
+        let user_opt = self.user_for_process(pid);
+        let cs = self.case_sensitivity();
+        let listing_of = |entries: Vec<(String, u32)>| -> HashMap<String, u32> {
+            entries
+                .into_iter()
+                .map(|(name, attributes)| (crate::casefold::fold_key(&name, cs), attributes))
+                .collect()
+        };
+        let mut upper: Option<HashMap<String, u32>> = None;
+        let mut lower: Option<HashMap<String, u32>> = None;
+        names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                let key = crate::casefold::fold_key(name, cs);
+                match self.resolve_path_impl(branch, &path, user_opt.clone()) {
+                    Ok(_) => upper
+                        .get_or_insert_with(|| listing_of(self.upper_dir_file_attributes(dir)))
+                        .get(&key)
+                        .copied(),
+                    Err(FsError::NotFound) => {
+                        if !self.should_fallback_to_lower_for_branch(branch)
+                            || self.is_whiteout_in_branch(branch, &path)
+                        {
+                            return None;
+                        }
+                        let lower_fs = self.lower_fs.as_ref()?;
+                        lower
+                            .get_or_insert_with(|| {
+                                listing_of(lower_fs.file_attributes_in(dir).unwrap_or_default())
+                            })
+                            .get(&key)
+                            .copied()
+                    }
+                    Err(_) => None,
+                }
+            })
+            .collect()
+    }
+
+    /// The attributes of the backstore copy of the branch object at
+    /// `vfs_path` ([`Self::file_attributes_in_branch`]); `None` outside
+    /// interpose mode, off Windows, or when the object has no copy.
+    fn upper_file_attributes(&self, vfs_path: &Path) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            if !self.config.interpose.enabled {
+                return None;
+            }
+            let upper = self.backstore_path_for_vfs_path(vfs_path)?;
+            crate::win_host_object::attributes(&upper).ok()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = vfs_path;
+            None
+        }
+    }
+
+    /// The attributes of the entries of the backstore copy of the branch
+    /// directory `vfs_dir`, from one listing; empty where
+    /// [`Self::upper_file_attributes`] has none.
+    fn upper_dir_file_attributes(&self, vfs_dir: &Path) -> Vec<(String, u32)> {
+        #[cfg(windows)]
+        {
+            if !self.config.interpose.enabled {
+                return Vec::new();
+            }
+            let Some(upper) = self.backstore_path_for_vfs_path(vfs_dir) else {
+                return Vec::new();
+            };
+            crate::win_host_object::list_dir(&upper)
+                .map(|entries| entries.into_iter().map(|e| (e.name, e.attributes)).collect())
+                .unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = vfs_dir;
+            Vec::new()
+        }
+    }
+
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the object an interposed
+    /// process names `path` (a host path; links of the branch followed but
+    /// a final one, as [`Self::lstat`] takes it) — what its path queries
+    /// (`GetFileAttributesW`, `NtQueryAttributesFile`) report. A workspace
+    /// object's are [`Self::file_attributes_in_branch`]; an object outside
+    /// the workspace is the host's own and reports the host's (an
+    /// overlay-backed cache entry its copy's once it has one). `None` as
+    /// there, and for a blacklisted path.
+    pub fn interposed_file_attributes(&self, pid: &PID, path: &Path) -> Option<u32> {
+        let expanded = self.expand_links_for(pid, path, false).ok()?;
+        self.interposed_file_attributes_expanded(pid, &expanded)
+    }
+
+    /// The body of [`Self::interposed_file_attributes`], on a path whose
+    /// branch links but a final one are already followed.
+    fn interposed_file_attributes_expanded(&self, pid: &PID, expanded: &Path) -> Option<u32> {
+        let branch = self.branch_for_process(pid);
+        if self.config.interpose.enabled {
+            match self.classify_path(branch, expanded) {
+                PathCategory::Blacklisted => return None,
+                PathCategory::Workspace => {}
+                PathCategory::OverlayBackedCache => {
+                    return self.host_file_attributes(
+                        &self
+                            .interpose_upper_path(expanded)
+                            .ok()
+                            .flatten()
+                            .filter(|upper| upper.symlink_metadata().is_ok())
+                            .unwrap_or_else(|| expanded.to_path_buf()),
+                    );
+                }
+                PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                    return self.host_file_attributes(expanded);
+                }
+            }
+        }
+        let vfs_path = self.effective_vfs_path(expanded).ok()?;
+        self.file_attributes_in_branch(branch, pid, &vfs_path)
+    }
+
+    /// `GetFileAttributesW` of the host object at `path`; `None` off Windows.
+    fn host_file_attributes(&self, path: &Path) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            crate::win_host_object::attributes(path).ok()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// The attributes of the objects the entries of the directory handle
+    /// `handle_id` name ([`Self::child_file_attributes_in_branch`]), for
+    /// `names` — the entries a listing of it returned — in order; `None`
+    /// for each entry of a listing outside the workspace.
+    pub fn listing_file_attributes(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        names: &[&str],
+    ) -> FsResult<Vec<Option<u32>>> {
+        let listed = {
+            let handles = self.handles.lock().unwrap();
+            match &handles.get(&handle_id).ok_or(FsError::InvalidArgument)?.kind {
+                HandleType::Directory { listed, .. } => listed.clone(),
+                HandleType::File { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+        Ok(match listed {
+            Some((branch, dir)) if !names.is_empty() => {
+                self.child_file_attributes_in_branch(branch, pid, &dir, names)
+            }
+            _ => vec![None; names.len()],
+        })
     }
 
     /// A node's [`ObjectIdentity`]: the host object it was copied up from,
@@ -8540,11 +8827,28 @@ impl FsCore {
         path: &Path,
         flags: u32,
     ) -> Result<WindowsOpenTarget, FsError> {
+        self.fd_open_windows_resolve_target_with_attributes(pid, path, flags, 0)
+    }
+
+    /// [`Self::fd_open_windows_resolve_target`] for an open that names
+    /// `FILE_ATTRIBUTE_*` bits (`NtCreateFile`'s `FileAttributes`): a
+    /// workspace object the open creates is created with them, as the host
+    /// creates one — the settable ones, a new file archive too
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2). `0` names none. An existing
+    /// object's attributes are not the resolver's business: the open of its
+    /// copy applies them as the host's file system does.
+    pub fn fd_open_windows_resolve_target_with_attributes(
+        &self,
+        pid: u32,
+        path: &Path,
+        flags: u32,
+        attributes: u32,
+    ) -> Result<WindowsOpenTarget, FsError> {
         let branch_id = self.branch_for_process(&PID::new(pid));
         let follow_final = (flags & platform::O_NOFOLLOW) == 0;
         let (expanded, hops) = self.expand_branch_links_counted(branch_id, path, follow_final)?;
         let (backstore_path, created) =
-            self.fd_open_windows_resolve_expanded(pid, &expanded, flags, hops)?;
+            self.fd_open_windows_resolve_expanded(pid, &expanded, flags, hops, attributes)?;
         let reparse_tag = if follow_final {
             0
         } else {
@@ -8605,6 +8909,7 @@ impl FsCore {
         path: &Path,
         flags: u32,
         links_crossed: u32,
+        attributes: u32,
     ) -> Result<(PathBuf, Option<bool>), FsError> {
         // 1. Blacklist enforcement.  Done first so a blacklisted path never
         //    reaches the lower-FS / backstore code at all.
@@ -8852,6 +9157,7 @@ impl FsCore {
                                         path,
                                         flags,
                                         links_crossed,
+                                        attributes,
                                     );
                                 }
                                 return Err(FsError::NotFound);
@@ -8919,6 +9225,7 @@ impl FsCore {
                                 } else {
                                     std::fs::File::create(&upper_path).map_err(FsError::Io)?;
                                 }
+                                Self::give_new_object_attributes(&upper_path, attributes, want_dir);
                                 let mut new_attrs = synthesize_new_file_attrs();
                                 new_attrs.is_dir = want_dir;
                                 if want_dir {
@@ -8945,6 +9252,7 @@ impl FsCore {
                     } else {
                         std::fs::File::create(&upper_path).map_err(FsError::Io)?;
                     }
+                    Self::give_new_object_attributes(&upper_path, attributes, want_dir);
                     let mut new_attrs = synthesize_new_file_attrs();
                     new_attrs.is_dir = want_dir;
                     if want_dir {
@@ -12579,7 +12887,29 @@ impl FsCore {
     pub fn lstat(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
-        let path: &Path = &expanded;
+        self.lstat_expanded(pid, &expanded)
+    }
+
+    /// [`Self::lstat`] with the object's Windows attributes
+    /// ([`Self::interposed_file_attributes`]), from one walk of the path —
+    /// what an interposed path query (`GetFileAttributesW`,
+    /// `NtQueryAttributesFile`) reports.
+    pub fn lstat_with_file_attributes(
+        &self,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(StatData, Option<u32>)> {
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let stat = self.lstat_expanded(pid, &expanded)?;
+        Ok((
+            stat,
+            self.interposed_file_attributes_expanded(pid, &expanded),
+        ))
+    }
+
+    /// The body of [`Self::lstat`], on a path whose branch links but a final
+    /// one are already followed.
+    fn lstat_expanded(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
