@@ -1,0 +1,40 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-native-root"
+description = "TPWI M23 (local_native_operator_private): the non-replaceable native root of trust. External measurement of the running artifact, transparency-log inclusion against a locally pinned checkpoint, a pin/verifier policy store an AH deployment cannot rewrite, the old-verifier-gates-the-upgrade rule, and the local_device_secret M9's two-factor derivation requires."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# M9's seam: `LocalDeviceSecretSource`, `ClientRoot`, `DeviceSecretRequest`.
+# M23 implements it; M9 must not implement any of the mechanism.
+ah-vault = { workspace = true }
+
+# HKDF-SHA-256 with a mandatory domain-separation label — the same primitive the
+# vault's own combiner uses, so the device secret is bound to the measured hash
+# by the crate that already owns key derivation rather than by a second HKDF.
+ah-vault-crypto = { workspace = true }
+
+# M13's RFC 6962 transparency log. Deliberately a dependency rather than a
+# second implementation: an inclusion proof this crate verified against a root
+# M13's log did not produce would be a transparency claim with two sources of
+# truth. See `src/log.rs`.
+ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+
+# The release entry a log leaf is taken over, and the on-disk pin policy.
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+thiserror = { workspace = true }
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
+
+# A regular dependency, not a dev-dependency, because `src/test_support.rs` is
+# always compiled: the integration tests in `tests/` need the same fixture store
+# the unit tests use, and a second copy of a fixture that installs artifacts and
+# measures them is a second instrument nobody calibrated.
+tempfile = { workspace = true }

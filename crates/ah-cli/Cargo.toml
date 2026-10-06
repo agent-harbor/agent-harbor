@@ -390,6 +390,11 @@ flate2 = "1"
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
+# TPWI M23: the native root of trust that gates credential unwrap on a local
+# executor launch. Depended on here because `ah agent start` is the production
+# path that unlocks the device vault in order to hand credential material to a
+# locally launched agent, and a gate nothing calls is not a gate.
+ah-native-root = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session

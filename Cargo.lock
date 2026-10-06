@@ -1196,6 +1196,7 @@ dependencies = [
  "ah-migrate",
  "ah-mux",
  "ah-mux-core",
+ "ah-native-root",
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-platform-api",
@@ -2571,6 +2572,20 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-native-root"
+version = "0.6.1"
+dependencies = [
+ "ah-platform-api",
+ "ah-vault",
+ "ah-vault-crypto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]
