@@ -7068,8 +7068,20 @@ done
     );
 }
 
-/// Exercises two real wrapper invocations and a daemon-shaped live child. The
-/// inner wrapper's startup and exit cleanup must leave the outer child alive.
+/// Exercises two real wrapper invocations, a daemon-shaped live child and a
+/// leaked temp directory inside the outer suite's run root. The inner wrapper's
+/// startup and exit cleanup must leave BOTH alive.
+///
+/// The temp-root half is the second nesting leak this covers. `TMPDIR` is the
+/// outer suite's `run-<pid>` root by the time a test invokes the wrapper again,
+/// and the stale-temp sweep used to take that inherited value as its own: a
+/// nested invocation deleted the enclosing run's live `tempfile::TempDir`
+/// fixtures as soon as the run outlived `AH_TEST_TEMP_CLEANUP_MINUTES` (2h),
+/// and paid a `mount` + `ps -A` + `du -sk` probe per directory on the way,
+/// which is what timed out every `run_test_suite_*` case here late in a long
+/// run. An aged, marker-bearing directory is the exact shape the sweep claims,
+/// so planting one is what distinguishes "declined the outer namespace" from
+/// "found nothing to do".
 ///
 /// @tag process-lifecycle
 /// @tag nested-cargo
@@ -7117,6 +7129,12 @@ run_root=$2
 nested_wrapper=$3
 nested_log=$4
 readiness_file=$5
+# A leaked `tempfile::TempDir` of the LIVE outer suite: inside the run root the
+# outer wrapper just exported as TMPDIR, carrying the marker the stale-temp
+# sweep keys on, and older than the sweep's default 2h age gate.
+outer_leaked_tmp="$TMPDIR/.tmpOuterSuiteFixture"
+mkdir -p "$outer_leaked_tmp/.agent-harbor"
+touch -d '-5 hours' "$outer_leaked_tmp"
 AH_TEST_PARENT_DEATH_READY_FILE="$readiness_file" "$fake_ah" \
   --log-file "$run_root/ah-home/daemon.log" \
   daemon serve --daemon-child \
@@ -7142,6 +7160,12 @@ printf 'outer_run_id=%s fixture_pid=%s\n' "$AH_TEST_SUITE_RUN_ID" "$fixture_pid"
 "$nested_wrapper" true >>"$nested_log" 2>&1
 kill -0 "$fixture_pid"
 printf 'outer fixture survived nested startup and exit cleanup\n' >>"$nested_log"
+if [[ -d "$outer_leaked_tmp" ]]; then
+  printf 'outer temp root survived nested startup and exit cleanup\n' >>"$nested_log"
+else
+  printf 'nested wrapper swept %s out of the live outer run root\n' \
+    "$outer_leaked_tmp" >>"$nested_log"
+fi
 cleanup_fixture
 trap - EXIT
 "#;
@@ -7190,6 +7214,11 @@ trap - EXIT
     assert!(
         nested_output.contains("outer fixture survived nested startup and exit cleanup"),
         "nested wrapper did not preserve the outer suite process; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        nested_output.contains("outer temp root survived nested startup and exit cleanup"),
+        "nested wrapper swept the live outer suite's temp root; {}",
         test_log_context(&log)
     );
 }

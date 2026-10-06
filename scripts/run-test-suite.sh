@@ -244,7 +244,53 @@ cleanup_test_processes() {
 }
 
 cleanup_test_processes startup
-"$(dirname "$0")/cleanup-agent-harbor-test-tempdirs.sh" || true
+
+# ── Stale temp-dir sweep: platform temp root only ─────────────────────────
+# cleanup-agent-harbor-test-tempdirs.sh reclaims Agent Harbor-marked directories
+# that a CRASHED run left in the PLATFORM temp root (the AgentHarborFS/sandbox
+# prefixes and `.tmp*` marker dirs it lists). It defaults its root to TMPDIR,
+# and it must never be handed a suite's per-run temp root: that root is a LIVE
+# namespace holding the `tempfile::TempDir` fixtures of every test currently
+# executing, and the sweep's age gate (AH_TEST_TEMP_CLEANUP_MINUTES, 2h by
+# default) stops protecting them as soon as the run itself outlives the gate.
+#
+# A nested wrapper inherits exactly that: test binaries invoke this script while
+# the outer nextest process is still running, so TMPDIR points at the ENCLOSING
+# suite's `run-<pid>` root. Sweeping it deleted the outer run's live fixtures —
+# one observed nested invocation removed 169 directories out from under the
+# suite that spawned it — and paid a `mount` + `ps -A` + `du -sk` probe per
+# directory, which stretched a single wrapper invocation from ~3s to over a
+# minute late in a long run and timed out every `run_test_suite_*` case in
+# crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs. The
+# per-worktree block below already prunes its own aged `run-*` roots, so
+# declining them here reclaims nothing less.
+#
+# Two independent recognizers, because neither alone is complete. The inherited
+# AH_TEST_TMPDIR names the outer run root exactly, whatever it is called — but
+# tests that probe this wrapper's own defaults clear that variable while TMPDIR
+# still points into the live root. The name shape catches those, and it is the
+# shape this very script hands out a few blocks below.
+_tempdir_sweep_root="${AH_TEST_TEMP_ROOT:-${TMPDIR:-/tmp}}"
+_tempdir_sweep_declined=""
+if [[ -n "$_inherited_test_tmpdir" ]] &&
+  [[ "$_tempdir_sweep_root" == "$_inherited_test_tmpdir" ||
+    "$_tempdir_sweep_root" == "$_inherited_test_tmpdir"/* ]]; then
+  _tempdir_sweep_declined="inherited AH_TEST_TMPDIR"
+else
+  case "$_tempdir_sweep_root" in
+  # `<base>/.aht-<hash>/run-<pid>` everywhere, `<volume>/ah-temp/<hash>/run-<pid>`
+  # on Windows. `case` globs span `/`, so a path deeper inside a run root matches.
+  */.aht-*/run-* | */ah-temp/*/run-*)
+    _tempdir_sweep_declined="per-run temp root name shape"
+    ;;
+  esac
+fi
+if [[ -n "$_tempdir_sweep_declined" ]]; then
+  echo "Skipping stale temp sweep: $_tempdir_sweep_root is a live suite run root ($_tempdir_sweep_declined)" >&2
+else
+  AH_TEST_TEMP_ROOT="$_tempdir_sweep_root" \
+    "$(dirname "$0")/cleanup-agent-harbor-test-tempdirs.sh" || true
+fi
 cleanup_test_suite() {
   local status=$?
   rm -f "$_suite_owner_file"
