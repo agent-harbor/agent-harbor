@@ -226,7 +226,7 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 | **Testing Philosophy**                 | [`docs/contributors/Designing-Automated-Tests.md`](../../docs/contributors/Designing-Automated-Tests.md)     |
 | **Implementation Campaign**            | [`milestones/AH-Lib-Prompt-Delivery.milestones.org`](../../milestones/AH-Lib-Prompt-Delivery.milestones.org) |
 
-## Planned Changes: Practice-Based System Prompts
+## Planned Changes: Enabled Practices
 
 ☐ Assemble system prompts at session creation from the base full/lite prompt,
 role prompt, and typed enabled practices resolved through Agent Harbor
@@ -236,5 +236,8 @@ practice contributions; mandatory platform and workflow rules remain in the base
 
 ☐ Ship the agents branch workflow and reprobuild guidance as independently
 selectable practices. Project-specific infrastructure stays in overlays.
-`ah repo init` populates the same typed selections used by later launchers.
-See [Enabled Practices](Enabled-Practices.md) for the proposed contract.
+`ah repo init` populates selections used by launchers and the server. Practices
+also contribute owned schedules and persistent controllers: automatic promotion
+for the agents branch workflow and an independently enabled workspace Coordinator.
+See [Enabled Practices](Enabled-Practices.md) and
+[Server-Initiated Workflows](../Server-Initiated-Workflows.md).

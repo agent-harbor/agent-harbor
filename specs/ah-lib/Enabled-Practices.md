@@ -1,13 +1,15 @@
 # Enabled Practices
 
-> **Status:** ☐ Proposed configuration and prompt assembly; not implemented.
+<!-- cspell:words fixpoint -->
+
+> **Status:** ☐ Proposed practices, prompt assembly, and server automation; not implemented.
 
 ## Overview
 
-An enabled practice is a user-selected development convention whose typed
-configuration determines which instructions ah-lib contributes to an agent's
-system prompt. Branching models and build tools are choices; independent
-practices can be booleans; selected practices can have scalar parameters.
+An enabled practice is a user-selected development convention with typed
+configuration. It can contribute prompt instructions, scheduled tasks, and
+persistent server workflows. Branching models and build tools are choices;
+independent practices can be booleans; selected practices can have scalar parameters.
 `ah repo init` persists these selections through Agent Harbor configuration.
 Practices are distinct from skills (capabilities) and extensions (bundles).
 
@@ -17,7 +19,10 @@ Practices are distinct from skills (capabilities) and extensions (bundles).
   in the existing configuration system.
 - Assemble ah-lib system prompts from the effective practices for each session,
   without imposing an organisation's branching model on every user.
-- Offer the agents branch workflow and reprobuild as optional practices.
+- Offer the agents branch workflow, reprobuild, and workspace Coordinator as
+  independent practices.
+- Reconcile practice-owned server automation, including automatic promotion
+  campaigns whenever `agents` is ahead of `dev`.
 - Record a milestone file's landing branch when implementation starts, with
   configurable immediate commit and push of that metadata transition.
 - Make repository initialization populate the same configuration used by later
@@ -44,6 +49,10 @@ integration-branch = "agents"
 [practices.build]
 tool = "reprobuild"
 
+[practices.coordinator]
+enabled = true
+context-token-budget = 24000
+
 [practices.milestones]
 publish-landing-branch-on-start = true
 ```
@@ -51,23 +60,26 @@ publish-landing-branch-on-start = true
 | Key                                                    | Type                                                                     | Meaning                                                                                        |
 | ------------------------------------------------------ | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
 | `practices.spec-driven-development`                    | Boolean                                                                  | Include the selectable spec-driven development guidance.                                       |
-| `practices.branching.model`                            | Choice: `none`, `feature-branches`, `agents-branch-workflow`             | Select one branching model. `none` contributes no branching instructions.                      |
+| `practices.branching.model`                            | Choice: `none`, `feature-branches`, `agents-branch-workflow`             | Select branching instructions and server automation; `none` disables both.                     |
 | `practices.branching.repository-class`                 | Choice: `product`, `specification`, `infrastructure`, `third-party-fork` | Required parameter when the agents branch workflow is selected.                                |
 | `practices.branching.integration-branch`               | Optional string                                                          | Shared landing branch permitted by the selected model.                                         |
 | `practices.build.tool`                                 | Choice: `none`, `reprobuild`, `custom`                                   | Select build-tool guidance. `custom` uses a registered project overlay practice.               |
 | `practices.milestones.publish-landing-branch-on-start` | Boolean, default `false`                                                 | Immediately commit and push a newly assigned landing branch before dispatching implementation. |
+| `practices.coordinator.enabled`                        | Boolean, default `false`                                                 | Maintain the persistent workspace Coordinator.                                                 |
+| `practices.coordinator.context-token-budget`           | Positive integer, required when enabled                                  | Compaction budget in tokens, subject to agent/fork capacity.                                   |
 
 A practice definition declares its stable identifier, value type, default,
 allowed choices or scalar bounds, applicability, dependencies, conflicts, and
-prompt resources. Scalars may be strings, integers, numbers, or durations as
+contributions: prompt resources, schedule templates, or persistent controller
+definitions (scope, condition, workflow, completion predicate). Scalars may be strings, integers, numbers, or durations as
 appropriate; they MUST NOT be coerced into booleans or treated as practice IDs.
 Choices select exactly one variant. Boolean `false` and choice `none` suppress
-that practice's prompt contribution, including inherited contributions.
+all contributions from that practice, including inherited contributions.
 
 Merge scalar leaves using the normal configuration precedence. Type-check all
 supplied values; after merging, check required parameters and cross-practice
 constraints for the selected variants. Parameters inherited for an inactive
-variant contribute no instructions and are reported as inactive in configuration
+variant contribute no behavior and are reported as inactive in configuration
 explanations. Unknown identifiers, invalid choices, missing required parameters,
 and conflicting active practices are errors before session launch.
 
@@ -77,6 +89,41 @@ The agents branch workflow and reprobuild require explicit selection.
 New practice definitions can ship in ah-lib or be supplied through its existing
 replacement and overlay mechanisms. Definitions and fragments remain versioned
 runtime assets; user selections and parameters remain configuration values.
+
+### Server-managed contributions
+
+The server reconciles effective practices for enrolled repositories/workspaces
+at configuration changes, startup, and periodic repair. CLI-only overrides affect
+the invoking session; durable server contributions require persisted configuration.
+
+- Use stable `(tenant, practice, contribution, scope)` identities. Upsert owned
+  schedules/controllers; never duplicate or modify manually created resources.
+- Practice-owned schedules use [Scheduled Tasks](../Scheduled-Tasks.md).
+  Persistent controllers use [Server-Initiated Workflows](../Server-Initiated-Workflows.md).
+- Enabling the practice authorizes its declared automation within the configured
+  principal's existing permissions and budgets. No approval per campaign is needed;
+  required repository approvals and security gates still apply.
+- Disabling stops new launches and pauses owned workflows at a safe checkpoint;
+  retain sessions, commits, PRs, and recovery state. Re-enabling resumes them.
+  Configuration generations fence obsolete controllers; disabling takes effect
+  even when an existing session retains its original prompt snapshot.
+- Explain contributions, observed state, task/session IDs, and blockers through
+  ordinary configuration and task observability. A local-only installation records
+  server contributions as inactive until an authorised server manages the scope.
+
+### Coordinator practice
+
+`practices.coordinator.enabled` maintains one persistent
+[Coordinator](../Coordinator-Agent.md) per workspace. It consumes the wide event
+feed, provides cited overviews, and messages affected sessions. It is independent
+of branching and is not the Auditor that verifies implementation evidence.
+
+Use the server controller to create/resume its durable session and subscription;
+wake it through `Session.deliver` when unread events exist. Persist the feed cursor
+and activity references; replay after restart without losing unprocessed events.
+Apply its context-token budget and the Coordinator spec's compaction/capability
+contract. Disable pauses ingestion and the owned session; re-enable catches up
+from the cursor. Promotion campaigns remain functional without a Coordinator.
 
 ### Dynamic system prompt assembly
 
@@ -121,6 +168,11 @@ Practice settings do not grant permission to run a command or bypass a gate.
   commits. Catch up by merging the mainline, without rebasing reviewed work.
 - Direct-push branches land by fast-forward. No gate bypass or destructive
   force-push. Integration branches must match the selected model and class.
+
+For enrolled product repositories, enabling `agents-branch-workflow` also enables
+[automatic promotion](../Server-Initiated-Workflows.md#agents-to-dev-promotion).
+The server tracks divergence and drives promotion campaigns to a fixpoint.
+Other repository classes register no agents-to-dev controller.
 
 Project-specific settings remain overlays. Branching and build practices are
 independent. The reprobuild practice supplies environment, build, and verification
@@ -174,8 +226,8 @@ branches to unrelated pages; inherited designations are not copied needlessly.
 ### Repository initialization
 
 `ah repo init` populates practices at repository scope through the normal
-configuration writer, then uses that effective configuration for prompt assembly
-and scaffolding. The same practice definitions supply setup questions, choices,
+configuration writer, then uses that effective configuration for prompt assembly,
+scaffolding, and declared server contributions in enrolled scopes. The same practice definitions supply setup questions, choices,
 validation, and defaults; repo-init flags are inputs to this schema rather than
 an independent set of prompt fragments. Retain existing tooling flags and map
 them to registered practices as those definitions become available.
@@ -184,9 +236,9 @@ Explain inferred selections from existing repository files and let the user
 choose them; detection alone does not enable a practice. Existing explicit values
 survive repeat initialization unless the user supplies a replacement. Report
 conflicts with pins or incompatible selections before making changes. Dry run
-shows the proposed configuration delta and composed prompt without writing files,
-creating branches, committing, pushing, or launching an agent. Later config
-changes affect new sessions without requiring repo init to run again.
+shows the configuration delta, composed prompt, and server contributions without writing files,
+creating branches, committing, pushing, or registering automation. Later config
+changes update server contributions and new sessions without rerunning repo init.
 
 ## Acceptance Criteria
 
@@ -201,11 +253,19 @@ changes affect new sessions without requiring repo init to run again.
   follow the specified transition rules.
 - Real local Git remotes verify publication, hook refusal, unrelated dirty work,
   retries after push failure, concurrent starts, and PR-gated routing.
+- Practice-owned schedules/controllers reconcile idempotently across enable,
+  disable, re-enable, scope changes, and server restarts.
+- Level-triggered promotions converge after finite incoming work; duplicated or
+  missed events, concurrent servers, and failures cannot duplicate campaigns.
+- Coordinator enable/disable preserves its identity, cursor, and compaction
+  budget; Auditor behavior and promotion do not depend on it.
 - Repo init writes typed selections once, preserves existing selections on rerun,
   and produces a read-only configuration delta in dry run.
 
 ## Related Specifications
 
+- [Server-initiated workflows](../Server-Initiated-Workflows.md)
+- [Coordinator](../Coordinator-Agent.md)
 - [Configuration](../Configuration.md)
 - [ah-lib overview](ah-lib-overview.md)
 - [Repository initialization](../CLI/repo.md#ah-repo-init)

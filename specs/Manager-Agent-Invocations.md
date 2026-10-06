@@ -187,3 +187,12 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
   continuation is delivered as a `Manager` participant (`[from: Manager]`), and the
   resolved `{{SENDER_IDENTITY}}` of an upstream channel message may be relayed through
   as a nested attribution.
+
+## Planned Changes: Server-Initiated Campaigns
+
+☐ A server controller may invoke a Manager/supervisor for a durable condition,
+including agents-to-dev promotion. Inject scope, observed revisions, checkpoint,
+and completion predicate; resume the existing campaign instead of creating one
+per notification. A workspace Coordinator, when enabled, can seed the Manager
+through the existing fork mechanism. See
+[Server-Initiated Workflows](Server-Initiated-Workflows.md).

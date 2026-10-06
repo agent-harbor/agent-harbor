@@ -201,31 +201,31 @@ Worked examples:
 # Every hour, at minute 0 (cron)
 trigger:
   Cron:
-    expression: "0 * * * *"
-timezone: "UTC"
+    expression: '0 * * * *'
+timezone: 'UTC'
 jitter_secs: 30
 
 # Every weekday at 9:15 AM Berlin time
 trigger:
   Cron:
-    expression: "15 9 * * 1-5"
-timezone: "Europe/Berlin"
+    expression: '15 9 * * 1-5'
+timezone: 'Europe/Berlin'
 jitter_secs: 0
-natural_language_hint: "every weekday at 9:15am Berlin time"
+natural_language_hint: 'every weekday at 9:15am Berlin time'
 
 # Every two hours, anchored to a specific epoch start
 trigger:
   Interval:
-    iso8601_duration: "PT2H"
-    anchor: "2026-01-01T00:00:00Z"
-timezone: "UTC"
+    iso8601_duration: 'PT2H'
+    anchor: '2026-01-01T00:00:00Z'
+timezone: 'UTC'
 jitter_secs: 120
 
 # RFC 5545 RRULE: first Monday of every month at 09:00 Europe/London
 trigger:
   RRule:
-    rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0"
-timezone: "Europe/London"
+    rrule: 'FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0'
+timezone: 'Europe/London'
 ```
 
 #### Cron syntax accepted
@@ -905,3 +905,12 @@ Berlin")` returns the cron `0 9 * * 1-5` with
   extensions
 - [WebUI-PRD](WebUI-PRD.md) — Scheduled Tasks dashboard view +
   Options dialog extensions
+
+## Planned Changes: Practice-Owned Schedules
+
+☐ Enabled practices may contribute schedule templates. Reconcile them by stable
+practice/scope identity; preserve manually created schedules. See
+[Enabled Practices](ah-lib/Enabled-Practices.md#server-managed-contributions).
+
+Level-triggered conditions use
+[Server-Initiated Workflows](Server-Initiated-Workflows.md), not schedule occurrences.

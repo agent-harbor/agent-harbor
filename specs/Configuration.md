@@ -2163,17 +2163,24 @@ This automatically creates the nested JSON structure:
 
 ## Planned Changes: Enabled Practices
 
-☐ Add typed `[practices]` settings for dynamically assembled ah-lib prompts.
+☐ Add typed `[practices]` settings for ah-lib prompts, owned schedules, and
+persistent server workflows.
 Practices include independent booleans, mutually exclusive choices (such as
 branching model and build tool), and scalar parameters for selected practices.
 They use the existing configuration scopes, precedence, validation, origin
 reporting, and non-overridable pins. `ah repo init` populates repository-scope
-selections; subsequent configuration edits control new sessions.
+selections; subsequent edits reconcile server contributions and new sessions.
 
 ☐ Add `practices.milestones.publish-landing-branch-on-start` (boolean, default
 `false`) to control immediate commit and publication of the optional milestone
 `:landing_branch:` assignment at actual implementation start.
 
-The proposed schema, prompt assembly, and publication semantics are defined in
+☐ Add `practices.coordinator.enabled` (boolean, default `false`) and
+`practices.coordinator.context-token-budget` (positive integer, required when
+enabled) for the persistent workspace Coordinator, independently of the Auditor.
+Selecting the agents branch workflow enables automatic promotion controllers for
+enrolled product repositories.
+
+The proposed schema, contribution lifecycle, and publication semantics are defined in
 [Enabled Practices](ah-lib/Enabled-Practices.md). These keys are planned, not
 part of the implemented configuration inventory.

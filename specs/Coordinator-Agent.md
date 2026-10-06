@@ -121,7 +121,7 @@ Two uses, both relying on the existing session-fork machinery
 2. **The Coordinator forking itself** to do something bounded — investigate one
    question, draft one intervention — without spending its own accumulated context on
    the digression. This is expected to be its common tactic, and it is the reason
-   forking matters more here than for other roles: the Coordinator's context *is* its
+   forking matters more here than for other roles: the Coordinator's context _is_ its
    product, so anything that risks it should happen in a fork.
 
 Forking makes the Coordinator's compaction quality load-bearing for every Manager
@@ -138,7 +138,7 @@ second one sets the budget.
 
 **Lifetime cost grows faster than news volume.** Context grows roughly linearly in the
 number of events consumed, and every event re-reads the whole accumulated prefix, so
-cost over the agent's life is *quadratic* in news volume. Prompt caching changes the
+cost over the agent's life is _quadratic_ in news volume. Prompt caching changes the
 constant and not the shape: a cache read is a fraction of base input price, which buys
 a discount on a curve that still bends upward. Only a ceiling on context makes the cost
 linear in the news. This is why "the context window has not filled yet" is not a reason
@@ -146,7 +146,7 @@ to defer compaction — by the time the window is the binding problem, most of t
 has already been spent.
 
 Sparse wakeups make this worse rather than better. An oracle woken by news arriving
-further apart than the cache TTL pays a cache *write* on its entire prefix for each
+further apart than the cache TTL pays a cache _write_ on its entire prefix for each
 event, and a write costs more than uncached input does. A large-context agent woken
 every twenty minutes is close to the worst case for caching: it pays the write premium
 repeatedly and rarely collects the read discount.
@@ -157,7 +157,7 @@ whatever the parent is carrying, deducted from the child's window before it has 
 single file, so a Coordinator sitting at eighty per cent occupancy is individually
 healthy while producing forks with no room to work — and forking is supposed to be its
 common tactic. The usual policy of compacting when nearly full is therefore precisely
-wrong here. The ceiling is *the window minus what a real task needs*, not a fraction of
+wrong here. The ceiling is _the window minus what a real task needs_, not a fraction of
 the window.
 
 ### The policy: a fixed token budget
@@ -201,7 +201,7 @@ a file. The mitigation is writing it down, not remembering harder.
 
 Both are prerequisites to running one continuously.
 
-**There is no compaction configuration surface.** [Configuration.md](Configuration.md)
+**There is no implemented compaction configuration surface.** [Configuration.md](Configuration.md)
 defines no compaction keys; its only occurrence of the word is an unrelated "Compact
 Agent Catalog". The budget above is a number with nowhere to live.
 
@@ -209,7 +209,7 @@ Agent Catalog". The budget above is a number with nowhere to live.
 operation on a client's own context, so it is largely not expressible in the LLM API
 stream: the Active Proxy cannot cause one, and its `proxy-inject` tier can only ask an
 agent to do something the agent already has a way to do. None of the agents surveyed
-exposes compaction as a *tool* the model can call, so a budget cannot be enforced by
+exposes compaction as a _tool_ the model can call, so a budget cannot be enforced by
 the agent itself — it is substrate work, per agent, in the same shape as the capability
 tiers in [Agent-Notification-Channel.md](Agent-Notification-Channel.md):
 
@@ -227,7 +227,7 @@ channel exists wherever the trigger does. And the verb is not guessable across a
 so this table is a survey to be extended per agent, not a default to assume.
 
 Codex is the partial exception worth noting: its compaction involves a remote
-`/responses/compact` call, so a proxy can *observe* Codex compaction even though it
+`/responses/compact` call, so a proxy can _observe_ Codex compaction even though it
 cannot initiate compaction anywhere.
 
 ## Risks, stated plainly
@@ -264,5 +264,15 @@ one prompt, one configuration key and one Glossary entry.
 
 Two other uses of the word were deliberately **not** renamed, because they name
 different kinds of thing and no reader confuses them with an agent: `ah review`'s
-*coordinator branch* and coordinator worktree, and `ManagedLaunchCoordinator` in
+_coordinator branch_ and coordinator worktree, and `ManagedLaunchCoordinator` in
 session supervision.
+
+## Planned Changes: Coordinator Practice
+
+☐ `practices.coordinator.enabled` maintains this persistent workspace oracle;
+`practices.coordinator.context-token-budget` supplies its compaction budget.
+The server creates/resumes one durable workspace session, checkpoints the wide-feed
+cursor, and pauses/resumes ingestion on disable/re-enable. This is independent
+of the Auditor and automatic promotion workers. See
+[Enabled Practices](ah-lib/Enabled-Practices.md#coordinator-practice) and
+[Server-Initiated Workflows](Server-Initiated-Workflows.md#persistent-coordinator).

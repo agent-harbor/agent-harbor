@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review proposed Enabled-Practices.md requirements and design before implementation.
+  :next_steps: Review Enabled-Practices.md and Server-Initiated-Workflows.md before implementation.
   :last_updated: 2026-10-06
   :current_milestone: EP1
-  :executive_summary: Proposed typed practices, dynamic system prompts, repo initialization, and milestone landing-branch publication.
+  :executive_summary: Proposed typed practices, server controllers, automatic promotion, optional Coordinator, and milestone landing branches.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Configure agent development practices and record milestone landing branches at implementation start.
-  :related_specs: [[file:../specs/ah-lib/Enabled-Practices.md][Enabled Practices]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/Configuration.md][Configuration]]
+  :initiative_goals: Configure prompts and server automation through practices; reconcile promotion and Coordinator workflows; record milestone landing branches.
+  :related_specs: [[file:../specs/ah-lib/Enabled-Practices.md][Enabled Practices]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Coordinator-Agent.md][Coordinator]]
   :END:
 
   Implementation is pending specification review. Verification names below are
@@ -28,7 +28,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Review requirements and design; register typed practices and their defaults.
+    - [ ] Review requirements and design; register typed practices, prompt/schedule/controller contributions, and defaults.
     - [ ] Resolve boolean, choice, and scalar values with existing scopes, origins, and pins.
     - [ ] Validate active dependencies and conflicts; explain inactive parameters.
 
@@ -89,17 +89,77 @@
 ** EP4: Repo init configuration and documentation
    :PROPERTIES:
    :status: planned
-   :depends_on: EP1, EP2, EP3
+   :depends_on: EP1, EP2, EP3, EP5, EP6, EP7
    :complexity: medium
    :END:
 
 *** Deliverables
     - [ ] Populate repository practice selections through the configuration writer and map supported tooling flags.
     - [ ] Preserve existing selections on rerun; explain inferred choices and pin conflicts.
-    - [ ] Display configuration delta and assembled prompt on dry run without writes or launch.
+    - [ ] Display configuration delta, assembled prompt, and server contributions on dry run without writes, registration, or launch.
     - [ ] Update specs to implemented behavior and add implementation and integration-test links.
 
 *** Verification
     - test_name: e2e_practices_repo_init_persistence_and_dry_run
       description: Initialize a temporary repository, reload its config for a later launch, rerun with pinned selections, and verify dry run leaves filesystem and VCS unchanged.
+      status: pending
+
+** EP5: Practice-owned schedules and level-triggered server workflows
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP1, EP2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Reconcile owned schedules/controllers from persisted effective configuration in enrolled scopes.
+    - [ ] Persist bindings, authority, generations, fenced leases, launch intent, and idempotency keys.
+    - [ ] Reuse task/session creation, delivery, and supervision for checkpointed fixpoint workflows.
+    - [ ] Reconcile events, startup, periodic repair, disable/re-enable, and deliberate stops without lost obligations.
+
+*** Verification
+    - test_name: e2e_practices_server_binding_reconciliation
+      description: Use real configuration/task storage to verify owned resources, manual-resource preservation, pins, two-server races, obsolete-owner fencing, and disable/re-enable.
+      status: pending
+    - test_name: e2e_practices_level_triggered_session_recovery
+      description: Interrupt creation and reconciliation; verify stable task/session identity, coalesced/missed events, unknown observations, backoff, and deliberate-stop suppression.
+      status: pending
+
+** EP6: Automatic agents-to-dev promotion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Track eligible repository divergence and existing promotion obligations independently of webhook delivery.
+    - [ ] Adopt/create one dated promotion branch and one PR per fixed cut; drive verification/fix loops automatically.
+    - [ ] Check required gates, merge into dev, back-merge into agents, clean up, and re-evaluate divergence.
+    - [ ] Recover ambiguous external writes and preserve features arriving during promotion.
+
+*** Verification
+    - test_name: e2e_practices_agents_promotion_fixpoint
+      description: Use real Git remotes to verify fixed cuts, new feature arrivals, moving dev, branch/PR adoption, local gate failures, and eventual zero divergence after finite work.
+      status: pending
+    - test_name: e2e_practices_agents_promotion_restart_and_races
+      description: Interrupt branch/PR creation, merge, back-merge, and cleanup; verify one campaign, recovered external results, no gate bypass, and no duplicate promotion.
+      status: pending
+
+** EP7: Optional persistent workspace Coordinator
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP5
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Register coordinator.enabled and its context-token-budget independently of branching and Auditor behavior.
+    - [ ] Maintain one durable session and wide-feed subscription per workspace, with consumption checkpoints.
+    - [ ] Resume/catch up after restart and re-enable; enforce compaction capability and budget requirements.
+    - [ ] Preserve cited messaging-only interventions and optional Manager forking.
+
+*** Verification
+    - test_name: e2e_practices_coordinator_lifecycle_and_event_replay
+      description: Verify singleton identity, cursor replay, intervention deduplication, disable/re-enable, bounded context, and independent Auditor/promotion behavior.
       status: pending

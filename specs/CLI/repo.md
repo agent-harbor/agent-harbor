@@ -323,8 +323,9 @@ The optional agents branch workflow and reprobuild are independent choices.
 Existing tooling flags map to registered practices as they become available.
 Preserve explicit selections on rerun, respect configuration pins, and show
 inferred selections for user choice. Dry run displays the proposed configuration
-delta and assembled prompt without writes or task launch. Subsequent sessions
-assemble their prompts from effective configuration. See
+delta, assembled prompt, and server contributions without writes, registration,
+or task launch. Persisted selections reconcile owned schedules/controllers in
+enrolled scopes; later sessions assemble prompts from effective configuration. See
 [Enabled Practices](../ah-lib/Enabled-Practices.md#repository-initialization).
 
 ### Repo init templates — Provisional
