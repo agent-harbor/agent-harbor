@@ -79,7 +79,10 @@ jobs:
       - name: Reclaim runner disk space
         run: |
           nix-collect-garbage --delete-older-than 2d || true
-          just sweep-cargo-target --max-age-hours=0 --orphans || true
+          # `just` lives in the dev shell, not on the runner PATH: run bare,
+          # this line died with "just: command not found" and `|| true`
+          # hid it, so the sweep never ran.
+          nix develop --command just sweep-cargo-target --max-age-hours=0 --orphans || true
           df -h
 
       - name: Build ah
