@@ -3243,6 +3243,15 @@ pub(super) fn deferred_unlink_via_daemon(
 // asks when it meets the HANDLE (`super::passed_handles`): the duplicate
 // then reports the object's identity, its workspace path, and completes
 // a delete-on-close, as the source's does.
+//
+// `DUPLICATE_CLOSE_SOURCE` closes the source HANDLE inside the call,
+// "regardless of any error status returned"
+// (<https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-duplicatehandle>)
+// — a close no `CloseHandle` / `NtClose` hook sees. Its map entry goes with
+// it ([`account_for_duplicate`]): left behind, the next object the kernel
+// gave that value was taken for the moved workspace HANDLE — it reported
+// the workspace file's identity, and a rename through it renamed the
+// workspace file.
 stackable_hooks::hook! {
     unsafe fn DuplicateHandle(
         hSourceProcessHandle: HANDLE,
@@ -3269,18 +3278,31 @@ stackable_hooks::hook! {
             hSourceProcessHandle, hSourceHandle, hTargetProcessHandle,
             lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions
         );
-        if rc == 0 || lpTargetHandle.is_null() {
-            return rc;
+        // The duplicate's value. `lpTargetHandle` may be NULL, which still
+        // duplicates (and, with `DUPLICATE_CLOSE_SOURCE`, closes the source).
+        let new_handle = if rc != 0 && !lpTargetHandle.is_null() {
+            Some(unsafe { *lpTargetHandle })
+        } else {
+            None
+        };
+        let completed_delete = account_for_duplicate(
+            hSourceHandle,
+            from_this_process && (dwOptions & DUPLICATE_CLOSE_SOURCE) != 0,
+            new_handle.filter(|_| from_this_process && into_this_process),
+            rc != 0,
+        );
+        if let Some(r) = completed_delete {
+            // The source was the last HANDLE on an object marked
+            // delete-on-close and no duplicate holds it: the kernel's close
+            // completed the delete, as `CloseHandle`'s would have.
+            deferred_unlink_via_daemon("DuplicateHandle", &r.original_path, r.kind);
         }
-        let new_handle = unsafe { *lpTargetHandle };
+        let Some(new_handle) = new_handle else {
+            return rc;
+        };
 
         if from_this_process && into_this_process {
-            // Same-process: mirror locally (existing M3.9 behaviour).
-            if let Some(fd_id) = super::handle_map::get().lookup_fd_id(hSourceHandle) {
-                if super::handle_map::get().register_existing(new_handle, fd_id) {
-                    log_hook_str("DuplicateHandle", None, None, "DuplicateHandle[mirror]", Outcome::Ok);
-                }
-            }
+            // Same-process: mirrored by `account_for_duplicate` (M3.9).
         } else if let Some(passed) = passed {
             // Cross-process (M3.10): announce to the daemon.  Only a
             // daemon-proxied HANDLE of this process is announced — any other
@@ -3339,6 +3361,71 @@ stackable_hooks::hook! {
     }
 }
 
+/// `DUPLICATE_CLOSE_SOURCE` (`winnt.h`): the call closes the source handle.
+const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+
+/// Bring the HANDLE map up to date after a `DuplicateHandle` call
+/// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File
+/// identity"):
+///
+/// * `duplicate_here` — the duplicate's value, when it was made in this
+///   process from a source in this process: a workspace source's entry is
+///   mirrored onto it (M3.9).
+/// * `closed_source` — the call had `DUPLICATE_CLOSE_SOURCE` and the source
+///   is this process's. Unless the duplicate took the source's own value
+///   back (a move within the process usually does), or the source is still
+///   open (`HANDLE_FLAG_PROTECT_FROM_CLOSE`), the kernel closed it, and its
+///   entry is dropped: the value names nothing now, and the next object the
+///   kernel gives it must not be taken for the moved HANDLE.
+///
+/// Returns the dropped entry when the delete-on-close it carried is now
+/// complete: it was the object's last HANDLE here, it was marked
+/// delete-on-close, and the call failed (`succeeded = false`), so no
+/// duplicate holds the object open. After a successful call the duplicate
+/// holds it, and the delete completes when that is closed.
+pub(super) fn account_for_duplicate(
+    source: HANDLE,
+    closed_source: bool,
+    duplicate_here: Option<HANDLE>,
+    succeeded: bool,
+) -> Option<super::handle_map::UnregisterResult> {
+    let map = super::handle_map::get();
+    if let Some(duplicate) = duplicate_here.filter(|&d| d != source) {
+        if let Some(fd_id) = map.lookup_fd_id(source) {
+            if map.register_existing(duplicate, fd_id) {
+                log_hook_str(
+                    "DuplicateHandle",
+                    None,
+                    None,
+                    "DuplicateHandle[mirror]",
+                    Outcome::Ok,
+                );
+            }
+        }
+    }
+    if !closed_source || duplicate_here == Some(source) || handle_is_open(source) {
+        return None;
+    }
+    let dropped = map.unregister(source)?;
+    log_hook_str(
+        "DuplicateHandle",
+        Some(&dropped.original_path.to_string_lossy()),
+        None,
+        "DuplicateHandle[close-source]",
+        Outcome::Ok,
+    );
+    (!succeeded && dropped.was_last && dropped.pending_delete).then_some(dropped)
+}
+
+/// Whether `handle` is an open handle of this process.
+fn handle_is_open(handle: HANDLE) -> bool {
+    use windows_sys::Win32::Foundation::GetHandleInformation;
+    let mut flags = 0u32;
+    // SAFETY: `GetHandleInformation` only reads the handle table; a closed
+    // or invalid value fails with `ERROR_INVALID_HANDLE`.
+    unsafe { GetHandleInformation(handle, &mut flags) != 0 }
+}
+
 /// Whether `process` names this process: the `GetCurrentProcess`
 /// pseudo-handle, or a real handle to it.
 fn is_this_process(process: HANDLE) -> bool {
@@ -3360,6 +3447,198 @@ fn current_process_pseudo_handle() -> HANDLE {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `DuplicateHandle` as a program calls it — through this process's
+    /// hook, which the shim's constructors attach in the test binary too.
+    fn duplicate(source: HANDLE, target_process: HANDLE, target: *mut HANDLE, options: u32) -> i32 {
+        use windows_sys::Win32::Foundation::{DUPLICATE_HANDLE_OPTIONS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `source` is a handle of this process; `target` is NULL or
+        // writable.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                source,
+                target_process,
+                target,
+                0,
+                0,
+                options as DUPLICATE_HANDLE_OPTIONS,
+            )
+        }
+    }
+
+    /// `DUPLICATE_SAME_ACCESS` (`winnt.h`).
+    const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+
+    /// A process to move handles into: `cmd.exe` waiting on `ping`, killed
+    /// when dropped.
+    struct Receiver(std::process::Child);
+
+    impl Receiver {
+        fn start() -> Self {
+            let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+            let child = std::process::Command::new(comspec)
+                .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start a receiving process");
+            Self(child)
+        }
+
+        fn process(&self) -> HANDLE {
+            use std::os::windows::io::AsRawHandle;
+            self.0.as_raw_handle() as HANDLE
+        }
+    }
+
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A workspace handle moved into another process with
+    /// `DUPLICATE_CLOSE_SOURCE` leaves no entry at its value, and an object
+    /// opened there later is not taken for it
+    /// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`).
+    #[test]
+    fn a_handle_moved_away_with_close_source_leaves_no_entry() {
+        use std::os::windows::io::IntoRawHandle;
+        let receiver = Receiver::start();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let moved = std::fs::File::create(dir.path().join("moved.txt"))
+            .expect("file")
+            .into_raw_handle() as HANDLE;
+        let map = super::super::handle_map::get();
+        map.register(
+            moved,
+            OsString::from(r"C:\ws\moved.txt"),
+            super::super::handle_map::HandleKind::File,
+            0,
+        );
+        map.set_pending_delete(moved, true);
+        let mut there: HANDLE = std::ptr::null_mut();
+        let ok = duplicate(
+            moved,
+            receiver.process(),
+            &mut there,
+            DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+        );
+        assert_ne!(ok, 0, "DuplicateHandle");
+        assert!(
+            map.lookup(moved).is_none(),
+            "the moved handle's entry outlived it"
+        );
+        // The next open at the value is its own object.
+        let mut others = Vec::new();
+        for _ in 0..64 {
+            let h = std::fs::File::open(dir.path().join("moved.txt"))
+                .expect("reopen")
+                .into_raw_handle() as HANDLE;
+            others.push(h);
+            if h == moved {
+                assert!(
+                    map.lookup(moved).is_none(),
+                    "another object at the value is not a workspace handle"
+                );
+                break;
+            }
+        }
+        for h in others {
+            // SAFETY: handles this test opened.
+            unsafe { win32_CloseHandle(h) };
+        }
+    }
+
+    /// A move within the process keeps the entry, under the duplicate's
+    /// value, once.
+    #[test]
+    fn a_handle_moved_within_the_process_keeps_its_entry() {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = std::fs::File::create(dir.path().join("same.txt"))
+            .expect("file")
+            .into_raw_handle() as HANDLE;
+        let map = super::super::handle_map::get();
+        map.register(
+            source,
+            OsString::from(r"C:\ws\same.txt"),
+            super::super::handle_map::HandleKind::File,
+            0,
+        );
+        let fd_id = map.lookup_fd_id(source).expect("registered");
+        let mut moved: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo-handle names this process.
+        let ok = duplicate(
+            source,
+            unsafe { GetCurrentProcess() },
+            &mut moved,
+            DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+        );
+        assert_ne!(ok, 0, "DuplicateHandle");
+        let entry = map.lookup(moved).expect("the moved handle is still a workspace handle");
+        assert_eq!(entry.original_path, OsString::from(r"C:\ws\same.txt"));
+        assert_eq!(map.refcount_of(fd_id), Some(1));
+        if moved != source {
+            assert!(map.lookup(source).is_none());
+        }
+        let closed = map.unregister(moved).expect("registered");
+        assert!(closed.was_last);
+        // SAFETY: the handle the move produced.
+        unsafe { win32_CloseHandle(moved) };
+    }
+
+    /// What [`account_for_duplicate`] does with the source of a
+    /// `DUPLICATE_CLOSE_SOURCE` call, case by case.
+    #[test]
+    fn a_closed_sources_entry_goes_and_completes_a_delete_only_when_nothing_holds_it() {
+        use super::super::handle_map::{self, HandleKind};
+        use std::os::windows::io::AsRawHandle;
+        let map = handle_map::get();
+        // Values far above any handle this test process has open.
+        let (gone, gone_too) = (0x7FFF_FF00usize as HANDLE, 0x7FFF_FF04usize as HANDLE);
+        assert!(!handle_is_open(gone) && !handle_is_open(gone_too));
+
+        // Without DUPLICATE_CLOSE_SOURCE nothing is closed.
+        map.register(gone, OsString::from(r"C:\ws\kept.txt"), HandleKind::File, 0);
+        assert!(account_for_duplicate(gone, false, None, true).is_none());
+        assert!(map.lookup(gone).is_some());
+
+        // Moved away with a delete pending: the entry goes; the duplicate
+        // holds the object, so the delete is not complete.
+        map.set_pending_delete(gone, true);
+        assert!(account_for_duplicate(gone, true, None, true).is_none());
+        assert!(map.lookup(gone).is_none());
+
+        // The call failed, but closed the source: the last handle on an
+        // object marked delete-on-close is gone, so the delete is complete.
+        map.register(
+            gone_too,
+            OsString::from(r"C:\ws\deleted.txt"),
+            HandleKind::File,
+            0,
+        );
+        map.set_pending_delete(gone_too, true);
+        let done = account_for_duplicate(gone_too, true, None, false)
+            .expect("a completed delete-on-close");
+        assert_eq!(done.original_path, OsString::from(r"C:\ws\deleted.txt"));
+        assert!(map.lookup(gone_too).is_none());
+
+        // A source that is still open (HANDLE_FLAG_PROTECT_FROM_CLOSE) keeps
+        // its entry.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = std::fs::File::create(dir.path().join("open.txt")).expect("file");
+        let open = file.as_raw_handle() as HANDLE;
+        map.register(open, OsString::from(r"C:\ws\open.txt"), HandleKind::File, 0);
+        assert!(account_for_duplicate(open, true, None, true).is_none());
+        assert!(map.lookup(open).is_some());
+        map.unregister(open);
+    }
 
     /// The inheritance a `CreateFile*` open asks for, as the shim reads it.
     #[test]

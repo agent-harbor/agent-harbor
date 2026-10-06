@@ -85,29 +85,36 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::HANDLE;
 
-/// Discriminator bit for synthetic per-handle fd_id values used when
+/// Discriminator bit for synthetic per-open fd_id values used when
 /// the daemon returns `fd_id = 0` for a file open (see the
 /// `register` doc comment for the FETCH_HEAD-over-shallow.lock
-/// aliasing bug this exists to avoid).  Setting bit 63 on the HANDLE
-/// value guarantees the synthetic key never collides with a real
-/// `FsCore::HandleId` (monotonic u64 from 1 upward — always < 2^63)
-/// nor with any other daemon-returned fd_id that stays inside that
-/// range.  Windows HANDLE values are 32-bit kernel indices sign-
-/// extended into 64 bits, so casting `handle as u64 | HIGH_BIT` is
-/// well-defined and unique across all currently-open handles in a
-/// process (the kernel does not reuse a HANDLE value while it is
-/// live).
+/// aliasing bug this exists to avoid).  Setting bit 63 guarantees the
+/// synthetic key never collides with a real `FsCore::HandleId`
+/// (monotonic u64 from 1 upward — always < 2^63) nor with any other
+/// daemon-returned fd_id that stays inside that range.
 const SYNTHETIC_FILE_FD_ID_BIT: u64 = 1u64 << 63;
 
-/// Build a synthetic per-open `fd_id` from a HANDLE value.  Used for
-/// FILE opens whose daemon-returned `fd_id` is 0 (the file sentinel).
+/// The next synthetic per-open key's number: every file open of this
+/// process gets one no other open of it has had.
+static NEXT_SYNTHETIC_FILE_FD_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Build a fresh synthetic per-open `fd_id`.  Used for FILE opens whose
+/// daemon-returned `fd_id` is 0 (the file sentinel).
+///
+/// Not derived from the HANDLE value: a row outlives the HANDLE that
+/// opened it while a duplicate holds it, and the kernel hands a closed
+/// HANDLE's value to the next open.  A key made from the value then named
+/// the duplicate's row, and the new open was registered into it — with
+/// the other file's path, so a rename through the new HANDLE renamed the
+/// other file (measured with `drive_alias_probe handoff-move`, case `RU`).
 #[inline]
-fn synthesize_file_fd_id(handle: HANDLE) -> u64 {
-    (handle as usize as u64) | SYNTHETIC_FILE_FD_ID_BIT
+fn synthesize_file_fd_id() -> u64 {
+    NEXT_SYNTHETIC_FILE_FD_ID.fetch_add(1, Ordering::Relaxed) | SYNTHETIC_FILE_FD_ID_BIT
 }
 
 /// Is `fd_id` a **synthetic** key rather than a real daemon-side id?
@@ -367,25 +374,25 @@ impl HandleMap {
     /// downstream `git checkout FETCH_HEAD` then failed with
     /// `pathspec 'FETCH_HEAD' did not match any file(s) known to git`.
     ///
-    /// Fix: use the raw `HANDLE` value as a synthetic per-open key when
-    /// the daemon passes `fd_id = 0`.  HANDLE values are unique across
-    /// all currently-open handles in a Win32 process (the kernel does
-    /// not reuse a HANDLE value while it is live), so this gives every
-    /// file open its own `by_fd_id` slot without any daemon protocol
+    /// Fix: give every open the daemon passes `fd_id = 0` a fresh
+    /// synthetic per-open key ([`synthesize_file_fd_id`]), so every file
+    /// open has its own `by_fd_id` slot without any daemon protocol
     /// change.  Directory opens (fd_id != 0) preserve the existing
     /// aliasing semantics required by `DuplicateHandle`.
     pub fn register(&self, handle: HANDLE, original_path: OsString, kind: HandleKind, fd_id: u64) {
         let key = handle as usize;
         // For FILE opens the daemon returns fd_id = 0 (no daemon-side
-        // dir stream); use the handle value with bit 63 set as a
-        // unique synthetic key so multiple concurrently-open files do
-        // not alias into the same `by_fd_id` slot, AND so the synthetic
+        // dir stream); use a fresh synthetic key with bit 63 set so
+        // files do not alias into one `by_fd_id` slot — neither two
+        // open at once nor one opened at the value of a closed HANDLE
+        // whose duplicate still holds its row — AND so the synthetic
         // key never collides with a real directory HandleId (which is
-        // a small monotonic u64 from FsCore).  See the doc comment
-        // above for the FETCH_HEAD-over-shallow.lock aliasing
-        // regression this fixes.
+        // a small monotonic u64 from FsCore).  Every caller registers a
+        // new open, so an entry already at the value is a stale one and
+        // is released below (invariant 4).  See the doc comment above for
+        // the FETCH_HEAD-over-shallow.lock aliasing regression this fixes.
         let effective_fd_id = if fd_id == 0 {
-            synthesize_file_fd_id(handle)
+            synthesize_file_fd_id()
         } else {
             fd_id
         };
@@ -911,6 +918,57 @@ mod tests {
         );
         map.unregister(a);
         assert_eq!(map.handles().len(), 1);
+    }
+
+    /// A file opened at the value of a closed HANDLE whose duplicate is
+    /// still open is its own file: it does not join the duplicate's row
+    /// (`drive_alias_probe handoff-move`, case `RU`).  With the synthetic
+    /// key made from the HANDLE value it did, and reported the other
+    /// file's path.
+    #[test]
+    fn a_file_opened_at_a_closed_duplicates_value_is_its_own_file() {
+        let map = HandleMap::new();
+        let (first, copy) = (fake_handle(0x61), fake_handle(0x62));
+        map.register(
+            first,
+            OsString::from("C:/ws/reuse1.txt"),
+            HandleKind::File,
+            0,
+        );
+        let one = map.lookup_fd_id(first).expect("registered");
+        assert!(map.register_existing(copy, one));
+        let closed = map.unregister(first).expect("registered");
+        assert!(!closed.was_last, "the duplicate still holds reuse1.txt");
+
+        // The kernel hands the closed value to the next open.
+        map.register(
+            first,
+            OsString::from("C:/ws/reuse2.txt"),
+            HandleKind::File,
+            0,
+        );
+        let two = map.lookup_fd_id(first).expect("registered");
+        assert_ne!(two, one, "a new open gets a new key");
+        assert!(is_synthetic_fd_id(two));
+        assert_eq!(
+            map.lookup(first).expect("registered").original_path,
+            OsString::from("C:/ws/reuse2.txt")
+        );
+        assert_eq!(
+            map.lookup(copy).expect("registered").original_path,
+            OsString::from("C:/ws/reuse1.txt")
+        );
+        assert_eq!(map.refcount_of(one), Some(1));
+        assert_eq!(map.refcount_of(two), Some(1));
+        // An open registered over a stale entry at its value releases it.
+        map.register(
+            first,
+            OsString::from("C:/ws/reuse3.txt"),
+            HandleKind::File,
+            0,
+        );
+        assert_eq!(map.refcount_of(two), None);
+        assert_eq!(map.fd_id_count(), 2);
     }
 
     #[test]

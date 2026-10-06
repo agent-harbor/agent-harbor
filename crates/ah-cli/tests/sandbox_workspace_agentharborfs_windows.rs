@@ -11108,6 +11108,233 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
     );
 }
 
+/// The files `drive_alias_probe handoff-move` works on, in its `<dir>`.
+const HANDOFF_MOVE_FILES: [&str; 7] = [
+    "move.txt",
+    "ntmove.txt",
+    "pull.txt",
+    "movedel.txt",
+    "same.txt",
+    "reuse1.txt",
+    "reuse2.txt",
+];
+
+/// **A workspace handle a process gives up leaves nothing behind at its
+/// value** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "File
+/// identity").
+///
+/// `DuplicateHandle(DUPLICATE_CLOSE_SOURCE)` closes the source handle inside
+/// the call, "regardless of any error status returned"
+/// (<https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-duplicatehandle>);
+/// afterwards the value names nothing, and a later open that receives it
+/// names only what that open opened. On the interpose transport (§ 5.8 map
+/// on) and the WinFsp transport a sandboxed process (`drive_alias_probe
+/// handoff-move`):
+///
+///  * moves a workspace handle into a suspended child with
+///    `DUPLICATE_CLOSE_SOURCE`: the child reads the owner's identity (the
+///    announcement survives the close), and `C:\Windows\win.ini` opened at the
+///    freed value reports its own identity and final path, and a rename
+///    through it does what it does on the host — it does not rename the
+///    workspace file;
+///  * moves a handle marked delete-on-close the same way (`MD`; the move and
+///    the disposition must succeed — where the file is afterwards is not
+///    compared: a delete-on-close set before a handle is passed on is lost,
+///    `issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`);
+///  * moves a handle within the process: the moved handle keeps the owner's
+///    identity;
+///  * duplicates a workspace handle within the process and closes the first
+///    handle, then opens another workspace file at the freed value: that
+///    handle reports the other file's identity, and a rename through it
+///    moves the other file (the new name holds its content), as on the host.
+///
+/// The rename results, which names exist and what they hold are compared
+/// with a host run of the probe on identical files. Until this test's commit the moved handle's entry in
+/// the shim's handle map outlived it, and the object opened at the value
+/// reported the workspace file's identity and final path and a rename
+/// through it renamed the workspace file, and a file opened at the value of
+/// a closed duplicate's first handle was registered as the duplicate's file
+/// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
+    const TEST: &str = "a_handle_given_up_leaves_nothing_at_its_value";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let other = PathBuf::from(system_root).join("win.ini");
+    if !other.exists() {
+        skip(TEST, &format!("{} does not exist", other.display()));
+        return;
+    }
+    let seed = |dir: &std::path::Path| {
+        for name in HANDOFF_MOVE_FILES {
+            std::fs::write(dir.join(name), name.as_bytes()).expect("seed file");
+        }
+    };
+    // The host's answers, on identical files.
+    let host_dir = fresh_git_workspace();
+    seed(host_dir.path());
+    let host = host_probe_report(&[
+        "handoff-move".as_ref(),
+        "MOVE".as_ref(),
+        host_dir.path().as_os_str(),
+        other.as_os_str(),
+    ]);
+    let host_get = |key: &str| host.get(key).map(String::as_str).unwrap_or("<missing>");
+    // The results that must match the host's.
+    const AS_ON_THE_HOST: [&str; 6] = [
+        "MOVE_MV_RENAME",
+        "MOVE_MV_AFTER",
+        "MOVE_MD_SET",
+        "MOVE_RU_RENAME",
+        "MOVE_RU_RENAMED",
+        "MOVE_RU_ONE",
+    ];
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    let mut lines = vec![format!("[host] {}", host_dir.path().display())];
+    for key in AS_ON_THE_HOST {
+        lines.push(format!("  {key}={}", host_get(key)));
+    }
+    contexts.push(lines.join("\n"));
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        seed(workspace.path());
+        let script = format!(
+            "P={probe}; \"$P\" handoff-move MOVE {dir} {other}; echo HANDOFF_MOVE_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            dir = bash_single_quote(&workspace.path().to_string_lossy()),
+            other = bash_single_quote(&other.to_string_lossy()),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args([
+            "sandbox",
+            "--fs-snapshots",
+            provider,
+            "--",
+            &bash,
+            "-c",
+            &script,
+        ])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        let get = |key: &str| sandboxed.get(key).map(String::as_str).unwrap_or("<missing>");
+        if !output.stdout.contains("HANDOFF_MOVE_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let mut expect = |key: &str, want: &str, why: &str| {
+            if get(key) != want {
+                violations.push(format!("({label}) {key}={}: {why} {want}", get(key)));
+            }
+        };
+        for key in [
+            "MOVE_MV_CHILD_DUP",
+            "MOVE_MD_CHILD_DUP",
+            "MOVE_SM_DUP",
+            "MOVE_RU_DUP",
+            "MOVE_MV_CHILD",
+            "MOVE_MD_CHILD",
+        ] {
+            let want = if key.ends_with("_CHILD") {
+                "OK:exit=0"
+            } else {
+                "OK"
+            };
+            expect(key, want, "expected");
+        }
+        // The value must have been reused, or the case proves nothing.
+        for case in ["MV", "RU"] {
+            expect(
+                &format!("MOVE_{case}_REUSED"),
+                "yes",
+                "an open must land on the freed value:",
+            );
+        }
+        for class in HANDOFF_CLASSES {
+            let owner = get(&format!("MOVE_MV_OWNER_{class}")).to_string();
+            expect(
+                &format!("MOVE_MV_CHILD_{class}"),
+                &owner,
+                "the moved handle's owner reads",
+            );
+            let owner = get(&format!("MOVE_SM_OWNER_{class}")).to_string();
+            expect(
+                &format!("MOVE_SM_MOVED_{class}"),
+                &owner,
+                "the moved handle's owner reads",
+            );
+            let own = get(&format!("MOVE_OTHER_{class}")).to_string();
+            expect(
+                &format!("MOVE_MV_REUSED_{class}"),
+                &own,
+                "win.ini reads, at any other value,",
+            );
+            if get("MOVE_SM_REUSED") == "yes" {
+                expect(
+                    &format!("MOVE_SM_REUSED_{class}"),
+                    &own,
+                    "win.ini reads, at any other value,",
+                );
+            }
+            let own = get(&format!("MOVE_RU_TWO_{class}")).to_string();
+            expect(
+                &format!("MOVE_RU_REUSED_{class}"),
+                &own,
+                "reuse2.txt reads, at any other value,",
+            );
+        }
+        let own_path = get("MOVE_OTHER_PATH").to_string();
+        expect("MOVE_MV_REUSED_PATH", &own_path, "win.ini's final path is");
+        for key in AS_ON_THE_HOST {
+            expect(key, host_get(key), "the host says");
+        }
+        let mut lines = Vec::new();
+        for (key, value) in sandboxed.iter().filter(|(k, _)| k.starts_with("MOVE_")) {
+            lines.push(format!("  {key}={value}"));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A link that was already in the workspace before the session is followed
 /// in the branch: a path through it and the path of its target are one file**
 /// (`Local-Sandboxing-on-Windows.md` § 1.2 — within the boundary the software
