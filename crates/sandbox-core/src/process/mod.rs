@@ -139,6 +139,43 @@ pub fn describe_child_exit(status: std::process::ExitStatus) -> String {
     }
 }
 
+/// Look `name` up on a `PATH`-style search list, like `execvp` would.
+fn find_on_search_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::env::split_paths(path?).map(|dir| dir.join(name)).find(|candidate| {
+        std::fs::metadata(candidate)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    })
+}
+
+/// The helpers a requested network setup depends on must exist BEFORE the
+/// sandbox forks (agent-harbor#647: a missing helper used to be a warning,
+/// and the command ran with isolation half set up or without the network it
+/// asked for). `net_ns` needs `ip` (loopback); `internet` additionally needs
+/// `slirp4netns`.
+pub fn preflight_network_helpers(
+    net_ns: bool,
+    internet: bool,
+    path: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let mut missing = Vec::new();
+    if net_ns && find_on_search_path("ip", path).is_none() {
+        missing.push("ip (iproute2), needed to bring up the sandbox's loopback interface");
+    }
+    if internet && find_on_search_path("slirp4netns", path).is_none() {
+        missing.push("slirp4netns, needed for the requested internet access");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Execution(format!(
+        "sandbox network setup cannot be honoured: {} not found on PATH; \
+         refusing to run the command without the requested network setup",
+        missing.join(" and ")
+    )))
+}
+
 /// Configuration for process execution
 #[derive(Debug, Clone)]
 pub struct ProcessConfig {
@@ -644,6 +681,18 @@ impl ProcessManager {
         let args: Vec<CString> =
             self.config.command.iter().map(|s| CString::new(s.as_str()).unwrap()).collect();
 
+        // Fail closed BEFORE forking: a requested network namespace needs `ip`
+        // to bring up loopback, and requested internet access needs
+        // slirp4netns. Without them the sandbox used to warn and run the
+        // command anyway, with isolation half set up or no network at all
+        // (agent-harbor#647).
+        let has_net_ns = self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
+        preflight_network_helpers(
+            has_net_ns,
+            has_net_ns && self.config.allow_internet,
+            std::env::var_os("PATH").as_deref(),
+        )?;
+
         // Create pipes for parent-child synchronization
         // child_to_parent: child signals when unshare() is complete
         // parent_to_child: parent signals when uid_map/gid_map are written
@@ -703,6 +752,10 @@ impl ProcessManager {
                     } else {
                         None
                     };
+                // Set when requested internet access could not be provided.
+                // Fail closed: the child is killed and the launch fails.
+                let internet_requested = ns_fds.is_some();
+                let mut internet_setup_error: Option<String> = None;
 
                 // Handle namespace setup if configured
                 if let Some(ref ns_config) = self.namespace_config {
@@ -756,6 +809,11 @@ impl ProcessManager {
                                     }
                                     let net_err = net_result.err();
                                     let user_err = user_result.err();
+                                    internet_setup_error = Some(format!(
+                                        "could not open the sandbox's namespace fds for slirp4netns: \
+                                         netns={:?}, userns={:?}",
+                                        net_err, user_err
+                                    ));
                                     warn!(
                                         "Failed to pre-open namespace fds for child PID {}: \
                                          netns={:?}, userns={:?}. Internet access may not work.",
@@ -851,11 +909,11 @@ impl ProcessManager {
                                             use std::io::Read;
                                             let _ = stderr.read_to_string(&mut stderr_output);
                                         }
-                                        warn!(
-                                            "slirp4netns exited prematurely with status: {}. \
-                                             stderr: '{}'. The sandbox will run without internet.",
-                                            status, stderr_output
-                                        );
+                                        internet_setup_error = Some(format!(
+                                            "slirp4netns exited prematurely with status {}: {}",
+                                            status,
+                                            stderr_output.trim()
+                                        ));
                                     }
                                     Ok(None) => {
                                         debug!("slirp4netns is running (healthy)");
@@ -871,15 +929,34 @@ impl ProcessManager {
                                 // Close the fds even on failure
                                 let _ = close(net_fd);
                                 let _ = close(user_fd);
-                                // Log but don't fail - internet access is optional
-                                warn!(
-                                    "Failed to spawn slirp4netns for internet access: {}. \
-                                     The sandbox will run without internet access.",
-                                    e
-                                );
+                                internet_setup_error = Some(e.to_string());
                             }
                         }
                     }
+                }
+
+                if internet_requested && slirp_child.is_none() && internet_setup_error.is_none() {
+                    internet_setup_error =
+                        Some("no network namespace fds were available for slirp4netns".to_string());
+                }
+                if let Some(reason) = internet_setup_error {
+                    // FAIL CLOSED (agent-harbor#647): internet access was
+                    // requested and cannot be provided. Stop the child (its
+                    // command must not run without the network it asked for)
+                    // and fail the launch. Anything the child already started
+                    // is in the caller's cgroup scope, which the caller tears
+                    // down on this error.
+                    error!("Requested internet access is unavailable: {}", reason);
+                    // SAFETY: plain syscall on our own direct child.
+                    unsafe {
+                        nix::libc::kill(child.as_raw(), nix::libc::SIGKILL);
+                    }
+                    let _ = self.wait_for_child_status(child);
+                    return Err(Error::Execution(format!(
+                        "sandbox network setup failed: internet access was requested but \
+                         cannot be provided ({}); refusing to run the command without it",
+                        reason
+                    )));
                 }
 
                 // Wait for child to complete
@@ -986,8 +1063,14 @@ impl ProcessManager {
                                 self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
                             if has_net_ns {
                                 if let Err(e) = self.setup_network_isolation() {
-                                    warn!("Failed to set up network isolation: {}", e);
-                                    // Continue - network isolation is a best-effort feature
+                                    // FAIL CLOSED (agent-harbor#647): a sandbox
+                                    // whose network namespace is not set up
+                                    // must not run the command.
+                                    error!(
+                                        "sandbox network setup failed: {}; refusing to run the command",
+                                        e
+                                    );
+                                    std::process::exit(1);
                                 }
 
                                 // EX8 / EX8b: install the per-host egress
@@ -2633,19 +2716,23 @@ impl ProcessManager {
             ip_cmd.pre_exec(raise_net_admin_ambient);
         }
         let output = ip_cmd.output().map_err(|e| {
-            warn!("Failed to run 'ip link set lo up': {}", e);
-            Error::Execution(format!("Failed to bring up loopback interface: {}", e))
+            Error::Execution(format!(
+                "Failed to bring up loopback interface: cannot run 'ip link set lo up': {}",
+                e
+            ))
         })?;
 
+        // `ip link set lo up` succeeds on an interface that is already up, so a
+        // failure here means loopback is NOT usable: fail closed.
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!("Failed to bring up loopback: {}", stderr);
-            // Don't fail - loopback might already be up or `ip` might not be available
-            // The sandbox will still work, just without localhost connectivity
-        } else {
-            debug!("Loopback interface brought up successfully");
+            return Err(Error::Execution(format!(
+                "Failed to bring up loopback interface: 'ip link set lo up' exited {}: {}",
+                output.status,
+                stderr.trim()
+            )));
         }
-
+        debug!("Loopback interface brought up successfully");
         Ok(())
     }
 
@@ -3390,5 +3477,77 @@ mod tests {
     #[test]
     fn single_id_fallback_preserves_the_callers_numeric_identity() {
         assert_eq!(identity_id_map(1001), "1001 1001 1");
+    }
+}
+
+/// agent-harbor#647: a requested network setup whose helpers are missing must
+/// refuse the launch instead of warning. These drive the preflight with
+/// synthetic PATHs made of real temp directories and real executable files
+/// (no mocks): one with the helpers present, one without.
+#[cfg(test)]
+mod network_preflight_tests {
+    use super::preflight_network_helpers;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn dir_with(tools: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for tool in tools {
+            let path = dir.path().join(tool);
+            std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn no_network_namespace_needs_nothing() {
+        let empty = dir_with(&[]);
+        preflight_network_helpers(false, false, Some(empty.path().as_os_str())).unwrap();
+        preflight_network_helpers(false, false, None).unwrap();
+    }
+
+    #[test]
+    fn network_namespace_requires_ip() {
+        let empty = dir_with(&[]);
+        let err = preflight_network_helpers(true, false, Some(empty.path().as_os_str()))
+            .expect_err("a missing `ip` must refuse the launch");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ip (iproute2)") && msg.contains("refusing"),
+            "{msg}"
+        );
+        assert!(!msg.contains("slirp4netns"), "{msg}");
+
+        let with_ip = dir_with(&["ip"]);
+        preflight_network_helpers(true, false, Some(with_ip.path().as_os_str())).unwrap();
+    }
+
+    #[test]
+    fn internet_requires_slirp4netns_and_ip() {
+        let only_ip = dir_with(&["ip"]);
+        let err = preflight_network_helpers(true, true, Some(only_ip.path().as_os_str()))
+            .expect_err("a missing slirp4netns must refuse a launch that asked for internet");
+        assert!(err.to_string().contains("slirp4netns"), "{err}");
+
+        let neither = dir_with(&[]);
+        let msg = preflight_network_helpers(true, true, Some(neither.path().as_os_str()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("ip (iproute2)") && msg.contains("slirp4netns"),
+            "{msg}"
+        );
+
+        // Both present, found on the second PATH entry.
+        let both = dir_with(&["ip", "slirp4netns"]);
+        let path = std::env::join_paths([neither.path(), both.path()]).unwrap();
+        preflight_network_helpers(true, true, Some(path.as_os_str())).unwrap();
+    }
+
+    #[test]
+    fn a_non_executable_file_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ip"), "not executable").unwrap();
+        assert!(preflight_network_helpers(true, false, Some(dir.path().as_os_str())).is_err());
     }
 }
