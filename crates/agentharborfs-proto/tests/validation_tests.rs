@@ -296,6 +296,11 @@ fn test_announce_cross_process_handle_request_wire_format() {
         0x0000_0000_FACE_FEEDu64,
         b"C:\\workspace\\sample.txt".to_vec(),
         0,
+        PassedHandleIdentity {
+            file_index: 0x6000_0000_0002_b617,
+            handle_volume_serial: 0x108e_1fd6,
+            handle_file_index: 0x0012_0000_0003_b618,
+        },
     );
     let bytes = request.as_ssz_bytes();
 
@@ -310,6 +315,9 @@ fn test_announce_cross_process_handle_request_wire_format() {
             assert_eq!(r.target_handle, 0x0000_0000_FACE_FEEDu64);
             assert_eq!(r.original_path, b"C:\\workspace\\sample.txt".to_vec());
             assert_eq!(r.kind, 0);
+            assert_eq!(r.identity.file_index, 0x6000_0000_0002_b617);
+            assert_eq!(r.identity.handle_volume_serial, 0x108e_1fd6);
+            assert_eq!(r.identity.handle_file_index, 0x0012_0000_0003_b618);
         }
         other => panic!("expected AnnounceCrossProcessHandle, got {:?}", other),
     }
@@ -357,7 +365,13 @@ fn test_resolve_unknown_handle_request_wire_format() {
 /// pinned.
 #[test]
 fn test_cross_process_handle_metadata_response_wire_format() {
-    let response = Response::cross_process_handle_metadata(0x4242, "C:/ws/x.txt".to_string(), 0u8);
+    let identity = PassedHandleIdentity {
+        file_index: 0x8000_0000_0007,
+        handle_volume_serial: 7,
+        handle_file_index: 0x99,
+    };
+    let response =
+        Response::cross_process_handle_metadata(0x4242, "C:/ws/x.txt".to_string(), 0u8, identity);
     let bytes = response.as_ssz_bytes();
 
     let decoded = Response::from_ssz_bytes(&bytes)
@@ -367,6 +381,7 @@ fn test_cross_process_handle_metadata_response_wire_format() {
             assert_eq!(r.fd_id, 0x4242);
             assert_eq!(r.original_path, b"C:/ws/x.txt".to_vec());
             assert_eq!(r.kind, 0);
+            assert_eq!(r.identity, identity);
         }
         other => panic!("expected CrossProcessHandleMetadata, got {:?}", other),
     }
@@ -486,6 +501,11 @@ fn test_cross_process_handle_list_response_one_entry_wire_format() {
         fd_id: 0xCAFE_F00Du64,
         original_path: b"C:/ws/example.txt".to_vec(),
         kind: 0u8,
+        identity: PassedHandleIdentity {
+            file_index: 0x6000_0000_0000_0001,
+            handle_volume_serial: 0xABCD_0123,
+            handle_file_index: 0x0001_0000_0000_0042,
+        },
     };
     let response = Response::cross_process_handle_list(vec![entry]);
     let bytes = response.as_ssz_bytes();
@@ -500,6 +520,9 @@ fn test_cross_process_handle_list_response_one_entry_wire_format() {
             assert_eq!(e.fd_id, 0xCAFE_F00Du64);
             assert_eq!(e.original_path, b"C:/ws/example.txt".to_vec());
             assert_eq!(e.kind, 0u8);
+            assert_eq!(e.identity.handle_volume_serial, 0xABCD_0123);
+            assert_eq!(e.identity.handle_file_index, 0x0001_0000_0000_0042);
+            assert_eq!(e.identity.file_index, 0x6000_0000_0000_0001);
         }
         other => panic!("expected CrossProcessHandleList, got {:?}", other),
     }

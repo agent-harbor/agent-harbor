@@ -77,6 +77,16 @@
 //!   `<volume serial>:<file index>`), `_ID128` (`FileIdInfo`:
 //!   `<volume serial>:<128-bit id>`) and `_INTERNAL`
 //!   (`FileInternalInformation`).
+//! * `handoff <key> <path>` — does a process handed a handle on `path` by
+//!   another read the identity its owner reads (§ 5.8 "File identity")?
+//!   `<key>_OWNER_{INFO,ID128,INTERNAL}` for this process's handle, then
+//!   `<key>_<HOW>_{INFO,ID128,INTERNAL}` from a child given a handle
+//!   `<HOW>`: `INHERIT_OPEN` (opened inheritable), `INHERIT_SET` (made
+//!   inheritable with `SetHandleInformation`), `DUP_SUSPENDED`
+//!   (`DuplicateHandle` into a child created suspended) and `DUP_RUNNING`
+//!   (into a running child that has used the workspace); `<key>_<HOW>` is
+//!   the child's exit. The child half is `handle-identity <k> <handle|->
+//!   [<path> <event>]`.
 //! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
 //!   <attributes-hex> <payload>` — replace the existing file `path` with an
 //!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
@@ -1988,6 +1998,416 @@ mod win {
         }
     }
 
+    // ── A handle another process holds (`handoff`) ──────────────────────
+
+    const HANDLE_FLAG_INHERIT_: u32 = 0x1;
+    const STARTF_USESTDHANDLES_: u32 = 0x100;
+    const CREATE_SUSPENDED_: u32 = 0x4;
+    const STD_OUTPUT_HANDLE_: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE_: u32 = -12i32 as u32;
+    const DUPLICATE_SAME_ACCESS_: u32 = 0x2;
+
+    /// `SECURITY_ATTRIBUTES` (`minwinbase.h`).
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut core::ffi::c_void,
+        inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            read_pipe: *mut HANDLE,
+            write_pipe: *mut HANDLE,
+            attributes: *const SecurityAttributes,
+            size: u32,
+        ) -> i32;
+        fn SetHandleInformation(handle: HANDLE, mask: u32, flags: u32) -> i32;
+        fn GetHandleInformation(handle: HANDLE, flags: *mut u32) -> i32;
+        fn GetStdHandle(which: u32) -> HANDLE;
+        fn ResumeThread(thread: HANDLE) -> u32;
+        fn CreateEventW(
+            attributes: *const SecurityAttributes,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> HANDLE;
+        fn SetEvent(event: HANDLE) -> i32;
+        fn DuplicateHandle(
+            source_process: HANDLE,
+            source: HANDLE,
+            target_process: HANDLE,
+            target: *mut HANDLE,
+            access: u32,
+            inherit: i32,
+            options: u32,
+        ) -> i32;
+        #[link_name = "CreateFileW"]
+        fn CreateFileWithAttributes(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            attributes: *const SecurityAttributes,
+            disposition: u32,
+            flags: u32,
+            template: HANDLE,
+        ) -> HANDLE;
+    }
+
+    /// How `handoff` passes its handle to a child.
+    #[derive(Clone, Copy)]
+    enum Handoff {
+        /// Inherited: opened inheritable (`SECURITY_ATTRIBUTES::bInheritHandle`).
+        InheritOpen,
+        /// Inherited: made inheritable after the open (`SetHandleInformation`).
+        InheritSet,
+        /// `DuplicateHandle` into a child created suspended, before it runs.
+        DupSuspended,
+        /// `DuplicateHandle` into a child that is running and has already
+        /// used the workspace.
+        DupRunning,
+    }
+
+    const HANDOFFS: [(&str, Handoff); 4] = [
+        ("INHERIT_OPEN", Handoff::InheritOpen),
+        ("INHERIT_SET", Handoff::InheritSet),
+        ("DUP_SUSPENDED", Handoff::DupSuspended),
+        ("DUP_RUNNING", Handoff::DupRunning),
+    ];
+
+    /// The identity classes of the handle `h`, keyed `<k>_INFO`, `_ID128`
+    /// and `_INTERNAL`.
+    fn print_handle_identity(k: &str, h: HANDLE) {
+        print_result(&format!("{k}_INFO"), identity_by_handle(h));
+        print_result(&format!("{k}_ID128"), identity_128(h));
+        print_result(&format!("{k}_INTERNAL"), identity_internal(h));
+    }
+
+    /// `handoff <key> <path>` — does a process handed a handle on `path` by
+    /// another process read the identity the owner reads
+    /// (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity")? Prints
+    /// `<key>_OWNER_{INFO,ID128,INTERNAL}` for this process's own handle,
+    /// then for each [`HANDOFFS`] entry runs this executable as
+    /// `handle-identity`, which prints `<key>_<HOW>_{INFO,ID128,INTERNAL}`
+    /// for the handle it was given. `<key>_<HOW>` is the child's exit code
+    /// (or the error that kept it from running), and `<key>_<HOW>_FLAGS` an
+    /// inherited handle's `GetHandleInformation` flags.
+    fn handoff(key: &str, path: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe.to_string_lossy().into_owned(),
+            Err(e) => {
+                println!("{key}=ERR:{}", e.raw_os_error().unwrap_or(0));
+                return;
+            }
+        };
+        let owner = match open_with(
+            path,
+            GENERIC_READ | FILE_READ_ATTRIBUTES_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        ) {
+            Ok(h) => h,
+            Err(code) => {
+                println!("{key}=ERR:{code}");
+                return;
+            }
+        };
+        print_handle_identity(&format!("{key}_OWNER"), owner);
+        for (how, mode) in HANDOFFS {
+            let k = format!("{key}_{how}");
+            let result = handoff_one(&exe, &k, path, owner, mode);
+            print_result(&k, result.map(|code| format!("exit={code}")));
+        }
+        // SAFETY: closes the handle opened above.
+        unsafe { CloseHandle(owner) };
+    }
+
+    /// Pass a handle on `path` (or `owner` itself) to a child running
+    /// `handle-identity <k>`, the way `mode` names; the child's exit code.
+    fn handoff_one(
+        exe: &str,
+        k: &str,
+        path: &str,
+        owner: HANDLE,
+        mode: Handoff,
+    ) -> Result<u32, u32> {
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        // SAFETY: `GetStdHandle` only reads this process's parameters.
+        let (stdout, stderr) = unsafe {
+            (
+                GetStdHandle(STD_OUTPUT_HANDLE_),
+                GetStdHandle(STD_ERROR_HANDLE_),
+            )
+        };
+        match mode {
+            Handoff::InheritOpen | Handoff::InheritSet => {
+                let h = if matches!(mode, Handoff::InheritOpen) {
+                    let wide = to_wide(path);
+                    // SAFETY: `wide` is NUL-terminated; `inheritable` outlives the call.
+                    let h = unsafe {
+                        CreateFileWithAttributes(
+                            wide.as_ptr(),
+                            GENERIC_READ | FILE_READ_ATTRIBUTES_,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            &inheritable,
+                            OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS_,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if h == INVALID_HANDLE_VALUE {
+                        return Err(last_error());
+                    }
+                    h
+                } else {
+                    let h = open_with(
+                        path,
+                        GENERIC_READ | FILE_READ_ATTRIBUTES_,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS_,
+                    )?;
+                    // SAFETY: `h` is live.
+                    if unsafe {
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT_, HANDLE_FLAG_INHERIT_)
+                    } == 0
+                    {
+                        let code = last_error();
+                        // SAFETY: closes the handle opened above.
+                        unsafe { CloseHandle(h) };
+                        return Err(code);
+                    }
+                    h
+                };
+                let mut flags = 0u32;
+                // SAFETY: `h` is live and `flags` writable.
+                let flags = if unsafe { GetHandleInformation(h, &mut flags) } != 0 {
+                    Ok(format!("{flags:#x}"))
+                } else {
+                    Err(last_error())
+                };
+                print_result(&format!("{k}_FLAGS"), flags);
+                let args = format!("handle-identity {k} {}", h as usize);
+                let result =
+                    spawn_probe_child(exe, &args, [std::ptr::null_mut(), stdout, stderr], 0)
+                        .and_then(|child| wait_child(child, |_| Ok(())));
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                result
+            }
+            Handoff::DupSuspended | Handoff::DupRunning => {
+                let running = matches!(mode, Handoff::DupRunning);
+                // The child reads the handle's value from its stdin; a running
+                // child sets an inheritable event once it has used the
+                // workspace (its stdout and stderr stay this process's, which
+                // carry the shim's log lines when they are enabled).
+                let (stdin_read, stdin_write) = anonymous_pipe(&inheritable)?;
+                let ready = if running {
+                    // SAFETY: `inheritable` outlives the call; an unnamed,
+                    // manual-reset, initially unset event.
+                    let event = unsafe { CreateEventW(&inheritable, 1, 0, std::ptr::null()) };
+                    if event.is_null() {
+                        let code = last_error();
+                        // SAFETY: closes the pipe made above.
+                        unsafe {
+                            CloseHandle(stdin_read);
+                            CloseHandle(stdin_write);
+                        }
+                        return Err(code);
+                    }
+                    Some(event)
+                } else {
+                    None
+                };
+                // SAFETY: the child must not inherit this process's end.
+                unsafe { SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT_, 0) };
+                let args = match ready {
+                    Some(event) => {
+                        format!("handle-identity {k} - \"{path}\" {}", event as usize)
+                    }
+                    None => format!("handle-identity {k} -"),
+                };
+                let flags = if running { 0 } else { CREATE_SUSPENDED_ };
+                let spawned = spawn_probe_child(exe, &args, [stdin_read, stdout, stderr], flags);
+                // SAFETY: the child holds its own copy of its end.
+                unsafe { CloseHandle(stdin_read) };
+                let result = spawned.and_then(|child| {
+                    wait_child(child, |(process, thread)| {
+                        if let Some(event) = ready {
+                            // Wait until the child has used the workspace.
+                            // SAFETY: `event` is live.
+                            if unsafe { WaitForSingleObject(event, 120_000) } != WAIT_OBJECT_0 {
+                                return Err(1460); // ERROR_TIMEOUT
+                            }
+                        }
+                        let mut in_child: HANDLE = std::ptr::null_mut();
+                        // SAFETY: `owner` and `process` are live.
+                        let ok = unsafe {
+                            DuplicateHandle(
+                                GetCurrentProcess(),
+                                owner,
+                                process,
+                                &mut in_child,
+                                0,
+                                0,
+                                DUPLICATE_SAME_ACCESS_,
+                            )
+                        };
+                        let value = if ok == 0 {
+                            println!("{k}_DUP=ERR:{}", last_error());
+                            0
+                        } else {
+                            in_child as usize
+                        };
+                        let line = format!("{value}\n");
+                        let mut written = 0u32;
+                        // SAFETY: `line` is live for its length; `thread` is live.
+                        unsafe {
+                            WriteFile(
+                                stdin_write,
+                                line.as_ptr(),
+                                line.len() as u32,
+                                &mut written,
+                                std::ptr::null_mut(),
+                            );
+                            if !running {
+                                ResumeThread(thread);
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+                // SAFETY: closes the handles this process still holds.
+                unsafe {
+                    CloseHandle(stdin_write);
+                    if let Some(event) = ready {
+                        CloseHandle(event);
+                    }
+                }
+                result
+            }
+        }
+    }
+
+    /// An anonymous pipe made with `attributes`; its read and write ends.
+    fn anonymous_pipe(attributes: &SecurityAttributes) -> Result<(HANDLE, HANDLE), u32> {
+        let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: both outputs are writable; `attributes` outlives the call.
+        if unsafe { CreatePipe(&mut read, &mut write, attributes, 0) } == 0 {
+            return Err(last_error());
+        }
+        Ok((read, write))
+    }
+
+    /// Start `"exe" args` with handle inheritance on, `flags`, and the
+    /// standard handles `std` (stdin, stdout, stderr); its process and
+    /// thread handles.
+    fn spawn_probe_child(
+        exe: &str,
+        args: &str,
+        std: [HANDLE; 3],
+        flags: u32,
+    ) -> Result<(HANDLE, HANDLE), u32> {
+        let mut cmd = to_wide(&format!("\"{exe}\" {args}"));
+        // SAFETY: an all-zero STARTUPINFOW with `cb` set is a valid input.
+        let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.dwFlags = STARTF_USESTDHANDLES_;
+        si.hStdInput = std[0];
+        si.hStdOutput = std[1];
+        si.hStdError = std[2];
+        // SAFETY: an all-zero PROCESS_INFORMATION is a valid output buffer.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `cmd` is a writable NUL-terminated command line.
+        let ok = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                flags,
+                std::ptr::null(),
+                std::ptr::null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        Ok((pi.hProcess, pi.hThread))
+    }
+
+    /// Run `before` on a started child's process and thread handles, then
+    /// wait for the child to exit; its exit code.
+    fn wait_child(
+        (process, thread): (HANDLE, HANDLE),
+        before: impl FnOnce((HANDLE, HANDLE)) -> Result<(), u32>,
+    ) -> Result<u32, u32> {
+        let result = before((process, thread)).and_then(|()| {
+            let mut code = 0u32;
+            // SAFETY: `process` is live.
+            unsafe {
+                if WaitForSingleObject(process, 120_000) != WAIT_OBJECT_0 {
+                    return Err(1460); // ERROR_TIMEOUT
+                }
+                GetExitCodeProcess(process, &mut code);
+            }
+            Ok(code)
+        });
+        // SAFETY: closes the handles `spawn_probe_child` returned.
+        unsafe {
+            CloseHandle(thread);
+            CloseHandle(process);
+        }
+        result
+    }
+
+    /// `handle-identity <k> <handle|-> [<path> <event>]` — the child half of
+    /// `handoff`: the identity classes of the handle whose value is given, or
+    /// read from stdin (`-`). With `<path>`, first open and query it — so this
+    /// process has used the workspace before it is handed the handle — and
+    /// then set the inherited event whose value is `<event>` to say so.
+    fn handle_identity(k: &str, value: &str, warm: Option<(&str, &str)>) {
+        if let Some((path, event)) = warm {
+            if let Ok(h) = open_with(
+                path,
+                FILE_READ_ATTRIBUTES_,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            ) {
+                let _ = identity_by_handle(h);
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+            }
+            if let Ok(event) = event.parse::<usize>() {
+                // SAFETY: the event this process inherited; setting another
+                // handle's value only fails.
+                unsafe { SetEvent(event as HANDLE) };
+            }
+        }
+        let value = if value == "-" {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            line.trim().to_string()
+        } else {
+            value.to_string()
+        };
+        let Ok(raw) = value.parse::<usize>() else {
+            println!("{k}=ERR:87");
+            return;
+        };
+        let h = raw as HANDLE;
+        print_handle_identity(k, h);
+        // SAFETY: the handle was given to this process, which owns it now.
+        unsafe { CloseHandle(h) };
+    }
+
     // ── Replacing an existing file (`replace`) ──────────────────────────
 
     const TRUNCATE_EXISTING: u32 = 5;
@@ -2356,6 +2776,19 @@ mod win {
             }
             "identity" => {
                 identity(&arg(2), args.get(3..).unwrap_or_default());
+                std::process::ExitCode::SUCCESS
+            }
+            "handoff" => {
+                handoff(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "handle-identity" => {
+                let warm = args.get(4).zip(args.get(5));
+                handle_identity(
+                    &arg(2),
+                    &arg(3),
+                    warm.map(|(p, e)| (p.as_str(), e.as_str())),
+                );
                 std::process::ExitCode::SUCCESS
             }
             "link" => {

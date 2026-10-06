@@ -4814,3 +4814,35 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   `NtQueryDirectoryFile` listing of a workspace directory with entries not
   yet in the branch; `FindFirstFileW` listings do not ask for identities.
   Not benchmarked.
+
+### 2026-10-06 — A handle passed to another process reports its owner's identity
+
+- **Measured.** `drive_alias_probe handoff` opens a workspace file, reads its
+  identity, and hands a handle to a child four ways; on b079d924c, both
+  transports, an unmodified and a created file: 48 violations. A handle opened
+  inheritable was not inheritable (the daemon forwards every handle without
+  the inherit flag; owner flags `0x0`), so the child found `ERR:6` or another
+  object of its own at the value; a handle made inheritable, or duplicated
+  into a suspended or a running child, reported the backstore copy
+  (`6000000005b77d55`) where the owner reports the host file
+  (`6000000002b77d4a`).
+- **Changed.** Opens honour `bInheritHandle` / `OBJ_INHERIT` / CRT
+  inheritance; the M3.10 announcement carries `PassedHandleIdentity` (the
+  object's index and the passed handle's own kernel identity); the
+  `CreateProcess*` hooks announce inheritable workspace handles for the
+  suspended child; the receiver adopts an entry only for the handle it names,
+  and resolves unknown handles from the identity hooks; a session-wide
+  counter in a named section tells a running process that a handle was
+  duplicated into it (`windows/passed_handles.rs`).
+- **Proof.** After the change, every child reads the owner's identity in
+  every class (`e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity`
+  passes on both transports); the shim log shows
+  `PassedHandle[inherited-announce]` / `[adopted]` and, for the running
+  child, `cross-process-reread: the announcement counter moved`.
+- **What it costs.** One daemon round-trip per inheritable workspace handle
+  at each child creation (none when no workspace handle is inheritable), one
+  kernel identity query per adopted handle, and per unknown handle met by a
+  close or identity hook a relaxed load of the counter — a re-read of the
+  announcements only when it moved. A process that inherited workspace handles
+  no longer opens the per-close resolve gate (Fix-2), because the counter
+  signals later announcements. Not benchmarked.

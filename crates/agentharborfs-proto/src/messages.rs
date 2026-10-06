@@ -854,10 +854,37 @@ pub struct LinkDeleteRequest {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct LinkDeleteResponse {}
 
-/// Windows cross-process `DuplicateHandle` announcement payload (M3.10).
+/// What the process that passes a workspace HANDLE to another process knows
+/// about it beyond its value — carried by an announcement
+/// ([`AnnounceCrossProcessHandleRequest`]) and returned with it
+/// ([`CrossProcessHandleMetadataResponse`], [`CrossProcessHandleEntry`]).
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "File identity".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct PassedHandleIdentity {
+    /// The identity the passed HANDLE's object reports
+    /// ([`FdOpenWindowsResponse::file_index`]): for a workspace object the
+    /// one the overlay gives it, not its backstore copy's.  `0` when the
+    /// HANDLE's own identity is the object's.
+    pub file_index: u64,
+    /// The volume serial number the kernel reports for the HANDLE itself
+    /// (for a workspace object, its backstore copy's volume).  With
+    /// [`Self::handle_file_index`] it lets the receiving process check that
+    /// the HANDLE it holds at the announced value is the one that was
+    /// passed: an announcement can name a value the receiver did not
+    /// inherit, or has since reused for another object.  Both `0` means
+    /// unknown, and nothing is adopted on the strength of it.
+    pub handle_volume_serial: u32,
+    /// The file index the kernel reports for the HANDLE itself (see
+    /// [`Self::handle_volume_serial`]).
+    pub handle_file_index: u64,
+}
+
+/// Windows cross-process HANDLE announcement payload (M3.10).
 ///
 /// Sent by the source process's shim immediately after a successful
-/// `DuplicateHandle` whose target is a DIFFERENT process.  Records the
+/// `DuplicateHandle` whose target is a DIFFERENT process, and for each
+/// inheritable workspace HANDLE when it creates a child that inherits
+/// handles (the HANDLE has the same value in the child).  Records the
 /// `(target_pid, target_handle) → source_fd_id` mapping daemon-side
 /// so the target process's shim can later resolve the unknown HANDLE.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -886,6 +913,10 @@ pub struct AnnounceCrossProcessHandleRequest {
     /// the source process's shim has stored locally.  Paired with
     /// `original_path` so the daemon's cache always has both fields.
     pub kind: u8,
+    /// The object's identity and the HANDLE's own (§ 5.8 "File
+    /// identity"), returned to the target with the rest.  Appended at the
+    /// END for the same byte-stability reason as the fields above.
+    pub identity: PassedHandleIdentity,
 }
 
 /// Acknowledgement response for [`AnnounceCrossProcessHandleRequest`] (M3.10).
@@ -930,6 +961,10 @@ pub struct CrossProcessHandleMetadataResponse {
     /// entries are not duplicable cross-process (they're synthetic
     /// shim pointers) and never appear here.
     pub kind: u8,
+    /// What the announcement said of the object's and the HANDLE's
+    /// identities ([`AnnounceCrossProcessHandleRequest::identity`]).
+    /// Appended at the END.
+    pub identity: PassedHandleIdentity,
 }
 
 /// Unknown-HANDLE response (M3.10).  Indicates the
@@ -958,6 +993,10 @@ pub struct CrossProcessHandleEntry {
     pub original_path: Vec<u8>,
     /// HandleKind discriminator: 0 = File, 1 = Directory.
     pub kind: u8,
+    /// What the announcement said of the object's and the HANDLE's
+    /// identities ([`AnnounceCrossProcessHandleRequest::identity`]).
+    /// Appended at the END.
+    pub identity: PassedHandleIdentity,
 }
 
 /// Bulk list response (Fix-2, 2026-05-27).  Carries every
@@ -2942,6 +2981,7 @@ impl Request {
         target_handle: u64,
         original_path: Vec<u8>,
         kind: u8,
+        identity: PassedHandleIdentity,
     ) -> Self {
         Self::AnnounceCrossProcessHandle((
             b"1".to_vec(),
@@ -2951,6 +2991,7 @@ impl Request {
                 target_handle,
                 original_path,
                 kind,
+                identity,
             },
         ))
     }
@@ -3393,11 +3434,17 @@ impl Response {
     /// Cross-process HANDLE resolution HIT (M3.10).  Build a
     /// `CrossProcessHandleMetadata` response carrying the original
     /// workspace path, daemon-side fd_id, and HandleKind discriminator.
-    pub fn cross_process_handle_metadata(fd_id: u64, original_path: String, kind: u8) -> Self {
+    pub fn cross_process_handle_metadata(
+        fd_id: u64,
+        original_path: String,
+        kind: u8,
+        identity: PassedHandleIdentity,
+    ) -> Self {
         Self::CrossProcessHandleMetadata(CrossProcessHandleMetadataResponse {
             fd_id,
             original_path: original_path.into_bytes(),
             kind,
+            identity,
         })
     }
 

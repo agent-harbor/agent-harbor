@@ -692,6 +692,10 @@ pub struct CrossProcMeta {
     pub original_path: std::ffi::OsString,
     /// HandleKind: 0 = File, 1 = Directory.
     pub kind: u8,
+    /// The object's identity and the HANDLE's own, as the announcing shim
+    /// reported them (`Local-Sandboxing-on-Windows.md` § 5.8 "File
+    /// identity"); returned to the target unchanged.
+    pub identity: agentharborfs_proto::PassedHandleIdentity,
 }
 
 impl AgentHarborFsDaemon {
@@ -1126,30 +1130,46 @@ impl AgentHarborFsDaemon {
     #[cfg(windows)]
     pub fn announce_cross_process_handle(
         &mut self,
-        source_fd_id: u64,
         target_pid: u32,
         target_handle: u64,
-        original_path: std::ffi::OsString,
-        kind: u8,
+        meta: CrossProcMeta,
     ) -> Result<(), String> {
         let key = (target_pid, target_handle);
-        if self.cross_proc_handles.contains_key(&key) {
-            // Idempotent re-announce: the shim may legitimately
-            // re-announce on transient daemon disconnect.  Keep the
-            // existing entry; only bump refcount on first insert.
-            return Ok(());
+        let source_fd_id = meta.fd_id;
+        let original_path = meta.original_path.clone();
+        let kind = meta.kind;
+        // A re-announce of the same `(pid, handle)` replaces what was
+        // recorded: the value now names whatever was passed last (a handle
+        // closed in the target and its value reused for another passed
+        // handle). The per-fd_id refcount counts each key once.
+        match self.cross_proc_handles.insert(key, meta) {
+            Some(previous) if previous.fd_id == source_fd_id => {}
+            Some(previous) => {
+                self.release_cross_process_fd_id(previous.fd_id);
+                *self.cross_proc_fd_id_refcount.entry(source_fd_id).or_insert(0) += 1;
+            }
+            None => {
+                *self.cross_proc_fd_id_refcount.entry(source_fd_id).or_insert(0) += 1;
+            }
         }
-        self.cross_proc_handles.insert(
-            key,
-            CrossProcMeta {
-                fd_id: source_fd_id,
-                original_path: original_path.clone(),
-                kind,
-            },
-        );
-        *self.cross_proc_fd_id_refcount.entry(source_fd_id).or_insert(0) += 1;
         self.cross_proc_fd_id_paths.entry(source_fd_id).or_insert((original_path, kind));
         Ok(())
+    }
+
+    /// Drop one cross-process reference to `fd_id`; `true` when it was the
+    /// last (its cached path is dropped with it).
+    #[cfg(windows)]
+    fn release_cross_process_fd_id(&mut self, fd_id: u64) -> bool {
+        let Some(count) = self.cross_proc_fd_id_refcount.get_mut(&fd_id) else {
+            return false;
+        };
+        *count = count.saturating_sub(1);
+        if *count != 0 {
+            return false;
+        }
+        self.cross_proc_fd_id_refcount.remove(&fd_id);
+        self.cross_proc_fd_id_paths.remove(&fd_id);
+        true
     }
 
     /// Resolve an unknown HANDLE that surfaced in `client_pid`'s shim
@@ -1163,9 +1183,8 @@ impl AgentHarborFsDaemon {
         &self,
         client_pid: u32,
         handle: u64,
-    ) -> Option<(u64, std::ffi::OsString, u8)> {
-        let entry = self.cross_proc_handles.get(&(client_pid, handle))?;
-        Some((entry.fd_id, entry.original_path.clone(), entry.kind))
+    ) -> Option<CrossProcMeta> {
+        self.cross_proc_handles.get(&(client_pid, handle)).cloned()
     }
 
     /// Evict all cross-process HANDLE entries that target the given
@@ -1184,13 +1203,8 @@ impl AgentHarborFsDaemon {
         let mut zero_refcount_fd_ids = Vec::new();
         for key in to_evict {
             if let Some(meta) = self.cross_proc_handles.remove(&key) {
-                if let Some(c) = self.cross_proc_fd_id_refcount.get_mut(&meta.fd_id) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        self.cross_proc_fd_id_refcount.remove(&meta.fd_id);
-                        self.cross_proc_fd_id_paths.remove(&meta.fd_id);
-                        zero_refcount_fd_ids.push(meta.fd_id);
-                    }
+                if self.release_cross_process_fd_id(meta.fd_id) {
+                    zero_refcount_fd_ids.push(meta.fd_id);
                 }
             }
         }
@@ -1214,20 +1228,12 @@ impl AgentHarborFsDaemon {
     /// An empty vec signals "no cross-process HANDLEs tracked for
     /// this PID".
     #[cfg(windows)]
-    pub fn list_cross_process_handles_for_pid(
-        &self,
-        client_pid: u32,
-    ) -> Vec<(u64, u64, std::ffi::OsString, u8)> {
-        let out: Vec<(u64, u64, std::ffi::OsString, u8)> = self
+    pub fn list_cross_process_handles_for_pid(&self, client_pid: u32) -> Vec<(u64, CrossProcMeta)> {
+        let out: Vec<(u64, CrossProcMeta)> = self
             .cross_proc_handles
             .iter()
-            .filter_map(|((pid, handle), meta)| {
-                if *pid == client_pid {
-                    Some((*handle, meta.fd_id, meta.original_path.clone(), meta.kind))
-                } else {
-                    None
-                }
-            })
+            .filter(|((pid, _), _)| *pid == client_pid)
+            .map(|((_, handle), meta)| (*handle, meta.clone()))
             .collect();
         // Fix-3 diag (2026-05-31): log every list-for-pid query with
         // the kernel-attested client_pid + the table's view of how
@@ -4534,11 +4540,14 @@ pub fn handle_client_connection_with_options(
                                             .unwrap_or((std::ffi::OsString::new(), 0u8))
                                     };
                                     match daemon_guard.announce_cross_process_handle(
-                                        ann_req.source_fd_id,
                                         ann_req.target_pid,
                                         ann_req.target_handle,
-                                        path,
-                                        kind,
+                                        CrossProcMeta {
+                                            fd_id: ann_req.source_fd_id,
+                                            original_path: path,
+                                            kind,
+                                            identity: ann_req.identity,
+                                        },
                                     ) {
                                         Ok(()) => {
                                             let response =
@@ -4580,13 +4589,12 @@ pub fn handle_client_connection_with_options(
                                             .resolve_cross_process_handle(pid, resolve_req.handle)
                                     };
                                     let response = match resolved {
-                                        Some((fd_id, original_path, kind)) => {
-                                            Response::cross_process_handle_metadata(
-                                                fd_id,
-                                                original_path.to_string_lossy().into_owned(),
-                                                kind,
-                                            )
-                                        }
+                                        Some(meta) => Response::cross_process_handle_metadata(
+                                            meta.fd_id,
+                                            meta.original_path.to_string_lossy().into_owned(),
+                                            meta.kind,
+                                            meta.identity,
+                                        ),
                                         None => Response::unknown_handle(),
                                     };
                                     send_response(&mut stream, &response);
@@ -4628,15 +4636,17 @@ pub fn handle_client_connection_with_options(
                                         agentharborfs_proto::CrossProcessHandleEntry,
                                     > = entries
                                         .into_iter()
-                                        .map(|(handle, fd_id, original_path, kind)| {
+                                        .map(|(handle, meta)| {
                                             agentharborfs_proto::CrossProcessHandleEntry {
                                                 handle,
-                                                fd_id,
-                                                original_path: original_path
+                                                fd_id: meta.fd_id,
+                                                original_path: meta
+                                                    .original_path
                                                     .to_string_lossy()
                                                     .into_owned()
                                                     .into_bytes(),
-                                                kind,
+                                                kind: meta.kind,
+                                                identity: meta.identity,
                                             }
                                         })
                                         .collect();

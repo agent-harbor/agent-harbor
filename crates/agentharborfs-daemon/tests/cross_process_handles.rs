@@ -12,12 +12,25 @@
 #![cfg(windows)]
 
 use agentharborfs_daemon::AgentHarborFsDaemon;
+use agentharborfs_daemon::daemon::CrossProcMeta;
+use agentharborfs_proto::PassedHandleIdentity;
 
 /// Helper: construct an in-memory daemon for unit testing.  No overlay,
 /// no FsCore-backed storage — we're only testing the cross-process
 /// map shape, not any filesystem semantics.
 fn make_daemon() -> AgentHarborFsDaemon {
     AgentHarborFsDaemon::new().expect("AgentHarborFsDaemon::new failed for unit-test fixture")
+}
+
+/// What a shim announces for a passed HANDLE: `fd_id`, path, kind and no
+/// identities.
+fn meta(fd_id: u64, path: &str, kind: u8) -> CrossProcMeta {
+    CrossProcMeta {
+        fd_id,
+        original_path: std::ffi::OsString::from(path),
+        kind,
+        identity: PassedHandleIdentity::default(),
+    }
 }
 
 /// M3.10: announcing a cross-process duplication records the entry
@@ -30,11 +43,9 @@ fn test_announce_cross_process_handle_records_entry() {
     assert_eq!(d.cross_process_handle_count(), 0);
 
     d.announce_cross_process_handle(
-        0xDEAD_BEEF,
         0x4242, // target_pid
         0xCAFE_F00D,
-        std::ffi::OsString::from("C:/ws/example.txt"),
-        0, // File
+        meta(0xDEAD_BEEF, "C:/ws/example.txt", 0), // File
     )
     .expect("announce_cross_process_handle should succeed");
 
@@ -42,31 +53,52 @@ fn test_announce_cross_process_handle_records_entry() {
     let resolved = d
         .resolve_cross_process_handle(0x4242, 0xCAFE_F00D)
         .expect("resolution should HIT for the announced (pid, handle)");
-    assert_eq!(resolved.0, 0xDEAD_BEEF);
-    assert_eq!(resolved.1, std::ffi::OsString::from("C:/ws/example.txt"));
-    assert_eq!(resolved.2, 0u8);
+    assert_eq!(resolved.fd_id, 0xDEAD_BEEF);
+    assert_eq!(
+        resolved.original_path,
+        std::ffi::OsString::from("C:/ws/example.txt")
+    );
+    assert_eq!(resolved.kind, 0u8);
 }
 
-/// M3.10: `resolve_cross_process_handle` on an UNANNOUNCED
-/// (client_pid, handle) tuple returns `None` so the dispatch can
-/// answer `Response::UnknownHandle`.
+/// M3.10: a resolution HIT returns what was announced.
 #[test]
 fn test_resolve_unknown_handle_returns_metadata_on_hit() {
     let mut d = make_daemon();
-    d.announce_cross_process_handle(
-        100,
-        200, // target_pid
-        300,
-        std::ffi::OsString::from("C:/ws/foo"),
-        1, // Directory
-    )
-    .unwrap();
-    let resolved = d.resolve_cross_process_handle(200, 300);
-    assert!(resolved.is_some());
-    let (fd_id, path, kind) = resolved.unwrap();
-    assert_eq!(fd_id, 100);
-    assert_eq!(path, std::ffi::OsString::from("C:/ws/foo"));
-    assert_eq!(kind, 1);
+    d.announce_cross_process_handle(200, 300, meta(100, "C:/ws/foo", 1)).unwrap();
+    let resolved = d.resolve_cross_process_handle(200, 300).expect("HIT");
+    assert_eq!(resolved.fd_id, 100);
+    assert_eq!(
+        resolved.original_path,
+        std::ffi::OsString::from("C:/ws/foo")
+    );
+    assert_eq!(resolved.kind, 1);
+}
+
+/// § 5.8 "File identity": the object's identity and the HANDLE's own,
+/// as the announcing shim reported them, come back unchanged — from a
+/// resolution and from the per-PID list — so the receiving shim can report
+/// the object's identity on the HANDLE and check that its HANDLE is the one
+/// that was passed.
+#[test]
+fn test_a_passed_handles_identities_are_returned_to_its_receiver() {
+    let mut d = make_daemon();
+    let identity = PassedHandleIdentity {
+        file_index: 0x6000_0000_0002_b617,
+        handle_volume_serial: 0x108e_1fd6,
+        handle_file_index: 0x0012_0000_0003_b618,
+    };
+    let mut announced = meta(0x8000_0000_0000_0010, "C:/ws/one.txt", 0);
+    announced.identity = identity;
+    d.announce_cross_process_handle(55, 0x1c4, announced).unwrap();
+    assert_eq!(
+        d.resolve_cross_process_handle(55, 0x1c4).expect("HIT").identity,
+        identity
+    );
+    let listed = d.list_cross_process_handles_for_pid(55);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, 0x1c4);
+    assert_eq!(listed[0].1.identity, identity);
 }
 
 /// M3.10: missing entry → returns None (caller converts to UnknownHandle).
@@ -87,12 +119,9 @@ fn test_pipe_disconnect_evicts_cross_process_entries_for_disconnected_pid() {
     // Both pid=10 entries refer to the same source fd_id (the same
     // file dup'd into the same target twice — refcount=2 for the fd_id);
     // pid=20 is a different fd_id.
-    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/a"), 0)
-        .unwrap();
-    d.announce_cross_process_handle(1, 10, 101, std::ffi::OsString::from("/a"), 0)
-        .unwrap();
-    d.announce_cross_process_handle(2, 20, 200, std::ffi::OsString::from("/b"), 0)
-        .unwrap();
+    d.announce_cross_process_handle(10, 100, meta(1, "/a", 0)).unwrap();
+    d.announce_cross_process_handle(10, 101, meta(1, "/a", 0)).unwrap();
+    d.announce_cross_process_handle(20, 200, meta(2, "/b", 0)).unwrap();
     assert_eq!(d.cross_process_handle_count(), 3);
 
     // Disconnecting pid=10 evicts both of its entries.
@@ -118,8 +147,7 @@ fn test_pipe_disconnect_evicts_cross_process_entries_for_disconnected_pid() {
 #[test]
 fn test_disconnect_with_pending_delete_fires_unlink() {
     let mut d = make_daemon();
-    d.announce_cross_process_handle(77, 88, 99, std::ffi::OsString::from("/pending-delete"), 0)
-        .unwrap();
+    d.announce_cross_process_handle(88, 99, meta(77, "/pending-delete", 0)).unwrap();
     let zeroed = d.evict_cross_process_handles_for_pid(88);
     assert_eq!(zeroed, vec![77]);
     assert_eq!(d.cross_process_handle_count(), 0);
@@ -128,9 +156,7 @@ fn test_disconnect_with_pending_delete_fires_unlink() {
 /// Fix-2 (2026-05-27): `list_cross_process_handles_for_pid` MUST
 /// return entries ONLY for the requested PID, even when the
 /// daemon tracks entries for several different PIDs.  The shim's
-/// init-time query uses this to populate its local HandleMap and
-/// to decide whether to enable the per-close `ResolveUnknownHandle`
-/// round-trip at all.
+/// init-time query uses this to populate its local HandleMap.
 #[test]
 fn test_list_cross_process_handles_returns_only_entries_for_caller_pid() {
     let mut d = make_daemon();
@@ -140,50 +166,64 @@ fn test_list_cross_process_handles_returns_only_entries_for_caller_pid() {
     // Announce two entries for pid=10, one entry for pid=20.  Both
     // pid=10 entries refer to the same source fd_id (e.g. the same
     // file dup'd into the same target twice).
-    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/a"), 0)
-        .unwrap();
-    d.announce_cross_process_handle(1, 10, 101, std::ffi::OsString::from("/a"), 0)
-        .unwrap();
-    d.announce_cross_process_handle(2, 20, 200, std::ffi::OsString::from("/b"), 1)
-        .unwrap();
+    d.announce_cross_process_handle(10, 100, meta(1, "/a", 0)).unwrap();
+    d.announce_cross_process_handle(10, 101, meta(1, "/a", 0)).unwrap();
+    d.announce_cross_process_handle(20, 200, meta(2, "/b", 1)).unwrap();
 
     let mut for_10 = d.list_cross_process_handles_for_pid(10);
     // Sort by handle for deterministic comparison.
-    for_10.sort_by_key(|(h, _, _, _)| *h);
+    for_10.sort_by_key(|(h, _)| *h);
     assert_eq!(for_10.len(), 2);
     assert_eq!(for_10[0].0, 100);
-    assert_eq!(for_10[0].1, 1); // fd_id
-    assert_eq!(for_10[0].2, std::ffi::OsString::from("/a"));
-    assert_eq!(for_10[0].3, 0u8); // kind=File
+    assert_eq!(for_10[0].1.fd_id, 1);
+    assert_eq!(for_10[0].1.original_path, std::ffi::OsString::from("/a"));
+    assert_eq!(for_10[0].1.kind, 0u8); // kind=File
     assert_eq!(for_10[1].0, 101);
-    assert_eq!(for_10[1].1, 1);
+    assert_eq!(for_10[1].1.fd_id, 1);
 
     let for_20 = d.list_cross_process_handles_for_pid(20);
     assert_eq!(for_20.len(), 1);
     assert_eq!(for_20[0].0, 200);
-    assert_eq!(for_20[0].1, 2);
-    assert_eq!(for_20[0].2, std::ffi::OsString::from("/b"));
-    assert_eq!(for_20[0].3, 1u8); // kind=Directory
+    assert_eq!(for_20[0].1.fd_id, 2);
+    assert_eq!(for_20[0].1.original_path, std::ffi::OsString::from("/b"));
+    assert_eq!(for_20[0].1.kind, 1u8); // kind=Directory
 
-    // A PID with no entries returns an empty vec — the fast-path
-    // signal for the shim to skip the per-close round-trip.
+    // A PID with no entries returns an empty vec.
     assert!(d.list_cross_process_handles_for_pid(999).is_empty());
 }
 
-/// M3.10 idempotency: announcing the same (pid, handle) twice is a
-/// no-op on the second call — keeps the existing entry and does NOT
-/// double-increment the refcount.  Real shims may legitimately
-/// re-announce on transient daemon-side disconnect.
+/// M3.10 idempotency: announcing the same (pid, handle) twice keeps one
+/// entry and does NOT double-increment the refcount.  Real shims may
+/// legitimately re-announce on transient daemon-side disconnect.
 #[test]
 fn test_announce_cross_process_handle_idempotent() {
     let mut d = make_daemon();
-    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/x"), 0)
-        .unwrap();
-    d.announce_cross_process_handle(1, 10, 100, std::ffi::OsString::from("/x"), 0)
-        .unwrap();
+    d.announce_cross_process_handle(10, 100, meta(1, "/x", 0)).unwrap();
+    d.announce_cross_process_handle(10, 100, meta(1, "/x", 0)).unwrap();
     assert_eq!(d.cross_process_handle_count(), 1);
     // After one eviction the refcount should hit 0 (not 1 — i.e. we
     // did NOT double-increment on the re-announce).
     let zeroed = d.evict_cross_process_handles_for_pid(10);
     assert_eq!(zeroed, vec![1]);
+}
+
+/// A value the target has closed and been passed again names what was
+/// passed last: a re-announce of the same `(pid, handle)` for another
+/// HANDLE replaces the entry (the receiver checks its HANDLE against the
+/// recorded identity, so a stale entry would never be adopted), and the
+/// first HANDLE's fd_id loses its reference.
+#[test]
+fn test_a_value_announced_again_names_the_handle_passed_last() {
+    let mut d = make_daemon();
+    d.announce_cross_process_handle(10, 100, meta(1, "/first", 0)).unwrap();
+    let mut second = meta(2, "/second", 0);
+    second.identity.handle_file_index = 0x42;
+    d.announce_cross_process_handle(10, 100, second.clone()).unwrap();
+    assert_eq!(d.cross_process_handle_count(), 1);
+    let resolved = d.resolve_cross_process_handle(10, 100).expect("HIT");
+    assert_eq!(resolved.fd_id, 2);
+    assert_eq!(resolved.original_path, std::ffi::OsString::from("/second"));
+    assert_eq!(resolved.identity, second.identity);
+    // fd_id 1 has no holder left; fd_id 2 has the one.
+    assert_eq!(d.evict_cross_process_handles_for_pid(10), vec![2]);
 }

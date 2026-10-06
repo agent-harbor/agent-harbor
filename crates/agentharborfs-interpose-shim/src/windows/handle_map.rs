@@ -487,6 +487,29 @@ impl HandleMap {
         self.lookup(handle).map(|entry| entry.file_index).unwrap_or(0)
     }
 
+    /// Record the object's file index ([`FdState::file_index`]) for a
+    /// registered `handle` another process passed to this one, which the
+    /// announcement reported (`super::passed_handles`).  A no-op for an
+    /// unregistered handle; returns whether it was registered.
+    pub fn set_file_index(&self, handle: HANDLE, file_index: u64) -> bool {
+        let Some(fd_id) = self.lookup_fd_id(handle) else {
+            return false;
+        };
+        let Some(state_arc) = self.lookup_state(fd_id) else {
+            return false;
+        };
+        state_arc.lock().expect("FdState mutex poisoned").file_index = file_index;
+        true
+    }
+
+    /// Every registered HANDLE (find handles included — callers filter by
+    /// kind), for passing the inheritable ones to a child
+    /// (`super::passed_handles::announce_inherited_handles`).
+    pub fn handles(&self) -> Vec<HANDLE> {
+        let by_handle = self.by_handle.read().expect("HandleMap by_handle RwLock poisoned");
+        by_handle.keys().map(|&key| key as HANDLE).collect()
+    }
+
     /// Take (and clear) the directory entries buffered for `fd_id` by a
     /// previous partial `NtQueryDirectoryFile(Ex)` fill.  Returns an
     /// empty vec when nothing is buffered or the fd_id is unknown.
@@ -857,6 +880,26 @@ mod tests {
     /// never dereference these — they're opaque tokens.
     fn fake_handle(n: usize) -> HANDLE {
         n as HANDLE
+    }
+
+    #[test]
+    fn handles_lists_every_registered_handle_and_set_file_index_records_the_identity() {
+        let map = HandleMap::new();
+        let (a, b) = (fake_handle(0x51), fake_handle(0x52));
+        map.register(a, OsString::from("C:/ws/a"), HandleKind::File, 0);
+        map.register(b, OsString::from("C:/ws/b"), HandleKind::Directory, 9);
+        let mut handles: Vec<usize> = map.handles().into_iter().map(|h| h as usize).collect();
+        handles.sort_unstable();
+        assert_eq!(handles, vec![0x51, 0x52]);
+        assert!(map.set_file_index(a, 0x6000_0000_0000_0051));
+        assert_eq!(map.file_index(a), 0x6000_0000_0000_0051);
+        assert_eq!(map.file_index(b), 0);
+        assert!(
+            !map.set_file_index(fake_handle(0x53), 1),
+            "an unregistered handle"
+        );
+        map.unregister(a);
+        assert_eq!(map.handles().len(), 1);
     }
 
     #[test]

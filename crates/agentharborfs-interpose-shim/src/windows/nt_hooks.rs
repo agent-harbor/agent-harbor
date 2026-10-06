@@ -851,6 +851,15 @@ unsafe fn write_iosb(iosb: *mut IO_STATUS_BLOCK, status: NTSTATUS, information: 
 /// by `AgentHarborFS-Core.md` § "Per-file fallback (KBP only, never real
 /// syscalls)"; asserted by `AgentHarborFS-Core-Testing.md` T8.  The
 /// fail-closed gate lives in `super::kbp_fallback`.
+/// Whether an open's `OBJECT_ATTRIBUTES` ask for an inheritable HANDLE
+/// (`OBJ_INHERIT`, `0x2`; `InitializeObjectAttributes` in `ntdef.h`,
+/// <https://learn.microsoft.com/windows/win32/api/ntdef/nf-ntdef-initializeobjectattributes>).
+fn object_attributes_inherit(attributes: *const OBJECT_ATTRIBUTES) -> bool {
+    const OBJ_INHERIT_: u32 = 0x2;
+    // SAFETY: a non-null pointer is the caller's `OBJECT_ATTRIBUTES`.
+    !attributes.is_null() && unsafe { (*attributes).Attributes } & OBJ_INHERIT_ != 0
+}
+
 unsafe fn nt_fd_open_via_daemon(
     api: &'static str,
     raw_path: &str,
@@ -860,6 +869,7 @@ unsafe fn nt_fd_open_via_daemon(
     desired_access: u32,
     create_disposition: u32,
     create_options: u32,
+    inherit: bool,
 ) -> Option<NTSTATUS> {
     if file_handle.is_null() {
         log_hook_str(
@@ -908,6 +918,7 @@ unsafe fn nt_fd_open_via_daemon(
             // reparse tag, a workspace object's identity (§ 5.8 "File
             // identity"; `super::file_identity`).
             super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
+            super::hooks::honor_inheritance(handle, inherit);
             // FILE_OPENED / FILE_CREATED / FILE_OVERWRITTEN are signalled
             // via `IoStatusBlock.Information`. We don't currently know
             // from the daemon which one happened, so we report FILE_OPENED
@@ -1072,6 +1083,7 @@ stackable_hooks::hook! {
                             "NtCreateFile", &raw_path,
                             FileHandle, IoStatusBlock, &abs,
                             DesiredAccess, CreateDisposition, CreateOptions,
+                            object_attributes_inherit(ObjectAttributes),
                         ) {
                             Some(status) => status,
                             None => stackable_hooks::call_next!(
@@ -1200,6 +1212,7 @@ stackable_hooks::hook! {
             "NtCreateFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, CreateDisposition, CreateOptions,
+            object_attributes_inherit(ObjectAttributes),
         ) {
             Some(status) => status,
             None => stackable_hooks::call_next!(
@@ -1269,6 +1282,7 @@ stackable_hooks::hook! {
                             "NtOpenFile", &raw_path,
                             FileHandle, IoStatusBlock, &abs,
                             DesiredAccess, FILE_OPEN, OpenOptions,
+                            object_attributes_inherit(ObjectAttributes),
                         ) {
                             Some(status) => status,
                             None => stackable_hooks::call_next!(
@@ -1341,6 +1355,7 @@ stackable_hooks::hook! {
             "NtOpenFile", &raw_path,
             FileHandle, IoStatusBlock, &abs_path,
             DesiredAccess, FILE_OPEN, OpenOptions,
+            object_attributes_inherit(ObjectAttributes),
         ) {
             Some(status) => status,
             None => stackable_hooks::call_next!(
@@ -1908,8 +1923,13 @@ stackable_hooks::hook! {
         // owns them).  Pure-metadata queries against a daemon HANDLE
         // are answered by the real OS API on the backing-store file,
         // which carries the correct attributes — no daemon round-trip
-        // needed.
-        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some();
+        // needed.  A workspace HANDLE another process passed to this one
+        // is resolved first when the class carries a file identity, so it
+        // reports the object's as the owner's does (§ 5.8 "File identity";
+        // `super::passed_handles`).
+        let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some()
+            || (super::file_identity::query_information_carries_identity(FileInformationClass)
+                && super::hooks::resolve_unknown_handle_via_daemon(FileHandle));
         if was_daemon_handle {
             log_hook_str(
                 "NtQueryInformationFile",
@@ -3764,6 +3784,22 @@ stackable_hooks::hook! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_nt_open_asks_for_an_inheritable_handle_with_obj_inherit() {
+        let mut attributes = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: std::ptr::null_mut(),
+            ObjectName: std::ptr::null(),
+            Attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        assert!(!object_attributes_inherit(std::ptr::null()));
+        assert!(!object_attributes_inherit(&attributes));
+        attributes.Attributes |= 0x2; // OBJ_INHERIT
+        assert!(object_attributes_inherit(&attributes));
+    }
 
     fn identities() -> Vec<ah_win_device_map::DriveVolumeIdentity> {
         vec![

@@ -377,7 +377,11 @@ stackable_hooks::hook! {
         hFile: HANDLE,
         lpFileInformation: *mut core::ffi::c_void
     ) -> i32 => agentharborfs_GetFileInformationByHandle {
-        let was_daemon_handle = super::handle_map::get().lookup(hFile).is_some();
+        // A workspace HANDLE another process passed to this one is resolved
+        // first, so it reports the object's identity as the owner's does
+        // (§ 5.8 "File identity"; `super::passed_handles`).
+        let was_daemon_handle = super::handle_map::get().lookup(hFile).is_some()
+            || super::hooks::resolve_unknown_handle_via_daemon(hFile);
         if was_daemon_handle {
             log_hook_str(
                 "GetFileInformationByHandle",
@@ -425,7 +429,9 @@ stackable_hooks::hook! {
         lpFileInformation: *mut core::ffi::c_void,
         dwBufferSize: u32
     ) -> i32 => agentharborfs_GetFileInformationByHandleEx {
-        let was_daemon_handle = super::handle_map::get().lookup(hFile).is_some();
+        let was_daemon_handle = super::handle_map::get().lookup(hFile).is_some()
+            || (super::file_identity::file_information_ex_carries_identity(FileInformationClass)
+                && super::hooks::resolve_unknown_handle_via_daemon(hFile));
         if was_daemon_handle {
             log_hook_str(
                 "GetFileInformationByHandleEx",

@@ -444,13 +444,56 @@ fn crt_open_osfhandle_flags(oflag: i32) -> i32 {
         }
 }
 
+/// Make a workspace HANDLE the daemon forwarded inheritable when the open
+/// asked for that, as the real open would have: the daemon duplicates it
+/// into this process without the inherit flag, and a child created with
+/// `bInheritHandles=TRUE` must still receive it (a `cmd` or CRT redirection
+/// to a workspace file, a HANDLE passed on a command line).
+/// <https://learn.microsoft.com/windows/win32/sysinfo/handle-inheritance>
+pub(super) fn honor_inheritance(handle: HANDLE, inherit: bool) {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    if inherit {
+        // SAFETY: `handle` is the live HANDLE the daemon just forwarded.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    }
+}
+
+/// Whether a `CreateFile*` `SECURITY_ATTRIBUTES` asks for an inheritable
+/// HANDLE (`bInheritHandle`).
+fn security_attributes_inherit(attributes: *const SECURITY_ATTRIBUTES) -> bool {
+    // SAFETY: a non-null pointer is the caller's `SECURITY_ATTRIBUTES`.
+    !attributes.is_null() && unsafe { (*attributes).bInheritHandle } != 0
+}
+
+/// Whether `CreateFile2`'s `CREATEFILE2_EXTENDED_PARAMETERS` asks for an
+/// inheritable HANDLE: its `lpSecurityAttributes` (after `dwSize`,
+/// `dwFileAttributes`, `dwFileFlags` and `dwSecurityQosFlags`) does.
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-createfile2_extended_parameters>
+fn create_file2_inherit(params: *const core::ffi::c_void) -> bool {
+    const SECURITY_ATTRIBUTES_AT: usize = 16;
+    if params.is_null() {
+        return false;
+    }
+    // SAFETY: `params` is the caller's structure, whose `dwSize` says how
+    // much of it there is.
+    unsafe {
+        let size = *(params as *const u32) as usize;
+        if size < SECURITY_ATTRIBUTES_AT + std::mem::size_of::<usize>() {
+            return false;
+        }
+        let attributes = *((params as *const u8).add(SECURITY_ATTRIBUTES_AT)
+            as *const *const SECURITY_ATTRIBUTES);
+        security_attributes_inherit(attributes)
+    }
+}
+
 /// Send a request to the AgentHarborFS daemon and return the response.
 /// Returns `None` if the daemon is not connected.
 ///
 /// Per `AgentHarborFS.md`:127-134, callers MUST treat `None` (daemon unreachable)
 /// as a failure to be reported back to the application — *never* as
 /// permission to fall back to the unhooked syscall.
-fn send_daemon_request(request: Request) -> Option<Result<Response, String>> {
+pub(super) fn send_daemon_request(request: Request) -> Option<Result<Response, String>> {
     if !super::ensure_connected() {
         return None;
     }
@@ -579,6 +622,7 @@ unsafe fn fd_open_via_daemon(
     desired_access: u32,
     creation_disposition: u32,
     flags_and_attributes: u32,
+    inherit: bool,
 ) -> FdOpenOutcome {
     let mut posix_flags = win32_to_posix_flags(desired_access, creation_disposition);
     // `FILE_FLAG_OPEN_REPARSE_POINT`: open a link itself rather than its
@@ -611,6 +655,7 @@ unsafe fn fd_open_via_daemon(
             // reparse tag, a workspace object's identity (§ 5.8 "File
             // identity"; `super::file_identity`).
             super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
+            honor_inheritance(handle, inherit);
             FdOpenOutcome::Handle(handle)
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
@@ -753,6 +798,9 @@ unsafe fn crt_fd_open_via_daemon(
                 super::handle_map::HandleKind::File,
                 resp.fd_id,
             );
+            // The CRT opens inheritable unless `_O_NOINHERIT`
+            // (<https://learn.microsoft.com/cpp/c-runtime-library/reference/open-wopen>).
+            honor_inheritance(handle, (oflag & CRT_O_NOINHERIT) == 0);
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
             Some(fd)
         }
@@ -1087,7 +1135,7 @@ stackable_hooks::hook! {
 
         match fd_open_via_daemon(
             "CreateFileW", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
-            dwFlagsAndAttributes,
+            dwFlagsAndAttributes, security_attributes_inherit(lpSecurityAttributes),
         ) {
             FdOpenOutcome::Handle(h) => h,
             // Declined for this one file, and the §5.8 device map is
@@ -1152,6 +1200,7 @@ stackable_hooks::hook! {
             dwDesiredAccess,
             dwCreationDisposition,
             dwFlagsAndAttributes,
+            security_attributes_inherit(lpSecurityAttributes),
         ) {
             FdOpenOutcome::Handle(h) => h,
             FdOpenOutcome::Declined => stackable_hooks::call_next!(
@@ -1209,7 +1258,7 @@ stackable_hooks::hook! {
         };
         match fd_open_via_daemon(
             "CreateFile2", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
-            file_flags,
+            file_flags, create_file2_inherit(pCreateExParams),
         ) {
             FdOpenOutcome::Handle(h) => h,
             FdOpenOutcome::Declined => stackable_hooks::call_next!(
@@ -2820,82 +2869,100 @@ stackable_hooks::hook! {
 
 /// Attempt to resolve an unknown HANDLE via the daemon's
 /// cross-process tracking (M3.10).  Called from the close-site /
-/// set-disposition hooks when they encounter a HANDLE that is NOT
-/// in the local HandleMap — this is the symptom of (a) a HANDLE
-/// duplicated cross-process from another process, or (b) a HANDLE
-/// inherited via `CreateProcessW(bInheritHandles=TRUE)`.
+/// set-disposition hooks, and from the hooks that report a file
+/// identity (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity"),
+/// when they encounter a HANDLE that is NOT in the local HandleMap —
+/// the symptom of (a) a HANDLE duplicated cross-process from another
+/// process, or (b) a HANDLE inherited via
+/// `CreateProcessW(bInheritHandles=TRUE)` (see `super::passed_handles`).
 ///
-/// On HIT, registers the HANDLE in the local HandleMap with the
-/// returned metadata so subsequent hooks find it via the normal
-/// path.  Returns `true` if the HANDLE was resolved (caller can
-/// proceed with its deferred-delete logic), `false` if the
-/// daemon reported `UnknownHandle` or an error.
+/// On HIT, adopts the HANDLE into the local HandleMap with the
+/// announced metadata — only when it is the HANDLE that was passed
+/// (`passed_handles::adopt_passed_handle`) — so subsequent hooks find it
+/// via the normal path.  Returns `true` if the HANDLE is now known
+/// (caller can proceed with its deferred-delete or identity logic),
+/// `false` if the daemon reported `UnknownHandle` or an error.
 ///
-/// **Fix-2 (2026-05-27) fast path**: when
-/// `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false` (the default for
-/// processes that have no cross-process HANDLE registrations at
-/// shim init), the daemon round-trip is skipped entirely and this
-/// function returns `false`.  Most HANDLEs in a typical process
-/// are non-workspace (console, sockets, sync objects, system DLL
-/// handles), so the per-close daemon query was wasted on the
-/// overwhelming majority of unknown HANDLEs.  The init-time
-/// `Request::ListCrossProcessHandlesForPid` query (in
-/// `super::run_cross_process_init_query`) sets the flag to `true`
-/// iff the daemon reports at least one cross-process HANDLE for
-/// this PID; the cross-process branch of our own `DuplicateHandle`
-/// hook also flips it defensively after a successful announce.
+/// **Fast paths.** Most HANDLEs a process meets are non-workspace
+/// (console, sockets, sync objects, system DLL handles), so a daemon
+/// round-trip per unknown HANDLE would be wasted on almost all of them:
+///
+/// * Connecting reads every announcement made for this process so far
+///   (`super::run_cross_process_init_query`), which covers every HANDLE
+///   it inherited and every HANDLE duplicated into it before it ran.
+/// * With the session's announcement counter
+///   (`passed_handles::announcement_generation`), a HANDLE duplicated
+///   into this process later moved the counter before the duplicate's
+///   value could reach this process; the announcements are read again
+///   only when it has moved, and no per-HANDLE round-trip is made.
+/// * Without the counter, Fix-2 (2026-05-27): when
+///   `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false` the round-trip is
+///   skipped, after the sparse re-query schedule
+///   (`super::revalidate_cross_process_handles_lazy`).  The init-time
+///   query sets the flag iff the daemon reports at least one
+///   cross-process HANDLE for this PID; the cross-process branch of our
+///   own `DuplicateHandle` hook also flips it defensively after a
+///   successful announce.
 pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
-    // Fix-3 (2026-05-31): break the bootstrap deadlock.  The
-    // Fix-2 gate (`KNOWN_CROSS_PROCESS_HANDLES_EXIST`) defaults to
-    // `false` and is only flipped to `true` by the init-time
-    // `ListCrossProcessHandlesForPid` query — which runs INSIDE
-    // `ensure_connected`, which is only called from
-    // `send_daemon_request` BELOW the gate check.  In a process
-    // whose VERY FIRST workspace-touching hook is `CloseHandle` on
-    // a cross-process-duplicated HANDLE (the M3.10 test case), the
-    // gate is `false`, the revalidate path bails because no
-    // CONNECTION is set, and the resolve silently fails.  Call
-    // `ensure_connected` up-front so the init query has a chance to
-    // populate the gate before we evaluate it.  The call is a
-    // single relaxed atomic load + branch in the steady-state
-    // (already-connected) path, so the cost on the hot path is
-    // unchanged.
+    // Fix-3 (2026-05-31): break the bootstrap deadlock.  The init-time
+    // `ListCrossProcessHandlesForPid` query runs INSIDE
+    // `ensure_connected`, so connect up-front: in a process whose VERY
+    // FIRST workspace-touching hook meets a passed HANDLE, that query is
+    // what adopts it.  A single relaxed atomic load + branch in the
+    // steady-state (already-connected) path.
     super::ensure_connected();
-    // Fix-2: gate the daemon round-trip on the process-wide opt-in
-    // flag.  Single relaxed atomic load; false-by-default for the
-    // common no-cross-process case.
-    //
-    // Fix-3 (2026-05-30): when the gate says "no cross-process
-    // HANDLEs", do a single lazy re-validation before short-
-    // circuiting.  This closes the init-time TOCTOU race where the
-    // parent's `DuplicateHandle[cross-process-announce]` lands at
-    // the daemon AFTER the child's shim ran its init query.
+    let known = || super::handle_map::get().lookup_fd_id(handle).is_some();
+    if known() {
+        // Adopted by the announcements read on connecting.
+        return true;
+    }
     if !super::cross_process_handle_resolve_enabled() {
-        super::revalidate_cross_process_handles_lazy();
-        if !super::cross_process_handle_resolve_enabled() {
-            return false;
+        match super::passed_handles::announcements_may_be_unread() {
+            Some(true) => {
+                super::reread_cross_process_announcements();
+                return known();
+            }
+            Some(false) => return false,
+            None => {
+                // Fix-3 (2026-05-30): no counter — a single lazy
+                // re-validation before short-circuiting, which closes
+                // the init-time TOCTOU race where the parent's
+                // announce lands AFTER the child's init query.
+                super::revalidate_cross_process_handles_lazy();
+                if known() {
+                    return true;
+                }
+                if !super::cross_process_handle_resolve_enabled() {
+                    return false;
+                }
+            }
         }
     }
     let req = Request::resolve_unknown_handle(handle as usize as u64);
     match send_daemon_request(req) {
         Some(Ok(Response::CrossProcessHandleMetadata(meta))) => {
-            // HIT: register the HANDLE locally so subsequent hooks
-            // see it.  We translate the kind byte back to
-            // HandleKind; only File / Directory are duplicable.
-            let kind = match meta.kind {
-                1 => super::handle_map::HandleKind::Directory,
-                _ => super::handle_map::HandleKind::File,
+            // HIT: adopt the HANDLE locally so subsequent hooks see it.
+            let passed = super::passed_handles::PassedHandle {
+                fd_id: meta.fd_id,
+                original_path: OsString::from(
+                    String::from_utf8_lossy(&meta.original_path).into_owned(),
+                ),
+                kind: meta.kind,
+                identity: meta.identity,
             };
-            let path = OsString::from(String::from_utf8_lossy(&meta.original_path).into_owned());
-            super::handle_map::get().register(handle, path, kind, meta.fd_id);
+            let adopted = super::passed_handles::adopt_passed_handle(handle, &passed);
             log_hook_str(
                 "ResolveUnknownHandle",
                 None,
                 None,
-                "CrossProcessHandle[resolved]",
+                if adopted {
+                    "CrossProcessHandle[resolved]"
+                } else {
+                    "CrossProcessHandle[not-this-handle]"
+                },
                 Outcome::Ok,
             );
-            true
+            adopted
         }
         Some(Ok(Response::UnknownHandle(_))) => {
             // MISS: not a workspace-tracked HANDLE.
@@ -3013,14 +3080,11 @@ pub(super) fn deferred_unlink_via_daemon(
 // looks like a non-daemon HANDLE and every handle-based hook would
 // pass through to the kernel for it).
 //
-// Cross-process duplication (source or target process != current)
-// is a documented limitation: the returned HANDLE is only valid in
-// the target process, not ours.  In that case we pass through
-// without touching our map — the target process's shim (if any)
-// would need to track the duplicate, but it has no way of knowing
-// the fd_id the source process associated with the source HANDLE.
-// This is identical to the situation a non-interposed process would
-// be in.
+// Cross-process duplication of one of this process's workspace HANDLEs
+// (M3.10) is announced to the daemon, which the target process's shim
+// asks when it meets the HANDLE (`super::passed_handles`): the duplicate
+// then reports the object's identity, its workspace path, and completes
+// a delete-on-close, as the source's does.
 stackable_hooks::hook! {
     unsafe fn DuplicateHandle(
         hSourceProcessHandle: HANDLE,
@@ -3031,6 +3095,15 @@ stackable_hooks::hook! {
         bInheritHandle: i32,
         dwOptions: u32
     ) -> i32 => agentharborfs_DuplicateHandle {
+        let from_this_process = is_this_process(hSourceProcessHandle);
+        let into_this_process = is_this_process(hTargetProcessHandle);
+        // What to announce for a cross-process duplicate, read before the
+        // real call: `DUPLICATE_CLOSE_SOURCE` closes the source in it.
+        let passed = if from_this_process && !into_this_process {
+            super::passed_handles::passed_handle_for(hSourceHandle)
+        } else {
+            None
+        };
         // Pass through to the real API first so the kernel does
         // the actual duplication and writes the new HANDLE into
         // `*lpTargetHandle`.
@@ -3041,122 +3114,80 @@ stackable_hooks::hook! {
         if rc == 0 || lpTargetHandle.is_null() {
             return rc;
         }
-
-        // Same-process duplication: mirror into our map directly.
-        // Cross-process duplication: announce to the daemon so the
-        // target process's shim can resolve the unknown HANDLE on
-        // first workspace-relevant operation.
-        let cur = current_process_pseudo_handle();
         let new_handle = unsafe { *lpTargetHandle };
-        let source_fd_id = super::handle_map::get().lookup_fd_id(hSourceHandle);
 
-        if hSourceProcessHandle == cur && hTargetProcessHandle == cur {
+        if from_this_process && into_this_process {
             // Same-process: mirror locally (existing M3.9 behaviour).
-            if let Some(fd_id) = source_fd_id {
+            if let Some(fd_id) = super::handle_map::get().lookup_fd_id(hSourceHandle) {
                 if super::handle_map::get().register_existing(new_handle, fd_id) {
                     log_hook_str("DuplicateHandle", None, None, "DuplicateHandle[mirror]", Outcome::Ok);
                 }
             }
-        } else {
-            // Cross-process (M3.10): announce to the daemon.  We
-            // only bother if the source HANDLE was daemon-proxied —
-            // otherwise the target process's shim would see a
-            // non-workspace HANDLE and pass through to the kernel,
-            // which is correct.
-            if let Some(fd_id) = source_fd_id {
-                // Resolve the target process PID.  When the caller
-                // passed a real (not pseudo) process HANDLE we can
-                // ask the kernel for its PID via GetProcessId; the
-                // shim-side code only sees the HANDLE value here.
-                let target_pid = unsafe {
-                    use windows_sys::Win32::System::Threading::GetProcessId;
-                    GetProcessId(hTargetProcessHandle)
-                };
-                if target_pid != 0 {
-                    // Fix-3 (2026-05-31): pull the original_path and
-                    // kind from THIS process's HandleMap so the
-                    // daemon's cross_proc_fd_id_paths cache is
-                    // populated on the FIRST announce.  Without
-                    // this, the daemon defaults to an empty path
-                    // and the target process's eventual
-                    // `Request::Unlink` at last-close becomes a
-                    // no-op — the deferred-delete-on-close
-                    // invariant breaks.
-                    let (path_bytes, kind_byte) = match super::handle_map::get().lookup(hSourceHandle) {
-                        Some(entry) => (
-                            entry.original_path.as_os_str().to_string_lossy().into_owned().into_bytes(),
-                            match entry.kind {
-                                super::handle_map::HandleKind::Directory => 1u8,
-                                _ => 0u8,
-                            },
-                        ),
-                        None => (Vec::new(), 0u8),
-                    };
-                    let req = Request::announce_cross_process_handle(
-                        fd_id,
-                        target_pid,
-                        new_handle as usize as u64,
-                        path_bytes,
-                        kind_byte,
-                    );
-                    match send_daemon_request(req) {
-                        Some(Ok(Response::AnnounceCrossProcessHandleAck(_))) => {
-                            // Fix-2 (2026-05-27): defensively flip our
-                            // own gate flag to `true` after a successful
-                            // cross-process announce.  Rationale: the
-                            // target process is now tracked daemon-side,
-                            // and if that process later duplicates the
-                            // HANDLE BACK into us, we have no way to
-                            // know via an async daemon → shim push — but
-                            // we MIGHT then see an "unknown" HANDLE that
-                            // actually IS workspace-tracked.  Flipping
-                            // the flag now keeps the resolve path armed
-                            // for that rare scenario, at the cost of a
-                            // few extra per-close round-trips.
-                            super::KNOWN_CROSS_PROCESS_HANDLES_EXIST
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            log_hook_str(
-                                "DuplicateHandle",
-                                None,
-                                None,
-                                "DuplicateHandle[cross-process-announce]",
-                                Outcome::Ok,
-                            );
-                        }
-                        Some(Ok(_)) | Some(Err(_)) | None => {
-                            // Daemon unreachable or error — log and
-                            // continue.  The kernel already produced
-                            // the duplicate; we just can't track it.
-                            log_hook_str(
-                                "DuplicateHandle",
-                                None,
-                                None,
-                                "DuplicateHandle[cross-process-announce-failed]",
-                                Outcome::Ok,
-                            );
-                        }
-                    }
-                } else {
-                    log_hook_str(
-                        "DuplicateHandle",
-                        None,
-                        None,
-                        "DuplicateHandle[cross-process-pid-unknown]",
-                        Outcome::Ok,
-                    );
-                }
-            } else {
+        } else if let Some(passed) = passed {
+            // Cross-process (M3.10): announce to the daemon.  Only a
+            // daemon-proxied HANDLE of this process is announced — any other
+            // is a HANDLE the target's shim passes through, which is right.
+            let target_pid = unsafe {
+                use windows_sys::Win32::System::Threading::GetProcessId;
+                GetProcessId(hTargetProcessHandle)
+            };
+            if target_pid == 0 {
                 log_hook_str(
                     "DuplicateHandle",
                     None,
                     None,
-                    "DuplicateHandle[cross-process-non-daemon]",
+                    "DuplicateHandle[cross-process-pid-unknown]",
+                    Outcome::Ok,
+                );
+            } else if super::passed_handles::announce_passed_handle(
+                &passed,
+                target_pid,
+                new_handle as usize as u64,
+                true,
+            ) {
+                // Fix-2 (2026-05-27): defensively flip our own gate flag
+                // after a successful cross-process announce, in case the
+                // target duplicates the HANDLE back into us.
+                super::KNOWN_CROSS_PROCESS_HANDLES_EXIST
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                log_hook_str(
+                    "DuplicateHandle",
+                    None,
+                    None,
+                    "DuplicateHandle[cross-process-announce]",
+                    Outcome::Ok,
+                );
+            } else {
+                // Daemon unreachable or error — the kernel already
+                // produced the duplicate; we just can't track it.
+                log_hook_str(
+                    "DuplicateHandle",
+                    None,
+                    None,
+                    "DuplicateHandle[cross-process-announce-failed]",
                     Outcome::Ok,
                 );
             }
+        } else if !into_this_process {
+            log_hook_str(
+                "DuplicateHandle",
+                None,
+                None,
+                "DuplicateHandle[cross-process-non-daemon]",
+                Outcome::Ok,
+            );
         }
         rc
     }
+}
+
+/// Whether `process` names this process: the `GetCurrentProcess`
+/// pseudo-handle, or a real handle to it.
+fn is_this_process(process: HANDLE) -> bool {
+    use windows_sys::Win32::System::Threading::GetProcessId;
+    // SAFETY: `GetProcessId` only reads the handle; an invalid one answers 0.
+    process == current_process_pseudo_handle()
+        || unsafe { GetProcessId(process) } == std::process::id()
 }
 
 /// Resolve the current-process pseudo-handle.  `GetCurrentProcess`
@@ -3171,6 +3202,73 @@ fn current_process_pseudo_handle() -> HANDLE {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inheritance a `CreateFile*` open asks for, as the shim reads it.
+    #[test]
+    fn an_open_asks_for_an_inheritable_handle_as_its_parameters_say() {
+        let mut attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 0,
+        };
+        assert!(!security_attributes_inherit(std::ptr::null()));
+        assert!(!security_attributes_inherit(&attributes));
+        attributes.bInheritHandle = 1;
+        assert!(security_attributes_inherit(&attributes));
+
+        // CREATEFILE2_EXTENDED_PARAMETERS: four DWORDs, then
+        // lpSecurityAttributes and hTemplateFile.
+        #[repr(C)]
+        struct CreateFile2Parameters {
+            size: u32,
+            file_attributes: u32,
+            file_flags: u32,
+            security_qos_flags: u32,
+            security_attributes: *const SECURITY_ATTRIBUTES,
+            template: HANDLE,
+        }
+        let mut params = CreateFile2Parameters {
+            size: std::mem::size_of::<CreateFile2Parameters>() as u32,
+            file_attributes: 0,
+            file_flags: 0,
+            security_qos_flags: 0,
+            security_attributes: &attributes,
+            template: std::ptr::null_mut(),
+        };
+        let as_ptr = |p: &CreateFile2Parameters| p as *const _ as *const core::ffi::c_void;
+        assert!(create_file2_inherit(as_ptr(&params)));
+        params.security_attributes = std::ptr::null();
+        assert!(!create_file2_inherit(as_ptr(&params)));
+        params.security_attributes = &attributes;
+        params.size = 16; // too short to hold lpSecurityAttributes
+        assert!(!create_file2_inherit(as_ptr(&params)));
+        assert!(!create_file2_inherit(std::ptr::null()));
+    }
+
+    /// A forwarded HANDLE is made inheritable exactly when the open asked.
+    #[test]
+    fn a_forwarded_handle_is_inheritable_when_its_open_asked() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = std::fs::File::create(dir.path().join("f.txt")).expect("file");
+        let handle = file.as_raw_handle() as HANDLE;
+        let flags = || {
+            let mut flags = 0u32;
+            // SAFETY: `handle` is live and `flags` writable.
+            assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+            flags & HANDLE_FLAG_INHERIT
+        };
+        assert_eq!(
+            flags(),
+            0,
+            "std opens not inheritable, as the daemon forwards"
+        );
+        honor_inheritance(handle, false);
+        assert_eq!(flags(), 0);
+        honor_inheritance(handle, true);
+        assert_eq!(flags(), HANDLE_FLAG_INHERIT);
+    }
 
     #[test]
     fn a_redirected_drive_root_names_its_host_volume() {

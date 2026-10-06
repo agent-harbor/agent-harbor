@@ -32,6 +32,7 @@ pub mod kbp_fallback;
 pub mod links;
 pub mod log;
 pub mod nt_hooks;
+pub mod passed_handles;
 pub mod process_arch;
 pub mod process_hooks;
 pub mod resume_hook;
@@ -183,14 +184,14 @@ static INIT_ATTEMPTED_PID: AtomicU32 = AtomicU32::new(0);
 ///    process announce, defensively sets the flag (defensive in
 ///    case some other shimmed process later dups BACK into us).
 ///
-/// **Edge case**: dynamic arrival after init.  If process A dups
-/// into process B AFTER B's shim init has run, B has no way to
-/// know (no async daemon → shim push) and the flag stays
-/// `false`.  B's CloseHandle on the new HANDLE will skip the
-/// resolve query, missing the deferred-delete-on-close routing.
-/// This is acceptable — the typical Fix-2 workload (init time
-/// inheritance / parent → child dup before child's first close)
-/// is fully covered.  See Fix-2 entry in
+/// **Dynamic arrival after init.**  If process A dups into process B
+/// AFTER B's shim init has run, B learns of it from the session's
+/// announcement counter (`passed_handles::announcement_generation`),
+/// which A moves after the daemon recorded the announcement: B reads its
+/// announcements again on the next HANDLE it does not know.  With the
+/// counter, a non-empty init list therefore does not set this flag.
+/// Without it (the section could not be made) the flag keeps Fix-2's
+/// meaning and B relies on the sparse re-query schedule.  See Fix-2 in
 /// `milestones/AgentHarborFS/Windows-Interpose-Parity.milestones.org`.
 ///
 /// Hot-path access pattern: relaxed atomic load (the same pattern
@@ -2754,6 +2755,11 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
     CONNECTION.get()
 }
 
+/// The session daemon's pipe name, when this process is in a session.
+pub(crate) fn daemon_pipe_name() -> Option<&'static str> {
+    PIPE_NAME.get().map(String::as_str)
+}
+
 /// Fix-2 (2026-05-27): send the init-time
 /// `ListCrossProcessHandlesForPid` query and process the response.
 ///
@@ -2761,7 +2767,8 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
 ///   * Empty list ⇒ set `KNOWN_CROSS_PROCESS_HANDLES_EXIST = false`.
 ///   * Non-empty list ⇒ pre-populate the local HandleMap with each
 ///     entry (so subsequent close-site hooks find the HANDLE via
-///     the normal path) AND set the flag to `true`.
+///     the normal path) — see [`apply_cross_process_init_response`]
+///     for when that also sets the flag.
 ///
 /// On failure (daemon error, decode error, or any unexpected
 /// response variant): set the flag to `true` so the shim falls back
@@ -2773,8 +2780,6 @@ pub fn connection() -> Option<&'static Mutex<DaemonConnection>> {
 /// Idempotent per PID: guarded by `CROSS_PROCESS_INIT_QUERY_PID` so
 /// concurrent first-hook callers see exactly one query.
 fn run_cross_process_init_query() {
-    use agentharborfs_proto::messages::Request;
-
     let current_pid = std::process::id();
 
     // PID-scoped guard so concurrent first-hook callers don't all race
@@ -2800,13 +2805,41 @@ fn run_cross_process_init_query() {
         }
     };
 
-    let req = Request::list_cross_process_handles_for_pid();
+    read_cross_process_announcements(conn, log_enabled);
+}
+
+/// Read this process's cross-process HANDLE announcements from the daemon
+/// (`Request::ListCrossProcessHandlesForPid`) and adopt them
+/// ([`apply_cross_process_init_response`]). With the session's announcement
+/// counter (`passed_handles::announcement_generation`), record the value it
+/// had before the read, so an announcement made after it is noticed; a
+/// non-empty list then does not open the per-close resolve gate, because
+/// later announcements are signalled by the counter.
+fn read_cross_process_announcements(conn: &Mutex<DaemonConnection>, log_enabled: bool) {
+    use agentharborfs_proto::messages::Request;
+
+    let generation = passed_handles::generation_now();
     let response = {
         let mut guard = conn.lock().unwrap();
-        guard.send_request(req)
+        guard.send_request(Request::list_cross_process_handles_for_pid())
     };
+    apply_cross_process_init_response(response, log_enabled, generation.is_none());
+    if let Some(generation) = generation {
+        passed_handles::mark_announcements_read(generation);
+    }
+}
 
-    apply_cross_process_init_response(response, log_enabled);
+/// Read this process's announcements again because the session's
+/// announcement counter moved since it last did: a handle may have been
+/// duplicated into this already-running process
+/// (`passed_handles`, "Learning that something was passed").
+pub(crate) fn reread_cross_process_announcements() {
+    if let Some(conn) = CONNECTION.get() {
+        if log::is_enabled() {
+            log::log_line("cross-process-reread: the announcement counter moved");
+        }
+        read_cross_process_announcements(conn, log::is_enabled());
+    }
 }
 
 /// Process the daemon's reply to the init-time
@@ -2815,10 +2848,20 @@ fn run_cross_process_init_query() {
 /// can drive the flag-flipping logic without a real daemon
 /// connection.  Returns nothing; side effects are
 /// (a) flag stores into `KNOWN_CROSS_PROCESS_HANDLES_EXIST`,
-/// (b) `handle_map::get().register(...)` for each list entry.
+/// (b) `passed_handles::adopt_passed_handle` for each list entry, which
+/// registers it only when this process's HANDLE at that value is the one
+/// that was passed.
+///
+/// `open_gate_on_entries`: whether a non-empty list sets the flag — the
+/// signal that more HANDLEs may arrive after this read. Without the
+/// session's announcement counter it is the only such signal (Fix-2's
+/// behaviour); with it, a later announcement moves the counter instead, and
+/// a process that merely inherited workspace HANDLEs does not pay a daemon
+/// round-trip on every close of a HANDLE the shim does not know.
 fn apply_cross_process_init_response(
     response: Result<agentharborfs_proto::messages::Response, String>,
     log_enabled: bool,
+    open_gate_on_entries: bool,
 ) {
     use agentharborfs_proto::messages::Response;
     match response {
@@ -2835,27 +2878,36 @@ fn apply_cross_process_init_response(
                 return;
             }
 
-            // Non-empty list: pre-populate the local HandleMap and
-            // flip the flag.  The map's `register` method takes the
-            // full (original_path, kind, fd_id) tuple — exactly
-            // what each list entry carries.
+            // Non-empty list: adopt each entry into the local HandleMap
+            // (only for the HANDLE that was passed: see
+            // `passed_handles::adopt_passed_handle`).
             use windows_sys::Win32::Foundation::HANDLE;
+            let mut adopted = 0usize;
             for entry in list.entries {
-                let kind = match entry.kind {
-                    1 => handle_map::HandleKind::Directory,
-                    _ => handle_map::HandleKind::File,
+                let passed = passed_handles::PassedHandle {
+                    fd_id: entry.fd_id,
+                    original_path: std::ffi::OsString::from(
+                        String::from_utf8_lossy(&entry.original_path).into_owned(),
+                    ),
+                    kind: entry.kind,
+                    identity: entry.identity,
                 };
-                let path = std::ffi::OsString::from(
-                    String::from_utf8_lossy(&entry.original_path).into_owned(),
-                );
-                let h = entry.handle as usize as HANDLE;
-                handle_map::get().register(h, path, kind, entry.fd_id);
+                if passed_handles::adopt_passed_handle(entry.handle as usize as HANDLE, &passed) {
+                    adopted += 1;
+                }
             }
-            KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            if open_gate_on_entries {
+                KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(true, Ordering::Relaxed);
+            }
             if log_enabled {
                 log::log_line(&format!(
-                    "cross-process-init: populated {entry_count} inherited HANDLE(s); \
-                     per-close resolve enabled"
+                    "cross-process-init: adopted {adopted} of {entry_count} passed HANDLE(s); \
+                     per-close resolve {}",
+                    if KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed) {
+                        "enabled"
+                    } else {
+                        "signalled by the announcement counter"
+                    }
                 ));
             }
         }
@@ -2974,7 +3026,7 @@ pub fn revalidate_cross_process_handles_lazy() {
              ListCrossProcessHandlesForPid"
         ));
     }
-    apply_cross_process_init_response(response, log_enabled);
+    apply_cross_process_init_response(response, log_enabled, true);
     // If the revalidate flipped the gate to `true`, mark this PID
     // exhausted — no further re-queries needed.
     if KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed) {
@@ -3770,59 +3822,161 @@ mod tests {
         // Empty list: flag must be false.
         let response =
             Ok(agentharborfs_proto::messages::Response::cross_process_handle_list(Vec::new()));
-        apply_cross_process_init_response(response, false);
+        apply_cross_process_init_response(response, false, true);
         assert!(
             !KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
             "empty cross-process list must clear the flag so per-close queries are skipped"
         );
     }
 
+    /// An entry the daemon lists for this process, for the HANDLE `handle`
+    /// whose kernel identity is `kernel`.
+    fn listed_entry(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        fd_id: u64,
+        path: &str,
+        kind: u8,
+        kernel: (u32, u64),
+        file_index: u64,
+    ) -> agentharborfs_proto::messages::CrossProcessHandleEntry {
+        agentharborfs_proto::messages::CrossProcessHandleEntry {
+            handle: handle as usize as u64,
+            fd_id,
+            original_path: path.as_bytes().to_vec(),
+            kind,
+            identity: agentharborfs_proto::PassedHandleIdentity {
+                file_index,
+                handle_volume_serial: kernel.0,
+                handle_file_index: kernel.1,
+            },
+        }
+    }
+
     #[test]
     fn init_with_nonempty_list_flips_flag_true_and_populates_handle_map() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
         let _guard = cross_process_test_lock();
         KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
 
-        // Pick fd_ids unlikely to collide with sibling tests.
-        let fd_id_a = 0xFFEE_AAAA_u64;
+        // Real HANDLEs: an entry is adopted only for the HANDLE it names.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = std::fs::File::create(dir.path().join("a.txt")).expect("a.txt");
+        std::fs::create_dir(dir.path().join("b")).expect("b");
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(dir.path().join("b"))
+            .expect("open b");
+        let (handle_a, handle_b) = (
+            file.as_raw_handle() as HANDLE,
+            directory.as_raw_handle() as HANDLE,
+        );
+        let kernel_a = passed_handles::kernel_identity(handle_a).expect("a's identity");
+        let kernel_b = passed_handles::kernel_identity(handle_b).expect("b's identity");
+        // The owner's synthetic key for a file; a directory's stream id.
+        let owners_key_a = 0x0000_0444u64 | (1u64 << 63);
         let fd_id_b = 0xFFEE_BBBB_u64;
-        let handle_a = 0xDEAD_1111_u64;
-        let handle_b = 0xDEAD_2222_u64;
         let entries = vec![
-            agentharborfs_proto::messages::CrossProcessHandleEntry {
-                handle: handle_a,
-                fd_id: fd_id_a,
-                original_path: b"C:/ws/a.txt".to_vec(),
-                kind: 0,
-            },
-            agentharborfs_proto::messages::CrossProcessHandleEntry {
-                handle: handle_b,
-                fd_id: fd_id_b,
-                original_path: b"C:/ws/b".to_vec(),
-                kind: 1,
-            },
+            listed_entry(
+                handle_a,
+                owners_key_a,
+                "C:/ws/a.txt",
+                0,
+                kernel_a,
+                0x6000_0000_0000_00aa,
+            ),
+            listed_entry(
+                handle_b,
+                fd_id_b,
+                "C:/ws/b",
+                1,
+                kernel_b,
+                0x6000_0000_0000_00bb,
+            ),
         ];
         let response =
             Ok(agentharborfs_proto::messages::Response::cross_process_handle_list(entries));
-        apply_cross_process_init_response(response, false);
+        apply_cross_process_init_response(response, false, true);
 
         // Flag flipped.
         assert!(
             KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
             "non-empty list must flip the flag to true"
         );
-        // Both entries pre-registered in the local HandleMap.
+        // Both entries pre-registered in the local HandleMap, with the
+        // object's identity.
         let map = handle_map::get();
-        use windows_sys::Win32::Foundation::HANDLE;
-        let entry_a = map.lookup(handle_a as usize as HANDLE).expect("a registered");
-        assert_eq!(entry_a.fd_id, fd_id_a);
+        let entry_a = map.lookup(handle_a).expect("a registered");
         assert_eq!(
             entry_a.original_path,
             std::ffi::OsString::from("C:/ws/a.txt")
         );
         assert_eq!(entry_a.kind, handle_map::HandleKind::File);
-        let entry_b = map.lookup(handle_b as usize as HANDLE).expect("b registered");
+        assert_eq!(entry_a.file_index, 0x6000_0000_0000_00aa);
+        let entry_b = map.lookup(handle_b).expect("b registered");
         assert_eq!(entry_b.fd_id, fd_id_b);
         assert_eq!(entry_b.kind, handle_map::HandleKind::Directory);
+        assert_eq!(entry_b.file_index, 0x6000_0000_0000_00bb);
+        map.unregister(handle_a);
+        map.unregister(handle_b);
+    }
+
+    /// With the session's announcement counter, adopting what was passed
+    /// does not open the per-close resolve gate: a later announcement moves
+    /// the counter instead. An entry for a HANDLE this process does not have
+    /// at that value (not inherited, or the value reused) is not adopted.
+    #[test]
+    fn init_with_the_announcement_counter_adopts_only_the_passed_handles() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        let _guard = cross_process_test_lock();
+        KNOWN_CROSS_PROCESS_HANDLES_EXIST.store(false, Ordering::Relaxed);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let passed = std::fs::File::create(dir.path().join("passed.txt")).expect("passed");
+        let other = std::fs::File::create(dir.path().join("other.txt")).expect("other");
+        let (passed_h, other_h) = (
+            passed.as_raw_handle() as HANDLE,
+            other.as_raw_handle() as HANDLE,
+        );
+        let kernel = passed_handles::kernel_identity(passed_h).expect("identity");
+        let entries = vec![
+            listed_entry(
+                passed_h,
+                1u64 << 63 | 0x10,
+                "C:/ws/passed.txt",
+                0,
+                kernel,
+                0x77,
+            ),
+            // Announced with the passed HANDLE's identity at a value that
+            // names another object here.
+            listed_entry(
+                other_h,
+                1u64 << 63 | 0x20,
+                "C:/ws/gone.txt",
+                0,
+                kernel,
+                0x88,
+            ),
+        ];
+        let response =
+            Ok(agentharborfs_proto::messages::Response::cross_process_handle_list(entries));
+        apply_cross_process_init_response(response, false, false);
+
+        assert!(
+            !KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
+            "the counter signals later announcements; the gate stays closed"
+        );
+        let map = handle_map::get();
+        assert_eq!(map.file_index(passed_h), 0x77);
+        assert!(
+            map.lookup(other_h).is_none(),
+            "a HANDLE that is not the one announced must not be adopted"
+        );
+        map.unregister(passed_h);
     }
 
     #[test]
@@ -3838,7 +3992,7 @@ mod tests {
             "unsupported request".to_string(),
             Some(95),
         ));
-        apply_cross_process_init_response(response, false);
+        apply_cross_process_init_response(response, false, true);
         assert!(
             KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
             "unexpected response variant must default the flag to true (safe-side)"
@@ -3852,7 +4006,7 @@ mod tests {
 
         let response: Result<agentharborfs_proto::messages::Response, String> =
             Err("pipe broken".to_string());
-        apply_cross_process_init_response(response, false);
+        apply_cross_process_init_response(response, false, true);
         assert!(
             KNOWN_CROSS_PROCESS_HANDLES_EXIST.load(Ordering::Relaxed),
             "query error must default the flag to true (safe-side)"

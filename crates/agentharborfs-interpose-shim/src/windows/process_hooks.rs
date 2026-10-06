@@ -370,7 +370,11 @@ struct ProcessInformation {
 /// `caller_requested_suspended` records whether the *original* caller asked
 /// for `CREATE_SUSPENDED` (in which case we must leave the child suspended
 /// for it to resume) — the hooks always add the flag themselves for the
-/// gate.
+/// gate. `announce_inherited` is set when the child inherits handles
+/// (`bInheritHandles=TRUE`) and runs the shim: this process's inheritable
+/// workspace handles are then announced for it before it can run
+/// (`super::passed_handles::announce_inherited_handles`), so they report
+/// in the child what they report here (§ 5.8 "File identity").
 ///
 /// Returns the value the hook must return to its caller:
 ///   * a confinable child is resumed (unless the caller wanted it suspended)
@@ -389,6 +393,7 @@ unsafe fn enforce_child_arch_gate(
     spawn_result: i32,
     lp_process_information: *mut c_void,
     caller_requested_suspended: bool,
+    announce_inherited: bool,
     image: &str,
 ) -> i32 {
     use super::process_arch::{ChildArch, ERROR_NOT_SUPPORTED, classify_process};
@@ -425,6 +430,9 @@ unsafe fn enforce_child_arch_gate(
     let pi = unsafe { &mut *(lp_process_information as *mut ProcessInformation) };
     let verdict = unsafe { classify_process(pi.h_process) };
     if verdict.is_confinable() {
+        if announce_inherited {
+            super::passed_handles::announce_inherited_handles(pi.dw_process_id);
+        }
         if !caller_requested_suspended {
             unsafe { ResumeThread(pi.h_thread) };
         }
@@ -2057,6 +2065,7 @@ stackable_hooks::hook! {
                 result,
                 lpProcessInformation,
                 caller_requested_suspended,
+                bInheritHandles != 0,
                 &gate_image,
             )
         }
@@ -2144,6 +2153,7 @@ stackable_hooks::hook! {
                 result,
                 lpProcessInformation,
                 caller_requested_suspended,
+                false, // no shim in the child to adopt what is announced
                 &gate_image,
             )
         }
@@ -2253,6 +2263,7 @@ stackable_hooks::hook! {
                 result,
                 lpProcessInformation,
                 caller_requested_suspended,
+                bInheritHandles != 0,
                 &gate_image,
             )
         }
@@ -2324,6 +2335,7 @@ stackable_hooks::hook! {
                 result,
                 lpProcessInformation,
                 caller_requested_suspended,
+                false, // no shim in the child to adopt what is announced
                 &gate_image,
             )
         }

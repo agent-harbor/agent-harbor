@@ -79,6 +79,18 @@ fn file_information_ex_fields(class: u32) -> Option<IdentityFields> {
     }
 }
 
+/// Whether an `NtQueryInformationFile` reply of `class` carries a file
+/// identity — the classes a HANDLE another process passed to this one must
+/// be resolved for before the reply is patched (`super::passed_handles`).
+pub(crate) fn query_information_carries_identity(class: u32) -> bool {
+    query_information_fields(class).is_some()
+}
+
+/// [`query_information_carries_identity`] for `GetFileInformationByHandleEx`.
+pub(crate) fn file_information_ex_carries_identity(class: u32) -> bool {
+    file_information_ex_fields(class).is_some()
+}
+
 /// The 16 bytes of the `FILE_ID_128` that names the object whose 64-bit file
 /// index is `index`: the index, little-endian, zero-extended (NTFS's form).
 pub(crate) fn file_id_128(index: u64) -> [u8; 16] {
@@ -202,5 +214,21 @@ mod tests {
         let id = file_id_128(INDEX);
         assert_eq!(u64::from_le_bytes(id[..8].try_into().unwrap()), INDEX);
         assert_eq!(&id[8..], &[0u8; 8]);
+    }
+
+    #[test]
+    fn only_the_identity_classes_resolve_a_passed_handle() {
+        // Internal, All, Id, Stat, StatLx carry an identity.
+        for class in [6u32, 18, 59, 68, 70] {
+            assert!(query_information_carries_identity(class), "class {class}");
+        }
+        // Basic, Standard, Name, NetworkOpen, AttributeTag do not.
+        for class in [4u32, 5, 9, 34, 35] {
+            assert!(!query_information_carries_identity(class), "class {class}");
+        }
+        // FileIdInfo does; FileBasicInfo and FileStandardInfo do not.
+        assert!(file_information_ex_carries_identity(18));
+        assert!(!file_information_ex_carries_identity(0));
+        assert!(!file_information_ex_carries_identity(1));
     }
 }

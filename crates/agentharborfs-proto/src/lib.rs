@@ -107,6 +107,7 @@ pub use messages::{
     FsUnlinkRequest,
     FsWriteRequest,
     FsWrittenResponse,
+    PassedHandleIdentity,
     ProcessInfo,
     Request,
     Response,

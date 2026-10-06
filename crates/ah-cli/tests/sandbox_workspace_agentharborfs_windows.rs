@@ -3431,8 +3431,12 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
     //   - `hook=DuplicateHandle` + `DuplicateHandle[cross-process-announce]`
     //     proves the parent's DuplicateHandle hook saw the cross-
     //     process target and announced to the daemon.
-    //   - `CrossProcessHandle[resolved]` proves the child's shim
-    //     resolved an unknown HANDLE via the daemon.
+    //   - `CrossProcessHandle[resolved]` or `PassedHandle[adopted]`
+    //     proves the child's shim took the HANDLE's metadata from the
+    //     daemon: on demand at its close, or — since the child is
+    //     suspended until the announce is recorded — from the
+    //     announcements it reads when it connects
+    //     (`agentharborfs-interpose-shim` `windows/passed_handles.rs`).
     //   - `FileDispositionInfo[deferred-unlink]` proves the child's
     //     close-site issued Request::Unlink at last-close.
     //
@@ -3451,7 +3455,7 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
          stderr:\n{stderr}",
     );
     assert!(
-        stderr.contains("CrossProcessHandle[resolved]"),
+        stderr.contains("CrossProcessHandle[resolved]") || stderr.contains("PassedHandle[adopted]"),
         "M3.10: the child's CloseHandle did NOT resolve the cross-process HANDLE via \
          the daemon.  Most likely cause: the child process was launched without the \
          shim injected (Detours did NOT auto-propagate to the child).  The fix is to \
@@ -10927,6 +10931,164 @@ fn e2e_windows_sandbox_file_identity_is_the_objects() {
                     ws("A", obj),
                     ws("B", obj)
                 ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// How `drive_alias_probe handoff` hands a handle to another process.
+const HANDOFF_WAYS: [&str; 4] = [
+    "INHERIT_OPEN",
+    "INHERIT_SET",
+    "DUP_SUSPENDED",
+    "DUP_RUNNING",
+];
+
+/// The handle identity classes `drive_alias_probe handoff` reports.
+const HANDOFF_CLASSES: [&str; 3] = ["INFO", "ID128", "INTERNAL"];
+
+/// **A workspace file handle another process is handed — inherited, or
+/// duplicated into it — reports the identity its owner's does**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "File
+/// identity").
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport, a
+/// sandboxed process opens two workspace files — `one.txt`, unmodified since
+/// the host made it, and `new.txt`, created in the session — and reads each
+/// handle's identity (`GetFileInformationByHandle`, `FileIdInfo`,
+/// `FileInternalInformation`). It then hands a handle on the file to a child
+/// four ways: inherited through `CreateProcessW(bInheritHandles=TRUE)`, opened
+/// inheritable (`SECURITY_ATTRIBUTES::bInheritHandle`) or made so
+/// (`SetHandleInformation`), and duplicated with `DuplicateHandle` into a
+/// child created suspended and into one that is running and has already used
+/// the workspace. Each child must be able to use the handle and must read the
+/// owner's identity in every class — the host file's for `one.txt` — not the
+/// identity of the file's copy in the backstore, which is what the handle is
+/// on. Until this test's commit an inherited or duplicated handle reported the
+/// copy's
+/// (`issues/2026-10-06-a-handle-passed-to-another-process-reports-its-backstore-copys-identity.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
+    const TEST: &str = "a_passed_handle_reports_its_owners_identity";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let one = workspace.path().join("one.txt");
+        let new = workspace.path().join("new.txt");
+        std::fs::write(&one, b"ONE").expect("one.txt");
+        let host = host_probe_report(&[
+            "identity".as_ref(),
+            "HOST".as_ref(),
+            format!("ONE={}", one.display()).as_ref(),
+        ]);
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let script = format!(
+            "P={probe}; \"$P\" write W_NEW {new} NEW; \"$P\" handoff ONE {one}; \
+             \"$P\" handoff NEW {new}; echo HANDOFF_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            one = q(&one),
+            new = q(&new),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args([
+            "sandbox",
+            "--fs-snapshots",
+            provider,
+            "--",
+            &bash,
+            "-c",
+            &script,
+        ])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        let get = |key: &str| sandboxed.get(key).map(String::as_str).unwrap_or("<missing>");
+        if !output.stdout.contains("HANDOFF_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        if get("W_NEW") != "OK" {
+            violations.push(format!("({label}) W_NEW={}", get("W_NEW")));
+        }
+        let mut lines = Vec::new();
+        // The owner of `one.txt` reads the host file's identity (what
+        // `e2e_windows_sandbox_file_identity_is_the_objects` pins); here it is
+        // the reference the children are held to.
+        let host_one = host.get("HOST_ONE_INFO").map(String::as_str).unwrap_or("<missing>");
+        lines.push(format!("  HOST_ONE_INFO={host_one}"));
+        if get("ONE_OWNER_INFO") != host_one {
+            violations.push(format!(
+                "({label}) ONE_OWNER_INFO={}: the owner does not read the host file's identity {host_one}",
+                get("ONE_OWNER_INFO")
+            ));
+        }
+        for file in ["ONE", "NEW"] {
+            for class in HANDOFF_CLASSES {
+                let owner_key = format!("{file}_OWNER_{class}");
+                let owner = get(&owner_key);
+                lines.push(format!("  {owner_key}={owner}"));
+                if !owner.starts_with("OK:") {
+                    violations.push(format!("({label}) {owner_key}={owner}"));
+                }
+            }
+            for way in HANDOFF_WAYS {
+                let spawn_key = format!("{file}_{way}");
+                lines.push(format!("  {spawn_key}={}", get(&spawn_key)));
+                if get(&spawn_key) != "OK:exit=0" {
+                    violations.push(format!("({label}) {spawn_key}={}", get(&spawn_key)));
+                }
+                for class in HANDOFF_CLASSES {
+                    let key = format!("{file}_{way}_{class}");
+                    let owner = get(&format!("{file}_OWNER_{class}"));
+                    let got = get(&key);
+                    lines.push(format!("  {key}={got}"));
+                    if got != owner {
+                        violations.push(format!(
+                            "({label}) {key}={got}: the handle's owner reads {owner}"
+                        ));
+                    }
+                }
             }
         }
         contexts.push(format!(
