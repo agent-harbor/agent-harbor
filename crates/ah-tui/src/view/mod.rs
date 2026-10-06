@@ -86,6 +86,7 @@ pub mod branch_creation; // Branch creation dialog for creating new branches
 pub mod branch_selector; // Branch selector widget for branch management
 pub mod card_rendering; // Specialized card rendering (markdown, code blocks, diff)
 pub mod colors; // Color manipulation utilities
+pub mod credentials_view; // Credentials screen rendering (Credential-Automation M14, TUI parity)
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;
 pub mod domain_approval_view; // Egress-broker domain approval dialog rendering (EG1)

@@ -63,6 +63,7 @@ pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;
 pub mod changes_modal;
+pub mod credentials_model;
 pub mod dashboard_model;
 pub mod domain_approval_model;
 pub mod extras_defaults;
