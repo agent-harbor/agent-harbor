@@ -150,7 +150,7 @@ becoming the spam § "Keeping the bar high" forbids.
 important" is not a reason to interrupt its parent — every agent believes its finding
 matters. The event is admitted only when it names a **durable artifact the substrate
 can check exists**: a file under `issues/` (per
-[Recording-Issues](../ah-lib/guides/Recording-Issues.md)), or a `blocking_issues` entry
+[Issue-Files](../ah-lib/specs/Issue-Files.md)), or a `blocking_issues` entry
 in a structured reviewer report. That turns "confirmed" into a fact about the workspace
 rather than a claim about the agent's confidence, and it means the bar is enforced by
 the channel rather than by the agent's restraint.
@@ -182,11 +182,11 @@ below.
 The verification is where "confirmed" stops being a claim. One function resolves
 the artifact's identity inside a directory **the substrate chose** and reads it:
 
-| The claim names                                   | Admitted when                                               |
-| ------------------------------------------------- | ----------------------------------------------------------- |
-| a file name under `issues/`                       | the file exists and is not empty                            |
-| a `blocking_issues` entry (report name + index)   | the report parses and the 1-based index is within its array |
-| a `milestones/*.org` file's `:executive_summary:` | the file carries a non-empty property                       |
+| The claim names                                   | Admitted when                                                                           |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| a file name under `issues/`                       | the file is a conformant issue artifact ([Issue-Files](../ah-lib/specs/Issue-Files.md)) |
+| a `blocking_issues` entry (report name + index)   | the report parses and the 1-based index is within its array                             |
+| a `milestones/*.org` file's `:executive_summary:` | the file carries a non-empty property                                                   |
 
 Its output is the only thing the publisher accepts, so there is no signature
 anywhere that turns an agent's assertion into an event. An agent that reports a
