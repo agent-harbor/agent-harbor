@@ -902,6 +902,7 @@ mod tests {
                 operation_id: request.operation_id.clone(),
                 delivery_state: Some("delivered".to_string()),
                 stop_reason: None,
+                stop_detail: None,
                 limit_chars: None,
                 used_chars: None,
                 current_chars: Some(request.prompt.len()),

@@ -130,9 +130,11 @@ pub struct BranchResourcesArgs {
 /// Arguments for `ah branch rm` (reap a branch's local resource closure).
 #[derive(Debug, Clone, Args)]
 pub struct BranchRmArgs {
-    /// The branch (ownership root) id whose resource closure to reap.
+    /// The branch id, or the `--name` it was created with, whose resource
+    /// closure to reap.
     pub branch_id: String,
-    /// Skip the confirmation prompt.
+    /// Skip the confirmation prompt. Required whenever stdin is not a terminal:
+    /// an unanswered prompt removes nothing and fails.
     #[arg(short = 'y', long)]
     pub yes: bool,
 }
@@ -537,9 +539,19 @@ impl BranchResourcesArgs {
 }
 
 impl BranchRmArgs {
-    /// Reap the branch's transitive resource closure across every local
-    /// provider, children before parents (composing a confirm-before-terminal
-    /// prompt at the UX layer).
+    /// Reclaim the branch, after confirming with the user unless `--yes`.
+    ///
+    /// The confirmation is the **only** thing `rm` adds to `delete`: both reach
+    /// [`reclaim_local_branch`], so a branch whose obligation lives in its
+    /// cleanup token (a git worktree, a Btrfs subvolume) is reclaimed by `rm`
+    /// exactly as by `delete`. Before, `rm` reaped the ledger alone, found
+    /// nothing for such a branch, retired it anyway and exited 0 — leaking the
+    /// working copy with no command left that could reclaim it
+    /// (`issues/2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it.md`).
+    ///
+    /// An unconfirmed `rm` removes nothing and **fails**: "Cancelled." with exit
+    /// 0 was indistinguishable from a removal to any caller that was not
+    /// reading the prompt, and a closed stdin answers it with nothing.
     async fn run(self, json_output: bool) -> Result<()> {
         if !self.yes && !json_output {
             write_stdout(format!(
@@ -550,71 +562,80 @@ impl BranchRmArgs {
             let mut response = String::new();
             io::stdin().read_line(&mut response)?;
             if !response.trim().eq_ignore_ascii_case("y") {
-                write_stdout_line("Cancelled.")?;
-                return Ok(());
+                // The prompt left the cursor mid-line; end it so the error that
+                // follows on stderr is not glued to it in a terminal.
+                write_stdout_line("")?;
+                bail!(
+                    "branch '{}' was not removed: the removal was not confirmed. Pass --yes to \
+                     remove it without a prompt (needed whenever stdin is not a terminal)",
+                    self.branch_id
+                );
             }
         }
-
-        let deployment_id =
-            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
-        let db = crate::agent::branch::open_branch_intent_db().await?;
-        let store = ResourceIntentStore::new(db.pool());
-        let mut executed = cleanup_durable_zfs_branch(&self.branch_id, &store).await?;
-        let providers: Vec<_> = local_resource_providers()
-            .into_iter()
-            .filter(|provider| provider.kind() != ResourceProviderKind::Zfs)
-            .collect();
-        executed.extend(
-            reap_branch_closure(&self.branch_id, &deployment_id, &providers)
-                .await
-                .with_context(|| {
-                    format!("Failed to reap resource closure for {}", self.branch_id)
-                })?,
-        );
-
-        if json_output {
-            let rows: Vec<_> = executed
-                .iter()
-                .map(|e| {
-                    json!({
-                        "provider": e.provider.as_tag(),
-                        "identity": e.identity,
-                        "outcome": format!("{:?}", e.outcome),
-                    })
-                })
-                .collect();
-            print_json(&json!({
-                "branch_id": self.branch_id,
-                "reaped": rows,
-                "count": executed.len(),
-            }))?;
-        } else if executed.is_empty() {
-            write_stdout_line(format!(
-                "No resources found for branch '{}'.",
-                self.branch_id
-            ))?;
-        } else {
-            write_stdout_line(format!(
-                "Reaped {} resource(s) for branch '{}' (children before parents):",
-                executed.len(),
-                self.branch_id
-            ))?;
-            for e in &executed {
-                write_stdout_line(format!(
-                    "  [{}] {} — {:?}",
-                    e.provider.as_tag(),
-                    e.identity,
-                    e.outcome
-                ))?;
-            }
-        }
-        // The working copy is gone, so the locator becomes a tombstone: a stale
-        // handle now reports "was deleted" instead of pointing at a directory
-        // that is not there, and the `--name` it held becomes reusable. Done
-        // only after the reclaim succeeded — R2.
-        tombstone_branch_workspace(db.pool(), &self.branch_id).await;
-        Ok(())
+        reclaim_local_branch(&self.branch_id, json_output).await
     }
+}
+
+/// Reap a branch the resource-intent **ledger** holds: the durable ZFS closure,
+/// then every other local provider, children before parents. Called only by
+/// [`reclaim_local_branch`], once it has established that the ledger holds the
+/// branch; a branch the ledger does not hold is reclaimed through its cleanup
+/// token instead.
+async fn reap_ledger_branch(branch_id: &str, json_output: bool) -> Result<()> {
+    let deployment_id =
+        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let store = ResourceIntentStore::new(db.pool());
+    let mut executed = cleanup_durable_zfs_branch(branch_id, &store).await?;
+    let providers: Vec<_> = local_resource_providers()
+        .into_iter()
+        .filter(|provider| provider.kind() != ResourceProviderKind::Zfs)
+        .collect();
+    executed.extend(
+        reap_branch_closure(branch_id, &deployment_id, &providers)
+            .await
+            .with_context(|| format!("Failed to reap resource closure for {}", branch_id))?,
+    );
+
+    if json_output {
+        let rows: Vec<_> = executed
+            .iter()
+            .map(|e| {
+                json!({
+                    "provider": e.provider.as_tag(),
+                    "identity": e.identity,
+                    "outcome": format!("{:?}", e.outcome),
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "branch_id": branch_id,
+            "reaped": rows,
+            "count": executed.len(),
+        }))?;
+    } else if executed.is_empty() {
+        write_stdout_line(format!("No resources found for branch '{}'.", branch_id))?;
+    } else {
+        write_stdout_line(format!(
+            "Reaped {} resource(s) for branch '{}' (children before parents):",
+            executed.len(),
+            branch_id
+        ))?;
+        for e in &executed {
+            write_stdout_line(format!(
+                "  [{}] {} — {:?}",
+                e.provider.as_tag(),
+                e.identity,
+                e.outcome
+            ))?;
+        }
+    }
+    // The working copy is gone, so the locator becomes a tombstone: a stale
+    // handle now reports "was deleted" instead of pointing at a directory
+    // that is not there, and the `--name` it held becomes reusable. Done
+    // only after the reclaim succeeded — R2.
+    tombstone_branch_workspace(db.pool(), branch_id).await;
+    Ok(())
 }
 
 /// Retire the locator of a branch whose resources were confirmed reclaimed.
@@ -2526,6 +2547,21 @@ impl RestBranchDeleteArgs {
     /// — fails with the branch named. The symptom this replaces was an exit 1
     /// with nothing on either stream, which reads as a no-op.
     async fn run_local(self, json: bool) -> Result<()> {
+        reclaim_local_branch(&self.branch_id, json).await
+    }
+}
+
+/// Reclaim a local branch named by id or live `--name`: the one teardown both
+/// `ah branch delete` and `ah branch rm` run.
+///
+/// A branch the resource-intent ledger holds is reaped through its closure
+/// ([`reap_ledger_branch`]); one it does not hold — a git worktree, a Btrfs
+/// subvolume, an in-place branch — through the cleanup token recorded when it
+/// was created ([`reclaim_catalog_only_branch`]). Either way the recorded
+/// working copy is retired only after the reclaim succeeds. An unknown handle
+/// fails naming `ah branch list`, and an already-deleted one says when.
+async fn reclaim_local_branch(branch_ref: &str, json: bool) -> Result<()> {
+    {
         let db = crate::agent::branch::open_branch_intent_db().await?;
         let store = ResourceIntentStore::new(db.pool());
         // `delete` accepts whatever `exec`/`enter` accept: the id, or the
@@ -2533,7 +2569,7 @@ impl RestBranchDeleteArgs {
         // name and cannot delete it by name has to go and look the id up.
         let (branch_id, recorded) = {
             let catalog = BranchWorkspaceStore::new(db.pool());
-            resolve_branch_ref(&catalog, &self.branch_id).await?
+            resolve_branch_ref(&catalog, branch_ref).await?
         };
 
         let in_ledger = store.branch_exists(&branch_id).await.with_context(|| {
@@ -2541,13 +2577,7 @@ impl RestBranchDeleteArgs {
         })?;
         if in_ledger {
             db.close().await;
-            return BranchRmArgs {
-                branch_id: branch_id.clone(),
-                yes: true,
-            }
-            .run(json)
-            .await
-            .with_context(|| {
+            return reap_ledger_branch(&branch_id, json).await.with_context(|| {
                 format!(
                     "Failed to delete branch {branch_id}: its local resources were not \
                      reclaimed, so the branch is still listed by `ah branch list`"
@@ -2573,6 +2603,19 @@ impl RestBranchDeleteArgs {
             None => bail!("{}", unknown_local_branch(&branch_id)),
         }
     }
+}
+
+/// The working copy this host recorded for a live branch, named by id or live
+/// `--name`, or `None` when it recorded none (an unknown handle, a deleted
+/// branch). Lookup only: it neither enters the branch nor exports its context,
+/// which is what lets a detaching launcher record where a `--branch` session
+/// will run before the child that runs it exists.
+pub async fn recorded_branch_workspace(branch: &str) -> Result<Option<BranchWorkspace>> {
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let catalog = BranchWorkspaceStore::new(db.pool());
+    let (_, recorded) = resolve_branch_ref(&catalog, branch).await?;
+    db.close().await;
+    Ok(recorded.filter(BranchWorkspace::is_live))
 }
 
 /// Turn a branch id **or** a live `--name` into the id, plus whatever this host

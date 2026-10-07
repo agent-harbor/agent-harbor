@@ -317,6 +317,24 @@ pub trait TaskController: Send + Sync {
         false
     }
 
+    /// Adopt a structured-prompt subscriber that connected to a listener this
+    /// controller does not own — the per-user daemon's recording aggregator —
+    /// after its `RegisterPromptSubscriber` opening frame was read there.
+    ///
+    /// A controller with no prompt registry refuses, so the subscriber learns at
+    /// registration that nothing can deliver to it, rather than being
+    /// acknowledged and never fed.
+    async fn serve_prompt_subscriber(
+        &self,
+        _stream: ah_core::task_manager_ipc::BoxedIpcStream,
+        session_id: String,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(
+            "this server has no structured-prompt registry, so session {session_id} cannot \
+             register a prompt subscriber"
+        )
+    }
+
     /// Revoke the current structured-prompt readiness lease. Reconciliation
     /// uses this before a known-not-delivered operation can be retried so a
     /// launcher's stale replay cache cannot acknowledge it without dispatch.
@@ -424,6 +442,14 @@ impl TaskController for TaskExecutor {
 
     async fn structured_prompt_ready(&self, session_id: &str) -> bool {
         self.structured_prompt_ready(session_id).await
+    }
+
+    async fn serve_prompt_subscriber(
+        &self,
+        stream: ah_core::task_manager_ipc::BoxedIpcStream,
+        session_id: String,
+    ) -> anyhow::Result<()> {
+        TaskExecutor::serve_prompt_subscriber(self, stream, session_id).await
     }
 
     async fn revoke_structured_prompt(&self, session_id: &str) -> bool {

@@ -331,6 +331,7 @@ impl ImplementArgs {
             },
             agent: ah_domain_types::AgentSoftware::from_str_flexible(&self.agent),
             json,
+            branch: None,
         };
         crate::review_detach::run_detachable(
             work,

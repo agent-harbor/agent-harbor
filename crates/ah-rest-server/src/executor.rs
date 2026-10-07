@@ -2713,6 +2713,30 @@ impl TaskExecutor {
         self.prompt_subscribers.revoke(session_id).await
     }
 
+    /// Serve a structured-prompt subscriber that connected somewhere other than
+    /// this executor's own task-manager socket, and whose
+    /// `RegisterPromptSubscriber` opening frame the caller has already read.
+    ///
+    /// The per-user daemon's recording aggregator is that somewhere: it owns
+    /// the `task_manager_sock` a CLI-launched session's ACP client connects to.
+    /// Registering here puts the subscriber in the registry
+    /// [`Self::send_prompt_operation`] delivers through, which is what lets
+    /// `ah session prompt` reach such a session at all.
+    pub async fn serve_prompt_subscriber(
+        &self,
+        stream: BoxedIpcStream,
+        session_id: String,
+    ) -> anyhow::Result<()> {
+        serve_registered_prompt_subscriber(
+            stream,
+            session_id,
+            self.prompt_subscribers.clone(),
+            Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
+            Some(self.db.pool().clone()),
+        )
+        .await
+    }
+
     /// Deliver a follow-up only through a dedicated structured-prompt socket.
     /// The registry waits for the complete frame write and propagates missing,
     /// closed, and failed endpoints.
@@ -5100,7 +5124,11 @@ impl TaskExecutor {
                 .await?;
         }
 
+        let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
+        if !terminal && !daemon_owned {
+            self.signal_detached_session_owner(&session, DetachedOwnerStop::Graceful).await;
+        }
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -5130,6 +5158,100 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Stop the process tree of a session this executor did **not** launch.
+    ///
+    /// A session started from the CLI (`ah session new … --detach`, `ah claude
+    /// --detach`) is owned by the detached child its launcher spawned, not by
+    /// this executor: it is absent from `running_tasks`, and the per-user
+    /// daemon's recording aggregator — where its recorder connects — keeps no
+    /// control channel back to it. So `stop` and `cancel` marked the row and
+    /// left every process running
+    /// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+    ///
+    /// The launcher records that child's pid as the session's `pid_agent`, and
+    /// the child is a `setsid` session leader, so its process **group** is the
+    /// launch's tree: recorder, agent launcher, sandbox, ACP client. Signalling
+    /// the group reaches all of it; the PTY the recorder owns hangs up on the
+    /// rest when the recorder goes.
+    ///
+    /// A pid alone is not proof — it may have been recycled — so the group is
+    /// signalled only when the leader's own environment names this session
+    /// (`AH_DETACHED_SESSION_ID`, which the launcher sets on exactly that child).
+    /// Escalation to `SIGKILL` needs no second proof: a pid is not reused while a
+    /// process group with that id still exists, so a group that is still alive
+    /// after the grace is the one that was signalled.
+    ///
+    /// Linux only, because the proof reads `/proc`. Elsewhere this is a no-op and
+    /// the behaviour is what it was.
+    async fn signal_detached_session_owner(
+        &self,
+        session: &InternalSession,
+        stop: DetachedOwnerStop,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            let session_id = session.session.id.as_str();
+            let Ok(tenant) = tenant_context_for_launch(&session.session) else {
+                return;
+            };
+            let record = match DbSessionStore::new(self.db.pool(), &tenant).get(session_id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(%session_id, %error, "could not read the session's owner to stop it");
+                    return;
+                }
+            };
+            let Some(leader) = record
+                .pid_agent
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .filter(|pid| *pid > 1)
+            else {
+                return;
+            };
+            if !detached_process_belongs_to_session(leader, session_id) {
+                debug!(
+                    %session_id,
+                    leader,
+                    "the recorded owner pid is not this session's detached launch; not signalling it"
+                );
+                return;
+            }
+            let (signal, grace) = match stop {
+                DetachedOwnerStop::Graceful => (libc::SIGTERM, Duration::from_secs(10)),
+                DetachedOwnerStop::Forced => (libc::SIGTERM, Duration::from_secs(1)),
+            };
+            // SAFETY: a signal to a process group whose leader was just proven
+            // to be this session's detached launch.
+            if unsafe { libc::kill(-leader, signal) } != 0 {
+                debug!(%session_id, leader, "the session's process group was already gone");
+                return;
+            }
+            info!(%session_id, leader, ?stop, "signalled the detached launch that owns the session");
+            let session_id = session_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                // SAFETY: signal 0 only probes; see the doc comment for why a
+                // live group here is the same group.
+                if unsafe { libc::kill(-leader, 0) } == 0 {
+                    warn!(
+                        %session_id,
+                        leader,
+                        "the session's process group outlived its stop grace; killing it"
+                    );
+                    // SAFETY: as above.
+                    unsafe {
+                        libc::kill(-leader, libc::SIGKILL);
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (session, stop);
+        }
+    }
+
     /// Force-cancel a running task.
     pub async fn cancel_task(&self, session_id: &str) -> Result<()> {
         let Some(session) = self.session_store.get_session(session_id).await? else {
@@ -5150,7 +5272,11 @@ impl TaskExecutor {
             self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?
         };
 
+        let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
+        if !terminal && !daemon_owned {
+            self.signal_detached_session_owner(&session, DetachedOwnerStop::Forced).await;
+        }
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -6145,6 +6271,137 @@ async fn build_session_link_resolver(
     }
 }
 
+/// Serve one structured-prompt subscriber whose `RegisterPromptSubscriber`
+/// opening frame has already been read: register it, acknowledge readiness,
+/// recover the session's undelivered operations, then exchange prompts until
+/// the subscriber goes away.
+///
+/// Split out of [`handle_recorder_connection`] so the per-user daemon's
+/// recording aggregator, whose `task_manager_sock` is where a CLI-launched
+/// session's ACP client connects, can hand such a connection to the **same**
+/// registry the executor delivers prompts through
+/// ([`TaskExecutor::serve_prompt_subscriber`]). Before, that socket refused the
+/// frame ("expected RegisterSession"), so no session launched from the CLI
+/// could ever be driven by `ah session prompt`
+/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+async fn serve_registered_prompt_subscriber(
+    mut stream: BoxedIpcStream,
+    session_id: String,
+    prompt_subscribers: PromptSubscriberRegistry,
+    session_store: Arc<dyn SessionStore>,
+    append_pool: Option<sqlx::AnyPool>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !session_id.is_empty(),
+        "prompt subscriber session id is empty"
+    );
+    // For an already-Running session, recover only operations that existed
+    // before this first usable registration. Newer operations belong to
+    // their live HTTP/ACP caller and must not be stolen by this recovery
+    // task. Provisioning/Resuming deliberately remain open-ended: their
+    // registered launcher is the active materializer for turns appended
+    // during startup.
+    let recovery_watermark = if append_pool.is_some() {
+        let running = session_store
+            .get_session(&session_id)
+            .await?
+            .is_some_and(|session| session.session.status == SessionStatus::Running);
+        if running {
+            Some(
+                session_store
+                    .session_delivery_worker_store()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "prompt registration recovery requires a background-worker delivery store"
+                        )
+                    })?
+                    .delivery_sequence_watermark(&session_id)
+                    .await?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (subscriber_id, mut requests) = prompt_subscribers.register(session_id.clone()).await;
+    let ready_result = tokio::time::timeout(
+        Duration::from_secs(5),
+        TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("prompt-subscriber readiness ack timed out"))
+    .and_then(|result| result.map_err(anyhow::Error::from));
+    if let Err(error) = ready_result {
+        prompt_subscribers.unregister(&session_id, subscriber_id).await;
+        return Err(error);
+    }
+    if append_pool.is_some() {
+        let drain_store = session_store.clone();
+        let drain_subscribers = prompt_subscribers.clone();
+        let drain_session_id = session_id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::session_delivery::drain_registered_session_inbox(
+                drain_store,
+                drain_subscribers,
+                drain_session_id.clone(),
+                recovery_watermark,
+            )
+            .await
+            {
+                warn!(
+                    session_id = %drain_session_id,
+                    %error,
+                    "durable session inbox drain stopped"
+                );
+            }
+        });
+    }
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(request) = request else {
+                    break;
+                };
+                if !exchange_prompt_request(&mut stream, request).await {
+                    debug!(%session_id, "Structured-prompt subscriber exchange failed");
+                    break;
+                }
+            },
+            idle_read = stream.read_u8() => {
+                // A prompt subscriber is server-driven: outside an
+                // outstanding exchange it has no valid frames to send.
+                // Keep an idle read armed so EOF (or unsolicited bytes)
+                // removes the capability immediately instead of leaving a
+                // dead subscriber advertised until the next heartbeat.
+                debug!(
+                    %session_id,
+                    result = ?idle_read,
+                    "Structured-prompt subscriber closed or sent an unsolicited byte"
+                );
+                break;
+            },
+            _ = heartbeat.tick() => {
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+                    ).await,
+                    Ok(Ok(()))
+                ) {
+                    debug!(%session_id, "Structured-prompt subscriber heartbeat failed");
+                    break;
+                }
+            }
+        }
+    }
+    prompt_subscribers.unregister(&session_id, subscriber_id).await;
+    debug!(session_id = %session_id, "Structured-prompt subscriber disconnected");
+    Ok(())
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -6212,115 +6469,14 @@ async fn handle_recorder_connection(
     // primary recorder sender: recorders explicitly ignore `SendPrompt`, and
     // treating their queue as delivery created false accepts.
     if is_prompt_subscriber {
-        anyhow::ensure!(
-            !session_id.is_empty(),
-            "prompt subscriber session id is empty"
-        );
-        // For an already-Running session, recover only operations that existed
-        // before this first usable registration. Newer operations belong to
-        // their live HTTP/ACP caller and must not be stolen by this recovery
-        // task. Provisioning/Resuming deliberately remain open-ended: their
-        // registered launcher is the active materializer for turns appended
-        // during startup.
-        let recovery_watermark = if append_pool.is_some() {
-            let running = session_store
-                .get_session(&session_id)
-                .await?
-                .is_some_and(|session| session.session.status == SessionStatus::Running);
-            if running {
-                Some(
-                    session_store
-                        .session_delivery_worker_store()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "prompt registration recovery requires a background-worker delivery store"
-                            )
-                        })?
-                        .delivery_sequence_watermark(&session_id)
-                        .await?,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (subscriber_id, mut requests) = prompt_subscribers.register(session_id.clone()).await;
-        let ready_result = tokio::time::timeout(
-            Duration::from_secs(5),
-            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+        return serve_registered_prompt_subscriber(
+            stream,
+            session_id,
+            prompt_subscribers,
+            session_store,
+            append_pool,
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("prompt-subscriber readiness ack timed out"))
-        .and_then(|result| result.map_err(anyhow::Error::from));
-        if let Err(error) = ready_result {
-            prompt_subscribers.unregister(&session_id, subscriber_id).await;
-            return Err(error);
-        }
-        if append_pool.is_some() {
-            let drain_store = session_store.clone();
-            let drain_subscribers = prompt_subscribers.clone();
-            let drain_session_id = session_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = crate::session_delivery::drain_registered_session_inbox(
-                    drain_store,
-                    drain_subscribers,
-                    drain_session_id.clone(),
-                    recovery_watermark,
-                )
-                .await
-                {
-                    warn!(
-                        session_id = %drain_session_id,
-                        %error,
-                        "durable session inbox drain stopped"
-                    );
-                }
-            });
-        }
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-        heartbeat.tick().await;
-        loop {
-            tokio::select! {
-                request = requests.recv() => {
-                    let Some(request) = request else {
-                        break;
-                    };
-                    if !exchange_prompt_request(&mut stream, request).await {
-                        debug!(%session_id, "Structured-prompt subscriber exchange failed");
-                        break;
-                    }
-                },
-                idle_read = stream.read_u8() => {
-                    // A prompt subscriber is server-driven: outside an
-                    // outstanding exchange it has no valid frames to send.
-                    // Keep an idle read armed so EOF (or unsolicited bytes)
-                    // removes the capability immediately instead of leaving a
-                    // dead subscriber advertised until the next heartbeat.
-                    debug!(
-                        %session_id,
-                        result = ?idle_read,
-                        "Structured-prompt subscriber closed or sent an unsolicited byte"
-                    );
-                    break;
-                },
-                _ = heartbeat.tick() => {
-                    if !matches!(
-                        tokio::time::timeout(
-                            Duration::from_secs(5),
-                            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
-                        ).await,
-                        Ok(Ok(()))
-                    ) {
-                        debug!(%session_id, "Structured-prompt subscriber heartbeat failed");
-                        break;
-                    }
-                }
-            }
-        }
-        prompt_subscribers.unregister(&session_id, subscriber_id).await;
-        debug!(session_id = %session_id, "Structured-prompt subscriber disconnected");
-        return Ok(());
+        .await;
     }
 
     // FM3: build the executor-side link resolver for this session's workspace
@@ -7602,6 +7758,27 @@ fn launch_layer4_environment(
         },
         artifact_kind,
     ))
+}
+
+/// How hard [`TaskExecutor::signal_detached_session_owner`] stops a launch: a
+/// stop gives the tree time to wind down, a cancel does not.
+#[derive(Debug, Clone, Copy)]
+enum DetachedOwnerStop {
+    Graceful,
+    Forced,
+}
+
+/// Whether `pid` is the detached launch of `session_id`: its environment carries
+/// the `AH_DETACHED_SESSION_ID` its launcher pinned on it. Readable for a
+/// process of the same user, which is the only kind a per-user daemon may
+/// signal anyway.
+#[cfg(target_os = "linux")]
+fn detached_process_belongs_to_session(pid: libc::pid_t, session_id: &str) -> bool {
+    let Ok(environment) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let wanted = format!("AH_DETACHED_SESSION_ID={session_id}");
+    environment.split(|byte| *byte == 0).any(|entry| entry == wanted.as_bytes())
 }
 
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {

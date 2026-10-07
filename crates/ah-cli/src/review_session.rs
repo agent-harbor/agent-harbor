@@ -140,6 +140,12 @@ pub struct LaunchRunDescriptor<'a> {
     pub prompt: String,
     /// The workspace the run acts in.
     pub workspace_path: &'a Path,
+    /// The snapshot provider that made `workspace_path`, when the run acts in
+    /// a branch rather than in the checkout it was launched from. Recorded as
+    /// the session's `workspace`, so `ah session show` reports the branch's
+    /// provider and `ah session diff` reads the branch; `None` keeps the REST
+    /// projection's default for a run in the checkout itself.
+    pub workspace_provider: Option<&'a str>,
     /// The agent the work will use, when the run knows one. `None` for a run
     /// whose agent is chosen per sub-session rather than once.
     pub agent: Option<AgentSoftware>,
@@ -244,6 +250,7 @@ impl ReviewRunSessions {
             worker_noun: "reviewers",
             prompt: review_task_prompt(summary, reviewers),
             workspace_path: repo_root,
+            workspace_provider: None,
             agent: Some(agent),
             workers: reviewers,
         })
@@ -776,6 +783,11 @@ impl ReviewRunSessions {
         }
     }
 
+    /// The run's own session `status`, or `None` when it cannot be read.
+    pub async fn run_status(&self) -> Option<String> {
+        self.current_status(&self.run_id.clone()).await
+    }
+
     /// One session's current `status` column, or `None` when it cannot be read.
     ///
     /// `None` covers both "no such row" and "the read failed", and the callers
@@ -897,6 +909,17 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
                 .collect(),
         ),
     );
+    if let Some(provider) = descriptor.workspace_provider {
+        // The shape `parse_persisted_runtime_config` reads back as the REST
+        // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).
+        map.insert(
+            "workspace".to_string(),
+            serde_json::json!({
+                "snapshotProvider": provider,
+                "mountPath": descriptor.workspace_path.to_string_lossy(),
+            }),
+        );
+    }
     serde_json::Value::Object(map).to_string()
 }
 

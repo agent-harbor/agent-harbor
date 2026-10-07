@@ -7228,9 +7228,19 @@ fn session_prompt_delivery_response(
     session_id: String,
     operation_id: String,
     state: ah_local_db::SessionDeliveryState,
-    structured_prompt_unavailable: bool,
+    structured_prompt_unavailable: Option<String>,
+    recorded_error: Option<String>,
 ) -> SessionPromptResponse {
     use ah_local_db::SessionDeliveryState;
+
+    // The cause travels with the code (`stopDetail`): a caller handed only
+    // `structured_prompt_unavailable` or `delivery_uncertain` cannot tell a
+    // session nothing is subscribed to from a transport that failed mid-send,
+    // and before this the only place the difference was written down was the
+    // daemon's own error. See
+    // `issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`.
+    let structured_prompt_unavailable_reason = structured_prompt_unavailable;
+    let structured_prompt_unavailable = structured_prompt_unavailable_reason.is_some();
 
     let (accepted, stop_reason) = match state {
         SessionDeliveryState::Pending => (true, None),
@@ -7250,12 +7260,25 @@ fn session_prompt_delivery_response(
         SessionDeliveryState::Claimed => (true, None),
     };
 
+    // Only for a prompt that was not accepted: an accepted one has no cause to
+    // report, and a stale error from an earlier attempt of a now-delivered
+    // operation would read as one.
+    let stop_detail = if accepted {
+        None
+    } else {
+        structured_prompt_unavailable_reason
+            .or(recorded_error)
+            .map(|detail| detail.trim().to_string())
+            .filter(|detail| !detail.is_empty())
+    };
+
     SessionPromptResponse {
         session_id,
         accepted,
         operation_id: Some(operation_id),
         delivery_state: Some(state.as_str().to_string()),
         stop_reason,
+        stop_detail,
         limit_chars: None,
         used_chars: None,
         current_chars: None,
@@ -7375,6 +7398,7 @@ pub async fn prompt_session(
             operation_id: None,
             delivery_state: None,
             stop_reason: Some("context_limit".into()),
+            stop_detail: None,
             limit_chars: Some(MAX_CONTEXT_CHARS),
             used_chars: Some(message_chars),
             current_chars: Some(0),
@@ -7393,6 +7417,7 @@ pub async fn prompt_session(
                 operation_id: None,
                 delivery_state: None,
                 stop_reason: Some("context_limit".into()),
+                stop_detail: None,
                 limit_chars: Some(MAX_CONTEXT_CHARS),
                 used_chars: Some(current_context + message_chars),
                 current_chars: Some(current_context),
@@ -7425,16 +7450,22 @@ pub async fn prompt_session(
             session_id,
             operation_id,
             operation.state,
-            false,
+            None,
+            operation.last_error,
         ))),
         (Err(error), Some(operation))
             if prompt_delivery_error_has_reportable_operation(&error, operation.state) =>
         {
+            let unavailable = match &error {
+                ServerError::StructuredPromptUnavailable(reason) => Some(reason.clone()),
+                _ => None,
+            };
             Ok(Json(session_prompt_delivery_response(
                 session_id,
                 operation_id,
                 operation.state,
-                matches!(&error, ServerError::StructuredPromptUnavailable(_)),
+                unavailable,
+                operation.last_error.or_else(|| Some(error.to_string())),
             )))
         }
         (Err(error), Some(_)) => Err(error),
@@ -10918,6 +10949,67 @@ mod tests {
             "rejected terminal state preserved delivery errors but not payload conflicts\n",
         )
         .expect("write successful payload-conflict test log");
+    }
+
+    /// A prompt that was not delivered carries its cause, not only its code.
+    ///
+    /// Before `stopDetail`, `session_prompt_delivery_response` received a bare
+    /// boolean, so the reason `map_delivery_error` had carried — and the error
+    /// the durable operation had recorded — stopped here, and a caller saw
+    /// `structured_prompt_unavailable` or `delivery_uncertain` with nothing to
+    /// act on (`issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`).
+    #[test]
+    fn an_undelivered_prompt_reports_its_cause_and_a_delivered_one_does_not() {
+        use ah_local_db::SessionDeliveryState;
+        let log_path = create_test_log("undelivered-prompt-cause");
+        let _failure_log = FailureLog(log_path.clone());
+
+        let unavailable = session_prompt_delivery_response(
+            "session-a".to_string(),
+            "operation-a".to_string(),
+            SessionDeliveryState::Rejected,
+            Some("session session-a: no live prompt subscriber".to_string()),
+            Some("an older transport error".to_string()),
+        );
+        assert!(!unavailable.accepted);
+        assert_eq!(
+            unavailable.stop_reason.as_deref(),
+            Some("structured_prompt_unavailable")
+        );
+        assert_eq!(
+            unavailable.stop_detail.as_deref(),
+            Some("session session-a: no live prompt subscriber"),
+            "the reason no transport could reach the session wins over a recorded error"
+        );
+
+        let uncertain = session_prompt_delivery_response(
+            "session-b".to_string(),
+            "operation-b".to_string(),
+            SessionDeliveryState::Uncertain,
+            None,
+            Some("transport error: session fork failed".to_string()),
+        );
+        assert_eq!(uncertain.stop_reason.as_deref(), Some("delivery_uncertain"));
+        assert_eq!(
+            uncertain.stop_detail.as_deref(),
+            Some("transport error: session fork failed"),
+            "an ambiguous delivery reports the error its operation recorded"
+        );
+
+        let delivered = session_prompt_delivery_response(
+            "session-c".to_string(),
+            "operation-c".to_string(),
+            SessionDeliveryState::Delivered,
+            None,
+            Some("an error from a retried earlier attempt".to_string()),
+        );
+        assert!(delivered.accepted);
+        assert_eq!(
+            delivered.stop_detail, None,
+            "a delivered prompt has no cause to report, however its attempts went"
+        );
+        std::fs::write(&log_path, "undelivered prompts carry their cause\n")
+            .expect("write undelivered-prompt test log");
     }
 
     /// The task projection's batched AHR read is isolated per recording: one

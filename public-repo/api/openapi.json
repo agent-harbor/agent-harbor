@@ -12313,6 +12313,13 @@
           "sessionId": {
             "type": "string"
           },
+          "stopDetail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable cause behind a `stopReason`, when the server knows one:\nthe reason no transport could reach the session, or the error the\ndurable operation recorded. `stopReason` is the stable code a caller\nbranches on; this is what a person or agent reads to decide what to do."
+          },
           "stopReason": {
             "type": [
               "string",

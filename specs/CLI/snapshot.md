@@ -183,6 +183,12 @@ provisioning records its obligations:
   reclaim that fails — including a ZFS clone that still holds its own snapshots
   (`filesystem has children`) — fails with the branch and the blocking resource
   named, never as a silent non-zero exit.
+- **`rm`** is `delete` behind a confirmation: the same handle resolution (id or
+  live `--name`) and the same reclaim, ledger closure or cleanup token. It asks
+  `[y/N]` unless `--yes` (or `--json`) is given. A removal that is not confirmed
+  — including a prompt answered by a closed stdin — removes nothing and **exits
+  non-zero** naming `--yes`; reporting it as success would be indistinguishable
+  from a removal to any caller not reading the prompt.
 
 #### ah branch exec
 

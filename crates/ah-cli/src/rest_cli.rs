@@ -460,6 +460,25 @@ pub(crate) fn discover_local_daemon_rest_base_url() -> Result<String> {
     local_daemon_rest_base_url_from_pid_file(&pid_file_path)
 }
 
+/// Make sure this host's local daemon is up, starting it if it is not.
+///
+/// For a launcher that is about to write a `running` session row it does not
+/// own through the daemon: the daemon's startup sweep marks every `running` row
+/// it finds stopped, on the reasoning that a fresh daemon owns no live session.
+/// A row written while no daemon was up is therefore swept the moment the
+/// launch's own recorder autostarts one — which is how a detached empty start's
+/// session read `stopped` seconds after it was printed, while its agent was
+/// still running
+/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// Starting the daemon first puts the sweep before the row instead of after it.
+///
+/// Strict version matching, because the caller is about to create a session.
+pub(crate) async fn ensure_local_daemon_started() -> Result<()> {
+    ensure_local_daemon_rest_base_url(&AuthConfig::default(), LocalDaemonEnsureMode::Strict)
+        .await
+        .map(|_| ())
+}
+
 async fn ensure_local_daemon_rest_base_url(
     auth: &AuthConfig,
     mode: LocalDaemonEnsureMode,

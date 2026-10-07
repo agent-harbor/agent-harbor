@@ -272,14 +272,38 @@ fn run_ah_json(ah_home: &Path, cwd: &Path, args: Vec<String>) -> Result<Value> {
     })
 }
 
+/// The cause the stand-in server attaches to its rejection, as the real server
+/// does from `ServerError::StructuredPromptUnavailable(reason)`.
+const REJECTION_DETAIL: &str = "session direct-session: no live prompt subscriber";
+
+/// A stand-in for the prompt endpoint, justified because what is under test is
+/// how the **CLI** treats a rejection it is handed: its exit status and what it
+/// prints. Which rejection the real server produces for which session is pinned
+/// at the server, by `session_prompt_delivery_response`'s own tests; a real
+/// server here would need a live session in exactly the unsubscribed state,
+/// which is the condition the defect report was about and not what this cell
+/// measures.
 async fn reject_structured_prompt(AxumPath(session_id): AxumPath<String>) -> Json<Value> {
     Json(json!({
         "sessionId": session_id,
         "accepted": false,
-        "stopReason": "structured_prompt_unavailable"
+        "deliveryState": "rejected",
+        "stopReason": "structured_prompt_unavailable",
+        "stopDetail": REJECTION_DETAIL
     }))
 }
 
+/// A prompt the server did not accept is a **failed** `ah session prompt`: it
+/// exits non-zero and says why, with the stable code and the cause, in both
+/// output modes.
+///
+/// This cell previously asserted the opposite — exit 0 with
+/// `rejected: structured_prompt_unavailable` on stdout — which pinned the
+/// defect in `issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`
+/// rather than the contract: `specs/CLI/README.md` § "General Exit Codes" makes
+/// 0 mean success, and a caller that checked the status believed an
+/// undelivered prompt had been delivered. The assertions are not weaker; they
+/// are now the specified ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_session_prompt_surfaces_structured_rejection_in_text_and_json() -> Result<()> {
     let mut log = TestLog::new("session-prompt-structured-rejection");
@@ -320,15 +344,33 @@ async fn cli_session_prompt_surfaces_structured_rejection_in_text_and_json() -> 
         String::from_utf8_lossy(&json_output.stderr)
     ));
 
-    assert!(text_output.status.success());
-    assert_eq!(
-        String::from_utf8(text_output.stdout)?.trim(),
-        "rejected: structured_prompt_unavailable"
+    // Text mode: a failure, explained on stderr, with nothing on stdout that a
+    // reader could mistake for an acknowledgement.
+    assert!(
+        !text_output.status.success(),
+        "a rejected prompt must not exit 0"
     );
-    assert!(json_output.status.success());
+    assert!(String::from_utf8(text_output.stdout)?.trim().is_empty());
+    let text_stderr = String::from_utf8(text_output.stderr)?;
+    assert!(
+        text_stderr.contains("structured_prompt_unavailable"),
+        "the stable code is on stderr: {text_stderr}"
+    );
+    assert!(
+        text_stderr.contains(REJECTION_DETAIL),
+        "…and so is the cause the server gave: {text_stderr}"
+    );
+
+    // JSON mode: the same exit status, and the server's document — including
+    // the cause — still on stdout for a machine caller to read.
+    assert!(
+        !json_output.status.success(),
+        "--json does not turn a rejection into a success"
+    );
     let json: Value = serde_json::from_slice(&json_output.stdout)?;
     assert_eq!(json["accepted"], false);
     assert_eq!(json["stopReason"], "structured_prompt_unavailable");
+    assert_eq!(json["stopDetail"], REJECTION_DETAIL);
 
     handle.abort();
     let _ = handle.await;

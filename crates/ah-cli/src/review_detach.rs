@@ -597,6 +597,16 @@ pub struct DetachableWork {
     /// machine payload got the human coordinate block — a parse error instead
     /// of a payload, for precisely the caller that cannot read a terminal.
     pub json: bool,
+    /// The `--branch` the work runs in, when it names one.
+    ///
+    /// The session row is registered here, before the child runs, so this is
+    /// the only point at which it can record where the work **really** happens.
+    /// Without it the row named the live checkout with an `in_place` provider —
+    /// telling the caller its work landed in the original working copy, the
+    /// opposite of what happened — and `ah session diff` diffed that untouched
+    /// checkout
+    /// (`issues/2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session.md`).
+    pub branch: Option<String>,
 }
 
 /// Run `body` in this process, or hand the whole invocation to a detached child
@@ -648,11 +658,45 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     let run_dir = detached_run_dir(&session_id)?;
     std::fs::create_dir_all(&run_dir)
         .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
-    let workspace = work
-        .repo_root
-        .clone()
+    // A `--branch` launch runs in the branch's working copy, so that — and the
+    // provider that made it — is what the session records. A branch this host
+    // does not know is left to the child, which refuses it with the shared
+    // branch resolution's own message; this lookup only reads.
+    let branch_workspace = match work.branch.as_deref() {
+        Some(branch) => crate::rest_branch_cmd::recorded_branch_workspace(branch)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    branch,
+                    "could not look up the branch's working copy for the session row: {error:#}"
+                );
+                None
+            }),
+        None => None,
+    };
+    let workspace = branch_workspace
+        .as_ref()
+        .map(|branch| PathBuf::from(&branch.exec_path))
+        .or_else(|| work.repo_root.clone())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+
+    // The local daemon must be up BEFORE the session row is written: its startup
+    // sweep stops every `running` row it finds, and the child's recorder would
+    // otherwise be what starts it — seconds after this row exists, so the sweep
+    // would stop the session being launched. See
+    // `crate::rest_cli::ensure_local_daemon_started`. Skipped for a Direct API
+    // launch, which bypasses the local daemon by specification
+    // (`specs/Remote-Mode.md` §4), and best-effort otherwise: a daemon that
+    // cannot start fails the child with its own, better error.
+    if crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
+        if let Err(error) = crate::rest_cli::ensure_local_daemon_started().await {
+            tracing::warn!(
+                "could not start the local daemon before registering the detached session: \
+                 {error:#}"
+            );
+        }
+    }
 
     // Registered BEFORE the child is spawned, so the id the coordinates name
     // resolves from the moment they are printed rather than whenever the child
@@ -666,6 +710,9 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 worker_noun: "workers",
                 prompt: launch_prompt(work.command.name, &work.summary),
                 workspace_path: &workspace,
+                workspace_provider: branch_workspace
+                    .as_ref()
+                    .map(|branch| branch.provider.as_str()),
                 agent: work.agent,
                 workers: &[],
             })
@@ -691,7 +738,16 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
         let session_id = session_id.clone();
         let unit = work.command.name;
         async move {
-            publish_terminal_state(sessions, &session_id, unit, outcome, Duration::ZERO, &[]).await;
+            publish_terminal_state(
+                sessions,
+                &session_id,
+                unit,
+                outcome,
+                Duration::ZERO,
+                &[],
+                TerminalDetail::default(),
+            )
+            .await;
         }
     };
 
@@ -736,6 +792,13 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
             // never ran, an id that was printed, and a supervising agent
             // waiting for a `session.finished` that nothing will publish.
             // Publish it here instead, and fail.
+            let failure = format!(
+                "the detached run exited immediately with status {}",
+                status
+                    .code()
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            );
             publish_terminal_state(
                 sessions.as_ref(),
                 &session_id,
@@ -743,6 +806,10 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 TerminalOutcome::Failed,
                 Duration::ZERO,
                 &[RunStep::failed("detached launch")],
+                TerminalDetail {
+                    failure: Some(&failure),
+                    run_dir: Some(&run_dir),
+                },
             )
             .await;
             anyhow::bail!(
@@ -809,6 +876,15 @@ impl DetachedChildSettlement {
         } else {
             TerminalOutcome::Failed
         };
+        // The deepest cause the run's log recorded, when it recorded one, and
+        // otherwise this process's own error — `{:#}`, the whole chain on one
+        // line. See `first_recorded_error` for why the log is preferred.
+        let failure = result.as_ref().err().map(|error| {
+            self.run_dir
+                .as_deref()
+                .and_then(|dir| first_recorded_error(&dir.join(DETACHED_LOG_NAME)))
+                .unwrap_or_else(|| format!("{error:#}"))
+        });
         publish_terminal_state(
             self.sessions.as_ref(),
             &self.session_id,
@@ -816,6 +892,10 @@ impl DetachedChildSettlement {
             outcome,
             self.started.elapsed(),
             &[],
+            TerminalDetail {
+                failure: failure.as_deref(),
+                run_dir: self.run_dir.as_deref(),
+            },
         )
         .await;
         if let Some(run_dir) = self.run_dir.as_deref() {
@@ -827,6 +907,15 @@ impl DetachedChildSettlement {
 /// Write a detached launch's terminal state everywhere a caller reads it: the
 /// session row (children first), the stored report, and the notification
 /// channel.
+/// What a terminal publication knows beyond the outcome.
+#[derive(Default, Clone, Copy)]
+struct TerminalDetail<'a> {
+    /// The error that ended the run, when one did.
+    failure: Option<&'a str>,
+    /// The run directory, whose log stays an artifact of the finished report.
+    run_dir: Option<&'a Path>,
+}
+
 async fn publish_terminal_state(
     sessions: Option<&crate::review_session::ReviewRunSessions>,
     session_id: &str,
@@ -834,17 +923,54 @@ async fn publish_terminal_state(
     outcome: TerminalOutcome,
     elapsed: Duration,
     run_steps: &[RunStep],
+    detail: TerminalDetail<'_>,
 ) {
+    // A session an operator already stopped or cancelled keeps that status:
+    // `ah session stop` signals this very process tree, which then ends with an
+    // error of its own, and settling on that error would rewrite the operator's
+    // `stopped` as `failed`. The run is reported as cancelled, which is what
+    // happened to it.
+    let operator_stopped = match sessions {
+        Some(sessions) => matches!(
+            sessions.run_status().await.as_deref(),
+            Some("stopped" | "stopping" | "cancelled")
+        ),
+        None => false,
+    };
+    let outcome = if operator_stopped {
+        TerminalOutcome::Cancelled
+    } else {
+        outcome
+    };
     let finished =
         FinishedRun::session(session_id, unit, outcome, elapsed).with_run_steps(run_steps.to_vec());
+    // The detached log stays an artifact of the finished report: it is where
+    // the whole of a failure is, and the report is where a reader is sent.
+    let artifacts: Vec<(&str, PathBuf)> = detail
+        .run_dir
+        .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
+        .unwrap_or_default();
     if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
-        crate::session_report::finish_report_with_loop(
+        // The FIRST failure recorded for a session wins. A detached launch is
+        // two processes that both settle it — the outer one wrapping the
+        // recorder, and the inner one doing the work under it — and the inner
+        // one settles first with the real cause, after which the outer one's
+        // error is only "the process it recorded exited 1".
+        let earlier = crate::session_report::load_report(&dir, session_id)
+            .ok()
+            .and_then(|report| report.failure);
+        let failure = earlier.as_deref().or(detail.failure);
+        crate::session_report::finish_report_with_progress(
             &dir,
             &finished,
             &std::collections::BTreeMap::new(),
-            &[],
+            &artifacts,
             None,
             None,
+            &crate::session_report::ReportProgress {
+                failure,
+                ..Default::default()
+            },
         )
         .map(|_| ())
     }) {
@@ -866,11 +992,77 @@ async fn publish_terminal_state(
     {
         channel.publish_finished(&finished).await;
     }
-    if let Some(sessions) = sessions {
+    if let Some(sessions) = sessions.filter(|_| !operator_stopped) {
         // Children before parents, enforced inside `finish_run`
         // (`specs/Task-Resource-Management.md` §6).
         sessions.finish_run(outcome, true).await;
     }
+}
+
+/// The first fatal error a detached run's log recorded, flattened onto one line
+/// (`headline: cause: cause`), or `None` when it recorded none.
+///
+/// A detached agent launch is a chain of processes — the recorder this child
+/// is, the launcher it records, the ACP client that launcher runs — and the
+/// inner ones leave through `std::process::exit` with their child's status
+/// rather than by returning their error, so the error that explains the
+/// failure never reaches this process as a value. What reaches it is "the
+/// process it recorded exited 1". Each of them does print its fatal error as it
+/// exits, into the recorded terminal and so into this log, and they exit
+/// innermost first: the **first** such report is the deepest cause. (This
+/// process's own report is written after it settles, so it is not yet there.)
+///
+/// The shape read is the one every `ah` binary prints on a fatal error: an
+/// `Error: <headline>` line, then its causes — indented `N: <cause>` lines, or
+/// a `Caused by:` header followed by indented lines.
+fn first_recorded_error(log: &Path) -> Option<String> {
+    let contents = std::fs::read(log).ok()?;
+    let contents = String::from_utf8_lossy(&contents);
+    parse_first_error_report(&contents)
+}
+
+fn parse_first_error_report(text: &str) -> Option<String> {
+    let lines: Vec<String> = text.lines().map(strip_ansi).collect();
+    let start = lines.iter().position(|line| line.starts_with("Error: "))?;
+    let mut parts = vec![lines[start]["Error: ".len()..].trim().to_string()];
+    for line in &lines[start + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "Caused by:" {
+            continue;
+        }
+        // A cause is indented; anything flush left (a log line, the next
+        // process's own `Error:`) ends this report.
+        if !line.starts_with(char::is_whitespace) {
+            break;
+        }
+        let cause = trimmed
+            .split_once(": ")
+            .filter(|(index, _)| !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
+            .map_or(trimmed, |(_, rest)| rest);
+        parts.push(cause.trim().to_string());
+    }
+    parts.retain(|part| !part.is_empty());
+    (!parts.is_empty()).then(|| parts.join(": "))
+}
+
+/// `line` without ANSI SGR escapes (`ESC [ … m`), which a recorded terminal
+/// carries around coloured output.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The last few lines of `path`, for an error message.
@@ -891,6 +1083,42 @@ fn non_empty(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The innermost process's report is the one taken, causes and all, from
+    /// both shapes `ah` prints, and coloured log lines around it neither start
+    /// nor extend it. The sample is the measured log of a failed launch
+    /// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+    #[test]
+    fn the_first_recorded_error_report_is_the_deepest_cause() {
+        let log = "\u{1b}[2m2026-10-07T12:15:57Z\u{1b}[0m DEBUG ah_tui::record: Spawned command\n\
+                   Error: Failed to start TUI session\n\
+                   \x20   1: Failed to spawn agent process: claude-code-acp\n\
+                   \x20   2: No such file or directory (os error 2)\n\
+                   2026-10-07T12:15:58Z DEBUG ah_recorder::pty: Child exited\n\
+                   Error: Failed to execute agent in sandbox\n\
+                   \n\
+                   Caused by:\n\
+                   \x20   Process execution failed: Child process exited with code 1\n";
+        assert_eq!(
+            parse_first_error_report(log).as_deref(),
+            Some(
+                "Failed to start TUI session: Failed to spawn agent process: claude-code-acp: \
+                 No such file or directory (os error 2)"
+            )
+        );
+
+        let caused_by = "Error: Failed to execute agent in sandbox\n\nCaused by:\n    \
+                         Process execution failed: sandbox network setup cannot be honoured\n";
+        assert_eq!(
+            parse_first_error_report(caused_by).as_deref(),
+            Some(
+                "Failed to execute agent in sandbox: Process execution failed: sandbox network \
+                 setup cannot be honoured"
+            )
+        );
+
+        assert_eq!(parse_first_error_report("INFO nothing failed here\n"), None);
+    }
 
     fn inputs() -> DetachInputs {
         DetachInputs {

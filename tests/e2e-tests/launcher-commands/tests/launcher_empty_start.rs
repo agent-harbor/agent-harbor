@@ -35,11 +35,13 @@
 //!   `launcher_detach.rs` is built on. The child is a real recorded launch and
 //!   is reaped from the pid the launch prints.
 //!
-//! What the empty-start cells do **not** claim is that the session they produce
-//! can be driven: that is
-//! `test_session_prompt_drives_an_empty_session_with_no_special_case` in
-//! `tests/e2e-tests/acp-client-runs-scenario/`, at the layer that owns the
-//! reverse prompt channel.
+//! One cell goes further and drives the session it produces:
+//! `test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id`
+//! runs the documented loop end to end against a scenario-driven ACP agent,
+//! because each of the layers the others stop short of was broken in a way only
+//! the whole loop showed. The multi-turn behaviour of the reverse channel itself
+//! is `test_session_prompt_drives_an_empty_session_with_no_special_case` in
+//! `tests/e2e-tests/acp-client-runs-scenario/`, at the layer that owns it.
 
 #![cfg(unix)]
 
@@ -680,6 +682,350 @@ struct EmptyStart {
 
 /// A repository, an isolated `AH_HOME`, and a detached-runs directory per
 /// invocation.
+/// The loop `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` teaches,
+/// end to end through the real binary: a branch, an **empty** detached session
+/// in it, and `ah session prompt <the printed id>` delivering a turn.
+///
+/// Every step of it was broken
+/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`),
+/// and each failure hid the next, so the cell asserts them in the order a caller
+/// meets them:
+///
+/// 1. the printed id is **the** session — the recorder adopted it rather than
+///    minting a second id the caller was never told about;
+/// 2. that session is recorded in the branch's working copy, with the branch's
+///    provider, not as `in_place` on the checkout it was launched from
+///    (`issues/2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session.md`);
+/// 3. a prompt to it is `delivered` — the session's ACP client registered as a
+///    prompt subscriber (an empty start is not one turn), the daemon's
+///    `task_manager_sock` accepted that registration instead of refusing
+///    anything but a recorder, and the session was not swept to `stopped` by a
+///    daemon the launch itself started.
+///
+/// `delivered` is the operation state set when the ACP client acknowledges the
+/// turn it dispatched to the agent, so it is the agent receiving the prompt and
+/// not merely the server queueing it.
+///
+/// ## The agent is a scenario-driven stand-in
+///
+/// `claude-code-acp` resolves through `PATH` to the workspace's `mock-agent`,
+/// which speaks real ACP. Justified: no model can be run deterministically in a
+/// test, and what is under test is every Agent Harbor hop **between** the caller
+/// and the agent — launcher, recorder, ACP client, daemon, delivery — all of
+/// which run for real. `--no-sandbox` keeps the cell independent of the host's
+/// user-namespace and `slirp4netns` support; the sandbox forwards the same two
+/// variables the subscriber needs (`AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`),
+/// which `crates/ah-cli/src/agent/start.rs` pins.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[test]
+fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
+    let fixture = Fixture::new();
+    let branch = fixture.create_branch("driven-empty-start");
+    let path = fixture.mock_acp_bridge();
+    let path = path.to_string_lossy().into_owned();
+
+    let launched = fixture.ah_in_repo(
+        &[
+            "session",
+            "new",
+            "--branch",
+            &branch.id,
+            "--role",
+            "implementation",
+            "--agent",
+            "claude",
+            "--non-interactive",
+            "--no-sandbox",
+            "--detach",
+        ],
+        &[("PATH", &path)],
+    );
+    let printed = combined(&launched);
+    assert!(
+        launched.status.success(),
+        "the empty start detaches and returns:\n{}",
+        indent(&printed)
+    );
+    let session_id = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .map(|id| id.trim().to_string())
+        .unwrap_or_else(|| panic!("the launch prints its session id:\n{}", indent(&printed)));
+    let child = detached_pid(&printed);
+
+    // The ACP client registers its subscriber once the agent has started, which
+    // is after the launch returned. Until then a prompt is refused as
+    // `structured_prompt_unavailable` — a terminal rejection that does not block
+    // the next attempt — so the caller's honest move is to retry.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (prompt, response) = loop {
+        let prompt = fixture.ah_in_repo(
+            &[
+                "--json",
+                "session",
+                "prompt",
+                &session_id,
+                "Edit greet.py so greet() returns Hello, <name>!",
+            ],
+            &[],
+        );
+        let response = serde_json::from_slice::<serde_json::Value>(&prompt.stdout).ok();
+        let delivered =
+            response.as_ref().is_some_and(|value| value["deliveryState"] == "delivered");
+        if delivered || Instant::now() >= deadline {
+            break (prompt, response);
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+
+    let shown = fixture.ah_in_repo(&["--json", "session", "show", &session_id], &[]);
+    let listed = fixture.ah_in_repo(&["--json", "session", "list"], &[]);
+
+    // Release what the launch started before asserting, so a failure does not
+    // leave an agent or a daemon behind.
+    if let Some(pid) = child {
+        reap(pid);
+    }
+    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+
+    assert!(
+        prompt.status.success(),
+        "a prompt to the printed id is delivered, not refused:\n{}",
+        indent(&combined(&prompt))
+    );
+    assert_eq!(
+        response.as_ref().map(|value| value["deliveryState"].clone()),
+        Some(serde_json::json!("delivered")),
+        "…and reaches the agent:\n{}",
+        indent(&combined(&prompt))
+    );
+
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah session show --json` ({error}):\n{}",
+            indent(&combined(&shown))
+        )
+    });
+    assert_eq!(
+        canonical(Path::new(
+            shown["workspace"]["mountPath"].as_str().unwrap_or_default()
+        )),
+        canonical(Path::new(&branch.exec_path)),
+        "the session records the branch's working copy, not the checkout: {shown}"
+    );
+    assert_eq!(
+        shown["workspace"]["snapshotProvider"], "git",
+        "…with the branch's provider rather than `in_place`: {shown}"
+    );
+
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).unwrap_or_else(|error| {
+            panic!(
+                "`ah session list --json` ({error}):\n{}",
+                indent(&combined(&listed))
+            )
+        });
+    let rows = listed
+        .get("items")
+        .or_else(|| listed.get("sessions"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![session_id.as_str()],
+        "one launch is one session, and it is the printed one — not a second id minted by the \
+         recorder: {listed}"
+    );
+}
+
+/// A detached launch whose agent cannot start says **why** in the report a
+/// reader is sent to, and in `ah session show`.
+///
+/// The ACP bridge here is the fixture's `no_acp_bridge`, which exits at once,
+/// so the run fails inside its own child. Before, `ah session report` said
+/// "failed after 4s" and pointed at a `--detail` that read "(no worker left an
+/// account)", while the cause existed only in the detached run's log — whose
+/// path the finished report had also dropped from its artifacts
+/// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+///
+/// What is asserted about the reason is that it is **the run's own error**, not
+/// its outer wrapper's: a detached launch is a recorder process around the
+/// launch that failed, and the recorder's own error is only that the process it
+/// recorded exited non-zero. The first failure recorded wins, so the report
+/// carries the inner cause.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[test]
+fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
+    let fixture = Fixture::new();
+    let path = fixture.no_acp_bridge();
+    let launched = fixture.ah_in_repo(
+        &[
+            "claude",
+            "--non-interactive",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+        ],
+        &[
+            ("IN_AGENT_SHELL", "launcher-empty-start"),
+            ("PATH", &path.to_string_lossy()),
+        ],
+    );
+    let printed = combined(&launched);
+    let session_id = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .map(|id| id.trim().to_string())
+        .unwrap_or_else(|| panic!("the launch prints its session id:\n{}", indent(&printed)));
+
+    // The child fails on its own; wait for the report to say it has finished.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let report = loop {
+        let report = fixture.ah_in_repo(&["--json", "session", "report", &session_id], &[]);
+        let parsed = serde_json::from_slice::<serde_json::Value>(&report.stdout).ok();
+        let finished = parsed.as_ref().is_some_and(|value| value["state"] == "finished");
+        if finished || Instant::now() >= deadline {
+            break parsed.unwrap_or_else(|| {
+                panic!(
+                    "`ah session report --json`:\n{}",
+                    indent(&combined(&report))
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let text = fixture.ah_in_repo(&["session", "report", &session_id], &[]);
+    let shown = fixture.ah_in_repo(&["session", "show", &session_id], &[]);
+    if let Some(pid) = detached_pid(&printed) {
+        reap(pid);
+    }
+    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+
+    assert_eq!(report["state"], "finished", "the run finished: {report}");
+    assert_eq!(report["outcome"], "failed", "…and failed: {report}");
+    let failure = report["failure"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the report records why the run failed: {report}"));
+    assert!(
+        !failure.trim().is_empty() && !failure.starts_with("Process exited with non-zero status"),
+        "the reason is the launch's own error, not its recorder's \"the process exited\": \
+         {failure:?}"
+    );
+    let text = combined(&text);
+    assert!(
+        text.contains(&format!("next: it failed: {failure}")),
+        "the concise report states the reason instead of sending the reader to a --detail \
+         with nothing in it:\n{}",
+        indent(&text)
+    );
+    let artifacts = report["artifacts"].as_array().cloned().unwrap_or_default();
+    assert!(
+        artifacts.iter().any(|artifact| artifact["label"] == "detached log"),
+        "the finished report keeps the run's log as an artifact: {report}"
+    );
+    assert!(
+        combined(&shown).contains(&format!("Failure:   {failure}")),
+        "`ah session show` says why as well:\n{}",
+        indent(&combined(&shown))
+    );
+}
+
+/// `ah session stop` stops the process tree of a session launched from the CLI,
+/// and the session stays `stopped`.
+///
+/// Such a session is owned by its launch's detached child, not by the daemon
+/// that receives the stop, so `stop` used to mark the row and leave the
+/// launcher, the recorder, the ACP client and the agent all running
+/// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+/// The agent here is the scenario-driven stand-in, which stays alive waiting for
+/// a prompt — so a tree that survives the stop is observable, rather than one
+/// that would have exited anyway.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[test]
+fn test_session_stop_ends_a_cli_launched_sessions_process_tree() {
+    let fixture = Fixture::new();
+    let path = fixture.mock_acp_bridge();
+    let launched = fixture.ah_in_repo(
+        &[
+            "claude",
+            "--non-interactive",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+        ],
+        &[
+            ("IN_AGENT_SHELL", "launcher-empty-start"),
+            ("PATH", &path.to_string_lossy()),
+        ],
+    );
+    let printed = combined(&launched);
+    let session_id = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .map(|id| id.trim().to_string())
+        .unwrap_or_else(|| panic!("the launch prints its session id:\n{}", indent(&printed)));
+    let leader = detached_pid(&printed)
+        .unwrap_or_else(|| panic!("the launch reports its detached pid:\n{}", indent(&printed)));
+
+    // Let the tree come up: the agent registers once it is running.
+    std::thread::sleep(Duration::from_secs(5));
+    let group_alive = |pgid: u32| {
+        // SAFETY: signal 0 only probes the process group.
+        unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 }
+    };
+    assert!(group_alive(leader), "premise: the launch's tree is running");
+
+    let stopped = fixture.ah_in_repo(&["session", "stop", &session_id], &[]);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while group_alive(leader) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let survived = group_alive(leader);
+    // Settling happens as the tree exits; give it a moment before reading.
+    std::thread::sleep(Duration::from_secs(2));
+    let shown = fixture.ah_in_repo(&["--json", "session", "show", &session_id], &[]);
+    if survived {
+        // SAFETY: cleanup of this cell's own launch.
+        unsafe {
+            libc::kill(-(leader as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+
+    assert!(
+        stopped.status.success(),
+        "`ah session stop` succeeds:\n{}",
+        indent(&combined(&stopped))
+    );
+    assert!(
+        !survived,
+        "`ah session stop` ends the session's process tree (group {leader}) instead of only \
+         marking its row"
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah session show --json` ({error}):\n{}",
+            indent(&combined(&shown))
+        )
+    });
+    assert_eq!(
+        shown["status"], "stopped",
+        "the session stays `stopped`: the tree it stopped must not settle it as `failed`: {shown}"
+    );
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     repo: PathBuf,
@@ -834,6 +1180,57 @@ impl Fixture {
             std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
             std::fs::set_permissions(&shim, permissions).expect("chmod");
         }
+        let ambient = std::env::var_os("PATH").unwrap_or_default();
+        let mut joined = bin.into_os_string();
+        joined.push(":");
+        joined.push(ambient);
+        joined
+    }
+
+    /// A `PATH` whose `claude-code-acp` is the workspace's `mock-agent`, driven
+    /// by a scenario that waits for one prompt and answers it.
+    ///
+    /// The stand-in is justified in
+    /// `test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id`.
+    /// A missing `mock-agent` fails the cell rather than skipping it: silently
+    /// passing without having driven anything is the outcome this cell exists
+    /// to rule out.
+    fn mock_acp_bridge(&self) -> std::ffi::OsString {
+        let mock = ah_test_paths::find_executable("mock-agent").unwrap_or_else(|| {
+            panic!(
+                "this cell drives a real ACP session through the workspace's `mock-agent`; \
+                 build it first (`cargo build -p mock-agent`)"
+            )
+        });
+        let scenario = self.root.path().join("answer-one-prompt.yaml");
+        std::fs::write(
+            &scenario,
+            "name: answer_one_prompt\n\
+             timeline:\n\
+             \x20 - userInputs:\n\
+             \x20     - relativeTime: 0\n\
+             \x20       input: 'Edit greet.py so greet() returns Hello, <name>!'\n\
+             \x20 - llmResponse:\n\
+             \x20     - assistant:\n\
+             \x20         - content: Done\n\
+             \x20           relativeTime: 10\n",
+        )
+        .expect("write the scenario");
+        let bin = self.root.path().join("mock-acp-bridge");
+        std::fs::create_dir_all(&bin).expect("create the shim dir");
+        let shim = bin.join("claude-code-acp");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nexec {} --scenario {} \"$@\"\n",
+                shell_quote(&mock.to_string_lossy()),
+                shell_quote(&scenario.to_string_lossy())
+            ),
+        )
+        .expect("write the ACP shim");
+        let mut permissions = std::fs::metadata(&shim).expect("stat").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&shim, permissions).expect("chmod");
         let ambient = std::env::var_os("PATH").unwrap_or_default();
         let mut joined = bin.into_os_string();
         joined.push(":");

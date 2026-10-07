@@ -2773,6 +2773,16 @@ pub struct SessionPromptResponse {
     pub delivery_state: Option<String>,
     #[serde(rename = "stopReason", skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// Human-readable cause behind a `stopReason`, when the server knows one:
+    /// the reason no transport could reach the session, or the error the
+    /// durable operation recorded. `stopReason` is the stable code a caller
+    /// branches on; this is what a person or agent reads to decide what to do.
+    #[serde(
+        rename = "stopDetail",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stop_detail: Option<String>,
     #[serde(rename = "limitChars", skip_serializing_if = "Option::is_none")]
     pub limit_chars: Option<usize>,
     #[serde(rename = "usedChars", skip_serializing_if = "Option::is_none")]

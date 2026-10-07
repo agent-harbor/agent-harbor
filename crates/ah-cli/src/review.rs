@@ -1108,6 +1108,7 @@ impl ReviewInvocation {
                     phase: progress.phase_name(),
                     disposition: progress.disposition().map(ReviewDisposition::as_str),
                     attempts: &recorded,
+                    failure: None,
                 },
             )
             .map(|_| ())
@@ -1176,6 +1177,7 @@ impl ReviewInvocation {
                 phase: None,
                 disposition: None,
                 attempts: &recorded,
+                failure: None,
             },
         ) {
             tracing::warn!(
@@ -2086,6 +2088,7 @@ impl ReviewInvocation {
                     phase: None,
                     disposition,
                     attempts: &attempts,
+                    failure: None,
                 },
             )
         }) {
@@ -21088,6 +21091,7 @@ mod tests {
                 phase: None,
                 disposition: Some(ReviewDisposition::Released.as_str()),
                 attempts: &attempts,
+                failure: None,
             },
         )
         .expect("store the run's report");
@@ -21177,6 +21181,7 @@ mod tests {
                 phase: Some(ReviewPhase::Merge.as_str()),
                 disposition: None,
                 attempts: &attempts,
+                failure: None,
             },
         )
         .expect("record the live phase");

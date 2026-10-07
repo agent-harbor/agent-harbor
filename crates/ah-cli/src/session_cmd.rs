@@ -13,8 +13,8 @@ use ah_rest_api_contract::{
     CreateSessionFsSnapshotRequest, CreateSessionMomentRequest, FilterQuery, ListSessionFilesQuery,
     ListSessionFilesResponse, ListSessionFsSnapshotsQuery, Session, SessionBranchFromMomentRequest,
     SessionBranchRequest, SessionDiffResponse, SessionFileDiffQuery, SessionFileDiffResponse,
-    SessionPromptRequest, SessionRecordingQuery, SessionRecordingResponse, SessionSeekRequest,
-    SessionSummarizeRequest, SessionTimelineResponse,
+    SessionPromptRequest, SessionPromptResponse, SessionRecordingQuery, SessionRecordingResponse,
+    SessionSeekRequest, SessionSummarizeRequest, SessionTimelineResponse,
 };
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -973,17 +973,11 @@ pub async fn handle_session_command(
                 )
                 .await?;
             if json {
-                print_json(&response)
-            } else {
-                let summary = if response.accepted {
-                    "accepted".to_string()
-                } else if let Some(reason) = response.stop_reason.as_deref() {
-                    format!("rejected: {reason}")
-                } else {
-                    "rejected".to_string()
-                };
-                write_stdout_line(summary)
+                print_json(&response)?;
+            } else if response.accepted {
+                write_stdout_line("accepted")?;
             }
+            prompt_outcome(&args.session_id, &response)
         }
         SessionCommands::Participants(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -3488,6 +3482,12 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
     if let Some(disposition) = &report.disposition {
         out.push_str(&format!("Resources: {disposition}\n"));
     }
+    // Only for a failed run; see `SessionReport::next_action`.
+    if let Some(failure) =
+        report.failure.as_ref().filter(|_| report.outcome.as_deref() == Some("failed"))
+    {
+        out.push_str(&format!("Failure:   {failure}\n"));
+    }
     // Only the children that were actually retried, which is what
     // `specs/CLI/session.md` § `show` states ("one `Retries:` line per child
     // that was retried") and the same filter `ah session report`'s
@@ -3501,6 +3501,42 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
         out.push_str(&format!("Retries:   {}\n", entry.line()));
     }
     out
+}
+
+/// What `ah session prompt` exits with, given the server's answer.
+///
+/// A prompt that was not accepted is a failure of the command, so it exits
+/// non-zero (`specs/CLI/README.md` § "General Exit Codes") with the stable code
+/// **and** the cause on stderr. Exiting 0 with `rejected: <code>` on stdout was
+/// how a caller came to believe an undelivered prompt had been delivered
+/// (`issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`).
+/// Under `--json` the document has already been printed; the exit status is the
+/// same either way, so a machine caller can branch on it without parsing.
+fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {
+    if response.accepted {
+        return Ok(());
+    }
+    anyhow::bail!("{}", prompt_rejection_message(session_id, response))
+}
+
+fn prompt_rejection_message(session_id: &str, response: &SessionPromptResponse) -> String {
+    let code = response.stop_reason.as_deref().unwrap_or("rejected");
+    let mut message = format!("the prompt was not delivered to session {session_id}: {code}");
+    if let Some(detail) = response.stop_detail.as_deref() {
+        message.push_str(&format!(" ({detail})"));
+    }
+    if let Some(state) = response.delivery_state.as_deref() {
+        message.push_str(&format!("; delivery state {state}"));
+    }
+    if code == "delivery_uncertain" {
+        if let Some(operation) = response.operation_id.as_deref() {
+            message.push_str(&format!(
+                "; it may still arrive — retry with --operation-id {operation} to learn \
+                 its outcome without sending it twice"
+            ));
+        }
+    }
+    message
 }
 
 /// The stored report for `session_id`, or `None` when there is none.

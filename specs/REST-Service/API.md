@@ -1491,6 +1491,10 @@ Responses:
   `delivery_rejected` (a registered consumer explicitly refused the frame),
   `delivery_uncertain` (the outcome is ambiguous and awaits reconciliation),
   `delivery_reconciled`, or `context_limit`.
+- `stopDetail`, when present beside a `stopReason`, is the human-readable cause the
+  server knows of: why no transport could reach the session, or the error the durable
+  operation recorded. `stopReason` is the stable code to branch on; `stopDetail` is
+  for the reader deciding what to do next, and its wording is not a contract.
 
 - `4xx` Problem+JSON on validation/auth errors as per convention.
 

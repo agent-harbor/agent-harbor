@@ -454,6 +454,13 @@ Debug level is where the substrate explains itself: which provider was chosen, h
 long each snapshot operation took, which queue a notification went to, why a
 recipient could not be resolved. Durations appear as `duration_ms`.
 
+The inheritance stops at the sandbox. A sandboxed agent's processes — the ACP
+client and the agent under it, which is the default for `ah session new` —
+run with an environment rebuilt from an allowlist, so `AH_LOG_*` does not reach
+them and they write no log of their own there. What they print still lands in the
+run's **detached log**: `ah session report <id> --artifacts` names it, and when the
+run failed, `ah session report <id>` already quotes the first error it recorded.
+
 ---
 
 ## Cleaning up
@@ -463,8 +470,13 @@ their own while branches do not.
 
 ```sh
 ah branch list --json            # what you are holding
-ah branch rm <branch>            # release one
+ah branch delete <branch>        # release one: worktree, clone or subvolume, by id or --name
 ```
+
+`ah branch rm <branch>` does the same reclaim behind a `[y/N]` confirmation. From
+a shell with no terminal on stdin that prompt is answered with nothing, so an
+unconfirmed `rm` removes nothing and exits non-zero; pass `--yes`, or use
+`delete`, which needs no confirmation because the branch is already named.
 
 A long campaign that forks freely and never releases accumulates workspaces nobody
 will reclaim. Fork without hesitation; clean up on the way out.

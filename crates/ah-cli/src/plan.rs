@@ -721,6 +721,7 @@ impl PlanNewArgs {
             // records none rather than a guess.
             agent: None,
             json,
+            branch: None,
         };
         crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
