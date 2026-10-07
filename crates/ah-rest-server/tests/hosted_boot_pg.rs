@@ -2499,6 +2499,35 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     .await
     .expect("install request-role command identity tripwire");
 
+    // O18: hold the session's background dispatch at its first step (marking
+    // the assignment `running`) for as long as the test holds an advisory
+    // lock. The session is `queued` for that whole time, which is the window
+    // in which the server's local executor used to claim it and launch the
+    // tenant's agent on the hosted server itself.
+    let dispatch_hold_key: i64 = i64::from(rand::random::<u16>()) + 1_000;
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.o18_hold_byo_dispatch()
+         RETURNS trigger
+         LANGUAGE plpgsql
+         AS $hold$
+         BEGIN
+             PERFORM pg_advisory_xact_lock({dispatch_hold_key}, 2);
+             RETURN NEW;
+         END
+         $hold$;
+         CREATE TRIGGER o18_hold_byo_dispatch
+         BEFORE UPDATE ON public.hosted_executor_assignments
+         FOR EACH ROW EXECUTE FUNCTION public.o18_hold_byo_dispatch()"
+    ))
+    .execute(&admin)
+    .await
+    .expect("install the BYO dispatch hold");
+    let mut dispatch_gate = admin.acquire().await.expect("a connection to hold the dispatch");
+    sqlx::query(&format!("SELECT pg_advisory_lock({dispatch_hold_key}, 2)"))
+        .execute(&mut *dispatch_gate)
+        .await
+        .expect("hold the BYO dispatch");
+
     let bound = server.bind().await.expect("bind production hosted server");
     let addr = bound.local_addr();
     let base = format!("http://{addr}");
@@ -2560,6 +2589,52 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
     let task_id = created.task_id;
     let session_id = created.session_ids[0].clone();
 
+    // The dispatch reaches the hold: readiness, not time. A dispatch that never
+    // reaches it is a hang, which nextest's per-test timeout reports.
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+             AND CAST(classid AS BIGINT) = $1 AND objid = 2 AND objsubid = 2",
+        )
+        .bind(dispatch_hold_key)
+        .fetch_one(&admin)
+        .await
+        .expect("read the dispatch hold");
+        if waiting == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // While it is held, the session stays `queued` and the local executor
+    // (polling every second) must not claim it. Its claim would move the
+    // session to `provisioning` and then fail it. Watch several polls.
+    let watch_until = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut observed = Vec::new();
+    while tokio::time::Instant::now() < watch_until {
+        let status: String = sqlx::query_scalar("SELECT status FROM public.sessions WHERE id = $1")
+            .bind(&session_id)
+            .fetch_one(&admin)
+            .await
+            .expect("read the held session's status");
+        if observed.last() != Some(&status) {
+            observed.push(status);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    log.record(format!("held session statuses={observed:?}"));
+    assert_eq!(
+        observed,
+        vec!["queued".to_string()],
+        "the local executor claimed a hosted BYO session while its dispatch was held"
+    );
+    sqlx::query(&format!(
+        "SELECT pg_advisory_unlock({dispatch_hold_key}, 2)"
+    ))
+    .execute(&mut *dispatch_gate)
+    .await
+    .expect("release the BYO dispatch");
+    drop(dispatch_gate);
+
     // The gateway login claims and completes the command the session
     // workflow enqueued through the delivery worker, through the executor's
     // connection bound to the tenant of the SVID it presented.
@@ -2568,20 +2643,20 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         executor_id.clone(),
         presented.tenant.clone(),
     )];
-    let claimed = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(command) = commands
-                .claim_next_for(&gateway_id, &connection, 60)
-                .await
-                .expect("restricted gateway login claims hosted command")
-            {
-                break command;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    // No wall-clock bound: it measured how loaded the host was, not whether
+    // the server works, and expired on a busy machine with nothing wrong. A
+    // step that never happens is a hang, which nextest's per-test timeout
+    // reports.
+    let claimed = loop {
+        if let Some(command) = commands
+            .claim_next_for(&gateway_id, &connection, 60)
+            .await
+            .expect("restricted gateway login claims hosted command")
+        {
+            break command;
         }
-    })
-    .await
-    .expect("hosted background router must enqueue a command the gateway login can claim");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     log.record(format!(
         "claimed command={} executor={} org={} attempt={}",
         claimed.command_id, claimed.executor_id, claimed.org_id, claimed.attempt_count
@@ -2703,46 +2778,57 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
         "a duplicate terminal delivery must lose the claim fence"
     );
 
-    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let task_response = client
-                .get(format!("{base}/api/v1/tasks/{task_id}"))
-                .header("host", "agent-harbor.com")
-                .header(reqwest::header::AUTHORIZATION, &bearer)
-                .header("X-AH-Tenant", &org_id)
-                .header("X-AH-Team", &team_id)
-                .send()
-                .await
-                .expect("observe hosted task through request role");
-            let session_response = client
-                .get(format!("{base}/api/v1/sessions/{session_id}"))
-                .header("host", "agent-harbor.com")
-                .header(reqwest::header::AUTHORIZATION, &bearer)
-                .header("X-AH-Tenant", &org_id)
-                .header("X-AH-Team", &team_id)
-                .send()
-                .await
-                .expect("observe hosted session through request role");
-            assert_eq!(task_response.status(), StatusCode::OK);
-            assert_eq!(session_response.status(), StatusCode::OK);
-            let task: serde_json::Value = task_response.json().await.expect("task JSON");
-            let session: serde_json::Value = session_response.json().await.expect("session JSON");
-            let assignment = HostedExecutorAssignmentStore::new(&worker)
-                .get(&session_id)
-                .await
-                .expect("poll assignment as restricted worker")
-                .expect("assignment remains durable");
-            if task["status"] == "completed"
-                && session["status"] == "completed"
-                && assignment.status == "succeeded"
-            {
-                break (task, session, assignment);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    // No wall-clock bound: it measured how loaded the host was, not whether
+    // the server works, and expired on a busy machine with nothing wrong. A
+    // step that never happens is a hang, which nextest's per-test timeout
+    // reports.
+    let terminal = loop {
+        let task_response = client
+            .get(format!("{base}/api/v1/tasks/{task_id}"))
+            .header("host", "agent-harbor.com")
+            .header(reqwest::header::AUTHORIZATION, &bearer)
+            .header("X-AH-Tenant", &org_id)
+            .header("X-AH-Team", &team_id)
+            .send()
+            .await
+            .expect("observe hosted task through request role");
+        let session_response = client
+            .get(format!("{base}/api/v1/sessions/{session_id}"))
+            .header("host", "agent-harbor.com")
+            .header(reqwest::header::AUTHORIZATION, &bearer)
+            .header("X-AH-Tenant", &org_id)
+            .header("X-AH-Team", &team_id)
+            .send()
+            .await
+            .expect("observe hosted session through request role");
+        assert_eq!(task_response.status(), StatusCode::OK);
+        assert_eq!(session_response.status(), StatusCode::OK);
+        let task: serde_json::Value = task_response.json().await.expect("task JSON");
+        let session: serde_json::Value = session_response.json().await.expect("session JSON");
+        let assignment = HostedExecutorAssignmentStore::new(&worker)
+            .get(&session_id)
+            .await
+            .expect("poll assignment as restricted worker")
+            .expect("assignment remains durable");
+        // A terminal failure is reported at once, with what failed.
+        for (what, status) in [("task", &task["status"]), ("session", &session["status"])] {
+            assert!(
+                !matches!(status.as_str(), Some("failed" | "cancelled")),
+                "the hosted {what} ended {status} instead of completed"
+            );
         }
-    })
-    .await
-    .expect("server must accept the durable result and publish terminal state");
+        assert_ne!(
+            assignment.status, "failed",
+            "the hosted assignment failed instead of succeeding"
+        );
+        if task["status"] == "completed"
+            && session["status"] == "completed"
+            && assignment.status == "succeeded"
+        {
+            break (task, session, assignment);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(terminal.0["id"], task_id);
     assert_eq!(terminal.0["session_count"], 1);
     assert_eq!(terminal.1["id"], session_id);

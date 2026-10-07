@@ -195,9 +195,11 @@ async fn create_hosted_byo_session(
         fleet_assignment: None,
     };
 
+    // Cached as remotely placed: the server's local executor must never claim
+    // this `queued` session, which only the BYO executor runs.
     state
         .session_store
-        .cache_persisted_session_for_team(internal_session, Some(task_id.to_string()), team)
+        .cache_remotely_placed_session_for_team(internal_session, Some(task_id.to_string()), team)
         .await
         .map_err(|err| {
             tracing::error!(

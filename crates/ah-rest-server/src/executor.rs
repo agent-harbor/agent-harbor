@@ -2845,6 +2845,40 @@ impl TaskExecutor {
         }
     }
 
+    /// The `queued` sessions this server's local executor may claim, at most
+    /// `limit` of them.
+    ///
+    /// Only sessions this server runs itself are claimable. A hosted BYO
+    /// session is `queued` from its creation until its background dispatch
+    /// marks it `running`; claiming it in that window ran the tenant's agent on
+    /// the hosted server, as the hosted delivery worker, which then failed on
+    /// `event_append_log` (Hosted-Tenant-Isolation O18). Such sessions are
+    /// skipped by their placement ([`DatabaseSessionStore::is_placed_on_hosted_executor`]),
+    /// not by timing. A failed placement lookup fails the poll, so nothing is
+    /// claimed on a guess.
+    async fn claimable_queued_sessions(&self, limit: usize) -> Result<Vec<Session>> {
+        let filter = ah_rest_api_contract::FilterQuery {
+            status: None,
+            agent: None,
+            project_id: None,
+            org_id: None,
+            task_id: None,
+            ..Default::default()
+        };
+        let sessions = self.session_store.list_sessions(&filter).await?;
+        let mut claimable = Vec::new();
+        for session in sessions.into_iter().filter(|s| s.status == SessionStatus::Queued) {
+            if claimable.len() >= limit {
+                break;
+            }
+            if self.session_store.is_placed_on_hosted_executor(&session.id).await? {
+                continue;
+            }
+            claimable.push(session);
+        }
+        Ok(claimable)
+    }
+
     /// Process queued tasks by transitioning them to provisioning and starting execution
     async fn process_queued_tasks(&self) -> Result<()> {
         let running_count = self.running_tasks.read().await.len();
@@ -2857,21 +2891,9 @@ impl TaskExecutor {
             return Ok(());
         }
 
-        // Find queued sessions
-        let filter = ah_rest_api_contract::FilterQuery {
-            status: None,
-            agent: None,
-            project_id: None,
-            org_id: None,
-            task_id: None,
-            ..Default::default()
-        };
-        let sessions = self.session_store.list_sessions(&filter).await?;
-        let queued_sessions: Vec<_> = sessions
-            .into_iter()
-            .filter(|s| s.status == SessionStatus::Queued)
-            .take(self.max_concurrent_tasks - running_count)
-            .collect();
+        let queued_sessions = self
+            .claimable_queued_sessions(self.max_concurrent_tasks - running_count)
+            .await?;
 
         // Debug: trace which sessions this executor is picking up
         if !queued_sessions.is_empty() {
@@ -10789,6 +10811,89 @@ mod tests {
         );
 
         result_log.complete();
+        Ok(())
+    }
+
+    /// Hosted-Tenant-Isolation O18: the local executor never claims a session
+    /// placed on a hosted executor, in either window where such a session is
+    /// `queued` and its placement is the only thing that says it is not the
+    /// local executor's to run:
+    ///
+    /// - while its background dispatch has not marked it `running` yet (held
+    ///   here: the dispatch never runs), with only the in-process placement
+    ///   mark the BYO handler records as it caches the session;
+    /// - after a restart, when the in-process state is gone and the durable
+    ///   `hosted_executor_assignments` row is the only evidence.
+    ///
+    /// A plain local `queued` session is the control: it stays claimable, and
+    /// placed sessions do not use up the claim limit ahead of it.
+    #[tokio::test]
+    async fn local_executor_never_claims_a_session_placed_on_a_hosted_executor()
+    -> anyhow::Result<()> {
+        let log = m64_log_path("o18-local-executor-skips-hosted-placements")?;
+        let _failure_log = M19FailureLog(log.clone());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+        let local = store.create_session(&make_request()).await?.pop().expect("local session");
+
+        // The creation window: cached as remotely placed, exactly as the BYO
+        // handler does, with no durable row yet and its dispatch held.
+        let mut placed = store.get_session(&local).await?.expect("template session");
+        placed.session.id = uuid::Uuid::new_v4().to_string();
+        placed.session.status = SessionStatus::Queued;
+        let placed_id = placed.session.id.clone();
+        store.cache_remotely_placed_session_for_team(placed, None, None).await?;
+
+        // The restart window: a persisted `queued` session whose only
+        // placement evidence is its durable assignment.
+        let assigned =
+            store.create_session(&make_request()).await?.pop().expect("assigned session");
+        let tenant = ah_local_db::TenantContext::default();
+        ah_local_db::HostedExecutorAssignmentStore::new(db.pool())
+            .assign(ah_local_db::NewHostedExecutorAssignment {
+                session_id: &assigned,
+                org_id: tenant.org_id().as_str(),
+                team_id: None,
+                executor_id: "o18-byo-executor",
+                executor_session_id: &assigned,
+                command_id: "o18-command",
+                request_payload: "{}",
+            })
+            .await?;
+        let restarted_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let restarted = TaskExecutor::new(Arc::clone(&db), restarted_store, None);
+
+        let ids = |sessions: Vec<Session>| {
+            sessions.into_iter().map(|session| session.id).collect::<Vec<_>>()
+        };
+        let claimable = ids(executor.claimable_queued_sessions(8).await?);
+        let claimable_first = ids(executor.claimable_queued_sessions(1).await?);
+        let claimable_after_restart = ids(restarted.claimable_queued_sessions(8).await?);
+        std::fs::write(
+            &log,
+            format!(
+                "local={local}\nplaced={placed_id}\nassigned={assigned}\n\
+                 claimable={claimable:?}\nclaimable_first={claimable_first:?}\n\
+                 claimable_after_restart={claimable_after_restart:?}\n"
+            ),
+        )?;
+        assert_eq!(
+            claimable,
+            vec![local.clone()],
+            "only the local session is claimable while the hosted sessions are queued"
+        );
+        assert_eq!(
+            claimable_first,
+            vec![local.clone()],
+            "hosted sessions must not use up the claim limit"
+        );
+        assert_eq!(
+            claimable_after_restart,
+            vec![local],
+            "after a restart the durable assignment alone keeps the session unclaimed"
+        );
         Ok(())
     }
 

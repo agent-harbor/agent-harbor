@@ -696,8 +696,11 @@
    These are filed as issues. Each one names the batch whose review found it.
 
 *** Deliverables
-    - [ ] [[file:../issues/2026-09-30-hosted-local-executor-loop-runs-byo-sessions-on-the-worker-pool.md][Local executor loop runs hosted BYO sessions on the request pool]]
-      (the O18 race)
+    - [X] Local executor loop runs hosted BYO sessions on the worker pool (the
+      O18 race; fixed in Batch R1: the local executor claims only sessions not
+      placed on a hosted executor, by an in-process mark recorded before the
+      session is cached and by the durable assignment row; the issue file is
+      deleted)
     - [ ] [[file:../issues/2026-09-30-admin-request-role-tests-leak-the-crypto-executor-membership-on-abort.md][Admin request-role tests: release-on-abort guard and resolver deadline]]
     - [ ] [[file:../issues/2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load.md][Flaky sharing test under load]]
     - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.md][20260926000001 PostgreSQL down migration fails on a converged database]]
@@ -717,11 +720,13 @@
       file is deleted)
     - [ ] [[file:../issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.md][Managed-executor auto-stop has no production caller]]
       (Batch 10 review; re-recorded in Batch 13)
+    - [ ] [[file:../issues/2026-10-05-hosted-session-creation-outside-tasks-has-no-placement-and-runs-on-the-server.md][Hosted session creation outside POST /tasks has no placement]]
+      (found while fixing the O18 race in Batch R1)
 
 *** Verification
     - test_name: real_hosted_byo_task_command_roundtrip_uses_restricted_roles
-      description: stable under load once the local executor loop no longer picks up hosted BYO sessions (currently flakes on permission denied for event_append_log)
-      status: pending
+      description: stable under load once the local executor loop no longer picks up hosted BYO sessions; holds the session's dispatch and asserts it stays queued and unclaimed
+      status: passing 2026-10-05 (Batch R1)
 
 ** M10: Owner decision on resolving a blocked organization deletion
    :PROPERTIES:

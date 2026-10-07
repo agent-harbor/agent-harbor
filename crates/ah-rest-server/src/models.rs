@@ -658,6 +658,24 @@ pub trait SessionStore: Send + Sync {
         let _ = team;
         self.cache_persisted_session(session, task_id).await
     }
+    /// Cache a handler-persisted session that a hosted executor, not this
+    /// server, will run.
+    ///
+    /// A hosted BYO session is created `queued`, and stays `queued` until its
+    /// background dispatch marks it `running`. The co-resident local executor
+    /// claims `queued` sessions, so a database-backed store must record the
+    /// remote placement before the session becomes visible to that executor:
+    /// otherwise a poll landing in that window launches the session on the
+    /// server itself. Stores with no co-resident local executor cache it like
+    /// any other persisted session.
+    async fn cache_remotely_placed_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        self.cache_persisted_session_for_team(session, task_id, team).await
+    }
     /// Associate an already-created session with its task.
     ///
     /// Stores backed directly by the database already persist this relationship
@@ -1548,6 +1566,14 @@ pub struct DatabaseSessionStore {
     /// window before `sessions.team_id` is durable without suppressing the
     /// documented cache-only visibility guarantee.
     session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
+    /// Sessions this process placed on a hosted executor.
+    ///
+    /// Published before the session's cache row, so the co-resident local
+    /// executor can never observe such a session without also seeing that it
+    /// is not its to run (see [`Self::is_placed_on_hosted_executor`]). The
+    /// durable `hosted_executor_assignments` row covers the same sessions
+    /// once it is written, and after a restart.
+    remotely_placed_session_ids: Arc<tokio::sync::RwLock<HashSet<String>>>,
     /// Maps child_session_id -> parent_session_ids for event fan-out.
     parent_registry: Arc<tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>>,
     /// Optional AHR event writer for persisting events to AHR files.
@@ -1585,6 +1611,7 @@ impl DatabaseSessionStore {
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: None,
             event_storage_policy: EventStoragePolicy::default(),
@@ -1634,6 +1661,7 @@ impl DatabaseSessionStore {
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             parent_registry: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             ahr_event_writers: Some(ahr_event_writers),
             event_storage_policy,
@@ -1660,6 +1688,7 @@ impl DatabaseSessionStore {
             sessions: Arc::clone(&self.sessions),
             session_task_ids: Arc::clone(&self.session_task_ids),
             session_team_ids: Arc::clone(&self.session_team_ids),
+            remotely_placed_session_ids: Arc::clone(&self.remotely_placed_session_ids),
             parent_registry: Arc::clone(&self.parent_registry),
             ahr_event_writers: self.ahr_event_writers.clone(),
             event_storage_policy: self.event_storage_policy,
@@ -2100,6 +2129,33 @@ impl DatabaseSessionStore {
         }
 
         Ok(sessions_map)
+    }
+
+    /// Whether `session_id` was placed on a hosted executor, so that the
+    /// co-resident local executor must never run it.
+    ///
+    /// Checks the in-process placement mark first (it exists from the moment
+    /// the session is cached), then the durable `hosted_executor_assignments`
+    /// row, which also covers sessions created before a restart. The durable
+    /// read is an unscoped lookup by session id, so it belongs to the
+    /// background-worker store the executor runs on. A request-side store
+    /// refuses it with an error: there, forced row-level security would hide
+    /// the row from an unsigned read, and the answer would be a wrong `false`.
+    pub async fn is_placed_on_hosted_executor(&self, session_id: &str) -> anyhow::Result<bool> {
+        if self.remotely_placed_session_ids.read().await.contains(session_id) {
+            return Ok(true);
+        }
+        if matches!(self.database_access, SessionDatabaseAccess::Request) {
+            anyhow::bail!(
+                "hosted executor placement lookup requires the background-worker session store"
+            );
+        }
+        Ok(
+            ah_local_db::HostedExecutorAssignmentStore::new(self.db.pool())
+                .get(session_id)
+                .await?
+                .is_some(),
+        )
     }
 
     async fn cached_sessions_by_id(&self) -> HashMap<String, InternalSession> {
@@ -3002,6 +3058,21 @@ impl SessionStore for DatabaseSessionStore {
         Ok(())
     }
 
+    async fn cache_remotely_placed_session_for_team(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        // Mark first: the local executor lists the cache, and must find the
+        // mark for every placed session it can see.
+        self.remotely_placed_session_ids
+            .write()
+            .await
+            .insert(session.session.id.clone());
+        self.cache_persisted_session_for_team(session, task_id, team).await
+    }
+
     async fn associate_session_with_task(
         &self,
         session_id: &str,
@@ -3249,6 +3320,7 @@ impl SessionStore for DatabaseSessionStore {
         let removed_session = self.sessions.write().await.remove(session_id);
         self.session_task_ids.write().await.remove(session_id);
         self.session_team_ids.write().await.remove(session_id);
+        self.remotely_placed_session_ids.write().await.remove(session_id);
         self.broadcasters.write().await.remove(session_id);
         self.events.write().await.remove(session_id);
         self.observed_timelines.write().await.remove(session_id);
