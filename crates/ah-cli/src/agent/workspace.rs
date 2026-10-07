@@ -1946,6 +1946,22 @@ fn snapshot_daemon_start_script_in_root(root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// What to do after a ZFS/Btrfs workspace failed. Starting or enabling the
+/// snapshots daemon is the remedy only when it could not be reached; a daemon
+/// that answered and refused (an allowlist, a full pool) is already running,
+/// and telling its user to start it sends them in a circle.
+fn privileged_provider_advice(error: &str) -> &'static str {
+    if error.contains(ah_fs_snapshots_daemon::client::CONNECTION_ERROR_PREFIX) {
+        "The filesystem snapshots daemon is not reachable: enable the \
+         ah-fs-snapshots-daemon system service (members of the agent-harbor \
+         group may use it) or start a development daemon with \
+         `just start-ah-fs-snapshots-daemon`; use --fs-snapshots=auto only if \
+         falling back to another provider is acceptable"
+    } else {
+        "Use --fs-snapshots=auto only if falling back to another provider is acceptable"
+    }
+}
+
 fn workspace_prepare_provider_error(
     fs_snapshots: &FsSnapshotsType,
     working_copy: WorkingCopyMode,
@@ -1954,23 +1970,12 @@ fn workspace_prepare_provider_error(
     match fs_snapshots {
         FsSnapshotsType::Auto => anyhow::anyhow!("{source}"),
         FsSnapshotsType::Disable => anyhow::anyhow!("{source}"),
-        FsSnapshotsType::Zfs => anyhow::anyhow!(
-            "Provider 'zfs' failed to prepare {} working-copy mode: {}. \
-             Start the privileged filesystem snapshots daemon with \
-             `just start-ah-fs-snapshots-daemon` or install and enable the \
-             ah-fs-snapshots-daemon system service; use --fs-snapshots=auto \
-             only if falling back to another provider is acceptable",
+        FsSnapshotsType::Zfs | FsSnapshotsType::Btrfs => anyhow::anyhow!(
+            "Provider '{}' failed to prepare {} working-copy mode: {}. {}",
+            fs_snapshots.as_config_str(),
             working_copy.as_str(),
-            source
-        ),
-        FsSnapshotsType::Btrfs => anyhow::anyhow!(
-            "Provider 'btrfs' failed to prepare {} working-copy mode: {}. \
-             Start the privileged filesystem snapshots daemon with \
-             `just start-ah-fs-snapshots-daemon` or install and enable the \
-             ah-fs-snapshots-daemon system service; use --fs-snapshots=auto \
-             only if falling back to another provider is acceptable",
-            working_copy.as_str(),
-            source
+            source,
+            privileged_provider_advice(&source.to_string())
         ),
         provider => anyhow::anyhow!(
             "Provider '{}' failed to prepare {} working-copy mode: {}. \
@@ -3152,8 +3157,12 @@ mod tests {
         let err = workspace_prepare_provider_error(
             &FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
+            // What the provider reports when nothing listens on the socket.
             &ah_fs_snapshots::Error::provider(
-                "ZFS daemon not available - required for privileged operations",
+                "ZFS daemon cannot perform owned operations on dataset 'tank/home': \
+                 Failed to connect to daemon: daemon socket \
+                 \"/run/agentharborfsd/ah-fs-snapshots-daemon\" cannot be inspected: \
+                 No such file or directory (os error 2)",
             ),
         );
         let message = format!("{err:#}");
@@ -3171,6 +3180,30 @@ mod tests {
             !message.contains("Try --fs-snapshots=git"),
             "explicit ZFS failures must not suggest switching to git: {message}"
         );
+    }
+
+    /// A daemon that answered and refused is already running; telling its
+    /// user to start or install one is a dead end (observed 2026-10-07 on a
+    /// ZFS "out of space" refusal from the installed system service).
+    #[test]
+    fn explicit_zfs_refusal_by_a_running_daemon_does_not_say_start_the_daemon() {
+        let err = workspace_prepare_provider_error(
+            &FsSnapshotsType::Zfs,
+            WorkingCopyMode::CowOverlay,
+            &ah_fs_snapshots::Error::provider(
+                "Failed to create or adopt ZFS snapshot: Daemon error: Failed to create ZFS \
+                 snapshot tank/home@x: cannot create snapshot 'tank/home@x': out of space",
+            ),
+        );
+        let message = format!("{err:#}");
+
+        assert!(message.contains("out of space"), "{message}");
+        assert!(
+            !message.contains("just start-ah-fs-snapshots-daemon")
+                && !message.contains("enable the ah-fs-snapshots-daemon system service"),
+            "a refusal from a running daemon must not suggest starting one: {message}"
+        );
+        assert!(message.contains("--fs-snapshots=auto"), "{message}");
     }
 
     #[test]

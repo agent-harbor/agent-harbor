@@ -36,6 +36,12 @@ pub use ah_domain_types::workspace::{
     workspace_identifier,
 };
 
+/// How a [`DaemonError::ConnectionError`] renders. Provider errors carry the
+/// daemon error only as text, so this prefix is how a caller tells "no daemon
+/// to talk to" (where starting or enabling one is the remedy) from a daemon
+/// that answered and refused (where it is not).
+pub const CONNECTION_ERROR_PREFIX: &str = "Failed to connect to daemon:";
+
 /// Historical fixed socket path. Nothing resolves to it any more: socket
 /// discovery goes through [`get_default_socket_path`]. Kept only so external
 /// code that named the constant still compiles.
@@ -1104,6 +1110,8 @@ impl Default for DaemonClient {
 /// Errors that can occur when communicating with the daemon.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    /// Rendered with [`CONNECTION_ERROR_PREFIX`]; callers that only see the
+    /// flattened message detect "the daemon is not reachable" by it.
     #[error("Failed to connect to daemon: {0}")]
     ConnectionError(String),
 
@@ -1120,6 +1128,14 @@ pub enum DaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_errors_render_with_the_exported_prefix() {
+        let rendered = DaemonError::ConnectionError("no such file".to_string()).to_string();
+        assert!(rendered.starts_with(CONNECTION_ERROR_PREFIX), "{rendered}");
+        let refused = DaemonError::DaemonError("out of space".to_string()).to_string();
+        assert!(!refused.contains(CONNECTION_ERROR_PREFIX), "{refused}");
+    }
 
     struct FailureLog(std::path::PathBuf);
 

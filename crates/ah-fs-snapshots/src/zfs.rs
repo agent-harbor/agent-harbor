@@ -994,8 +994,12 @@ impl ZfsProvider {
                 )
             })
             .map_err(|error| {
+                let error = error.to_string();
+                let hint = snapshot_out_of_space_hint(&plan.source_dataset, &error)
+                    .map(|hint| format!(". {hint}"))
+                    .unwrap_or_default();
                 ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create or adopt ZFS snapshot: {error}"
+                    "Failed to create or adopt ZFS snapshot: {error}{hint}"
                 ))
             })?;
         }
@@ -2958,6 +2962,62 @@ impl ZfsProvider {
             }
         }
     }
+}
+
+/// Explain a ZFS "out of space" snapshot failure on a dataset that has room.
+///
+/// ZFS refuses a snapshot when the dataset carries a `refreservation` larger
+/// than the space available: once a snapshot exists, every block the dataset
+/// references is shared with it, so the whole refreservation must be
+/// guaranteed again from free space. The pool can have hundreds of GiB free
+/// and still answer "out of space", which reads as a bug in whoever asked.
+/// Returns `None` unless that is demonstrably the cause.
+fn snapshot_out_of_space_hint(dataset: &str, error: &str) -> Option<String> {
+    if !error.contains("out of space") {
+        return None;
+    }
+    // `-p` prints exact byte counts; reading properties needs no privilege.
+    let output = std::process::Command::new("zfs")
+        .args([
+            "get",
+            "-Hp",
+            "-o",
+            "value",
+            "refreservation,available",
+            dataset,
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut values = text.lines().map(|line| line.trim().parse::<u64>().ok());
+    let refreservation = values.next()??;
+    let available = values.next()??;
+    refreservation_snapshot_hint(dataset, refreservation, available)
+}
+
+/// The decision behind [`snapshot_out_of_space_hint`], separated so it can be
+/// tested without a pool: only a refreservation exceeding the available space
+/// explains the failure.
+fn refreservation_snapshot_hint(
+    dataset: &str,
+    refreservation: u64,
+    available: u64,
+) -> Option<String> {
+    if refreservation == 0 || refreservation <= available {
+        return None;
+    }
+    let gib = |bytes: u64| format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30));
+    Some(format!(
+        "ZFS refused the snapshot because dataset '{dataset}' has a refreservation of {} \
+         but only {} is available: once a snapshot exists ZFS must guarantee the whole \
+         refreservation again. A plain reservation keeps the same guarantee without that \
+         requirement (as root: `zfs set reservation={refreservation} {dataset}` then \
+         `zfs set refreservation=none {dataset}`)",
+        gib(refreservation),
+        gib(available),
+    ))
 }
 
 #[cfg(test)]
@@ -5606,5 +5666,47 @@ tmpfs on /run type tmpfs (rw,nosuid,nodev,mode=755)
                 log.display()
             );
         }
+    }
+}
+
+/// The hint must name the refreservation exactly when it is the cause, and
+/// stay silent otherwise, so a genuinely full pool is not misdiagnosed.
+#[cfg(test)]
+mod refreservation_hint_tests {
+    use super::refreservation_snapshot_hint;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_refreservation_larger_than_available_space_explains_out_of_space() {
+        // gpu-server-001, 2026-10-07: 200 GiB refreservation, 158 GiB available.
+        let hint = refreservation_snapshot_hint("zfs_root/root/home", 200 * GIB, 158 * GIB)
+            .expect("the refreservation is the cause");
+        assert!(hint.contains("200.0 GiB"), "{hint}");
+        assert!(hint.contains("158.0 GiB"), "{hint}");
+        assert!(
+            hint.contains(&format!(
+                "zfs set reservation={} zfs_root/root/home",
+                200 * GIB
+            )),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("zfs set refreservation=none zfs_root/root/home"),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn no_hint_when_the_refreservation_fits_or_is_absent() {
+        assert_eq!(refreservation_snapshot_hint("tank/home", 0, 10 * GIB), None);
+        assert_eq!(
+            refreservation_snapshot_hint("tank/home", 50 * GIB, 158 * GIB),
+            None
+        );
+        assert_eq!(
+            refreservation_snapshot_hint("tank/home", 158 * GIB, 158 * GIB),
+            None
+        );
     }
 }
