@@ -1316,6 +1316,17 @@
       (=Request::ReleaseSharedOpen=), a holder that exits holding its HANDLEs
       ends its holds when the daemon sees it exit, and the daemon completes
       the delete at the last hold.  See =Local-Sandboxing-on-Windows.md= § 5.8.
+    - [x] Follow-up (2026-10-07): a delete pending reads as one by name.  A
+      workspace object whose delete disposition was set read as present to
+      every by-name call while a HANDLE held it, passed or not
+      (=issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md=,
+      closed by that change).  An open becomes a shared open at its first
+      delete disposition (=Request::ShareOpen=), and the daemon answers a
+      by-name request naming a shared open with a disposition set, or a name
+      inside one, =STATUS_DELETE_PENDING= (=DELETE_PENDING_ERRNO=), as NTFS
+      does; a process that exits holding such a HANDLE completes the delete.
+      See =Local-Sandboxing-on-Windows.md= § 5.8 "A delete pending reads as
+      one by name".
     - [x] New probe binary =crates/ah-cli/src/bin/cross_proc_dup_probe.rs=:
       Windows-only =[[bin]]= in =crates/ah-cli/Cargo.toml=.  Single binary
       branching on argv (=parent <workspace_relative_path>= / =child

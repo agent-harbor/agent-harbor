@@ -3126,18 +3126,45 @@ pub(super) fn release_shared_via_daemon(
 }
 
 /// A delete disposition was set (`delete`) or cancelled through `handle`
-/// and the file system accepted it: when the handle's open is shared with
-/// other processes, the shared open's delete follows
-/// (`Request::SetSharedDelete`) — a cancel through any handle cancels the
-/// delete for every process, as NTFS keeps one delete state per file.
-pub(super) fn share_delete_disposition(api: &'static str, handle: HANDLE, delete: bool) {
+/// and the file system accepted it — or, with `on_close`, the delete-on-close
+/// state (`FILE_DISPOSITION_FLAG_ON_CLOSE`). The daemon keeps the delete of
+/// every open whose delete disposition is set (`agentharborfs-daemon`
+/// `shared_opens`):
+///
+/// * an open shared with other processes follows it
+///   (`Request::SetSharedDelete`) — a cancel through any handle cancels the
+///   delete for every process, as NTFS keeps one delete state per file;
+/// * an open this process alone holds becomes a shared open held by this
+///   process at its first delete disposition (`Request::ShareOpen`): until
+///   its last handle is closed the object is delete-pending, and NTFS fails
+///   every open of it — `GetFileAttributesW`, `NtQueryAttributesFile`, an
+///   open, a create or a rename onto its name — with
+///   `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED`), in this process and
+///   every other
+///   (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+///   Those calls are answered by the daemon, so it must know before any of
+///   them is made. The last close then ends this process's hold, and the
+///   daemon completes the delete (`complete_last_close`) — also when this
+///   process exits holding the handle, as the kernel then closes it. A
+///   delete-on-close open (`FILE_FLAG_DELETE_ON_CLOSE`) is not shared: NTFS
+///   makes it delete-pending only at its own last close, when it goes.
+pub(super) fn share_delete_disposition(
+    api: &'static str,
+    handle: HANDLE,
+    delete: bool,
+    on_close: bool,
+) {
     let Some(entry) = super::handle_map::get().lookup(handle) else {
         return;
     };
     let Some(hold) = entry.share else {
+        if delete && !on_close {
+            share_open_with_delete(api, handle, &entry);
+        }
         return;
     };
-    let outcome = match send_daemon_request(Request::set_shared_delete(hold.share_id, delete)) {
+    let request = Request::set_shared_delete(hold.share_id, delete, on_close);
+    let outcome = match send_daemon_request(request) {
         Some(Ok(Response::SetSharedDelete(_))) => {
             if delete {
                 "SharedOpen[mark-pending]"
@@ -3154,6 +3181,42 @@ pub(super) fn share_delete_disposition(api: &'static str, handle: HANDLE, delete
         outcome,
         Outcome::Ok,
     );
+}
+
+/// Make the open of `handle` (`entry`), which no other process holds, a
+/// shared open this process holds, with its delete disposition set
+/// (`Request::ShareOpen`; `share_delete_disposition`). Its hold is keyed as
+/// a first pass keys it (`super::passed_handles::owner_hold_key`), so a later
+/// pass of one of its handles joins the same open. When the daemon cannot
+/// be reached the delete stays this process's own, completed at its last
+/// close here as before.
+fn share_open_with_delete(
+    api: &'static str,
+    handle: HANDLE,
+    entry: &super::handle_map::HandleEntry,
+) {
+    let kind = match entry.kind {
+        super::handle_map::HandleKind::File => 0u8,
+        super::handle_map::HandleKind::Directory => 1u8,
+        super::handle_map::HandleKind::FindHandle => return,
+    };
+    let path = entry.original_path.to_string_lossy().into_owned();
+    let key = super::passed_handles::owner_hold_key(entry.fd_id);
+    let request = Request::share_open(path.clone().into_bytes(), kind, key, true);
+    let outcome = match send_daemon_request(request) {
+        Some(Ok(Response::ShareOpen(shared))) => {
+            super::handle_map::get().set_share(
+                handle,
+                super::handle_map::SharedHold {
+                    share_id: shared.share_id,
+                    key,
+                },
+            );
+            "SharedOpen[share-pending]"
+        }
+        _ => "SharedOpen[share-failed]",
+    };
+    log_hook_str(api, Some(&path), None, outcome, Outcome::Ok);
 }
 
 pub(super) fn deferred_unlink_via_daemon(

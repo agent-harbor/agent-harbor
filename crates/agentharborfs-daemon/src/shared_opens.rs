@@ -33,6 +33,25 @@
 //! daemon sees the process exit). When the last hold ends and the delete is
 //! still pending, the delete is completed — once, here, whichever process
 //! closed last.
+//!
+//! # A delete pending reads as one by name
+//!
+//! Until its last handle is closed, an object whose delete disposition is
+//! set stays in its directory — listed, and taking its name — but no
+//! process can open it: NTFS fails every open of a delete-pending file or
+//! directory with `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED` from
+//! Win32), `GetFileAttributesW` and `NtQueryAttributesFile` among them
+//! (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+//! The overlay's view of the session knows nothing of a delete the shim
+//! holds, so every open whose delete disposition is set is a shared open
+//! from that moment ([`SharedOpens::open`], `Request::ShareOpen`), even
+//! one no other process holds, and the daemon answers a request naming it
+//! as NTFS would ([`SharedOpens::delete_pending_at`]) — for the process that
+//! set it and every other alike. A cancel ends that; a delete-on-close open
+//! (`FILE_FLAG_DELETE_ON_CLOSE`) does not start it: NTFS marks such an
+//! object delete-pending only when the open that asked for it is cleaned
+//! up — its last handle closed — and that is when a shared open's delete
+//! completes ([`SharedOpen::disposition`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -55,6 +74,15 @@ pub struct SharedOpen {
     pub kind: u8,
     /// Whether the object is to be deleted when its last handle closes.
     pub delete_pending: bool,
+    /// Whether that delete is a delete disposition set through one of its
+    /// handles (not only a delete-on-close open's): the object then reads
+    /// as delete-pending by name until its last handle is closed (module
+    /// docs, "A delete pending reads as one by name").
+    pub disposition: bool,
+    /// The view of the session the open belongs to (the branch of the
+    /// process that made it shared), so a name is delete-pending only for
+    /// the processes that see that object; `0` when unknown.
+    pub scope: u64,
     /// Every process that may still hold one of its handles.
     pub holds: BTreeSet<Hold>,
     /// The process that first passed one of its handles on: it was
@@ -142,12 +170,16 @@ impl SharedOpens {
                     path,
                     kind,
                     delete_pending: false,
+                    disposition: false,
+                    scope: 0,
                     holds: BTreeSet::new(),
                     origin_pid: from.pid,
                 },
             );
             self.add_hold(id, from);
-            self.set_delete(id, delete_pending);
+            // A first pass reports a delete-on-close open's delete: a
+            // disposition made the open shared when it was set (`open`).
+            self.set_delete(id, delete_pending, true);
             id
         };
         let completed = match self.by_hold.get(&to).copied() {
@@ -156,6 +188,79 @@ impl SharedOpens {
         };
         self.add_hold(id, to);
         (id, completed)
+    }
+
+    /// Make the open `from` holds alone a shared open — a delete
+    /// disposition was set through it (`delete`) — with the path and kind it
+    /// reports, in the view `scope`. Returns its id. A hold `from` already
+    /// has on another open names a handle closed without its shim telling
+    /// the daemon: that hold ends first, which may complete that open's
+    /// delete.
+    pub fn open(
+        &mut self,
+        from: Hold,
+        path: OsString,
+        kind: u8,
+        scope: u64,
+        delete: bool,
+    ) -> (u64, Option<CompletedDelete>) {
+        let completed = match self.by_hold.get(&from).copied() {
+            Some(previous) => self.release(previous, from, None),
+            None => None,
+        };
+        self.next_id += 1;
+        let id = self.next_id;
+        self.opens.insert(
+            id,
+            SharedOpen {
+                path,
+                kind,
+                delete_pending: false,
+                disposition: false,
+                scope,
+                holds: BTreeSet::new(),
+                origin_pid: from.pid,
+            },
+        );
+        self.add_hold(id, from);
+        self.set_delete(id, delete, false);
+        (id, completed)
+    }
+
+    /// Set the view `scope` of the open `id` (see [`SharedOpen::scope`]),
+    /// unless it has one.
+    pub fn set_scope(&mut self, id: u64, scope: u64) {
+        if let Some(open) = self.opens.get_mut(&id) {
+            if open.scope == 0 {
+                open.scope = scope;
+            }
+        }
+    }
+
+    /// Whether `path` names, in the view `scope`, an object a shared open
+    /// holds with a delete disposition set, or a name inside such a
+    /// directory: NTFS fails every open of either with
+    /// `STATUS_DELETE_PENDING` until the object's last handle is closed
+    /// (module docs). Paths are compared as Windows compares names —
+    /// without regard to case or to the separator spelled — and an open
+    /// whose view is unknown matches every view.
+    pub fn delete_pending_at(&self, path: &std::ffi::OsStr, scope: u64) -> bool {
+        if self.pending == 0 {
+            return false;
+        }
+        let key = name_key(path);
+        self.opens.values().any(|open| {
+            if !(open.delete_pending
+                && open.disposition
+                && !open.holds.is_empty()
+                && (open.scope == 0 || scope == 0 || open.scope == scope))
+            {
+                return false;
+            }
+            let pending = name_key(&open.path);
+            key == pending
+                || key.strip_prefix(pending.as_str()).is_some_and(|rest| rest.starts_with('\\'))
+        })
     }
 
     fn add_hold(&mut self, id: u64, hold: Hold) {
@@ -170,14 +275,21 @@ impl SharedOpens {
         self.by_hold.insert(hold, id);
     }
 
-    /// Set or cancel the open's delete (a disposition set through any of
-    /// its handles, in any process). Returns whether the open is shared.
-    pub fn set_delete(&mut self, id: u64, delete: bool) -> bool {
+    /// Set or cancel the open's delete through any of its handles, in any
+    /// process: a delete disposition, or — `on_close` — a delete-on-close
+    /// state (a delete-on-close open passed on,
+    /// `FILE_DISPOSITION_FLAG_ON_CLOSE`), which does not make the object
+    /// read as delete-pending by name ([`SharedOpen::disposition`]). A
+    /// cancel cancels both. Returns whether the open is shared.
+    pub fn set_delete(&mut self, id: u64, delete: bool, on_close: bool) -> bool {
         let Some(open) = self.opens.get_mut(&id) else {
             return false;
         };
         let counted = open.delete_pending && !open.holds.is_empty();
         open.delete_pending = delete;
+        if !on_close || !delete {
+            open.disposition = delete;
+        }
         let counts = open.delete_pending && !open.holds.is_empty();
         match (counted, counts) {
             (false, true) => self.count_pending(1),
@@ -262,6 +374,17 @@ impl SharedOpens {
         self.pending -= n;
         PENDING_SHARED_DELETES.fetch_sub(n, Ordering::AcqRel);
     }
+}
+
+/// `path` as Windows compares a name: case-insensitive, either separator,
+/// without a `\\?\` or `\??\` prefix or a trailing separator.
+fn name_key(path: &std::ffi::OsStr) -> String {
+    let path = path.to_string_lossy().replace('/', "\\");
+    let path = path
+        .strip_prefix(r"\\?\")
+        .or_else(|| path.strip_prefix(r"\??\"))
+        .unwrap_or(&path);
+    path.trim_end_matches('\\').to_lowercase()
 }
 
 /// The processes that hold shared opens, watched so a holder that ends
@@ -370,7 +493,7 @@ mod tests {
         let mut shared = SharedOpens::new();
         let (id, _) = shared.pass(0, OWNER, "C:\\ws\\c.txt".into(), 0, true, CHILD);
         // The child cancels, then closes; the owner closes last.
-        assert!(shared.set_delete(id, false));
+        assert!(shared.set_delete(id, false, false));
         assert_eq!(shared.release(id, CHILD, None), None);
         assert_eq!(shared.release(id, OWNER, None), None);
         assert!(shared.get(id).is_none(), "nothing holds it any more");
@@ -381,7 +504,7 @@ mod tests {
         let mut shared = SharedOpens::new();
         let (id, _) = shared.pass(0, OWNER, "C:\\ws\\d.txt".into(), 0, false, CHILD);
         assert!(shared.pending_holder_pids().is_empty());
-        assert!(shared.set_delete(id, true));
+        assert!(shared.set_delete(id, true, false));
         assert_eq!(shared.release(id, OWNER, None), None);
         assert!(shared.release(id, CHILD, None).is_some());
     }
@@ -458,9 +581,9 @@ mod tests {
         let (id, _) = shared.pass(0, OWNER, "C:\\ws\\h.txt".into(), 0, true, CHILD);
         assert_eq!(shared.pending, 1);
         assert!(any_pending_shared_delete());
-        shared.set_delete(id, false);
+        shared.set_delete(id, false, false);
         assert_eq!(shared.pending, 0);
-        shared.set_delete(id, true);
+        shared.set_delete(id, true, false);
         assert_eq!(shared.pending, 1);
         shared.release_process(10);
         shared.release_process(20);
@@ -468,10 +591,87 @@ mod tests {
     }
 
     #[test]
+    fn a_disposition_reads_as_delete_pending_by_name_until_the_last_hold() {
+        let mut shared = SharedOpens::new();
+        let (id, none) = shared.open(OWNER, r"C:\ws\Dir".into(), 1, 7, true);
+        assert_eq!(none, None);
+        let pending = |shared: &SharedOpens, path: &str, scope: u64| {
+            shared.delete_pending_at(std::ffi::OsStr::new(path), scope)
+        };
+        // The name itself, however it is spelled, and every name inside it.
+        for path in [
+            r"C:\ws\Dir",
+            r"c:\WS\dir",
+            "C:/ws/dir/",
+            r"\\?\C:\ws\dir",
+            r"C:\ws\dir\x.txt",
+            r"C:\ws\dir\sub\y",
+        ] {
+            assert!(pending(&shared, path, 7), "{path}");
+        }
+        // Not a sibling that shares its prefix, a parent, or another view.
+        for (path, scope) in [
+            (r"C:\ws\dir2", 7),
+            (r"C:\ws\dir.txt", 7),
+            (r"C:\ws", 7),
+            (r"C:\ws\dir", 8),
+        ] {
+            assert!(!pending(&shared, path, scope), "{path} in {scope}");
+        }
+        // A view that is not known matches.
+        assert!(pending(&shared, r"C:\ws\dir", 0));
+        // A cancel ends it; a disposition set again restores it.
+        assert!(shared.set_delete(id, false, false));
+        assert!(!pending(&shared, r"C:\ws\dir", 7));
+        assert!(shared.set_delete(id, true, false));
+        assert!(pending(&shared, r"C:\ws\dir", 7));
+        // The last close completes the delete; the name is free again.
+        let done = shared.release(id, OWNER, None).expect("completed");
+        assert_eq!((done.kind, done.pid), (1, OWNER.pid));
+        assert!(!pending(&shared, r"C:\ws\dir", 7));
+    }
+
+    #[test]
+    fn a_delete_on_close_does_not_read_as_delete_pending_by_name() {
+        let mut shared = SharedOpens::new();
+        // A delete-on-close open passed on: its delete completes at the last
+        // close, but NTFS marks it pending only then.
+        let (id, _) = shared.pass(0, OWNER, r"C:\ws\doc.txt".into(), 0, true, CHILD);
+        assert!(!shared.delete_pending_at(std::ffi::OsStr::new(r"C:\ws\doc.txt"), 0));
+        // FILE_DISPOSITION_FLAG_ON_CLOSE through a handle does not either.
+        assert!(shared.set_delete(id, true, true));
+        assert!(!shared.delete_pending_at(std::ffi::OsStr::new(r"C:\ws\doc.txt"), 0));
+        // A delete disposition through any handle does.
+        assert!(shared.set_delete(id, true, false));
+        assert!(shared.delete_pending_at(std::ffi::OsStr::new(r"C:\ws\doc.txt"), 0));
+        assert_eq!(shared.release(id, OWNER, None), None);
+        assert!(shared.release(id, CHILD, None).is_some());
+    }
+
+    #[test]
+    fn an_open_made_shared_alone_joins_its_passes() {
+        let mut shared = SharedOpens::new();
+        let (id, _) = shared.open(OWNER, r"C:\ws\a.txt".into(), 0, 3, true);
+        assert_eq!(shared.pending_holder_pids(), BTreeSet::from([OWNER.pid]));
+        // A pass of one of its handles names the open it is.
+        let (again, _) = shared.pass(id, OWNER, "ignored".into(), 0, false, CHILD);
+        assert_eq!(again, id);
+        assert_eq!(shared.release(id, OWNER, None), None);
+        assert!(shared.delete_pending_at(std::ffi::OsStr::new(r"C:\ws\a.txt"), 3));
+        assert!(shared.release(id, CHILD, None).is_some());
+        // A hold the process already had on another open names a closed
+        // handle: that open's delete completes first.
+        let (first, _) = shared.open(OWNER, r"C:\ws\b.txt".into(), 0, 3, true);
+        let (second, done) = shared.open(OWNER, r"C:\ws\c.txt".into(), 0, 3, true);
+        assert_ne!(first, second);
+        assert_eq!(done.map(|d| d.path), Some(OsString::from(r"C:\ws\b.txt")));
+    }
+
+    #[test]
     fn an_unknown_open_is_neither_released_nor_set() {
         let mut shared = SharedOpens::new();
         assert_eq!(shared.release(7, OWNER, None), None);
-        assert!(!shared.set_delete(7, true));
+        assert!(!shared.set_delete(7, true, false));
         // A pass naming an open the daemon no longer has starts a new one.
         let (id, _) = shared.pass(7, OWNER, "C:\\ws\\i.txt".into(), 0, true, CHILD);
         assert!(shared.get(id).is_some());

@@ -341,6 +341,37 @@ fn fs_error_to_errno(e: &agentharborfs_core::error::FsError) -> u32 {
     }
 }
 
+/// The names a request opens on the host — the requests a program makes by
+/// name, each of which NTFS refuses with `STATUS_DELETE_PENDING` when the
+/// object it names, or a directory on its way, has a delete pending
+/// (`AgentHarborFsDaemon::delete_pending_reply`; measured on the host,
+/// `drive_alias_probe delete-pending`): an open (`CreateFileW`,
+/// `NtCreateFile`, `NtOpenFile`, `SetFileAttributesW`), an attribute query
+/// (`GetFileAttributes{,Ex}W`, `NtQuery{,Full}AttributesFile`), a create
+/// (`CreateDirectoryW`), a removal (`DeleteFileW`, `RemoveDirectoryW`), a
+/// rename from or onto the name (`MoveFileExW`, and `FileRenameInformation`
+/// through the very handle that holds the delete, which NTFS refuses too), a
+/// hard link from or onto it, and a listing of the directory opened by name
+/// (`FindFirstFileW`). Not a listing restarted through a handle
+/// (`DirOpenRequest::through_handle`), `Request::Remove` — the last close of
+/// an open completing its own delete — or `Request::RmdirCheck`, which a
+/// disposition set through a handle asks.
+#[cfg(windows)]
+fn names_a_request_opens(request: &Request) -> Vec<&[u8]> {
+    match request {
+        Request::FdOpen((_, r)) => vec![&r.path],
+        Request::Lstat((_, r)) => vec![&r.path],
+        Request::Stat((_, r)) => vec![&r.path],
+        Request::Mkdir((_, r)) => vec![&r.path],
+        Request::Unlink((_, r)) => vec![&r.path],
+        Request::Rmdir((_, r)) => vec![&r.path],
+        Request::Rename((_, r)) => vec![&r.old_path, &r.new_path],
+        Request::Link((_, r)) => vec![&r.old_path, &r.new_path],
+        Request::DirOpen((_, r)) if !r.through_handle => vec![&r.path],
+        _ => Vec::new(),
+    }
+}
+
 /// The wire errno of `e`, the error of a request that names `path`.
 ///
 /// On Windows a path that names nothing is answered as the host answers it
@@ -1313,12 +1344,87 @@ impl AgentHarborFsDaemon {
                 key: target_handle,
             },
         );
+        let scope = self.view_of(source_pid);
+        self.shared_opens.set_scope(id, scope);
         self.share_holders.watch(source_pid);
         self.share_holders.watch(target_pid);
         if let Some(done) = ended {
             self.complete_shared_delete(&done);
         }
         id
+    }
+
+    /// Process `pid` set a delete disposition through a HANDLE of its open
+    /// of `path`, which no other process holds (`Request::ShareOpen`): the
+    /// open becomes a shared open `pid` holds as `hold`, so the object reads
+    /// as delete-pending by name to every process until its last HANDLE is
+    /// closed (`crate::shared_opens`, "A delete pending reads as one by
+    /// name"), and its delete completes at the last close — or when `pid`
+    /// exits holding it. Returns the open's id.
+    #[cfg(windows)]
+    pub fn share_open(
+        &mut self,
+        pid: u32,
+        path: std::ffi::OsString,
+        kind: u8,
+        hold: u64,
+        delete: bool,
+    ) -> u64 {
+        use crate::shared_opens::Hold;
+        let scope = self.view_of(pid);
+        let (id, ended) =
+            self.shared_opens.open(Hold { pid, key: hold }, path, kind, scope, delete);
+        self.share_holders.watch(pid);
+        if let Some(done) = ended {
+            self.complete_shared_delete(&done);
+        }
+        id
+    }
+
+    /// The view of the session process `pid` sees — its branch — as a
+    /// shared open's scope (`crate::shared_opens::SharedOpen::scope`); `0`
+    /// for a process that is not registered.
+    #[cfg(windows)]
+    fn view_of(&self, pid: u32) -> u64 {
+        match self.registered_pid(pid) {
+            Some(registered) => self.core.lock().unwrap().branch_for_pid(&registered).0,
+            None => 0,
+        }
+    }
+
+    /// The reply NTFS gives `request` from process `pid` when it names an
+    /// object with a delete pending — `STATUS_DELETE_PENDING`, sent as
+    /// [`agentharborfs_proto::DELETE_PENDING_ERRNO`] — or `None` when it
+    /// names none (`crate::shared_opens`, "A delete pending reads as one by
+    /// name"). Asked before every request is served, at the cost of one
+    /// atomic load while no delete is pending.
+    ///
+    /// Only the requests a program makes **by name** are refused —
+    /// [`names_a_request_opens`] — as each opens the object, or a directory
+    /// on its way, on the host. The object's own entry in its directory's
+    /// listing stays: NTFS lists a delete-pending name until its last handle
+    /// is closed.
+    #[cfg(windows)]
+    pub fn delete_pending_reply(&self, pid: u32, request: &Request) -> Option<Response> {
+        if !crate::shared_opens::any_pending_shared_delete() {
+            return None;
+        }
+        let names = names_a_request_opens(request);
+        if names.is_empty() {
+            return None;
+        }
+        let scope = self.view_of(pid);
+        let pending = names.into_iter().find(|name| {
+            let name = std::ffi::OsString::from(String::from_utf8_lossy(name).into_owned());
+            self.shared_opens.delete_pending_at(&name, scope)
+        })?;
+        Some(Response::error(
+            format!(
+                "{}: a delete is pending on the object",
+                String::from_utf8_lossy(pending)
+            ),
+            Some(agentharborfs_proto::DELETE_PENDING_ERRNO),
+        ))
     }
 
     /// Process `pid` closed its last HANDLE of the shared open `share_id`,
@@ -1356,10 +1462,12 @@ impl AgentHarborFsDaemon {
     }
 
     /// Set or cancel the delete of the shared open `share_id`
-    /// (`Request::SetSharedDelete`). Returns whether the open is shared.
+    /// (`Request::SetSharedDelete`): a delete disposition, or with
+    /// `on_close` a delete-on-close state, which does not make the object
+    /// read as delete-pending by name. Returns whether the open is shared.
     #[cfg(windows)]
-    pub fn set_shared_delete(&mut self, share_id: u64, delete: bool) -> bool {
-        self.shared_opens.set_delete(share_id, delete)
+    pub fn set_shared_delete(&mut self, share_id: u64, delete: bool, on_close: bool) -> bool {
+        self.shared_opens.set_delete(share_id, delete, on_close)
     }
 
     /// The shared open `share_id`, if it is still shared (tests and
@@ -3685,6 +3793,19 @@ pub fn handle_client_connection_with_options(
                 use std::panic::{AssertUnwindSafe, catch_unwind};
                 let dispatch_panic = catch_unwind(AssertUnwindSafe(|| {
                     'dispatch: {
+                        // A request naming an object with a delete pending
+                        // is answered as NTFS answers it, before anything
+                        // looks the name up in the session
+                        // (`AgentHarborFsDaemon::delete_pending_reply`).
+                        #[cfg(windows)]
+                        if crate::shared_opens::any_pending_shared_delete() {
+                            let reply =
+                                daemon.lock().unwrap().delete_pending_reply(client_pid, &request);
+                            if let Some(response) = reply {
+                                send_response(&mut stream, &response);
+                                break 'dispatch;
+                            }
+                        }
                         match request {
                             Request::SnapshotExport((_, export_req)) => {
                                 let snapshot_id =
@@ -5322,10 +5443,11 @@ pub fn handle_client_connection_with_options(
                             Request::SetSharedDelete((_version, set_req)) => {
                                 #[cfg(windows)]
                                 {
-                                    let known = daemon
-                                        .lock()
-                                        .unwrap()
-                                        .set_shared_delete(set_req.share_id, set_req.delete);
+                                    let known = daemon.lock().unwrap().set_shared_delete(
+                                        set_req.share_id,
+                                        set_req.delete,
+                                        set_req.on_close,
+                                    );
                                     send_response(&mut stream, &Response::set_shared_delete(known));
                                 }
                                 #[cfg(not(windows))]
@@ -5333,6 +5455,37 @@ pub fn handle_client_connection_with_options(
                                     let _ = set_req;
                                     let response = Response::error(
                                         "SetSharedDelete is only supported on Windows".to_string(),
+                                        Some(posix_errno::EOPNOTSUPP),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
+                            }
+                            Request::ShareOpen((_version, share_req)) => {
+                                #[cfg(windows)]
+                                {
+                                    // The holding process, as the kernel
+                                    // attests it: a hold is only ever ended
+                                    // by its own process.
+                                    let pid = match stream.client_process_id() {
+                                        Ok(p) => p,
+                                        Err(_) => client_pid,
+                                    };
+                                    let path =
+                                        String::from_utf8_lossy(&share_req.path).into_owned();
+                                    let share_id = daemon.lock().unwrap().share_open(
+                                        pid,
+                                        std::ffi::OsString::from(path),
+                                        share_req.kind,
+                                        share_req.hold,
+                                        share_req.delete,
+                                    );
+                                    send_response(&mut stream, &Response::share_open(share_id));
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = share_req;
+                                    let response = Response::error(
+                                        "ShareOpen is only supported on Windows".to_string(),
                                         Some(posix_errno::EOPNOTSUPP),
                                     );
                                     send_response(&mut stream, &response);
@@ -7017,10 +7170,10 @@ mod path_not_found_tests {
         OutsideWorkspacePolicy, OverlayConfig, PathPolicyConfig,
     };
     use agentharborfs_core::error::{FORWARDING_UNAVAILABLE_ERRNO, FsError};
-    use agentharborfs_proto::PATH_NOT_FOUND_ERRNO;
+    use agentharborfs_proto::{DELETE_PENDING_ERRNO, PATH_NOT_FOUND_ERRNO};
 
-    /// The refined code is its own: no `FsError` travels on it, and it is
-    /// not the forwarding decline.
+    /// The refined codes are their own: no `FsError` travels on either, and
+    /// neither is the forwarding decline or the other.
     #[test]
     fn path_not_found_errno_is_unique() {
         let all = [
@@ -7048,8 +7201,11 @@ mod path_not_found_tests {
             FsError::Io(std::io::Error::other("x")),
         ];
         assert_ne!(PATH_NOT_FOUND_ERRNO, FORWARDING_UNAVAILABLE_ERRNO);
+        assert_ne!(DELETE_PENDING_ERRNO, FORWARDING_UNAVAILABLE_ERRNO);
+        assert_ne!(DELETE_PENDING_ERRNO, PATH_NOT_FOUND_ERRNO);
         for e in &all {
             assert_ne!(fs_error_to_errno(e), PATH_NOT_FOUND_ERRNO, "{e:?}");
+            assert_ne!(fs_error_to_errno(e), DELETE_PENDING_ERRNO, "{e:?}");
         }
     }
 

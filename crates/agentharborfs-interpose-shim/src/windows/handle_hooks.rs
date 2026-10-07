@@ -368,6 +368,7 @@ stackable_hooks::hook! {
                         "SetFileInformationByHandle",
                         hFile,
                         delete,
+                        false,
                     );
                 }
                 ok

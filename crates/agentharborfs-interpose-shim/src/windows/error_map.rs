@@ -19,7 +19,7 @@
 //! callers receive `ERROR_GEN_FAILURE` and `STATUS_INTERNAL_ERROR`
 //! respectively.
 
-use agentharborfs_proto::PATH_NOT_FOUND_ERRNO;
+use agentharborfs_proto::{DELETE_PENDING_ERRNO, PATH_NOT_FOUND_ERRNO};
 
 /// Win32 `ERROR_GEN_FAILURE` — used by the shim when the daemon is unreachable
 /// or returns a non-decodable error. Per `AgentHarborFS.md`:127-134 and
@@ -70,6 +70,10 @@ pub fn posix_errno_to_win32(errno: u32) -> u32 {
         // ERROR_PATH_NOT_FOUND, as the host reports it
         // (`agentharborfs_proto::PATH_NOT_FOUND_ERRNO`).
         PATH_NOT_FOUND_ERRNO => 3,
+        // The object has a delete pending: STATUS_DELETE_PENDING, which
+        // Win32 reports as ERROR_ACCESS_DENIED
+        // (`agentharborfs_proto::DELETE_PENDING_ERRNO`).
+        DELETE_PENDING_ERRNO => 5,
         5 => 1117,  // EIO -> ERROR_IO_DEVICE (see the note below on 1359)
         9 => 6,     // EBADF -> ERROR_INVALID_HANDLE
         13 => 5,    // EACCES -> ERROR_ACCESS_DENIED
@@ -136,6 +140,9 @@ pub const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
 #[allow(dead_code)]
 pub const STATUS_SHARING_VIOLATION: i32 = 0xC000_0043_u32 as i32;
+/// An open of a file or directory with a delete pending
+/// (<https://learn.microsoft.com/openspecs/windows_protocols/ms-erref/596a1078-e883-4972-9bbc-49e60bebca55>).
+pub const STATUS_DELETE_PENDING: i32 = 0xC000_0056_u32 as i32;
 #[allow(dead_code)]
 pub const STATUS_DISK_FULL: i32 = 0xC000_007F_u32 as i32;
 #[allow(dead_code)]
@@ -185,6 +192,7 @@ pub fn posix_errno_to_ntstatus(errno: u32) -> i32 {
         2 => STATUS_OBJECT_NAME_NOT_FOUND,
         // See the Win32 twin above.
         PATH_NOT_FOUND_ERRNO => STATUS_OBJECT_PATH_NOT_FOUND,
+        DELETE_PENDING_ERRNO => STATUS_DELETE_PENDING,
         5 => STATUS_INTERNAL_ERROR,
         9 => STATUS_INVALID_HANDLE,
         13 => STATUS_ACCESS_DENIED,
@@ -335,6 +343,12 @@ mod tests {
                 label: "PATH_NOT_FOUND_ERRNO (a missing directory on the way)",
                 win32: 3,
                 ntstatus: STATUS_OBJECT_PATH_NOT_FOUND,
+            },
+            Case {
+                errno: DELETE_PENDING_ERRNO,
+                label: "DELETE_PENDING_ERRNO (an object with a delete pending)",
+                win32: 5,
+                ntstatus: STATUS_DELETE_PENDING,
             },
             Case {
                 errno: 5,

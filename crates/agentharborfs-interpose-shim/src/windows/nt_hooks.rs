@@ -1980,6 +1980,7 @@ stackable_hooks::hook! {
                         "NtSetInformationFile",
                         FileHandle,
                         delete,
+                        on_close,
                     );
                 }
                 status
@@ -2896,7 +2897,9 @@ unsafe fn restart_daemon_dir_stream(old_fd_id: u64, workspace_path: &str) -> Res
     // because the daemon will reap it on connection close anyway.
     let _ = send_daemon_request(Request::dir_close(old_fd_id));
 
-    let request = Request::dir_open(workspace_path.to_string());
+    // Through the handle the caller holds: a directory with a delete
+    // pending still lists through it (`Request::dir_reopen`).
+    let request = Request::dir_reopen(workspace_path.to_string());
     match send_daemon_request(request) {
         Some(Ok(Response::DirOpen(resp))) => Ok(resp.handle),
         Some(Ok(ref resp @ Response::Error(_))) => Err(daemon_error_to_ntstatus(resp)),

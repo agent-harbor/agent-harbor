@@ -124,7 +124,8 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         | Request::LinkDelete((version, _))
         | Request::RmdirCheck((version, _))
         | Request::ReleaseSharedOpen((version, _))
-        | Request::SetSharedDelete((version, _)) => {
+        | Request::SetSharedDelete((version, _))
+        | Request::ShareOpen((version, _)) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -260,6 +261,7 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::RmdirCheck(_)
         | Response::ReleaseSharedOpen(_)
         | Response::SetSharedDelete(_)
+        | Response::ShareOpen(_)
         | Response::Error(_) => Ok(()),
     }
 }

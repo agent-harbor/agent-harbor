@@ -84,6 +84,29 @@ pub const FORWARDING_UNAVAILABLE_ERRNO: u32 = 66;
 /// uniqueness.
 pub const PATH_NOT_FOUND_ERRNO: u32 = 0x0001_0002;
 
+/// Wire errno for a path that names an object with a delete pending — a
+/// file or directory whose delete disposition is set, held open until its
+/// last handle is closed: Windows fails every open of it, a query of its
+/// attributes and every name operation that would open it with
+/// `STATUS_DELETE_PENDING`, which Win32 reports as `ERROR_ACCESS_DENIED`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>;
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "A delete pending").
+///
+/// POSIX has no such state — an unlinked file loses its name at once — so
+/// the Windows interpose daemon sends this when a request names an object
+/// a shared open holds with a delete disposition set, and the Windows shim
+/// reports `STATUS_DELETE_PENDING` from the NT API and
+/// `ERROR_ACCESS_DENIED` from Win32, as the host does.
+///
+/// ## Why this value
+///
+/// As [`PATH_NOT_FOUND_ERRNO`]: a refined `EACCES` (13) with bit 16 set,
+/// outside every platform's errno range, so it collides with no errno the
+/// daemon sends for anything else (`agentharborfs-daemon`'s
+/// `path_not_found_errno_is_unique` pins it). Only the Windows daemon
+/// emits it.
+pub const DELETE_PENDING_ERRNO: u32 = 0x0001_000D;
+
 // Re-export key types
 pub use messages::{
     BackstoreStatus,

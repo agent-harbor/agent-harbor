@@ -290,6 +290,17 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     SetSharedDelete((Vec<u8>, SetSharedDeleteRequest)),
+    /// A delete disposition was set through a handle of a workspace open no
+    /// other process shares yet: the open becomes a shared open the calling
+    /// process holds alone, so the daemon knows of its delete. Until its
+    /// last handle is closed the object reads as delete-pending by name, to
+    /// every process (`Local-Sandboxing-on-Windows.md` § 5.8 "A delete
+    /// pending"), as NTFS fails every open of it with
+    /// `STATUS_DELETE_PENDING`.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    ShareOpen((Vec<u8>, ShareOpenRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -500,6 +511,8 @@ pub enum Response {
     ReleaseSharedOpen(ReleaseSharedOpenResponse),
     /// Reply to [`Request::SetSharedDelete`].
     SetSharedDelete(SetSharedDeleteResponse),
+    /// Reply to [`Request::ShareOpen`].
+    ShareOpen(ShareOpenResponse),
 }
 
 /// Error response
@@ -1074,6 +1087,11 @@ pub struct SetSharedDeleteRequest {
     pub share_id: u64,
     /// `true` to mark it for deletion, `false` to cancel.
     pub delete: bool,
+    /// The delete is a delete-on-close state
+    /// (`FILE_DISPOSITION_FLAG_ON_CLOSE`), not a delete disposition: it
+    /// does not make the object read as delete-pending by name. Appended at
+    /// the END.
+    pub on_close: bool,
 }
 
 /// [`Response::SetSharedDelete`] payload.
@@ -1081,6 +1099,27 @@ pub struct SetSharedDeleteRequest {
 pub struct SetSharedDeleteResponse {
     /// Whether the daemon knows the open (it is still shared).
     pub known: bool,
+}
+
+/// [`Request::ShareOpen`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ShareOpenRequest {
+    /// The workspace path the open names.
+    pub path: Vec<u8>,
+    /// `0` for a file, `1` for a directory.
+    pub kind: u8,
+    /// The key the calling process names its hold by
+    /// ([`PassedHandleShare::source_hold`] when it passes a handle on).
+    pub hold: u64,
+    /// Whether a delete disposition is set (it is, when the shim asks).
+    pub delete: bool,
+}
+
+/// [`Response::ShareOpen`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ShareOpenResponse {
+    /// The shared open's id ([`PassedHandleShare::share_id`]).
+    pub share_id: u64,
 }
 
 /// Windows unknown-HANDLE resolution query payload (M3.10).
@@ -1193,6 +1232,14 @@ pub struct FdDupResponse {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct DirOpenRequest {
     pub path: Vec<u8>,
+    /// The listing restarts through a directory handle the caller already
+    /// holds (`NtQueryDirectoryFile` with `RestartScan`), rather than
+    /// opening the directory by name (`FindFirstFileW`): on Windows a
+    /// delete-pending directory refuses an open by name
+    /// (`STATUS_DELETE_PENDING`) but still lists through a handle opened
+    /// before (`Local-Sandboxing-on-Windows.md` § 5.8 "A delete pending").
+    /// Appended at the END.
+    pub through_handle: bool,
 }
 
 /// DirOpen response payload with directory handle
@@ -2580,6 +2627,19 @@ impl Request {
             b"1".to_vec(),
             DirOpenRequest {
                 path: path.into_bytes(),
+                through_handle: false,
+            },
+        ))
+    }
+
+    /// [`Request::DirOpen`] for a listing restarted through a directory
+    /// handle the caller holds ([`DirOpenRequest::through_handle`]).
+    pub fn dir_reopen(path: String) -> Self {
+        Self::DirOpen((
+            b"1".to_vec(),
+            DirOpenRequest {
+                path: path.into_bytes(),
+                through_handle: true,
             },
         ))
     }
@@ -3219,9 +3279,32 @@ impl Request {
     }
 
     /// [`Request::SetSharedDelete`]: mark the shared open `share_id` for
-    /// deletion, or cancel it.
-    pub fn set_shared_delete(share_id: u64, delete: bool) -> Self {
-        Self::SetSharedDelete((b"1".to_vec(), SetSharedDeleteRequest { share_id, delete }))
+    /// deletion, or cancel it; `on_close` for a delete-on-close state rather
+    /// than a delete disposition.
+    pub fn set_shared_delete(share_id: u64, delete: bool, on_close: bool) -> Self {
+        Self::SetSharedDelete((
+            b"1".to_vec(),
+            SetSharedDeleteRequest {
+                share_id,
+                delete,
+                on_close,
+            },
+        ))
+    }
+
+    /// [`Request::ShareOpen`]: the calling process's open of `path` (a
+    /// `kind` object), which it holds as `hold`, becomes a shared open with
+    /// its delete disposition set (`delete`).
+    pub fn share_open(path: Vec<u8>, kind: u8, hold: u64, delete: bool) -> Self {
+        Self::ShareOpen((
+            b"1".to_vec(),
+            ShareOpenRequest {
+                path,
+                kind,
+                hold,
+                delete,
+            },
+        ))
     }
 
     /// Construct a `ResolveUnknownHandle` request (M3.10).  See the
@@ -3715,6 +3798,11 @@ impl Response {
     /// Reply to [`Request::SetSharedDelete`].
     pub fn set_shared_delete(known: bool) -> Self {
         Self::SetSharedDelete(SetSharedDeleteResponse { known })
+    }
+
+    /// Reply to [`Request::ShareOpen`].
+    pub fn share_open(share_id: u64) -> Self {
+        Self::ShareOpen(ShareOpenResponse { share_id })
     }
 
     /// Bulk-list reply for [`Request::ListCrossProcessHandlesForPid`]

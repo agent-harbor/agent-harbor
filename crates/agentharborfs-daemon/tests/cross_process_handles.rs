@@ -337,12 +337,12 @@ fn test_a_shared_delete_cancelled_in_the_receiver_deletes_nothing() {
         UNWATCHABLE_CHILD,
         0x44,
     );
-    assert!(d.set_shared_delete(id, false));
+    assert!(d.set_shared_delete(id, false, false));
     assert!(!d.release_shared_open(UNWATCHABLE_CHILD, id, 0x44, None));
     assert!(!d.release_shared_open(UNWATCHABLE_OWNER, id, 9 | (1 << 62), None));
     assert!(exists(&d, "/kept", UNWATCHABLE_OWNER));
     assert!(d.shared_open(id).is_none());
-    assert!(!d.set_shared_delete(id, true), "no longer shared");
+    assert!(!d.set_shared_delete(id, true, false), "no longer shared");
 }
 
 /// A delete set through the receiver's HANDLE after the pass completes at
@@ -370,7 +370,7 @@ fn test_a_shared_delete_set_after_the_pass_completes_at_the_owners_close() {
         0x4c,
     );
     assert_eq!(again, id);
-    assert!(d.set_shared_delete(id, true));
+    assert!(d.set_shared_delete(id, true, false));
     assert!(!d.release_shared_open(UNWATCHABLE_CHILD, id, 0x48, None));
     assert!(!d.release_shared_open(grandchild, id, 0x4c, None));
     assert!(d.release_shared_open(UNWATCHABLE_OWNER, id, owner, None));
@@ -443,4 +443,168 @@ fn test_an_unwatched_holder_ends_its_holds_when_its_connection_drops() {
     d.unregister_connection(UNWATCHABLE_CHILD);
     assert!(d.shared_open(id).is_none());
     assert!(!exists(&d, "/dropped", UNWATCHABLE_OWNER));
+}
+
+// ─── A delete pending reads as one by name ────────────────────────────────
+//
+// `Local-Sandboxing-on-Windows.md` § 5.8 "A delete pending": on NTFS an
+// object whose delete disposition is set stays in its directory until its
+// last handle is closed, and every open of it by name — and of a name inside
+// it — fails `STATUS_DELETE_PENDING`, in the process that set it and every
+// other (`issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`).
+
+use agentharborfs_proto::messages::{Request, Response};
+
+/// The daemon's reply to `request` from `pid` when a delete is pending on
+/// what it names: `Some(errno)`.
+fn refused(d: &AgentHarborFsDaemon, pid: u32, request: &Request) -> Option<u32> {
+    d.delete_pending_reply(pid, request).map(|response| match response {
+        Response::Error(e) => e.code.expect("an errno"),
+        other => panic!("expected an error, got {other:?}"),
+    })
+}
+
+/// Every request a program makes by name on `path`, and the ones that are
+/// not by name.
+fn by_name(path: &str) -> Vec<Request> {
+    vec![
+        Request::lstat(path.to_string()),
+        Request::stat(path.to_string()),
+        Request::fd_open(path.to_string(), 0, 0),
+        Request::mkdir(path.to_string(), 0o755),
+        Request::unlink(path.to_string()),
+        Request::rmdir(path.to_string()),
+        Request::rename(path.to_string(), "/elsewhere".to_string()),
+        Request::rename("/elsewhere".to_string(), path.to_string()),
+        Request::link(path.to_string(), "/elsewhere".to_string()),
+        Request::dir_open(path.to_string()),
+    ]
+}
+
+/// A disposition set through the only handle of an open makes its name, and
+/// every name inside it, delete-pending to every process — the one that set
+/// it and any other — until the last close completes the delete; the
+/// requests a handle makes by its path (a listing restarted through it, the
+/// close's removal, the directory check of a disposition) are not refused.
+#[test]
+fn test_a_disposition_makes_the_name_delete_pending_for_every_process() {
+    use agentharborfs_proto::DELETE_PENDING_ERRNO;
+    let mut d = daemon_with_directory("/pend", UNWATCHABLE_OWNER);
+    d.register_process(UNWATCHABLE_CHILD, UNWATCHABLE_OWNER, 0, 0)
+        .expect("register");
+    let hold = 21 | (1 << 62);
+    for request in by_name("/pend") {
+        assert_eq!(
+            refused(&d, UNWATCHABLE_OWNER, &request),
+            None,
+            "{request:?}"
+        );
+    }
+    let id = d.share_open(UNWATCHABLE_OWNER, "/pend".into(), 1, hold, true);
+    assert_ne!(id, 0);
+    for pid in [UNWATCHABLE_OWNER, UNWATCHABLE_CHILD] {
+        for path in ["/pend", "/PEND", "/pend/x.txt"] {
+            for request in by_name(path) {
+                assert_eq!(
+                    refused(&d, pid, &request),
+                    Some(DELETE_PENDING_ERRNO),
+                    "{pid} {request:?}"
+                );
+            }
+        }
+        for request in [
+            Request::dir_reopen("/pend".to_string()),
+            Request::remove("/pend".to_string()),
+            Request::rmdir_check("/pend".to_string()),
+            Request::lstat("/pending".to_string()),
+            Request::lstat("/".to_string()),
+        ] {
+            assert_eq!(refused(&d, pid, &request), None, "{pid} {request:?}");
+        }
+    }
+    assert!(
+        exists(&d, "/pend", UNWATCHABLE_OWNER),
+        "listed until the last close"
+    );
+    assert!(d.release_shared_open(UNWATCHABLE_OWNER, id, hold, None));
+    assert!(
+        !exists(&d, "/pend", UNWATCHABLE_OWNER),
+        "deleted at the last close"
+    );
+    for request in by_name("/pend") {
+        assert_eq!(
+            refused(&d, UNWATCHABLE_CHILD, &request),
+            None,
+            "{request:?}"
+        );
+    }
+}
+
+/// A cancel makes the name an ordinary one again, and nothing is deleted at
+/// the close; a delete-on-close open passed on is not delete-pending by
+/// name until a disposition is set through it.
+#[test]
+fn test_a_cancelled_or_delete_on_close_open_is_not_delete_pending_by_name() {
+    let mut d = daemon_with_directory("/kept", UNWATCHABLE_OWNER);
+    let hold = 23 | (1 << 62);
+    let id = d.share_open(UNWATCHABLE_OWNER, "/kept".into(), 1, hold, true);
+    assert!(refused(&d, UNWATCHABLE_OWNER, &Request::lstat("/kept".to_string())).is_some());
+    assert!(d.set_shared_delete(id, false, false));
+    assert_eq!(
+        refused(&d, UNWATCHABLE_OWNER, &Request::lstat("/kept".to_string())),
+        None
+    );
+    assert!(!d.release_shared_open(UNWATCHABLE_OWNER, id, hold, None));
+    assert!(exists(&d, "/kept", UNWATCHABLE_OWNER));
+
+    let doc = d.share_passed_handle(
+        UNWATCHABLE_OWNER,
+        share(0, 25 | (1 << 62), true),
+        "/kept".into(),
+        1,
+        UNWATCHABLE_CHILD,
+        0x58,
+    );
+    assert_eq!(
+        refused(&d, UNWATCHABLE_OWNER, &Request::lstat("/kept".to_string())),
+        None
+    );
+    assert!(d.set_shared_delete(doc, true, false));
+    assert!(refused(&d, UNWATCHABLE_OWNER, &Request::lstat("/kept".to_string())).is_some());
+}
+
+/// A process that set a disposition and exits holding the handle — the
+/// kernel closes it, no hook runs — completes the delete, as on the host,
+/// and the name is free again.
+#[test]
+fn test_a_process_that_exits_holding_a_disposition_completes_its_delete() {
+    let mut d = daemon_with_directory("/gone", UNWATCHABLE_OWNER);
+    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+    let mut child = std::process::Command::new(comspec)
+        .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start a holder");
+    let holder = child.id();
+    // It connected to the daemon to set the disposition.
+    d.register_process(holder, UNWATCHABLE_OWNER, 0, 0).expect("register");
+    let id = d.share_open(holder, "/gone".into(), 1, 27 | (1 << 62), true);
+    d.sweep_exited_share_holders();
+    assert!(d.shared_open(id).is_some(), "alive: it still holds it");
+    assert!(refused(&d, UNWATCHABLE_OWNER, &Request::lstat("/gone".to_string())).is_some());
+
+    child.kill().expect("kill the holder");
+    child.wait().expect("wait for the holder");
+    d.sweep_exited_share_holders();
+    assert!(d.shared_open(id).is_none());
+    assert!(
+        !exists(&d, "/gone", UNWATCHABLE_OWNER),
+        "deleted at its exit"
+    );
+    assert_eq!(
+        refused(&d, UNWATCHABLE_OWNER, &Request::lstat("/gone".to_string())),
+        None
+    );
 }

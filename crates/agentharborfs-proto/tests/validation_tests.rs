@@ -485,7 +485,7 @@ fn test_shared_open_requests_and_responses_wire_format() {
         }
         other => panic!("expected ReleaseSharedOpen, got {:?}", other),
     }
-    let set_bytes = Request::set_shared_delete(7, false).as_ssz_bytes();
+    let set_bytes = Request::set_shared_delete(7, false, false).as_ssz_bytes();
     assert_eq!(
         set_bytes[0],
         rmdir_check + 2,
@@ -818,6 +818,59 @@ fn test_fd_open_carries_the_windows_open_on_request() {
                 assert_eq!(r.windows, want);
             }
             other => panic!("expected FdOpen, got {:?}", other),
+        }
+    }
+}
+
+/// Wire-format pins for a delete pending read by name (2026-10-07,
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "A delete pending"): `ShareOpen`
+/// is appended after `SetSharedDelete` in both unions, `SetSharedDelete`
+/// carries whether the delete is a delete-on-close state, and a listing says
+/// whether it is restarted through a handle; each round-trips.
+#[test]
+fn test_delete_pending_requests_and_responses_wire_format() {
+    let set_shared = Request::set_shared_delete(7, true, true).as_ssz_bytes();
+    let share = Request::share_open(b"C:/ws/x.txt".to_vec(), 1, 0x4000_0000_0000_0009, true);
+    let share_bytes = share.as_ssz_bytes();
+    assert_eq!(
+        share_bytes[0],
+        set_shared[0] + 1,
+        "ShareOpen follows SetSharedDelete"
+    );
+    match Request::from_ssz_bytes(&share_bytes).expect("round-trip") {
+        Request::ShareOpen((ver, r)) => {
+            assert_eq!(ver, b"1".to_vec());
+            assert_eq!(r.path, b"C:/ws/x.txt".to_vec());
+            assert_eq!((r.kind, r.hold, r.delete), (1, 0x4000_0000_0000_0009, true));
+        }
+        other => panic!("expected ShareOpen, got {:?}", other),
+    }
+    assert!(agentharborfs_proto::validate_request(&share).is_ok());
+    match Request::from_ssz_bytes(&set_shared).expect("round-trip") {
+        Request::SetSharedDelete((_, r)) => {
+            assert_eq!((r.share_id, r.delete, r.on_close), (7, true, true));
+        }
+        other => panic!("expected SetSharedDelete, got {:?}", other),
+    }
+
+    let set = Response::set_shared_delete(true).as_ssz_bytes();
+    let shared = Response::share_open(0x2d).as_ssz_bytes();
+    assert_eq!(shared[0], set[0] + 1, "ShareOpen follows SetSharedDelete");
+    assert!(matches!(
+        Response::from_ssz_bytes(&shared).expect("round-trip"),
+        Response::ShareOpen(r) if r.share_id == 0x2d
+    ));
+
+    for (request, through_handle) in [
+        (Request::dir_open("C:/ws/d".to_string()), false),
+        (Request::dir_reopen("C:/ws/d".to_string()), true),
+    ] {
+        match Request::from_ssz_bytes(&request.as_ssz_bytes()).expect("round-trip") {
+            Request::DirOpen((_, r)) => {
+                assert_eq!(r.path, b"C:/ws/d".to_vec());
+                assert_eq!(r.through_handle, through_handle);
+            }
+            other => panic!("expected DirOpen, got {:?}", other),
         }
     }
 }
