@@ -103,6 +103,13 @@
 //!   `<dir>`) until an open lands on the freed value and reports what that
 //!   handle names and what a rename or a close through it does; see
 //!   `handoff_move` for the keys.
+//! * `handoff-delete <key> <dir>` — does a delete pending on a handle (a
+//!   delete disposition, or a `FILE_FLAG_DELETE_ON_CLOSE` open) travel with
+//!   the handle into another process — inherited, or duplicated or moved
+//!   with `DuplicateHandle` and `NtDuplicateObject` — so the file or empty
+//!   directory goes when the last handle anywhere closes? See
+//!   `handoff_delete` for the names and keys; the child half is
+//!   `hold-handle <k> <handle|-> <close|exit|cancel>`.
 //! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
 //!   <attributes-hex> <payload>` — replace the existing file `path` with an
 //!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
@@ -3158,6 +3165,304 @@ mod win {
         }
     }
 
+    // ── A delete pending on a passed handle (`handoff-delete`) ───────────
+
+    /// `FILE_FLAG_DELETE_ON_CLOSE` (`fileapi.h`).
+    const FILE_FLAG_DELETE_ON_CLOSE_: u32 = 0x0400_0000;
+
+    /// How `handoff-delete` passes a handle marked for deletion to a child,
+    /// and who closes the last handle.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DeleteHandoff {
+        /// Inherited (opened inheritable); the owner closes its handle, the
+        /// child closes the one it inherited.
+        Inherit,
+        /// Inherited; the owner closes its handle, the child exits without
+        /// closing the one it inherited (the kernel closes it).
+        InheritExit,
+        /// Duplicated into the child (`DuplicateHandle`); the owner closes
+        /// its own handle, then the child closes the duplicate.
+        Dup,
+        /// Moved into the child (`DuplicateHandle(DUPLICATE_CLOSE_SOURCE)`);
+        /// the child closes it.
+        DupMove,
+        /// Moved into the child; the child exits without closing it.
+        DupMoveExit,
+        /// Duplicated with `NtDuplicateObject`; the owner closes its own
+        /// handle, then the child closes the duplicate.
+        NtDup,
+        /// Moved with `NtDuplicateObject(DUPLICATE_CLOSE_SOURCE)`; the child
+        /// closes it.
+        NtMove,
+        /// Duplicated into the child; the child closes the duplicate first
+        /// and the owner's handle is the last.
+        OwnerLast,
+        /// Duplicated into the child; the child cancels the delete
+        /// (`FileDispositionInfo` `DeleteFile = FALSE`) and closes the
+        /// duplicate, then the owner closes its handle: nothing is deleted.
+        Cancel,
+    }
+
+    const DELETE_HANDOFFS: [(&str, DeleteHandoff); 9] = [
+        ("INHERIT", DeleteHandoff::Inherit),
+        ("INHERIT_EXIT", DeleteHandoff::InheritExit),
+        ("DUP", DeleteHandoff::Dup),
+        ("DUP_MOVE", DeleteHandoff::DupMove),
+        ("DUP_MOVE_EXIT", DeleteHandoff::DupMoveExit),
+        ("NT_DUP", DeleteHandoff::NtDup),
+        ("NT_MOVE", DeleteHandoff::NtMove),
+        ("OWNER_LAST", DeleteHandoff::OwnerLast),
+        ("CANCEL", DeleteHandoff::Cancel),
+    ];
+
+    /// The name `handoff-delete` works on for one case: `object` is `F` (a
+    /// file, `hd-f-<mark>-<how>.txt`) or `D` (an empty directory,
+    /// `hd-d-<mark>-<how>`), `mark` `DISP` or `DOC`.
+    fn handoff_delete_name(object: &str, mark: &str, how: &str) -> String {
+        let stem = format!("hd-{object}-{mark}-{how}").to_ascii_lowercase();
+        if object == "F" {
+            format!("{stem}.txt")
+        } else {
+            stem
+        }
+    }
+
+    /// `FileDispositionInfo` with `DeleteFile = delete` on `h`.
+    fn set_delete_disposition(h: HANDLE, delete: bool) -> Result<String, u32> {
+        let flag: u8 = u8::from(delete);
+        // SAFETY: `h` is a handle value; the buffer is one BOOLEAN.
+        bool_result(unsafe {
+            SetFileInformationByHandle(
+                h,
+                FILE_DISPOSITION_INFO_CLASS,
+                (&flag as *const u8).cast(),
+                1,
+            )
+        })
+    }
+
+    /// `handoff-delete <key> <dir>` — does a delete pending on a handle (a
+    /// delete disposition, `<mark>` `DISP`, or a `FILE_FLAG_DELETE_ON_CLOSE`
+    /// open, `DOC`) travel with the handle into another process, so the
+    /// object goes when the last handle anywhere is closed, as on the host
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8)? For each `<object>`
+    /// — `F`, the file `hd-f-<mark>-<how>.txt`, and `D`, the empty directory
+    /// `hd-d-<mark>-<how>`, both in `<dir>` and made by the caller (see
+    /// [`handoff_delete_name`]) — and each [`DELETE_HANDOFFS`] entry `<how>`
+    /// (`CANCEL` for `DISP` only), keyed `<key>_<object>_<mark>_<how>`:
+    ///
+    /// * `_SET` — the disposition (`DISP`) or the delete-on-close open
+    ///   (`DOC`);
+    /// * `_PASS` — the duplication (absent for inheritance);
+    /// * `_HELD` — the name's presence while only the child holds the
+    ///   object (the owner's handle closed or moved; the child suspended),
+    ///   or, for `OWNER_LAST` and `CANCEL`, while only the owner does;
+    /// * `_CHILD` — the child's exit, and `_CHILD_CANCEL` its cancel;
+    /// * `_AFTER` — the name's presence once every handle is closed.
+    ///
+    /// The child half is `hold-handle <k> <handle|-> <close|exit|cancel>`.
+    fn handoff_delete(key: &str, dir: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe.to_string_lossy().into_owned(),
+            Err(e) => {
+                println!("{key}=ERR:{}", e.raw_os_error().unwrap_or(0));
+                return;
+            }
+        };
+        for object in ["F", "D"] {
+            for mark in ["DISP", "DOC"] {
+                for (how, mode) in DELETE_HANDOFFS {
+                    if mark == "DOC" && mode == DeleteHandoff::Cancel {
+                        continue;
+                    }
+                    let k = format!("{key}_{object}_{mark}_{how}");
+                    let path = format!(r"{dir}\{}", handoff_delete_name(object, mark, how));
+                    handoff_delete_case(&exe, &k, &path, mark == "DOC", mode);
+                }
+            }
+        }
+    }
+
+    /// The `DuplicateHandle` / `NtDuplicateObject` call and options a
+    /// duplicating [`DeleteHandoff`] passes its handle with.
+    fn delete_handoff_duplication(mode: DeleteHandoff) -> (MoveWith, u32) {
+        match mode {
+            DeleteHandoff::NtDup => (MoveWith::NtDuplicateObject, 0),
+            DeleteHandoff::NtMove => (MoveWith::NtDuplicateObject, DUPLICATE_CLOSE_SOURCE_),
+            DeleteHandoff::DupMove | DeleteHandoff::DupMoveExit => {
+                (MoveWith::DuplicateHandle, DUPLICATE_CLOSE_SOURCE_)
+            }
+            _ => (MoveWith::DuplicateHandle, 0),
+        }
+    }
+
+    /// One case of [`handoff_delete`].
+    fn handoff_delete_case(exe: &str, k: &str, path: &str, on_close: bool, mode: DeleteHandoff) {
+        let inherit = matches!(mode, DeleteHandoff::Inherit | DeleteHandoff::InheritExit);
+        let attributes = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: i32::from(inherit),
+        };
+        let flags = FILE_FLAG_BACKUP_SEMANTICS_
+            | if on_close {
+                FILE_FLAG_DELETE_ON_CLOSE_
+            } else {
+                0
+            };
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated; `attributes` outlives the call.
+        let h = unsafe {
+            CreateFileWithAttributes(
+                wide.as_ptr(),
+                GENERIC_READ | FILE_READ_ATTRIBUTES_ | DELETE_ACCESS_,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &attributes,
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            println!("{k}_SET=ERR:{}", last_error());
+            return;
+        }
+        if on_close {
+            println!("{k}_SET=OK");
+        } else {
+            print_result(&format!("{k}_SET"), set_delete_disposition(h, true));
+        }
+        let child_mode = match mode {
+            DeleteHandoff::InheritExit | DeleteHandoff::DupMoveExit => "exit",
+            DeleteHandoff::Cancel => "cancel",
+            _ => "close",
+        };
+        // SAFETY: `GetStdHandle` only reads this process's parameters.
+        let (stdout, stderr) = unsafe {
+            (
+                GetStdHandle(STD_OUTPUT_HANDLE_),
+                GetStdHandle(STD_ERROR_HANDLE_),
+            )
+        };
+        let child_key = format!("{k}_CHILD");
+        let mut owner_open = true;
+        let child = if inherit {
+            let args = format!("hold-handle {child_key} {} {child_mode}", h as usize);
+            let child = spawn_probe_child(
+                exe,
+                &args,
+                [std::ptr::null_mut(), stdout, stderr],
+                CREATE_SUSPENDED_,
+            );
+            // The child holds the inherited handle; this one goes.
+            close_all(&[h]);
+            owner_open = false;
+            child
+        } else {
+            let inheritable = SecurityAttributes {
+                length: std::mem::size_of::<SecurityAttributes>() as u32,
+                security_descriptor: std::ptr::null_mut(),
+                inherit_handle: 1,
+            };
+            let (stdin_read, stdin_write) = match anonymous_pipe(&inheritable) {
+                Ok(pipe) => pipe,
+                Err(code) => {
+                    println!("{child_key}=ERR:{code}");
+                    close_all(&[h]);
+                    return;
+                }
+            };
+            // SAFETY: the child must not inherit this process's end.
+            unsafe { SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT_, 0) };
+            let spawned = spawn_probe_child(
+                exe,
+                &format!("hold-handle {child_key} - {child_mode}"),
+                [stdin_read, stdout, stderr],
+                CREATE_SUSPENDED_,
+            );
+            close_all(&[stdin_read]);
+            let child = spawned.map(|(process, thread)| {
+                let (with, options) = delete_handoff_duplication(mode);
+                let mut in_child: HANDLE = std::ptr::null_mut();
+                let passed = duplicate_with(with, h, process, &mut in_child, options);
+                if options & DUPLICATE_CLOSE_SOURCE_ != 0 {
+                    // Closed by the call, "regardless of any error status".
+                    owner_open = false;
+                }
+                print_result(&format!("{k}_PASS"), passed);
+                let line = format!("{}\n", in_child as usize);
+                let mut written = 0u32;
+                // SAFETY: `line` is live for its length.
+                unsafe {
+                    WriteFile(
+                        stdin_write,
+                        line.as_ptr(),
+                        line.len() as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    );
+                }
+                (process, thread)
+            });
+            close_all(&[stdin_write]);
+            if owner_open && !matches!(mode, DeleteHandoff::OwnerLast | DeleteHandoff::Cancel) {
+                close_all(&[h]);
+                owner_open = false;
+            }
+            child
+        };
+        let child = match child {
+            Ok(child) => child,
+            Err(code) => {
+                println!("{child_key}=ERR:{code}");
+                if owner_open {
+                    close_all(&[h]);
+                }
+                return;
+            }
+        };
+        if owner_open {
+            // OWNER_LAST / CANCEL: the child runs and closes its handle
+            // first; the owner's is then the only one.
+            finish_child(&child_key, Ok(child));
+            println!("{k}_HELD={}", presence(path));
+            close_all(&[h]);
+        } else {
+            // The suspended child holds the only handle.
+            println!("{k}_HELD={}", presence(path));
+            finish_child(&child_key, Ok(child));
+        }
+        println!("{k}_AFTER={}", presence(path));
+    }
+
+    /// `hold-handle <k> <handle|-> <close|exit|cancel>` — the child half of
+    /// `handoff-delete`: take the handle whose value is given (or read from
+    /// stdin, `-`) and close it (`close`), leave it to the kernel to close
+    /// when this process exits (`exit`), or cancel its delete disposition
+    /// (`<k>_CANCEL`) and then close it (`cancel`).
+    fn hold_handle(k: &str, value: &str, mode: &str) {
+        let value = if value == "-" {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            line.trim().to_string()
+        } else {
+            value.to_string()
+        };
+        let Ok(raw) = value.parse::<usize>() else {
+            println!("{k}_HANDLE=ERR:87");
+            return;
+        };
+        let h = raw as HANDLE;
+        match mode {
+            "exit" => {}
+            "cancel" => {
+                print_result(&format!("{k}_CANCEL"), set_delete_disposition(h, false));
+                close_all(&[h]);
+            }
+            _ => close_all(&[h]),
+        }
+    }
+
     // ── Opening with a disposition (`replace`, `open`) ──────────────────
 
     const CREATE_NEW: u32 = 1;
@@ -4490,6 +4795,14 @@ mod win {
             }
             "handoff-move" => {
                 handoff_move(&arg(2), &arg(3), &arg(4));
+                std::process::ExitCode::SUCCESS
+            }
+            "handoff-delete" => {
+                handoff_delete(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "hold-handle" => {
+                hold_handle(&arg(2), &arg(3), &arg(4));
                 std::process::ExitCode::SUCCESS
             }
             "handle-identity" => {

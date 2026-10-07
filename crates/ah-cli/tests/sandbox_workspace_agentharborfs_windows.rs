@@ -11144,10 +11144,11 @@ const HANDOFF_MOVE_FILES: [&str; 11] = [
 ///    freed value reports its own identity and final path, and a rename
 ///    through it does what it does on the host — it does not rename the
 ///    workspace file;
-///  * moves a handle marked delete-on-close the same way (`MD`; the move and
-///    the disposition must succeed — where the file is afterwards is not
-///    compared: a delete-on-close set before a handle is passed on is lost,
-///    `issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`);
+///  * moves a handle marked delete-on-close the same way (`MD`): the file is
+///    gone once the child has closed it, as on the host (whether the name
+///    reads as delete-pending while the child holds it, `_HELD`, is not
+///    compared: the session reports a delete-pending object as present,
+///    `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`);
 ///  * moves a handle within the process: the moved handle keeps the owner's
 ///    identity;
 ///  * copies a handle within the process and closes the first handle: the
@@ -11207,13 +11208,15 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
     ]);
     let host_get = |key: &str| host.get(key).map(String::as_str).unwrap_or("<missing>");
     // The results that must match the host's.
-    const AS_ON_THE_HOST: [&str; 9] = [
+    const AS_ON_THE_HOST: [&str; 11] = [
         "MOVE_MV_RENAME",
         "MOVE_MV_AFTER",
         "MOVE_NT_RENAME",
         "MOVE_NT_AFTER",
         "MOVE_MD_SET",
+        "MOVE_MD_AFTER",
         "MOVE_NTMD_SET",
+        "MOVE_NTMD_AFTER",
         "MOVE_RU_RENAME",
         "MOVE_RU_RENAMED",
         "MOVE_RU_ONE",
@@ -11365,6 +11368,223 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
         }
         let mut lines = Vec::new();
         for (key, value) in sandboxed.iter().filter(|(k, _)| k.starts_with("MOVE_")) {
+            lines.push(format!("  {key}={value}"));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// How `drive_alias_probe handoff-delete` passes a handle marked for
+/// deletion to a child (its `DELETE_HANDOFFS`).
+const HANDOFF_DELETE_WAYS: [&str; 9] = [
+    "INHERIT",
+    "INHERIT_EXIT",
+    "DUP",
+    "DUP_MOVE",
+    "DUP_MOVE_EXIT",
+    "NT_DUP",
+    "NT_MOVE",
+    "OWNER_LAST",
+    "CANCEL",
+];
+
+/// Every `(object, mark, way)` case `drive_alias_probe handoff-delete` runs,
+/// with the name it works on in its `<dir>` (its `handoff_delete_name`):
+/// `F` a file, `D` an empty directory; `DISP` a delete disposition, `DOC` a
+/// `FILE_FLAG_DELETE_ON_CLOSE` open (which `CANCEL` does not apply to).
+fn handoff_delete_cases() -> Vec<(String, String, bool)> {
+    let mut cases = Vec::new();
+    for object in ["F", "D"] {
+        for mark in ["DISP", "DOC"] {
+            for way in HANDOFF_DELETE_WAYS {
+                if mark == "DOC" && way == "CANCEL" {
+                    continue;
+                }
+                let stem = format!("hd-{object}-{mark}-{way}").to_ascii_lowercase();
+                let name = if object == "F" {
+                    format!("{stem}.txt")
+                } else {
+                    stem
+                };
+                cases.push((format!("HD_{object}_{mark}_{way}"), name, object == "D"));
+            }
+        }
+    }
+    cases
+}
+
+/// **A delete pending on a workspace handle travels with the handle into
+/// another process, and the object goes when the last handle anywhere is
+/// closed** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8
+/// passed handles).
+///
+/// NTFS keeps a delete per file, not per process: a file or directory marked
+/// for deletion — with a delete disposition
+/// (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info>)
+/// or opened `FILE_FLAG_DELETE_ON_CLOSE`
+/// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew>)
+/// — is deleted when the last handle to it is closed, in whichever process
+/// holds it then. On the interpose transport (§ 5.8 map on) and the WinFsp
+/// transport a sandboxed process (`drive_alias_probe handoff-delete`) marks a
+/// workspace file and an empty workspace directory for deletion both ways and
+/// passes the handle to a child created suspended: inherited (the child
+/// closing it, or exiting without closing it), duplicated with
+/// `DuplicateHandle` and `NtDuplicateObject` (the owner then closing its own
+/// handle), moved with `DUPLICATE_CLOSE_SOURCE` through each (the child
+/// closing it, or exiting), duplicated with the owner's handle closed last,
+/// and duplicated with the delete cancelled in the child
+/// (`DeleteFile = FALSE`). Which names exist while a handle is held and once
+/// every handle is closed, and what every call answered, are compared with a
+/// host run of the probe on identical objects — except a name the host
+/// reports delete-pending while it is held (`ERROR_ACCESS_DENIED`, a
+/// disposition set and not yet complete): the session reports such an object
+/// as present, a separate gap
+/// (`issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`).
+///
+/// Until this test's commit the delete was state of the owner's shim alone:
+/// the receiver adopted the handle with none, so the object survived when
+/// the child held the last handle, a `FILE_FLAG_DELETE_ON_CLOSE` object went
+/// at the owner's close while the child still held it, and a cancel in the
+/// child did not reach the owner, whose close deleted the object — 46
+/// violations on each transport at a755c24c4, 16 of them the delete-pending
+/// reads excluded above
+/// (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last_close() {
+    const TEST: &str = "a_delete_pending_on_a_passed_handle_completes_at_its_last_close";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let cases = handoff_delete_cases();
+    let seed = |dir: &std::path::Path| {
+        for (_, name, is_dir) in &cases {
+            if *is_dir {
+                std::fs::create_dir(dir.join(name)).expect("seed directory");
+            } else {
+                std::fs::write(dir.join(name), name.as_bytes()).expect("seed file");
+            }
+        }
+    };
+    // The host's answers, on identical objects.
+    let host_dir = fresh_git_workspace();
+    seed(host_dir.path());
+    let host = host_probe_report(&[
+        "handoff-delete".as_ref(),
+        "HD".as_ref(),
+        host_dir.path().as_os_str(),
+    ]);
+    let host_get = |key: &str| host.get(key).map(String::as_str).unwrap_or("<missing>");
+    // Every result the probe reports for a case.
+    const RESULTS: [&str; 6] = ["SET", "PASS", "CHILD", "CHILD_CANCEL", "HELD", "AFTER"];
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    let mut lines = vec![format!("[host] {}", host_dir.path().display())];
+    for (case, _, _) in &cases {
+        for result in RESULTS {
+            let key = format!("{case}_{result}");
+            if host.contains_key(&key) {
+                lines.push(format!("  {key}={}", host_get(&key)));
+            }
+        }
+        // The host run itself must have done what the case says, or the
+        // comparison proves nothing.
+        if !host_get(&format!("{case}_AFTER")).contains(":ERR:2") && !case.ends_with("_CANCEL") {
+            violations.push(format!(
+                "(host) {case}_AFTER={}: the host did not delete it",
+                host_get(&format!("{case}_AFTER"))
+            ));
+        }
+    }
+    contexts.push(lines.join("\n"));
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        seed(workspace.path());
+        let script = format!(
+            "P={probe}; \"$P\" handoff-delete HD {dir}; echo HANDOFF_DELETE_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            dir = bash_single_quote(&workspace.path().to_string_lossy()),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args([
+            "sandbox",
+            "--fs-snapshots",
+            provider,
+            "--",
+            &bash,
+            "-c",
+            &script,
+        ])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        let get = |key: &str| sandboxed.get(key).map(String::as_str).unwrap_or("<missing>");
+        if !output.stdout.contains("HANDOFF_DELETE_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        for (case, _, _) in &cases {
+            for result in RESULTS {
+                let key = format!("{case}_{result}");
+                let want = host_get(&key);
+                // A delete-pending object reads as present in the session
+                // (see the doc comment); not what this test is about.
+                if result == "HELD" && want.ends_with(":ERR:5") {
+                    continue;
+                }
+                if get(&key) != want {
+                    violations.push(format!(
+                        "({label}) {key}={}: the host says {want}",
+                        get(&key)
+                    ));
+                }
+            }
+        }
+        // Nothing the session did reached the host workspace.
+        for (_, name, _) in &cases {
+            if !workspace.path().join(name).exists() {
+                violations.push(format!(
+                    "({label}) {name} is gone from the host workspace: the session's delete leaked"
+                ));
+            }
+        }
+        let mut lines = Vec::new();
+        for (key, value) in sandboxed.iter().filter(|(k, _)| k.starts_with("HD_")) {
             lines.push(format!("  {key}={value}"));
         }
         contexts.push(format!(
