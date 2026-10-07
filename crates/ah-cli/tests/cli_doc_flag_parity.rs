@@ -122,6 +122,25 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah executor show",
         argv: &["executor", "show"],
     },
+    // Agentic-UX M6's push side of the notification channel. These three were
+    // documented in NO file under `specs/CLI/` at all until `specs/CLI/server.md`
+    // gained a block for them beside `ah agent command fork` — the command
+    // existed, shipped, and was named by `issue.confirmed`'s `follow_up`, and
+    // the only CLI reference was the clap help text. A command this guard
+    // cannot see is a command whose docs can rot silently, which is how that
+    // gap arose, so all three verbs are listed rather than just the group.
+    DocumentedCommand {
+        heading: "ah agent issue confirmed",
+        argv: &["agent", "issue", "confirmed"],
+    },
+    DocumentedCommand {
+        heading: "ah agent issue withdrawn",
+        argv: &["agent", "issue", "withdrawn"],
+    },
+    DocumentedCommand {
+        heading: "ah agent issue show",
+        argv: &["agent", "issue", "show"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

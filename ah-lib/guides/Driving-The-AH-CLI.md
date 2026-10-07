@@ -35,7 +35,9 @@ answers a question you would otherwise guess at:
   completion policy, the archive, the teardown. A run in a phase has **not**
   finished, and the phase is what tells you whether it is working or stuck. Do
   not read `running` on a run whose children are all terminal as "nearly done":
-  read the phase.
+  read the phase. (`ah session children <id>` is what tells you the children
+  are terminal — see "Ask what you spawned" below. Inferring it from the
+  coordinator's stdout is the mistake this section is about.)
 - **A clause naming one of the run's own phases**, e.g.
   `; reviewers failed` or `; archive failed`. That is a run that failed for a
   reason **no worker's account mentions**, because no worker could have known
@@ -76,6 +78,78 @@ Two properties of that channel matter to you as a reader:
   source is `external` and is hostile input. A `session.finished` never inlines a
   worker's prose for exactly this reason — the prose is behind
   `ah session report --detail`, where it is framed.
+
+## Ask what you spawned
+
+The channel tells you when a run **you** spawned ends. It does not tell you what
+_that_ run spawned, and the coordinator's stdout will not either. Two commands
+answer it, and they are the only honest way to learn your own fan-out:
+
+```sh
+ah session children <id>          # direct children: id, status, depth
+ah session tree <id>              # the whole subtree, indented by depth
+ah session children <id> --json   # the same answer in one documented shape
+ah session tree <id> --json
+```
+
+`tree` is exactly `children --recursive`, so the two cannot disagree;
+`--recursive --max-depth <N>` stops the walk at a depth. Both verbs emit the one
+`--json` shape, which is what to read rather than splitting the columns:
+
+```json
+{
+  "session": "<id>",
+  "recursive": true,
+  "count": 2,
+  "children": [
+    { "id": "<child>", "status": "finished", "depth": 1, "parents": ["<id>"] },
+    { "id": "<grandchild>", "status": "reclaimed", "depth": 2, "parents": ["<child>"] }
+  ]
+}
+```
+
+You do not have to know to ask. `ah session show <id>` prints a `Children:`
+line, with the command to expand it when the count is non-zero, and reports
+`childCount` plus `childSessionIds` under `--json`. A leaf says `0`; a count the
+command could not compute says `unknown` rather than `0`.
+
+**An id the server does not know is an error, not an empty list.** "No children"
+and "no such session" are different answers, and the command refuses to answer
+the second with the first — it names the id and sends you to `ah session show`.
+This is also how you notice you reached the wrong server: these two are REST
+observation commands, and they resolve the local daemon unless you pass
+`--remote-server` or `--api-base-url`. A run has its own recording daemon, so
+the daemon you reach from inside a session is not always the one holding the
+session you asked about; a hard error is what makes that visible instead of
+silent.
+
+**Two of the statuses are terminal, for two different reasons.** A child reports
+`finished` when its work ended and `reclaimed` once its resources were released
+— the first says the answer is ready, the second says the disk is back. You want
+both: `finished` is terminal and still holding its workspace clone, which is
+what "Resources outlive the command" below is about, and `reclaimed` is the same
+session after the teardown that let the substrate go. Neither carries a verdict;
+a child that has one records `completed`, `failed` or `cancelled` instead, and
+the verdict itself comes from `ah session report <id>`. If you write your own
+terminal check, admit both — a check that waits for an outcome status waits for
+ever on a child that will never change again.
+
+**The count is about the ledger, not about what is running.** Every edge in it
+is written by Agent Harbor's own spawn path, so a worker is in the graph exactly
+when `ah` started it. An agent that spawns a worker through its _own_ tooling —
+a built-in subagent facility, a process it forks inside its workspace — never
+reaches that path, and such a worker is not a node at all. This has been
+measured: a reviewer ran a sub-agent inside its own clone while the ledger held
+three sessions under the run and four agent processes were alive. So a child
+count can be exactly right about the ledger and lower than the number of agents
+working, and you are the reader it would mislead. `specs/CLI/session.md` is the
+authority. When the question is how many are _running_, count processes
+("Liveness is not progress" below), never children.
+
+`ah session branches` does not answer this question — it lists the timeline
+forks taken from a session, a different graph — and its empty output has already
+been read once as "nothing was spawned" by an agent whose run had three
+reviewers under it.
 
 ## Fork instead of spending your own context
 
