@@ -379,6 +379,10 @@ Signing rules:
   (`--no-escape`); dynamic mode is rejected.
 - `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
   `local-sandbox` and rejected (`422`) when set for it.
+- `startingPoint` (optional) — start the job's workspace from an existing
+  [starting point](../Session-Starting-Points.md) instead of an empty directory.
+  See [Starting a job from a starting point](#starting-a-job-from-a-starting-point).
+  Mutually exclusive with `workingDirectory` (`422 invalid-sandbox-option`).
 
 Idempotency and duplicates — the two retry-safety mechanisms a stateless
 provider needs:
@@ -393,6 +397,66 @@ The response is returned once the job reached `running`, `exited` or `failed`
 (the launch waits for the substrate spawn, not for the process to finish). A
 substrate spawn failure is reported as a `201` job in state `failed` with
 `error` set — the ledger entry exists and must be observable — not as a 5xx.
+
+### Starting a job from a starting point
+
+**Status: specified, not implemented** (Sovereign-CI-Fleet AH5).
+
+A launch may name a starting point. The job's workspace is then a **writable
+branch** of that starting point's snapshot, created for the job and dropped with
+it. That is the same branch-per-session rule `ah task --from-snapshot` follows
+([Session Starting Points § CLI Flags](../Session-Starting-Points.md#cli-flags)),
+applied to a job. The job never writes to the starting point itself, so R2
+(no reuse across jobs) and the no-residue invariant still hold: everything a job
+writes is discarded with its branch.
+
+```json
+"startingPoint": { "snapshotId": "snap-abc123" }
+```
+
+or, resolved by the server at launch:
+
+```json
+"startingPoint": {
+  "repo": "https://github.com/org/repo",
+  "ref": "refs/heads/main",
+  "kind": "clean-build",
+  "maxAgeSeconds": 604800
+}
+```
+
+- `snapshotId` — an existing starting point, exactly as `--from-snapshot`.
+- `repo` + `ref` + `kind` (`clean-build` | `clean-clone`) — the newest
+  starting point of that kind for `ref` that this server holds for the
+  execution environment the job runs in. Freshness is the server's
+  [Tracked Branch Maintenance](../Session-Starting-Points.md#tracked-branch-maintenance)
+  loop's job: a caller that wants `ref` kept warm configures it as a tracked
+  ref. A launch never builds a starting point inline. It either finds one or
+  fails, so launch latency stays bounded.
+- `maxAgeSeconds` (optional) — reject a resolved starting point older than this.
+- **No starting point** (unknown `snapshotId`, no match, or older than
+  `maxAgeSeconds`) → `422 starting-point-unavailable` with the resolved key in
+  the error detail. The server never silently falls back to an empty workspace,
+  because a caller that asked for a warm start must be able to tell when it got
+  a cold one. A caller that tolerates a cold start retries without the field.
+- **Substrates.** `local-sandbox` needs a snapshot provider that can branch
+  (AgentHarborFS, ZFS, Btrfs; [FS Snapshots Overview](../FS-Snapshots/FS-Snapshots-Overview.md)).
+  On a host without one, the field is rejected with `422 invalid-sandbox-option`
+  and the capability manifest does not advertise it. `vm` and `cloud-vm` map it
+  onto [Image-Backed Starting Point Layers](../Session-Starting-Points.md#image-backed-starting-point-layers).
+- **Capability manifest:** `startingPoints: { supported: bool, kinds: [...] }`.
+- **The job record** echoes the resolved `startingPoint` as
+  `{ "snapshotId", "repo", "ref", "kind", "sourceCommit", "createdAt" }`, so a
+  caller can see which state its job started from.
+- **Cleanup.** The per-job branch is an owned resource of the job (R1, R5). It
+  is created after the ledger entry and removed by destroy, the TTL sweeper and
+  the startup reconcile, exactly like the empty per-job directory today. Starting
+  points themselves are managed by the
+  [cache-management](../Session-Starting-Points.md) rules: a starting point
+  that a live job's branch descends from is in use and never evicted.
+
+What a starting point should _contain_ for a given kind of job is decided by the
+caller (the starting point's project and its `build-command`), not by this API.
 
 ### Get
 
@@ -465,16 +529,17 @@ Problem+JSON ([API.md § API Conventions](API.md#api-conventions)) with a stable
 machine-readable `code` extension member. `type` is
 `https://docs.agent-harbor.com/errors/sandbox-jobs/<code>`.
 
-| status | `code`                   | when                                                                            |
-| ------ | ------------------------ | ------------------------------------------------------------------------------- |
-| 400    | `invalid-request`        | malformed body, empty `command`, bad `name`/label syntax, malformed token       |
-| 403    | `forbidden`              | caller's roles do not permit launch/destroy                                     |
-| 404    | `not-found`              | unknown job (incl. other tenants' jobs, expired tombstones), foreign token      |
-| 409    | `name-conflict`          | `name` in use by a live job; body carries `existingJobId`                       |
-| 422    | `invalid-sandbox-option` | `ttlSeconds` > max, dynamic mode requested, `image`/`flavor` on local-sandbox   |
-| 501    | `substrate-unavailable`  | the requested substrate has no backend on this server (`vm`/`cloud-vm` pre-AH1) |
-| 503    | `admission-shed`         | control plane saturated; retry later (same gate as session launches)            |
-| 503    | `capacity-exhausted`     | `maxConcurrentJobs` reached for the substrate; retry later                      |
+| status | `code`                       | when                                                                                         |
+| ------ | ---------------------------- | -------------------------------------------------------------------------------------------- |
+| 400    | `invalid-request`            | malformed body, empty `command`, bad `name`/label syntax, malformed token                    |
+| 403    | `forbidden`                  | caller's roles do not permit launch/destroy                                                  |
+| 404    | `not-found`                  | unknown job (incl. other tenants' jobs, expired tombstones), foreign token                   |
+| 409    | `name-conflict`              | `name` in use by a live job; body carries `existingJobId`                                    |
+| 422    | `invalid-sandbox-option`     | `ttlSeconds` > max, dynamic mode requested, `image`/`flavor` on local-sandbox                |
+| 422    | `starting-point-unavailable` | `startingPoint` names no starting point this server holds, or one older than `maxAgeSeconds` |
+| 501    | `substrate-unavailable`      | the requested substrate has no backend on this server (`vm`/`cloud-vm` pre-AH1)              |
+| 503    | `admission-shed`             | control plane saturated; retry later (same gate as session launches)                         |
+| 503    | `capacity-exhausted`         | `maxConcurrentJobs` reached for the substrate; retry later                                   |
 
 A `501 substrate-unavailable` is returned **before** any ledger entry is
 written: nothing was recorded, nothing can leak.
@@ -523,14 +588,15 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 
 ## Implementation status
 
-| part                                                         | status                                              |
-| ------------------------------------------------------------ | --------------------------------------------------- |
-| endpoints, ledger, TTL sweeper, idempotency, name conflict   | AH2 — implemented                                   |
-| `local-sandbox` substrate (Linux)                            | AH2 — implemented                                   |
-| `local-sandbox` substrate (macOS, Windows)                   | launcher runs; not yet gated                        |
-| signed capability manifest + labels                          | AH2 — implemented                                   |
-| `ah agent sandbox --via-daemon/--detach`                     | AH2 — implemented                                   |
-| `vm` substrate                                               | AH1 — returns `501` until then                      |
-| `cloud-vm` substrate, cloud reconcile source, cost reconcile | AH1 + AH6 — `501` until then                        |
-| ledger in the daemon DB + `ah gc` integration                | AH6 (v1 ledger: JSON files in the daemon state dir) |
-| RESUME branch of R4                                          | not planned for v1                                  |
+| part                                                           | status                                              |
+| -------------------------------------------------------------- | --------------------------------------------------- |
+| endpoints, ledger, TTL sweeper, idempotency, name conflict     | AH2 — implemented                                   |
+| `local-sandbox` substrate (Linux)                              | AH2 — implemented                                   |
+| `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                        |
+| signed capability manifest + labels                            | AH2 — implemented                                   |
+| `ah agent sandbox --via-daemon/--detach`                       | AH2 — implemented                                   |
+| `vm` substrate                                                 | AH1 — returns `501` until then                      |
+| `cloud-vm` substrate, cloud reconcile source, cost reconcile   | AH1 + AH6 — `501` until then                        |
+| ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir) |
+| RESUME branch of R4                                            | not planned for v1                                  |
+| `startingPoint` on launch (per-job branch of a starting point) | specified, not implemented (AH5)                    |
