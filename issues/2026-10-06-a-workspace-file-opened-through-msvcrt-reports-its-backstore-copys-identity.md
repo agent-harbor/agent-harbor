@@ -77,6 +77,43 @@ Only msvcrt.dll's `_open` / `_wopen` are hooked (`attach_msvcrt_hooks`); the
 UCRT's open and msvcrt's other opens (`_wsopen_s`) reach `CreateFileW` and its
 hook, which records the identity.
 
+## Confirmed on 63da55eba, every CRT open entry (2026-10-07)
+
+`drive_alias_probe crt` (the in-tree probe of
+`e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host`; msvcrt.dll
+a static import, so loaded before the shim initializes) opens a workspace's
+`one.txt`, directory `sub`, a name under a missing directory and new files
+through msvcrt.dll's and the UCRT's `_open`, `_wopen`, `_sopen`, `_wsopen`,
+`_sopen_s`, `_wsopen_s`, `fopen` and `_wfopen`, and compares each answer with
+the host's from an identical directory. On `agents` at 63da55eba, interpose
+(map on) and WinFsp alike, 32 violations per transport:
+
+| Open                                                                      | Host                                    | Sandbox                                      |
+| ------------------------------------------------------------------------- | --------------------------------------- | -------------------------------------------- |
+| msvcrt `_open` / `_wopen` of `one.txt`: handle identity                   | `8e1fb368:6000000002b98ea8` (host file) | `8e1fb368:6000000002b98eae` (backstore copy) |
+| msvcrt `_open` / `_wopen`, `_O_CREAT` on `one.txt`: last error            | 183                                     | 0                                            |
+| msvcrt `_open` / `_wopen`, `_O_CREAT \| _O_EXCL` on `one.txt`             | `errno=17,doserrno=80,lasterr=80`       | `errno=17,doserrno=0,lasterr=0`              |
+| msvcrt `_open` / `_wopen` of `missing\none.txt`                           | `errno=2,doserrno=3,lasterr=3`          | `errno=65538,doserrno=0,lasterr=0`           |
+| msvcrt `_open` / `_wopen`, new file, `pmode` `_S_IREAD`: attributes after | `0x21`                                  | `0x20`                                       |
+| msvcrt `_open` / `_wopen`, new file, `_O_TEMPORARY`: after the close      | gone (`ERR:2`)                          | `0x20` (kept)                                |
+| msvcrt `_open` / `_wopen`, new file, `_O_SHORT_LIVED`: attributes after   | `0x120`                                 | `0x20`                                       |
+| all 16 entries (both runtimes) of the directory `sub`                     | `errno=13,doserrno=5,lasterr=5`         | `OK`                                         |
+| `CreateFileW` of `sub` without `FILE_FLAG_BACKUP_SEMANTICS`               | `ERR:5`                                 | `OK`                                         |
+| `NtOpenFile(FILE_NON_DIRECTORY_FILE)` of `sub`                            | `ERR:0xc00000ba`                        | `OK`                                         |
+
+Only msvcrt.dll's `_open` / `_wopen` are hooked (`attach_msvcrt_hooks`); their
+route (`crt_fd_open_via_daemon`) sends a plain `Request::fd_open` and records
+neither the reply's identity nor anything the CRT asks of `CreateFileW` — the
+read-only attribute of a `pmode` without `_S_IWRITE`, `_O_TEMPORARY`'s
+delete-on-close (which 63da55eba made the `CreateFile*` / `NtCreateFile`
+paths honour), `_O_SHORT_LIVED`'s `FILE_ATTRIBUTE_TEMPORARY` — and it sets
+`errno` to the daemon's errno, wire-only `PATH_NOT_FOUND_ERRNO` included,
+without `_doserrno` or the last-error value. The other twelve entries reach
+`CreateFileW` and match the host, inheritability (`_O_NOINHERIT`, `N`)
+included, but for the directory row: the `CreateFileW` / `NtCreateFile` hooks
+let a directory be opened by an open that asked for a non-directory, because
+the daemon opens a directory with backup semantics whatever the caller asked.
+
 ## Suggested direction
 
 Call `record_open_reply(handle, resp.reparse_tag, resp.file_index)` in
