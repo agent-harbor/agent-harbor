@@ -1,0 +1,1566 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Agentic Issue Tracking Milestones
+
+# cspell:words beads RunQuota Vivafolio unfiled schemars greppable pickaxe unconfirmable misfiling misfilings kebab nextest unreclaimed prek
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start at M1. Nothing in this campaign is implemented; every milestone's =:status:= is =planned= and every verification entry's =status:= is =pending=, which is what a campaign looks like before anybody has written a line. M1 is the entry point and is not optional groundwork: the format decision is what makes every later claim checkable, and =ah lint= dispatching on =issues/= is a directory predicate over an org parser and a property-drawer reader that already exist, not a second linter. Read =** Known testing limitations= before planning any milestone -- it names the three things this campaign already knows it cannot pin, the prerequisite defect it works around rather than fixes, and the deliverables whose guarantee is held by a prompt rather than by a mechanism. One external dependency is recorded and is deliberately NOT a deliverable here: Turing-DB taking over the in-memory index and Vivafolio becoming the primary human browsing surface are specified outside this repository, in =~/m/dev/vivafolio-specs/= and =~/m/dev/reprobuild-specs/=, documents neither specification nor this campaign read. M9's index is an interim owner by design.
+  :last_updated: 2026-10-07
+  :current_milestone: M1
+  :executive_summary: Builds the agentic issue-tracking surface the two specifications committed at d139002de0 define and nothing implements: issues as org files with a checkable structure, =ah lint= reading =issues/= through the machinery it already has, an =issue.confirmed= bar that is a property read instead of a non-emptiness test, an =[issues]= configuration that points at the issue-tracking repositories so an agent that never runs =ah= can still work out how issues are filed here, =ah agent issue new= with four configuration states and the immediate-filing-then-fork process, a repository policy under which a filing is not complete until it is pushed, a soft fix-now gated by a capacity oracle over held resources and observed token burn, a top-level =ah issue= abstracting files, beads, GitHub and Linear without ever being mandatory, a derived in-memory index in the daemon that buys query speed and nothing else, and a =TodoWrite= interception through the Active Proxy that is four-way, searches before it files, and is biased against filing because over-filing degrades the grep-discoverability the whole file layout exists for. Measured at d139002de0: =ah agent issue= offers =confirmed=, =withdrawn= and =show= and no others; =ah issue= answers "unrecognized subcommand"; =specs/Configuration.md= has no =[issues]= section; =ah lint='s dispatch is three suffix tests in =crates/ah-cli/src/lint.rs=; the confirmation bar is =contents.trim().is_empty()= at =crates/ah-notification-routing/src/agent_session_producers.rs:1227=; and =issues/= holds 52 =.md= files and zero =.org=, with a conversion pass in flight in the working tree while this was written.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the recording of a defect a property of the substrate rather than a habit. An agent that finds something wrong should file it immediately, in a format a program can check, into a repository a rule decided rather than a judgement call, and should then investigate in a fork rather than abandoning the task it was given. A workspace's owner should be able to say once, in configuration, where issues go -- and an agent that never runs =ah= should be able to read that answer. A finding should never be lost to a session that died, a context that filled, or an error path that only exited. And the whole surface should cover most of what the beads CLI offers without adopting the two things Agent Harbor deliberately does differently: closure is deletion, and the work queue is the milestone plan.
+  :related_specs: [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]], [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Active-Proxy.md][Active-Proxy.md]], [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/CLI/snapshot.md][snapshot.md]], [[file:../docs/research/Beads-Issue-Tracker-Comparison.md][Beads-Issue-Tracker-Comparison.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :END:
+
+  Two specifications landed at =d139002de0=:
+  [[file:../specs/Agentic-Issue-Tracking.md][=specs/Agentic-Issue-Tracking.md=]], which
+  is the process and the command surface, and
+  [[file:../ah-lib/specs/Issue-Files.md][=ah-lib/specs/Issue-Files.md=]], which is the
+  artifact. Between them they describe a complete surface, of which three
+  subcommands exist. This campaign builds the rest.
+
+  The specifications' own status tables were measured at =3ebbf93ae8=. Everything
+  this document asserts about the tree was re-measured at =d139002de0=, against
+  =$CARGO_TARGET_DIR/debug/ah= rather than the =ah= on =PATH=, which is a stale
+  system-wide Nix build and answers differently. Where the re-measurement differs
+  from the specifications', it is said so below.
+
+** What is actually there, re-measured at =d139002de0=
+
+  - =ah agent issue --help= lists =confirmed=, =withdrawn=, =show= and =help=.
+    There is no =new=.
+  - =ah issue --help= answers =error: unrecognized subcommand 'issue'= and
+    suggests =system=.
+  - =ah lint --help= reads "Lint AH-specific files (.milestones.org,
+    .status.org, .plan.org)". The dispatch is **three** sites, not one:
+    =is_ah_lint_file= (=crates/ah-cli/src/lint.rs:188=), the warning in
+    =collect_files= (=:199=), and the suffix list in =discover_recursive=
+    (=:377=). The function's own doc comment records that changing one and not
+    the others has already made this linter silently validate nothing once.
+  - The =issue.confirmed= admission bar is =contents.trim().is_empty()=
+    (=crates/ah-notification-routing/src/agent_session_producers.rs:1227=). A
+    file containing the single character =x= is a valid artifact.
+  - =specs/Configuration.md= has no =[issues]= section. Nor does
+    =config_core::schema::SchemaRoot= (=crates/config-core/src/schema.rs:22=).
+  - =issues/= holds 52 =.md= files and zero =.org=, at =HEAD= and in the working
+    tree. =platform/issues/= holds one =.md=.
+  - =crates/ah-semantic-index/src/scanner.rs='s =scan_documents= (=:47=) walks
+    =specs/=, =.ah/memory/= and =extra_paths=. =issues/= is in no index.
+
+** What the re-measurement found that the specifications' tables do not say
+
+  Each of these changed a decision in this campaign, which is why they are here
+  rather than only in a commit message.
+
+  - **=TodoWrite= has a fourth in-tree site, and it is a test fixture that can
+    emit the call.** =specs/Agentic-Issue-Tracking.md= § "Proxy Interception of
+    =TodoWrite=" measures the tool as appearing "only in a tool profile fixture,
+    =crates/llm-api-proxy/src/scenario/tool_profiles.rs:1842=, and in recorder
+    terminal-state tests". It also appears in the mock agent: in Claude's tool
+    set (=tests/tools/mock-agent/src/server.py:639=) and as the scenario mapping
+    =todoWrite -> TodoWrite= (=:687=), mirrored in the proxy's own mapping table
+    at =tool_profiles.rs:2047=. So a scenario can make a **real** =TodoWrite=
+    call deterministically, with no vendor agent involved. That is the only
+    reason M10 has an end-to-end arm rather than plugin-level tests and a
+    promise.
+  - **=CorrectionPlugin= is implemented, not just specified.** The specification
+    says the classifier "is a =CorrectionPlugin= in the sense of § Programmable
+    correction interface". The trait exists, at
+    =crates/ah-active-proxy/src/pipeline.rs:71=, with a plugin test harness at
+    =crates/ah-active-proxy/tests/correction_pipeline.rs=. M10 extends a harness
+    rather than inventing one.
+  - **The sibling configuration precedent is weaker than it looks.**
+    =ah-config-types::milestones::MilestonesConfig= exists and is =deny_unknown_fields=,
+    but it is **not** a field of =SchemaRoot=: it is reached through
+    =crates/ah-cli/src/config.rs:142=. A section that lives only on the CLI's own
+    struct is outside the schema the loader validates against and outside the
+    provenance a layer report reads. M3 says which of the two homes =[issues]=
+    takes, because copying the nearest precedent would take the wrong one.
+  - **=ah-lib/guides/Configuring-Issue-Filing.md= already exists** -- 253 lines,
+    added by the same commit as the specifications. The guide the unconfigured
+    error cites is therefore not a deliverable of this campaign; only the
+    citation resolving is.
+  - **=RunQuota= is not absent from the tree.** The specification says it
+    "appears nowhere in the tree". It appears once, as prose, at
+    =milestones/Active-Proxy-Campaign.plan.org:151=. No **type** by that name
+    exists, so the specification's conclusion -- that the signal must be
+    assembled from what does exist -- stands; the measurement does not.
+  - Two cited line numbers have drifted: =record_branch_workspace= is at
+    =crates/ah-cli/src/rest_branch_cmd.rs:2111=, not =:2122=, and
+    =scan_documents= is at =crates/ah-semantic-index/src/scanner.rs:47=, not
+    =:46=. Every other line number either specification cites verifies at
+    =d139002de0=.
+  - **A conversion of =issues/= from Markdown to org was in flight in the
+    working tree while this campaign was written**, touching issue files and the
+    cross-references to them. The corpus counts above are =HEAD='s. M1's
+    migration deliverable must be re-measured before it is started, not assumed
+    from 52.
+
+** Why the order is the order
+
+  The chain is a dependency chain and each milestone's Goal says where its link
+  is. In summary: the **format** is first because it is what makes every later
+  claim checkable (M1); the **confirmation bar** is second because it must refuse
+  a =filed= record before a command starts producing them in bulk (M2); the
+  **configuration** is third because all four of the filing command's states are
+  configuration states (M3); the **command** is fourth (M4); **push-on-write** is
+  fifth because it decides what the command's success means and because the
+  fork's first instruction is to search a corpus that must therefore be
+  published (M5); the **fork** is sixth because it is what happens after a record
+  exists (M6); **fix-now** is seventh because it is the only step that spends a
+  whole session (M7); the **top-level command** is eighth because it is the
+  in-session command with the session-shaped parts removed (M8); the **index** is
+  ninth because an index built before its query surface has no consumer to fix
+  its shape (M9); and **=TodoWrite= interception** is last because its =defect=
+  verdict ends in M4's command and its mandatory search runs M8's (M10).
+
+** What is held by a mechanism and what is held by a prompt
+
+  Stated here once, plainly, and repeated in the milestone that owns each.
+  Agent Harbor relies to some extent on prompt adherence by agents, which is
+  reasonably good; not everything can be enforced, and the split is recorded so
+  that a reader can tell which guarantees are mechanical and so that a future
+  change moving an item from the second list to the first is recognizable as a
+  change.
+
+  Held by a mechanism:
+
+  - Issue-file conformance, and the refusal of a =filed= artifact (M1, M2).
+  - Configuration resolution: an unconfigured workspace gets an error from the
+    command, not a note in a prompt (M3, M4).
+  - The push either lands or is rejected. That is git (M5).
+  - Filesystem isolation of a fork in a CoW branch, because it is a different
+    tree (M6).
+  - The fork budget, =MAX_FORKS_PER_LAUNCH= (=crates/ah-cli/src/session_fork.rs:148=),
+    and the fix-now depth bound (M6, M7).
+  - The =TodoWrite= plugin's opt-in, Active Proxy's provider-original
+    immutability, and no authority expansion (M10).
+
+  Held by a prompt:
+
+  - Filing immediately on discovery rather than at the end of the session (M4).
+  - Pushing immediately rather than batching, and re-reading before re-claiming
+    after a push rejection (M5).
+  - The fork following the filing process and notifying the parent at the end
+    (M6).
+  - The no-disruption discipline in a shared workspace. Nothing prevents a
+    session with write access to the tree from checking out another commit (M6).
+  - Searching before filing, grounding the expectation in a specification, and
+    every other judgement the guide owns (M6, M10).
+
+** Known testing limitations
+
+  Surfaced by designing the verification entries against
+  [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  and by re-measuring the tree, and recorded here from the start rather than
+  discovered during implementation. This section is expected to grow: the
+  campaign it is modelled on produced roughly twenty properties that were
+  correct, documented, and pinned by no test, and every one of them was found by
+  mutating a **production call site** rather than a helper. Add here anything
+  this campaign measures and cannot fix.
+
+  - *=ah lint= cannot validate an issue file until M1's dispatch lands, so M1's
+    own claims are unverifiable through the command until the middle of M1.*
+    Measured: =is_ah_lint_file= (=crates/ah-cli/src/lint.rs:188=) requires the
+    name to contain =.status.=, =.milestones.= or =.plan.=, and =collect_files=
+    (=:199=) prints "is not a .milestones.org / .plan.org / .status.org file"
+    for everything else. A converted corpus therefore has no mechanical
+    conformance statement at all until the predicate changes. The consequence
+    for sequencing inside M1: the rule-module entries can be written first and
+    the boundary entry (=crates/ah-cli/tests/issue_lint.rs=) cannot, and a
+    conversion that lands before the dispatch is unchecked work. Do not report
+    the corpus as conformant on a visual read.
+  - *The proxy-interception path depends on a tool this project does not own.*
+    =TodoWrite= is an upstream vendor's tool: its name, its argument shape and
+    its continued existence are decisions made outside this repository, and
+    nothing in this tree can pin them. Every in-tree definition is a **copy** of
+    that contract -- the proxy's tool profile and mapping
+    (=crates/llm-api-proxy/src/scenario/tool_profiles.rs:1842=, =:2047=), the
+    recorder's terminal-state strings (=crates/ah-recorder/src/terminal_state.rs=),
+    and the mock agent's Claude tool set and scenario mapping
+    (=tests/tools/mock-agent/src/server.py:639=, =:687=). So M10's end-to-end arm
+    asserts the **interception**, not the tool: an upstream rename turns the
+    plugin into a permanent no-op with every cell still green, and nothing
+    automatic notices. The fixture is the only place that would. The equivalent
+    tools on other agents are not covered at all -- the mock agent's per-agent
+    sets for =gemini=, =opencode=, =qwen=, =cursor-cli= and =goose= are empty,
+    each with a =# TODO: Verify= beside it (=server.py:646=--=:650=).
+  - *The index has no persistence, so a daemon restart must not look like data
+    loss.* There is no on-disk form, by design, so there is nothing to assert
+    about durability -- and nothing distinguishes "the daemon has not finished
+    its first scan" from "the corpus is empty" unless the **answer** says which.
+    The data was never at risk: the data is the files. What is at risk is a
+    caller's reading of an empty answer, and only the answer's own shape can
+    guard it. M9's restart entry is a guard on the report, not on the data, and
+    it is the only one available.
+  - *A misspelled =[issues]= section is accepted and ignored, and this campaign
+    works around that rather than fixing it.* Filed as
+    =issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored= (the
+    extension moves with M1's migration): =config_core::schema::SchemaRoot=
+    carries =#[serde(deny_unknown_fields)]= but the generated JSON Schema does
+    not, because the root's first field is =#[serde(flatten)] pub ui:
+    ah_config_types::ui::UiRoot= and =schemars= drops =additionalProperties:
+    false= for a flattened struct. The issue records the section case as the
+    security-relevant direction. The consequence here is specific: =[issue]= for
+    =[issues]=, or =fix_now= for =fix-now=, produces the **unconfigured** state
+    with no diagnostic, and the unconfigured error's remedy is "ask the
+    developer", which is the wrong remedy for a typo. =ah issue config check=
+    (M3) is a workaround, not the fix -- it makes a dropped section visible as an
+    empty resolved set, which an agent must choose to run. The fix belongs to the
+    cited issue.
+  - *=issues.tracker[].dir= cannot move the directory the substrate reads, so
+    M3's key is only half-exercisable.* =ISSUES_DIR= is a constant
+    (=crates/ah-notification-routing/src/agent_session_producers.rs:803=), joined
+    as =workspace.repo_root.join(ISSUES_DIR)= at =:1197= with no configuration
+    consulted. A tracker configured with a different =dir= can be filed into and
+    searched and **cannot be confirmed**. M3 pins that as a documented refusal
+    rather than leaving a reader to discover it; closing it properly means making
+    the constant configuration-aware, which is not in this campaign.
+  - *The capacity oracle's two signals have no fault-injection harness.* M7
+    requires that an unreadable resource ledger or unreadable proxy accounting
+    answers **no**, and the tree has no established way to make either
+    deterministically unreadable in a test. The entries assume one will be built
+    with the oracle; if it is not, the fail-closed direction is the clause most
+    likely to be correct, documented and pinned by nothing -- it is a branch
+    nobody exercises in a healthy run, which is exactly the shape the mutation
+    pass of the previous campaign kept finding.
+  - *M5's push arm needs a real remote and there is no issue-tracker remote
+    fixture.* The repository-policy entries drive a bare repository in a
+    temporary directory, which is real git and not a mock, but it is not a
+    hosted remote: authentication failures, slow pushes and a =latest= branch
+    protected against force-push are not covered. That is a deliberate scope
+    line and not an oversight -- the mechanism under test is the rejection, and
+    git supplies it locally.
+  - *=@spec= is not an attribute the test catalog reads, so no verification
+    entry plans one.* =cargo-test-catalog='s =KNOWN_DIRECTIVES= is
+    =["tag", "owner", "ticket", "timeout"]=
+    (=crates/cargo-test-catalog/src/directives.rs:195=), and an unrecognised
+    directive is **not** stripped: it survives verbatim inside the entry's
+    =details_markdown=. Specifications are therefore named in each milestone's
+    Verification preamble, in prose, and each test carries =@tag= on **its own**
+    doc comment -- a module-level =//! @tag= block reaches no entry.
+  - *Several guarantees in this campaign are held by a prompt and not by a
+    mechanism.* They are enumerated in =** What is held by a mechanism and what
+    is held by a prompt= above. No verification entry below claims to pin one of
+    them, and none should be written to: a test that asserts a prompt contains a
+    sentence pins the sentence, not the behaviour.
+
+* Milestones
+
+** M1: Issues are org files, and =ah lint= reads them
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Goal
+    Make the artifact checkable, because every later milestone writes or reads
+    it: =ah agent issue new= produces one in the =filed= state (M4), the
+    confirmation bar is a read over its drawer (M2), the index keys on its
+    properties (M9), and the =TodoWrite= classifier's =defect= verdict ends in
+    one (M10). A campaign that built the command surface first would be building
+    over a format with no parser, which is the state
+    =Issue-Files.md= § "Why the data-format property is load-bearing" exists to
+    end.
+
+    The lint half is not a second piece of work, and that is the point of the
+    format decision rather than a bonus. Measured at =d139002de0=, =ah lint='s
+    dispatch is three suffix tests in =crates/ah-cli/src/lint.rs= over an org
+    parser (=lint/parser.rs=) and a rule engine (=lint/rules.rs=) that already
+    read property drawers and already enforce a =:status:= vocabulary for
+    milestones. Restricting the dispatch to =issues/= is a **directory**
+    predicate -- not a suffix, because =.org= alone also matches every
+    milestones, plan and status file -- over machinery that exists. Had issues
+    stayed Markdown, closing the beads comparison's strongest missing-command
+    gap would have meant a second parser and a second rule engine.
+
+*** Deliverables
+    - [ ] =issues/= holds =.org= files conforming to
+      =Issue-Files.md= § "Document Structure": a =#+TITLE:= line, one =* Issue=
+      section with a =:PROPERTIES:= drawer, and the body sections in order.
+      **Re-measure before starting**: a conversion pass was in flight in the
+      working tree when this campaign was written, so the remaining work is not
+      52 files by assumption
+    - [ ] The four required properties, in order and not renamed: =:status:=,
+      =:recorded:=, =:observed_in:=, =:area:=. Additional properties are
+      permitted after them, and the drawer stays extensible
+    - [ ] The =:status:= vocabulary is closed and has no terminal value:
+      =filed=, =open=, =in_progress=. The two live =in-progress= values become
+      =in_progress=; the two live =fixed= values have **no target** and a
+      converter refuses them rather than inventing one
+    - [ ] =ah lint= discovers a bare =.org= under a directory named =issues/=,
+      through all **three** dispatch sites -- =is_ah_lint_file=,
+      =collect_files='s diagnostic, and =discover_recursive= -- because changing
+      one and not the others is how this linter previously validated nothing
+    - [ ] The initial rule set, grouped into =Milestones-Files.md='s four
+      families so a reader who knows one artifact does not learn a second
+      taxonomy: property-syntax validation (drawers, never =#+PROPERTY:=),
+      structure validation, property validation, naming validation
+    - [ ] Posture: **advisory where the corpus already has a backlog, failing
+      where it does not.** The measured backlog is the missing =* Evidence=
+      sections and the copied =(optional)= parentheticals; the rules at zero
+      violations fail, and failing is what keeps them at zero
+    - [ ] =:area:= path existence is opt-in under =--check-paths=, for the
+      reason the sibling spec makes the equivalent check opt-in
+    - [ ] A =.md= under =issues/= is accepted during the migration, checked
+      against the Markdown-era rules, and reported as **deprecated-format**,
+      advisory. Once =issues/= holds no =.md= it is rejected. The switch is a
+      single rule change driven by the state of the directory, not a
+      configuration flag somebody can forget to flip
+    - [ ] =ah agent issue show= takes =--issue= / =--milestone= / =--report= as
+      an =ArgGroup= matching the one =confirmed= declares
+      (=crates/ah-cli/src/agent/issue.rs:153=), non-required, defaulting to
+      =--issue=. The extension can no longer choose the directory, because
+      =.org= would name both an issue and a milestones file. Its refusal message
+      (=:582=) is rewritten: it is the one place a caller learns how a name
+      resolves
+    - [ ] =ah-lib/guides/Recording-Issues.md= carries the **org** template, names
+      the file =issues/YYYY-MM-DD-<slug>.org=, describes four properties rather
+      than four table rows, states the =:status:= vocabulary or defers to the
+      format spec for it, and drops =(optional)= from the =Suggested direction=
+      heading -- which is the source of every copied parenthetical in the corpus.
+      Every judgement rule in it is unchanged, and the archive commands still
+      work because =git log -S= and =git log --diff-filter=D= are
+      extension-agnostic
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/lint.rs= -- =is_ah_lint_file=, =collect_files=,
+      =discover_lintable_files=, =discover_recursive=, =lint_file=. The three
+      dispatch sites are here and nowhere else.
+    - =crates/ah-cli/src/lint/parser.rs= -- =StatusFile::parse=. The org parser
+      and the property-drawer reader an issue file reuses unchanged.
+    - =crates/ah-cli/src/lint/rules.rs= -- =lint=. The milestone rule set, and
+      the model for the issue rule set's four families.
+    - =crates/ah-cli/src/agent/issue.rs= -- =ShowArgs::artifact= (the extension
+      inference being replaced) and the =ArgGroup= on =ConfirmedArgs= (=:153=,
+      the selector shape being copied).
+    - =crates/ah-cli/tests/milestone_lint_exclude_list.rs= and
+      =crates/ah-cli/tests/generated_artifact_conformance.rs= -- the two CLI-level
+      shapes this milestone's boundary entries follow, the second for
+      "the template a generator publishes passes the generator's own gate".
+    - =ah-lib/guides/Recording-Issues.md= -- the template under § "One file per
+      issue", which is the artifact being rewritten.
+
+*** Verification
+    Catalog metadata: =@tag issues= on every entry, with =@tag ah-cli= on the
+    lint and command entries and =@tag unit= on the rule-module entries, each on
+    the cell's **own** doc comment. The specifications these entries would have
+    named -- =ah-lib/specs/Issue-Files.md= and =specs/Agentic-Issue-Tracking.md=
+    -- are named here instead, because =@spec= is not an attribute the catalog
+    reads (see =** Known testing limitations=). Determinism: every entry runs
+    over temporary directories of generated issue files and the real =ah=
+    binary; nothing mocks the parser, the rules, or the filesystem.
+
+    - test_name: test_a_bare_org_under_issues_is_lintable_and_a_milestones_org_is_not
+      description: The dispatch predicate accepts a bare .org under a directory named issues, rejects a bare .org elsewhere, and still routes a .milestones.org found inside issues/ through the milestone rules. Fails if the predicate is widened to the .org suffix, which would push every milestones, plan and status file in the tree through the issue rule set
+      status: pending
+      file: crates/ah-cli/src/lint.rs
+
+    - test_name: test_discovery_and_the_single_file_predicate_agree_about_issues
+      description: discover_recursive collects the same set of issue files the single-file predicate accepts, over a tree containing issues/, milestones/ and a decoy issues/ directory under node_modules. Fails if the two disagree, which is the exact shape that made this linter silently validate nothing when .milestones.org was added to the hook and not to is_ah_lint_file
+      status: pending
+      file: crates/ah-cli/src/lint.rs
+
+    - test_name: test_a_status_token_outside_the_closed_vocabulary_is_refused
+      description: filed, open and in_progress pass, and fixed, closed, invalid, wont_fix and duplicate each fail naming the token read. Fails if the vocabulary is read as a non-empty-string check, which is what the Markdown Status cell effectively was and is why two live files carry a value closure-is-deletion is supposed to make impossible
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_a_qualifier_is_bounded_at_thirty_words_and_cannot_span_a_line
+      description: A 30-word qualifier passes, a 31-word one fails on length, and a value carrying a newline fails as a drawer violation rather than as a length violation. Fails if only the length is checked, since a property drawer is one line per property and a multi-line qualifier is unparseable rather than merely long -- the corpus's 43-word case is both
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_a_suggested_direction_heading_carrying_the_template_parenthetical_is_a_violation
+      description: The heading Suggested direction passes and Suggested direction (optional) fails naming the parenthetical. Fails if the heading is matched by prefix, which would accept the exact defect copied out of the guide's template into 18 of 52 live files
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_recorded_must_parse_as_a_date_and_equal_the_filename_date
+      description: A drawer date differing from the filename's by one day fails as a mismatch, and a non-date value fails as unparseable rather than as a mismatch. Fails if the two copies of the filing date are never compared, which is how two independent copies of one fact drift with nothing noticing
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_observed_in_must_name_the_repository_whose_issues_directory_holds_the_file
+      description: A file under the outer repository's issues/ whose :observed_in: leading token resolves to a nested repository that has its own issues/ fails clause 2, and the same token with no such directory reachable does not. Fails if the rule compares against the repository the linter was invoked in, which passes every one of the 5 measured misfilings and fails every record that legitimately names a repository it is not stored in
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_a_rule_with_a_live_backlog_warns_and_a_rule_at_zero_violations_fails
+      description: The Evidence-section and parenthetical rules report as warnings and the required-property-order, drawer-syntax and date-agreement rules report as errors, with the exit status following the errors only. Fails if every rule is an error, which makes the first run over the converted corpus block every unrelated commit, or if every rule is a warning, which lets the rules currently at zero regress silently
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_a_markdown_issue_is_advisory_while_the_directory_holds_one_and_rejected_once_it_does_not
+      description: With at least one .md under issues/, a conformant Markdown issue is accepted and reported deprecated-format as a warning; with none present, a .md under issues/ is rejected. Fails if the switch is a flag or a per-file marker rather than the state of the directory, which is the dual-read path most likely to outlive its reason
+      status: pending
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_ah_lint_over_the_issues_directory_names_the_file_and_the_clause_it_failed
+      description: The real ah binary linting a directory of deliberately malformed issue files exits non-zero and prints one diagnostic per violated rule, each naming the path and the rule, with a conformant corpus exiting zero. Fails if the rules hold in the rule module and the command reports nothing, which is the dispatch gap this milestone exists to close and is invisible to every rule-module test
+      status: pending
+      file: crates/ah-cli/tests/issue_lint.rs
+
+    - test_name: test_the_recording_issues_template_passes_the_issue_rules_it_is_the_source_of
+      description: The org skeleton published in ah-lib/guides/Recording-Issues.md is extracted from the guide and linted through the real command, and passes. Fails if the guide's template carries a defect the linter rejects, which is exactly how 18 copied parentheticals reached the corpus -- the same shape as plan_skeleton_the_template_publishes_passes_the_gate in crates/ah-cli/tests/generated_artifact_conformance.rs
+      status: pending
+      file: crates/ah-cli/tests/issue_lint.rs
+
+    - test_name: test_the_selector_chooses_the_directory_and_issue_is_the_default
+      description: ah agent issue show resolves a bare name under issues/ with no selector, under milestones/ with --milestone and against a reviewer report with --report, and the three selectors are mutually exclusive. Fails if any directory is still inferred from the extension, which is ambiguous the moment an issue and a milestones file are both .org -- this entry replaces the_extension_chooses_the_directory_the_name_is_resolved_in
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_a_confirmed_issues_follow_up_command_resolves_with_no_selector
+      description: The follow_up string an issue.confirmed event carries is runnable verbatim against an org artifact and prints the finding. Fails if the event's own advertised command stops working at the migration, which turns every standing confirmation into a pointer that resolves to nothing for the one reader that cannot poll
+      status: pending
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+** M2: =issue.confirmed= gets a structural bar, and a =filed= record cannot be confirmed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Goal
+    Raise the admission check from a filesystem property to a property read.
+    It sits **after** M1 because there is nothing structural to read until the
+    drawer is specified and parsed -- which is why the check is
+    =contents.trim().is_empty()= today
+    (=crates/ah-notification-routing/src/agent_session_producers.rs:1227=), and
+    why a file containing the single character =x= is currently a valid
+    artifact. It sits **before** =ah agent issue new= because that command's
+    default output is a =filed= record: if =filed= is still confirmable when a
+    command starts producing them in bulk, the first consequence of the new
+    command is that the channel's bar stops meaning anything.
+
+    The channel's own argument for why the issue arm is stronger than the
+    milestones arm -- "an issue file is a file that exists only because a defect
+    was filed, while an executive summary is a field that is always populated"
+    -- is a claim about the **format**, and until M1 it had nowhere to rest.
+
+*** Deliverables
+    - [ ] Clauses 1--8 of =Issue-Files.md= § "The structural bar" replace the
+      non-emptiness test in =artifact_is_present='s =IssueFile= arm: name,
+      ownership, title, drawer, required properties, status value, date
+      agreement, required sections
+    - [ ] One refusal per clause, each naming the path **and** the clause it
+      failed, in the shape =ConfirmationRefusal= already uses.
+      =ConfirmationRefusal::EmptyArtifact= keeps its present meaning as the
+      degenerate case of clause 3 rather than being deleted
+    - [ ] =ah agent issue confirmed= refuses an artifact whose =:status:= token
+      is =filed=, naming the token it read and the =filed= to =open= transition
+      that would make it confirmable. This is a property read, not prose parsing
+    - [ ] Clause 2 resolves ownership against the **workspace's repository
+      set**, not against the repository the command was invoked in
+    - [ ] A Markdown-era branch for the migration window: the same clauses read
+      off the header table, so an unconverted file stays confirmable instead of
+      becoming 52 silent losses of =issue.confirmed= the moment the bar lands
+    - [ ] =ah agent issue withdrawn= is the same check read backwards: admitted
+      exactly when the substrate can no longer **see** the artifact, because
+      closing an issue is deleting its file -- and not when the artifact is
+      merely malformed
+    - [ ] =specs/Agent-Notification-Channel.md= § "An issue was confirmed" cites
+      =ah-lib/specs/Issue-Files.md= for the two claims it currently rests on a
+      replaceable guide for: that closing an issue is deleting its file, and
+      that a file under =issues/= means a defect was filed
+
+*** Modules to Study & Entry Points
+    - =crates/ah-notification-routing/src/agent_session_producers.rs= --
+      =artifact_is_present= (=:1214=), the =ConfirmationRefusal= enum (=:1107=),
+      =verify_confirmation= (=:1278=), =ISSUES_DIR= (=:803=) and its join
+      (=:1197=). Everything this milestone changes is in this file.
+    - =crates/ah-notification-routing/tests/agent_session_producers.rs= -- the
+      queue harness, and the existing =workspace_with_the_issue=, =the_issue=
+      and =confirmed_by= helpers the boundary entries extend rather than
+      duplicate.
+    - =crates/ah-cli/tests/launched_sub_session_notifications.rs= -- the real
+      end-to-end path: a real launcher, a stand-in agent that writes an issue
+      file and runs the **real** =ah agent issue confirmed=, and a supervising
+      reader. The =ISSUE= constant at =:97= is the artifact name that moves to
+      =.org= with M1.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag notifications= on every entry,
+    with =@tag unit= on the producer-module entries and =@tag e2e= on the two
+    launched-sub-session entries, each on the cell's own doc comment.
+    Specifications named here rather than in a directive:
+    =ah-lib/specs/Issue-Files.md= § "The structural bar" and
+    =specs/Agent-Notification-Channel.md= § "An issue was confirmed".
+    Determinism: artifacts are written into temporary workspaces and the
+    end-to-end entries use the existing fake-agent fixture, whose only
+    substituted component is the agent binary.
+
+    - test_name: test_each_clause_of_the_structural_bar_has_its_own_refusal
+      description: Eight artifacts, each violating exactly one clause, produce eight distinguishable refusals, each naming the path and the clause. Fails if several clauses collapse into one refusal variant, which tells an agent that something is wrong and not what to edit -- and makes seven of the eight clauses unmeasurable from the outside
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_a_single_character_file_under_issues_is_no_longer_a_valid_artifact
+      description: A file whose entire content is x is refused on the title clause. Fails if the non-emptiness test survives beside the clauses as a disjunction, which admits everything the old bar admitted and makes the eight clauses decorative
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_a_filed_record_is_refused_and_an_open_one_is_admitted
+      description: The same conformant artifact is refused with :status: filed and admitted with :status: open, the refusal naming the token read and the transition. Fails if the status is parsed as the whole property value rather than its first whitespace-delimited token, which would refuse open (narrowed 2026-10-06) -- a qualifier shape the live corpus already contains
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_ownership_is_resolved_against_the_workspace_repository_set
+      description: An artifact whose :observed_in: names a nested repository, filed under the outer repository's issues/ while the nested repository's own issues/ is reachable, is refused on clause 2; the same artifact under the nested issues/ is admitted. Fails if clause 2 compares against the invoking repository, which admits all 5 of the measured misfilings and is the judgement call this clause exists to make decidable
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_a_markdown_era_artifact_is_checked_against_the_same_clauses_read_off_the_header_table
+      description: During the migration a conformant .md issue is admitted and a .md issue whose Status cell reads fixed is refused on the vocabulary clause. Fails if the Markdown branch admits anything non-empty, which makes the migration window a hole in the bar rather than a translation of it, and leaves the hole in place for as long as one file is unconverted
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_a_withdrawal_is_admitted_when_the_artifact_is_gone_and_not_when_it_is_malformed
+      description: Deleting the file admits the withdrawal; editing the file into non-conformance does not. Fails if withdrawal is implemented as the negation of the conformance check, which lets a bad edit retract a live defect -- the exact concealment the channel forbids
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_a_non_conformant_issue_is_refused_by_the_real_command_and_publishes_no_event
+      description: A stand-in agent that writes a malformed issue and runs the real ah agent issue confirmed exits non-zero, prints the clause, and the supervising reader's stream stays empty. Fails if the refusal is reported and the event is published anyway, which is the shape that makes a bar advisory and is invisible to every test that only reads the refusal
+      status: pending
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: test_a_filed_record_cannot_interrupt_a_parent
+      description: The same agent filing a conformant :status: filed record and confirming it is refused and the parent receives nothing; promoting the record to open and confirming again delivers exactly one event. Fails if filed is admitted end to end, which puts an uninvestigated finding in front of the one reader that cannot poll and moves the cost of the interruption off the agent that wanted to raise it
+      status: pending
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+** M3: The =[issues]= configuration, and a way to tell a dropped section from an absent one
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+*** Goal
+    Give the workspace a place to say where issues go. It comes **before**
+    =ah agent issue new= because all four of that command's states are
+    configuration states: unconfigured is "no tracker resolves",
+    follow-house-guide is "=issues.guide-path= is set", configured-but-unreachable
+    is "a tracker resolves and its backend does not answer". A command cannot
+    have those states before the section exists.
+
+    It is also the campaign's **actual deliverable** on the owner's first
+    requirement. The top-level command is a forcing function; the configuration
+    is the thing of value, because an agent that never runs =ah= can read it and
+    work out how issues are filed here. =[[issues.tracker]]= is an array of
+    tables because the repository policy (M5) is what makes there be more than
+    one tracker repository.
+
+    And it carries a measured prerequisite that changes what the command's error
+    can honestly say: a misspelled section is accepted and ignored today, so
+    =[issue]= produces the unconfigured state with no diagnostic, and that
+    state's remedy -- ask the developer -- is the wrong remedy for a typo.
+
+*** Deliverables
+    - [ ] =crates/ah-config-types/src/issues.rs= defines =IssuesConfig= and the
+      =[[issues.tracker]]= entry type, =#[serde(rename_all = "kebab-case",
+      deny_unknown_fields)]=, on the model of
+      =crates/ah-config-types/src/milestones.rs=
+    - [ ] The section is a field of =config_core::schema::SchemaRoot=, **not**
+      only of =crates/ah-cli/src/config.rs='s struct. Measured: =MilestonesConfig=
+      takes the second route (=config.rs:142=), which puts it outside the schema
+      the loader validates against and outside the provenance a layer report
+      reads. Copying the nearest precedent would copy the wrong one
+    - [ ] =[[issues.tracker]]= is a =Vec= at a known top-level key, on the
+      =fleet-followers= model (=crates/config-core/src/schema.rs:100=). =name=
+      and =backend= are required; =backend= has **no default**, because an
+      unnamed backend is unconfigured and not "probably files"
+    - [ ] Keys and their lowest meaningful layer, per the specification's table:
+      =default-tracker=, =guide-path= and every =tracker[]= key at repo scope;
+      =fix-now=, =fix-now-agent= and =max-fix-depth= at user scope, because they
+      are spend-and-concurrency preferences about this machine and this person.
+      Every key still resolves through the ordinary merge, so a higher layer
+      wins
+    - [ ] Every flag that participates in the precedence chain is =Option<T>=
+      with **no** Clap =default_value=, and its default is applied after the
+      merge. The rule is already violated in the sibling surface
+      (=crates/ah-cli/src/milestone.rs:37=, =crates/ah-cli/src/plan.rs:260=), so
+      a repo-scope =milestones.dir= can never win; this section does not repeat
+      it
+    - [ ] ENV spellings: =AH_ISSUES_FIX_NOW=, =AH_ISSUES_DEFAULT_TRACKER=, and
+      the rest by the same rule -- dashes to underscores, =AH_= prefix
+    - [ ] =ah issue config check= prints the resolved =[[issues.tracker]]= set
+      with each value's originating layer. This is the **only** way to tell a
+      workspace that intended to configure filing from one that did not, until
+      the silent-drop defect is closed: a dropped section shows up as an empty
+      resolved set rather than as nothing
+    - [ ] Tracker resolution, first match wins: =--tracker=; then the tracker
+      whose =owns= globs match the path the defect is in, most specific glob
+      winning and a **tie being an error naming both trackers**, never a coin
+      flip; then =default-tracker=; then the single configured tracker; then
+      unconfigured
+    - [ ] The =issues.tracker[].dir= limit is documented where a reader
+      configures, not discovered as a refusal: a tracker with a non-default
+      =dir= can be filed into and searched and **cannot be confirmed**, because
+      =ISSUES_DIR= consults no configuration
+    - [ ] =specs/Configuration.md= gains the =[issues]= section, following its
+      own § "Mapping Rules" -- sections correspond to subcommand groups, keys
+      preserve dashes
+
+*** Modules to Study & Entry Points
+    - =crates/ah-config-types/src/milestones.rs= -- =MilestonesConfig=. The
+      shape to copy, and the wiring **not** to copy.
+    - =crates/config-core/src/schema.rs= -- =SchemaRoot= (=:22=), and the
+      =fleet-followers= array-of-tables precedent (=:100=).
+    - =crates/config-core/src/loader.rs=, =merge.rs=, =provenance.rs= -- layer
+      loading, the merge, and the originating-layer record =config check= reads.
+    - =crates/config-core/tests/sandbox_config_precedence.rs= -- the precedence
+      harness the new precedence entry extends.
+    - =crates/ah-cli/src/config_commands.rs= -- where =config check= lands.
+    - =issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored= --
+      the prerequisite defect, with the =schemars= flatten mechanism and the
+      measured table.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag config= on every entry, with
+    =@tag ah-cli= on the command entries, each on the cell's own doc comment.
+    Specifications named here rather than in a directive:
+    =specs/Configuration.md= § "Configuration Layers and Precedence" and
+    § "Mapping Rules", and =specs/Agentic-Issue-Tracking.md= § "Configuration".
+    Determinism: layers are written into temporary =AH_HOME= and repository
+    directories; no entry reads the developer's own configuration.
+
+    - test_name: test_a_tracker_array_round_trips_through_the_schema_the_loader_validates_against
+      description: Three [[issues.tracker]] entries parse into three typed entries through SchemaRoot, and a tracker entry with no backend key is refused rather than defaulted. Fails if the section is reachable only from the CLI's own config struct, which is where MilestonesConfig sits today -- a section outside SchemaRoot is outside schema validation and outside the provenance the layer report reads, so every later entry in this milestone would be asserting over a different object than production uses
+      status: pending
+      file: crates/config-core/src/schema.rs
+
+    - test_name: test_a_misspelled_issues_section_is_distinguishable_from_an_absent_one
+      description: config check over a layer spelling the section [issue] reports an empty resolved tracker set and names the layer file it read, and over a correctly spelled one reports the trackers with their originating layer. Fails if both answer with nothing, which sends a typo to the unconfigured error's ask-the-developer remedy -- the direction recorded in issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored, which this command works around rather than fixes
+      status: pending
+      file: crates/ah-cli/src/config_commands.rs
+
+    - test_name: test_fix_now_resolves_from_the_user_layer_and_a_repo_layer_still_wins
+      description: issues.fix-now set at user scope resolves when nothing else sets it, a repo-scope value overrides it, and AH_ISSUES_FIX_NOW overrides both, with the originating layer reported correctly in each case. Fails if the key is read from one layer only, which is what assigning a lowest meaningful layer would become if the merge were bypassed -- a lowest layer is where setting it is meaningful, not where it is read
+      status: pending
+      file: crates/config-core/tests/issues_config_precedence.rs
+
+    - test_name: test_an_unset_fix_now_flag_does_not_stomp_the_configured_value
+      description: With issues.fix-now true in configuration and no flag passed, the resolved value is true; with --no-fix-now it is false; with --fix-now against a configured false it is true. Fails if the flag carries a Clap default_value, which makes an absent flag indistinguishable from an explicit false -- the defect already shipped at crates/ah-cli/src/milestone.rs:37 and crates/ah-cli/src/plan.rs:260, where a repo-scope dir can never win
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_owning_tracker_is_resolved_by_the_most_specific_glob_and_a_tie_is_an_error
+      description: A path matched by two trackers' owns globs resolves to the more specific one, two equally specific globs produce an error naming both trackers, and an explicit --tracker beats both. Fails if a tie is broken by declaration order, which makes the destination of a filing depend on how the configuration file happened to be edited
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_a_tracker_dir_other_than_issues_can_be_filed_into_and_cannot_be_confirmed
+      description: With issues.tracker[].dir set to records, a filing writes into records/ and ah agent issue confirmed against that file refuses naming the directory the substrate resolves from its constant. Fails if the refusal is silent or is reported as a missing file, which makes a reader discover ISSUES_DIR as a mystery rather than as a documented limit
+      status: pending
+      file: crates/ah-cli/tests/issue_config.rs
+
+    - test_name: test_the_resolved_issue_configuration_is_readable_without_attempting_a_filing
+      description: ah issue config check --json prints the tracker set, the backends, the owns globs, the guide path and each value's layer, from a workspace configured across the user and repository layers. Fails if the only way to learn the configuration is to attempt a filing and read the error, which defeats the discoverability that is this section's entire reason to exist
+      status: pending
+      file: crates/ah-cli/tests/issue_config.rs
+
+** M4: =ah agent issue new= and its four states
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M3
+   :complexity: large
+   :END:
+
+*** Goal
+    The in-session filing command. It depends on M3 for its states and on M2 for
+    its artifact: its default output is a =filed= record, which the channel must
+    already refuse before this command starts producing them. It comes **before**
+    the fork (M6) and before fix-now (M7) because both of those are things that
+    happen after a record exists, and the whole purpose of the command is that
+    the record exists **first** -- a finding stops being losable at the write,
+    not at the end of the investigation. A session that dies, a context that
+    fills, or an agent distracted by the work it was actually doing cannot take
+    a written record with it.
+
+    Four states rather than the two the owner named, because conflating the
+    fourth with one of the others sends the reader to the wrong remedy -- the
+    lesson =specs/CLI/executor.md= already drew for fleet enumeration, where
+    "three outcomes, and the first two are deliberately different answers
+    because they have opposite remedies".
+
+*** Deliverables
+    - [ ] =ah agent issue new --title <TITLE> --area <PATH>... [--tracker <NAME>]
+      [--fix-now | --no-fix-now] [--status filed|open]=, every flag =Option<T>=
+      with no Clap default
+    - [ ] It writes the artifact in the =filed= state by default, prints the
+      path, and exits. It does **not** investigate and does **not** publish an
+      =issue.confirmed=: completing the investigation is what makes a finding
+      confirmable
+    - [ ] **unconfigured**: returns immediately with an error. No fork, no
+      investigation, no partial file. The message carries three moves in order
+      -- not configured, ask the developer, read the guide -- and all three are
+      required: dropping the third leaves an agent told to ask a question it
+      cannot act on the answer to, and dropping the second invites it to invent
+      a convention
+    - [ ] The cited guide is =ah-lib/guides/Configuring-Issue-Filing.md=, which
+      already exists, reachable as =ah-lib://guides/Configuring-Issue-Filing.md=
+      when the built-in library is not on disk
+    - [ ] **follow-house-guide**: =issues.guide-path= is a **direct path to a
+      file**, never an =ah-lib= overlay, and it **replaces** Agent Harbor's
+      guide in the filing process -- not both, and not appended. Two documents
+      giving different answers about where a file goes is worse than either
+      alone. It does not replace the artifact format: a house guide changes the
+      process, and a different format needs a different backend
+    - [ ] **configured but unreachable**: the error names the tracker, the
+      backend and what failed. It does not suggest asking the developer, because
+      that question is already answered, and it does **not** fall back to the
+      =files= backend -- a silent fallback files the finding somewhere nobody
+      will look
+    - [ ] **Failing closed must not lose the finding.** After the non-zero exit
+      path is decided, both error states report the finding upward by whichever
+      is available, in order: to the parent through the notification channel as
+      a **pointer, never the prose**, because the finding is agent-written prose
+      about material under examination; into the session's own final report,
+      which survives its workspace; on stderr in full as the last resort. The
+      exit status still reflects the failure, and the report says in those words
+      that the issue is **not filed**
+    - [ ] Quick capture is this command with only =--title=, and what it writes
+      still conforms
+    - [ ] **Instruction, not mechanism**: that an agent files immediately on
+      discovery rather than at the end of the session. The command makes filing
+      cheap and makes the record durable; nothing makes an agent call it
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/agent/issue.rs= -- =ConfirmedArgs= and its =ArgGroup=
+      (=:153=), =ShowArgs=, =confirming_session=. The new subcommand lands
+      beside them and reuses their workspace resolution.
+    - =crates/ah-cli/src/agent/monitor.rs= and =crates/ah-cli/src/supervisor_notify.rs=
+      -- the parent-facing channel the failing-closed escalation uses.
+    - =crates/ah-cli/src/session_report.rs= -- =SessionReport=, =store_report=
+      (=:619=). The second escalation target, and the one that outlives an
+      ephemeral workspace.
+    - =ah-lib/guides/Configuring-Issue-Filing.md= -- the guide the unconfigured
+      error cites; already written, 253 lines.
+    - =specs/CLI/executor.md= § "ah executor list" -- the three-outcomes
+      precedent the four states follow.
+
+*** Verification
+    Catalog metadata: =@tag issues= on every entry, with =@tag ah-cli= on the
+    command entries and =@tag notifications= on the escalation entries, each on
+    the cell's own doc comment. Specifications named here rather than in a
+    directive: =specs/Agentic-Issue-Tracking.md= § "The four states" and
+    § "Failing closed must not lose the finding", and
+    =specs/Agent-Notification-Channel.md= § "An issue was confirmed" for the
+    pointer-not-prose rule. Determinism: workspaces are temporary, the
+    unreachable-backend state is produced by pointing a =github= tracker at a
+    local address that refuses connections rather than by mocking a client, and
+    no entry reaches a real tracker.
+
+    - test_name: test_the_unconfigured_state_returns_before_anything_is_written
+      description: With no tracker resolvable the command exits non-zero having created no file anywhere under the workspace, and the message carries all three moves: not configured, ask the developer, and the guide to read. Fails if a partial file is written before the state is decided, which leaves a record nobody will finish, or if any of the three moves is dropped
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_four_states_are_four_outcomes_with_four_remedies
+      description: configured files; follow-house-guide files and names the configured guide; unconfigured refuses with the ask-the-developer remedy; configured-but-unreachable refuses naming the tracker, the backend and the failure and never mentions the developer. Fails if unreachable collapses into unconfigured, which sends a missing credential to a configuration conversation -- opposite remedies behind one answer, the mistake specs/CLI/executor.md records
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_an_unreachable_backend_does_not_fall_back_to_the_files_backend
+      description: A github tracker whose endpoint refuses connections produces a refusal and writes nothing into issues/. Fails if a silent fallback files the finding into the local directory, which is the failure mode Repository Ownership exists to prevent -- a record where nobody maintaining that tracker will search
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_house_guide_replaces_the_built_in_guide_rather_than_joining_it
+      description: With issues.guide-path set, the instructions the filing process carries cite exactly one guide, the configured file, and the built-in guide appears nowhere in them. Fails if both are delivered, since two documents disagreeing about where a file goes is worse than either alone and the agent will follow whichever it read last
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_guide_the_unconfigured_error_cites_resolves_from_the_built_in_library
+      description: The path in the unconfigured message resolves on disk, and resolves through the ah-lib file-reference scheme when the library is not checked out. Fails if the message names a document a reader cannot open, which turns the third move from a remedy into noise -- and the third move is the one that makes the first two actionable
+      status: pending
+      file: crates/ah-cli/tests/issue_filing.rs
+
+    - test_name: test_a_filing_refused_for_want_of_configuration_still_reaches_the_parent_as_a_pointer
+      description: In an unconfigured workspace with a parent, the command exits non-zero and the parent's reader receives a pointer to the unfiled finding with none of the finding's prose on the channel. Fails if the finding rides the channel as text, which breaks the pointer-not-prose rule for material that is External by construction, or if nothing reaches the parent at all, which is an error path that only exits and has lost the finding
+      status: pending
+      file: crates/ah-cli/tests/issue_filing.rs
+
+    - test_name: test_an_unattended_refusal_is_recoverable_from_the_session_report
+      description: With no parent available, the finding appears in full in the finished session's stored report, which states in those words that the issue is not filed. Fails if the report describes the escalation as a filing, which makes a reader believe a record exists -- reporting upward is not a fallback filing and must never read as one
+      status: pending
+      file: crates/ah-cli/tests/issue_filing.rs
+
+    - test_name: test_a_new_filing_is_a_conformant_filed_artifact_that_cannot_be_confirmed
+      description: What ah agent issue new writes passes the M1 lint rules unmodified, and ah agent issue confirmed against it is refused on its :status: token. Fails if the command's own output fails the format it is the principal producer of, or if filing publishes a confirmation, which would announce a finding nobody has investigated
+      status: pending
+      file: crates/ah-cli/tests/launched_sub_session_notifications.rs
+
+    - test_name: test_quick_capture_is_this_command_with_only_a_title
+      description: With only --title the command writes a conformant artifact, filling Expected with the not-yet-investigated sentinel and Area from the resolved tracker. Fails if a minimal invocation produces a file the linter rejects, which makes the cheap durable act on discovery the one that creates lint debt and gives an agent a reason not to do it
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+** M5: A filing is not complete until it is pushed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :complexity: small
+   :END:
+
+*** Goal
+    Make the repository policy real at the one place it bites. It follows M4
+    because it changes what the command's success **means**, and it precedes the
+    fork (M6) because the fork's first instruction is to search for an existing
+    record -- and a search over a corpus that is only in somebody's working tree
+    answers wrongly and confidently.
+
+    This is a **policy, not a transaction**, and the deliverables say which half
+    is git's. It gives detection of a concurrent claim, a durable attributable
+    record in the commit, no new machinery, and a short window. It does not give
+    prevention, atomicity, a resolution, or a bound on the window. Nothing in
+    Agent Harbor arbitrates the race, and nothing needs to, because the agent
+    that lost learns it from =git push='s own output.
+
+*** Deliverables
+    - [ ] The command writes the file **and pushes it** to the tracker
+      repository's =latest= branch. A command that returns success having only
+      written the working tree has left the record invisible to every other
+      agent, which is the state the policy exists to avoid
+    - [ ] A push rejection is **reported**, naming the branch it was rejected
+      from, and is not retried into a merge or a rebase. Resolving it may mean
+      the finding is a duplicate of something that landed a second earlier, and
+      that is a decision for the agent
+    - [ ] =issues.tracker[].repo= names the tracker repository, and under this
+      policy it is usually a different checkout from the one the session is
+      working in. The session's branch isolation does not extend to it
+    - [ ] A push from inside an isolated working copy reaches the **real
+      remote**, which is correct and is worth knowing before an experiment files
+      something publicly. The command says so before it does it
+    - [ ] **Instruction, not mechanism**: pushing immediately rather than
+      batching to the end of the session, and re-reading before re-claiming
+      after a rejection. Claiming an issue is an edit followed by a push.
+      Immediate push is what makes the window short enough for the policy to
+      work, and "immediately" is an instruction, not a property of a repository
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/agent/issue.rs= -- the filing path M4 adds, which this
+      milestone extends from a write into a write-and-publish.
+    - =ah-lib/specs/Issue-Files.md= § "The repository policy" -- the table of
+      what the policy gives and does not give, which is the contract these
+      deliverables implement rather than restate.
+    - =ah-lib/guides/Recording-Issues.md= § "Before filing -- in this order",
+      item 5 -- the push-immediately rule already written down for agents.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag ah-cli= on every entry, each on
+    the cell's own doc comment. Specification named here rather than in a
+    directive: =specs/Agentic-Issue-Tracking.md= § "Repository Policy".
+    Determinism: the remote is a bare repository in a temporary directory --
+    real git, no network, no mock -- which is why authentication failures and a
+    protected =latest= branch are out of scope and recorded in
+    =** Known testing limitations=.
+
+    - test_name: test_a_filing_that_only_wrote_the_working_tree_is_not_reported_as_complete
+      description: With a tracker repository that has a remote, the command's success path includes the push, and a push that cannot run leaves the command reporting the record as unpublished rather than exiting zero. Fails if success is the write, which returns a record invisible to every other agent and reads to the caller exactly like a published one
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_a_rejected_push_is_reported_with_the_branch_and_is_not_rebased
+      description: Against a latest branch that moved after the local commit, the command reports the rejection and names the branch, and the local history is unchanged. Fails if the command retries into a merge or a rebase, which silently resolves a race whose correct resolution may be that the finding is a duplicate -- an agent's judgement, not a command's retry
+      status: pending
+      file: crates/ah-cli/tests/issue_filing.rs
+
+    - test_name: test_the_tracker_repository_is_the_configured_one_and_not_the_session_workspace
+      description: With issues.tracker[].repo naming a second checkout, the file is written and pushed there and the session's own repository is untouched. Fails if the filing lands in whichever repository the session happens to be in, which is precisely the misfiling the ownership rule exists to decide and which the measured corpus has five of
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_a_filing_from_inside_an_isolated_working_copy_reaches_the_real_remote
+      description: A session running in an isolated working copy files an issue, the commit appears on the tracker repository's latest branch outside the branch's view, and the command said so before pushing. Fails if the push is silently contained by the branch, which makes every filing from an experiment invisible, or if it happens with no notice, which publishes from an experiment without warning
+      status: pending
+      file: crates/ah-cli/tests/issue_filing.rs
+
+** M6: The filing process -- the fork that investigates, and the mode it is allowed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :complexity: large
+   :END:
+
+*** Goal
+    Move the investigation off the calling session. The fork comes after the
+    record is filed (M4) and published (M5), because the fork **is** the
+    investigation and the record is what the investigation must not be able to
+    lose. The work goes to a fork rather than the calling session because the
+    calling session was doing something else: an agent that investigates inline
+    has abandoned the task it was given, and the context it spends is context
+    the original task does not get back.
+
+    This milestone carries the campaign's one genuinely delicate read. Whether
+    the fork may touch repository state depends on the session's **resolved**
+    working-copy mode, never the requested one -- and the record it is read from
+    can hold the **request word**. =BranchWorkspace::working_copy='s own doc
+    comment lists =isolated= among the values the record can hold
+    (=crates/ah-local-db/src/branch_workspaces.rs:63=), and =isolated= is
+    documented as "try CoW overlay, fall back to worktree" and is the default
+    when =--working-copy= is absent
+    (=crates/ah-cli/src/rest_branch_cmd.rs:917=). A record reading =isolated=
+    has not told the reader which way the fallback went.
+
+*** Deliverables
+    - [ ] After filing, the session forks, with instructions to (a) follow the
+      issue filing process -- Agent Harbor's guide, or the house guide if
+      =issues.guide-path= is set -- and (b) **notify the parent of the result at
+      the end**
+    - [ ] The fork is the investigation: searching for an existing record,
+      grounding the expectation, deciding whether this is a defect at all, and
+      either promoting the record to =open= or deleting it and discharging the
+      closure obligation
+    - [ ] The fork's end-of-run notification is the ordinary channel mechanism.
+      A fork that promoted the record runs =ah agent issue confirmed --issue
+      <FILE>=, which is admitted against the artifact. A fork that concluded the
+      finding was not a defect reports through its **final report**, because
+      there is no artifact to confirm and =ah agent issue withdrawn= retracts a
+      confirmation that was never published
+    - [ ] The resolved mode is read from the **per-branch record**:
+      =ah branch show "$AH_BRANCH_ID" --json=, field =working_copy=. That field
+      is written from the provider's answer --
+      =working_copy: workspace.working_copy.as_str().to_string()=
+      (=crates/ah-cli/src/agent/workspace.rs:1216=), where =workspace= is the
+      output of =prepare_writable_workspace= -- and carried into the record by
+      =record_branch_workspace= (=crates/ah-cli/src/rest_branch_cmd.rs:2111=)
+    - [ ] =cow-overlay= gets a **filesystem fork** and a **green light to sync
+      the repository state in place at will**: fetch, rebase, check out another
+      commit, run a build. Nothing it does reaches another agent's workspace,
+      because it is a different tree
+    - [ ] **Fail closed on anything that is not exactly =cow-overlay=.** =null=
+      (this host recorded no working copy), =isolated= (the request, not a
+      resolution), =worktree=, =in_place=, and no branch at all
+      (=AH_BRANCH_ID= unset). Granting on an unknown mode risks one agent
+      rebasing another agent's working tree; withholding on a genuine CoW
+      session costs the fork some convenience. The asymmetry decides it
+    - [ ] =ah agent fs status= is **not** used for this decision. It reports
+      provider **capability** -- the line is printed from
+      =provider.capabilities.supports_cow_overlay=
+      (=crates/ah-cli/src/agent/fs.rs:443=) -- and answers yes on a host whose
+      provider can do CoW overlay, including for a session that requested it and
+      fell back. It is the right command for "could this host" and the wrong one
+      for "is this session"
+    - [ ] The filing fork is counted against the existing endpoint budget,
+      =MAX_FORKS_PER_LAUNCH= (=crates/ah-cli/src/session_fork.rs:148=), which
+      refuses the ninth fork
+    - [ ] **Instruction, not mechanism**: the fork following the filing process,
+      notifying the parent at the end, and the no-disruption discipline in a
+      shared workspace. Nothing prevents a session with write access to the tree
+      from checking out another commit. The one mechanical guarantee here is
+      filesystem isolation in a CoW branch, because it is a different tree
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/session_fork.rs= -- =MAX_FORKS_PER_LAUNCH= (=:148=) and
+      the endpoint's counter check (=:385=), including the doc comment at =:813=
+      recording that deleting the check was measured as a falsifying mutation.
+    - =crates/ah-cli/src/agent/workspace.rs= -- =prepare_writable_workspace='s
+      caller and the =WorkspacePrepareOutput= that records the resolved mode
+      (=:1216=).
+    - =crates/ah-cli/src/rest_branch_cmd.rs= -- =record_branch_workspace=
+      (=:2111=) and the =WorkingCopyMode::Isolated= default (=:917=).
+    - =crates/ah-local-db/src/branch_workspaces.rs= -- =BranchWorkspace=, and
+      the =working_copy= doc comment (=:63=) listing =isolated= among the stored
+      values.
+    - =crates/ah-cli/src/agent/fs.rs= -- =print_provider_status= (=:443=), the
+      command this decision must **not** use.
+    - =tests/fs-snapshots-test-harness/= -- the provider-agnostic working-copy
+      matrix, which is where the boundary entries belong per
+      =Designing-Automated-Tests.md='s quick reference.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag fs-snapshots= on the mode entries,
+    =@tag ah-cli= on the command entries, =@tag e2e= on the harness entries,
+    each on the cell's own doc comment. Specifications named here rather than in
+    a directive: =specs/Agentic-Issue-Tracking.md= § "How the fork runs: the
+    resolved working-copy mode" and =specs/CLI/snapshot.md= § "ah branch".
+    Determinism: the mode entries drive recorded branch rows directly; the two
+    harness entries run over the existing provider matrix, whose providers are
+    real.
+
+    - test_name: test_the_green_light_is_withheld_on_every_value_that_is_not_exactly_cow_overlay
+      description: A record whose working_copy reads cow-overlay grants the filesystem fork and the sync-in-place green light, and null, isolated, worktree, in_place, an unrecognised value and an absent AH_BRANCH_ID each withhold it. Fails if the match is a contains or a prefix test, or if isolated is read as a resolution -- isolated is the request word, it is the default when --working-copy is absent, and granting on it risks one agent rebasing another agent's working tree
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_mode_is_read_from_the_branch_record_and_not_from_provider_capability
+      description: On a host whose provider reports supports_cow_overlay true, a session whose branch record says worktree is still refused the green light. Fails if the decision reads a capability flag, which is what ah agent fs status prints and which answers yes for exactly the requested-then-fell-back session this rule exists to catch
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_recorded_mode_is_the_providers_answer_and_not_the_request
+      description: A workspace prepared with a request of isolated that resolves to a worktree records worktree, and one that resolves to a CoW overlay records cow-overlay. Fails if the request is recorded, which puts the request word into the field the fork reads and makes every downstream fail-closed check unreachable from the inside
+      status: pending
+      file: crates/ah-cli/src/agent/workspace.rs
+
+    - test_name: test_a_fork_that_promoted_the_record_confirms_and_a_fork_that_found_no_defect_does_not
+      description: The instructions the fork carries name ah agent issue confirmed for a filed-to-open promotion and the final report for a not-a-defect conclusion, and never ah agent issue withdrawn. Fails if a fork that found nothing publishes a withdrawal, which retracts a confirmation that was never published and leaves the channel describing a history that did not happen
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_filing_fork_is_counted_against_the_launchs_existing_fork_budget
+      description: A filing fork consumes one of MAX_FORKS_PER_LAUNCH and the ninth is refused by the endpoint with the bound named. Fails if the filing path takes a route around the endpoint's counter, which makes a bound a caller can exceed simply by filing and turns an eight-workspace ceiling into none
+      status: pending
+      file: crates/ah-cli/src/session_fork.rs
+
+    - test_name: test_a_filing_fork_gets_its_own_tree_under_cow_overlay_and_a_shared_tree_otherwise
+      description: Driven over the harness's provider matrix, a filing in a session whose resolved mode is cow-overlay runs its fork in a distinct tree, and a filing in a worktree or in-place session runs with no filesystem fork and no green light. Fails if the branch is taken on the requested mode, which on a host that falls back grants the green light to a session sharing another agent's tree -- the one failure this rule exists to prevent and the one no unit test can observe
+      status: pending
+      file: tests/fs-snapshots-test-harness/tests/issue_filing_fork_modes.rs
+
+    - test_name: test_a_fork_in_a_cow_branch_cannot_reach_the_parents_tree
+      description: The fork writes into its own checkout, rebases it, and the parent's tree is byte-identical afterwards, asserted on the parent's files rather than on the fork's report. Fails if isolation is inferred from the mode name rather than measured, which would leave the milestone's only mechanical guarantee asserted by nothing
+      status: pending
+      file: tests/fs-snapshots-test-harness/tests/issue_filing_fork_modes.rs
+
+** M7: Fix-now, the capacity oracle, and the loop bound
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6
+   :complexity: large
+   :END:
+
+*** Goal
+    Try to fix the issue immediately after filing it. This is last in the
+    in-session chain because it is the only step that spends a whole session: it
+    depends on M6 because fix-now runs after filing and with the investigation
+    under way, and on M4 for the flag. A fresh session rather than a fork,
+    because a fork inherits the context of whatever the parent was doing, which
+    is the wrong context for this work and a large one at that -- which is in
+    turn why the artifact must carry its own grounding, and why
+    =Issue-Files.md= requires =* Expected= to cite the document that decides the
+    question and =:area:= to name paths that exist.
+
+    The oracle is why the flag is soft, and the degradation is why a failed
+    attempt is not a lie.
+
+*** Deliverables
+    - [ ] =issues.fix-now= and =--fix-now= / =--no-fix-now=, =Option<bool>= with
+      no Clap default, so an unset flag does not stomp the configured value
+    - [ ] **Soft.** It tries. A refusal is a normal outcome, not an error; the
+      issue stays filed and the command's exit status does not depend on whether
+      a fix session launched
+    - [ ] A **fresh session**, not a fork, started with the issue and the
+      codebase
+    - [ ] Fix-now eligibility follows from the artifact's grounding: an issue
+      with no =* Evidence= is **not** eligible, because a fresh session cannot
+      reproduce it; one whose =* Expected= reads "Not specified. Proposed:" **is**
+    - [ ] The capacity oracle answers one question -- do we have the capacity to
+      run more sessions on **this computer at this moment** -- from two signals.
+      **Resources**: the resource-intent ledger of
+      =specs/Task-Resource-Management.md=, which is the authoritative record of
+      what this host has provisioned and not reclaimed. A =finished= session
+      still counted by the in-use guards is still holding resources, so "how
+      many sessions are live" and "how much is held" are different numbers and
+      the oracle needs the second. **Token burn**: the burn **rate** over a
+      recent window, derived from the reconciled usage rows the proxy already
+      writes (=specs/LLM-Request-Capture.md= § "Preflight token-budget gate and
+      exactly-once egress accounting"), because a host three minutes into a
+      burst is at capacity before any total is crossed
+    - [ ] **An unreadable signal means no capacity.** Not "probably fine", and
+      not a fallback to a static concurrency number. A wrong **no** costs an
+      issue that stays filed, which is the normal outcome of a soft flag; a
+      wrong **yes** costs another session's progress. Those are not symmetric
+    - [ ] **"Filed, not fixed"** is the degradation. A fix session that reaches
+      =in_progress= and dies leaves the qualifier's pointer naming the **session
+      id**, which =ah session report= resolves after the workspace is gone;
+      nothing publishes a withdrawal, because the artifact is still there and
+      the defect is still live; and no failure path deletes an issue file,
+      because deletion is closure and a killed session has closed nothing
+    - [ ] =issues.max-fix-depth=, =Option<usize>=, defaulting to =8= after the
+      merge. The depth is incremented when a fix-now session is launched and
+      **inherited by that session**, and travels as a session attribute rather
+      than as a flag an agent can set -- a bound a caller can reset is not a
+      bound. A fresh session inherits no part of =MAX_FORKS_PER_LAUNCH=: it is a
+      new launch with its own counter at zero, which is why this bound exists at
+      all
+    - [ ] The number is **borrowed, deliberately**, so there is one number to
+      remember about how far an agent's self-directed fan-out can go
+    - [ ] Failure semantics are **not restated**. A fix-now session is an
+      ordinary session and inherits =specs/Task-Resource-Management.md= and
+      =specs/Agent-Session-Supervision.md= -- SS-2, a vanished session is not
+      completion proof by itself, and SS-3, an exhausted retry budget does not
+      close the obligation
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/session_fork.rs= -- =MAX_FORKS_PER_LAUNCH= (=:148=) and
+      the doc comment at =:140= explaining why eight, which this bound borrows
+      rather than re-derives.
+    - =crates/ah-cli/src/session_report.rs= -- =SessionReport= and =store_report=,
+      which resolve a session id after the workspace is gone.
+    - =specs/Task-Resource-Management.md= § 6 "Branch lifetime and user-facing
+      management" -- the live set with age, idle time and abandonment, and the
+      held-versus-live distinction the oracle depends on.
+    - =specs/LLM-Request-Capture.md= § "Preflight token-budget gate and
+      exactly-once egress accounting" -- the reconciled rows the burn rate is
+      derived from.
+
+*** Verification
+    Catalog metadata: =@tag issues= on every entry, with =@tag ah-cli= on the
+    command entries and =@tag e2e= on the launch entry, each on the cell's own
+    doc comment. Specifications named here rather than in a directive:
+    =specs/Agentic-Issue-Tracking.md= § "Fix-now" and § "The Loop Bound",
+    =specs/Task-Resource-Management.md= and =specs/Agent-Session-Supervision.md=.
+    Determinism: the oracle's inputs are supplied as ledger and accounting
+    fixtures rather than by loading the host, and the fault-injection gap is
+    recorded in =** Known testing limitations= -- the fail-closed branch is the
+    one most likely to end this campaign correct, documented and pinned by
+    nothing.
+
+    - test_name: test_an_unreadable_signal_answers_no_rather_than_probably_fine
+      description: With the resource ledger unopenable, with the proxy accounting unreadable, and with both, the oracle answers no. Fails if an unreadable signal is treated as an absence of pressure, which launches a session onto a host that cannot run it and costs another session's progress -- the asymmetry that decides the direction, and a branch nobody exercises in a healthy run
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
+
+    - test_name: test_the_oracle_reads_held_resources_and_not_the_count_of_live_sessions
+      description: A host whose only sessions are finished but whose resource intents are unreclaimed answers no, and a host with the same session count and nothing held answers yes. Fails if liveness is used as the proxy for capacity, since a finished session still counted by the in-use guards is still holding resources and the two numbers are different numbers
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
+
+    - test_name: test_the_token_signal_is_a_rate_over_a_window_and_not_a_cumulative_total
+      description: A host three minutes into a burst answers no although no ledger total has been crossed, and a host with the same total spread over a day answers yes. Fails if the oracle compares a total to a cap, which cannot see a burst until it is already over and makes the signal useless for the one decision it informs
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
+
+    - test_name: test_a_refused_fix_now_leaves_the_issue_filed_and_the_command_successful
+      description: With the oracle answering no, the artifact exists, nothing claims a fix happened, and the exit status is the filing's. Fails if a refusal is an error, which makes a soft flag hard and makes every capacity-bound host start failing its filings -- turning a restraint into an outage
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_an_artifact_with_no_evidence_section_is_not_fix_now_eligible
+      description: An issue with no Evidence section is refused for fix-now naming the missing section, and one whose Expected reads the not-specified sentinel is accepted. Fails if eligibility is a status check, which dispatches a fresh session with nothing to reproduce -- the grounding is what makes a fresh session viable at all, not a style preference
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_the_fix_depth_is_inherited_by_the_launched_session_and_refused_at_eight
+      description: A fix-now session launched at depth 7 runs and carries depth 8 to its own session, and one at depth 8 is refused naming the bound; a request that sets its own depth is ignored. Fails if the depth rides the request, since a bound a caller can reset is not a bound -- and a fresh session inherits no part of MAX_FORKS_PER_LAUNCH, which is the whole reason this counter exists
+      status: pending
+      file: crates/ah-cli/src/agent/issue.rs
+
+    - test_name: test_a_killed_fix_session_leaves_filed_not_fixed
+      description: A fix session that reaches in_progress and is then killed leaves the artifact in place, its qualifier naming a session id ah session report still resolves, and publishes no withdrawal. Fails if a failed fix deletes the issue, which is closure without a closure, or publishes a withdrawal, which hides a live defect from the one reader that cannot poll
+      status: pending
+      file: crates/ah-cli/tests/issue_fix_now.rs
+
+    - test_name: test_fix_now_launches_a_fresh_session_rather_than_a_fork
+      description: On a yes, a session appears whose parent is recorded and whose starting context is the issue and the codebase rather than the filing session's transcript. Fails if fix-now forks, which inherits the wrong context and a large one, and quietly puts the attempt under the fork budget instead of under its own depth bound -- two defects that look identical from the outside
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/issue_fix_now_launch.rs
+
+** M8: =ah issue= -- filing and searching over four backends
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M4
+   :complexity: large
+   :END:
+
+*** Goal
+    The top-level surface. It comes after the in-session one because the
+    in-session one is what forced the configuration into existence and what
+    already pinned the files backend's behaviour: =ah issue new= is then the
+    same filing with the session-shaped parts -- the fork and fix-now -- removed.
+    It comes **before** the index because an index built before its query
+    surface has no consumer to fix its shape. The specification's own position
+    is that the index buys query speed and nothing else, and that is only true
+    if the queries exist first and are already answered correctly over a scan.
+
+    Two verbs are the whole of R1's surface: filing and searching. Not closing,
+    not assigning, not a dependency graph, not a work queue -- those are things
+    a backend may or may not have, and a lowest-common-denominator abstraction
+    over them would be worth less than reading the backend's own documentation.
+    The hygiene commands the beads comparison assigns here are corpus-scoped
+    reads, which is a different thing from a verb that mutates a tracker's
+    state.
+
+    **Agents are not required to use it.** That is a deliberate stance, not an
+    omission. An agent that writes a conformant file into =issues/= with its own
+    editor has filed an issue and nothing refuses it; an agent that runs
+    =gh issue create= against a GitHub-backed tracker has filed an issue. The
+    value of the command is that defining it forced M3 to exist and that M3 is
+    discoverable.
+
+*** Deliverables
+    - [ ] =ah issue new= and =ah issue search=, over the backends M3 configures:
+      =files=, =beads=, =github=, =linear=. The backend is selected per tracker
+      in configuration and **never guessed at the point of use**
+    - [ ] =ah issue new= and =ah agent issue new= share one writer. The session
+      form adds the fork and fix-now and nothing else
+    - [ ] =ah issue search= bundles the two things a search over files means:
+      grep over the live corpus, and the git-history pickaxe the guide
+      documents, which is where a regression lives. =--similar= runs the
+      mechanical near-duplicate grouping over **deleted** issues too; the AI
+      tier is out of scope, because it adds a network dependency to a command
+      whose value is working offline
+    - [ ] The corpus-scoped hygiene commands the beads comparison assigns here:
+      =ah issue lint= (M1's rules, also run at filing time), =ah issue list=
+      with =--count-by= and =--stale=, =ah issue show= as the corpus-scoped
+      alias, =ah issue orphans=, =ah issue doctor=, and =ah issue config check=
+      (M3)
+    - [ ] =ah issue list= is a **flag set, not a query language**. A corpus of
+      this size does not earn a parser; the decision is revisited if it crosses
+      an order of magnitude
+    - [ ] =ah issue orphans= reads the convention the guide already mandates --
+      closing as fixed means naming the file in the fixing commit -- so it needs
+      no stored id. This is what would have caught the two =fixed= survivors
+    - [ ] =ah issue doctor= is **advisory only**: the umbrella over lint, stale
+      and orphans, warning and never blocking. =ah issue lint= is not advisory
+    - [ ] =ah issue= has **no =close=**. For the files backend, closing is
+      deleting the file plus discharging the closure reason's obligation outside
+      the issue -- a =git rm= and an edit to another document, not a state
+      transition a tracker command can perform. For a backend where closure is a
+      state transition, that backend's own command does it
+    - [ ] The out-of-scope set is named in the help rather than silently absent,
+      each with its reason: batch filing, typed dependency edges, the ready
+      queue, the blocked view, graph rendering as a CLI flag, transition
+      history, the AI duplicate tier, durable project facts, and the cross-repo
+      join
+    - [ ] **Not a mandate.** Nothing in this milestone makes the command the
+      only door, and the verification says so explicitly rather than leaving it
+      as an intention
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/agent/issue.rs= -- the session-scoped command group,
+      whose writer and tracker resolution this surface shares.
+    - =crates/ah-cli/src/lint/rules.rs= -- M1's issue rules, which
+      =ah issue lint= runs and which filing runs at write time.
+    - =crates/ah-cli/src/config.rs= and =crates/ah-config-types/src/issues.rs= --
+      the tracker set and backend selection from M3.
+    - =docs/research/Beads-Issue-Tracker-Comparison.md= § "Corpus hygiene" and
+      =specs/Agentic-Issue-Tracking.md= § "Coverage Against the beads CLI" --
+      the 34-row checklist this milestone is measured against, including the
+      rows that land out of scope with a reason.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag ah-cli= on every entry, each on
+    the cell's own doc comment. Specifications named here rather than in a
+    directive: =specs/Agentic-Issue-Tracking.md= § "=ah issue= -- Filing and
+    Searching" and § "Coverage Against the beads CLI". Determinism: the files
+    backend runs against real repositories in temporary directories; the
+    =github= and =linear= backends are exercised only for **selection**, through
+    the backend trait, with no network -- which is the seam these entries assert
+    and the furthest a deterministic test should reach.
+
+    - test_name: test_both_filing_commands_produce_the_same_artifact
+      description: ah issue new and ah agent issue new write byte-identical artifacts for the same inputs, and the session form differs only by forking and by being able to fix-now. Fails if the two grow separate writers, which is how two spellings of one format begin to disagree one commit at a time
+      status: pending
+      file: crates/ah-cli/src/issue.rs
+
+    - test_name: test_a_backend_is_selected_from_configuration_and_never_inferred
+      description: A tracker with backend github dispatches to the GitHub backend, a tracker with backend files to the files backend, and a tracker with no backend key is unconfigured rather than files. Fails if an absent backend is read as probably files, which files a remote tracker's defects into a local directory nobody maintaining it will search
+      status: pending
+      file: crates/ah-cli/src/issue.rs
+
+    - test_name: test_search_covers_the_live_corpus_and_the_deleted_one
+      description: A term present only in a deleted issue is returned through the git-history arm and a term in a live file through the corpus arm, in one invocation, each row saying which arm found it. Fails if search covers only the live corpus, which reports a regression as a new finding -- the archive is exactly where a regression lives, and closure-is-deletion is what put it there
+      status: pending
+      file: crates/ah-cli/src/issue.rs
+
+    - test_name: test_orphans_reads_the_fixing_commit_convention_rather_than_a_stored_id
+      description: An issue whose filename is named by a commit on the mainline branch and which is still present is reported, and one not named by any commit is not. Fails if orphan detection needs a stored identifier, since the convention already supplies the input and this check is what would have caught the two fixed survivors the corpus still carries
+      status: pending
+      file: crates/ah-cli/src/issue.rs
+
+    - test_name: test_doctor_is_advisory_and_lint_is_not
+      description: doctor exits zero over a corpus carrying warnings and lint exits non-zero over a violation of a zero-backlog rule, over the same corpus. Fails if doctor blocks, which turns a hygiene umbrella into a commit gate over a backlog nobody created, or if lint only warns, which lets a rule currently at zero violations regress unnoticed
+      status: pending
+      file: crates/ah-cli/src/issue.rs
+
+    - test_name: test_the_absent_verbs_are_absent_and_the_help_says_where_the_work_happens
+      description: ah issue has no close, no ready, no blocked and no graph, and its help names closure-is-deletion and the milestone plan as where each happens instead. Fails if a close verb is added as a convenience, since for the files backend closing is a git rm plus an obligation discharged in another document, and a command that papered over that would be wrong in the one place the two models genuinely disagree
+      status: pending
+      file: crates/ah-cli/src/issue.rs
+
+    - test_name: test_the_real_command_files_finds_lists_and_counts_over_the_files_backend
+      description: The real ah binary files an issue, finds it by a term from its body, lists it under a status filter and counts it by area, over a real repository. Fails if any verb works only against a stub, which is the seam between the backend trait and the files implementation and is invisible to every trait-level test
+      status: pending
+      file: crates/ah-cli/tests/issue_top_level.rs
+
+    - test_name: test_an_issue_written_by_hand_is_indistinguishable_from_one_the_command_filed
+      description: A conformant file written directly into issues/ by an editor is returned by search, listed by list, and accepted by ah agent issue confirmed, with nothing refusing it for not having come through the command. Fails if the command becomes the only door, which contradicts the stance that agents are not required to use it and breaks every agent that never runs ah -- the population this whole surface exists to serve indirectly
+      status: pending
+      file: crates/ah-cli/tests/issue_top_level.rs
+
+** M9: The daemon's in-memory index
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :complexity: medium
+   :END:
+
+*** Goal
+    Serve the queries a linear filesystem scan would otherwise answer, without
+    the files stopping being the source of truth. It comes after M8 because the
+    index substitutes for a scan behind queries whose shape and whose answers
+    M8 has already fixed -- so the index is measurable against something, which
+    is the only way the two properties below can be asserted rather than
+    asserted-about.
+
+    Two properties are the whole point and they are not in tension. **The files
+    remain the source of truth**: the index is derived, deleting it loses
+    nothing, and an agent that bypasses =ah issue= entirely still sees a
+    complete corpus because the corpus is the files. **The files remain
+    grep-discoverable**: a database that became authoritative would take the
+    accidental-discovery property away, and that property is the reason for the
+    file layout. So the index buys query **speed** and nothing else.
+
+    The daemon is the right owner because it already exists per user, already
+    watches workspaces, and already outlives individual sessions; an index
+    rebuilt per invocation would cost more than the scan it replaces.
+
+    **The succession is an external hand-off and is not a deliverable here.** As
+    Metacraft Labs develops Vivafolio and Turing-DB, Turing-DB takes over
+    maintenance of the in-memory indices and Vivafolio files with dynamically
+    populated reports become the primary UX surface **for humans** browsing
+    issues; agents keep reading the files. Both are specified in the =~/m/dev=
+    workspace -- Vivafolio under =~/m/dev/vivafolio-specs/= and Turing-DB under
+    =~/m/dev/reprobuild-specs/= -- documents neither specification nor this
+    campaign read. They are named so that the index below is understood as an
+    **interim owner** rather than a permanent design. The succession changes
+    neither property: a Turing-DB-maintained index is still derived, and a
+    Vivafolio report populated from it is still a view.
+
+*** Deliverables
+    - [ ] The per-user daemon maintains in-memory indices over the =issues/=
+      directories of the configured tracker repositories
+    - [ ] It answers enumeration and filtering: every issue whose =:status:= is
+      a given value, everything filed before a date, counts by area -- questions
+      whose honest implementation over files is a scan
+    - [ ] It is **derived**. Deleting it loses nothing, and =ah issue list=
+      answers the same rows from a scan when the daemon is not running. None of
+      the index's questions becomes the only way to ask
+    - [ ] It is **not persisted**, and a restart is a rebuild. The answer's own
+      shape must distinguish "not yet scanned" from "empty corpus", because
+      nothing else can
+    - [ ] One daemon indexes several tracker repositories, so a **query** across
+      them is reachable. Every row names its repository. The cross-repo **join**
+      stays out of scope, per the comparison's own split: routing is path
+      resolution and is wanted; the join was judged not wanted
+    - [ ] The confirmation bar does **not** consult the index. =issue.confirmed=
+      reads the artifact off disk, and an index row is neither necessary nor
+      sufficient for admission
+    - [ ] **This is not the semantic index**, and =issues/= is in neither today.
+      Measured at =d139002de0=: =scan_documents=
+      (=crates/ah-semantic-index/src/scanner.rs:47=) walks =specs/=,
+      =.ah/memory/= and =extra_paths=; =DocType=
+      (=crates/ah-semantic-index/src/lib.rs:25=) has no issue variant; and the
+      classifier would label a file under =issues/= a =CodeDoc=. The two indices
+      answer different questions -- retrieval, persisted because embedding is
+      expensive, versus enumeration and filtering, in memory because it is cheap
+      to rebuild and must never be stale. Adding =issues/= to =extra_paths= is a
+      separate, smaller change this campaign does not require
+    - [ ] What the index does **not** resolve, recorded rather than left for a
+      reader to discover: transition history, which is a gap in what the format
+      records and which no index can add retroactively; atomic claiming, which
+      M5's repository policy answers instead and which therefore leaves the
+      storage-consequence category entirely; and tracker bridges, which need a
+      stable per-issue id an in-memory index does not mint -- the filename is
+      the identity and is not stable under a rename
+
+*** Modules to Study & Entry Points
+    - =crates/ah-server/src/= -- the per-user daemon, =serve_control_socket=
+      and its lifecycle. The index's owner.
+    - =crates/ah-semantic-index/src/scanner.rs= -- =scan_documents= (=:47=) and
+      =ScannerConfig::extra_paths= (=:16=), to understand what this index is
+      **not** and where the separate, smaller change would go.
+    - =crates/ah-notification-routing/src/agent_session_producers.rs= --
+      =artifact_is_present=, which must keep reading the disk.
+    - =crates/ah-cli/src/issue.rs= -- M8's =list= and =count-by=, which are the
+      queries this index serves and the scan that remains their fallback.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag daemon= on every entry, with
+    =@tag ah-cli= on the command-level entry, each on the cell's own doc
+    comment. Specifications named here rather than in a directive:
+    =specs/Agentic-Issue-Tracking.md= § "The Daemon's In-Memory Index" and
+    =specs/Auto-Daemonization.md=. Determinism: corpora are generated into
+    temporary directories and the daemon runs against them; nothing in this
+    milestone touches a network or a persisted store, because there is no
+    persisted store -- which is itself recorded in =** Known testing
+    limitations=.
+
+    - test_name: test_the_index_answers_the_same_rows_a_scan_answers
+      description: Over a generated corpus, every list, filter and count query returns the same rows and the same totals from the index and from a direct scan of the files. Fails if the index and the scan can disagree, which makes the index authoritative by accident and costs the corpus the accidental-discovery property the entire file layout exists for
+      status: pending
+      file: crates/ah-server/src/issue_index.rs
+
+    - test_name: test_an_external_write_is_reflected_without_having_gone_through_a_command
+      description: A file written into issues/ by an editor appears in the index's answers and a deleted file stops appearing, with neither write having gone through ah. Fails if the index is updated only by the command's own writes, which makes every hand-written record invisible to every query and contradicts the stance that agents need not use the command
+      status: pending
+      file: crates/ah-server/src/issue_index.rs
+
+    - test_name: test_a_restart_rebuilds_and_does_not_report_an_empty_corpus
+      description: A daemon restarted over the same workspace answers the same queries, and a query arriving before the first scan completes is answered as not-yet-ready rather than as zero rows. Fails if a restart answers empty, which reads to any caller as every issue having been closed at once -- the data was never at risk, only the report
+      status: pending
+      file: crates/ah-server/tests/issue_index_restart.rs
+
+    - test_name: test_several_tracker_repositories_are_indexed_and_stay_distinguishable
+      description: Two configured tracker repositories are both indexed, every row names its repository, and two files sharing a basename across them are two rows. Fails if the corpora are merged into one namespace, which turns a filename collision into a single row and reintroduces exactly the ownership ambiguity the owns globs resolve
+      status: pending
+      file: crates/ah-server/src/issue_index.rs
+
+    - test_name: test_the_confirmation_bar_does_not_consult_the_index
+      description: issue.confirmed admits a conformant artifact that the index has no row for, and refuses a deleted artifact that the index still has a stale row for. Fails if the admission check takes the index's word, which makes an unindexed artifact unconfirmable and lets a stale row admit a file that is gone -- a derived structure deciding an admission
+      status: pending
+      file: crates/ah-notification-routing/src/agent_session_producers.rs
+
+    - test_name: test_ah_issue_list_answers_with_the_daemon_and_without_it
+      description: The same query over the same corpus returns the same rows with the daemon running and with it stopped, differing only in latency. Fails if the command requires the daemon, which turns a derived speed-up into a hard dependency, or if the two paths produce different rows, which is the disagreement the whole design forbids and which only a two-arm test can see
+      status: pending
+      file: crates/ah-cli/tests/issue_top_level.rs
+
+** M10: =TodoWrite= interception, biased against filing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M8
+   :complexity: large
+   :END:
+
+*** Goal
+    Catch the case where an agent reaches for its own in-session todo list
+    instead of filing. It is last because its =defect= verdict ends in M4's
+    =ah agent issue new= and its mandatory search-before-filing step runs M8's
+    =ah issue search=; a classifier built before either would have to invent
+    both, and a classifier that cannot search cannot distinguish a defect from
+    something already recorded.
+
+    It is **additive by design**. Skill files already nudge agents to record
+    long-term findings properly, and that nudge is expected to do most of the
+    work.
+
+    It is the one milestone whose tuning target is a **false-negative** rate. A
+    long-term finding misclassified as session-specific is a missed filing --
+    recoverable, and the skill-file nudge is still in play. A session-specific
+    TODO misclassified as a defect is a file in =issues/= that should not be
+    there, and nothing removes it except a human reading it. The reason is
+    mechanical rather than aesthetic: the file layout exists so that a grep over
+    =issues/= is a grep over live defects, and over-filing raises the cost of
+    every future search, for every agent, permanently. Under-filing costs one
+    finding once.
+
+*** Deliverables
+    - [ ] The intercepted tool is =TodoWrite=. On a call, the proxy
+      **temporarily forks the session** to ask the LLM whether the TODO is
+      long-term or specific to this session, and discards the fork once it
+      answers. A temporary fork rather than a side-channel call, because the
+      classification needs the session's context to be answerable at all:
+      whether "fix the retry logic" is session-specific depends on what this
+      session was asked to do
+    - [ ] **Four-way, not two-way.** =session-specific=: the call passes through
+      unchanged, and this is the common case. =already recorded=: nothing is
+      filed and the TODO is rewritten to reference the existing record, because
+      filing it again splits the record and usually loses the newer evidence
+      when one of the two is closed. =planned work=: an edit to a **milestone
+      deliverable**, because work with a home is not an issue and "issues are
+      for what has no home yet" is the step that rejects the most candidates.
+      =defect=: a new issue in the resolved tracker, through the ordinary
+      =ah agent issue new= path
+    - [ ] **The fork searches before it returns =defect=**, using
+      =ah issue search=, the backend's own search, or the git-history pickaxe.
+      A classifier that skips the search cannot distinguish =defect= from
+      =already recorded= and will systematically pick the wrong one
+    - [ ] The classifier is a =CorrectionPlugin=
+      (=crates/ah-active-proxy/src/pipeline.rs:71=): it receives the immutable
+      provider-original item and returns a typed decision, and only the core
+      applies it. It inherits =specs/Active-Proxy.md= § "Core invariants" --
+      **provider-original immutability**, the original item is kept, and **no
+      authority expansion**, the correction cannot grant the session anything it
+      did not have
+    - [ ] **Never on by default.** Rewriting a =TodoWrite= into a filing is well
+      beyond argument coercion and is **not** one of the silent-safe operations;
+      the session must be in an Active Proxy mode and must have selected this
+      plugin and its rule ids
+    - [ ] The tuning target is **precision on =defect=**, and the acceptable
+      error is the false negative. The classifier is biased towards
+      =session-specific= on an input it cannot decide
+    - [ ] **Instruction, not mechanism**: that the classifying fork genuinely
+      searches, and that its judgement is good. The mechanisms are the opt-in,
+      the two invariants, the four-way contract, and the undecided-resolves-to-
+      session-specific rule
+
+*** Modules to Study & Entry Points
+    - =crates/ah-active-proxy/src/pipeline.rs= -- the =CorrectionPlugin= trait
+      (=:71=), =EvaluationRequest=, =StageDecision=, =DecisionPipeline=, and
+      =CorrectionPlugin::cancel=.
+    - =crates/ah-active-proxy/tests/correction_pipeline.rs= -- the existing
+      plugin harness, with plugin stubs and a body corpus, which this milestone
+      extends rather than duplicates.
+    - =crates/llm-api-proxy/src/scenario/tool_profiles.rs= -- =TodoWrite= in the
+      Claude tool set (=:1842=) and the =todoWrite= mapping (=:2047=).
+    - =tests/tools/mock-agent/src/server.py= -- the Claude tool set (=:639=) and
+      the scenario mapping =todoWrite -> TodoWrite= (=:687=), which is what
+      makes a deterministic real =TodoWrite= call possible and is the reason
+      this milestone has an end-to-end arm.
+    - =ah-lib/guides/Recording-Issues.md= § "Before filing -- in this order",
+      items 2 and 3 -- the two steps the =already recorded= and =planned work=
+      verdicts are.
+
+*** Verification
+    Catalog metadata: =@tag issues= and =@tag active-proxy= on every entry, with
+    =@tag e2e= on the two scenario entries, each on the cell's own doc comment.
+    Specifications named here rather than in a directive:
+    =specs/Agentic-Issue-Tracking.md= § "Proxy Interception of =TodoWrite=" and
+    =specs/Active-Proxy.md= § "Core invariants" and § "Programmable correction
+    interface". Determinism: the classifying fork's verdict is supplied by the
+    scripted LLM the proxy already fronts, so no entry depends on a model's
+    judgement; the end-to-end entries drive the mock agent's existing
+    =todoWrite= mapping, so the tool call is real and only the provider is
+    substituted. The limitation that none of this pins the **tool** is recorded
+    in =** Known testing limitations=.
+
+    - test_name: test_the_classifier_returns_one_of_four_verdicts_and_only_defect_files
+      description: Each verdict produces its own rewrite -- nothing for session-specific, a reference for already-recorded, a milestone deliverable edit for planned work, and a filing for defect -- and no other outcome exists. Fails if the decision is two-way, which collapses already-recorded into defect and splits records, and collapses planned work into defect, which files every intended improvement as a defect
+      status: pending
+      file: crates/ah-active-proxy/src/todo_classifier.rs
+
+    - test_name: test_a_defect_verdict_is_not_reachable_without_a_search
+      description: With the search step made to fail, the classifier returns session-specific rather than defect, and with the search returning an existing record it returns already-recorded. Fails if the search is advisory, since a classifier that skips it cannot distinguish defect from already-recorded and will systematically pick the wrong one -- the failure is silent and compounds
+      status: pending
+      file: crates/ah-active-proxy/src/todo_classifier.rs
+
+    - test_name: test_an_undecided_input_resolves_to_session_specific
+      description: An input the classifier cannot decide resolves to session-specific and the call passes through unchanged. Fails if an undecided input resolves to defect, which trades one recoverable missed filing for a permanent entry in issues/ that only a human reading it will remove -- the asymmetry that sets the tuning target
+      status: pending
+      file: crates/ah-active-proxy/src/todo_classifier.rs
+
+    - test_name: test_the_provider_original_item_survives_the_rewrite
+      description: After a defect rewrite the original TodoWrite item is still retrievable unmodified alongside the correction. Fails if the rewrite mutates the provider-original, which breaks Active Proxy's first core invariant and leaves nothing to audit a wrong classification against
+      status: pending
+      file: crates/ah-active-proxy/src/pipeline.rs
+
+    - test_name: test_the_rewrite_grants_the_session_nothing_it_did_not_have
+      description: A rewrite that would file into a tracker the session may not write to is refused rather than performed, and the refusal is reported as a declined correction rather than as a tool error. Fails if the correction path carries the proxy's authority instead of the session's, which is authority expansion through a tool the agent never called
+      status: pending
+      file: crates/ah-active-proxy/src/pipeline.rs
+
+    - test_name: test_the_plugin_is_off_unless_the_session_selected_it_and_its_rule_ids
+      description: A session in an Active Proxy mode that did not select this plugin sees TodoWrite pass through untouched, and selecting the plugin without its rule ids also passes through. Fails if interception is on by default, since rewriting a tool call into a filing is not a silent-safe operation and an opt-in nobody made is not an opt-in
+      status: pending
+      file: crates/ah-active-proxy/src/pipeline.rs
+
+    - test_name: test_the_classifying_fork_is_discarded_and_does_not_spend_the_launchs_fork_budget
+      description: After a classification the temporary fork is gone and MAX_FORKS_PER_LAUNCH is unspent. Fails if a classification fork counts against the agent's own budget, which lets a chatty todo list exhaust the forks the agent needs for its actual work and makes the interception's cost invisible until the eighth fork is refused
+      status: pending
+      file: crates/ah-active-proxy/src/todo_classifier.rs
+
+    - test_name: test_a_scripted_todo_write_is_classified_and_a_defect_reaches_issues
+      description: A scenario emitting the todoWrite event the mock agent already maps to a real TodoWrite call runs behind the proxy with the plugin selected; a session-specific todo passes through and a long-term defect appears as a conformant artifact under issues/. Fails if the interception holds in the plugin's own tests and not through the proxy, which is the seam this milestone's only mechanism lives at and the only place the four-way contract meets a real tool call
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/todo_write_interception.rs
+
+    - test_name: test_an_unselected_session_is_indistinguishable_from_one_with_no_plugin
+      description: The same scenario run with the plugin unselected produces the same tool calls and the same transcript as a run with no Active Proxy correction at all. Fails if the interception leaves a trace in a session that did not opt in, which is a behaviour change for every existing proxy caller arriving with an upgrade nobody asked for
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/todo_write_interception.rs
