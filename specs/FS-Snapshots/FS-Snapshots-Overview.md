@@ -255,8 +255,19 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 
 **Linux:**
 
-- Daemon socket: `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
+- Daemon socket (system service): `/run/agentharborfsd/ah-fs-snapshots-daemon`
+  - Listened on by the installed service: the `ah-fs-snapshots-daemon.socket` unit of
+    the native packages and installers, or the NixOS `services.agent-harbor` module.
+    The socket is `root:agent-harbor` mode `0660` in a `root`-owned `0750` directory:
+    connecting grants root-level snapshot, clone and mount operations on the daemon's
+    allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
+  - Deliberately not `/run/agent-harbor`, which the enrollment daemon owns.
+- Daemon socket (user-started daemon): `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
   - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`
+- Resolution: a client uses the system socket whenever any entry exists at that path —
+  a stale or inaccessible one included, which then fails socket validation loudly
+  rather than being bypassed — and the user-started socket otherwise. A daemon running
+  as root with no `--socket-path` binds the system socket.
 - FUSE mount: `/run/user/{uid}/agentharborfs`
   - Or: `$XDG_RUNTIME_DIR/agentharborfs`
 
@@ -284,7 +295,26 @@ During development, different git worktrees may contain incompatible modificatio
 - macOS socket: `/var/run/agent-harbor/ah-fs-snapshots-daemon`
 - macOS mount: `/tmp/agentharborfs-fuse-{workspace-id}`
 
-This ensures tests and CLI commands only interact with their worktree's daemon.
+This ensures tests and CLI commands only interact with their worktree's daemon. Dev
+mode never resolves to the Linux system socket.
+
+#### Mount Visibility
+
+Every mount the daemon makes on a client's behalf — a ZFS clone, a Btrfs snapshot, a
+FUSE mount — exists to be used by that client, so it MUST be installed in the mount
+namespace the client runs in, normally the host's initial one. A client MUST verify
+that a mount the daemon reports is visible to it (for ZFS, `zfs mount` in the client's
+own namespace) and refuse the workspace otherwise.
+
+A service manager configuration for the daemon therefore MUST NOT give it a private
+mount namespace. Under systemd that rules out every filesystem-namespacing directive —
+`ProtectSystem=`, `ProtectHome=`, `PrivateTmp=`, `ReadWritePaths=`, `BindPaths=`,
+`PrivateMounts=yes` and the like — even combined with `MountFlags=shared`: mounts made
+inside such a namespace do not reach the host (measured on systemd 257). Hardening
+that does not namespace the filesystem (`RestrictAddressFamilies=`,
+`LockPersonality=`, `RestrictRealtime=`, `SystemCallArchitectures=`) remains
+appropriate. `scripts/check-snapshot-daemon-units.sh` enforces this for the packaged
+units.
 
 #### Environment Variable Overrides
 

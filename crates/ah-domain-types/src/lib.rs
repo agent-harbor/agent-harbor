@@ -100,3 +100,5 @@ pub use workspace::{
     get_default_mount_point, get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash,
     workspace_identifier, zfs_clone_mount_component,
 };
+#[cfg(target_os = "linux")]
+pub use workspace::{LINUX_SYSTEM_SOCKET_DIR, select_linux_production_socket};

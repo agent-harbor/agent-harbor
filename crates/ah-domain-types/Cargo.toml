@@ -55,6 +55,8 @@ jsonschema = "0.29"
 # Serializer::is_human_readable() and switches to a JSON-bytes envelope
 # so postcard never has to call serialize_any on serde_json::Value.
 postcard = { version = "1", features = ["use-std"] }
+# Socket-selection tests bind real Unix sockets in a private directory.
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
 [target.'cfg(unix)'.dependencies]

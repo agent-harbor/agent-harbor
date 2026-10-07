@@ -1548,9 +1548,11 @@ impl ZfsProvider {
                 supports_cow_overlay: false,
                 notes: vec![
                     format!("ZFS dataset detected: {dataset}"),
-                    "ZFS snapshots daemon is not available; start it with \
-                     `just start-ah-fs-snapshots-daemon` or enable the \
-                     ah-fs-snapshots-daemon system service"
+                    "ZFS snapshots daemon is not available; enable the \
+                     ah-fs-snapshots-daemon system service (on Linux its socket \
+                     is /run/agentharborfsd/ah-fs-snapshots-daemon and only \
+                     members of the agent-harbor group may use it), or start a \
+                     development daemon with `just start-ah-fs-snapshots-daemon`"
                         .to_string(),
                     reason,
                 ],

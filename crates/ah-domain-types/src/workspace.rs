@@ -11,7 +11,10 @@
 //! # Dev Mode vs Production
 //!
 //! In **production**, a single daemon instance handles all workspaces on the machine,
-//! using well-known system paths (e.g., `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`).
+//! using well-known system paths. On Linux that is the machine-wide
+//! `/run/agentharborfsd/ah-fs-snapshots-daemon` of an installed system service,
+//! falling back to the per-user `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
+//! of a daemon the user started when no service is installed.
 //!
 //! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), paths are
 //! isolated per git worktree. This is necessary because different worktrees may
@@ -121,6 +124,45 @@ pub fn get_worktree_suffix() -> Option<String> {
     current_workspace_identifier()
 }
 
+/// Directory holding the machine-wide `ah-fs-snapshots-daemon` socket on Linux.
+///
+/// A system service — the NixOS module or the packaged systemd units — listens
+/// here so every user on the machine reaches the same privileged daemon. It is
+/// the per-user `$XDG_RUNTIME_DIR/agentharborfsd` moved to `/run`, and it is
+/// deliberately *not* `/run/agent-harbor`: that directory belongs to the
+/// enrollment daemon (owned by `ah-enroll`, and removed with its
+/// `RuntimeDirectory` when that service stops), and a socket whose directory
+/// another account owns fails the client's trust check.
+#[cfg(target_os = "linux")]
+pub const LINUX_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
+
+/// Choose the production Linux socket from its two candidates.
+///
+/// A daemon running as root binds the machine-wide `system` socket: that is
+/// what a system service is. A client uses `system` whenever *any* entry exists
+/// there — including a stale or untrusted one, which socket validation then
+/// rejects loudly — because an installed service is authoritative and must
+/// never be silently bypassed. Only when nothing is installed does a client
+/// fall back to the `per_user` socket of a daemon the user started themselves.
+#[cfg(target_os = "linux")]
+pub fn select_linux_production_socket(
+    system: PathBuf,
+    per_user: PathBuf,
+    running_as_root: bool,
+) -> PathBuf {
+    let system_entry_exists = match std::fs::symlink_metadata(&system) {
+        Ok(_) => true,
+        // Anything other than a clean "not found" (e.g. EACCES on the
+        // directory) means something is installed there.
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if running_as_root || system_entry_exists {
+        system
+    } else {
+        per_user
+    }
+}
+
 /// Configuration for daemon path resolution.
 #[derive(Debug, Clone)]
 pub struct DaemonPaths {
@@ -217,8 +259,21 @@ impl DaemonPaths {
         } else {
             self.socket_base.clone()
         };
+        let per_user = base.join(&self.socket_name);
 
-        base.join(&self.socket_name)
+        // Production Linux has one privileged daemon per machine, installed as a
+        // system service (specs/FS-Snapshots/FS-Snapshots-Overview.md, "Linux").
+        // Dev mode keeps its per-worktree socket so a worktree carrying daemon
+        // changes never talks to the installed daemon.
+        #[cfg(target_os = "linux")]
+        if !is_dev_mode() {
+            let system = Path::new(LINUX_SYSTEM_SOCKET_DIR).join(&self.socket_name);
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let running_as_root = unsafe { libc::geteuid() } == 0;
+            return select_linux_production_socket(system, per_user, running_as_root);
+        }
+
+        per_user
     }
 
     /// Get the full mount point path, applying worktree isolation if in dev mode.
@@ -373,6 +428,67 @@ mod tests {
             zfs_clone_mount_component(&second)
         );
         assert_eq!(zfs_clone_mount_component(&first).len(), 96 + 1 + 64);
+    }
+
+    /// Production Linux clients must reach an installed machine-wide daemon
+    /// (issues/2026-10-07-linux-clients-never-find-a-machine-wide-snapshots-daemon.md)
+    /// without ever bypassing one. Real sockets and real directory permissions,
+    /// no mocks: the decision is a filesystem observation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_production_socket_prefers_an_installed_system_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let system_dir = temp.path().join("run-agentharborfsd");
+        let system = system_dir.join("ah-fs-snapshots-daemon");
+        let per_user = temp.path().join("agentharborfsd/ah-fs-snapshots-daemon");
+
+        // Nothing installed: a client uses the socket of a daemon it started.
+        assert_eq!(
+            select_linux_production_socket(system.clone(), per_user.clone(), false),
+            per_user
+        );
+        // A daemon running as root is the system service and binds the
+        // machine-wide socket even before it exists.
+        assert_eq!(
+            select_linux_production_socket(system.clone(), per_user.clone(), true),
+            system
+        );
+
+        // An installed, listening service wins over the per-user socket.
+        std::fs::create_dir_all(&system_dir).expect("create system dir");
+        let listener = UnixListener::bind(&system).expect("bind system socket");
+        assert_eq!(
+            select_linux_production_socket(system.clone(), per_user.clone(), false),
+            system
+        );
+
+        // A stale entry is still authoritative: socket validation must reject
+        // it loudly instead of the client silently using another daemon.
+        drop(listener);
+        assert!(
+            system.exists(),
+            "dropping a listener leaves its socket node"
+        );
+        assert_eq!(
+            select_linux_production_socket(system.clone(), per_user.clone(), false),
+            system
+        );
+
+        // A user outside the service's access group cannot stat the socket
+        // (the module makes the directory 0750 root:<group>). That EACCES means
+        // a service is installed, so it must not read as "absent". Root
+        // ignores directory permissions, so this leg only runs unprivileged.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&system_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("lock system dir");
+            let selected = select_linux_production_socket(system.clone(), per_user.clone(), false);
+            std::fs::set_permissions(&system_dir, std::fs::Permissions::from_mode(0o750))
+                .expect("unlock system dir");
+            assert_eq!(selected, system);
+        }
     }
 
     #[test]

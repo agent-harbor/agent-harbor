@@ -36,7 +36,9 @@ pub use ah_domain_types::workspace::{
     workspace_identifier,
 };
 
-/// Default path to the daemon socket on Linux.
+/// Historical fixed socket path. Nothing resolves to it any more: socket
+/// discovery goes through [`get_default_socket_path`]. Kept only so external
+/// code that named the constant still compiles.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon";
 
 /// Get the platform-specific default socket path for the daemon.
@@ -203,9 +205,12 @@ impl DaemonClient {
     ///
     /// Resolution order:
     /// 1. ``AH_FS_SNAPSHOTS_DAEMON_SOCKET`` env var, if set and non-empty.
-    /// 2. ``get_default_socket_path()`` (worktree-derived).
+    /// 2. ``get_default_socket_path()``: in dev mode the worktree-isolated
+    ///    socket; in production on Linux the machine-wide
+    ///    ``/run/agentharborfsd/ah-fs-snapshots-daemon`` whenever a system service
+    ///    has installed anything there, else the per-user socket.
     /// 3. On Linux, the exact pre-AgentHarborFS-rename path for the same
-    ///    worktree, but only while that path is an existing Unix socket.
+    ///    worktree, but only while nothing exists at the path from step 2.
     pub fn new() -> Self {
         let socket_path = std::env::var(Self::SOCKET_ENV_VAR)
             .ok()
