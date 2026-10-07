@@ -1,0 +1,93 @@
+---
+title: Login Surface Lifecycle — Heartbeat & Idle Reaping
+status: Draft
+last_updated: 2026-10-06
+related:
+  - Interactive-Login-Requests.md
+  - Hard-Credential-Enrollment-and-Transfer.md
+  - Credential-Automation.md
+---
+
+# Login Surface Lifecycle — Heartbeat & Idle Reaping
+
+Interactive login surfaces (a nested headless Sway + wayvnc + noVNC + real
+Chromium, one per `LoginRequest`) are **resources** and must get the no-leaks
+treatment: spawned on demand, kept alive while a viewer is actually watching,
+and reaped a grace period after the viewer stops — never leaked when a tab is
+closed or a request is withdrawn.
+
+## Problem with the prior model
+
+The surface lifetime was tied **only** to the `LoginRequest` status (alive while
+`pending`), with no viewer signal:
+
+- **Abandoned-tab leak:** closing the viewer tab without pressing Cancel left the
+  request `pending`, so the surface (Chromium + Sway + wayvnc) lived forever.
+- **Withdraw leak:** `withdraw` removed the registry entry and killed the
+  registered host PIDs, but never signalled the `ah desktop login-session`
+  process — its Chromium/Sway lingered.
+- No resource bound: idle surfaces accumulated (one real Chromium each).
+
+`viewerCount` existed on `RemoteViewStatus` but was never wired to real
+connections or to lifetime.
+
+## Model
+
+A surface is **demand-driven and heartbeat-kept**:
+
+1. **Spawn on demand.** Creating a `pending` login request auto-provisions the
+   surface (existing `AH_LOGIN_AUTO_PROVISION` path). An initial heartbeat is
+   stamped at spawn.
+2. **Heartbeat.** While the WebUI surface panel is mounted it POSTs
+   `/api/v1/login-requests/{id}/surface/heartbeat` every ~10 s. Each heartbeat
+   stamps `last_seen = now` in a request-scoped sidecar
+   (`{registry}/login-heartbeat-{id}`), owner-checked against the request.
+3. **Respawn on view.** If a heartbeat arrives for a `pending` request whose
+   surface is no longer live (reaped while idle, or died), the heartbeat
+   re-provisions it. Combined with resume-on-refresh, re-opening a parked login
+   seamlessly brings its surface back.
+4. **Idle reap.** A daemon background sweep (every ~15 s) reaps any surface whose
+   `now − last_seen > grace` (default **90 s**, `AH_LOGIN_SURFACE_IDLE_GRACE_MS`)
+   by signalling the login-session (SIGINT → its own clean teardown; SIGKILL
+   backstop), killing registered host PIDs, and removing the entry + sidecars.
+   The `LoginRequest` stays durable; the surface respawns on the next heartbeat.
+5. **Immediate reap on terminal.** `complete` / `withdraw` / `expire` reap the
+   surface right away (fixes the withdraw leak).
+
+The grace window (90 s ≫ 10 s heartbeat) absorbs reloads, brief network blips,
+and the resume-on-refresh gap without tearing the surface down.
+
+## Mechanism
+
+- **Process-group teardown.** The login-session is spawned in its own process
+  group (`setsid`), and its PID recorded at `{registry}/login-pid-{id}`. Reaping
+  sends SIGINT to it (triggering its existing Ctrl-C teardown, which removes the
+  registry entry and kills its host group), then after a short grace SIGKILLs the
+  group as a backstop; registered host PIDs from the entry are killed too.
+- **Sidecars** (daemon-owned, alongside the surface registry):
+  - `login-heartbeat-{id}` — `last_seen` epoch-ms (viewer liveness).
+  - `login-pid-{id}` — the login-session PID/PGID (for reaping).
+- **Reaper** mirrors the existing sweeper pattern
+  (`spawn_auto_approval_reaper`): a `tokio::interval` task spawned at daemon
+  start, with a single-tick `run_login_surface_reap_sweep` seam for tests.
+
+## API
+
+`POST /api/v1/login-requests/{id}/surface/heartbeat`
+- Owner-checked (the request's authenticated tenant, same rule as the
+  `/novnc/{id}/` proxy).
+- Stamps `last_seen`; re-provisions the surface if the request is `pending` and
+  no live surface exists.
+- `204 No Content` on success; `404` if the request is unknown to the caller;
+  `409`/no-op if the request is already terminal.
+
+rest-client: `heartbeatLoginSurface(requestId)`. The WebUI surface panel pings it
+on a ~10 s interval while mounted and stops on close/unmount.
+
+## Milestone slices
+
+- **L1** — sidecars + heartbeat endpoint + rest-client + panel heartbeat ping.
+- **L2** — idle reaper (sweep + grace) + setsid/pid-record + reap-on-terminal.
+- **L3** — respawn-on-heartbeat for a reaped-but-still-pending request.
+- **L4** (follow-up) — wire real `viewerCount` from noVNC proxy connect/disconnect;
+  spawn strictly on first view rather than on create.

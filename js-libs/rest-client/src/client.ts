@@ -5470,6 +5470,22 @@ export class ApiClient {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
   }
 
+  /**
+   * Sends a viewer-liveness heartbeat for a login request's surface.
+   *
+   * Backed by `POST /api/v1/login-requests/{id}/surface/heartbeat`. The WebUI
+   * surface panel pings this on a ~10s interval while mounted; each ping keeps
+   * the surface warm (resetting the idle-reap grace) and respawns it on view if
+   * it was reaped while idle. See `specs/Login-Surface-Lifecycle.md`.
+   *
+   * @param requestId - Login request id
+   */
+  async heartbeatLoginSurface(requestId: string): Promise<void> {
+    await this.request(`/login-requests/${requestId}/surface/heartbeat`, {
+      method: 'POST',
+    });
+  }
+
   // ===========================================================================
   // Session-Sharing M9 — Moderated Driving (Suggest-and-Approve)
   // ===========================================================================

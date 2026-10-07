@@ -11,7 +11,7 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { createEffect, createResource, createSignal, For, onMount, Show } from 'solid-js';
+import { createEffect, createResource, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import type {
   CredentialHealthView,
   CredentialFactorView,
@@ -232,6 +232,19 @@ export default function PortalCredentialsPage() {
   };
   onMount(() => {
     void resumePendingLogin();
+  });
+
+  // Viewer-liveness heartbeat: while a login surface is active, ping the backend
+  // every ~10s so the idle reaper keeps it alive; stop on close/unmount so an
+  // abandoned surface is reaped after the grace window. See
+  // specs/Login-Surface-Lifecycle.md.
+  createEffect(() => {
+    const active = activeLogin();
+    if (!active) return;
+    const ping = () => void apiClient.heartbeatLoginSurface(active.id).catch(() => {});
+    ping();
+    const timer = setInterval(ping, 10000);
+    onCleanup(() => clearInterval(timer));
   });
 
   // Fullscreen + keyboard capture for the live surface. Browser-reserved

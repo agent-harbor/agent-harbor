@@ -34,6 +34,7 @@ use ah_rest_api_contract::{
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
+    http::StatusCode,
 };
 use tracing::warn;
 
@@ -260,6 +261,7 @@ pub(crate) fn build_login_session_args(
     owner: &str,
     provider: &str,
     browser: &str,
+    novnc: &str,
 ) -> Vec<String> {
     vec![
         "desktop".to_string(),
@@ -272,7 +274,29 @@ pub(crate) fn build_login_session_args(
         provider.to_string(),
         "--browser".to_string(),
         browser.to_string(),
+        // Per-request loopback noVNC bind. The CLI default is a single shared
+        // 127.0.0.1:6080, so two login-sessions (or a leaked one) collide on it
+        // and the newer surface has no working noVNC bridge ("Failed to connect
+        // to server" in the viewer). Giving each request its own free port keeps
+        // concurrent and back-to-back logins independent; the actual bind is
+        // recorded in the request's surface registry entry, which the
+        // `/novnc/{id}/` proxy resolves.
+        "--novnc".to_string(),
+        novnc.to_string(),
     ]
+}
+
+/// Pick a free loopback TCP port for a per-request noVNC bind by briefly binding
+/// `127.0.0.1:0` and reading back the assigned port. Falls back to the shared
+/// default on failure (no worse than the previous behavior).
+fn pick_free_novnc_endpoint() -> String {
+    match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => match listener.local_addr() {
+            Ok(addr) => format!("127.0.0.1:{}", addr.port()),
+            Err(_) => "127.0.0.1:6080".to_string(),
+        },
+        Err(_) => "127.0.0.1:6080".to_string(),
+    }
 }
 
 /// Best-effort, opt-in auto-provision of the interactive login surface for a
@@ -301,7 +325,9 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
         }
     };
     let login_id = record.id.0;
-    let args = build_login_session_args(&login_id.to_string(), owner, &record.provider, &browser);
+    let novnc = pick_free_novnc_endpoint();
+    let args =
+        build_login_session_args(&login_id.to_string(), owner, &record.provider, &browser, &novnc);
 
     // Capture the login-session's stdout+stderr to a durable, per-request log
     // file rather than letting it inherit the daemon's fds (ephemeral, shared,
@@ -333,8 +359,27 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
             }
         }
     }
+    // Run the login-session in its OWN process group (session leader) so the
+    // idle reaper and terminal teardown can reap the whole surface tree by
+    // process group (Login-Surface-Lifecycle). SIGINT to it triggers the
+    // login-session's existing Ctrl-C teardown; SIGKILL to the group is the
+    // backstop. setsid is async-signal-safe (the only call before exec).
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     match command.spawn() {
         Ok(child) => {
+            // Record the PID so the reaper/teardown can signal it, and stamp an
+            // initial heartbeat so a never-viewed surface is reaped after grace.
+            if let Some(pid) = child.id() {
+                record_login_session_pid(&login_id.to_string(), pid);
+            }
+            touch_surface_heartbeat(&login_id.to_string());
             // Detach: the login-session outlives this request and reaps itself on
             // completion. We deliberately do not await the child here.
             drop(child);
@@ -365,6 +410,201 @@ fn login_session_log_path(request_id: &str) -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join("logs"))
         .unwrap_or_else(std::env::temp_dir);
     Some(base.join(format!("login-session-{request_id}.log")))
+}
+
+// ===========================================================================
+// Login surface lifecycle — heartbeat & idle reaping
+// (specs/Login-Surface-Lifecycle.md)
+// ===========================================================================
+
+/// How often the idle-reap sweep runs.
+const LOGIN_SURFACE_REAP_TICK: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Default idle grace: a surface with no heartbeat for this long is reaped.
+/// 90s ≫ the ~10s viewer heartbeat, so reloads/blips don't tear it down.
+const LOGIN_SURFACE_IDLE_GRACE_MS: u64 = 90_000;
+
+fn login_surface_idle_grace_ms() -> u64 {
+    std::env::var("AH_LOGIN_SURFACE_IDLE_GRACE_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(LOGIN_SURFACE_IDLE_GRACE_MS)
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Request-scoped sidecar path `{registry}/login-{kind}-{id}`, directory-escape
+/// safe. Lives alongside the surface registry entries.
+fn surface_sidecar_path(kind: &str, request_id: &str) -> Option<std::path::PathBuf> {
+    if request_id.is_empty()
+        || request_id
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
+        || request_id == ".."
+        || request_id == "."
+    {
+        return None;
+    }
+    Some(ah_domain_types::login_surface::registry_dir().join(format!("login-{kind}-{request_id}")))
+}
+
+/// Record the login-session PID (also its process-group id, since it is a
+/// session leader) so the reaper/teardown can signal it.
+fn record_login_session_pid(request_id: &str, pid: u32) {
+    if let Some(path) = surface_sidecar_path("pid", request_id) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, pid.to_string());
+    }
+}
+
+fn read_login_session_pid(request_id: &str) -> Option<u32> {
+    let path = surface_sidecar_path("pid", request_id)?;
+    std::fs::read_to_string(&path).ok()?.trim().parse().ok()
+}
+
+/// Stamp `last_seen = now` for a request's surface (viewer liveness).
+fn touch_surface_heartbeat(request_id: &str) {
+    if let Some(path) = surface_sidecar_path("heartbeat", request_id) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&path, now_epoch_ms().to_string());
+    }
+}
+
+fn read_surface_heartbeat_ms(request_id: &str) -> Option<u64> {
+    let path = surface_sidecar_path("heartbeat", request_id)?;
+    std::fs::read_to_string(&path).ok()?.trim().parse().ok()
+}
+
+fn clear_surface_sidecars(request_id: &str) {
+    for kind in ["pid", "heartbeat"] {
+        if let Some(path) = surface_sidecar_path(kind, request_id) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Whether a PID is still alive (signal 0 probe).
+fn pid_alive(pid: u32) -> bool {
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+/// Reap a request's surface: graceful SIGINT to the login-session (its own
+/// Ctrl-C teardown removes the registry entry and kills its host tree), then a
+/// SIGKILL process-group backstop, plus the registered host PIDs, then clear the
+/// sidecars. Idempotent and best-effort.
+async fn reap_login_surface(request_id: &str) {
+    let login_pid = read_login_session_pid(request_id);
+    if let Some(pid) = login_pid {
+        // SIGINT → the login-session's graceful teardown path.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
+    }
+    // Backstop: kill the registered host PIDs (wayvnc/noVNC) directly.
+    if let Some(entry) = ah_domain_types::login_surface::load_entry(request_id) {
+        for p in entry.pids {
+            unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+    // Give the graceful teardown a moment, then SIGKILL the whole group.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    if let Some(pid) = login_pid {
+        if pid_alive(pid) {
+            // Negative pid → kill the process group (session leader via setsid).
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        }
+    }
+    // Remove the registry entry (if the login-session didn't) + sidecars.
+    if let Some(path) = ah_domain_types::login_surface::entry_path(request_id) {
+        let _ = std::fs::remove_file(&path);
+    }
+    clear_surface_sidecars(request_id);
+    tracing::info!(request_id, "reaped login surface");
+}
+
+/// One idle-reap pass: reap every surface whose heartbeat is older than the
+/// grace window. Exposed as a seam so tests can drive a single deterministic
+/// tick. Returns the ids reaped.
+pub async fn run_login_surface_reap_sweep() -> Vec<String> {
+    let grace = login_surface_idle_grace_ms();
+    let now = now_epoch_ms();
+    let dir = ah_domain_types::login_surface::registry_dir();
+    let mut reaped = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return reaped;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Heartbeat sidecars are named `login-heartbeat-{id}`.
+        let Some(id) = name.strip_prefix("login-heartbeat-") else {
+            continue;
+        };
+        let last_seen = read_surface_heartbeat_ms(id).unwrap_or(0);
+        if now.saturating_sub(last_seen) > grace {
+            reap_login_surface(id).await;
+            reaped.push(id.to_string());
+        }
+    }
+    reaped
+}
+
+/// Spawn the idle-surface reaper (mirrors `spawn_auto_approval_reaper`): a
+/// background task that reaps idle login surfaces every `LOGIN_SURFACE_REAP_TICK`.
+pub fn spawn_login_surface_reaper() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(LOGIN_SURFACE_REAP_TICK);
+        ticker.tick().await; // skip the immediate first tick
+        loop {
+            ticker.tick().await;
+            let _ = run_login_surface_reap_sweep().await;
+        }
+    })
+}
+
+/// POST /api/v1/login-requests/{id}/surface/heartbeat
+///
+/// Viewer liveness ping (Login-Surface-Lifecycle). While the WebUI surface panel
+/// is mounted it calls this every ~10s. Each call stamps `last_seen = now` so the
+/// idle reaper keeps the surface alive; if the request is still `pending` but the
+/// surface was reaped (idle) or died, it re-provisions it. Tenant-scoped like the
+/// `/novnc/{id}/` proxy: a request owned by another tenant is invisible (404).
+pub async fn post_login_surface_heartbeat(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(login_id): Path<String>,
+) -> ServerResult<StatusCode> {
+    let id = parse_login_id(&login_id)?;
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
+    let record = store
+        .get(id)
+        .await?
+        .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
+
+    // A terminal request has no live surface to keep warm — no-op.
+    if record.is_terminal() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    touch_surface_heartbeat(&login_id);
+
+    // Respawn-on-view: if the surface was reaped while idle (or died), bring it
+    // back for the returning viewer. Gated by the same `AH_LOGIN_AUTO_PROVISION`
+    // flag as the create-time spawn.
+    let surface_live = read_login_session_pid(&login_id).map(pid_alive).unwrap_or(false);
+    if !surface_live {
+        maybe_auto_provision_login_surface(&record, tenant_ctx.org_id().as_str());
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Deliver a synthetic "login completed / authenticated" message into the bound
@@ -841,6 +1081,16 @@ pub async fn transition_login_request(
         deliver_login_completion_to_session(&state, &record).await;
     }
 
+    // Immediate reap on any terminal transition (Login-Surface-Lifecycle): the
+    // surface is a resource owned by the request, so completing/withdrawing/
+    // expiring it reaps the login-session + its Chromium/Sway right away rather
+    // than leaking them (the prior withdraw-leak). Spawned so the SIGKILL
+    // backstop delay never blocks the transition response. Best-effort.
+    {
+        let reap_id = login_id.clone();
+        tokio::spawn(async move { reap_login_surface(&reap_id).await });
+    }
+
     Ok(Json(TransitionLoginResponse {
         id: record.id.0.to_string(),
         status: db_to_contract_status(&record.status),
@@ -859,7 +1109,8 @@ mod auto_provision_tests {
     /// the `/novnc/` proxy later enforces), driving a real Chromium.
     #[test]
     fn login_session_args_are_keyed_by_request_id_owner_and_provider() {
-        let args = build_login_session_args("42", "org-abc", "chatgpt", "real-chromium");
+        let args =
+            build_login_session_args("42", "org-abc", "chatgpt", "real-chromium", "127.0.0.1:7013");
         assert_eq!(
             args,
             vec![
@@ -873,6 +1124,8 @@ mod auto_provision_tests {
                 "chatgpt",
                 "--browser",
                 "real-chromium",
+                "--novnc",
+                "127.0.0.1:7013",
             ]
         );
         // The request id keys the /novnc/{id}/ proxy scope, the owner is the
@@ -882,5 +1135,8 @@ mod auto_provision_tests {
         let owner = args.iter().position(|a| a == "--owner").map(|i| &args[i + 1]);
         assert_eq!(owner.map(String::as_str), Some("org-abc"));
         assert!(args.iter().any(|a| a == "real-chromium"));
+        // Each request gets its own loopback noVNC bind (not the shared 6080).
+        let novnc = args.iter().position(|a| a == "--novnc").map(|i| &args[i + 1]);
+        assert_eq!(novnc.map(String::as_str), Some("127.0.0.1:7013"));
     }
 }

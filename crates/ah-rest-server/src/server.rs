@@ -282,6 +282,17 @@ impl Server {
             dependency_tasks.push(reaper.abort_handle());
         }
 
+        // Login-Surface-Lifecycle: spawn the idle-surface reaper. It ticks every
+        // ~15s and reaps any interactive login surface whose viewer heartbeat has
+        // gone stale past the grace window (default 90s), so abandoned surfaces
+        // (closed tab, dropped viewer) don't leak a real Chromium/Sway. The
+        // surface respawns on the next heartbeat. Lives for the process lifetime;
+        // tests drive a single tick via `handlers::login::run_login_surface_reap_sweep`.
+        if start_unported_global_supervisors {
+            let surface_reaper = crate::handlers::login::spawn_login_surface_reaper();
+            dependency_tasks.push(surface_reaper.abort_handle());
+        }
+
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
         // `MailboxPollSupervisor`.  One worker per active install row
@@ -981,6 +992,12 @@ impl Server {
             .route(
                 "/login-capabilities/:provider",
                 get(handlers::login::get_login_capabilities),
+            )
+            // POST /login-requests/{id}/surface/heartbeat - viewer liveness ping
+            // that keeps the surface warm and respawns it on view (idle reaper).
+            .route(
+                "/login-requests/:id/surface/heartbeat",
+                post(handlers::login::post_login_surface_heartbeat),
             )
             // POST /login-requests/{id}/transition - complete/withdraw/expire
             .route(
