@@ -287,6 +287,37 @@ stackable_hooks::hook! {
                 } else {
                     false
                 };
+                // A directory the session may not remove refuses the
+                // disposition here, as NTFS refuses it at this call
+                // (`ERROR_DIR_NOT_EMPTY`; `check_delete_disposition`).
+                if delete {
+                    match super::hooks::check_delete_disposition(&entry) {
+                        super::hooks::DeleteDispositionCheck::Allowed => {}
+                        super::hooks::DeleteDispositionCheck::Refused(resp) => {
+                            let code = daemon_error_to_win32(&resp);
+                            log_hook_str(
+                                "SetFileInformationByHandle",
+                                Some(&original_path),
+                                None,
+                                "FileDispositionInfo[refused]",
+                                Outcome::Error(code),
+                            );
+                            set_last_error(code);
+                            return 0;
+                        }
+                        super::hooks::DeleteDispositionCheck::Unreachable => {
+                            log_hook_str(
+                                "SetFileInformationByHandle",
+                                Some(&original_path),
+                                None,
+                                "FileDispositionInfo[refused]",
+                                Outcome::Error(ERROR_GEN_FAILURE),
+                            );
+                            set_last_error(ERROR_GEN_FAILURE);
+                            return 0;
+                        }
+                    }
+                }
                 // M3.10: if the HANDLE isn't in our local map (it
                 // may have been duplicated cross-process from
                 // another process), ask the daemon to resolve it

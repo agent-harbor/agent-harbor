@@ -243,6 +243,14 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // The delete-disposition check is a verb of the Windows interpose
+            // daemon, never of this host.
+            Request::RmdirCheck(_) => Ok(Response::error(
+                "Directory-removal checks are not supported by the FSKit host control service"
+                    .into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
         }
     }
 

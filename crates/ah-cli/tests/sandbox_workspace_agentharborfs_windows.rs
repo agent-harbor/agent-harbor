@@ -11587,20 +11587,34 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
 ///
 ///  * `RemoveDirectoryW` of `full` and of `full\sub` (lower-only, not
 ///    empty) — refused, and both still list their entries afterwards;
-///  * removing `full` through its handle (`FileDispositionInfo`, as the
-///    MSYS2 runtime's `rmdir` does) — `full` is still there afterwards (what
-///    the disposition call itself returns is a separate, open issue);
+///  * removing `full` through its handle, by every API that sets a delete
+///    disposition — `SetFileInformationByHandle(FileDispositionInfo)` and
+///    `(FileDispositionInfoEx)` (the MSYS2 runtime's `rmdir` sets the
+///    latter), `NtSetInformationFile(FileDispositionInformation)` and
+///    `(FileDispositionInformationEx)` — refused at that call,
+///    `ERROR_DIR_NOT_EMPTY` / `STATUS_DIRECTORY_NOT_EMPTY`, and `full` is
+///    still there afterwards; opened `FILE_DELETE_ON_CLOSE`, the open
+///    succeeds and `full` survives the close, as on the host
+///    (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>);
+///  * `hd\<api>` (lower-only, one file each) removed through its handle by
+///    each of the same five APIs once its file is deleted — accepted, and
+///    gone after the close;
 ///  * `two` after one of its files is deleted — refused; after both — removed,
-///    and it stays gone (the final listing of `rd` holds `full` alone);
+///    and it stays gone (the final listing of `rd` holds `full` and `hd`);
 ///  * `mixed` with a file created in the session beside `low.txt` — refused;
 ///    with only `low.txt` left — refused; with both deleted — removed.
 ///
-/// The host workspace is unchanged afterwards. Until this test's commit a
-/// lower-only directory was removed without looking inside it, so the first
+/// The host workspace is unchanged afterwards. Until 0943c0a7d a lower-only
+/// directory was removed without looking inside it, so the first
 /// `RemoveDirectoryW` succeeded and `full`'s whole tree vanished from the
-/// session
-/// (`issues/2026-10-06-removing-a-workspace-directory-does-not-check-that-it-is-empty.md`,
-/// closed by this test's commit).
+/// session. Until the commit that added the `hd` and the other disposition
+/// rows, setting a delete disposition on `full` succeeded on both transports
+/// (the interpose shim, which serves the session's workspace handles on both,
+/// passed it to the kernel on the directory's empty backstore object), and a
+/// `FILE_DELETE_ON_CLOSE` open removed nothing (the daemon's open of the
+/// object does not carry the flag), so `hd\on-close` survived its close
+/// (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`,
+/// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
     const TEST: &str = "a_workspace_directory_is_removed_only_when_empty";
@@ -11609,8 +11623,28 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
     const STEPS: &[(&str, &str, &str, &str)] = &[
         ("rmdir", "RM_FULL", "full", ""),
         ("rmdir", "RM_SUB", r"full\sub", ""),
-        ("rmdir-disposition", "RMD_FULL", "full", ""),
+        ("rmdir-disposition", "RMD_FULL", "full", "info"),
+        ("rmdir-disposition", "RMD_FULL_EX", "full", "info-ex"),
+        ("rmdir-disposition", "RMD_FULL_NT", "full", "nt"),
+        ("rmdir-disposition", "RMD_FULL_NTEX", "full", "nt-ex"),
+        ("rmdir-disposition", "RMD_FULL_DOC", "full", "on-close"),
         ("list", "LS_FULL", "full", ""),
+        ("delete", "DEL_HD_INFO", r"hd\info\x.txt", ""),
+        ("rmdir-disposition", "RMD_HD_INFO", r"hd\info", "info"),
+        ("delete", "DEL_HD_EX", r"hd\info-ex\x.txt", ""),
+        ("rmdir-disposition", "RMD_HD_EX", r"hd\info-ex", "info-ex"),
+        ("delete", "DEL_HD_NT", r"hd\nt\x.txt", ""),
+        ("rmdir-disposition", "RMD_HD_NT", r"hd\nt", "nt"),
+        ("delete", "DEL_HD_NTEX", r"hd\nt-ex\x.txt", ""),
+        ("rmdir-disposition", "RMD_HD_NTEX", r"hd\nt-ex", "nt-ex"),
+        ("delete", "DEL_HD_DOC", r"hd\on-close\x.txt", ""),
+        (
+            "rmdir-disposition",
+            "RMD_HD_DOC",
+            r"hd\on-close",
+            "on-close",
+        ),
+        ("list", "LS_HD", "hd", ""),
         ("list", "LS_SUB", r"full\sub", ""),
         ("delete", "DEL_ONE", r"two\one.txt", ""),
         ("rmdir", "RM_TWO_HALF", "two", ""),
@@ -11626,19 +11660,27 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
         ("list", "LS_RD", "", ""),
     ];
 
+    /// The files of the tree every run starts from.
+    const TREE_FILES: &[(&str, &str)] = &[
+        (r"full\a.txt", "A"),
+        (r"full\sub\inner.txt", "INNER"),
+        (r"two\one.txt", "ONE"),
+        (r"two\two.txt", "TWO"),
+        (r"mixed\low.txt", "LOW"),
+        (r"hd\info\x.txt", "X"),
+        (r"hd\info-ex\x.txt", "X"),
+        (r"hd\nt\x.txt", "X"),
+        (r"hd\nt-ex\x.txt", "X"),
+        (r"hd\on-close\x.txt", "X"),
+    ];
+
     /// The tree every run starts from, under `dir`.
     fn make_tree(dir: &std::path::Path) {
-        for sub in [r"full\sub", "two", "mixed"] {
-            std::fs::create_dir_all(dir.join(sub)).expect("tree directory");
-        }
-        for (file, content) in [
-            (r"full\a.txt", "A"),
-            (r"full\sub\inner.txt", "INNER"),
-            (r"two\one.txt", "ONE"),
-            (r"two\two.txt", "TWO"),
-            (r"mixed\low.txt", "LOW"),
-        ] {
-            std::fs::write(dir.join(file), content).expect("tree file");
+        for (file, content) in TREE_FILES {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().expect("a tree file has a parent"))
+                .expect("tree directory");
+            std::fs::write(file, content).expect("tree file");
         }
     }
 
@@ -11690,6 +11732,17 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
         ("RM_FULL", "ERR:145"),
         ("RM_SUB", "ERR:145"),
         ("RMD_FULL_SET", "ERR:145"),
+        ("RMD_FULL_EX_SET", "ERR:145"),
+        ("RMD_FULL_NT_SET", "ERR:0xc0000101"),
+        ("RMD_FULL_NTEX_SET", "ERR:0xc0000101"),
+        ("RMD_FULL_DOC_SET", "OK"),
+        ("RMD_HD_INFO_SET", "OK"),
+        ("RMD_HD_INFO_AFTER", "ERR:2"),
+        ("RMD_HD_EX_AFTER", "ERR:2"),
+        ("RMD_HD_NT_AFTER", "ERR:2"),
+        ("RMD_HD_NTEX_AFTER", "ERR:2"),
+        ("RMD_HD_DOC_SET", "OK"),
+        ("RMD_HD_DOC_AFTER", "ERR:2"),
         ("RM_TWO_HALF", "ERR:145"),
         ("RM_TWO", "OK"),
         ("RM_MIXED_BOTH", "ERR:145"),
@@ -11748,15 +11801,6 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
         for (key, want) in &host {
             let cell = got.get(key).map(String::as_str).unwrap_or("<missing>");
             lines.push(format!("  {key}: host={want} sandbox={cell}"));
-            // What setting the disposition returns is the shim's answer, not
-            // the branch's: it passes the call to the object behind the
-            // handle, which is empty, so it succeeds where the host refuses
-            // (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
-            // The removal itself is the branch's, and `RMD_FULL_AFTER` holds
-            // it to the host's: the directory is still there.
-            if key == "RMD_FULL_SET" {
-                continue;
-            }
             if cell != want {
                 violations.push(format!(
                     "({label}) {key}: the sandbox reports `{cell}`, the host `{want}`"
@@ -11765,13 +11809,7 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
         }
 
         // Nothing reached the host workspace.
-        for file in [
-            r"full\a.txt",
-            r"full\sub\inner.txt",
-            r"two\one.txt",
-            r"two\two.txt",
-            r"mixed\low.txt",
-        ] {
+        for (file, _) in TREE_FILES {
             if !dir.join(file).is_file() {
                 violations.push(format!("({label}) the host's {file} is gone"));
             }

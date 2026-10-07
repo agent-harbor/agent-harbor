@@ -777,11 +777,10 @@ pub(crate) fn nt_to_posix_flags(
         _ => 0,
     };
 
-    // FILE_DELETE_ON_CLOSE is not directly expressible in POSIX flags;
-    // we lose that semantic in the daemon-side open (it's a handle-based
-    // hint that will need its own dispatch via SetInformationFile when
-    // the handle-map work lands).
-    let _ = create_options & (FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE);
+    // FILE_DELETE_ON_CLOSE is not expressible in POSIX flags: the daemon's
+    // open does not carry it, and `nt_fd_open_via_daemon` marks the
+    // registered handle delete-on-close instead.
+    let _ = create_options & FILE_NON_DIRECTORY_FILE;
 
     // FILE_DIRECTORY_FILE: caller wants a directory.  Without this bit
     // the daemon's `fd_open_windows_resolve` would materialise the upper-
@@ -961,6 +960,9 @@ unsafe fn nt_fd_open_via_daemon(
             // reparse tag, a workspace object's identity (§ 5.8 "File
             // identity"; `super::file_identity`).
             super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
+            if (create_options & FILE_DELETE_ON_CLOSE) != 0 {
+                super::hooks::mark_delete_on_close(api, handle, abs_path);
+            }
             super::hooks::honor_inheritance(handle, inherit);
             // What the open did, as the host reports it: the daemon says
             // whether it made the file (`nt_open_information`).
@@ -1862,6 +1864,48 @@ stackable_hooks::hook! {
                 } else {
                     false
                 };
+                // A directory the session may not remove refuses the
+                // disposition here, as NTFS refuses it at this call
+                // (`check_delete_disposition`); the kernel would answer for
+                // the directory's backstore copy, not for the session's
+                // view. `FILE_DISPOSITION_FLAG_ON_CLOSE` asks for the
+                // delete-on-close state instead, which is the kernel's to
+                // accept or refuse, and judged at the close.
+                const FILE_DISPOSITION_FLAG_ON_CLOSE: u32 = 0x08;
+                let on_close = cls == file_info_class::FILE_DISPOSITION_INFORMATION_EX
+                    && !FileInformation.is_null()
+                    && Length >= 4
+                    && unsafe { std::ptr::read_unaligned(FileInformation as *const u32) }
+                        & FILE_DISPOSITION_FLAG_ON_CLOSE
+                        != 0;
+                if delete && !on_close {
+                    match super::hooks::check_delete_disposition(&entry) {
+                        super::hooks::DeleteDispositionCheck::Allowed => {}
+                        super::hooks::DeleteDispositionCheck::Refused(resp) => {
+                            let status = daemon_error_to_ntstatus(&resp);
+                            log_hook_str(
+                                "NtSetInformationFile",
+                                Some(&original_path),
+                                None,
+                                "FileDispositionInfo[refused]",
+                                Outcome::Error(status as u32),
+                            );
+                            write_iosb(IoStatusBlock, status, 0);
+                            return status;
+                        }
+                        super::hooks::DeleteDispositionCheck::Unreachable => {
+                            log_hook_str(
+                                "NtSetInformationFile",
+                                Some(&original_path),
+                                None,
+                                "FileDispositionInfo[refused]",
+                                Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
+                            );
+                            write_iosb(IoStatusBlock, STATUS_DAEMON_UNREACHABLE, 0);
+                            return STATUS_DAEMON_UNREACHABLE;
+                        }
+                    }
+                }
                 // M3.10: if the HANDLE isn't in our local map (it
                 // may have been duplicated cross-process from
                 // another process), ask the daemon to resolve it

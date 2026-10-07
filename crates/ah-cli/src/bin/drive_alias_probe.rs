@@ -137,9 +137,11 @@
 //! * `delete <key> <path>` — `DeleteFileW`.
 //! * `rmdir <key> <path>` — `RemoveDirectoryW`.
 //! * `mkdir <key> <path>` — `CreateDirectoryW`.
-//! * `rmdir-disposition <key> <path>` — remove a directory as the native API
-//!   (and MSYS/Cygwin `rmdir`) does: open it for `DELETE`, set
-//!   `FileDispositionInfo` (`<key>_SET`), close, and report whether the
+//! * `rmdir-disposition <key> <path> [info|info-ex|nt|nt-ex|on-close]` —
+//!   remove a directory through its handle, as the native API (and
+//!   MSYS/Cygwin `rmdir`) does: open it for `DELETE`, set a delete
+//!   disposition through the named API (`<key>_SET`) — or open it
+//!   `FILE_DELETE_ON_CLOSE` (`on-close`) —, close, and report whether the
 //!   name is still there (`<key>_AFTER`, its attributes or `ERR:2`).
 //! * `missing <key> <path> <spare>` — every path-based call a program makes
 //!   on a name, run on `path`, which does not exist
@@ -1339,33 +1341,99 @@ mod win {
     }
 
     /// `rmdir-disposition`: the directory `path` removed through its handle,
-    /// as `NtSetInformationFile(FileDispositionInformation)` callers (the
-    /// MSYS2/Cygwin runtime's `rmdir`, among others) remove it. The host
-    /// refuses the disposition of a non-empty directory with
-    /// `ERROR_DIR_NOT_EMPTY` (145).
-    fn rmdir_disposition(key: &str, path: &str) {
+    /// the way `how` names:
+    ///
+    /// * `info` (the default) — `SetFileInformationByHandle(FileDispositionInfo)`;
+    /// * `info-ex` — `SetFileInformationByHandle(FileDispositionInfoEx)` with
+    ///   `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`
+    ///   (what the MSYS2/Cygwin runtime's `rmdir` sets);
+    /// * `nt` — `NtSetInformationFile(FileDispositionInformation)`;
+    /// * `nt-ex` — `NtSetInformationFile(FileDispositionInformationEx)`, the
+    ///   same flags as `info-ex`;
+    /// * `on-close` — `CreateFileW` with `FILE_FLAG_DELETE_ON_CLOSE`
+    ///   (`FILE_DELETE_ON_CLOSE`), and nothing set.
+    ///
+    /// `<key>_SET` is what setting the disposition returned (a Win32 code for
+    /// the `info` forms, the `NTSTATUS` in hex for the `nt` forms) or, for
+    /// `on-close`, what the open returned; `<key>_AFTER` is whether the name
+    /// is still there once the handle is closed (its attributes, or `ERR:2`).
+    ///
+    /// The host refuses the disposition of a non-empty directory at the set
+    /// call — `ERROR_DIR_NOT_EMPTY` (145), `STATUS_DIRECTORY_NOT_EMPTY`
+    /// (0xc0000101) — and leaves it in place; a `FILE_DELETE_ON_CLOSE` open of
+    /// one succeeds, and the directory survives the close
+    /// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
+    fn rmdir_disposition(key: &str, path: &str, how: &str) {
         const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        /// `FILE_INFO_BY_HANDLE_CLASS` values.
         const FILE_DISPOSITION_INFO: u32 = 4;
-        let set = with_handle(
-            path,
-            DELETE,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS_,
-            |h| {
-                // FILE_DISPOSITION_INFO: BOOLEAN DeleteFile.
-                let delete: u8 = 1;
-                // SAFETY: `h` is live; the buffer is one BOOLEAN.
-                bool_result(unsafe {
-                    SetFileInformationByHandle(
-                        h,
-                        FILE_DISPOSITION_INFO,
-                        (&delete as *const u8).cast(),
-                        1,
-                    )
-                })
-            },
-        );
-        print_result(&format!("{key}_SET"), set);
+        const FILE_DISPOSITION_INFO_EX: u32 = 21;
+        /// `FILE_INFORMATION_CLASS` values.
+        const FILE_DISPOSITION_INFORMATION: u32 = 13;
+        const FILE_DISPOSITION_INFORMATION_EX: u32 = 64;
+        /// `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`.
+        const EX_FLAGS: u32 = 0x1 | 0x2;
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtSetInformationFile(
+                file_handle: HANDLE,
+                io_status_block: *mut IoStatusBlock,
+                file_information: *const core::ffi::c_void,
+                length: u32,
+                file_information_class: u32,
+            ) -> i32;
+        }
+        let nt_set = |h: HANDLE, class: u32, info: *const core::ffi::c_void, len: u32| {
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: `h` is live and `info` holds `len` bytes.
+            let status = unsafe { NtSetInformationFile(h, &mut iosb, info, len, class) };
+            if status < 0 {
+                Err(format!("{:#010x}", status as u32))
+            } else {
+                Ok(String::new())
+            }
+        };
+        let win32 = |result: Result<String, u32>| result.map_err(|code| code.to_string());
+
+        let delete: u8 = 1;
+        let flags = if how == "on-close" {
+            FILE_FLAG_BACKUP_SEMANTICS_ | FILE_FLAG_DELETE_ON_CLOSE
+        } else {
+            FILE_FLAG_BACKUP_SEMANTICS_
+        };
+        let set: Result<String, String> = match open_with(path, DELETE, OPEN_EXISTING, flags) {
+            Err(code) => Err(code.to_string()),
+            Ok(h) => {
+                let byte = (&delete as *const u8).cast();
+                let ex = (&EX_FLAGS as *const u32).cast();
+                // SAFETY (every arm): `h` is live, and each buffer is the
+                // class's structure — one BOOLEAN or one ULONG of flags.
+                let result = match how {
+                    "" | "info" => win32(bool_result(unsafe {
+                        SetFileInformationByHandle(h, FILE_DISPOSITION_INFO, byte, 1)
+                    })),
+                    "info-ex" => win32(bool_result(unsafe {
+                        SetFileInformationByHandle(h, FILE_DISPOSITION_INFO_EX, ex, 4)
+                    })),
+                    "nt" => nt_set(h, FILE_DISPOSITION_INFORMATION, byte, 1),
+                    "nt-ex" => nt_set(h, FILE_DISPOSITION_INFORMATION_EX, ex, 4),
+                    "on-close" => Ok(String::new()),
+                    other => Err(format!("unknown-form-{other}")),
+                };
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                result
+            }
+        };
+        match set {
+            Ok(_) => println!("{key}_SET=OK"),
+            Err(code) => println!("{key}_SET=ERR:{code}"),
+        }
         print_result(
             &format!("{key}_AFTER"),
             attributes(path).map(|a| format!("{a:#x}")),
@@ -3956,7 +4024,7 @@ mod win {
                 std::process::ExitCode::SUCCESS
             }
             "rmdir-disposition" => {
-                rmdir_disposition(&arg(2), &arg(3));
+                rmdir_disposition(&arg(2), &arg(3), &arg(4));
                 std::process::ExitCode::SUCCESS
             }
             "read" => {

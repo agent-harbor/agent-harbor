@@ -342,3 +342,145 @@ fn interpose_a_directory_with_only_a_branch_entry_left_is_not_removed() {
     ));
     assert_eq!(interpose_list(&s, &s.ws("mixed")), ["new.txt"]);
 }
+
+// ── Asking first: `check_rmdir`, `check_rmdir_in_branch`, `check_host_rmdir` ─
+//
+// A delete disposition on a Windows directory handle
+// (`FileDispositionInformation{,Ex}`) is refused at the set call when the
+// directory may not be removed — NTFS answers `STATUS_DIRECTORY_NOT_EMPTY`
+// there — while the removal itself runs at the last close, which cannot
+// fail. The interpose daemon (`Request::RmdirCheck`) and the WinFsp adapter
+// (`SetDelete`) ask these at the set call. Until 2026-10-06 nothing asked: the
+// disposition of a non-empty workspace directory succeeded and the close then
+// kept the directory
+// (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
+// The check must answer exactly as the removal would, and change nothing.
+
+/// `Ok` or the error's variant, comparable across a check and a removal.
+fn outcome(result: FsResult<()>) -> String {
+    match result {
+        Ok(()) => "Ok".to_string(),
+        Err(FsError::Io(e)) => format!("Io({:?})", e.kind()),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+#[test]
+fn check_rmdir_answers_as_rmdir_would_and_changes_nothing() {
+    let o = Overlay::new();
+    o.create("/mixed/new.txt");
+    o.unlink("/two/one.txt");
+    o.unlink("/two/two.txt");
+    o.unlink("/full/sub/inner.txt");
+
+    // (path, what both must answer): a lower tree, a lower directory emptied
+    // in the branch, one whose branch entry is all that is left of what it
+    // holds, an empty lower one, a missing name and a file.
+    let cases = [
+        ("/full", "DirectoryNotEmpty"),
+        ("/full/sub", "Ok"),
+        ("/two", "Ok"),
+        ("/mixed", "DirectoryNotEmpty"),
+        ("/empty", "Ok"),
+        ("/missing", "NotFound"),
+    ];
+    let root_before = o.list("/");
+    for (dir, want) in cases {
+        let check = outcome(o.core.check_rmdir(&o.pid, dir.as_ref()));
+        assert_eq!(check, want, "check_rmdir {dir}");
+        // The check removed nothing.
+        assert_eq!(o.list("/"), root_before, "after check_rmdir {dir}");
+        if want == "Ok" {
+            assert!(o.exists(dir), "check_rmdir removed {dir}");
+        }
+    }
+    assert_eq!(o.list("/mixed"), ["low.txt", "new.txt"]);
+    // And `rmdir` answers the same.
+    for (dir, want) in cases {
+        assert_eq!(outcome(o.rmdir(dir)), want, "rmdir {dir}");
+    }
+    assert!(!o.exists("/two") && !o.exists("/empty") && !o.exists("/full/sub"));
+}
+
+#[test]
+fn check_rmdir_in_branch_answers_as_rmdir_in_branch_would_and_changes_nothing() {
+    let o = Overlay::new();
+    let snapshot = o.core.snapshot_create(None).expect("snapshot");
+    let branch = o.core.branch_create_from_snapshot(snapshot, None).expect("branch");
+    let p = Path::new;
+    o.core.mkdir_in_branch(branch, &o.pid, p("/mixed"), 0o755).expect("mkdir");
+    o.core.mkdir_in_branch(branch, &o.pid, p("/fresh"), 0o755).expect("mkdir");
+
+    // `mixed` shows the lower `low.txt`; `fresh` is a new, empty directory.
+    for (dir, want) in [("/mixed", "DirectoryNotEmpty"), ("/fresh", "Ok")] {
+        let check = outcome(o.core.check_rmdir_in_branch(branch, &o.pid, p(dir)));
+        assert_eq!(check, want, "check_rmdir_in_branch {dir}");
+        assert!(
+            o.core.getattr_in_branch(branch, &o.pid, p(dir)).is_ok(),
+            "check_rmdir_in_branch removed {dir}"
+        );
+        let removal = outcome(o.core.rmdir_in_branch(branch, &o.pid, p(dir)));
+        assert_eq!(removal, want, "rmdir_in_branch {dir}");
+    }
+}
+
+#[test]
+fn interpose_check_rmdir_answers_as_rmdir_would_and_changes_nothing() {
+    let s = interpose_session();
+    interpose_create(&s, &s.ws("mixed/new.txt"));
+    s.core.unlink(&s.pid, &s.ws("two/one.txt")).expect("unlink");
+    s.core.unlink(&s.pid, &s.ws("two/two.txt")).expect("unlink");
+
+    let cases = [
+        ("full", "DirectoryNotEmpty"),
+        ("mixed", "DirectoryNotEmpty"),
+        ("two", "Ok"),
+        ("empty", "Ok"),
+    ];
+    for (dir, want) in cases {
+        let path = s.ws(dir);
+        assert_eq!(
+            outcome(s.core.check_rmdir(&s.pid, &path)),
+            want,
+            "check_rmdir {dir}"
+        );
+        assert!(
+            s.core.stat(&s.pid, &path).is_ok(),
+            "check_rmdir removed {dir}"
+        );
+    }
+    assert_eq!(interpose_list(&s, &s.ws("mixed")), ["low.txt", "new.txt"]);
+    for (dir, want) in cases {
+        assert_eq!(
+            outcome(s.core.rmdir(&s.pid, &s.ws(dir))),
+            want,
+            "rmdir {dir}"
+        );
+    }
+}
+
+#[test]
+fn check_host_rmdir_answers_as_remove_dir_would_and_changes_nothing() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let full = temp.path().join("full");
+    let empty = temp.path().join("empty");
+    let file = temp.path().join("file.txt");
+    std::fs::create_dir_all(&full).expect("full");
+    std::fs::write(full.join("a.txt"), "A").expect("a.txt");
+    std::fs::create_dir_all(&empty).expect("empty");
+    std::fs::write(&file, "F").expect("file");
+
+    assert_eq!(
+        outcome(FsCore::check_host_rmdir(&full)),
+        "DirectoryNotEmpty"
+    );
+    assert_eq!(outcome(FsCore::check_host_rmdir(&empty)), "Ok");
+    assert_eq!(outcome(FsCore::check_host_rmdir(&file)), "NotADirectory");
+    assert_eq!(
+        outcome(FsCore::check_host_rmdir(&temp.path().join("missing"))),
+        "NotFound"
+    );
+    assert!(full.join("a.txt").is_file() && empty.is_dir() && file.is_file());
+    assert!(std::fs::remove_dir(&full).is_err());
+    std::fs::remove_dir(&empty).expect("the empty directory is removable");
+}

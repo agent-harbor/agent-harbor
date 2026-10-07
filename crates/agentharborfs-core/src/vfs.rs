@@ -154,6 +154,28 @@ impl Default for DirfdMapping {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct NodeId(pub(crate) u64);
 
+/// How [`FsCore::rmdir`] removes a directory, decided by
+/// `FsCore::plan_rmdir` before anything changes.
+enum RmdirPlan {
+    /// A host directory: a writable carve-out, or the session upper of an
+    /// overlay-backed cache (`std::fs::remove_dir`).
+    Host(PathBuf),
+    /// The branch's node: a directory empty in the branch's merged view, or
+    /// a directory link.
+    Node {
+        node_id: NodeId,
+        parent_id: NodeId,
+        name: String,
+        branch: BranchId,
+    },
+    /// A directory link only the lower layer has: whited out, its target
+    /// untouched.
+    LowerLink,
+    /// A plain directory only the lower layer has, empty in the branch's
+    /// view: its backstore shadow removed and the name whited out.
+    LowerDir,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PosixMode {
     owner_uid: u32,
@@ -10787,7 +10809,78 @@ impl FsCore {
         }
     }
 
+    /// Would [`FsCore::rmdir`] remove the directory `path` now? Answers
+    /// exactly what `rmdir` would answer — `DirectoryNotEmpty`, `NotFound`,
+    /// `NotADirectory`, `AccessDenied`, … or `Ok` — without changing
+    /// anything.
+    ///
+    /// For a caller that must report the refusal before the removal happens:
+    /// on Windows a delete disposition (`FileDispositionInformation{,Ex}`,
+    /// `SetFileInformationByHandle(FileDispositionInfo{,Ex})`) is refused at
+    /// the set call when the directory is not empty — NTFS fails it
+    /// `STATUS_DIRECTORY_NOT_EMPTY`
+    /// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>)
+    /// — while the removal itself runs only when the last handle closes, and
+    /// a close cannot fail. The interpose daemon (`Request::RmdirCheck`) and
+    /// the WinFsp adapter (`SetDelete`) ask this at the set call, and the
+    /// close later runs `rmdir` itself: one rule, one implementation
+    /// (`FsCore::plan_rmdir`).
+    pub fn check_rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        self.plan_rmdir(pid, path).map(|_| ())
+    }
+
     pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let (path, plan) = self.plan_rmdir(pid, path)?;
+        let path: &Path = &path;
+        match plan {
+            RmdirPlan::Host(host_path) => match std::fs::remove_dir(&host_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
+                Err(e) => Err(FsError::Io(e)),
+            },
+            RmdirPlan::Node {
+                node_id,
+                parent_id,
+                name,
+                branch,
+            } => {
+                self.unlink_child_from_parent(parent_id, &name);
+                self.remove_backstore_dir_for_path(path);
+                self.record_interpose_backstore_tombstone(pid, path);
+                self.whiteout_lower_after_rmdir(branch, path);
+
+                // Remove the directory node itself to avoid leaking nodes
+                {
+                    let mut nodes = self.nodes.lock().unwrap();
+                    nodes.remove(&node_id);
+                }
+
+                // Emit event
+                let path_str = path.to_string_lossy().to_string();
+                #[cfg(feature = "events")]
+                self.emit_event(EventKind::Removed { path: path_str });
+
+                Ok(())
+            }
+            RmdirPlan::LowerLink => {
+                self.record_whiteout(pid, path);
+                Ok(())
+            }
+            RmdirPlan::LowerDir => {
+                self.remove_backstore_dir_for_path(path);
+                self.record_whiteout(pid, path);
+                Ok(())
+            }
+        }
+    }
+
+    /// Decide what [`FsCore::rmdir`] does to remove `path`, or why it
+    /// refuses, without changing anything. Returns the path with the
+    /// branch's links expanded, which is the one the removal acts on.
+    ///
+    /// Every refusal `rmdir` can give is made here, so [`FsCore::check_rmdir`]
+    /// answers as `rmdir` would.
+    fn plan_rmdir(&self, pid: &PID, path: &Path) -> FsResult<(PathBuf, RmdirPlan)> {
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
         let path: &Path = &expanded;
@@ -10819,18 +10912,12 @@ impl FsCore {
                         let rel = path.strip_prefix(std::path::MAIN_SEPARATOR_STR).unwrap_or(path);
                         backstore.root_path().join(rel)
                     };
-                    return match std::fs::remove_dir(&upper_path) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
-                        Err(e) => Err(FsError::Io(e)),
-                    };
+                    Self::check_host_rmdir(&upper_path)?;
+                    return Ok((expanded.clone(), RmdirPlan::Host(upper_path)));
                 }
                 PathCategory::WritableCarveout => {
-                    return match std::fs::remove_dir(path) {
-                        Ok(()) => Ok(()),
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(FsError::NotFound),
-                        Err(e) => Err(FsError::Io(e)),
-                    };
+                    Self::check_host_rmdir(path)?;
+                    return Ok((expanded.clone(), RmdirPlan::Host(path.to_path_buf())));
                 }
                 PathCategory::Workspace => {
                     // Fall through to normal VFS handling below.
@@ -10867,23 +10954,15 @@ impl FsCore {
 
                 self.check_dir_permissions(pid, parent_id, Some(&node))?;
 
-                self.unlink_child_from_parent(parent_id, &name);
-                self.remove_backstore_dir_for_path(path);
-                self.record_interpose_backstore_tombstone(pid, path);
-                self.whiteout_lower_after_rmdir(branch_id, path);
-
-                // Remove the directory node itself to avoid leaking nodes
-                {
-                    let mut nodes = self.nodes.lock().unwrap();
-                    nodes.remove(&node_id);
-                }
-
-                // Emit event
-                let path_str = path.to_string_lossy().to_string();
-                #[cfg(feature = "events")]
-                self.emit_event(EventKind::Removed { path: path_str });
-
-                Ok(())
+                Ok((
+                    expanded.clone(),
+                    RmdirPlan::Node {
+                        node_id,
+                        parent_id,
+                        name,
+                        branch: branch_id,
+                    },
+                ))
             }
             Err(FsError::NotFound) => {
                 // Directory not in upper layer — record whiteout if it exists in lower
@@ -10896,8 +10975,7 @@ impl FsCore {
                             // target holds does not count.
                             let is_link = attrs.is_symlink;
                             if is_link && self.lower_link_kind(path).is_directory() {
-                                self.record_whiteout(pid, path);
-                                return Ok(());
+                                return Ok((expanded.clone(), RmdirPlan::LowerLink));
                             }
                             // A plain directory only the lower layer has is
                             // removed only when empty in the branch's view:
@@ -10908,9 +10986,7 @@ impl FsCore {
                                 if self.branch_directory_has_entries(branch_id, path, None)? {
                                     return Err(FsError::DirectoryNotEmpty);
                                 }
-                                self.remove_backstore_dir_for_path(path);
-                                self.record_whiteout(pid, path);
-                                return Ok(());
+                                return Ok((expanded.clone(), RmdirPlan::LowerDir));
                             }
                         }
                     }
@@ -10918,6 +10994,32 @@ impl FsCore {
                 Err(FsError::NotFound)
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Would `std::fs::remove_dir` remove the host directory `path` — the
+    /// removal `rmdir` makes in a writable carve-out or an overlay-backed
+    /// cache, and the WinFsp adapter makes in a writable carve-out? It fails
+    /// for a name that does not exist, a non-directory and a directory with
+    /// an entry; a directory link is removed itself, so what its target
+    /// holds does not count. Changes nothing.
+    pub fn check_host_rmdir(path: &Path) -> FsResult<()> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(FsError::NotFound),
+            Err(e) => return Err(FsError::Io(e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if !meta.is_dir() {
+            return Err(FsError::NotADirectory);
+        }
+        let mut entries = std::fs::read_dir(path).map_err(FsError::Io)?;
+        match entries.next() {
+            None => Ok(()),
+            Some(Ok(_)) => Err(FsError::DirectoryNotEmpty),
+            Some(Err(e)) => Err(FsError::Io(e)),
         }
     }
 
@@ -15001,8 +15103,36 @@ impl FsCore {
     // M3: Branch Directory Architecture - _in_branch API variants
     // These methods allow operations on specific branches without binding the process
 
+    /// Would [`FsCore::rmdir_in_branch`] remove the directory `path` of
+    /// `branch` now? Answers exactly what it would, without changing
+    /// anything — see [`FsCore::check_rmdir`] for why a caller asks first.
+    pub fn check_rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        self.plan_rmdir_in_branch(branch, pid, path).map(|_| ())
+    }
+
     /// Remove a directory in a specific branch
     pub fn rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let (node_id, parent_id, name) = self.plan_rmdir_in_branch(branch, pid, path)?;
+        self.unlink_child_from_parent(parent_id, &name);
+        self.nodes.lock().unwrap().remove(&node_id);
+        self.whiteout_lower_after_rmdir(branch, path);
+
+        #[cfg(feature = "events")]
+        self.emit_event(EventKind::Removed {
+            path: path.to_string_lossy().to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// The node [`FsCore::rmdir_in_branch`] removes — with its parent and
+    /// its name there — or why it refuses. Changes nothing.
+    fn plan_rmdir_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(NodeId, NodeId, String)> {
         let user_opt = self.user_for_process(pid);
         let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
 
@@ -15026,16 +15156,7 @@ impl FsCore {
         }
 
         self.check_dir_permissions(pid, parent_id, Some(&node))?;
-        self.unlink_child_from_parent(parent_id, &name);
-        self.nodes.lock().unwrap().remove(&node_id);
-        self.whiteout_lower_after_rmdir(branch, path);
-
-        #[cfg(feature = "events")]
-        self.emit_event(EventKind::Removed {
-            path: path.to_string_lossy().to_string(),
-        });
-
-        Ok(())
+        Ok((node_id, parent_id, name))
     }
 
     /// Unlink a file in a specific branch

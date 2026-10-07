@@ -82,6 +82,18 @@ A change in the branch keeps the host's rules, judged against the session's own 
 workspace directory that is not empty there — lower-layer entries the session has not deleted, or
 entries it created — fails `ERROR_DIR_NOT_EMPTY` (145) as on the host, and one the session has
 emptied is removed ([AgentHarborFS.md § Copy-up Triggers & Whiteouts](../AgentHarborFS/AgentHarborFS.md#copy-up-triggers--whiteouts)).
+The refusal comes where the host gives it. Removing a directory through its handle — setting a
+delete disposition with `SetFileInformationByHandle(FileDispositionInfo{,Ex})` or
+`NtSetInformationFile(FileDispositionInformation{,Ex})`, as the MSYS2 runtime's `rmdir` and `rm -r`
+do — is refused at that call, `ERROR_DIR_NOT_EMPTY` / `STATUS_DIRECTORY_NOT_EMPTY`, and the directory
+stays; the removal itself happens when the last handle closes
+([`FILE_DISPOSITION_INFORMATION_EX`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex)).
+A directory opened `FILE_DELETE_ON_CLOSE` is judged at the close: the open succeeds, and the
+directory goes if it is empty then and silently stays otherwise, as on NTFS. The object behind a
+workspace directory handle is not the merged directory the program sees, so the session's rule
+(`FsCore::check_rmdir`) is asked before the disposition is set: by the interpose shim, which serves a
+sandboxed process's workspace handles on both transports (`Request::RmdirCheck`), and by the WinFsp
+adapter's `SetDelete` for an open of the mounted volume itself.
 
 A name that is not there is reported as on the host, judged against the same view. Windows tells a
 missing **name** — the last component: `ERROR_FILE_NOT_FOUND` (2) / `STATUS_OBJECT_NAME_NOT_FOUND`

@@ -5054,6 +5054,32 @@ pub fn handle_client_connection_with_options(
                                 };
                                 send_response(&mut stream, &response);
                             }
+                            Request::RmdirCheck((_version, check_req)) => {
+                                // A delete disposition set on a directory
+                                // handle (Windows `FileDispositionInformation`
+                                // and `…Ex`) is refused at the set call when
+                                // the directory may not be removed, as NTFS
+                                // refuses it; the removal itself is the
+                                // last close's `Remove`. The rule is
+                                // `rmdir`'s own (`FsCore::check_rmdir`).
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let path = String::from_utf8_lossy(&check_req.path).to_string();
+                                let result = daemon
+                                    .lock()
+                                    .unwrap()
+                                    .core
+                                    .lock()
+                                    .unwrap()
+                                    .check_rmdir(&pid, path.as_ref());
+                                let response = match result {
+                                    Ok(()) => Response::rmdir_check(),
+                                    Err(e) => Response::error(
+                                        format!("rmdir_check failed: {}", e),
+                                        Some(fs_error_to_errno(&e)),
+                                    ),
+                                };
+                                send_response(&mut stream, &response);
+                            }
                             Request::LinkDelete((_version, delete_req)) => {
                                 // Windows-Sandbox-Transparency M3:
                                 // `FSCTL_DELETE_REPARSE_POINT` on a link node

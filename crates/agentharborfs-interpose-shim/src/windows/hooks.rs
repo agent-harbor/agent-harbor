@@ -735,6 +735,9 @@ unsafe fn fd_open_via_daemon(
             // reparse tag, a workspace object's identity (§ 5.8 "File
             // identity"; `super::file_identity`).
             super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
+            if (flags_and_attributes & FILE_FLAG_DELETE_ON_CLOSE_) != 0 {
+                mark_delete_on_close(api, handle, abs_path);
+            }
             honor_inheritance(handle, inherit);
             // What the open did, as the host reports it — last, so nothing
             // above can overwrite it.
@@ -3195,6 +3198,82 @@ pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
 /// authoritatively.  The `kind` parameter is preserved on the
 /// public signature for future telemetry / dispatch splits
 /// without touching call sites again.
+/// `FILE_FLAG_DELETE_ON_CLOSE` (`CreateFileW`'s `dwFlagsAndAttributes`).
+const FILE_FLAG_DELETE_ON_CLOSE_: u32 = 0x0400_0000;
+
+/// A workspace object opened delete-on-close (`CreateFileW` with
+/// `FILE_FLAG_DELETE_ON_CLOSE`, `NtCreateFile` / `NtOpenFile` with
+/// `FILE_DELETE_ON_CLOSE`) goes when its last handle closes
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>).
+/// The daemon opens the object for the shim and its open carries no such
+/// flag, so the handle is marked here as a delete disposition marks it, and
+/// the last close removes the object from the session
+/// (`deferred_unlink_via_daemon`): a file, or a directory that is empty
+/// then. NTFS judges a delete-on-close directory at the close as well: it
+/// accepts the open of a non-empty one and keeps the directory.
+pub(super) fn mark_delete_on_close(api: &'static str, handle: HANDLE, path: &str) {
+    let marked = super::handle_map::get().set_pending_delete(handle, true);
+    log_hook_str(
+        api,
+        Some(path),
+        None,
+        "DeleteOnClose[mark-pending]",
+        if marked {
+            Outcome::Ok
+        } else {
+            Outcome::Error(ERROR_GEN_FAILURE)
+        },
+    );
+}
+
+/// What a delete disposition about to be set on a workspace handle may do
+/// (`DeleteFile = TRUE` through `NtSetInformationFile` or
+/// `SetFileInformationByHandle` with `FileDispositionInformation{,Ex}`).
+pub(super) enum DeleteDispositionCheck {
+    /// Set it: the handle is not a directory's, or the session may remove
+    /// the directory.
+    Allowed,
+    /// Refuse it with this daemon error, as the host refuses the
+    /// disposition of a directory it may not remove (`ENOTEMPTY` →
+    /// `STATUS_DIRECTORY_NOT_EMPTY` / `ERROR_DIR_NOT_EMPTY`).
+    Refused(Response),
+    /// The daemon did not answer; the disposition is refused rather than
+    /// promised.
+    Unreachable,
+}
+
+/// Ask the session whether the directory behind a workspace handle may be
+/// removed, before a delete disposition is set on it.
+///
+/// NTFS refuses the disposition of a non-empty directory at the set call —
+/// `STATUS_DIRECTORY_NOT_EMPTY`
+/// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>,
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_disposition_info>)
+/// — and the removal itself happens at the last close, which cannot fail.
+/// The object behind a workspace directory handle is the directory's
+/// backstore copy, which does not hold what the session sees through the
+/// lower layer, so the kernel cannot be asked: it accepted the disposition
+/// of a directory the session's view says is not empty, and the caller was
+/// told the directory would go while the last close's `Remove` refused it
+/// (`Local-Sandboxing-on-Windows.md` § 1.2). The daemon answers with the
+/// rule `rmdir` applies (`Request::RmdirCheck` → `FsCore::check_rmdir`).
+///
+/// A file handle is not asked about: a file's disposition is the kernel's
+/// to accept, and the removal its last close's.
+pub(super) fn check_delete_disposition(
+    entry: &super::handle_map::HandleEntry,
+) -> DeleteDispositionCheck {
+    if entry.kind != super::handle_map::HandleKind::Directory {
+        return DeleteDispositionCheck::Allowed;
+    }
+    let path = entry.original_path.to_string_lossy().into_owned();
+    match send_daemon_request(Request::rmdir_check(path)) {
+        Some(Ok(Response::RmdirCheck(_))) => DeleteDispositionCheck::Allowed,
+        Some(Ok(resp @ Response::Error(_))) => DeleteDispositionCheck::Refused(resp),
+        _ => DeleteDispositionCheck::Unreachable,
+    }
+}
+
 pub(super) fn deferred_unlink_via_daemon(
     api: &'static str,
     original_path: &std::ffi::OsStr,

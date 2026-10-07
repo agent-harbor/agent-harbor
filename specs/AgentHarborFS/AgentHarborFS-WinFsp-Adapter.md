@@ -86,7 +86,7 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
   - `FsCore::truncate(h, NewSize)`; update `FileInfo`.
 
 - CanDelete(FileSystem, FileContext, FileName)
-  - For files: ok. For directories: ensure empty via `readdir`.
+  - Not implemented: `SetDelete` takes precedence and makes the same check.
 
 - Rename(FileSystem, FileContext, FileName, NewFileName, ReplaceIfExists)
   - `FsCore::rename(from, to, replace)`.
@@ -114,7 +114,8 @@ Below is the WinFsp entry‑point list (from winfsp.h) and the corresponding Age
   - Note: `branch.bind` does not exist in WinFsp mode; branch resolution is path-based.
 
 - SetDelete(FileSystem, FileContext, FileName, DeleteFile)
-  - Mark for delete‑on‑close (adapter flag). On cleanup of last handle, call `FsCore::unlink(path)` if not already hidden.
+  - Mark for delete‑on‑close (adapter flag). On cleanup of last handle, call `FsCore::unlink(path)` (a directory: `FsCore::rmdir` / `rmdir_in_branch`) if not already hidden.
+  - Setting it on a directory first asks whether the removal `Close` will make may happen — `FsCore::check_rmdir`, `check_rmdir_in_branch`, or `check_host_rmdir` in a writable carve-out — and refuses a directory that is not empty in the branch's merged view with `STATUS_DIRECTORY_NOT_EMPTY`, at that call, as NTFS does ([`FILE_DISPOSITION_INFORMATION_EX`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex); [Local-Sandboxing-on-Windows.md](../Sandboxing/Local-Sandboxing-on-Windows.md) § 1.2). WinFsp does not call `SetDelete` for a `FILE_DELETE_ON_CLOSE` open; that directory is judged at `Close` alone, which keeps a non-empty one, as NTFS does.
 
 - CreateEx / OverwriteEx / GetEa / SetEa
   - If EA supported: map to xattr via `xattr_*` on core. Otherwise return `STATUS_NOT_IMPLEMENTED`. Ensure CreateEx precedence over Create when present.

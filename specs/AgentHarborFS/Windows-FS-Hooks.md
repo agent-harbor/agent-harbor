@@ -33,10 +33,15 @@ It does **not** make interpose the faster Windows transport overall: every _path
 - **FD-based mutations:** `SetFileInformationByHandle` for:
   - `FileRenameInfo` / `FileRenameInfoEx`
   - `FileLinkInfo` / `FileLinkInfoEx`
-  - `FileDispositionInfo` / `FileDispositionInfoEx` (delete / delete-on-close)
+  - `FileDispositionInfo` / `FileDispositionInfoEx` (delete / delete-on-close) — on a workspace
+    directory, refused at the set call when the session may not remove it (`Request::RmdirCheck`),
+    as NTFS refuses a non-empty directory; the removal itself runs at the last close
   - `FileEndOfFileInfo`, `FileAllocationInfo`, `FileValidDataLengthInfo`
 
 - **NT:** `NtSetInformationFile` (covers the same info classes)
+- **Delete-on-close opens:** `CreateFileW` with `FILE_FLAG_DELETE_ON_CLOSE` and `NtCreateFile` /
+  `NtOpenFile` with `FILE_DELETE_ON_CLOSE` mark the handle as a disposition does; the last close
+  removes the object from the session (a directory only when empty then)
 
 > This is the core of enforcing **copy-up, whiteouts, and branch semantics** even when the app already holds a real NTFS handle.
 

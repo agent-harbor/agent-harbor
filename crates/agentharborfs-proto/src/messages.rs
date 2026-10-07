@@ -256,6 +256,23 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     LinkDelete((Vec<u8>, LinkDeleteRequest)),
+    /// May the directory at a path be removed now? Answered by the same rule
+    /// `Rmdir` applies (`FsCore::check_rmdir`), without removing anything:
+    /// [`Response::RmdirCheck`] when it may, or `Response::Error` with the
+    /// errno `Rmdir` would fail with (`ENOTEMPTY` for a directory that is not
+    /// empty in the session's view).
+    ///
+    /// Sent by the Windows shim when a delete disposition is set on a
+    /// workspace directory handle (`NtSetInformationFile` /
+    /// `SetFileInformationByHandle` with `FileDispositionInformation{,Ex}`):
+    /// NTFS refuses the disposition of a non-empty directory at that call
+    /// (`STATUS_DIRECTORY_NOT_EMPTY`), while the removal itself runs only at
+    /// the last close (`Request::Remove`), which cannot report a failure
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2).
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    RmdirCheck((Vec<u8>, RmdirCheckRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -459,6 +476,9 @@ pub enum Response {
     LinkQuery(LinkQueryResponse),
     /// Reply to [`Request::LinkDelete`] (empty on success).
     LinkDelete(LinkDeleteResponse),
+    /// Reply to [`Request::RmdirCheck`] when the directory may be removed
+    /// (empty).
+    RmdirCheck(RmdirCheckResponse),
 }
 
 /// Error response
@@ -890,6 +910,16 @@ pub struct LinkDeleteRequest {
 /// [`Response::LinkDelete`] payload (empty on success).
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct LinkDeleteResponse {}
+
+/// [`Request::RmdirCheck`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct RmdirCheckRequest {
+    pub path: Vec<u8>,
+}
+
+/// [`Response::RmdirCheck`] payload (empty: the directory may be removed).
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct RmdirCheckResponse {}
 
 /// What the process that passes a workspace HANDLE to another process knows
 /// about it beyond its value — carried by an announcement
@@ -2988,6 +3018,16 @@ impl Request {
         ))
     }
 
+    /// [`Request::RmdirCheck`]: may the directory at `path` be removed now?
+    pub fn rmdir_check(path: String) -> Self {
+        Self::RmdirCheck((
+            b"1".to_vec(),
+            RmdirCheckRequest {
+                path: path.into_bytes(),
+            },
+        ))
+    }
+
     pub fn mkfifo(path: String, mode: u32) -> Self {
         Self::Mkfifo((
             b"1".to_vec(),
@@ -3485,6 +3525,10 @@ impl Response {
 
     pub fn rmdir() -> Self {
         Self::Rmdir(RmdirResponse {})
+    }
+
+    pub fn rmdir_check() -> Self {
+        Self::RmdirCheck(RmdirCheckResponse {})
     }
 
     pub fn mkfifo() -> Self {

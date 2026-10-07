@@ -2119,6 +2119,55 @@ impl AgentHarborFsWinFsp {
         Self::map_fs_error(err)
     }
 
+    /// May the directory behind `context` be removed? Asked by `set_delete`
+    /// when a delete disposition is set on a directory handle
+    /// (`FileDispositionInformation{,Ex}`): NTFS refuses the disposition of a
+    /// non-empty directory at that call with `STATUS_DIRECTORY_NOT_EMPTY`
+    /// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>),
+    /// and `close`, which makes the removal, cannot report one. Answers for
+    /// exactly the removal `close` makes: the host directory of a writable
+    /// carve-out (`FsCore::check_host_rmdir`), a branch directory
+    /// (`FsCore::check_rmdir_in_branch`; a link node is removed itself, so
+    /// it is not asked about) or a workspace directory
+    /// (`FsCore::check_rmdir`) — the rule `rmdir` applies, in the branch's
+    /// merged view (`Local-Sandboxing-on-Windows.md` § 1.2).
+    ///
+    /// WinFsp does not call `SetDelete` for an open with
+    /// `FILE_DELETE_ON_CLOSE`; such a directory is judged by `close` alone,
+    /// which keeps a non-empty one, as NTFS does.
+    fn check_directory_removal(&self, context: &FileContext) -> WinFspResult<()> {
+        let result = if let Some(ref pt) = context.passthrough {
+            // A read-only passthrough handle was refused above as a write.
+            if !pt.writable {
+                return Ok(());
+            }
+            FsCore::check_host_rmdir(&pt.host_path)
+        } else {
+            match self.resolve_context_path(&context.path) {
+                ResolvedPath::BranchPath(branch_id, branch_path) => {
+                    let pid = self.get_client_pid();
+                    if self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok() {
+                        return Ok(());
+                    }
+                    self.core.check_rmdir_in_branch(branch_id, &pid, &branch_path)
+                }
+                ResolvedPath::WorkspacePath(ws_path) => {
+                    let pid = self.get_client_pid();
+                    self.core.check_rmdir(&pid, &ws_path)
+                }
+                // Ghost dirs, branch container, root, control dir: `close`
+                // removes nothing there.
+                _ => return Ok(()),
+            }
+        };
+        result.map_err(|err| match err {
+            agentharborfs_core::FsError::DirectoryNotEmpty => {
+                FspError::NTSTATUS(STATUS_DIRECTORY_NOT_EMPTY)
+            }
+            other => Self::map_fs_error(other),
+        })
+    }
+
     fn map_fs_error(err: agentharborfs_core::FsError) -> FspError {
         use agentharborfs_core::FsError;
         match err {
@@ -3563,13 +3612,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             return;
         }
 
-        let virtual_path = PathBuf::from(if context.path.starts_with('\\') {
-            context.path
-        } else {
-            format!("\\{}", context.path)
-        });
-
-        match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
+        match self.resolve_context_path(&context.path) {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
                 // Deleting a link removes the link, never its target; a link
@@ -3985,6 +4028,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // if the target is now classified read-only.
         if delete_file {
             self.deny_if_readonly_write_by_context_path(&context.path)?;
+            if context.is_dir {
+                self.check_directory_removal(context)?;
+            }
         }
         let mut pending = context
             .pending_delete
@@ -8644,5 +8690,129 @@ mod overwrite_tests {
             );
             f.host.close(context);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod delete_disposition_tests {
+    //! `SetDelete` on a directory (`FileDispositionInformation{,Ex}`): NTFS
+    //! refuses the disposition of a directory that is not empty at that call
+    //! with `STATUS_DIRECTORY_NOT_EMPTY`
+    //! (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>),
+    //! and the removal `Close` makes later cannot report a failure. Until
+    //! 2026-10-06 `SetDelete` did not look: a non-empty workspace directory's
+    //! disposition succeeded, and the close then kept it
+    //! (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
+    //!
+    //! The check answers as the removal `Close` makes would: for a branch
+    //! path that is `rmdir_in_branch`, which cannot yet remove a directory
+    //! only the lower layer has
+    //! (`issues/2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory.md`),
+    //! so these cases use directories made in the branch.
+    use super::overwrite_tests::{Fixture, fixture, with_open_file_info};
+    use super::*;
+
+    const DELETE_ACCESS: FILE_ACCESS_RIGHTS = 0x0001_0000;
+
+    fn not_empty(result: WinFspResult<()>) -> bool {
+        matches!(result, Err(FspError::NTSTATUS(status)) if status == STATUS_DIRECTORY_NOT_EMPTY)
+    }
+
+    /// `Create` of `host` as WinFsp hands it to the adapter: a directory when
+    /// `directory`, a file otherwise.
+    fn create(f: &Fixture, host: &Path, directory: bool) -> FileContext {
+        let name = f.branch_name(host);
+        let attributes = if directory {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        with_open_file_info(|info| {
+            f.host.create(
+                &name,
+                0,
+                FILE_READ_DATA | FILE_WRITE_DATA | DELETE_ACCESS,
+                attributes,
+                None,
+                0,
+                None,
+                false,
+                info,
+            )
+        })
+        .unwrap_or_else(|e| panic!("create {}: {e:?}", host.display()))
+    }
+
+    /// Set the disposition on `context` and close it as the last handle.
+    fn delete_and_close(f: &Fixture, context: FileContext, host: &Path) -> WinFspResult<()> {
+        let result = f.host.set_delete(&context, &f.branch_name(host), true);
+        let flags = if result.is_ok() {
+            FspCleanupFlags::FspCleanupDelete as u32
+        } else {
+            0
+        };
+        f.host.cleanup(&context, None, flags);
+        f.host.close(context);
+        result
+    }
+
+    /// A branch directory (made in the session, so the branch-explicit
+    /// `rmdir_in_branch` the adapter's close uses can remove it).
+    #[test]
+    fn a_branch_directory_delete_disposition_is_refused_while_it_has_an_entry() {
+        let f = fixture();
+        let dir = f.workspace.join("made");
+        let file = dir.join("x.txt");
+        let context = create(&f, &dir, true);
+        f.host.cleanup(&context, None, 0);
+        f.host.close(context);
+        let context = create(&f, &file, false);
+        f.host.cleanup(&context, None, 0);
+        f.host.close(context);
+
+        let context = f.open(&dir, DELETE_ACCESS).expect("open the directory");
+        let name = f.branch_name(&dir);
+        assert!(
+            not_empty(f.host.set_delete(&context, &name, true)),
+            "the disposition of a directory with an entry must be refused"
+        );
+        // Clearing a disposition is always allowed.
+        f.host.set_delete(&context, &name, false).expect("clear");
+        f.host.cleanup(&context, None, 0);
+        f.host.close(context);
+        f.open(&file, FILE_READ_DATA).expect("x.txt is still there");
+
+        // Once its file is gone the directory may go, and goes at the close.
+        let context = f.open(&file, DELETE_ACCESS).expect("open x.txt");
+        delete_and_close(&f, context, &file).expect("delete x.txt");
+        let context = f.open(&dir, DELETE_ACCESS).expect("open the directory");
+        delete_and_close(&f, context, &dir).expect("an empty directory's disposition");
+        assert!(
+            matches!(f.open(&dir, DELETE_ACCESS), Err(FspError::NTSTATUS(s)) if s == STATUS_OBJECT_NAME_NOT_FOUND),
+            "the directory is gone from the branch after the close"
+        );
+        // Nothing reached the host.
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_carveout_directory_delete_disposition_is_refused_while_it_has_entries() {
+        let f = fixture();
+        let full = f.carveout.join("sub");
+        let empty = f.carveout.join("esub");
+        std::fs::create_dir_all(&full).expect("carve-out dir");
+        std::fs::write(full.join("x.txt"), "X").expect("seed");
+        std::fs::create_dir_all(&empty).expect("carve-out dir");
+
+        let context = f.open(&full, DELETE_ACCESS).expect("open");
+        assert!(not_empty(delete_and_close(&f, context, &full)));
+        assert!(full.join("x.txt").is_file());
+
+        let context = f.open(&empty, DELETE_ACCESS).expect("open");
+        delete_and_close(&f, context, &empty).expect("empty carve-out dir");
+        assert!(
+            !empty.exists(),
+            "the empty carve-out directory is removed on the host"
+        );
     }
 }
