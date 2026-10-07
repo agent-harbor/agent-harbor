@@ -11883,6 +11883,311 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
     );
 }
 
+/// **What the session removed from the workspace stays removed on every
+/// call, and the name can be made again** (`Local-Sandboxing-on-Windows.md`
+/// § 1.2 — a removal in the workspace is a change in the branch, and within
+/// the boundary the software sees an ordinary Windows system;
+/// `specs/AgentHarborFS/AgentHarborFS.md` § "Copy-up Triggers & Whiteouts").
+///
+/// The host workspace holds, before the session, directories `rd\ld*` (one
+/// file each) and files `rd\lf*.txt` — objects only the branch's lower layer
+/// has — and, for the MSYS2 part, `rd\m2\{one,two}.txt`, `rd\mf.txt` and
+/// `rd\tree\{x.txt,d\y.txt}`. The same script runs on an identical host copy
+/// and, in the session, on the interpose transport (§ 5.8 map on) and the
+/// WinFsp transport, and every answer must be the host's. It removes every
+/// lower directory (its file, then itself), deletes every lower file, and
+/// makes and removes a directory of its own (`sd`); then
+///
+///  * the first call on a removed name, each on its own name so none sees
+///    another's effect: a second `RemoveDirectoryW` / `DeleteFileW`,
+///    `CreateDirectoryW` (and a listing of what it made),
+///    `CreateFileW(CREATE_NEW)`, `NtCreateFile(FILE_CREATE)`, a create of a
+///    child under the removed directory, a listing of the removed directory,
+///    a read of the deleted file;
+///  * `drive_alias_probe missing` on the removed lower directory, the deleted
+///    lower file, the removed session directory and a child under a removed
+///    directory: every path-based call in turn (`FindFirstFileW`,
+///    `GetFileAttributes{,Ex}W`, `CreateFileW(OPEN_EXISTING)`, `NtOpenFile`,
+///    `NtQueryAttributesFile`, `RemoveDirectoryW`, `DeleteFileW`,
+///    `MoveFileExW` from and to it, `CreateDirectoryW`,
+///    `CreateFileW(CREATE_NEW)`, `NtCreateFile(FILE_CREATE)`);
+///  * the listing of `rd`, and the names made again: the directory is new
+///    and empty, the file holds what the session wrote;
+///  * MSYS2 (`rm`, `rmdir`, `rm -r`, `ls`, `test -d`, `[ -e ]`, `cat`,
+///    `mkdir`) on a removed directory, a deleted file and a removed tree.
+///
+/// The host workspace is unchanged afterwards. Until the commit that added
+/// this test the Windows interpose open — which serves the session's
+/// workspace opens on both transports — found a removed lower object in the
+/// lower layer without looking at the branch's whiteouts and copied it up
+/// again: every open of it succeeded, a second removal succeeded, an
+/// exclusive create failed `ERROR_FILE_EXISTS` /
+/// `STATUS_OBJECT_NAME_COLLISION`, and MSYS2 listed and `test -d`'d a
+/// directory it had removed
+/// (`issues/2026-10-06-opening-a-removed-workspace-directory-brings-it-back.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
+    const TEST: &str = "a_removed_workspace_object_stays_removed";
+    /// The lower directories removed in the session, one per first call.
+    const LOWER_DIRS: &[&str] = &["ld", "ld_rm", "ld_mk", "ld_cn", "ld_nt", "ld_ch", "ld_ls"];
+    /// The lower files deleted in the session.
+    const LOWER_FILES: &[&str] = &["lf", "lf_cn", "lf_rd", "lf_del"];
+    /// The probe calls after the removals, in order: (subcommand, key, path
+    /// relative to `rd`, extra arguments; `@spare` is `rd\spare.txt`).
+    const STEPS: &[(&str, &str, &str, &[&str])] = &[
+        ("rmdir", "FIRST_LD_RMDIR", "ld_rm", &[]),
+        ("mkdir", "FIRST_LD_MKDIR", "ld_mk", &[]),
+        ("list", "FIRST_LD_MKDIR_LIST", "ld_mk", &[]),
+        ("open", "FIRST_LD_CREATE_NEW", "ld_cn", &["CREATE_NEW"]),
+        ("open", "FIRST_LD_FILE_CREATE", "ld_nt", &["FILE_CREATE"]),
+        ("write", "FIRST_LD_CHILD", r"ld_ch\new.txt", &["N"]),
+        ("list", "FIRST_LD_LIST", "ld_ls", &[]),
+        ("open", "FIRST_LF_CREATE_NEW", "lf_cn.txt", &["CREATE_NEW"]),
+        ("read", "FIRST_LF_READ_AFTER_CN", "lf_cn.txt", &[]),
+        ("read", "FIRST_LF_READ", "lf_rd.txt", &[]),
+        ("delete", "FIRST_LF_DELETE", "lf_del.txt", &[]),
+        ("missing", "LD", "ld", &["@spare"]),
+        ("missing", "LF", "lf.txt", &["@spare"]),
+        ("missing", "SD", "sd", &["@spare"]),
+        ("missing", "LDCHILD", r"ld_rm\new.txt", &["@spare"]),
+        ("list", "LIST_RD", "", &[]),
+        ("mkdir", "AGAIN_LD_MKDIR", "ld", &[]),
+        ("list", "AGAIN_LD_LIST", "ld", &[]),
+        ("write", "AGAIN_LF_WRITE", "lf.txt", &["NEW"]),
+        ("read", "AGAIN_LF_READ", "lf.txt", &[]),
+        ("list", "AGAIN_LIST_RD", "", &[]),
+    ];
+    /// The MSYS2 part, run in `rd`.
+    const MSYS: &str = "rm m2/one.txt m2/two.txt; rmdir m2; echo MSYS_RMDIR=$?; \
+        echo MSYS_LS_PARENT=$(ls -A . | tr '\\n' ' '); \
+        ls -a m2 >/dev/null 2>&1; echo MSYS_LS_REMOVED=$?; \
+        test -d m2; echo MSYS_TEST_D=$?; \
+        [ -e m2 ]; echo MSYS_TEST_E=$?; \
+        rmdir m2 2>/dev/null; echo MSYS_RMDIR_AGAIN=$?; \
+        mkdir m2; echo MSYS_MKDIR_AGAIN=$?; \
+        echo MSYS_LS_AGAIN=$(ls -A m2 | tr '\\n' ' '); \
+        rm mf.txt; [ -e mf.txt ]; echo MSYS_FILE_TEST_E=$?; \
+        cat mf.txt >/dev/null 2>&1; echo MSYS_FILE_CAT=$?; \
+        rm -r tree; echo MSYS_RM_R=$?; \
+        [ -e tree ]; echo MSYS_TREE_TEST_E=$?; \
+        ls tree >/dev/null 2>&1; echo MSYS_TREE_LS=$?; ";
+
+    /// The files of the tree every run starts from, relative to `rd`.
+    fn tree_files() -> Vec<(String, &'static str)> {
+        let mut files: Vec<(String, &str)> =
+            LOWER_DIRS.iter().map(|d| (format!(r"{d}\x.txt"), "X")).collect();
+        files.extend(LOWER_FILES.iter().map(|f| (format!("{f}.txt"), "LOWER")));
+        for (file, content) in [
+            ("spare.txt", "SPARE"),
+            (r"m2\one.txt", "1"),
+            (r"m2\two.txt", "2"),
+            ("mf.txt", "MF"),
+            (r"tree\x.txt", "x"),
+            (r"tree\d\y.txt", "y"),
+        ] {
+            files.push((file.to_string(), content));
+        }
+        files
+    }
+
+    fn make_tree(rd: &std::path::Path) {
+        for (file, content) in tree_files() {
+            let file = rd.join(file);
+            std::fs::create_dir_all(file.parent().expect("a tree file has a parent"))
+                .expect("tree directory");
+            std::fs::write(file, content).expect("tree file");
+        }
+    }
+
+    /// The whole script on the tree at `rd`, with the probe at `probe`.
+    fn script(probe: &std::path::Path, rd: &std::path::Path) -> String {
+        let at = |rel: &str| -> String {
+            let path = match rel {
+                "" => rd.to_path_buf(),
+                "@spare" => rd.join("spare.txt"),
+                rel => rd.join(rel),
+            };
+            bash_single_quote(&path.to_string_lossy())
+        };
+        let call = |sub: &str, key: &str, rel: &str, extra: &[&str]| -> String {
+            let mut words = vec![sub.to_string(), key.to_string(), at(rel)];
+            words.extend(extra.iter().map(|e| {
+                if e.starts_with('@') {
+                    at(e)
+                } else {
+                    bash_single_quote(e)
+                }
+            }));
+            format!("\"$P\" {}; ", words.join(" "))
+        };
+        let mut calls = String::new();
+        for dir in LOWER_DIRS {
+            let key = dir.to_uppercase();
+            calls += &call(
+                "delete",
+                &format!("S_DEL_{key}"),
+                &format!(r"{dir}\x.txt"),
+                &[],
+            );
+            calls += &call("rmdir", &format!("S_RM_{key}"), dir, &[]);
+        }
+        for file in LOWER_FILES {
+            let key = file.to_uppercase();
+            calls += &call(
+                "delete",
+                &format!("S_DEL_{key}"),
+                &format!("{file}.txt"),
+                &[],
+            );
+        }
+        calls += &call("mkdir", "S_MK_SD", "sd", &[]);
+        calls += &call("write", "S_W_SD", r"sd\y.txt", &["Y"]);
+        calls += &call("delete", "S_DEL_SD", r"sd\y.txt", &[]);
+        calls += &call("rmdir", "S_RM_SD", "sd", &[]);
+        for (sub, key, rel, extra) in STEPS {
+            calls += &call(sub, key, rel, extra);
+        }
+        format!(
+            "P={probe}; {calls}cd {rd} && {{ {MSYS}}}; echo REMOVED_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(probe)),
+            rd = bash_single_quote(&path_for_bash(rd)),
+        )
+    }
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+
+    // The host's answers, on a copy of the tree.
+    let host_copy = tempfile::tempdir().expect("host copy");
+    let host_rd = host_copy.path().join("rd");
+    make_tree(&host_rd);
+    let mut cmd = Command::new(&bash);
+    cmd.args(["-c", &script(&probe, &host_rd)]);
+    let host_output = bounded_command::output_bounded(cmd);
+    assert!(
+        host_output.stdout.contains("REMOVED_PROBE_DONE"),
+        "{TEST}: the script did not complete on the host:\n{}\n{}",
+        host_output.stdout,
+        host_output.stderr
+    );
+    let host = drive_alias_results(&host_output.stdout);
+    // The rule is stated against the host: a removed name is gone for every
+    // call, and making it again works.
+    for (key, want) in [
+        ("S_RM_LD", "OK"),
+        ("S_DEL_LF", "OK"),
+        ("S_RM_SD", "OK"),
+        ("FIRST_LD_RMDIR", "ERR:2"),
+        ("FIRST_LD_MKDIR", "OK"),
+        ("FIRST_LD_MKDIR_LIST", "OK"),
+        ("FIRST_LD_CHILD", "ERR:3"),
+        ("FIRST_LD_LIST", "ERR:3"),
+        ("FIRST_LF_READ", "ERR:2"),
+        ("FIRST_LF_DELETE", "ERR:2"),
+        ("LD_OPEN", "ERR:2"),
+        ("LD_NT_OPEN", "ERR:0xc0000034"),
+        ("LD_NT_ATTRS", "ERR:0xc0000034"),
+        ("LD_RMDIR", "ERR:2"),
+        ("LD_CREATE_NEW", "OK"),
+        ("LD_NT_CREATE", "OK"),
+        ("LF_OPEN", "ERR:2"),
+        ("LF_CREATE_NEW", "OK"),
+        ("SD_OPEN", "ERR:2"),
+        ("AGAIN_LD_LIST", "OK"),
+        ("AGAIN_LF_READ", "OK:NEW"),
+        ("MSYS_RMDIR", "0"),
+        ("MSYS_LS_REMOVED", "2"),
+        ("MSYS_TEST_D", "1"),
+        ("MSYS_MKDIR_AGAIN", "0"),
+        ("MSYS_TREE_TEST_E", "1"),
+    ] {
+        assert_eq!(
+            host.get(key).map(String::as_str),
+            Some(want),
+            "{TEST}: the host answered {key} unexpectedly: {host:?}"
+        );
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let rd = workspace.path().join("rd");
+        make_tree(&rd);
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script(&probe, &rd)])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let mut lines = Vec::new();
+        if !output.stdout.contains("REMOVED_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        for (key, want) in &host {
+            let cell = got.get(key).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {key}: host={want} sandbox={cell}"));
+            if cell != want {
+                violations.push(format!(
+                    "({label}) {key}: the sandbox reports `{cell}`, the host `{want}`"
+                ));
+            }
+        }
+
+        // Nothing reached the host workspace.
+        for (file, content) in tree_files() {
+            match std::fs::read_to_string(rd.join(&file)) {
+                Ok(text) if text == content => {}
+                other => violations.push(format!("({label}) the host's {file} changed: {other:?}")),
+            }
+        }
+        for made in ["sd", r"ld_ch\new.txt"] {
+            if rd.join(made).exists() {
+                violations.push(format!("({label}) {made} reached the host"));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A call on a name that is not there says whether the name or the path to
 /// it is missing, as on the host** (`Local-Sandboxing-on-Windows.md` § 1.2 —
 /// the APIs that report on an operation answer as they would outside the
@@ -11945,8 +12250,8 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
     const CASES: &[(&str, &str)] = &[
         // The last component is missing.
         ("LEAF", r"rd\never"),
-        // Not `rd\two` itself: an open of the removed directory brings it
-        // back (`issues/2026-10-06-opening-a-removed-workspace-directory-brings-it-back.md`).
+        // The removed lower directory itself.
+        ("LEAF_REMOVED", r"rd\two"),
         ("LEAF_IN_MADE", r"rd\made\x.txt"),
         ("LEAF_TOP", "top-never"),
         // A component before the last is missing.

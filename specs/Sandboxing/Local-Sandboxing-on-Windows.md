@@ -95,6 +95,15 @@ workspace directory handle is not the merged directory the program sees, so the 
 sandboxed process's workspace handles on both transports (`Request::RmdirCheck`), and by the WinFsp
 adapter's `SetDelete` for an open of the mounted volume itself.
 
+What the session removed stays removed, for every call, while the host workspace keeps it. A file
+it deleted or a directory it removed is not found by an open (`CreateFileW`, `NtCreateFile`,
+`NtOpenFile`, `NtQueryAttributesFile`), a lookup, a listing of it or of its parent, a second removal,
+a rename from it, or a create below it (a missing path, § "A name that is not there" below); and an
+exclusive create of the name (`CREATE_NEW`, `FILE_CREATE`, `CreateDirectoryW`) makes it again as a
+new object — an empty directory, a file without the host's content. The removal is the branch's
+whiteout of the lower object, and every route that looks for a lower object by name honours it
+(`FsCore::lower_stat_in_branch`; [AgentHarborFS.md § Copy-up Triggers & Whiteouts](../AgentHarborFS/AgentHarborFS.md#copy-up-triggers--whiteouts)).
+
 A name that is not there is reported as on the host, judged against the same view. Windows tells a
 missing **name** — the last component: `ERROR_FILE_NOT_FOUND` (2) / `STATUS_OBJECT_NAME_NOT_FOUND`
 — from a missing **path** — a component before it that is missing or is a file:

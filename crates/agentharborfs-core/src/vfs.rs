@@ -960,10 +960,34 @@ impl FsCore {
     /// path, so a file later recreated there is a genuinely new file and is
     /// entitled to a fresh identity.
     pub fn lower_layer_provides(&self, pid: &PID, path: &Path) -> bool {
-        if !self.should_fallback_to_lower(pid) || self.is_whiteout(pid, path) {
-            return false;
+        self.lower_stat_in_branch(self.branch_for_process(pid), path).is_ok()
+    }
+
+    /// The lower layer's object at `path` as `branch` sees it: its
+    /// attributes, or [`FsError::NotFound`] when the branch reads no lower
+    /// layer (none is configured, or the branch is sealed from it), has
+    /// whited the name out — deleted the file, removed the directory or the
+    /// link, renamed it away — or the lower layer has nothing there.
+    ///
+    /// `path` is a workspace path as an interposed process names it, or a
+    /// VFS path; the whiteout is looked up under its canonical key
+    /// ([`Self::whiteout_key`]) either way.
+    ///
+    /// Every route that may serve, copy up or register a node for a lower
+    /// object by name asks this rather than the lower layer itself: a
+    /// whiteout is the branch's statement that the object is gone, and a
+    /// route that skips it brings the object back for that route alone —
+    /// an open that finds a removed directory, a second removal that
+    /// succeeds, an exclusive create that finds the name taken
+    /// (`specs/AgentHarborFS/AgentHarborFS.md` § "Copy-up Triggers &
+    /// Whiteouts"; `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2).
+    fn lower_stat_in_branch(&self, branch: BranchId, path: &Path) -> FsResult<Attributes> {
+        if !self.should_fallback_to_lower_for_branch(branch)
+            || self.is_whiteout_in_branch(branch, path)
+        {
+            return Err(FsError::NotFound);
         }
-        self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok())
+        self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)
     }
 
     /// The configured directory-name comparison policy.
@@ -1347,17 +1371,18 @@ impl FsCore {
                     && !vfs_parent_str.is_empty()
                     && self.resolve_path(pid, host_parent).is_err()
                 {
-                    // Parent doesn't exist in VFS; check if it's a directory in lower
-                    if let Some(lower_fs) = &self.lower_fs {
-                        if let Ok(parent_attrs) = lower_fs.stat(vfs_parent) {
-                            if parent_attrs.is_dir {
-                                self.register_lower_copyup_node(
-                                    pid,
-                                    host_parent,
-                                    vfs_parent,
-                                    &parent_attrs,
-                                )?;
-                            }
+                    // Parent doesn't exist in VFS; check if it's a directory
+                    // the lower layer still has in this branch — a parent
+                    // the branch removed is not brought back under a child.
+                    let branch = self.branch_for_process(pid);
+                    if let Ok(parent_attrs) = self.lower_stat_in_branch(branch, vfs_parent) {
+                        if parent_attrs.is_dir {
+                            self.register_lower_copyup_node(
+                                pid,
+                                host_parent,
+                                vfs_parent,
+                                &parent_attrs,
+                            )?;
                         }
                     }
                     if self.resolve_path(pid, host_parent).is_err() {
@@ -9244,152 +9269,124 @@ impl FsCore {
                         }
                     }
                 }
-                // Try to copy-up from the lower layer.
-                if let Some(lower_fs) = &self.lower_fs {
-                    let vfs_rel = vfs_path.as_path();
-                    match lower_fs.stat(vfs_rel) {
-                        Ok(attrs) => {
-                            if create && excl {
-                                return Err(FsError::AlreadyExists);
-                            }
-                            // A link of the lower layer, opened itself
-                            // (`O_NOFOLLOW`; a followed one was expanded
-                            // away by the caller): copied up as the link
-                            // node it is, then served as a link node is — an
-                            // empty placeholder the caller reports as the
-                            // link (`reparse_tag`).  Copying its bytes would
-                            // follow it on the host.
-                            if attrs.is_symlink {
-                                self.copy_up_from_lower(&pid_struct, path)?;
-                                if self.resolve_path(&pid_struct, path).is_ok() {
-                                    return self.fd_open_windows_resolve_expanded(
-                                        pid,
-                                        path,
-                                        flags,
-                                        links_crossed,
-                                        attributes,
-                                    );
-                                }
-                                return Err(FsError::NotFound);
-                            }
-                            // M3.7: directories must NOT be copy-up'd via
-                            // `std::fs::copy` (which only works on regular
-                            // files — Win32 returns Access Denied otherwise).
-                            // Instead, materialize an empty upper directory
-                            // (overlay's "this directory exists in the
-                            // merged view" marker) and return its backstore
-                            // path so the daemon's CreateFileW(...,
-                            // FILE_FLAG_BACKUP_SEMANTICS) succeeds.  No
-                            // contents are copied — the upper directory is
-                            // initially empty; readdir merges upper +
-                            // lower minus whiteouts at enumeration time.
-                            if attrs.is_dir {
-                                ensure_parent(&upper_path)?;
-                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
-                                let _ = self.register_lower_copyup_node(
-                                    &pid_struct,
+                // Try to copy-up from the lower layer — the object it has
+                // under this name in this branch: none when the branch
+                // whited the name out (deleted, removed or renamed it
+                // away), however many objects the host still has there.
+                // Skipping that check here brought a removed lower
+                // directory back on its next open: the open copied it up
+                // again, a second `RemoveDirectoryW` removed it again and
+                // `CREATE_NEW` / `FILE_CREATE` found the name taken
+                // (`Local-Sandboxing-on-Windows.md` § 1.2).
+                let vfs_rel = vfs_path.as_path();
+                match self.lower_stat_in_branch(branch_id, vfs_rel) {
+                    Ok(attrs) => {
+                        if create && excl {
+                            return Err(FsError::AlreadyExists);
+                        }
+                        // A link of the lower layer, opened itself
+                        // (`O_NOFOLLOW`; a followed one was expanded
+                        // away by the caller): copied up as the link
+                        // node it is, then served as a link node is — an
+                        // empty placeholder the caller reports as the
+                        // link (`reparse_tag`).  Copying its bytes would
+                        // follow it on the host.
+                        if attrs.is_symlink {
+                            self.copy_up_from_lower(&pid_struct, path)?;
+                            if self.resolve_path(&pid_struct, path).is_ok() {
+                                return self.fd_open_windows_resolve_expanded(
+                                    pid,
                                     path,
-                                    vfs_rel,
-                                    &attrs,
+                                    flags,
+                                    links_crossed,
+                                    attributes,
                                 );
-                                return Ok((upper_path, Some(false)));
                             }
-                            let lower_root = self
-                                .config
-                                .overlay
-                                .lower_root
-                                .as_ref()
-                                .ok_or(FsError::InvalidArgument)?;
-                            let lower_path =
-                                lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                            return Err(FsError::NotFound);
+                        }
+                        // M3.7: directories must NOT be copy-up'd via
+                        // `std::fs::copy` (which only works on regular
+                        // files — Win32 returns Access Denied otherwise).
+                        // Instead, materialize an empty upper directory
+                        // (overlay's "this directory exists in the
+                        // merged view" marker) and return its backstore
+                        // path so the daemon's CreateFileW(...,
+                        // FILE_FLAG_BACKUP_SEMANTICS) succeeds.  No
+                        // contents are copied — the upper directory is
+                        // initially empty; readdir merges upper +
+                        // lower minus whiteouts at enumeration time.
+                        if attrs.is_dir {
                             ensure_parent(&upper_path)?;
-                            // The specified copy-up ladder — clone, then
-                            // bounded copy, then decline.  Replaces a bare
-                            // size gate that returned `Unsupported` (→ EIO)
-                            // and never consulted reflink at all.
-                            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, true)?;
-                            // Register the new upper node so subsequent
-                            // resolve_path() calls see it as an upper entry
-                            // rather than re-copying from lower.  We do this
-                            // best-effort; the file is already materialized
-                            // on disk either way.
+                            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
                             let _ =
                                 self.register_lower_copyup_node(&pid_struct, path, vfs_rel, &attrs);
-                            Ok((upper_path, Some(false)))
+                            return Ok((upper_path, Some(false)));
                         }
-                        Err(_) => {
-                            // Path doesn't exist in lower layer.  If O_CREAT
-                            // was requested, materialize the upper-layer
-                            // entry in the backstore AND register it in the
-                            // VFS metadata tree.  Without the register call
-                            // subsequent resolve_path() lookups (e.g. when a
-                            // different process opens the same path) return
-                            // NotFound and the daemon would respond with
-                            // ENOENT even though the file is sitting in
-                            // the backstore.
-                            if create {
-                                // A name is made only in a directory that is there: a
-                                // create below a missing directory (or a file) fails as
-                                // on the host, where it is `STATUS_OBJECT_PATH_NOT_FOUND`
-                                // (`Local-Sandboxing-on-Windows.md` § 1.2), instead of
-                                // making the missing directories in the backstore.
-                                self.require_parent_directory(&pid_struct, path)?;
-                                let want_dir = (flags & platform::O_DIRECTORY) != 0;
-                                ensure_parent(&upper_path)?;
-                                if want_dir {
-                                    std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
-                                } else {
-                                    std::fs::File::create(&upper_path).map_err(FsError::Io)?;
-                                }
-                                Self::give_new_object_attributes(&upper_path, attributes, want_dir);
-                                let mut new_attrs = synthesize_new_file_attrs();
-                                new_attrs.is_dir = want_dir;
-                                if want_dir {
-                                    new_attrs.mode_bits = 0o755;
-                                    new_attrs.nlink = 2;
-                                }
-                                let _ = self.register_fd_copyup_node(
-                                    &pid_struct,
-                                    path,
-                                    vfs_path.as_path(),
-                                    &new_attrs,
-                                );
-                                Ok((upper_path, Some(true)))
-                            } else {
-                                Err(FsError::NotFound)
-                            }
+                        let lower_root = self
+                            .config
+                            .overlay
+                            .lower_root
+                            .as_ref()
+                            .ok_or(FsError::InvalidArgument)?;
+                        let lower_path =
+                            lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
+                        ensure_parent(&upper_path)?;
+                        // The specified copy-up ladder — clone, then
+                        // bounded copy, then decline.  Replaces a bare
+                        // size gate that returned `Unsupported` (→ EIO)
+                        // and never consulted reflink at all.
+                        self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, true)?;
+                        // Register the new upper node so subsequent
+                        // resolve_path() calls see it as an upper entry
+                        // rather than re-copying from lower.  We do this
+                        // best-effort; the file is already materialized
+                        // on disk either way.
+                        let _ = self.register_lower_copyup_node(&pid_struct, path, vfs_rel, &attrs);
+                        Ok((upper_path, Some(false)))
+                    }
+                    Err(_) if create => {
+                        // Neither layer has the name.  Materialize the
+                        // upper-layer entry in the backstore AND register it
+                        // in the VFS metadata tree.  Without the register
+                        // call subsequent resolve_path() lookups (e.g. when
+                        // a different process opens the same path) return
+                        // NotFound and the daemon would respond with ENOENT
+                        // even though the file is sitting in the backstore.
+                        //
+                        // A name is made only in a directory that is there: a
+                        // create below a missing directory (or a file) fails as
+                        // on the host, where it is `STATUS_OBJECT_PATH_NOT_FOUND`
+                        // (`Local-Sandboxing-on-Windows.md` § 1.2), instead of
+                        // making the missing directories in the backstore.
+                        self.require_parent_directory(&pid_struct, path)?;
+                        let want_dir = (flags & platform::O_DIRECTORY) != 0;
+                        ensure_parent(&upper_path)?;
+                        if want_dir {
+                            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                        } else {
+                            std::fs::File::create(&upper_path).map_err(FsError::Io)?;
                         }
+                        Self::give_new_object_attributes(&upper_path, attributes, want_dir);
+                        let mut new_attrs = synthesize_new_file_attrs();
+                        new_attrs.is_dir = want_dir;
+                        if want_dir {
+                            new_attrs.mode_bits = 0o755;
+                            new_attrs.nlink = 2;
+                        }
+                        // The name made again is the branch's new object:
+                        // the whiteout of the one removed before goes, or
+                        // every route that honours it (`readdir`'s merge of
+                        // the backstore among them) would hide the new one.
+                        self.clear_whiteout(&pid_struct, path);
+                        let _ = self.register_fd_copyup_node(
+                            &pid_struct,
+                            path,
+                            vfs_path.as_path(),
+                            &new_attrs,
+                        );
+                        Ok((upper_path, Some(true)))
                     }
-                } else if create {
-                    // A name is made only in a directory that is there: a
-                    // create below a missing directory (or a file) fails as
-                    // on the host, where it is `STATUS_OBJECT_PATH_NOT_FOUND`
-                    // (`Local-Sandboxing-on-Windows.md` § 1.2), instead of
-                    // making the missing directories in the backstore.
-                    self.require_parent_directory(&pid_struct, path)?;
-                    let want_dir = (flags & platform::O_DIRECTORY) != 0;
-                    ensure_parent(&upper_path)?;
-                    if want_dir {
-                        std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
-                    } else {
-                        std::fs::File::create(&upper_path).map_err(FsError::Io)?;
-                    }
-                    Self::give_new_object_attributes(&upper_path, attributes, want_dir);
-                    let mut new_attrs = synthesize_new_file_attrs();
-                    new_attrs.is_dir = want_dir;
-                    if want_dir {
-                        new_attrs.mode_bits = 0o755;
-                        new_attrs.nlink = 2;
-                    }
-                    let _ = self.register_fd_copyup_node(
-                        &pid_struct,
-                        path,
-                        vfs_path.as_path(),
-                        &new_attrs,
-                    );
-                    Ok((upper_path, Some(true)))
-                } else {
-                    Err(FsError::NotFound)
+                    Err(_) => Err(FsError::NotFound),
                 }
             }
             Err(e) => Err(e),

@@ -30,6 +30,11 @@ mod windows_overlay_cache_open;
 /// branch's merged view (lower entries minus whiteouts plus branch entries).
 mod overlay_rmdir;
 
+/// What the branch removed stays removed on every route: an open of a
+/// deleted file or removed directory finds nothing, and a create makes a new
+/// object.
+mod removed_stays_removed;
+
 /// Which component of a path that names nothing a lookup stopped at: the
 /// last one (a missing name) or one before it (a missing path), as Windows
 /// reports them (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).
