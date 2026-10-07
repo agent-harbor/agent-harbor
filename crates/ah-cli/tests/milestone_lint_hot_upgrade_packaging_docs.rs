@@ -777,6 +777,7 @@ fn add_path_component(
     } else if normalized.contains("electron") {
         "electron".to_string()
     } else if normalized.contains(".service")
+        || normalized.contains(".socket")
         || normalized.contains(".plist")
         || normalized.contains("daemons/")
     {

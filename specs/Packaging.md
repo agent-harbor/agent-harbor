@@ -631,8 +631,14 @@ execs `versions/<version>/bin/ah`. Package post-install hooks are responsible
 for activating the newly installed payload into `/var/lib/agent-harbor/versions`
 before invoking `ah server activate-installed-version`.
 
-The `ah-fs-snapshots-daemon` systemd unit avoids package-manager-owned binary
-paths for long-running service execution. It can use a stable launcher in
+The `ah-fs-snapshots-daemon` systemd units are a socket-activated pair: the
+`.socket` unit owns the machine-wide `/run/agentharborfsd/ah-fs-snapshots-daemon`
+rendezvous (restricted to the `agent-harbor` group, which the package creates
+empty) and starts the `.service` on first connection. The service must not run in
+a private mount namespace, or the clones it mounts are invisible to its callers
+([FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) § "Mount
+Visibility"). The service avoids package-manager-owned binary paths for
+long-running service execution. It can use a stable launcher in
 `/usr/bin` as `ExecStart`, but that launcher resolves to the activated version
 at service start. Package upgrades run `systemctl daemon-reload` only. They do
 not stop or restart the service unless the package is being removed or the user
@@ -1209,9 +1215,12 @@ Default: Option 1 (Nix)
 
 4. **Install daemon as systemd service**
    - Function: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
-   - Generate systemd unit file
-   - Copy to `/etc/systemd/system/ah-fs-snapshots-daemon.service` with `sudo`
-   - Run `sudo systemctl daemon-reload`
+   - Write `ah-fs-snapshots-daemon.socket` and `ah-fs-snapshots-daemon.service` (the
+     units in `packaging/systemd/`, with `ExecStart` pointing at the installed binary) to
+     `/etc/systemd/system/` with `sudo`
+   - Create the `agent-harbor` group the socket is restricted to
+   - Run `sudo systemctl daemon-reload`; the operator adds trusted users to the group and
+     enables `ah-fs-snapshots-daemon.socket`
 
 5. **Install tmux** (if needed)
    - Check if tmux is installed: `which tmux`
@@ -1452,26 +1461,16 @@ You can launch Agent Harbor anytime from:
 4. **Install daemon as systemd service**
    - Function: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
    - Locate `ah-fs-snapshots-daemon` binary
-   - Generate systemd unit file with paths and permissions:
-
-     ```ini
-     [Unit]
-     Description=Agent Harbor Filesystem Snapshots Daemon
-     After=network.target local-fs.target
-     Wants=zfs.target
-
-     [Service]
-     Type=simple
-     ExecStart=/path/to/ah-fs-snapshots-daemon
-     Restart=on-failure
-     RestartSec=5
-
-     [Install]
-     WantedBy=multi-user.target
-     ```
-
-   - Use `sudo` to copy to `/etc/systemd/system/ah-fs-snapshots-daemon.service`
-   - Run `sudo systemctl daemon-reload`
+   - Write the socket-activated unit pair from `packaging/systemd/` to
+     `/etc/systemd/system/` with `sudo`, `ExecStart` pointing at the located binary:
+     `ah-fs-snapshots-daemon.socket` listens on the machine-wide
+     `/run/agentharborfsd/ah-fs-snapshots-daemon` (`root:agent-harbor`, `0660`, directory
+     `0750`), and `ah-fs-snapshots-daemon.service` is `Type=notify` with no
+     mount-namespacing hardening (see
+     [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) § "Mount
+     Visibility"). The installer cannot read the repository, so it restates both units;
+     `scripts/check-snapshot-daemon-units.sh` keeps the copies identical.
+   - Create the `agent-harbor` group and run `sudo systemctl daemon-reload`
 
 5. **Install tmux** (if needed)
    - Check if tmux is installed: `which tmux`
