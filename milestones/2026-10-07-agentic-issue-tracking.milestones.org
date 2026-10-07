@@ -7,9 +7,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start at M1. Nothing in this campaign is implemented; every verification entry's =status:= is =pending=, and every milestone's =:status:= is =planned= except M10, which is =blocked= -- deferred pending the Active Proxy, with the measured reason and the unblock condition under =*** Deferred pending the Active Proxy=. The chain this campaign executes therefore ends at M9. M10 is NOT renumbered and NOT retired: seven passages in this file reason about it by number -- the sequencing argument, the mechanism/prompt split, two re-measurement findings, a testing limitation and M8's rationale -- and renumbering would silently invalidate all of them. M1 is the entry point and is not optional groundwork: the format decision is what makes every later claim checkable, and =ah lint= dispatching on =issues/= is a directory predicate over an org parser and a property-drawer reader that already exist, not a second linter. Read =** Known testing limitations= before planning any milestone -- it names what this campaign already knows it cannot pin, the prerequisite defect it works around rather than fixes, and the deliverables whose guarantee is held by a prompt rather than by a mechanism. One external dependency is recorded and is deliberately NOT a deliverable here: Turing-DB taking over the in-memory index and Vivafolio becoming the primary human browsing surface are specified outside this repository, in =~/m/dev/vivafolio-specs/= and =~/m/dev/reprobuild-specs/=, documents neither specification nor this campaign read. M9's index is an interim owner by design.
+  :next_steps: M1 is complete and the entry point is now M2. Re-measured while implementing M1: =issues/= holds *42* =.org= files and zero =.md= (the specifications' 52 predates =3b69f3f651= and the closures since), and =ah lint issues/= reports *0 errors and 3 warnings* over them -- the three records whose =:observed_in:= names =platform=, whose own =issues/= is reachable. Nothing in the corpus was edited to make that number: the three are a real backlog under the ownership rule and closing them means moving files into the =platform= submodule, which is outside this campaign. =platform/issues/='s single =.md= reports three errors of its own (a forbidden =fixed= status, no =## Related=, no =## Evidence=) and is likewise not this campaign's to fix. Everything else in this campaign is unimplemented; every verification entry outside M1 is =pending= and every milestone outside M1 is =planned= except M10, which is =blocked= -- deferred pending the Active Proxy, with the measured reason and the unblock condition under =*** Deferred pending the Active Proxy=. The chain this campaign executes therefore ends at M9. M10 is NOT renumbered and NOT retired: seven passages in this file reason about it by number -- the sequencing argument, the mechanism/prompt split, two re-measurement findings, a testing limitation and M8's rationale -- and renumbering would silently invalidate all of them. Read =** Known testing limitations= before planning any milestone -- it names what this campaign already knows it cannot pin, the prerequisite defect it works around rather than fixes, and the deliverables whose guarantee is held by a prompt rather than by a mechanism. One external dependency is recorded and is deliberately NOT a deliverable here: Turing-DB taking over the in-memory index and Vivafolio becoming the primary human browsing surface are specified outside this repository, in =~/m/dev/vivafolio-specs/= and =~/m/dev/reprobuild-specs/=, documents neither specification nor this campaign read. M9's index is an interim owner by design.
   :last_updated: 2026-10-07
-  :current_milestone: M1
+  :current_milestone: M2
   :executive_summary: Builds the agentic issue-tracking surface the two specifications committed at d139002de0 define and nothing implements: issues as org files with a checkable structure, =ah lint= reading =issues/= through the machinery it already has, an =issue.confirmed= bar that is a property read instead of a non-emptiness test, an =[issues]= configuration that points at the issue-tracking repositories so an agent that never runs =ah= can still work out how issues are filed here, =ah agent issue new= with four configuration states and the immediate-filing-then-fork process, a repository policy under which a filing is not complete until it is pushed, a soft fix-now gated by a capacity oracle over held resources and observed token burn whose every input is a value in a scenario file -- an extension to =specs/Scenario-Format.md= plus a mock RunQuota on the pattern =docs/contributors/Designing-Automated-Tests.md= already documents -- a top-level =ah issue= abstracting files, beads, GitHub and Linear without ever being mandatory, a derived in-memory index in the daemon that buys query speed and nothing else, and a =TodoWrite= interception through the Active Proxy that is four-way, searches before it files, and is biased against filing because over-filing degrades the grep-discoverability the whole file layout exists for -- that last one DEFERRED, =:status: blocked= pending the Active Proxy, kept at its number because the sequencing argument and both specifications cite it there. Measured at d139002de0: =ah agent issue= offers =confirmed=, =withdrawn= and =show= and no others; =ah issue= answers "unrecognized subcommand"; =specs/Configuration.md= has no =[issues]= section; =ah lint='s dispatch is three suffix tests in =crates/ah-cli/src/lint.rs=; the confirmation bar is =contents.trim().is_empty()= at =crates/ah-notification-routing/src/agent_session_producers.rs:1227=; and =issues/= holds 52 =.md= files and zero =.org=, with a conversion pass in flight in the working tree while this was written.
   :END:
 
@@ -304,12 +304,128 @@
     is held by a prompt= above. No verification entry below claims to pin one of
     them, and none should be written to: a test that asserts a prompt contains a
     sentence pins the sentence, not the behaviour.
+  - *The first entry above is now discharged, and what replaced it is recorded
+    here.* =ah lint= reads =issues/= as of M1 and the corpus has a mechanical
+    conformance statement: 42 files, **0 errors and 3 warnings**. The
+    limitation that remains is narrower and is about the posture, not the
+    dispatch. See the four entries below, all measured during M1.
+  - *Two of the three advisory rules had an empty backlog and are now errors;
+    this is the resolution, kept here because the disagreement was recorded
+    here.* =Issue-Files.md= § "Posture" says a rule fails where the corpus has
+    no violations, "and failing is what keeps them at zero". The conversion at
+    =3b69f3f651= cleared both measured backlogs the posture was chosen for:
+    there are **0** missing =* Evidence= sections and **0** copied =(optional)=
+    parentheticals in the 42 live files, where the specification measured 8 and
+    18. M1 first implemented the plan as written -- both as warnings -- and
+    flagged the contradiction rather than resolving it. It is resolved: both
+    rules **fail**, in =check_issue_sections= and in =lint_markdown_issue=,
+    because the posture is a function of the measured corpus and a rule at zero
+    that only warns exits zero, so the next record written from a stale
+    template lands unblocked and the measured zero silently stops being zero.
+    The posture is per **rule**, not per spelling of the format, which is why
+    the Markdown-era arms moved with the org ones; what stays advisory about a
+    =.md= is the =deprecated-format= marker, which reports that the file has
+    not been converted rather than that the record is non-conformant. The one
+    cost is recorded in the entry below: =platform/issues/='s single =.md= goes
+    from 2 errors to 3.
+  - *The =:observed_in:= ownership rule has a live backlog of 3 and this
+    campaign must not close it.* The three records whose =:observed_in:= names
+    =platform= -- =2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.org=,
+    =2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.org=
+    and =2026-10-04-managed-executor-auto-stop-has-no-production-caller.org= --
+    are mis-filed by rule 2 of =Issue-Files.md= § "Repository Ownership", and
+    the destination =platform/issues/= exists. Closing them means moving files
+    **into a submodule**, which is out of scope here, so the rule is advisory
+    and the three warnings are the honest state of the corpus rather than a
+    number the implementation chose. Separately, =platform/issues/='s single
+    =.md= reports three errors of its own under =ah lint= -- a forbidden
+    =fixed= status, no =## Related=, no =## Evidence= -- all three already
+    recorded in =Issue-Files.md=, and none of them this campaign's to fix. Two
+    of the three were errors before the posture resolution above and the third,
+    the missing =## Evidence=, became one with it.
+  - *The rule resolves a repository name from its directory name on disk.*
+    =check_issue_ownership= compares the leading token of =:observed_in:=
+    against the =file_name()= of the repository root the walk up from the file
+    found, and resolves a destination as =<repo-root>/<token>= carrying its own
+    =.git= and =issues/=. That is decidable and it is what makes rule 2 a
+    property read rather than a judgement call, but it is **not** the same
+    question as "which repository is this": a checkout cloned under a different
+    directory name answers =:observed_in: agent-harbor= as a foreign repository,
+    and a workspace whose repositories are siblings rather than nested resolves
+    nothing at all. Both directions fail **safe** -- the rule is advisory and a
+    name it cannot resolve produces no diagnostic -- so the failure mode is a
+    missed mis-filing, never a false one. A real answer needs the workspace
+    repository set M2's clause 2 is specified against, which is the milestone
+    that owns it.
+  - *The specification's literal condition for rejecting a Markdown issue was
+    vacuous; the specification was corrected rather than the code left
+    carrying the reading.* =Issue-Files.md= § "Planned changes" said a =.md=
+    under =issues/= is rejected "when =issues/= holds no =.md=". Counted with
+    the file under test included, that can never hold: a =.md= is always
+    evidence that its own directory holds one, so every =.md= supplies its own
+    exemption and the rejection can never fire. The condition is now written in
+    that section as the three states of the surrounding directory -- another
+    unconverted =.md= beside it, or no =.org= issue at all, means the window is
+    open; a lone =.md= in a directory whose corpus is already =.org= is
+    rejected -- which is what =lint_markdown_issue= and
+    =markdown_window_is_open= implement, and what
+    =test_a_markdown_issue_is_advisory_while_the_directory_holds_one_and_rejected_once_it_does_not=
+    pins. This is no longer a reading the code holds alone, which was the real
+    defect: an interpretation that lives only in a function body is one the
+    next reader of the specification does not find.
+  - *The dispatch predicate and the recursive walk agree everywhere except a
+    pruned directory, by design.* =ah_lint_kind= is the single answer all three
+    dispatch sites read, and it deliberately does **not** reject a path merely
+    for having =node_modules=, =target= or =vendor= among its ancestors:
+    pushing the prune into the predicate would make a checkout that happens to
+    live under a directory called =target= lint nothing at all, which is the
+    same silent no-op the three-site dispatch caused once already, in a new
+    disguise. So a file inside a vendored =issues/= is invisible to the walk
+    and still lintable when a caller names it.
+    =test_discovery_and_the_single_file_predicate_agree_about_issues= asserts
+    that difference exactly -- the set the walk offers is a subset of what the
+    predicate accepts, and the only thing outside it is the decoy -- rather
+    than asserting a plain set equality that would hide it.
+  - *=collect_files= is reachable only through the real command, and that is
+    the measured argument for the boundary suite.* Reverting each dispatch site
+    to its own inline copy of the suffix list, one at a time, kills
+    =is_ah_lint_file= and =discover_recursive= in the unit cells and in
+    =crates/ah-cli/tests/issue_lint.rs=, and kills =collect_files= **only** in
+    the latter. The reason is structural: the agreement cell compares
+    =discover_lintable_files= against =is_ah_lint_file= directly, and nothing
+    outside =run= ever calls =collect_files= -- it sits between discovery and
+    =lint_file= on the command's path and nowhere else. The table is recorded in
+    that file's module comment so the suite's reason for existing is a
+    measurement rather than a belief. It is not a limitation that remains; it is
+    the limitation a rule-module-only test plan would have had.
+  - *Bare =ah lint= reads the =platform= submodule's =issues/=, and that is a
+    judgement rather than an oversight.* Adding a directory-restricted rule set
+    means bare =ah lint= gains =platform/issues/='s single =.md=: 3 errors in a
+    repository this one checks out and does not own. The alternative --
+    pruning submodules from discovery -- was rejected, because =platform/specs/=
+    already contributes hundreds of pre-existing errors to the same gate and
+    silencing a whole checked-out repository to avoid 3 is a larger change to
+    what the gate means than this milestone should make. What *was* fixed is
+    =.direnv=, which is not a checked-out repository at all: its =flake-inputs=
+    are Nix-store symlinks, one of them a snapshot of this repository with a
+    pre-migration =issues/= corpus, and it was contributing 47 errors about
+    files nobody can edit. The net effect on bare =ah lint= is a *reduction*
+    against the pre-M1 baseline, and the 3 from =platform= are the honest
+    remainder.
+  - *=--check-paths= only inspects the path-shaped entries of =:area:=.*
+    =:area:= is specified as "one or more paths or subsystem names", and a
+    subsystem name is not a path that can be made to exist, so
+    =area_path_candidates= keeps only tokens containing =/=. Every live record
+    writes its paths inside backticks and mixes them with prose
+    (="=crates/ah-cli/src/review.rs= reviewer supervision; =ah claude=
+    launcher"=), so an entry that names a real but moved subsystem is not
+    caught, and a path written without a separator is not either.
 
 * Milestones
 
 ** M1: Issues are org files, and =ah lint= reads them
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
@@ -336,46 +452,49 @@
     gap would have meant a second parser and a second rule engine.
 
 *** Deliverables
-    - [ ] =issues/= holds =.org= files conforming to
+    - [X] =issues/= holds =.org= files conforming to
       =Issue-Files.md= § "Document Structure": a =#+TITLE:= line, one =* Issue=
       section with a =:PROPERTIES:= drawer, and the body sections in order.
       **Re-measure before starting**: a conversion pass was in flight in the
       working tree when this campaign was written, so the remaining work is not
       52 files by assumption
-    - [ ] The four required properties, in order and not renamed: =:status:=,
+    - [X] The four required properties, in order and not renamed: =:status:=,
       =:recorded:=, =:observed_in:=, =:area:=. Additional properties are
       permitted after them, and the drawer stays extensible
-    - [ ] The =:status:= vocabulary is closed and has no terminal value:
+    - [X] The =:status:= vocabulary is closed and has no terminal value:
       =filed=, =open=, =in_progress=. The two live =in-progress= values become
       =in_progress=; the two live =fixed= values have **no target** and a
       converter refuses them rather than inventing one
-    - [ ] =ah lint= discovers a bare =.org= under a directory named =issues/=,
+    - [X] =ah lint= discovers a bare =.org= under a directory named =issues/=,
       through all **three** dispatch sites -- =is_ah_lint_file=,
       =collect_files='s diagnostic, and =discover_recursive= -- because changing
       one and not the others is how this linter previously validated nothing
-    - [ ] The initial rule set, grouped into =Milestones-Files.md='s four
+    - [X] The initial rule set, grouped into =Milestones-Files.md='s four
       families so a reader who knows one artifact does not learn a second
       taxonomy: property-syntax validation (drawers, never =#+PROPERTY:=),
       structure validation, property validation, naming validation
-    - [ ] Posture: **advisory where the corpus already has a backlog, failing
-      where it does not.** The measured backlog is the missing =* Evidence=
-      sections and the copied =(optional)= parentheticals; the rules at zero
-      violations fail, and failing is what keeps them at zero
-    - [ ] =:area:= path existence is opt-in under =--check-paths=, for the
+    - [X] Posture: **advisory where the corpus already has a backlog, failing
+      where it does not.** Re-measured over the converted corpus, which is the
+      measurement the posture is a function of: the conversion cleared the
+      missing =* Evidence= sections and the copied =(optional)= parentheticals
+      to *0 of 42*, so both rules **fail** -- failing is what keeps them at
+      zero. =:observed_in:= ownership is the only rule with a live backlog
+      (3 of 42, destined for a submodule) and the only one that warns
+    - [X] =:area:= path existence is opt-in under =--check-paths=, for the
       reason the sibling spec makes the equivalent check opt-in
-    - [ ] A =.md= under =issues/= is accepted during the migration, checked
+    - [X] A =.md= under =issues/= is accepted during the migration, checked
       against the Markdown-era rules, and reported as **deprecated-format**,
       advisory. Once =issues/= holds no =.md= it is rejected. The switch is a
       single rule change driven by the state of the directory, not a
       configuration flag somebody can forget to flip
-    - [ ] =ah agent issue show= takes =--issue= / =--milestone= / =--report= as
+    - [X] =ah agent issue show= takes =--issue= / =--milestone= / =--report= as
       an =ArgGroup= matching the one =confirmed= declares
       (=crates/ah-cli/src/agent/issue.rs:153=), non-required, defaulting to
       =--issue=. The extension can no longer choose the directory, because
       =.org= would name both an issue and a milestones file. Its refusal message
       (=:582=) is rewritten: it is the one place a caller learns how a name
       resolves
-    - [ ] =ah-lib/guides/Recording-Issues.md= carries the **org** template, names
+    - [X] =ah-lib/guides/Recording-Issues.md= carries the **org** template, names
       the file =issues/YYYY-MM-DD-<slug>.org=, describes four properties rather
       than four table rows, states the =:status:= vocabulary or defers to the
       format spec for it, and drops =(optional)= from the =Suggested direction=
@@ -414,67 +533,82 @@
 
     - test_name: test_a_bare_org_under_issues_is_lintable_and_a_milestones_org_is_not
       description: The dispatch predicate accepts a bare .org under a directory named issues, rejects a bare .org elsewhere, and still routes a .milestones.org found inside issues/ through the milestone rules. Fails if the predicate is widened to the .org suffix, which would push every milestones, plan and status file in the tree through the issue rule set
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint.rs
 
     - test_name: test_discovery_and_the_single_file_predicate_agree_about_issues
       description: discover_recursive collects the same set of issue files the single-file predicate accepts, over a tree containing issues/, milestones/ and a decoy issues/ directory under node_modules. Fails if the two disagree, which is the exact shape that made this linter silently validate nothing when .milestones.org was added to the hook and not to is_ah_lint_file
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint.rs
 
     - test_name: test_a_status_token_outside_the_closed_vocabulary_is_refused
       description: filed, open and in_progress pass, and fixed, closed, invalid, wont_fix and duplicate each fail naming the token read. Fails if the vocabulary is read as a non-empty-string check, which is what the Markdown Status cell effectively was and is why two live files carry a value closure-is-deletion is supposed to make impossible
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
     - test_name: test_a_qualifier_is_bounded_at_thirty_words_and_cannot_span_a_line
       description: A 30-word qualifier passes, a 31-word one fails on length, and a value carrying a newline fails as a drawer violation rather than as a length violation. Fails if only the length is checked, since a property drawer is one line per property and a multi-line qualifier is unparseable rather than merely long -- the corpus's 43-word case is both
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
     - test_name: test_a_suggested_direction_heading_carrying_the_template_parenthetical_is_a_violation
       description: The heading Suggested direction passes and Suggested direction (optional) fails naming the parenthetical. Fails if the heading is matched by prefix, which would accept the exact defect copied out of the guide's template into 18 of 52 live files
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
     - test_name: test_recorded_must_parse_as_a_date_and_equal_the_filename_date
       description: A drawer date differing from the filename's by one day fails as a mismatch, and a non-date value fails as unparseable rather than as a mismatch. Fails if the two copies of the filing date are never compared, which is how two independent copies of one fact drift with nothing noticing
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
     - test_name: test_observed_in_must_name_the_repository_whose_issues_directory_holds_the_file
       description: A file under the outer repository's issues/ whose :observed_in: leading token resolves to a nested repository that has its own issues/ fails clause 2, and the same token with no such directory reachable does not. Fails if the rule compares against the repository the linter was invoked in, which passes every one of the 5 measured misfilings and fails every record that legitimately names a repository it is not stored in
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
-    - test_name: test_a_rule_with_a_live_backlog_warns_and_a_rule_at_zero_violations_fails
-      description: The Evidence-section and parenthetical rules report as warnings and the required-property-order, drawer-syntax and date-agreement rules report as errors, with the exit status following the errors only. Fails if every rule is an error, which makes the first run over the converted corpus block every unrelated commit, or if every rule is a warning, which lets the rules currently at zero regress silently
-      status: pending
+    - test_name: test_the_one_rule_with_a_live_backlog_warns_and_every_rule_at_zero_violations_fails
+      description: The :observed_in: ownership rule -- the only one with a live backlog after the conversion, 3 of 42 -- reports as a warning, and every other rule reports as an error, including the Evidence-section and parenthetical rules the conversion cleared to 0 of 42. The closing sweep asserts that no fixture reachable without a resolvable repository produces a warning at all. Fails if every rule is an error, which would block every unrelated commit while a real backlog is open, or if a rule at zero is left advisory, which lets it regress silently -- the failure class the posture principle exists to close
+      status: passing
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_naming_and_structure_validation_reject_what_their_families_name
+      description: A basename outside YYYY-MM-DD-<kebab-case-slug> is refused, a date-shaped non-date fails as a date rather than as a pattern mismatch, a second '* Issue' section and a drawerless one are refused, sections out of the table's order are refused, an unlisted section is refused before '* Related' and permitted after it, and a stubbed '* Suggested direction' is refused. Fails if any of these clauses of § "The structural bar" is unpinned, which is how M2 would inherit it as already-working -- every one of them survived mutation when M1 first landed
+      status: passing
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_a_required_property_must_carry_a_value_and_extras_come_after_the_four
+      description: Each of the four required properties emptied in turn is refused as empty, and an extra property placed before them is refused as misplaced without also being reported as the four being out of order. Fails if presence is read as satisfying clause 5, which a present-but-empty :observed_in: does while answering nothing, or if the ordering rule is assumed to cover a drawer that leads with an extension -- it compares only the required four against each other
+      status: passing
+      file: crates/ah-cli/src/lint/rules.rs
+
+    - test_name: test_check_paths_is_opt_in_and_judges_only_the_path_shaped_area_entries
+      description: Over a real repository holding one of the two paths an :area: names, plain linting reports nothing and --check-paths reports exactly the dangling path, naming it and not the subsystem name beside it. Fails if the check runs without the flag, which makes the pre-commit hook fail on a path a record legitimately names ahead of time, or if every token is demanded to exist, which makes the flag unusable on a corpus whose records all mix paths with prose
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
     - test_name: test_a_markdown_issue_is_advisory_while_the_directory_holds_one_and_rejected_once_it_does_not
       description: With at least one .md under issues/, a conformant Markdown issue is accepted and reported deprecated-format as a warning; with none present, a .md under issues/ is rejected. Fails if the switch is a flag or a per-file marker rather than the state of the directory, which is the dual-read path most likely to outlive its reason
-      status: pending
+      status: passing
       file: crates/ah-cli/src/lint/rules.rs
 
     - test_name: test_ah_lint_over_the_issues_directory_names_the_file_and_the_clause_it_failed
       description: The real ah binary linting a directory of deliberately malformed issue files exits non-zero and prints one diagnostic per violated rule, each naming the path and the rule, with a conformant corpus exiting zero. Fails if the rules hold in the rule module and the command reports nothing, which is the dispatch gap this milestone exists to close and is invisible to every rule-module test
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/issue_lint.rs
 
     - test_name: test_the_recording_issues_template_passes_the_issue_rules_it_is_the_source_of
       description: The org skeleton published in ah-lib/guides/Recording-Issues.md is extracted from the guide and linted through the real command, and passes. Fails if the guide's template carries a defect the linter rejects, which is exactly how 18 copied parentheticals reached the corpus -- the same shape as plan_skeleton_the_template_publishes_passes_the_gate in crates/ah-cli/tests/generated_artifact_conformance.rs
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/issue_lint.rs
 
     - test_name: test_the_selector_chooses_the_directory_and_issue_is_the_default
       description: ah agent issue show resolves a bare name under issues/ with no selector, under milestones/ with --milestone and against a reviewer report with --report, and the three selectors are mutually exclusive. Fails if any directory is still inferred from the extension, which is ambiguous the moment an issue and a milestones file are both .org -- this entry replaces the_extension_chooses_the_directory_the_name_is_resolved_in
-      status: pending
+      status: passing
       file: crates/ah-cli/src/agent/issue.rs
 
     - test_name: test_a_confirmed_issues_follow_up_command_resolves_with_no_selector
       description: The follow_up string an issue.confirmed event carries is runnable verbatim against an org artifact and prints the finding. Fails if the event's own advertised command stops working at the migration, which turns every standing confirmation into a pointer that resolves to nothing for the one reader that cannot poll
-      status: pending
+      status: passing
       file: crates/ah-cli/tests/launched_sub_session_notifications.rs
 
 ** M2: =issue.confirmed= gets a structural bar, and a =filed= record cannot be confirmed

@@ -86,21 +86,22 @@ Measured at `3ebbf93ae8` against the repository's own build
 (`$CARGO_TARGET_DIR/debug/ah`, not the `ah` on `PATH`, which is a stale
 system-wide Nix build and answers differently):
 
-| Surface                                          | Status                                                                                                                                  |
-| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah agent issue confirmed`                       | **implemented** — `crates/ah-cli/src/agent/issue.rs`                                                                                    |
-| `ah agent issue withdrawn`                       | **implemented**                                                                                                                         |
-| `ah agent issue show`                            | **implemented**                                                                                                                         |
-| `ah agent issue new`                             | **NOT IMPLEMENTED** — `ah agent issue --help` lists `confirmed`, `withdrawn`, `show` and no others                                      |
-| `ah issue` (top level)                           | **NOT IMPLEMENTED** — `ah issue --help` answers `error: unrecognized subcommand 'issue'`                                                |
-| `[issues]` configuration section                 | **NOT IMPLEMENTED** — `specs/Configuration.md` has no such section                                                                      |
-| `TodoWrite` interception                         | **NOT IMPLEMENTED** — no interception path names the tool                                                                               |
-| Issue-file conformance linting                   | **NOT IMPLEMENTED** — `ah lint` discovers `.milestones.org`, `.status.org`, `.plan.org`                                                 |
-| Daemon in-memory issue index                     | **NOT IMPLEMENTED** — `issues/` is in no index; every read is a scan                                                                    |
-| Issues as `.org` files                           | **NOT MIGRATED** — `issues/` holds 52 `.md` and zero `.org`; see [`Issue-Files.md`](../ah-lib/specs/Issue-Files.md) § "Planned changes" |
-| Everything in § "Coverage against the beads CLI" | **NOT IMPLEMENTED** except the three rows above                                                                                         |
+| Surface                                          | Status                                                                                                                                                  |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah agent issue confirmed`                       | **implemented** — `crates/ah-cli/src/agent/issue.rs`                                                                                                    |
+| `ah agent issue withdrawn`                       | **implemented**                                                                                                                                         |
+| `ah agent issue show`                            | **implemented**                                                                                                                                         |
+| `ah agent issue new`                             | **NOT IMPLEMENTED** — `ah agent issue --help` lists `confirmed`, `withdrawn`, `show` and no others                                                      |
+| `ah issue` (top level)                           | **NOT IMPLEMENTED** — `ah issue --help` answers `error: unrecognized subcommand 'issue'`                                                                |
+| `[issues]` configuration section                 | **NOT IMPLEMENTED** — `specs/Configuration.md` has no such section                                                                                      |
+| `TodoWrite` interception                         | **NOT IMPLEMENTED** — no interception path names the tool                                                                                               |
+| Issue-file conformance linting                   | **implemented** — `ah lint issues/` runs the rule set of [`Issue-Files.md`](../ah-lib/specs/Issue-Files.md) § "Linting"; 42 files, 0 errors, 3 warnings |
+| Daemon in-memory issue index                     | **NOT IMPLEMENTED** — `issues/` is in no index; every read is a scan                                                                                    |
+| Issues as `.org` files                           | **migrated** at `3b69f3f651` — `issues/` holds 42 `.org` and zero `.md`; `platform/issues/` still holds one `.md`                                       |
+| Everything in § "Coverage against the beads CLI" | **NOT IMPLEMENTED** except the rows marked implemented above                                                                                            |
 
-Everything in this document other than the three implemented rows is proposed.
+Everything in this document other than the rows marked implemented or migrated
+above is proposed.
 Sections describing proposed surface say so inline, in the `specs/CLI/`
 convention (`NOT IMPLEMENTED`).
 

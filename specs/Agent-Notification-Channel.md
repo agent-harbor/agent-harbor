@@ -200,10 +200,10 @@ command:
 {
   "kind": "issue.confirmed",
   "severity": "warning",
-  "summary": "session ses_01JD8Z confirmed an issue: issues/2026-10-03-the-defect.md",
-  "follow_up": "ah agent issue show 2026-10-03-the-defect.md",
+  "summary": "session ses_01JD8Z confirmed an issue: issues/2026-10-03-the-defect.org",
+  "follow_up": "ah agent issue show 2026-10-03-the-defect.org",
   "trust": "substrate",
-  "correlation_id": "issue_file:2026-10-03-the-defect.md"
+  "correlation_id": "issue_file:2026-10-03-the-defect.org"
 }
 ```
 

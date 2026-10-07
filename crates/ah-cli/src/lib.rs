@@ -405,7 +405,7 @@ pub enum Commands {
     EditorMux(editor_mux::EditorMuxArgs),
     /// Garbage collection commands
     Gc(gc::GcArgs),
-    /// Lint AH-specific files (.milestones.org, .status.org, .plan.org)
+    /// Lint AH-specific files (.milestones.org, .status.org, .plan.org, issues/*.org)
     Lint(lint::LintArgs),
     /// Manager Agent communication channel commands
     Manager(manager::ManagerArgs),

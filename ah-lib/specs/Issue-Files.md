@@ -225,7 +225,12 @@ given** — chosen over any filename-based rule because it reuses one existing
 mechanism for naming an artifact's kind across the whole command group, and
 because `show`'s overwhelmingly common caller is a reader following an
 `issue.confirmed` event's `follow_up`, for which `issues/` is the right default
-and a bare name stays enough. **NOT IMPLEMENTED.**
+and a bare name stays enough. **IMPLEMENTED**, by M1 of
+`milestones/2026-10-07-agentic-issue-tracking.milestones.org`, and asserted by
+`test_the_selector_chooses_the_directory_and_issue_is_the_default`. The
+`follow_up` a milestones-file confirmation carries gained `--milestone` in the
+same change (`confirmation_follow_up`), because `--issue` being the default
+would otherwise have sent it to `issues/`.
 
 ## Repository Ownership
 
@@ -426,7 +431,10 @@ Top-level `*` headings, in this order:
 
 Measured at `3ebbf93ae8`: 8 of 52 files have no `## Evidence` section, though
 the guide's template lists it unconditionally; 18 of 52 carry `(optional)` in
-the heading. Nothing checks either today.
+the heading. Both are checked as of M1 of
+`milestones/2026-10-07-agentic-issue-tracking.milestones.org`, and both now
+**fail** rather than warn, because the conversion cleared both backlogs to zero
+(§ "Posture").
 
 ## The `:status:` Vocabulary
 
@@ -716,16 +724,34 @@ Lint AH-specific files (.milestones.org, .status.org, .plan.org)
 
 An issue file is a bare `.org` under `issues/`, so adding it is a **directory
 restriction** rather than a suffix — `.org` alone would also match every
-milestones, plan and status file. A conformance check over `issues/` is
-**NOT IMPLEMENTED**.
+milestones, plan and status file. **IMPLEMENTED** by M1 of
+`milestones/2026-10-07-agentic-issue-tracking.milestones.org`: the three
+dispatch sites now read one function, `ah_lint_kind`
+(`crates/ah-cli/src/lint.rs`), and the rule set is `rules::lint_issue`. Over the
+converted corpus: 42 files, **0 errors and 3 warnings** — the three records
+whose `:observed_in:` names `platform`, which is the only rule left advisory
+(§ "Posture").
+
+Discovery prunes `.direnv` along with `node_modules`, `target`, `vendor` and
+`.yarn`, and the reason is this rule set. `.direnv/flake-inputs/*` are symlinks
+into the Nix store, and one of this repository's own flake inputs is a source
+snapshot of this repository carrying a **pre-migration** `issues/` corpus. A
+directory-restricted rule set therefore started reporting 47 errors about files
+in a read-only build cache, which is the vendored-`issues/` case the prune list
+exists for arriving under a name that was not on it. Pruning is discovery's
+business and not the dispatch predicate's: a predicate that rejected any path
+with one of those names among its ancestors would make a checkout living under
+a directory called `target` lint nothing at all.
 
 ### The initial rule set
 
 These are the rules this specification requires, and they are not chosen
 abstractly: **every one of them is a defect measured in the live corpus.** The
-counts are the research's, re-measured at `3ebbf93ae8` over 52 files. The last
-column is the point — each is a rule a linter over a data format can enforce,
-and none is a rule prose can.
+counts are the research's, re-measured at `3ebbf93ae8` over the 52 Markdown
+files, and they are the counts that chose each rule rather than the counts
+today — the conversion cleared most of them, and § "Posture" carries the
+re-measurement and what it changed. The last column is the point — each is a
+rule a linter over a data format can enforce, and none is a rule prose can.
 
 | Rule                                                     | Violations today    | Why prose could not enforce it                                                                                            |
 | -------------------------------------------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -766,10 +792,39 @@ reader who knows one should not have to learn a second taxonomy:
 **Advisory where the corpus is already wrong, failing where it is not.** The
 research notes that `bd doctor --check conventions` is "Advisory only - warns,
 never blocks", and judged that "_advisory only_ is the right posture". It is the
-right posture for the rules with a backlog — 8 missing `* Evidence` sections and
-18 copied parentheticals are a cleanup, not a reason to block a commit about
-something else. The rules at **0 of 52** have no backlog, so they fail, and
-failing is what keeps them at zero.
+right posture for a rule with a backlog: a cleanup is not a reason to block a
+commit about something else. A rule at **zero violations** has no backlog, so it
+fails, and failing is what keeps it at zero.
+
+**The posture is a function of the measured corpus, so it is re-read whenever
+the corpus moves.** It moved. The three rules this section originally chose
+advisory for were measured over 52 Markdown files; `3b69f3f651` converted the
+corpus and the closures since brought it to 42 `.org` files. Re-measured there:
+
+| Rule                                            | Then (52 `.md`) | Now (42 `.org`) | Posture     |
+| ----------------------------------------------- | --------------- | --------------- | ----------- |
+| `* Evidence` is present and non-empty           | 8               | **0**           | **failing** |
+| `* Suggested direction` carries no `(optional)` | 18              | **0**           | **failing** |
+| `:observed_in:` names the owning repository     | 5               | **3**           | advisory    |
+
+So `:observed_in:` ownership is the **only** rule with a live backlog and the
+only one that warns. Its three are a real backlog rather than a number an
+implementation chose: the destination is `platform/issues/`, inside a submodule,
+so closing them is a change to another repository.
+
+The two that moved to failing did so by this section's own argument, and the
+argument is worth spelling out because the alternative is the quiet one. A rule
+at zero that only warns exits zero, so the next record that omits `* Evidence`
+or copies the parenthetical out of a stale template lands with nothing blocking
+it, and the measured zero silently stops being zero — which is exactly the
+regression "failing is what keeps them at zero" names. Promoting them costs
+nothing today, precisely because there is nothing to clean up.
+
+The `deprecated-format` marker on a `.md` under `issues/` is advisory too, and
+it is not an exception: it reports that a file has not been **converted**, not
+that the record is non-conformant. The Markdown-era rules themselves carry the
+same posture as their org counterparts, because the posture belongs to the rule
+and not to the spelling of the format.
 
 ## Example
 
@@ -841,13 +896,16 @@ and the section:
 
 ## Planned Changes
 
-### ☐ Migrate `issues/` from Markdown to org
+### ☑ Migrate `issues/` from Markdown to org
 
-**Required, and not done by this specification.** Measured at `3ebbf93ae8`,
-`issues/` holds **52 `.md` files and zero `.org`**, plus one `.md` in
-`platform/issues/`. This document specifies the target format; converting the
-corpus is follow-up work, deliberately separated so that 52 conversions are not
-attempted inside the change that defines what they convert to.
+**Done**, by commit `3b69f3f651` ("refactor(issues): the corpus becomes org
+files"). Measured at `3ebbf93ae8`, `issues/` held **52 `.md` files and zero
+`.org`**, plus one `.md` in `platform/issues/`; re-measured while M1 was
+implemented, `issues/` holds **42 `.org` files and zero `.md`**, and
+`platform/issues/` still holds its one `.md`. The drop from 52 to 42 is
+closures, not conversion losses. The conversion was deliberately separated from
+the change that defined what it converted to, which is why this section
+describes it rather than performing it.
 
 **What converts, mechanically.** Every live file already has the shape the
 conversion needs — 52 of 52 carry all four header rows in the specified order
@@ -896,11 +954,28 @@ the structural bar lands, which turns a format change into 52 silent losses of
    in order, the same `:status:` vocabulary read from the `Status` cell, the
    same required sections as `##` headings). `ah lint` reports it as
    **deprecated-format**, advisory rather than failing, naming the conversion.
-2. **After the migration** — when `issues/` holds no `.md` — `.md` under
-   `issues/` is **rejected**. A format with two spellings is two formats, and
-   the dual-read path is the thing most likely to outlive its reason.
+2. **After the migration**, a `.md` under `issues/` is **rejected**. A format
+   with two spellings is two formats, and the dual-read path is the thing most
+   likely to outlive its reason.
 3. The switch is a single rule change, not a per-file flag, so there is no
    configuration to forget to flip.
+
+**What "after the migration" means, stated so the rule is decidable.** An
+earlier wording said "when `issues/` holds no `.md`", and that condition is
+vacuous: counted with the file under test included, a `.md` is always evidence
+that its own directory holds one, so every `.md` supplies its own exemption and
+the rejection can never fire. The condition is therefore the state of the
+**directory around the file**, which is a question the directory can answer:
+
+| The directory holds                          | The `.md` is                         | Because                                                                           |
+| -------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------- |
+| another `.md` beside it                      | accepted, reported deprecated-format | the migration is in flight, and this is one of the files it has not reached       |
+| no `.org` issue at all                       | accepted, reported deprecated-format | the corpus has not been converted; `platform/issues/`'s single file is this case  |
+| at least one `.org` issue and no other `.md` | **rejected**                         | the corpus around it is converted, so this is a regression rather than a leftover |
+
+All three are read off the directory, none is a flag anybody can forget to
+flip, and the third is the only one that fails. `ah lint`'s
+`markdown_window_is_open` is this table.
 
 **What `Recording-Issues.md` must say afterwards.** The guide carries the
 Markdown template inline — the fenced block under § "One file per issue" — and
@@ -928,7 +1003,7 @@ must:
 | `ConfirmedArtifact::IssueFile` arm (`agent_session_producers.rs:1227`)                     | the non-emptiness check                                     | Replaced by § "The structural bar", with a Markdown-era branch for the migration window.                                                                                                                                |
 | `ah agent issue show`'s inference (`crates/ah-cli/src/agent/issue.rs:485`, `:555`–`:583`)  | `.md` ⇒ issue, `.org` ⇒ milestones file, `.json` ⇒ report   | The selectors of § "Resolving a bare name in `show`", defaulting to `--issue`.                                                                                                                                          |
 | its refusal message (`crates/ah-cli/src/agent/issue.rs:582`)                               | names the three extensions                                  | Rewritten; it is the one place a caller learns how a name resolves.                                                                                                                                                     |
-| `the_extension_chooses_the_directory_the_name_is_resolved_in` (`:630`)                     | asserts the present mapping                                 | Replaced by an assertion that the selector chooses the directory and `--issue` is the default.                                                                                                                          |
+| `the_extension_chooses_the_directory_the_name_is_resolved_in` (`:630`)                     | asserted the present mapping                                | **Done**: renamed to `test_the_selector_chooses_the_directory_and_issue_is_the_default`, which asserts that the selector chooses the directory and `--issue` is the default.                                            |
 | the `follow_up` payload (`specs/Agent-Notification-Channel.md` § "An issue was confirmed") | `"ah agent issue show 2026-10-03-the-defect.md"`            | The extension changes, and the selector is added. **The spec's JSON example is accurate today and should change with the migration, not before.**                                                                       |
 | `correlation_id` (same section)                                                            | `"issue_file:2026-10-03-the-defect.md"`                     | Changes with the filename. A file converted mid-flight gets a **new** correlation id, so a standing confirmation does not refresh in place — it appears as a second line. Convert before confirming, or withdraw first. |
 
@@ -947,14 +1022,21 @@ rule it failed.
 confirmable. With the drawer specified this is a property read, not prose
 parsing, so it depends on the item above only for the drawer parser.
 
-### ☐ `ah lint` over `issues/`
+### ☑ `ah lint` over `issues/`
 
 A directory-restricted conformance check, as § "Linting" describes — a
 directory restriction rather than a suffix, because `.org` alone also matches
 every milestones, plan and status file. Its first run over the converted corpus
-will report violations in bulk; that is the point.
+reported **0 errors and 3 warnings** over 42 files: the conversion had already
+cleared the `fixed` statuses, the 43-word qualifier, the missing `* Evidence`
+sections and the copied parentheticals, and what remains is the three records
+whose `:observed_in:` names `platform` (§ "Repository Ownership" rule 2), whose
+destination is a submodule. The two rules whose backlog the conversion emptied
+**fail**, by § "Posture"'s own rule; the implementing milestone's plan had named
+them as warnings, which was the posture measured against the corpus the
+specification was written over rather than the corpus that exists.
 
-### ☐ `show`'s selector flags
+### ☑ `show`'s selector flags
 
 `--issue` / `--milestone` / `--report` on `ah agent issue show`, as an
 `ArgGroup` matching the one `confirmed` declares
