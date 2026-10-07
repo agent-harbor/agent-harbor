@@ -357,7 +357,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
