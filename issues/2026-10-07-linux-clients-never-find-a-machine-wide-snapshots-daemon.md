@@ -2,7 +2,7 @@
 
 |             |                                                                                                                              |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                                         |
+| Status      | resolved                                                                                                                         |
 | Recorded    | 2026-10-07                                                                                                                   |
 | Observed in | agent-harbor @ 038405d69 (and the installed 0.6.0 release)                                                                   |
 | Area        | `crates/ah-domain-types/src/workspace.rs` — `DaemonPaths::socket_path`; `packaging/systemd/ah-fs-snapshots-daemon.service` |
@@ -85,3 +85,12 @@ explicit `--socket-path` binds it. Dev mode keeps its per-worktree isolation.
 - `2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay.md` — the mount-namespace half.
 - `2026-09-28-a-second-checkout-cannot-reach-a-running-snapshots-daemon.md` — the
   dev-mode per-worktree socket.
+
+## Resolution
+
+Resolved by `eb6ba71e5` (client and daemon resolve `/run/agentharborfsd/ah-fs-snapshots-daemon`
+in production; spec amended) and `3ae3bbcda` (socket-activated packaged units). Verified on
+gpu-server-001 on 2026-10-07 against the NixOS module from the `agent-harbor/nixpkgs` fork
+(`fe29660b8355`): `ah health` reports `Provider: Zfs (score: 90)` on `zfs_root/root/home`, and
+`ah branch create --working-copy cow-overlay` produced a mounted ZFS clone through the
+system service. Test: `linux_production_socket_prefers_an_installed_system_socket`.

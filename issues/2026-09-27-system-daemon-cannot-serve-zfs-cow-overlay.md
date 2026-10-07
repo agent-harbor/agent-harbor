@@ -2,7 +2,7 @@
 
 |             |                                                                                                         |
 | ----------- | ------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                    |
+| Status      | resolved                                                                                                    |
 | Recorded    | 2026-09-27                                                                                              |
 | Observed in | agent-harbor @ 0a30802e73                                                                               |
 | Area        | `ah-fs-snapshots-daemon` packaging (systemd unit); `crates/ah-fs-snapshots/src/zfs.rs` mount validation |
@@ -119,3 +119,16 @@ mount is visible would have caught this at packaging time.
 - `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Isolated per-agent workspaces", § "Cow-overlay"
 - `crates/ah-fs-snapshots/src/zfs.rs` — `get_mounted_dataset_mountpoint`, `validate_daemon_clone_mountpoint_in`
 - `crates/ah-fs-snapshots-daemon/src/operations.rs` — `validate_zfs_mount_root`
+
+## Resolution
+
+The service no longer runs in a private mount namespace. Option 1 of the suggested
+direction was taken, after measuring the alternatives on systemd 257 (2026-10-07): every
+filesystem-namespacing directive hides mounts from the host, `MountFlags=shared` included,
+while non-namespacing hardening does not. `3ae3bbcda` ships units with only the latter
+(guarded by `scripts/check-snapshot-daemon-units.sh`), and the NixOS module in the
+`agent-harbor/nixpkgs` fork does the same (`6d0ed3755c41`), with a VM test asserting that a
+mount made by the daemon is visible on the host. `specs/FS-Snapshots/FS-Snapshots-Overview.md`
+§ "Mount Visibility" now states the requirement this issue found missing. Verified on
+gpu-server-001: a cow-overlay ZFS clone made by the system service was mounted, used by a
+sandboxed agent, and reaped by `ah branch rm`.
