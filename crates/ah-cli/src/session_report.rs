@@ -482,8 +482,11 @@ impl SessionReport {
                 // The run's own error, when it ended with one, is the answer to
                 // the only question a failed run raises; checked first because a
                 // run with no workers has nothing else that could answer it.
+                // Only for a run that FAILED: a run an operator stopped ends with
+                // an error too (its process tree was signalled), and calling
+                // that "it failed" contradicts the `cancelled` above it.
                 if let Some(failure) = self.failure.as_deref() {
-                    if self.outcome.as_deref() != Some(TerminalOutcome::Succeeded.as_str()) {
+                    if self.outcome.as_deref() == Some(TerminalOutcome::Failed.as_str()) {
                         return format!(
                             "next: it failed: {failure} — ah session report {} --artifacts has \
                              the run's full log",
@@ -1030,6 +1033,41 @@ mod tests {
             six_reviewers(failing),
             std::time::Duration::from_secs(31 * 60 + 20),
         )
+    }
+
+    /// A failed run's report states its failure reason in the concise
+    /// `next:` line; a run an operator stopped carries the error its signalled
+    /// tree ended with, and must not be told it "failed" under a `cancelled`
+    /// verdict. Measured in the end-to-end loop: `cancelled after 16s` followed
+    /// by `next: it failed: Process exited with non-zero status: 1`.
+    #[test]
+    fn only_a_failed_run_is_told_it_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (outcome, says_failed) in [
+            (TerminalOutcome::Failed, true),
+            (TerminalOutcome::Cancelled, false),
+        ] {
+            let run = FinishedRun::session("ses_1", "claude", outcome, std::time::Duration::ZERO);
+            let report = finish_report_with_progress(
+                dir.path(),
+                &run,
+                &BTreeMap::new(),
+                &[],
+                None,
+                None,
+                &ReportProgress {
+                    failure: Some("Failed to start TUI session: no such file"),
+                    ..Default::default()
+                },
+            )
+            .expect("store the report");
+            assert_eq!(
+                report.next_action().starts_with("next: it failed: Failed to start TUI session"),
+                says_failed,
+                "{outcome:?}: {}",
+                report.next_action()
+            );
+        }
     }
 
     /// An id is validated, not sanitised: traversal is refused rather than

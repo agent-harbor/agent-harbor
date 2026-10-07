@@ -3482,7 +3482,10 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
     if let Some(disposition) = &report.disposition {
         out.push_str(&format!("Resources: {disposition}\n"));
     }
-    if let Some(failure) = &report.failure {
+    // Only for a failed run; see `SessionReport::next_action`.
+    if let Some(failure) =
+        report.failure.as_ref().filter(|_| report.outcome.as_deref() == Some("failed"))
+    {
         out.push_str(&format!("Failure:   {failure}\n"));
     }
     // Only the children that were actually retried, which is what
