@@ -324,6 +324,7 @@ impl AhrEventWriterRegistry {
         let events_path = events_ahr_path(&self.recordings_dir, session_id);
         let mut identity_matches = Vec::new();
         let mut preferred_occupied = false;
+        let mut preferred_holds_a_delivery = false;
         let mut maximum_event_idx = None::<u32>;
         if events_path.exists() {
             let mut reader = AhrReader::new(&events_path).with_context(|| {
@@ -335,7 +336,10 @@ impl AhrEventWriterRegistry {
                         maximum_event_idx
                             .map_or(candidate_idx, |current| current.max(candidate_idx)),
                     );
-                    preferred_occupied |= candidate_idx == preferred_event_idx;
+                    if candidate_idx == preferred_event_idx {
+                        preferred_occupied = true;
+                        preferred_holds_a_delivery |= delivery_event_identity(payload).is_some();
+                    }
                     if delivery_event_identity(payload).is_some_and(
                         |(candidate_id, candidate_index)| {
                             candidate_id == operation_id && candidate_index == operation_event_index
@@ -369,8 +373,16 @@ impl AhrEventWriterRegistry {
         }
 
         let event_idx = if preferred_occupied {
+            // Under the indexed policy the SQL delivery sequence names the AHR
+            // index. Another DELIVERY at that index means the two records
+            // disagree, which must not be papered over. A non-delivery record
+            // there means the file is shared with the recording aggregator,
+            // which writes a recorder-attached session's history under the
+            // AHR-only rule with its own indices: then the delivery takes the
+            // next free index like any AHR-only projection, and its identity
+            // (scanned above) is what makes the write idempotent.
             anyhow::ensure!(
-                !self.policy.writes_to_sqlite(),
+                !self.policy.writes_to_sqlite() || !preferred_holds_a_delivery,
                 "AHR event index {preferred_event_idx} for session {session_id} contains \
                  data outside delivery identity {operation_id}/{operation_event_index}"
             );
@@ -940,6 +952,64 @@ mod tests {
             "strict recovery must quarantine an already-duplicated cursor: {result:?}"
         );
         assert_eq!(count.expect("count duplicate fixture records"), 2);
+    }
+
+    /// A recorder-attached session's events.ahr is written by the recording
+    /// aggregator (AHR-only indices) and the REST store projects deliveries
+    /// into the same file under the indexed policy. Observed 2026-10-07: the
+    /// projection found the recorder's event at its SQL index, refused, and
+    /// recovery retried every 5 s forever. The projection must land once, at
+    /// the next free index, and replay idempotently.
+    #[test]
+    fn indexed_delivery_projection_into_a_recorder_owned_file_lands_once() {
+        let mut log = FailureLog::new("indexed-delivery-into-recorder-file");
+        let tmp = TempDir::new().expect("tempdir");
+        let recorder =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        for (idx, ts) in [(0, 10), (1, 11)] {
+            recorder
+                .write_event(
+                    "recorded",
+                    &SessionEvent::status(SessionStatus::Running, ts),
+                    idx,
+                )
+                .expect("recorder event");
+        }
+        recorder.flush_session("recorded");
+        let rest = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let delivered =
+            SessionEvent::user_input("edit greet.py".to_string(), "text", None, None, 12);
+
+        let first = rest.write_delivery_event_once("recorded", &delivered, "op-1", 0, 0);
+        let replay = rest.write_delivery_event_once("recorded", &delivered, "op-1", 0, 0);
+        let _ = writeln!(log.file, "first={first:?} replay={replay:?}");
+
+        assert_eq!(first.expect("projection lands"), (true, 2));
+        assert_eq!(replay.expect("replay is idempotent"), (false, 2));
+    }
+
+    /// The guard that remains: under the indexed policy, a different delivery
+    /// already at the delivery's own index is a real disagreement.
+    #[test]
+    fn indexed_delivery_projection_refuses_an_index_held_by_another_delivery() {
+        let tmp = TempDir::new().expect("tempdir");
+        let rest = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let first = SessionEvent::user_input("one".to_string(), "text", None, None, 1);
+        let second = SessionEvent::user_input("two".to_string(), "text", None, None, 2);
+        rest.write_delivery_event_once("s", &first, "op-a", 0, 0).expect("first");
+        let conflict = rest.write_delivery_event_once("s", &second, "op-b", 0, 0);
+        assert!(
+            conflict
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("outside delivery identity")),
+            "{conflict:?}"
+        );
     }
 
     #[test]
