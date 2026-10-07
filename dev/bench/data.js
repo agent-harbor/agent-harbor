@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1790340469107,
+  "lastUpdate": 1791347520562,
   "repoUrl": "https://github.com/agent-harbor/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -10875,6 +10875,192 @@ window.BENCHMARK_DATA = {
             "value": 343.22,
             "unit": "ms",
             "extra": "343 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / disk_usage",
+            "value": 101831049,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@gmail.com",
+            "name": "zah",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "bdefcce7207e1ea74e05f3e8f0f2ebfc0e2d08eb",
+          "message": "Merge pull request #638 from agent-harbor/feat/computer-use-m4a-windows-appium-pin\n\nfeat(computer-use): pin the Windows Appium path with a committed lockfile",
+          "timestamp": "2026-10-07T06:53:43+03:00",
+          "tree_id": "c28b659cdc2ec6c6da97d10200af5a509ba1d02a",
+          "url": "https://github.com/agent-harbor/agent-harbor/commit/bdefcce7207e1ea74e05f3e8f0f2ebfc0e2d08eb"
+        },
+        "date": 1791347518380,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lua / in-place / wall_clock",
+            "value": 1918.38,
+            "unit": "ms",
+            "extra": "1918 ms"
+          },
+          {
+            "name": "lua / in-place / phase_command",
+            "value": 1918.38,
+            "unit": "ms",
+            "extra": "1918 ms"
+          },
+          {
+            "name": "lua / vanilla / wall_clock",
+            "value": 1912.83,
+            "unit": "ms",
+            "extra": "1913 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_cleanup",
+            "value": 10.02,
+            "unit": "ms",
+            "extra": "10 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_command",
+            "value": 1888.06,
+            "unit": "ms",
+            "extra": "1888 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "lua / vanilla / phase_workspace_provision",
+            "value": 15.64,
+            "unit": "ms",
+            "extra": "16 ms"
+          },
+          {
+            "name": "lua / vanilla / disk_usage",
+            "value": 3057095,
+            "unit": "bytes",
+            "extra": "2.9 MB"
+          },
+          {
+            "name": "synthetic-read / in-place / wall_clock",
+            "value": 264.37,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / in-place / phase_command",
+            "value": 264.37,
+            "unit": "ms",
+            "extra": "264 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / wall_clock",
+            "value": 535.36,
+            "unit": "ms",
+            "extra": "535 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_cleanup",
+            "value": 114.3,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_command",
+            "value": 105.85,
+            "unit": "ms",
+            "extra": "106 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / phase_workspace_provision",
+            "value": 298.92,
+            "unit": "ms",
+            "extra": "299 ms"
+          },
+          {
+            "name": "synthetic-read / vanilla / disk_usage",
+            "value": 101831048,
+            "unit": "bytes",
+            "extra": "97.1 MB"
+          },
+          {
+            "name": "synthetic-write / in-place / wall_clock",
+            "value": 113.84,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / in-place / phase_command",
+            "value": 113.84,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / wall_clock",
+            "value": 550.5,
+            "unit": "ms",
+            "extra": "550 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_cleanup",
+            "value": 114.43,
+            "unit": "ms",
+            "extra": "114 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_command",
+            "value": 142.16,
+            "unit": "ms",
+            "extra": "142 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_dep_setup",
+            "value": 0.01,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_sandbox_setup",
+            "value": 0,
+            "unit": "ms",
+            "extra": "0 ms"
+          },
+          {
+            "name": "synthetic-write / vanilla / phase_workspace_provision",
+            "value": 296.52,
+            "unit": "ms",
+            "extra": "297 ms"
           },
           {
             "name": "synthetic-write / vanilla / disk_usage",
