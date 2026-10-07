@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in_progress branch `linkpass-handoff`
   :recorded: 2026-10-06
   :observed_in: agent-harbor @ ec3e088bb (`agents`)
   :area: `agentharborfs-interpose-shim` (`windows/passed_handles.rs`), `agentharborfs-proto` (`PassedHandleIdentity`)
@@ -81,3 +81,50 @@
   - 435b25d27 (passed handles report their owner's identity), which noted this.
   - `e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity` covers
     files only.
+
+* Confirmed on 918608689 (2026-10-07)
+
+  Re-measured on `agents` @ 918608689 with the new
+  `drive_alias_probe handoff-link` and
+  `e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to`
+  (`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`; both land
+  with the fix, run here against 918608689's shim and daemon), on the
+  interpose transport (§ 5.8 map on) and the WinFsp transport, against a host
+  run of the same probe on the same links. The links: `lnk`, a junction to
+  `tdir` (absolute target), `dlnk`, a relative directory symbolic link to
+  `tdir`, and `flnk.txt`, a relative file symbolic link to `tfile.txt`, all
+  made on the host before the session; and `slnk`, a junction to `tdir` made in
+  the session (`mklink /J`). Each is opened as itself
+  (`FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`) and a handle
+  on it is passed to a child seven ways: inherited (opened inheritable,
+  `CreateProcessW(bInheritHandles=TRUE)`); `DuplicateHandle` and
+  `NtDuplicateObject` into a suspended child, each as a copy and as a move
+  (`DUPLICATE_CLOSE_SOURCE`); and a `DuplicateHandle` copy and an
+  `NtDuplicateObject` move into a child that is already running and has used
+  the workspace. Each way's child reads a different class first. Both
+  transports gave the same answers:
+
+  | Link       | Query through the handle                       | Host, every holder                          | Owner (sandbox)  | Every receiver, all seven ways |
+  | ---------- | ---------------------------------------------- | ------------------------------------------- | ---------------- | ------------------------------ |
+  | `lnk`      | `FileAttributeTagInfo` (attributes:tag)        | `410:a0000003`                              | `410:a0000003`   | **`10:0`**                     |
+  | `lnk`      | `GetFileInformationByHandle` attributes        | `410`                                       | `410`            | **`10`**                       |
+  | `lnk`      | `FileBasicInfo` attributes                     | `410`                                       | `410`            | **`10`**                       |
+  | `lnk`      | `FSCTL_GET_REPARSE_POINT`                      | tag `0xa0000003`, target `\??\<ws>\hl\tdir` | the host's       | **`ERR:4390`**                 |
+  | `dlnk`     | `FileAttributeTagInfo`                         | `410:a000000c`                              | `410:a000000c`   | **`10:0`**                     |
+  | `dlnk`     | `GetFileInformationByHandle` / `FileBasicInfo` | `410` / `410`                               | `410` / `410`    | **`10` / `10`**                |
+  | `dlnk`     | `FSCTL_GET_REPARSE_POINT`                      | tag `0xa000000c`, target `tdir`             | the host's       | **`ERR:4390`**                 |
+  | `flnk.txt` | `FileAttributeTagInfo`                         | `420:a000000c`                              | `420:a000000c`   | **`20:0`**                     |
+  | `flnk.txt` | `GetFileInformationByHandle` / `FileBasicInfo` | `420` / `420`                               | `420` / `420`    | **`20` / `20`**                |
+  | `flnk.txt` | `FSCTL_GET_REPARSE_POINT`                      | tag `0xa000000c`, target `tfile.txt`        | the host's       | **`ERR:4390`**                 |
+  | `slnk`     | `FileAttributeTagInfo`                         | —                                           | `410:a0000003`   | **`10:0`**                     |
+  | `slnk`     | `GetFileInformationByHandle` / `FileBasicInfo` | —                                           | `410` / `410`    | **`10` / `10`**                |
+  | `slnk`     | `FSCTL_GET_REPARSE_POINT`                      | —                                           | tag `0xa0000003` | **`ERR:4390`**                 |
+  | all four   | identity (`GetFileInformationByHandle`)        | the link's                                  | the host's       | the owner's                    |
+  | all four   | `GetFinalPathNameByHandleW`                    | `\\?\<ws>\hl\<link>`                        | the host's       | the owner's                    |
+  | all four   | `FileIdBothDirectoryInfo` listing through it   | empty (a file link `ERR:87`)                | the host's       | the owner's                    |
+
+  `4390` is `ERROR_NOT_A_REPARSE_POINT`: the receiver's
+  `FSCTL_GET_REPARSE_POINT` reaches the placeholder. 224 violations, 112 per
+  transport (four links × seven ways × the four link classes); the identity,
+  final path and listing classes already matched. The owner matches the host
+  in every class, so the defect is the receiver's alone.
