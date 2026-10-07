@@ -22,7 +22,7 @@
 # agent sent into a COMMITTED fixture, and agents discover instruction files by
 # walking their ancestor directories. Run under $HOME, the walk reaches the
 # developer's own CLAUDE.md / AGENTS.md and the recording carries it — see
-# issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md.
+# issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org.
 # AH_AGENT_ARCHIVE_CAPTURE tells the agreement harness this is a capture, so it
 # roots the agent workspace outside $HOME.
 #

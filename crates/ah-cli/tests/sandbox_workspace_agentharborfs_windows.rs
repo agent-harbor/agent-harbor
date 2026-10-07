@@ -11669,11 +11669,11 @@ fn delete_pending_cases() -> Vec<(String, String, bool, bool)> {
 /// the context: the cases where another open holds the object when the
 /// open that marked it is closed (`*_OTHER_OPEN`: the session completes the
 /// delete at that close —
-/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.md`),
+/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`),
 /// and `MOVE_TO`, a `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which
 /// the host refuses `ERROR_ALREADY_EXISTS` for any existing name and the
 /// session lets replace a file
-/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.md`).
+/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
 ///
 /// Until this test's commit every by-name read reported a delete-pending
 /// object present, a create or a replacing rename onto its name took it, a

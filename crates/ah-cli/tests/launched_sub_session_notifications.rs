@@ -275,7 +275,7 @@ exit 0
     /// in front it is inserted between that flag and its value and
     /// `ah --config <path> claude …` dies with
     /// `unexpected argument '--no-record' found` before any agent starts
-    /// (`issues/2026-10-03-a-global-config-flag-makes-every-recorded-direct-launch-fail.md`).
+    /// (`issues/2026-10-03-a-global-config-flag-makes-every-recorded-direct-launch-fail.org`).
     /// That
     /// cell therefore isolates configuration the way
     /// `tests/session_recording_directory_layout.rs` does, with `HOME` and

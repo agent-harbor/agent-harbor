@@ -58,7 +58,7 @@ use crate::scenario::{
 // complete text of their personal `~/.claude/CLAUDE.md`, because the agent
 // walked its ancestor directories for instruction files — correct agent
 // behavior — from a workspace that sat under `$HOME`
-// (`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`).
+// (`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org`).
 //
 // The guard below is the single rule for "this body may not become a committed
 // fixture", and it REFUSES rather than scrubs. A silently truncated fixture is

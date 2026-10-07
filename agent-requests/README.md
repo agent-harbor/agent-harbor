@@ -148,7 +148,7 @@ just capture-agent-archive <agent> <version>
 instruction files and send what they find to the model, so a capture started
 under `$HOME` records the capturing developer's own files into a committed
 fixture — which is what happened to 26 of them
-([`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`](../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md)).
+([`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org`](../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org)).
 The recipe roots the agent's workspace outside `$HOME`, and
 `llm_api_proxy::request_recorder` refuses to write a fixture that carries an
 absolute home path or a quoted instruction-file body. If a capture is refused,

@@ -32,7 +32,7 @@
     *are* SDK consumers, so they cannot drift from the surface they demonstrate." The
     Rust path drifted — it lost the branch-collection step its TypeScript counterpart
     has, and a reviewer's security fix was destroyed as a result
-    (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md=).
+    (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org=).
   - *They are the loops the matrix tests.* The loop-mode matrix "reviews IN PLACE", so
     the Rust isolated path is exercised by neither the matrix nor
     =ah-lib/tests/milestone-review-isolation.test.ts=, which covers the TypeScript loop.

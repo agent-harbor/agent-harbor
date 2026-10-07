@@ -259,7 +259,7 @@ A configuration layer is all-or-nothing:
 
 But a misspelled **section or key** does not trip that: it is accepted and
 ignored. Filed as
-`issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.md` — "A
+`issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org` — "A
 misspelled configuration key or section is silently ignored, so a restraint can
 be lost with no diagnostic" — which records the section case as the
 security-relevant direction:
@@ -270,7 +270,7 @@ security-relevant direction:
 > silence if the section name is mistyped, and the session runs with whatever
 > the remaining layers permit.
 
-— `issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.md`
+— `issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org`
 § "Observed"
 
 The consequence for this document is direct and worth stating where a reader

@@ -893,7 +893,7 @@ References (specs + key source files):
     - [-] M8.d — Hello extension transmits features + DB persistence (the
       executor side is open: the enrollment daemon sends no features, no
       =Heartbeat= frames and no re-announce replies; see
-      [[file:../issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.md][the executor-side issue]])
+      [[file:../issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.org][the executor-side issue]])
     - [X] M8.e — feature health diff on heartbeat + =FeaturesReannounce= RPC
       (the access point's heartbeat path re-wired by Hosted-Tenant-Isolation
       Batch 11d, 2026-10-01; the enrollment daemon does not send =Heartbeat=
@@ -1113,7 +1113,7 @@ References (specs + key source files):
       stream's reply, and answer a =FeaturesReannounceRequest= with a
       =FeaturesReannounceResponse= on a new stream. The server half is done
       (M8.e). Filed as
-      [[file:../issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.md][the executor-side issue]].
+      [[file:../issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.org][the executor-side issue]].
     - [X] Server-side: persist on receive; full replace per executor.
       (Store + tests + access-point wire-up shipped — the deferred
       wire-up was resolved in M8.e.)

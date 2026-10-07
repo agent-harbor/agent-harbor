@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: **The campaign is complete: M1-M10 have all landed.** What it set out to do is done -- Agent Harbor is drivable by an agent caller, a fan-out is visible and truthful, a launch is returnable, a confirmed defect reaches the agent that launched the session which found it, a run tells the truth about its own outcome, a session can start empty in a branch and be driven incrementally, executors are discoverable and usable as targets, a launched agent is now *told* what being a session makes possible instead of having to guess, and the fork that text names is reachable from inside a launch on both sandbox postures, pinned by two cells that take the socket's name out of the agent's own recorded environment rather than supplying it. Three things are handed on rather than finished, and each has a home outside this file. (1) **A session the daemon launches -- which is every forked child -- still gets no fork capability**, so an agent can fork once but its fork cannot fork again. It is refused honestly rather than forking the wrong session, and the identified host is the recorder, which needs `session_fork` moved below `ah-tui`; the alternative is a `ForkSession` message on the task-manager socket. Narrowed in `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`. The issue's original claim -- that the capability reaches the agent on no path and that both delivery sites are dead -- was a fixture artefact and is corrected there and in `** Known testing limitations`: a fork works, so one launch runs the stand-in agent twice, and the child's recorded environment was overwriting its parent's. (2) **`public-repo/api/openapi.json` is behind the contract** and two openapi-golden cells keep failing until somebody regenerates it, which is a release act and not a milestone's call -- M9's residual, unchanged. (3) **The producer/consumer asymmetry** in `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md` now has four producers behind it and still one rule in one place, deliberately. Everything else this campaign measured and could not fix is in `** Known testing limitations`, which is the document a successor should read before planning anything adjacent: it is longer than the milestones and it is where the campaign's actual findings are.
+  :next_steps: **The campaign is complete: M1-M10 have all landed.** What it set out to do is done -- Agent Harbor is drivable by an agent caller, a fan-out is visible and truthful, a launch is returnable, a confirmed defect reaches the agent that launched the session which found it, a run tells the truth about its own outcome, a session can start empty in a branch and be driven incrementally, executors are discoverable and usable as targets, a launched agent is now *told* what being a session makes possible instead of having to guess, and the fork that text names is reachable from inside a launch on both sandbox postures, pinned by two cells that take the socket's name out of the agent's own recorded environment rather than supplying it. Three things are handed on rather than finished, and each has a home outside this file. (1) **A session the daemon launches -- which is every forked child -- still gets no fork capability**, so an agent can fork once but its fork cannot fork again. It is refused honestly rather than forking the wrong session, and the identified host is the recorder, which needs `session_fork` moved below `ah-tui`; the alternative is a `ForkSession` message on the task-manager socket. Narrowed in `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org`. The issue's original claim -- that the capability reaches the agent on no path and that both delivery sites are dead -- was a fixture artefact and is corrected there and in `** Known testing limitations`: a fork works, so one launch runs the stand-in agent twice, and the child's recorded environment was overwriting its parent's. (2) **`public-repo/api/openapi.json` is behind the contract** and two openapi-golden cells keep failing until somebody regenerates it, which is a release act and not a milestone's call -- M9's residual, unchanged. (3) **The producer/consumer asymmetry** in `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.org` now has four producers behind it and still one rule in one place, deliberately. Everything else this campaign measured and could not fix is in `** Known testing limitations`, which is the document a successor should read before planning anything adjacent: it is longer than the milestones and it is where the campaign's actual findings are.
   :last_updated: 2026-10-06
   :current_milestone: M10
   :executive_summary: Makes Agent Harbor drivable by an agent caller rather than only by a person at a terminal: an empty session spawned into a branch and driven by `ah session prompt`, executors and their capabilities discoverable, and the sub-session primitives lifted `ah review` grew for itself -- recorded parentage, a visible fan-out, a truthful terminal status, detachment, self-publication out of `ah review` into shared mechanisms every launching command uses, which `specs/Auto-Daemonization.md` already specifies. Detachment has landed for all twelve (M4), self-publication with it (M5), a confirmed defect now reaches the agent that launched the sub-session which found it, in the default sandboxed configuration, through an append-only endpoint rather than a handle to the supervisor's ledger (M6), and a run now tells the truth about its own outcome: six phases rather than three booleans, a phase that has not resolved is not a success, and the exit status, the published `session.finished` and the stored report are three views of one run that agree -- with the retries a run spent, and the resources it did not give back, in the one interface a reader is told to use (M7, complete). And M8 is complete, which is the milestone an agent caller needs before it can use Agent Harbor at all: `ah claude --branch <id> --role implementation --non-interactive` with no prompt is a live session with an id that has run no turn, `ah session new` resolves its agent from a `default-agents` entry a caller can actually write, in any shape the specification documents, from the user, repository or `--config` layer, and refuses rather than defaulting when nothing configures one, `ah session prompt <id> "…"` drives it with no special case for how it began, and the person-versus-agent split is M4's `auto` parameter rather than a second mechanism -- with the role prompt registry read for the first time since it was specified, and delivered into a real agent's upstream system prompt. And M10 closes the loop the other nine opened: a launched agent is **told** what being a session makes possible, from one shared fragment per tier rather than twelve hand-maintained copies, with an include mechanism in the one place role prompts are read -- and the claim was checked rather than asserted, which is the point. It did not hold: an agent's own shell could not fork its session, for three measured reasons and not the authority the plan suspected, and `ah session branch` 404'd even for the human the route was built for because it required a durable row a locally launched session does not have. The route is fixed, the agent gets a bounded fork capability rather than the coordinates (a socket is a capability where a URL is the whole local control plane), and the prompt text now names the command that works and says what its absence means. **M10's fourth deliverable is now closed on its own verb.** It was un-ticked once, by a verification pass that re-measured three launches and found `AH_SESSION_FORK_SOCKET` absent and the endpoint scoped to some other session every time; what those runs were measuring was the forked child's agent, because a fork works and one launch therefore runs the stand-in agent twice, and the child -- launched by the daemon, correctly without an endpoint -- was overwriting its parent's recorded environment. With the fixture's own agent claiming its record atomically, the delivery is what it was built to be: an unsandboxed launch and a default sandboxed one both hand the launch's own agent a socket scoped to the session that agent is running as, and that agent forks itself through it. Both are pinned from the agent's own recorded environment, and each delivery site -- the launcher's export, the sandbox arm's allowlist re-add -- kills its own cell when deleted. What is left is narrower and is filed: a session the daemon launches gets no capability, so a fork cannot fork again.
@@ -195,7 +195,7 @@
   - *M10's fork capability reaches the agent on every launcher-started path,
     and not on a daemon-started one; that last case is the campaign's one open
     residual.* Narrowed in
-    =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md=.
+    =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org=.
     Two postures are pinned and nothing in either cell supplies the coordinate:
     =--no-sandbox= travels by =agent_launchers::run_with_recording='s export,
     and the default =--sandbox= by =agent::start='s Linux local-sandbox arm,
@@ -331,7 +331,7 @@
     *without* honouring the serial key would make them race with any test that
     reads those variables.
   - *M5 does not close the producer/consumer asymmetry beside it.*
-    =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md=
+    =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.org=
     stays open and is narrowed by nothing here: the producer still uses an
     =AH_SESSION_ID= it cannot resolve as a session, while =ah agent monitor=
     requires a row. M5 only guarantees that the *fallback* recipient is
@@ -432,7 +432,7 @@
     the general rule it earned is: **if a flag changes which code path runs, the
     default value of that flag needs a cell of its own.**
   - *=ah agent issue confirmed= inherits the producer/consumer asymmetry.*
-    =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md=
+    =issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.org=
     stays open and M6 adds a third producer behind the same rule: =attach=
     publishes to an =AH_SESSION_ID= it does not resolve, while =ah agent monitor=
     requires a =sessions= row. So =ah agent issue confirmed= can print
@@ -529,7 +529,7 @@
     execution shape, and it got one.
   - *The filed issue is **narrowed**, not deleted, and what survives is the same
     defect at a site M7 does not reach.*
-    =issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md=
+    =issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org=
     stays open around the private recording daemon's shutdown.
     =ReviewRecordingDaemonGuard::cleanup()= runs in =ReviewInvocation::run=
     *after* =run_prepared_reviewers= has published the event, written the
@@ -755,7 +755,7 @@
     from the other end: an agent is told nothing and learns nothing. The CLI
     gate cannot catch it, because the executor IS in the inventory and IS
     usable; only the server knows it will not honour the label. Filed as
-    =issues/2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments.md=
+    =issues/2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments.org=
     rather than fixed here: the refusal belongs where the knowledge is, and
     adding it is a behaviour change on a route whose hosted cells this
     environment cannot run. For a **branch** it is
@@ -832,12 +832,12 @@
     remedies behind one code. =ExecutorShowArgs::run= already documents why it
     reads the fleet inventory instead, so =show= is unaffected; the route is
     wrong for anyone who calls it, and no issue covered it, so one is filed:
-    =issues/2026-10-06-executor-detail-404s-for-every-production-executor.md=.
+    =issues/2026-10-06-executor-detail-404s-for-every-production-executor.org=.
     Not narrowed by M9, which reads the inventory and routes around this
     endpoint.
   - *Nothing in production fills =executor_features=, so the capability
     projection's feature half is unexercised against a real executor.*
-    =issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.md=
+    =issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.org=
     records it: the enrollment daemon's =Hello= never calls
     =Hello::with_features=, nothing outside tests constructs a =Heartbeat=, and
     no executor answers a =FeaturesReannounceRequest=. So a live BYO
@@ -1301,7 +1301,7 @@
 
 *** Goal
     Expose the parentage M1 records. This answers the measured complaint of
-    =issues/2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.md= —
+    =issues/2026-09-30-a-parent-cannot-see-that-its-session-fanned-out.org= —
     that the data is in the ledger and no command reads it:
     =select id,status from sessions where parent_session_ids like '%…%'= returned
     three reviewers while =ah session --help= offered only =branches=, "List child
@@ -1637,7 +1637,7 @@
     establishes that rather than a bisect.
 
     One pre-existing flake was found and filed rather than chased:
-    =issues/2026-10-02-review-detached-launch-reads-the-childs-log-before-the-child-writes-it.md=.
+    =issues/2026-10-02-review-detached-launch-reads-the-childs-log-before-the-child-writes-it.org=.
     =ah-cli='s =the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id=
     fails about once in ten isolated runs, at the assertion that the detached
     child's diagnosis reached its log -- because the fixture's only gate is the
@@ -2280,7 +2280,7 @@
       own two DNS stub files, and **nothing bind-mounts that socket's
       directory** either, so the name could not be usable however empty =/tmp=
       happened to be. Filed as
-      =issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.md=,
+      =issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org=,
       because it is a defect in that socket rather than only a reason for this
       one. Second, its
       lifecycle is transparent request capture's rather than a session's.
@@ -2329,7 +2329,7 @@
         there — which is why the functional cells pass — but a sandboxed agent
         on those platforms holds exactly the handle this deliverable refuses to
         give one. Filed as
-        =issues/2026-10-04-a-sandboxed-agent-outside-linux-is-handed-the-supervisors-ledger.md=
+        =issues/2026-10-04-a-sandboxed-agent-outside-linux-is-handed-the-supervisors-ledger.org=
         rather than described as intended, and the Linux unit cell that pins the
         three allowlist facts is itself Linux-only, so none of them is asserted
         for the other two arms.
@@ -2745,7 +2745,7 @@
 
 *** Goal
     Close
-    =issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md=
+    =issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org=
     and the two confusions this campaign ended with but did not file, on the
     principle that *a situation in which the caller ends up confused is a UX defect*:
 
@@ -3881,7 +3881,7 @@
      launch") rather than forking the wrong thing, and the host that would fix
      it is the **recorder**, which is the agent's parent on every path and
      needs =session_fork= moved below =ah-tui=. That is what
-     =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md=
+     =issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org=
      is now narrowed to. See the entry in § "Known testing limitations".
 
 **** The fifth deliverable was already closed, and M10 owes it the prompt text

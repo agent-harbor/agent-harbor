@@ -1849,7 +1849,7 @@ A single-user (SQLite) deployment has one organization; its transaction
 carries no org context and these endpoints answer every advertising executor.
 On hosted, the chat-install placement info still fails before its inventory
 read, at the install lookup: chat org installs have no hosted store (see
-[the chat-install store issue](../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.md)).
+[the chat-install store issue](../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org)).
 
 #### Manager-agent tool
 

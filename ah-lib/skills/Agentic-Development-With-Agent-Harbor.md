@@ -509,7 +509,7 @@ start` or `ah webui`, which is what you get if you stand a server up
   know where a session actually went, read it back (`runtime` and
   `workspace.mountPath` on `GET /api/v1/sessions/{id}`) rather than trusting
   that the flag was honoured. Tracked in the Agent Harbor repository as
-  `issues/2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments.md`.
+  `issues/2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments.org`.
 - **An empty start needs an agent with an ACP flavour** (`codex`, `claude`,
   `opencode`, `goose`, `grok`), because `ah session prompt` is delivered over
   the ACP session's reverse channel. Asking for one with another agent is

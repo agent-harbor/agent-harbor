@@ -277,7 +277,7 @@ fn success_report_parses_as_review_schema() -> Result<()> {
 // bookkeeping sits.
 //
 // The filed defect
-// (`issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`)
+// (`issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`)
 // had precisely this shape and no narrower cell could see it: three reviewers
 // with passing reports on disk, so the roll-up from verdicts was honest and
 // complete, and the error the process exited with — a nudge that could not be
@@ -352,7 +352,7 @@ fn three_views(result: &review_harness::review_run::ScriptedReviewResult) -> Res
 ///
 /// ## The defect, quoted
 ///
-/// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`:
+/// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`:
 ///
 /// ```text
 /// $ ah session report 88759081-…
@@ -854,7 +854,7 @@ fn test_the_default_in_place_shape_reports_its_retries_too() -> Result<()> {
 ///
 /// ## The filed issue's second half, quoted
 ///
-/// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`
+/// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`
 /// § "Expected": `specs/Task-Resource-Management.md` § "Summary" promises
 /// "anything unresolved is **surfaced to a human**", and a run whose resources
 /// were not released is exactly such a fact — "it is the difference between

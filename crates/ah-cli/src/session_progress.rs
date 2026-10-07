@@ -895,7 +895,7 @@ mod tests {
 
         // And a variable that is exported empty is not a recipient: it would
         // key a queue nothing resolves, which is the asymmetry
-        // `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md`
+        // `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.org`
         // is about. Blank in either position falls through to the other source.
         assert_eq!(
             resolve_recipient_session(Some("run-1"), Some("   "), None),

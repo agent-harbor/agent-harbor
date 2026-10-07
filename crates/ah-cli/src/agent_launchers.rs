@@ -1977,7 +1977,7 @@ impl AgentLaunch {
         // Why not here alone: a session the **daemon** launches — which is
         // every forked child — has no launcher in its chain at all, so nothing
         // here can host its endpoint. That residual is filed as
-        // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`.
+        // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org`.
         // The request carries the caller's own `session_id` and a mismatch is a
         // refusal naming both
         // (`crate::session_fork::SessionForkRequest::session_id`) rather than a
