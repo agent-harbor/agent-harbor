@@ -50,6 +50,42 @@
   `set_crt_errno`), never `_doserrno`, and never map the wire-only
   `PATH_NOT_FOUND_ERRNO`.
 
+  Confirmed on `agents` @ 360e09a67 (code as 02611dea4) on both transports
+  with `drive_alias_probe crt` extended to every C runtime directory and
+  file-management entry (`crt_manage`): msvcrt.dll's and the UCRT's `_mkdir`,
+  `_wmkdir`, `_rmdir`, `_wrmdir`, `_unlink`, `_wunlink`, `remove`, `_wremove`,
+  `rename`, `_wrename`, `_chmod`, `_wchmod`, `_access`, `_waccess` and the
+  `stat` family (`_stat` / `_stat32`, `_wstat` / `_wstat32`, `_stat64`,
+  `_wstat64`, `_stati64` / `_stat32i64`, `_wstati64` / `_wstat32i64`), each on
+  a fresh directory holding files, a read-only file, an empty and a non-empty
+  directory, against the same calls on the host: the result, `errno`,
+  `_doserrno` and last error of every case, then the attributes of every name
+  and the directory's listing. msvcrt.dll was loaded before the shim
+  initialized (a static import), so its `_mkdir` / `_wmkdir` hooks were
+  attached. Interpose (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=1`) and WinFsp
+  answered alike, 43 cells differing from the host on each
+  (`errno / _doserrno / last error`):
+
+  | Entry                               | Case                       | Host                  | Workspace (both transports) |
+  |-------------------------------------+----------------------------+-----------------------+-----------------------------|
+  | msvcrt `_mkdir`, `_wmkdir`          | `missing\x`                | `-1`, 2 / 3 / 3       | `-1`, **65538 / 0 / 0**     |
+  | msvcrt `_mkdir`, `_wmkdir`          | an existing directory      | `-1`, 17 / 183 / 183  | `-1`, 17 / **0 / 0**        |
+  | msvcrt `_mkdir`, `_wmkdir`          | an existing file           | `-1`, 17 / 183 / 183  | `-1`, 17 / **0 / 0**        |
+  | UCRT `_mkdir`, `_wmkdir`            | every case                 | as on the host        | as on the host              |
+  | both runtimes' `rename`, `_wrename` | onto an existing name      | `-1`, 17 / 183 / 183  | **succeeds, replacing it**  |
+  | msvcrt `stat` family                | a file: `st_size`          | 4 / 2                 | **0**                       |
+  | msvcrt `stat` family                | a missing name: last error | 2                     | **18**                      |
+  | msvcrt wide `stat` family           | `d\` (trailing separator)  | succeeds, a directory | **`-1`, `ENOENT`**          |
+
+  Every other entry and case — `_rmdir` (empty; non-empty, 41 / 145; a file,
+  22 / 267; missing; missing parent), `_unlink` / `remove` (a file; a
+  read-only file and a directory, 13 / 5; missing; missing parent), `_chmod`,
+  `_access` (a read-only file for writing: 13 / 5, last error 0), the UCRT's
+  `stat` family, and every listing and attribute afterwards but the renames' —
+  matched the host. Only `_mkdir` / `_wmkdir` are hooked at the runtime's
+  level; the rename and `stat` differences are in the Win32 / NT hooks the
+  runtimes' calls reach and are recorded separately (Related).
+
 * Suggested direction
 
   The same as the CRT opens (2026-10-07): msvcrt.dll's `_mkdir` ends in
@@ -62,5 +98,10 @@
 
 * Related
 
+  - `issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`
+    (the renames; this measurement added to it)
+  - agent-harbor-pm `issues/2026-10-07-a-workspace-directory-listing-reports-a-file-the-session-wrote-as-empty.md`
+  - agent-harbor-pm `issues/2026-10-07-a-narrow-find-of-a-missing-workspace-name-reports-no-more-files.md`
+  - agent-harbor-pm `issues/2026-10-07-findfirstfilew-of-a-workspace-directory-with-a-trailing-separator-lists-it.md`
   - `issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`
     (the opens; closed by removing msvcrt.dll's `_open` / `_wopen` hooks).
