@@ -883,6 +883,13 @@
             pkgs.openssh # ssh, scp, ssh-keygen
             inputs'.vm-harness.packages.default # gosti `vm-harness` CLI
           ];
+
+          # Linux sandbox runtime tools. A sandboxed agent that may reach the
+          # network (every LLM-backed agent) gets user-mode networking from
+          # slirp4netns; without it on PATH the launch is refused outright
+          # ("slirp4netns, needed for the requested internet access not found
+          # on PATH"), so a stock host cannot run a sandboxed session at all.
+          sandboxHardDeps = pkgs.lib.optionals isLinux [ pkgs.slirp4netns ];
         in
         pkgs.runCommand "agent-harbor"
           {
@@ -895,7 +902,10 @@
               };
               # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
               runtimeDependencies =
-                agent-harbor-fs.passthru.runtimeDependencies ++ computerUseHardDeps ++ vmSessionHardDeps;
+                agent-harbor-fs.passthru.runtimeDependencies
+                ++ computerUseHardDeps
+                ++ vmSessionHardDeps
+                ++ sandboxHardDeps;
             };
             meta = with pkgs.lib; {
               description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
@@ -942,7 +952,7 @@
                   [ ! -e "$out/bin/$local_name" ] && ln -sf "$bin" "$out/bin/$local_name" || true
                 done
               fi
-            '') (computerUseHardDeps ++ vmSessionHardDeps)}
+            '') (computerUseHardDeps ++ vmSessionHardDeps ++ sandboxHardDeps)}
 
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
