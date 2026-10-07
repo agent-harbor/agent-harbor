@@ -195,6 +195,11 @@ node_modules/
 package-lock.json
 webui/package-lock.json
 !scripts/windows-devenv/node-tools/package-lock.json
+# The Windows Appium pin (Computer-Use M4.a): this lockfile IS the pin -- it is
+# the only thing that gives the Appium server and both Windows drivers a version
+# and an integrity hash, and `repro run setup-appium-windows` installs from it.
+# Ignoring it would leave `npm ci` with nothing to install from.
+!scripts/appium-windows/package-lock.json
 
 # Type coverage reports
 .type-coverage/

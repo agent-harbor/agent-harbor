@@ -31,7 +31,7 @@ pub struct AppiumConfig {
 }
 
 /// Appium platform driver.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AppiumDriver {
     /// Linux: KDE selenium-webdriver-at-spi.
@@ -42,6 +42,84 @@ pub enum AppiumDriver {
     WindowsNova,
     /// Windows: Legacy Appium Windows Driver (optional).
     WindowsLegacy,
+}
+
+/// Repo-relative lockfile that pins the Nix-materialized Appium runtime
+/// (macOS and Linux). Consumed by `nix/package-sets/computer-use.nix`.
+pub const NIX_APPIUM_LOCKFILE: &str = "nix/npm/appium/package-lock.json";
+
+/// Repo-relative lockfile that pins the Windows Appium runtime, materialized
+/// by `repro run setup-appium-windows`. Windows has no Nix, so the lockfile is
+/// the shared artifact and only the materializer differs; see the
+/// `setup-appium-windows` block in `repro.nim` for the full argument.
+pub const WINDOWS_APPIUM_LOCKFILE: &str = "scripts/appium-windows/package-lock.json";
+
+/// `package.json` beside [`WINDOWS_APPIUM_LOCKFILE`]. Its `agentHarbor` block
+/// carries the Windows driver roles and the WinAppDriver identity that the
+/// optional legacy driver bridges to.
+pub const WINDOWS_APPIUM_MANIFEST: &str = "scripts/appium-windows/package.json";
+
+impl AppiumDriver {
+    /// The driver Agent Harbor selects on Windows unless a caller overrides it.
+    ///
+    /// NovaWindows rather than the older Appium Windows Driver because the
+    /// latter is only a bridge to Microsoft's WinAppDriver, whose newest
+    /// release is a 2021 prerelease and whose last non-prerelease ships an
+    /// x86-only MSI — so on an ARM64 Windows guest it is not merely older, it
+    /// is unshipped. See `specs/Computer-Use/Computer-Use.md` and the
+    /// `setup-appium-windows` block in `repro.nim`.
+    pub const fn default_for_windows() -> Self {
+        Self::WindowsNova
+    }
+
+    /// npm package that provides this driver, for the drivers that are npm
+    /// Appium extensions.
+    ///
+    /// [`Self::LinuxAtSpi`] has none on purpose: KDE's
+    /// `selenium-webdriver-at-spi` is not an Appium extension package, it is a
+    /// separate WebDriver server built from source by
+    /// `nix/package-sets/computer-use.nix`.
+    pub const fn npm_package(self) -> Option<&'static str> {
+        match self {
+            Self::LinuxAtSpi => None,
+            Self::MacosMac2 => Some("appium-mac2-driver"),
+            Self::WindowsNova => Some("appium-novawindows-driver"),
+            Self::WindowsLegacy => Some("appium-windows-driver"),
+        }
+    }
+
+    /// Name Appium's extension manifest records this driver under — the token
+    /// `appium driver list --installed` prints and `--driver` accepts.
+    ///
+    /// This is *not* the same string as the serde wire value of this enum
+    /// (`windows_nova` vs `novawindows`): the wire value is Agent Harbor's
+    /// public JSON contract, this is Appium's.
+    pub const fn appium_extension_name(self) -> Option<&'static str> {
+        match self {
+            Self::LinuxAtSpi => None,
+            Self::MacosMac2 => Some("mac2"),
+            Self::WindowsNova => Some("novawindows"),
+            Self::WindowsLegacy => Some("windows"),
+        }
+    }
+
+    /// Repo-relative lockfile that pins [`Self::npm_package`], for the drivers
+    /// that have one.
+    pub const fn pinning_lockfile(self) -> Option<&'static str> {
+        match self {
+            Self::LinuxAtSpi => None,
+            Self::MacosMac2 => Some(NIX_APPIUM_LOCKFILE),
+            Self::WindowsNova | Self::WindowsLegacy => Some(WINDOWS_APPIUM_LOCKFILE),
+        }
+    }
+
+    /// Every variant, so a test cannot silently miss one added later.
+    pub const ALL: [Self; 4] = [
+        Self::LinuxAtSpi,
+        Self::MacosMac2,
+        Self::WindowsNova,
+        Self::WindowsLegacy,
+    ];
 }
 
 /// State of an Appium process.
@@ -481,5 +559,366 @@ mod tests {
         let json = serde_json::to_string(&status).unwrap();
         let deserialized: AppiumStatus = serde_json::from_str(&json).unwrap();
         assert_eq!(status, deserialized);
+    }
+
+    // ---------------------------------------------------------------------
+    // Computer-Use M4.a deliverable 1: the Appium driver pin.
+    //
+    // These are file assertions, deliberately. They prove that the pinned
+    // driver set and this enum agree, and that the pin names exact versions
+    // with integrity hashes rather than a range that resolves at install
+    // time. They prove NOTHING about a driver actually loading: that needs a
+    // Windows host, and lives in M4.a's three pending e2e_windows_* tests.
+    // ---------------------------------------------------------------------
+
+    use std::path::{Path, PathBuf};
+
+    fn repo_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/ah-cli has a grandparent")
+            .to_path_buf()
+    }
+
+    fn read_json(rel: &str) -> serde_json::Value {
+        let path = repo_root().join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{} is not valid JSON: {e}", path.display()))
+    }
+
+    /// The version `lock` resolved for a top-level npm package, or `None` when
+    /// the lockfile does not contain it at all.
+    fn locked_version(lock: &serde_json::Value, package: &str) -> Option<String> {
+        lock["packages"][format!("node_modules/{package}")]["version"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// True when `spec` is a single exact version rather than something npm
+    /// would re-resolve (`^1.2.3`, `~1.2`, `*`, `latest`, a range, a tag, a
+    /// URL). Exact-only is the property that makes the committed lockfile
+    /// reproducible from the manifest.
+    fn is_exact_version(spec: &str) -> bool {
+        !spec.is_empty()
+            && spec
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c.is_ascii_alphabetic())
+            && spec.split('.').count() == 3
+            && spec
+                .split('.')
+                .next()
+                .is_some_and(|major| major.chars().all(|c| c.is_ascii_digit()))
+    }
+
+    #[test]
+    fn windows_default_driver_is_novawindows() {
+        // Asserts the default *selection*, plus the two names that selection
+        // has to survive as: Agent Harbor's JSON wire value and Appium's own
+        // extension token. It does not assert that Appium can load it.
+        assert_eq!(
+            AppiumDriver::default_for_windows(),
+            AppiumDriver::WindowsNova
+        );
+        assert_eq!(
+            serde_json::to_value(AppiumDriver::default_for_windows()).unwrap(),
+            serde_json::json!("windows_nova"),
+        );
+        assert_eq!(
+            AppiumDriver::WindowsNova.appium_extension_name(),
+            Some("novawindows"),
+        );
+        assert_eq!(
+            AppiumDriver::WindowsLegacy.appium_extension_name(),
+            Some("windows"),
+        );
+    }
+
+    #[test]
+    fn every_npm_driver_variant_is_pinned_at_an_exact_version_with_an_integrity_hash() {
+        // Walks AppiumDriver::ALL so a variant added later cannot skip the
+        // pin. For each npm-distributed driver: the lockfile that variant
+        // names must resolve it, its manifest must request one exact version
+        // (not a range), and the lockfile entry must carry an sha512. It does
+        // not prove the hash matches the published tarball — npm checks that
+        // at `npm ci` time, which is a Windows-host step for the two Windows
+        // drivers.
+        let mut checked = 0;
+        for driver in AppiumDriver::ALL {
+            let Some(package) = driver.npm_package() else {
+                assert!(
+                    driver.pinning_lockfile().is_none(),
+                    "{driver:?} has no npm package but names a lockfile",
+                );
+                continue;
+            };
+            let lock_rel = driver
+                .pinning_lockfile()
+                .unwrap_or_else(|| panic!("{driver:?} is npm-distributed but names no lockfile"));
+            let lock = read_json(lock_rel);
+            let entry = &lock["packages"][format!("node_modules/{package}")];
+            assert!(
+                !entry.is_null(),
+                "{lock_rel} does not pin {package} for {driver:?}",
+            );
+            let integrity = entry["integrity"].as_str().unwrap_or_default();
+            assert!(
+                integrity.starts_with("sha512-"),
+                "{lock_rel} pins {package} without an sha512 integrity hash (got {integrity:?})",
+            );
+
+            let manifest_rel = lock_rel.replace("package-lock.json", "package.json");
+            let manifest = read_json(&manifest_rel);
+            let spec = manifest["dependencies"][package]
+                .as_str()
+                .unwrap_or_else(|| panic!("{manifest_rel} does not depend on {package}"))
+                .to_owned();
+            assert!(
+                is_exact_version(&spec),
+                "{manifest_rel} requests {package} as {spec:?}, which npm re-resolves; \
+                 the pin needs one exact version",
+            );
+            assert_eq!(
+                locked_version(&lock, package).as_deref(),
+                Some(spec.as_str()),
+                "{lock_rel} resolved {package} to a different version than {manifest_rel} asks for",
+            );
+            checked += 1;
+        }
+        assert_eq!(
+            checked, 3,
+            "expected three npm-distributed drivers (mac2, novawindows, windows)",
+        );
+    }
+
+    #[test]
+    fn windows_and_nix_lockfiles_pin_the_same_appium() {
+        // The Windows drivers live in their own lockfile so that a Darwin or
+        // Linux Nix build does not fetch their closure. The cost of that split
+        // is that the Appium server version is written twice, so it is
+        // asserted equal here instead of trusted. Proves only equality, not
+        // that either version is the one the spec calls for.
+        let nix = read_json(NIX_APPIUM_LOCKFILE);
+        let windows = read_json(WINDOWS_APPIUM_LOCKFILE);
+        let nix_appium = locked_version(&nix, "appium");
+        let windows_appium = locked_version(&windows, "appium");
+        assert!(
+            nix_appium.is_some(),
+            "{NIX_APPIUM_LOCKFILE} does not pin the appium server",
+        );
+        assert_eq!(
+            nix_appium, windows_appium,
+            "appium version drift: {NIX_APPIUM_LOCKFILE} pins {nix_appium:?} but \
+             {WINDOWS_APPIUM_LOCKFILE} pins {windows_appium:?}",
+        );
+        // specs/Computer-Use/Computer-Use.md pins the server at Appium 3.
+        assert!(
+            windows_appium.as_deref().is_some_and(|v| v.starts_with("3.")),
+            "the spec pins Appium 3, the lockfiles pin {windows_appium:?}",
+        );
+    }
+
+    #[test]
+    fn windows_pin_declares_both_drivers_and_matches_the_enum() {
+        // Ties scripts/appium-windows/package.json's agentHarbor block to this
+        // enum in both directions: every Windows variant must appear under its
+        // Appium extension name with the npm package this enum reports, and
+        // the block's declared default must be the variant
+        // `default_for_windows` returns. It does not prove the drivers run.
+        let manifest = read_json(WINDOWS_APPIUM_MANIFEST);
+        let block = &manifest["agentHarbor"];
+        assert!(
+            !block.is_null(),
+            "{WINDOWS_APPIUM_MANIFEST} has no agentHarbor block",
+        );
+
+        let default_name = block["defaultDriver"].as_str().unwrap_or_default();
+        assert_eq!(
+            Some(default_name),
+            AppiumDriver::default_for_windows().appium_extension_name(),
+            "{WINDOWS_APPIUM_MANIFEST} declares {default_name:?} as the default driver, \
+             but AppiumDriver::default_for_windows() is {:?}",
+            AppiumDriver::default_for_windows(),
+        );
+
+        let drivers = block["drivers"].as_object().unwrap_or_else(|| {
+            panic!("{WINDOWS_APPIUM_MANIFEST} agentHarbor.drivers is not a map")
+        });
+        let windows_variants = [
+            (AppiumDriver::WindowsNova, "default"),
+            (AppiumDriver::WindowsLegacy, "compat"),
+        ];
+        assert_eq!(
+            drivers.len(),
+            windows_variants.len(),
+            "{WINDOWS_APPIUM_MANIFEST} declares {} drivers, this enum has {}",
+            drivers.len(),
+            windows_variants.len(),
+        );
+        for (variant, role) in windows_variants {
+            let name = variant
+                .appium_extension_name()
+                .expect("Windows variants have an Appium extension name");
+            let declared = &drivers[name];
+            assert!(
+                !declared.is_null(),
+                "{WINDOWS_APPIUM_MANIFEST} does not declare the {name} driver for {variant:?}",
+            );
+            assert_eq!(
+                declared["npmPackage"].as_str(),
+                variant.npm_package(),
+                "{WINDOWS_APPIUM_MANIFEST} maps {name} to a different npm package than {variant:?}",
+            );
+            assert_eq!(
+                declared["role"].as_str(),
+                Some(role),
+                "{WINDOWS_APPIUM_MANIFEST} gives {name} the wrong role",
+            );
+            assert!(
+                !manifest["dependencies"][variant.npm_package().unwrap()].is_null(),
+                "{WINDOWS_APPIUM_MANIFEST} declares {name} but does not depend on its package",
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_windows_driver_pin_names_the_winappdriver_it_bridges_to() {
+        // appium-windows-driver contains no automation binary: it drives
+        // Microsoft's WinAppDriver, which is not an npm artifact. So whenever
+        // that package is pinned, the release it bridges to must be pinned
+        // too — tag plus a per-architecture URL and sha256, including arm64,
+        // which is the architecture the Windows guest runs.
+        //
+        // This asserts the pin is COMPLETE AND SELF-CONSISTENT. It does not
+        // assert the artifact is fetched or installed: `status` is
+        // `pinned-not-materialized` and nothing in this repository downloads
+        // it. The driver reaches it through APPIUM_WAD_PATH, which is why that
+        // variable is named in the pin rather than left to a comment.
+        let manifest = read_json(WINDOWS_APPIUM_MANIFEST);
+        let legacy = AppiumDriver::WindowsLegacy
+            .npm_package()
+            .expect("the legacy Windows driver is npm-distributed");
+        if manifest["dependencies"][legacy].is_null() {
+            // The compat driver was dropped; the WinAppDriver pin is then moot.
+            return;
+        }
+
+        let wad = &manifest["agentHarbor"]["winAppDriver"];
+        assert!(
+            !wad.is_null(),
+            "{WINDOWS_APPIUM_MANIFEST} pins {legacy} but records no WinAppDriver release; \
+             the npm package is only a bridge and cannot automate anything alone",
+        );
+        assert_eq!(
+            wad["requiredBy"].as_str(),
+            Some(legacy),
+            "the WinAppDriver pin must name the driver that needs it",
+        );
+        assert_eq!(
+            wad["consumedVia"].as_str(),
+            Some("APPIUM_WAD_PATH"),
+            "appium-windows-driver's getWADExecutablePath reads APPIUM_WAD_PATH first; \
+             the pin must name that hand-off point",
+        );
+        let status = wad["status"].as_str().unwrap_or_default();
+        assert!(
+            matches!(status, "pinned-not-materialized" | "materialized"),
+            "unknown WinAppDriver pin status {status:?}",
+        );
+        let tag = wad["tag"].as_str().unwrap_or_default();
+        assert!(
+            tag.starts_with('v') && tag.len() > 1,
+            "the WinAppDriver pin needs a release tag, got {tag:?}",
+        );
+
+        let assets = wad["assets"].as_object().unwrap_or_else(|| {
+            panic!("{WINDOWS_APPIUM_MANIFEST} WinAppDriver assets is not a map")
+        });
+        for arch in ["x86_64", "aarch64"] {
+            let asset = &assets[arch];
+            assert!(
+                !asset.is_null(),
+                "the WinAppDriver pin has no {arch} asset; arm64 in particular is the \
+                 architecture the managed Windows guest runs",
+            );
+            let url = asset["url"].as_str().unwrap_or_default();
+            assert!(
+                url.starts_with("https://github.com/microsoft/WinAppDriver/releases/download/")
+                    && url.contains(tag),
+                "the {arch} WinAppDriver URL {url:?} is not a {tag} release asset",
+            );
+            let sha = asset["sha256"].as_str().unwrap_or_default();
+            assert!(
+                sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "the {arch} WinAppDriver asset needs a sha256, got {sha:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn windows_appium_lockfile_leaves_nothing_unhashed() {
+        // The offline guarantee this pin buys: `npm ci` can verify every
+        // download. An entry may legitimately carry no integrity of its own
+        // when it is `inBundle` — shipped inside its parent's tarball, which
+        // is itself hashed (appium-windows-driver bundles axios and four
+        // others this way). Anything else unhashed would be a hole.
+        //
+        // Proves the lockfile is complete, not that a `npm ci` run succeeds;
+        // that is a Windows-host step.
+        let lock = read_json(WINDOWS_APPIUM_LOCKFILE);
+        let packages = lock["packages"].as_object().expect("a lockfile has a packages map");
+        let mut unhashed = Vec::new();
+        let mut bundled = 0;
+        for (name, entry) in packages {
+            if name.is_empty() {
+                continue;
+            }
+            if entry["inBundle"].as_bool() == Some(true) {
+                bundled += 1;
+                continue;
+            }
+            if entry["integrity"].as_str().is_none() {
+                unhashed.push(name.clone());
+            }
+        }
+        assert!(
+            unhashed.is_empty(),
+            "{WINDOWS_APPIUM_LOCKFILE} has entries with neither an integrity hash nor \
+             an inBundle parent: {unhashed:?}",
+        );
+        assert!(
+            bundled > 0,
+            "expected appium-windows-driver's bundleDependencies to appear as inBundle \
+             entries; if they are gone the exemption above is no longer needed",
+        );
+        assert!(
+            packages.len() > 1,
+            "{WINDOWS_APPIUM_LOCKFILE} resolved no packages",
+        );
+    }
+
+    #[test]
+    fn windows_appium_pin_never_asks_npm_to_resolve_a_floating_version() {
+        // Every direct dependency of the Windows pin is an exact version.
+        // A `^`/`~`/`*`/`latest` here would mean the committed lockfile is not
+        // reproducible from the manifest, which is the whole point of the pin.
+        // Transitive ranges are fine and untouched: the lockfile freezes them.
+        let manifest = read_json(WINDOWS_APPIUM_MANIFEST);
+        let deps = manifest["dependencies"].as_object().expect("the Windows pin has dependencies");
+        assert!(
+            deps.len() >= 3,
+            "expected appium plus both Windows drivers, found {:?}",
+            deps.keys().collect::<Vec<_>>(),
+        );
+        for (package, spec) in deps {
+            let spec = spec.as_str().unwrap_or_default();
+            assert!(
+                is_exact_version(spec),
+                "{WINDOWS_APPIUM_MANIFEST} requests {package} as {spec:?}, \
+                 which npm resolves at install time",
+            );
+        }
     }
 }
