@@ -235,6 +235,7 @@ impl HealthFormatter for HumanReadableFormatter {
         // Check for errors first
         if let Some(error) = &status.error {
             output.push_str(&format!("❌ Detection failed: {}\n", error));
+            push_other_providers(status, &mut output);
             output.push('\n');
             return output;
         }
@@ -299,6 +300,7 @@ impl HealthFormatter for HumanReadableFormatter {
             }
         }
 
+        push_other_providers(status, &mut output);
         output.push('\n');
         output
     }
@@ -370,6 +372,30 @@ impl HealthFormatter for HumanReadableFormatter {
     }
 }
 
+/// Append the providers that were probed but not selected, with the notes that
+/// explain why (e.g. ZFS found but its snapshots daemon unreachable).
+fn push_other_providers(status: &FsSnapshotHealthStatus, output: &mut String) {
+    if status.other_providers.is_empty() {
+        return;
+    }
+    output.push_str("  Also probed:\n");
+    for other in &status.other_providers {
+        output.push_str(&format!(
+            "    {} (score: {}, CoW overlay: {})\n",
+            other.provider,
+            other.score,
+            if other.supports_cow_overlay {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+        for note in &other.notes {
+            output.push_str(&format!("      - {}\n", note));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +426,45 @@ mod tests {
         assert!(
             output.contains("shadow repo exists: false"),
             "output should contain shadow repo exists entry"
+        );
+    }
+
+    /// A losing provider's notes are the explanation for a surprising choice
+    /// and must be printed — on success and, above all, when nothing is usable.
+    #[test]
+    fn test_format_fs_snapshot_lists_other_probed_providers() {
+        let zfs = crate::health::types::ProbedProviderSummary {
+            provider: "Zfs".to_string(),
+            score: 0,
+            supports_cow_overlay: false,
+            notes: vec!["ZFS snapshots daemon is not available".to_string()],
+        };
+        let formatter = HumanReadableFormatter;
+
+        let selected = FsSnapshotHealthStatus::new("/test/path".to_string(), "Git".to_string())
+            .with_capabilities(10, false)
+            .with_other_providers(vec![zfs.clone()]);
+        let output = formatter.format_fs_snapshot_status(&selected);
+        assert!(output.contains("Also probed:"), "{output}");
+        assert!(
+            output.contains("Zfs (score: 0, CoW overlay: no)"),
+            "{output}"
+        );
+        assert!(
+            output.contains("- ZFS snapshots daemon is not available"),
+            "{output}"
+        );
+
+        let failed = FsSnapshotHealthStatus::with_error(
+            "/test/path".to_string(),
+            "No suitable provider found".to_string(),
+        )
+        .with_other_providers(vec![zfs]);
+        let output = formatter.format_fs_snapshot_status(&failed);
+        assert!(output.contains("Detection failed"), "{output}");
+        assert!(
+            output.contains("- ZFS snapshots daemon is not available"),
+            "{output}"
         );
     }
 

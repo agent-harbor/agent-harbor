@@ -224,6 +224,24 @@ impl JsonFormatter {
             );
         }
 
+        // Providers probed but not selected, with the notes explaining why
+        if !status.other_providers.is_empty() {
+            fs_json["other_providers"] = JsonValue::Array(
+                status
+                    .other_providers
+                    .iter()
+                    .map(|other| {
+                        serde_json::json!({
+                            "provider": other.provider,
+                            "score": other.score,
+                            "supports_cow_overlay": other.supports_cow_overlay,
+                            "notes": other.notes,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+
         // Add error if present
         if let Some(error) = &status.error {
             fs_json["error"] = JsonValue::String(error.clone());

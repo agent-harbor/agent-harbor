@@ -114,6 +114,27 @@ pub struct FsSnapshotHealthStatus {
     pub healthy: bool,
     /// Error message if detection failed
     pub error: Option<String>,
+    /// Every other provider that was probed, in selection order.
+    ///
+    /// Their notes say why they lost — e.g. a ZFS dataset whose snapshots
+    /// daemon is unreachable scores 0 and loses to Git, and without this the
+    /// report would only ever say "Git"
+    /// (specs/CLI-FS-Snapshot-Provider-Selection.md: commands reporting on
+    /// selection SHOULD surface every probed provider's notes).
+    pub other_providers: Vec<ProbedProviderSummary>,
+}
+
+/// A provider that was probed but not selected, as reported by `ah health`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbedProviderSummary {
+    /// Provider name (e.g., "Zfs")
+    pub provider: String,
+    /// Capability score (0 means unusable on this path)
+    pub score: u8,
+    /// Whether the provider supports CoW overlay here
+    pub supports_cow_overlay: bool,
+    /// Detection notes explaining the score
+    pub notes: Vec<String>,
 }
 
 impl FsSnapshotHealthStatus {
@@ -130,6 +151,7 @@ impl FsSnapshotHealthStatus {
             provider_data: HashMap::new(),
             healthy: true,
             error: None,
+            other_providers: Vec::new(),
         }
     }
 
@@ -146,6 +168,7 @@ impl FsSnapshotHealthStatus {
             provider_data: HashMap::new(),
             healthy: false,
             error: Some(error),
+            other_providers: Vec::new(),
         }
     }
 
@@ -179,6 +202,12 @@ impl FsSnapshotHealthStatus {
     /// This data is surfaced in both human-readable and JSON health output.
     pub fn with_provider_data(mut self, provider_data: HashMap<String, String>) -> Self {
         self.provider_data = provider_data;
+        self
+    }
+
+    /// Set the providers that were probed but not selected
+    pub fn with_other_providers(mut self, other_providers: Vec<ProbedProviderSummary>) -> Self {
+        self.other_providers = other_providers;
         self
     }
 

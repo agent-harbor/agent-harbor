@@ -7,11 +7,11 @@
 //! It uses the same detection logic as `ah agent fs status`, applying the standard
 //! FS Snapshot Provider Selection algorithm as defined in CLI-FS-Snapshot-Provider-Selection.md.
 
-use crate::health::types::FsSnapshotHealthStatus;
+use crate::health::types::{FsSnapshotHealthStatus, ProbedProviderSummary};
 use crate::mount_info::{detect_filesystem_type, detect_mount_point};
 use crate::tui::FsSnapshotsType;
-use ah_fs_snapshots::provider_for;
-use ah_fs_snapshots_traits::FsSnapshotProvider;
+use ah_fs_snapshots::{probe_all_providers, select_best_provider_index};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, ProviderCapabilities};
 use std::path::Path;
 use tracing::debug;
 
@@ -47,20 +47,52 @@ pub fn collect_fs_snapshot_health(
         }
     }
 
-    // Auto-detect: select the provider with the highest capability score
-    match provider_for(path) {
-        Ok(provider) => health_from_provider(provider.as_ref(), path),
+    // Auto-detect: probe every provider once, select the one `provider_for`
+    // would, and keep the others so their notes can say why they lost.
+    let mut probed = match probe_all_providers(path) {
+        Ok(probed) => probed,
         Err(e) => {
             debug!("FS snapshot provider detection failed: {}", e);
-            FsSnapshotHealthStatus::with_error(path.display().to_string(), e.to_string())
+            return FsSnapshotHealthStatus::with_error(path.display().to_string(), e.to_string());
+        }
+    };
+    let others = |probed: &[ProviderCapabilities]| -> Vec<ProbedProviderSummary> {
+        probed
+            .iter()
+            .map(|capabilities| ProbedProviderSummary {
+                provider: format!("{:?}", capabilities.kind),
+                score: capabilities.score,
+                supports_cow_overlay: capabilities.supports_cow_overlay,
+                notes: capabilities.notes.clone(),
+            })
+            .collect()
+    };
+    match select_best_provider_index(&probed) {
+        Some(index) => {
+            let selected = probed.remove(index);
+            health_from_capabilities(selected, path).with_other_providers(others(&probed))
+        }
+        None => {
+            debug!("FS snapshot provider detection failed: no suitable provider");
+            FsSnapshotHealthStatus::with_error(
+                path.display().to_string(),
+                "No suitable provider found".to_string(),
+            )
+            .with_other_providers(others(&probed))
         }
     }
 }
 
 /// Build a `FsSnapshotHealthStatus` by running capability detection on the given provider.
 fn health_from_provider(provider: &dyn FsSnapshotProvider, path: &Path) -> FsSnapshotHealthStatus {
-    let capabilities = provider.detect_capabilities(path);
+    health_from_capabilities(provider.detect_capabilities(path), path)
+}
 
+/// Build a `FsSnapshotHealthStatus` from an already-probed provider.
+fn health_from_capabilities(
+    capabilities: ProviderCapabilities,
+    path: &Path,
+) -> FsSnapshotHealthStatus {
     debug!(
         "Selected provider {:?} with score {}",
         capabilities.kind, capabilities.score
@@ -149,6 +181,52 @@ mod tests {
         assert!(!status.path.is_empty());
         // Provider should be set (even if it's "none" on error)
         assert!(!status.provider.is_empty());
+    }
+
+    /// Auto-detection must report every probed provider, not only the winner:
+    /// a ZFS dataset whose snapshots daemon is unreachable scores 0, loses to
+    /// Git, and its note is the only explanation an operator gets
+    /// (issues/2026-10-07-linux-clients-never-find-a-machine-wide-snapshots-daemon.md).
+    /// Uses the real providers on the real temp directory: what is asserted is
+    /// that health loses nothing the probe found, whatever the host offers.
+    #[test]
+    fn auto_detection_reports_every_probed_provider() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let probed = ah_fs_snapshots::probe_all_providers(temp.path()).expect("probe");
+        let status = collect_fs_snapshot_health(temp.path(), None);
+
+        let winner = select_best_provider_index(&probed);
+        let mut expected: Vec<(String, u8, Vec<String>)> = probed
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != winner)
+            .map(|(_, caps)| (format!("{:?}", caps.kind), caps.score, caps.notes.clone()))
+            .collect();
+        let mut reported: Vec<(String, u8, Vec<String>)> = status
+            .other_providers
+            .iter()
+            .map(|other| (other.provider.clone(), other.score, other.notes.clone()))
+            .collect();
+        // Notes can embed volatile detail (timings, socket errors); compare the
+        // kinds and scores exactly and require every note to be present.
+        expected.sort();
+        reported.sort();
+        assert_eq!(
+            expected.iter().map(|(kind, score, _)| (kind, score)).collect::<Vec<_>>(),
+            reported.iter().map(|(kind, score, _)| (kind, score)).collect::<Vec<_>>(),
+            "health must list exactly the probed providers it did not select"
+        );
+        for ((kind, _, notes), (_, _, reported_notes)) in expected.iter().zip(&reported) {
+            assert_eq!(
+                notes.len(),
+                reported_notes.len(),
+                "{kind}: every detection note must be carried into the report"
+            );
+        }
+        match winner {
+            Some(index) => assert_eq!(status.provider, format!("{:?}", probed[index].kind)),
+            None => assert!(status.error.is_some()),
+        }
     }
 
     /// Tests FS snapshot health collection for system temp directory (auto-detection).

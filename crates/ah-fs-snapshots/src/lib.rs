@@ -204,6 +204,15 @@ pub fn probe_all_providers(path: &Path) -> Result<Vec<ProviderCapabilities>> {
         .collect())
 }
 
+/// Index of the provider [`provider_for`] would choose from the output of
+/// [`probe_all_providers`], or `None` when no provider is usable.
+///
+/// For reports that show every probed provider (e.g. `ah health`): they can
+/// probe once and still name exactly the winner `provider_for` would pick.
+pub fn select_best_provider_index(capabilities: &[ProviderCapabilities]) -> Option<usize> {
+    select_best_index(capabilities)
+}
+
 /// Index of the winning provider in `capabilities`, or `None` when no provider
 /// is usable.
 ///

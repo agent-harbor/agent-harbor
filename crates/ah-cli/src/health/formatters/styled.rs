@@ -448,6 +448,7 @@ impl<'a> StyledFormatter<'a> {
                     self.theme.error_style(),
                 ),
             ]));
+            self.push_other_providers(status, &mut lines);
             return (title, lines);
         }
 
@@ -537,7 +538,46 @@ impl<'a> StyledFormatter<'a> {
             }
         }
 
+        self.push_other_providers(status, &mut lines);
         (title, lines)
+    }
+
+    /// Append the providers that were probed but not selected, with the notes
+    /// that explain why (e.g. ZFS found but its snapshots daemon unreachable).
+    fn push_other_providers(&self, status: &FsSnapshotHealthStatus, lines: &mut Vec<Line<'a>>) {
+        if status.other_providers.is_empty() {
+            return;
+        }
+        lines.push(Line::from(vec![Span::styled(
+            "  Also probed:",
+            self.theme.muted_style(),
+        )]));
+        for other in &status.other_providers {
+            let style = if other.score > 0 {
+                self.theme.text_style()
+            } else {
+                self.theme.warning_style()
+            };
+            lines.push(Line::from(vec![Span::styled(
+                format!(
+                    "    {} (score: {}, CoW overlay: {})",
+                    other.provider,
+                    other.score,
+                    if other.supports_cow_overlay {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                ),
+                style,
+            )]));
+            for note in &other.notes {
+                lines.push(Line::from(vec![Span::styled(
+                    format!("      - {}", note),
+                    self.theme.muted_style(),
+                )]));
+            }
+        }
     }
 
     /// Render a single card: use ratatui widgets to lay out into a Buffer,
