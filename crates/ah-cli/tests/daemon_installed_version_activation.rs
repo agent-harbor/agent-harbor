@@ -1419,22 +1419,57 @@ fn nixpkgs_package_exports_same_activation_contract() {
         "NixOS module should avoid restarting live service generations on package path changes; {}",
         log.failure_hint()
     );
+    // The machine-wide socket the CLI resolves on Linux
+    // (specs/FS-Snapshots/FS-Snapshots-Overview.md): the module must listen
+    // exactly there and hand the same path to the daemon, or the installed
+    // service is one no client ever finds.
+    let system_socket = format!(
+        "{}/ah-fs-snapshots-daemon",
+        ah_domain_types::LINUX_SYSTEM_SOCKET_DIR
+    );
     assert_eq!(
-        evaluated["service"]["serviceConfig"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah-fs-snapshots-daemon --socket-path /run/agent-harbor/ah-fs-snapshots-daemon.sock",
-        "snapshot daemon should keep using the package service binary; {}",
+        evaluated["socket"].as_str(),
+        Some(system_socket.as_str()),
+        "the NixOS module must listen on the CLI's machine-wide socket; {}",
+        log.failure_hint()
+    );
+    let exec_start =
+        evaluated["service"]["serviceConfig"]["ExecStart"].as_str().unwrap_or_default();
+    assert_contains_all(
+        "snapshot daemon ExecStart",
+        exec_start,
+        &[
+            "\"/nix/store/hash-agent-harbor/bin/ah-fs-snapshots-daemon\"",
+            &format!("\"--socket-path\" \"{system_socket}\""),
+        ],
+        &log,
+    );
+    // Mounts the daemon makes must be visible to its callers
+    // (FS-Snapshots-Overview.md, "Mount Visibility").
+    assert_eq!(
+        evaluated["service"]["serviceConfig"]["namespacing"],
+        serde_json::json!([]),
+        "the snapshot daemon must not get a private mount namespace; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        evaluated["service"]["serviceConfig"]["PrivateMounts"],
+        false,
+        "the snapshot daemon must not get private mounts; {}",
         log.failure_hint()
     );
     let tmpfiles = evaluated["tmpfiles"].as_array().expect("tmpfiles array");
     for expected in [
-        "d /var/lib/agent-harbor 0755 root root -",
-        "d /run/agent-harbor 0755 root root -",
-        "d /var/lib/agent-harbor/test-activation-store 0755 root root -",
-        "d /var/lib/agent-harbor/test-gcroots 0755 root root -",
+        "d \"/var/lib/agent-harbor/test-activation-store\" 0755 \"root\" \"root\" -",
+        "d \"/var/lib/agent-harbor/test-gcroots\" 0755 \"root\" \"root\" -",
+        &format!(
+            "d \"{}\" 0750 \"root\" \"agent-harbor\" -",
+            ah_domain_types::LINUX_SYSTEM_SOCKET_DIR
+        ),
     ] {
         assert!(
             tmpfiles.iter().any(|entry| entry.as_str() == Some(expected)),
-            "nixpkgs module tmpfiles missing {expected}; {}",
+            "nixpkgs module tmpfiles missing {expected}; got {tmpfiles:?}; {}",
             log.failure_hint()
         );
     }
@@ -1687,56 +1722,62 @@ in
 }
 "#;
 
+/// Evaluates the fork's module through the checkout's own NixOS module system
+/// (`nixos/lib/eval-config.nix`), as its VM test does. A hand-rolled stand-in
+/// for `lib` drifted behind the module (it lacked `utils`, `types.addCheck`,
+/// `versionAtLeast`, ...) and stopped evaluating it at all. Only the fields the
+/// activation and socket contracts care about are extracted, so nothing is
+/// built.
 const NIXPKGS_NIXOS_EVAL_EXPR: &str = r#"
 let
-  module = import ./nixos/modules/services/misc/agent-harbor.nix;
-  lib = rec {
-    mkEnableOption = description: {
-      type = "bool";
-      default = false;
-      inherit description;
-    };
-    mkPackageOption = pkgs: name: _attrs: {
-      type = "package";
-      default = pkgs.${name};
-      description = "fake package option for ${name}";
-    };
-    mkOption = attrs: attrs;
-    mkIf = condition: attrs: if condition then attrs else {};
-    mkDefault = value: value;
-    literalExpression = value: value;
-    escapeShellArg = value: value;
-    types = {
-      package = "package";
-      bool = "bool";
-      str = "str";
-      listOf = type: "listOf ${type}";
-    };
+  # A derivation-shaped value: the package option's type check accepts it and
+  # nothing needs to exist in the store for evaluation.
+  fakePackage = name: outPath: {
+    type = "derivation";
+    inherit name outPath;
   };
-  pkgs = {
-    agent-harbor = "/nix/store/hash-agent-harbor";
-    nix = "/nix/store/hash-nix";
+  system = import ./nixos/lib/eval-config.nix {
+    system = "x86_64-linux";
+    modules = [
+      {
+        system.stateVersion = "25.05";
+        fileSystems."/" = {
+          device = "/dev/vda";
+          fsType = "ext4";
+        };
+        boot.loader.grub.device = "/dev/vda";
+        services.agent-harbor = {
+          enable = true;
+          package = fakePackage "agent-harbor" "/nix/store/hash-agent-harbor";
+          activationStore = "/var/lib/agent-harbor/test-activation-store";
+          gcRootsDir = "/var/lib/agent-harbor/test-gcroots";
+          nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
+          snapshotDaemon.readWritePaths = [ "/var/lib/agent-harbor" ];
+        };
+      }
+    ];
   };
-  config = {
-    services.agent-harbor = {
-      enable = true;
-      package = "/nix/store/hash-agent-harbor";
-      activationStore = "/var/lib/agent-harbor/test-activation-store";
-      gcRootsDir = "/var/lib/agent-harbor/test-gcroots";
-      nixStoreBin = "/nix/store/hash-nix/bin/nix-store";
-      snapshotDaemon.readWritePaths = [
-        "/var/lib/agent-harbor"
-        "/run/agent-harbor"
+  inherit (system) config;
+  service = config.systemd.services."ah-fs-snapshots-daemon";
+in
+{
+  activation = config.system.activationScripts.agentHarborActivateInstalledVersion.text;
+  service = {
+    inherit (service) restartIfChanged;
+    serviceConfig = {
+      inherit (service.serviceConfig) ExecStart;
+      PrivateMounts = service.serviceConfig.PrivateMounts or null;
+      namespacing = builtins.filter (name: service.serviceConfig ? ${name}) [
+        "ProtectSystem"
+        "ProtectHome"
+        "ReadWritePaths"
+        "BindPaths"
+        "TemporaryFileSystem"
       ];
     };
   };
-  result = module { inherit config lib pkgs; };
-in
-{
-  activation = result.config.system.activationScripts.agentHarborActivateInstalledVersion.text;
-  service = result.config.systemd.services."ah-fs-snapshots-daemon";
-  tmpfiles = result.config.systemd.tmpfiles.rules;
-  systemPackages = result.config.environment.systemPackages;
+  socket = config.systemd.sockets."ah-fs-snapshots-daemon".socketConfig.ListenStream;
+  tmpfiles = config.systemd.tmpfiles.rules;
 }
 "#;
 
