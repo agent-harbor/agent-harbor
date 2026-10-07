@@ -79,6 +79,9 @@
 //! loop cannot turn "forking is cheap" into an unbounded fan-out of sessions
 //! with workspaces.
 
+// Only `request` (the client half of the Unix-domain socket) names a `Path` at
+// this level, and it is `#[cfg(unix)]` like the listener.
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

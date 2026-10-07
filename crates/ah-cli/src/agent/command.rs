@@ -735,6 +735,132 @@ fn resolve_recordings_dir(_session_id: &str) -> std::path::PathBuf {
         })
 }
 
+/// Which route served a fork, for the command's own output.
+///
+/// Named in the output for the same reason `ah agent issue` names its two
+/// routes: an agent diagnosing a silent or refused capability has to be able to
+/// tell which one was tried, and "it did not work" is not a diagnosis.
+///
+/// Unix-only because the endpoint is: it is a Unix-domain socket
+/// (`crate::session_fork::request` and the listener are `#[cfg(unix)]`), so on
+/// other platforms `ForkArgs::run` only ever takes the direct route.
+#[cfg(unix)]
+const ENDPOINT_ROUTE: &str = "via this launch's own session fork endpoint";
+/// The direct route's name.
+const DIRECT_ROUTE: &str = "via the local daemon's REST endpoint";
+
+impl ForkArgs {
+    /// Execute `ah agent command fork`.
+    ///
+    /// ## Prefers the endpoint, and never falls back from one
+    ///
+    /// The same rule, for the same reason, as `ah agent issue`'s: an endpoint
+    /// bound for *this* launch is the authoritative answer to "which session am
+    /// I", and falling back from it to the direct route would make a refusal
+    /// into an attempt to fork whatever session the ambient environment
+    /// happened to name. A *missing* endpoint is different from a refusing one,
+    /// and only the first admits the direct route.
+    pub async fn run(&self, config: &crate::config::Config) -> Result<()> {
+        if let Err(reason) = crate::session_fork::check_message(&self.message) {
+            anyhow::bail!(reason);
+        }
+
+        #[cfg(unix)]
+        if let Some(socket) = crate::session_fork::endpoint_from_env() {
+            let response = crate::session_fork::request(
+                &socket,
+                &crate::session_fork::SessionForkRequest {
+                    protocol: crate::session_fork::PROTOCOL_VERSION,
+                    message: self.message.clone(),
+                    label: self.label.clone(),
+                    // What this process believes it is. Stated so an endpoint
+                    // inherited from an enclosing launch refuses loudly instead
+                    // of forking the wrong session; omitted when this process
+                    // does not know, which is not an error — the endpoint knows.
+                    session_id: std::env::var(ENV_SESSION_ID)
+                        .ok()
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty()),
+                },
+            )
+            .await?;
+            return report(response, ENDPOINT_ROUTE);
+        }
+
+        // No endpoint: this is a shell that may hold the coordinates itself.
+        // `ah session branch` is what an operator runs, and this takes the same
+        // route through the same two calls so a fork is one operation however
+        // it was asked for.
+        let ctx = SessionContext::from_env().context(
+            "no session fork endpoint was bound for this launch, and no session id is in the \
+             environment either, so there is nothing to fork. Inside a launch this means the \
+             launch has no forkable session (for example `--no-monitoring`, which registers \
+             none); record the defect rather than retrying.",
+        )?;
+        // Everything below is wrapped in the same sentence, because an agent
+        // reading a bare `404 Session Not Found` has no way to know that the
+        // reason is "your launch bound you no fork capability and the route
+        // this fell back to is not yours to use". The role prompts tell their
+        // reader what "no endpoint was bound" means and to record the defect
+        // rather than retry; that advice is only actionable if the output says
+        // which situation this is.
+        let direct = async {
+            let target = crate::rest_cli::RestTargetArgs::default()
+                .client_or_observe_local_daemon(config)
+                .await
+                .context("resolving the server that owns this session")?;
+            let response = crate::session_fork::fork_through(
+                target.base_url().as_str(),
+                &ah_rest_client::AuthConfig::default(),
+                &ctx.session_id,
+                &self.message,
+                self.label.as_deref(),
+            )
+            .await?;
+            report(response, DIRECT_ROUTE)
+        };
+        direct.await.with_context(|| {
+            format!(
+                "no session fork endpoint was bound for this launch, so the direct route was \
+                 tried for session {} instead. Inside a session that route is not yours to \
+                 use — \
+                 the coordinates that name your daemon are deliberately kept from you — so \
+                 record the defect rather than retrying",
+                ctx.session_id
+            )
+        })
+    }
+}
+
+/// Print a fork's outcome, and make a refusal a non-zero exit.
+///
+/// The child session id goes to **stdout on a line of its own** and everything
+/// else to stderr, because the caller of this command is an agent that will
+/// want to pass the id to something else.
+fn report(response: crate::session_fork::SessionForkResponse, route: &str) -> Result<()> {
+    match response {
+        crate::session_fork::SessionForkResponse::Forked {
+            session_id,
+            child_session_id,
+            moment_id,
+            workspace_mount,
+        } => {
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!(
+                    "forked session {session_id} at moment {moment_id} {route}; the fork's \
+                     workspace is {workspace_mount}"
+                );
+                println!("{child_session_id}");
+            }
+            Ok(())
+        }
+        crate::session_fork::SessionForkResponse::Refused { reason } => {
+            anyhow::bail!("the fork was refused {route}: {reason}")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,126 +1097,5 @@ mod tests {
             handoff.seen.lock().unwrap().is_empty(),
             "no handoff may be requested when the flush did not complete"
         );
-    }
-}
-
-/// Which route served a fork, for the command's own output.
-///
-/// Named in the output for the same reason `ah agent issue` names its two
-/// routes: an agent diagnosing a silent or refused capability has to be able to
-/// tell which one was tried, and "it did not work" is not a diagnosis.
-const ENDPOINT_ROUTE: &str = "via this launch's own session fork endpoint";
-/// The direct route's name.
-const DIRECT_ROUTE: &str = "via the local daemon's REST endpoint";
-
-impl ForkArgs {
-    /// Execute `ah agent command fork`.
-    ///
-    /// ## Prefers the endpoint, and never falls back from one
-    ///
-    /// The same rule, for the same reason, as `ah agent issue`'s: an endpoint
-    /// bound for *this* launch is the authoritative answer to "which session am
-    /// I", and falling back from it to the direct route would make a refusal
-    /// into an attempt to fork whatever session the ambient environment
-    /// happened to name. A *missing* endpoint is different from a refusing one,
-    /// and only the first admits the direct route.
-    pub async fn run(&self, config: &crate::config::Config) -> Result<()> {
-        if let Err(reason) = crate::session_fork::check_message(&self.message) {
-            anyhow::bail!(reason);
-        }
-
-        #[cfg(unix)]
-        if let Some(socket) = crate::session_fork::endpoint_from_env() {
-            let response = crate::session_fork::request(
-                &socket,
-                &crate::session_fork::SessionForkRequest {
-                    protocol: crate::session_fork::PROTOCOL_VERSION,
-                    message: self.message.clone(),
-                    label: self.label.clone(),
-                    // What this process believes it is. Stated so an endpoint
-                    // inherited from an enclosing launch refuses loudly instead
-                    // of forking the wrong session; omitted when this process
-                    // does not know, which is not an error — the endpoint knows.
-                    session_id: std::env::var(ENV_SESSION_ID)
-                        .ok()
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty()),
-                },
-            )
-            .await?;
-            return report(response, ENDPOINT_ROUTE);
-        }
-
-        // No endpoint: this is a shell that may hold the coordinates itself.
-        // `ah session branch` is what an operator runs, and this takes the same
-        // route through the same two calls so a fork is one operation however
-        // it was asked for.
-        let ctx = SessionContext::from_env().context(
-            "no session fork endpoint was bound for this launch, and no session id is in the \
-             environment either, so there is nothing to fork. Inside a launch this means the \
-             launch has no forkable session (for example `--no-monitoring`, which registers \
-             none); record the defect rather than retrying.",
-        )?;
-        // Everything below is wrapped in the same sentence, because an agent
-        // reading a bare `404 Session Not Found` has no way to know that the
-        // reason is "your launch bound you no fork capability and the route
-        // this fell back to is not yours to use". The role prompts tell their
-        // reader what "no endpoint was bound" means and to record the defect
-        // rather than retry; that advice is only actionable if the output says
-        // which situation this is.
-        let direct = async {
-            let target = crate::rest_cli::RestTargetArgs::default()
-                .client_or_observe_local_daemon(config)
-                .await
-                .context("resolving the server that owns this session")?;
-            let response = crate::session_fork::fork_through(
-                target.base_url().as_str(),
-                &ah_rest_client::AuthConfig::default(),
-                &ctx.session_id,
-                &self.message,
-                self.label.as_deref(),
-            )
-            .await?;
-            report(response, DIRECT_ROUTE)
-        };
-        direct.await.with_context(|| {
-            format!(
-                "no session fork endpoint was bound for this launch, so the direct route was \
-                 tried for session {} instead. Inside a session that route is not yours to \
-                 use — \
-                 the coordinates that name your daemon are deliberately kept from you — so \
-                 record the defect rather than retrying",
-                ctx.session_id
-            )
-        })
-    }
-}
-
-/// Print a fork's outcome, and make a refusal a non-zero exit.
-///
-/// The child session id goes to **stdout on a line of its own** and everything
-/// else to stderr, because the caller of this command is an agent that will
-/// want to pass the id to something else.
-fn report(response: crate::session_fork::SessionForkResponse, route: &str) -> Result<()> {
-    match response {
-        crate::session_fork::SessionForkResponse::Forked {
-            session_id,
-            child_session_id,
-            moment_id,
-            workspace_mount,
-        } => {
-            #[allow(clippy::disallowed_methods)]
-            {
-                eprintln!(
-                    "forked session {session_id} at moment {moment_id} {route}; the fork's \
-                     workspace is {workspace_mount}"
-                );
-                println!("{child_session_id}");
-            }
-            Ok(())
-        }
-        crate::session_fork::SessionForkResponse::Refused { reason } => {
-            anyhow::bail!("the fork was refused {route}: {reason}")
-        }
     }
 }

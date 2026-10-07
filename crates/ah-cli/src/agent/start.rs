@@ -5307,10 +5307,21 @@ impl AgentStartArgs {
         // `ah session moment $AH_SESSION_ID` resolves whichever daemon the
         // ambient `HOME` names and answers `404 Session Not Found`, and inside
         // the sandbox it cannot reach a daemon at all.
+        //
+        // Both captures are `target_os = "linux"` because their only consumer
+        // is the Linux local-sandbox arm below, the one arm that builds the
+        // agent's environment from an allowlist and so has to bind or forward
+        // the endpoint itself. The macOS arm applies the command's environment
+        // to this process, so an inherited endpoint reaches its agent without
+        // help; the Windows arm has no endpoint to forward, because the fork
+        // endpoint is a Unix-domain socket (`crate::session_fork` binds it only
+        // under `#[cfg(unix)]`).
+        #[cfg(target_os = "linux")]
         let session_fork_pid_file = crate::daemon::resolve_active_pid_file_path();
         // The endpoint this launch was handed, if any. Not scrubbed, because
         // unlike `AH_HOME` handing it to the agent is the point of it existing;
         // read here so the sandbox arm can forward it after its allowlist.
+        #[cfg(target_os = "linux")]
         let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
 
         scrub_internal_env_vars();
