@@ -260,7 +260,9 @@ path = "tests/milestone_lint_installed_version_activation_docs.rs"
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
 default = ["zfs", "btrfs", "embeddings"]
-zfs = ["ah-fs-snapshots/zfs", "ah-snapshot-service/zfs"]
+# The REST server's ZFS resume path must come with ZFS workspaces: without it
+# a session on a ZFS clone cannot be resumed, forked or re-prompted.
+zfs = ["ah-fs-snapshots/zfs", "ah-snapshot-service/zfs", "ah-rest-server/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
 # Opt-in AgentHarborFS lazy import-mounts over FUSE. OFF by default: on macOS this pulls

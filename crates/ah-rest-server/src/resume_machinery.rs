@@ -213,6 +213,12 @@ impl ZfsResumeAllocator for ProductionZfsResumeAllocator {
     }
 }
 
+/// Whether this build can resume, fork or re-prompt a session whose workspace
+/// is a ZFS clone. Without it every such operation fails with "ZFS resume
+/// support is not compiled into this REST server", so a binary that can
+/// *create* ZFS workspaces must also carry this; `ah-cli` asserts the pairing.
+pub const ZFS_RESUME_SUPPORTED: bool = cfg!(all(feature = "zfs", unix));
+
 #[cfg(not(all(feature = "zfs", unix)))]
 #[async_trait]
 impl ZfsResumeAllocator for ProductionZfsResumeAllocator {

@@ -3182,6 +3182,19 @@ mod tests {
         );
     }
 
+    /// A binary that creates ZFS workspaces must also be able to resume them:
+    /// observed 2026-10-07, a prompt to a ZFS-branch session that was not live
+    /// failed with "ZFS resume support is not compiled into this REST server",
+    /// because `ah-cli`'s `zfs` feature never enabled `ah-rest-server/zfs`.
+    #[cfg(all(feature = "zfs", unix))]
+    #[test]
+    fn a_zfs_capable_cli_can_resume_zfs_sessions() {
+        assert!(
+            ah_rest_server::resume_machinery::ZFS_RESUME_SUPPORTED,
+            "ah-cli's zfs feature must enable ah-rest-server/zfs"
+        );
+    }
+
     /// A daemon that answered and refused is already running; telling its
     /// user to start or install one is a dead end (observed 2026-10-07 on a
     /// ZFS "out of space" refusal from the installed system service).
