@@ -2713,6 +2713,30 @@ impl TaskExecutor {
         self.prompt_subscribers.revoke(session_id).await
     }
 
+    /// Serve a structured-prompt subscriber that connected somewhere other than
+    /// this executor's own task-manager socket, and whose
+    /// `RegisterPromptSubscriber` opening frame the caller has already read.
+    ///
+    /// The per-user daemon's recording aggregator is that somewhere: it owns
+    /// the `task_manager_sock` a CLI-launched session's ACP client connects to.
+    /// Registering here puts the subscriber in the registry
+    /// [`Self::send_prompt_operation`] delivers through, which is what lets
+    /// `ah session prompt` reach such a session at all.
+    pub async fn serve_prompt_subscriber(
+        &self,
+        stream: BoxedIpcStream,
+        session_id: String,
+    ) -> anyhow::Result<()> {
+        serve_registered_prompt_subscriber(
+            stream,
+            session_id,
+            self.prompt_subscribers.clone(),
+            Arc::clone(&self.session_store) as Arc<dyn SessionStore>,
+            Some(self.db.pool().clone()),
+        )
+        .await
+    }
+
     /// Deliver a follow-up only through a dedicated structured-prompt socket.
     /// The registry waits for the complete frame write and propagates missing,
     /// closed, and failed endpoints.
@@ -6145,6 +6169,137 @@ async fn build_session_link_resolver(
     }
 }
 
+/// Serve one structured-prompt subscriber whose `RegisterPromptSubscriber`
+/// opening frame has already been read: register it, acknowledge readiness,
+/// recover the session's undelivered operations, then exchange prompts until
+/// the subscriber goes away.
+///
+/// Split out of [`handle_recorder_connection`] so the per-user daemon's
+/// recording aggregator, whose `task_manager_sock` is where a CLI-launched
+/// session's ACP client connects, can hand such a connection to the **same**
+/// registry the executor delivers prompts through
+/// ([`TaskExecutor::serve_prompt_subscriber`]). Before, that socket refused the
+/// frame ("expected RegisterSession"), so no session launched from the CLI
+/// could ever be driven by `ah session prompt`
+/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+async fn serve_registered_prompt_subscriber(
+    mut stream: BoxedIpcStream,
+    session_id: String,
+    prompt_subscribers: PromptSubscriberRegistry,
+    session_store: Arc<dyn SessionStore>,
+    append_pool: Option<sqlx::AnyPool>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !session_id.is_empty(),
+        "prompt subscriber session id is empty"
+    );
+    // For an already-Running session, recover only operations that existed
+    // before this first usable registration. Newer operations belong to
+    // their live HTTP/ACP caller and must not be stolen by this recovery
+    // task. Provisioning/Resuming deliberately remain open-ended: their
+    // registered launcher is the active materializer for turns appended
+    // during startup.
+    let recovery_watermark = if append_pool.is_some() {
+        let running = session_store
+            .get_session(&session_id)
+            .await?
+            .is_some_and(|session| session.session.status == SessionStatus::Running);
+        if running {
+            Some(
+                session_store
+                    .session_delivery_worker_store()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "prompt registration recovery requires a background-worker delivery store"
+                        )
+                    })?
+                    .delivery_sequence_watermark(&session_id)
+                    .await?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (subscriber_id, mut requests) = prompt_subscribers.register(session_id.clone()).await;
+    let ready_result = tokio::time::timeout(
+        Duration::from_secs(5),
+        TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("prompt-subscriber readiness ack timed out"))
+    .and_then(|result| result.map_err(anyhow::Error::from));
+    if let Err(error) = ready_result {
+        prompt_subscribers.unregister(&session_id, subscriber_id).await;
+        return Err(error);
+    }
+    if append_pool.is_some() {
+        let drain_store = session_store.clone();
+        let drain_subscribers = prompt_subscribers.clone();
+        let drain_session_id = session_id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = crate::session_delivery::drain_registered_session_inbox(
+                drain_store,
+                drain_subscribers,
+                drain_session_id.clone(),
+                recovery_watermark,
+            )
+            .await
+            {
+                warn!(
+                    session_id = %drain_session_id,
+                    %error,
+                    "durable session inbox drain stopped"
+                );
+            }
+        });
+    }
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(request) = request else {
+                    break;
+                };
+                if !exchange_prompt_request(&mut stream, request).await {
+                    debug!(%session_id, "Structured-prompt subscriber exchange failed");
+                    break;
+                }
+            },
+            idle_read = stream.read_u8() => {
+                // A prompt subscriber is server-driven: outside an
+                // outstanding exchange it has no valid frames to send.
+                // Keep an idle read armed so EOF (or unsolicited bytes)
+                // removes the capability immediately instead of leaving a
+                // dead subscriber advertised until the next heartbeat.
+                debug!(
+                    %session_id,
+                    result = ?idle_read,
+                    "Structured-prompt subscriber closed or sent an unsolicited byte"
+                );
+                break;
+            },
+            _ = heartbeat.tick() => {
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+                    ).await,
+                    Ok(Ok(()))
+                ) {
+                    debug!(%session_id, "Structured-prompt subscriber heartbeat failed");
+                    break;
+                }
+            }
+        }
+    }
+    prompt_subscribers.unregister(&session_id, subscriber_id).await;
+    debug!(session_id = %session_id, "Structured-prompt subscriber disconnected");
+    Ok(())
+}
+
 /// Handle a single recorder connection for the task manager socket.
 // (consumer side — see M7's RecordingAggregator for the symmetric
 // implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
@@ -6212,115 +6367,14 @@ async fn handle_recorder_connection(
     // primary recorder sender: recorders explicitly ignore `SendPrompt`, and
     // treating their queue as delivery created false accepts.
     if is_prompt_subscriber {
-        anyhow::ensure!(
-            !session_id.is_empty(),
-            "prompt subscriber session id is empty"
-        );
-        // For an already-Running session, recover only operations that existed
-        // before this first usable registration. Newer operations belong to
-        // their live HTTP/ACP caller and must not be stolen by this recovery
-        // task. Provisioning/Resuming deliberately remain open-ended: their
-        // registered launcher is the active materializer for turns appended
-        // during startup.
-        let recovery_watermark = if append_pool.is_some() {
-            let running = session_store
-                .get_session(&session_id)
-                .await?
-                .is_some_and(|session| session.session.status == SessionStatus::Running);
-            if running {
-                Some(
-                    session_store
-                        .session_delivery_worker_store()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "prompt registration recovery requires a background-worker delivery store"
-                            )
-                        })?
-                        .delivery_sequence_watermark(&session_id)
-                        .await?,
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (subscriber_id, mut requests) = prompt_subscribers.register(session_id.clone()).await;
-        let ready_result = tokio::time::timeout(
-            Duration::from_secs(5),
-            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
+        return serve_registered_prompt_subscriber(
+            stream,
+            session_id,
+            prompt_subscribers,
+            session_store,
+            append_pool,
         )
-        .await
-        .map_err(|_| anyhow::anyhow!("prompt-subscriber readiness ack timed out"))
-        .and_then(|result| result.map_err(anyhow::Error::from));
-        if let Err(error) = ready_result {
-            prompt_subscribers.unregister(&session_id, subscriber_id).await;
-            return Err(error);
-        }
-        if append_pool.is_some() {
-            let drain_store = session_store.clone();
-            let drain_subscribers = prompt_subscribers.clone();
-            let drain_session_id = session_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = crate::session_delivery::drain_registered_session_inbox(
-                    drain_store,
-                    drain_subscribers,
-                    drain_session_id.clone(),
-                    recovery_watermark,
-                )
-                .await
-                {
-                    warn!(
-                        session_id = %drain_session_id,
-                        %error,
-                        "durable session inbox drain stopped"
-                    );
-                }
-            });
-        }
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-        heartbeat.tick().await;
-        loop {
-            tokio::select! {
-                request = requests.recv() => {
-                    let Some(request) = request else {
-                        break;
-                    };
-                    if !exchange_prompt_request(&mut stream, request).await {
-                        debug!(%session_id, "Structured-prompt subscriber exchange failed");
-                        break;
-                    }
-                },
-                idle_read = stream.read_u8() => {
-                    // A prompt subscriber is server-driven: outside an
-                    // outstanding exchange it has no valid frames to send.
-                    // Keep an idle read armed so EOF (or unsolicited bytes)
-                    // removes the capability immediately instead of leaving a
-                    // dead subscriber advertised until the next heartbeat.
-                    debug!(
-                        %session_id,
-                        result = ?idle_read,
-                        "Structured-prompt subscriber closed or sent an unsolicited byte"
-                    );
-                    break;
-                },
-                _ = heartbeat.tick() => {
-                    if !matches!(
-                        tokio::time::timeout(
-                            Duration::from_secs(5),
-                            TaskManagerMessage::PromptSubscriberReady(1).write_to(&mut stream),
-                        ).await,
-                        Ok(Ok(()))
-                    ) {
-                        debug!(%session_id, "Structured-prompt subscriber heartbeat failed");
-                        break;
-                    }
-                }
-            }
-        }
-        prompt_subscribers.unregister(&session_id, subscriber_id).await;
-        debug!(session_id = %session_id, "Structured-prompt subscriber disconnected");
-        return Ok(());
+        .await;
     }
 
     // FM3: build the executor-side link resolver for this session's workspace

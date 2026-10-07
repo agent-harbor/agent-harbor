@@ -1837,6 +1837,7 @@ impl AgentLaunch {
             // only — which is the one place the flag was being
             // dropped.
             json,
+            branch: self.common.branch.clone(),
         };
         crate::review_detach::run_detachable(work, self.run_in_this_process()).await
     }
@@ -1925,7 +1926,18 @@ impl AgentLaunch {
         prompt: Option<String>,
     ) -> anyhow::Result<()> {
         let agent = self.agent;
-        let session_id = uuid::Uuid::new_v4().to_string();
+        // In a detached child, the session IS the one the launcher registered
+        // and printed: adopt it rather than mint a second. Minting here made the
+        // recorder — and so the agent, which learns its id from the recorder's
+        // `AH_SESSION_ID` — run as a session the caller was never told about,
+        // while the printed id had nothing attached to it, so every
+        // `ah session prompt <printed id>` was refused
+        // (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+        // This is the same pinning `DETACHED_RUN_DIR_ENV` exists for in
+        // `ah review`, whose documentation calls an unpinned child "the single
+        // worst outcome available here".
+        let session_id = crate::review_detach::detached_child_session_id()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // `subcommand_words`, not a hard-coded 1: `--no-record` has to land
         // after the whole subcommand path, and `ah session new` is two
         // words where `ah claude` is one.

@@ -647,6 +647,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let env_api_key = nonempty_env("AH_API_KEY");
     let rest_auth_configured = env_jwt_secret.is_some() || env_api_key.is_some();
     let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
+    // The REST server's task controller, handed to the recording aggregator so
+    // an ACP client that registers for prompts on `task_manager_sock` lands in
+    // the registry `ah session prompt` delivers through. `None` without REST,
+    // in which case the aggregator refuses such a registration.
+    let mut prompt_subscriber_controller: Option<
+        Arc<dyn ah_rest_server::dependencies::TaskController>,
+    > = None;
 
     // Task-Resource-Management M3/M4: the LOCAL resource reconciler + reboot
     // re-establishment. This is the concrete daemon-lifecycle wiring the M3
@@ -883,6 +890,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // callbacks and the scheduled-task dispatcher never fall back to 0.
         state.server_port = Some(bound.port());
         recording_index_pool = Some(state.db.pool().clone());
+        prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
@@ -2125,7 +2133,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 Some(tray_metrics.clone()),
                 uploader,
                 recording_index_pool.clone(),
-            );
+            )
+            .with_prompt_subscriber_controller(prompt_subscriber_controller.clone());
         if reconcile_stale_sessions_on_startup {
             aggregator.spawn_startup_stale_recording_reconciliation();
         }

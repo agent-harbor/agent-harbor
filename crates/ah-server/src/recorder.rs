@@ -79,6 +79,10 @@ const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct RecordingAggregator {
     inner: Arc<RecordingAggregatorInner>,
+    /// Where a `RegisterPromptSubscriber` connection is handed, when this
+    /// aggregator runs inside a daemon that can deliver prompts. See
+    /// [`Self::with_prompt_subscriber_controller`].
+    prompt_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
 }
 
 struct RecordingAggregatorInner {
@@ -233,7 +237,27 @@ impl RecordingAggregator {
                 disconnected_recorder_grace,
                 startup_reconciliation_candidates,
             }),
+            prompt_controller: None,
         }
+    }
+
+    /// Hand structured-prompt subscribers to `controller`.
+    ///
+    /// This aggregator's `task_manager_sock` is the one every session launched
+    /// from the CLI is told about, so it is also where that session's ACP client
+    /// registers to receive `ah session prompt` turns. The aggregator only
+    /// records; the controller owns the registry prompts are delivered through.
+    /// Without a controller such a registration is refused, which is the right
+    /// answer for an aggregator with nothing to deliver from — and was the only
+    /// answer before, so no CLI-launched session could be prompted
+    /// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+    #[must_use]
+    pub fn with_prompt_subscriber_controller(
+        mut self,
+        controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+    ) -> Self {
+        self.prompt_controller = controller;
+        self
     }
 
     #[doc(hidden)]
@@ -330,9 +354,29 @@ impl RecordingAggregator {
                     payload.runner_protocol_version,
                 )
             }
+            TaskManagerMessage::RegisterPromptSubscriber(session_id) => {
+                let session_id = String::from_utf8(session_id)
+                    .context("prompt subscriber session id is not valid UTF-8")?;
+                // The same path-safety rule as a recorder's id: the controller
+                // keys durable state by it.
+                if !ah_rest_server::ahr_events::is_safe_session_id_component(&session_id) {
+                    bail!(
+                        "RegisterPromptSubscriber rejected: session_id {session_id:?} is not a \
+                         safe path component"
+                    );
+                }
+                let Some(controller) = self.prompt_controller.as_ref() else {
+                    bail!(
+                        "task_manager_sock connection sent RegisterPromptSubscriber for session \
+                         {session_id}, but this aggregator has no controller to deliver prompts"
+                    );
+                };
+                return controller.serve_prompt_subscriber(stream, session_id).await;
+            }
             other => {
                 bail!(
-                    "task_manager_sock connection sent {} as opening frame; expected RegisterSession",
+                    "task_manager_sock connection sent {} as opening frame; expected \
+                     RegisterSession, RegisterRunner or RegisterPromptSubscriber",
                     variant_name(&other)
                 );
             }

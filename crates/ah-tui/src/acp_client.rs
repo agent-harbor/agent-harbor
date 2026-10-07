@@ -753,6 +753,26 @@ async fn send_initial_prompt(
     Ok(())
 }
 
+/// Whether this launch is **one turn**: non-interactive *and* carrying its own
+/// task.
+///
+/// `--non-interactive` alone does not make a launch one turn. A non-interactive
+/// launch with **no** prompt is an empty start (`specs/CLI/direct-launchers.md`
+/// § "Starting empty"): it "has run no turn, and waits for
+/// `ah session prompt <id>`", and "the session it produces is a conversation, not
+/// a single turn" (`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`).
+/// Treating it as one turn withheld the reverse prompt channel from it and
+/// discarded any socket prompt that did arrive, so the documented loop could
+/// not deliver a single prompt
+/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+///
+/// What still follows the plain `--non-interactive` flag is everything about a
+/// *person at a terminal*: whether the viewer shows a task entry and whether its
+/// typed prompts are forwarded. An empty start has no such person.
+fn bounded_to_one_turn(non_interactive: bool, has_initial_prompt: bool) -> bool {
+    non_interactive && has_initial_prompt
+}
+
 fn new_tui_acp_session_id() -> String {
     Uuid::new_v4().to_string()
 }
@@ -763,11 +783,11 @@ fn new_tui_acp_session_id() -> String {
 /// two supported follow-up sources. Without either source, retaining the ACP
 /// process after `end_turn` only leaves a headless recorder waiting forever.
 fn terminate_after_first_turn(
-    is_non_interactive: bool,
+    one_turn: bool,
     run_viewer: bool,
     has_structured_prompt_source: bool,
 ) -> bool {
-    is_non_interactive || (!run_viewer && !has_structured_prompt_source)
+    one_turn || (!run_viewer && !has_structured_prompt_source)
 }
 
 /// Very small TaskManager stub to satisfy the Agent Activity loop.
@@ -2237,14 +2257,16 @@ async fn wait_for_prompt_socket_reader_exit(
 }
 
 /// Return the reverse-channel socket only when this launcher can consume
-/// follow-up turns. Noninteractive ACP sessions deliberately stop after their
-/// first terminal status, so advertising a subscriber for them would make a
-/// queued frame look delivered even though the dispatch loop cannot consume it.
+/// follow-up turns. A launch bounded to one turn (see [`bounded_to_one_turn`])
+/// deliberately stops after its first terminal status, so advertising a
+/// subscriber for it would make a queued frame look delivered even though the
+/// dispatch loop cannot consume it. An empty start is not bounded to one turn,
+/// and this channel is the only way its first turn can arrive.
 fn structured_prompt_socket_path(
     task_manager_socket: Option<&Path>,
-    is_non_interactive: bool,
+    one_turn: bool,
 ) -> Option<String> {
-    if is_non_interactive {
+    if one_turn {
         None
     } else {
         task_manager_socket.map(|path| path.to_string_lossy().into_owned())
@@ -2599,6 +2621,9 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     // Extract config values early so we can use them for child process setup.
     let is_non_interactive = config.non_interactive;
+    // Every decision about *follow-up turns* reads this, not the flag: see
+    // `bounded_to_one_turn` for why an empty start is not one turn.
+    let one_turn = bounded_to_one_turn(is_non_interactive, config.prompt.is_some());
     let output_format = config.output_format;
 
     // Determine if we should run the TUI viewer based on output format:
@@ -2779,11 +2804,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // viewer counts as a follow-up source. This conservative initial policy
     // prevents a configured but unavailable task-manager socket from leaving
     // a headless ACP child alive after EndTurn.
-    session.set_terminate_after_turn(terminate_after_first_turn(
-        is_non_interactive,
-        run_viewer,
-        false,
-    ));
+    session.set_terminate_after_turn(terminate_after_first_turn(one_turn, run_viewer, false));
 
     tracing::debug!("Starting TuiAcpSession");
     if let Err(error) = start_session_and_configure_model(&mut session, &config).await {
@@ -2806,7 +2827,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // what changes a headless launch from one-shot to repromptable, and must be
     // known before the agent can publish its first EndTurn.
     let mut prompt_socket_reader = if let Some(socket_path) =
-        structured_prompt_socket_path(config.task_manager_socket.as_deref(), is_non_interactive)
+        structured_prompt_socket_path(config.task_manager_socket.as_deref(), one_turn)
     {
         match connect_send_prompt_socket(&socket_path, &socket_session_id).await {
             Ok(stream) => {
@@ -2837,7 +2858,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         None
     };
     session.set_terminate_after_turn(terminate_after_first_turn(
-        is_non_interactive,
+        one_turn,
         run_viewer,
         prompt_socket_reader.is_some(),
     ));
@@ -2919,7 +2940,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                     tracing::debug!("Structured-prompt socket reader ended");
                 }
                 session.set_terminate_after_turn(terminate_after_first_turn(
-                    is_non_interactive,
+                    one_turn,
                     run_viewer,
                     false,
                 ));
@@ -2980,7 +3001,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         }
                     }
 
-                    if is_non_interactive && final_status.is_none() {
+                    if one_turn && final_status.is_none() {
                         final_status = non_interactive_final_status(&event);
                     }
                 }
@@ -3010,7 +3031,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                 }
             }
 
-            Some(socket_prompt) = socket_prompt_rx.recv(), if !is_non_interactive => {
+            Some(socket_prompt) = socket_prompt_rx.recv(), if !one_turn => {
                 tracing::debug!(
                     operation_id = %socket_prompt.operation_id,
                     prompt_len = socket_prompt.text.len(),
@@ -3205,6 +3226,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The rule behind every follow-up decision: a non-interactive launch with
+    /// its own task is one turn; one with no prompt is an empty start and is a
+    /// conversation; an interactive launch is never bounded.
+    #[test]
+    fn an_empty_non_interactive_start_is_not_bounded_to_one_turn() {
+        assert!(
+            bounded_to_one_turn(true, true),
+            "a prompted non-interactive launch is one turn"
+        );
+        assert!(
+            !bounded_to_one_turn(true, false),
+            "an empty start waits for `ah session prompt`, so it is not one turn"
+        );
+        assert!(!bounded_to_one_turn(false, true));
+        assert!(!bounded_to_one_turn(false, false));
     }
 
     #[test]

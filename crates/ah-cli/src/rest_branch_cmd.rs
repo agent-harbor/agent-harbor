@@ -2605,6 +2605,19 @@ async fn reclaim_local_branch(branch_ref: &str, json: bool) -> Result<()> {
     }
 }
 
+/// The working copy this host recorded for a live branch, named by id or live
+/// `--name`, or `None` when it recorded none (an unknown handle, a deleted
+/// branch). Lookup only: it neither enters the branch nor exports its context,
+/// which is what lets a detaching launcher record where a `--branch` session
+/// will run before the child that runs it exists.
+pub async fn recorded_branch_workspace(branch: &str) -> Result<Option<BranchWorkspace>> {
+    let db = crate::agent::branch::open_branch_intent_db().await?;
+    let catalog = BranchWorkspaceStore::new(db.pool());
+    let (_, recorded) = resolve_branch_ref(&catalog, branch).await?;
+    db.close().await;
+    Ok(recorded.filter(BranchWorkspace::is_live))
+}
+
 /// Turn a branch id **or** a live `--name` into the id, plus whatever this host
 /// recorded about it. Lookup only: liveness and enterability are
 /// [`resolve_enterable_branch`]'s job, because `delete` must accept branches that

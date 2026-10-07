@@ -597,6 +597,16 @@ pub struct DetachableWork {
     /// machine payload got the human coordinate block — a parse error instead
     /// of a payload, for precisely the caller that cannot read a terminal.
     pub json: bool,
+    /// The `--branch` the work runs in, when it names one.
+    ///
+    /// The session row is registered here, before the child runs, so this is
+    /// the only point at which it can record where the work **really** happens.
+    /// Without it the row named the live checkout with an `in_place` provider —
+    /// telling the caller its work landed in the original working copy, the
+    /// opposite of what happened — and `ah session diff` diffed that untouched
+    /// checkout
+    /// (`issues/2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session.md`).
+    pub branch: Option<String>,
 }
 
 /// Run `body` in this process, or hand the whole invocation to a detached child
@@ -648,11 +658,45 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     let run_dir = detached_run_dir(&session_id)?;
     std::fs::create_dir_all(&run_dir)
         .with_context(|| format!("failed to create run dir {}", run_dir.display()))?;
-    let workspace = work
-        .repo_root
-        .clone()
+    // A `--branch` launch runs in the branch's working copy, so that — and the
+    // provider that made it — is what the session records. A branch this host
+    // does not know is left to the child, which refuses it with the shared
+    // branch resolution's own message; this lookup only reads.
+    let branch_workspace = match work.branch.as_deref() {
+        Some(branch) => crate::rest_branch_cmd::recorded_branch_workspace(branch)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    branch,
+                    "could not look up the branch's working copy for the session row: {error:#}"
+                );
+                None
+            }),
+        None => None,
+    };
+    let workspace = branch_workspace
+        .as_ref()
+        .map(|branch| PathBuf::from(&branch.exec_path))
+        .or_else(|| work.repo_root.clone())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+
+    // The local daemon must be up BEFORE the session row is written: its startup
+    // sweep stops every `running` row it finds, and the child's recorder would
+    // otherwise be what starts it — seconds after this row exists, so the sweep
+    // would stop the session being launched. See
+    // `crate::rest_cli::ensure_local_daemon_started`. Skipped for a Direct API
+    // launch, which bypasses the local daemon by specification
+    // (`specs/Remote-Mode.md` §4), and best-effort otherwise: a daemon that
+    // cannot start fails the child with its own, better error.
+    if crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
+        if let Err(error) = crate::rest_cli::ensure_local_daemon_started().await {
+            tracing::warn!(
+                "could not start the local daemon before registering the detached session: \
+                 {error:#}"
+            );
+        }
+    }
 
     // Registered BEFORE the child is spawned, so the id the coordinates name
     // resolves from the moment they are printed rather than whenever the child
@@ -666,6 +710,9 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 worker_noun: "workers",
                 prompt: launch_prompt(work.command.name, &work.summary),
                 workspace_path: &workspace,
+                workspace_provider: branch_workspace
+                    .as_ref()
+                    .map(|branch| branch.provider.as_str()),
                 agent: work.agent,
                 workers: &[],
             })
