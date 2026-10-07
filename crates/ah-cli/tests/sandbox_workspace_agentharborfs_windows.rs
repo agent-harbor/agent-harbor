@@ -11108,6 +11108,226 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
     );
 }
 
+/// How `drive_alias_probe handoff-link` hands a handle on a link to a child.
+const LINK_HANDOFF_WAYS: [&str; 7] = [
+    "INHERIT",
+    "DUP",
+    "NTDUP",
+    "DUPMOVE",
+    "NTMOVE",
+    "DUPRUN",
+    "NTMOVERUN",
+];
+
+/// What `drive_alias_probe handoff-link` reports of each handle on a link.
+const LINK_HANDOFF_CLASSES: [&str; 7] =
+    ["TAG", "ATTRS", "BASIC", "REPARSE", "INFO", "FINAL", "LIST"];
+
+/// **A link opened as itself is the link in every process its handle is
+/// passed to** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8
+/// "passed handles", § 5.11 links).
+///
+/// On the host a handle is a handle on one object in every process that
+/// holds it: a junction opened with `FILE_FLAG_OPEN_REPARSE_POINT` reports
+/// `FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY` and
+/// `IO_REPARSE_TAG_MOUNT_POINT` in its opener, in a child that inherited it
+/// and in one it was duplicated into alike. The host workspace holds a
+/// junction (`lnk`, absolute target), a relative directory symbolic link
+/// (`dlnk`) and a relative file symbolic link (`flnk.txt`) — the symbolic
+/// links where the host lets an unprivileged user make them — and the
+/// session makes a junction of its own (`slnk`). On the interpose transport
+/// (§ 5.8 map on) and the WinFsp transport a sandboxed process
+/// (`drive_alias_probe handoff-link`) opens each link as itself and passes a
+/// handle on it to a child seven ways: inherited; duplicated with
+/// `DuplicateHandle` and with `NtDuplicateObject`, copied and moved
+/// (`DUPLICATE_CLOSE_SOURCE`), into a child created suspended; and copied
+/// and moved into a child that is already running and has used the
+/// workspace. Each way's child reads another class first, since the first
+/// query through a passed handle is the one that must find out what the
+/// handle is. Every child must read what the owner reads —
+/// `FileAttributeTagInfo`, `GetFileInformationByHandle`'s and
+/// `FileBasicInfo`'s attributes, `FSCTL_GET_REPARSE_POINT`, the identity,
+/// the final path and a listing through the handle — and for the links made
+/// before the session every holder must read what the same probe reads on
+/// the host. Until this test's commit the receivers saw a plain object (the
+/// empty placeholder the handle is on: `10:0` for the junction)
+/// (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to() {
+    const TEST: &str = "a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("hl");
+        std::fs::create_dir_all(dir.join("tdir")).expect("tdir");
+        std::fs::write(dir.join("tdir").join("inner.txt"), b"INNER").expect("inner");
+        std::fs::write(dir.join("tfile.txt"), b"TFILE").expect("tfile");
+        let mut mklink = Command::new(&cmd_exe);
+        mklink.args(["/c", "mklink", "/J"]).arg(dir.join("lnk")).arg(dir.join("tdir"));
+        let made = bounded_command::output_bounded(mklink);
+        assert!(
+            dir.join("lnk").join("inner.txt").exists(),
+            "mklink /J failed: {} {}",
+            made.stdout,
+            made.stderr
+        );
+        // Symbolic links need SeCreateSymbolicLinkPrivilege or developer
+        // mode; without either the junction cases still run.
+        let symlinks = std::os::windows::fs::symlink_dir("tdir", dir.join("dlnk")).is_ok()
+            && std::os::windows::fs::symlink_file("tfile.txt", dir.join("flnk.txt")).is_ok();
+        let mut host_links = vec![("J", "lnk")];
+        if symlinks {
+            host_links.extend([("D", "dlnk"), ("F", "flnk.txt")]);
+        }
+        let q = |rel: &str| bash_single_quote(&dir.join(rel).to_string_lossy());
+
+        let item = |key: &str, rel: &str| format!("L_{key}={}", dir.join(rel).display());
+        // The host's own answers, before the session, on the same links.
+        let host_items: Vec<String> = host_links.iter().map(|(key, rel)| item(key, rel)).collect();
+        let mut host_args = vec![std::ffi::OsStr::new("handoff-link")];
+        host_args.extend(host_items.iter().map(std::ffi::OsStr::new));
+        let host = host_probe_report(&host_args);
+
+        // One probe passes every link's handle to one child per way: a
+        // sandboxed process costs far more to start than its queries.
+        let items: Vec<String> = host_items
+            .iter()
+            .cloned()
+            .chain(std::iter::once(item("S", "slnk")))
+            .map(|i| bash_single_quote(&i))
+            .collect();
+        // MSYS2 rewrites an argument starting with `/`, hence the exclusion.
+        let script = format!(
+            "P={probe}; MSYS2_ARG_CONV_EXCL='*' {cmd} /c mklink /J {slnk} {tdir} >/dev/null; \
+             echo \"SESSION_LINK_RC=$?\"; \"$P\" handoff-link {items}; echo LINK_HANDOFF_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            cmd = bash_single_quote(&path_for_bash(&cmd_exe)),
+            slnk = q("slnk"),
+            tdir = q("tdir"),
+            items = items.join(" "),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let cell = |key: &str| got.get(key).map(String::as_str).unwrap_or("<missing>");
+        let mut lines = Vec::new();
+        if !output.stdout.contains("LINK_HANDOFF_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        if cell("SESSION_LINK_RC") != "0" {
+            violations.push(format!(
+                "({label}) the junction in the session was not made: SESSION_LINK_RC={}",
+                cell("SESSION_LINK_RC")
+            ));
+        }
+        let links: Vec<(&str, bool)> = host_links
+            .iter()
+            .map(|(key, _)| (*key, true))
+            .chain(std::iter::once(("S", false)))
+            .collect();
+        for (key, on_host) in links {
+            for way in LINK_HANDOFF_WAYS {
+                let spawn_key = format!("L_{key}_{way}");
+                lines.push(format!("  {spawn_key}={}", cell(&spawn_key)));
+                if cell(&spawn_key) != "OK:exit=0" {
+                    violations.push(format!("({label}) {spawn_key}={}", cell(&spawn_key)));
+                }
+            }
+            for class in LINK_HANDOFF_CLASSES {
+                let owner_key = format!("L_{key}_OWNER_{class}");
+                let owner = cell(&owner_key);
+                if on_host {
+                    let want = host.get(&owner_key).map(String::as_str).unwrap_or("<missing>");
+                    lines.push(format!("  {owner_key}: host={want} sandbox={owner}"));
+                    if owner != want {
+                        violations.push(format!(
+                            "({label}) {owner_key}={owner}: the host reads {want}"
+                        ));
+                    }
+                } else {
+                    lines.push(format!("  {owner_key}={owner}"));
+                }
+                for way in LINK_HANDOFF_WAYS {
+                    let receiver_key = format!("L_{key}_{way}_{class}");
+                    let receiver = cell(&receiver_key);
+                    if on_host {
+                        let want =
+                            host.get(&receiver_key).map(String::as_str).unwrap_or("<missing>");
+                        lines.push(format!("  {receiver_key}: host={want} sandbox={receiver}"));
+                        if receiver != want {
+                            violations.push(format!(
+                                "({label}) {receiver_key}={receiver}: the host reads {want}"
+                            ));
+                            continue;
+                        }
+                    } else {
+                        lines.push(format!("  {receiver_key}={receiver}"));
+                    }
+                    if receiver != owner {
+                        violations.push(format!(
+                            "({label}) {receiver_key}={receiver}: the handle's owner reads {owner}"
+                        ));
+                    }
+                }
+            }
+        }
+        // The session made `slnk` a junction, which its owner reports.
+        if !cell("L_S_OWNER_TAG").ends_with(":a0000003") {
+            violations.push(format!(
+                "({label}) L_S_OWNER_TAG={}: the session's junction is not reported as one",
+                cell("L_S_OWNER_TAG")
+            ));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// The files `drive_alias_probe handoff-move` works on, in its `<dir>`.
 const HANDOFF_MOVE_FILES: [&str; 11] = [
     "move.txt",

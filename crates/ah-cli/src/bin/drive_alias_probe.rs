@@ -103,6 +103,13 @@
 //!   `<dir>`) until an open lands on the freed value and reports what that
 //!   handle names and what a rename or a close through it does; see
 //!   `handoff_move` for the keys.
+//! * `handoff-link <key>=<path>…` — does a process handed a handle on a
+//!   link opened as itself (`FILE_FLAG_OPEN_REPARSE_POINT`) —
+//!   inherited, or duplicated or moved with `DuplicateHandle` and
+//!   `NtDuplicateObject` — see the link its owner sees: its attributes,
+//!   reparse tag and reparse data, identity, final path and a listing
+//!   through it? See `handoff_link` for the keys; the child half is
+//!   `link-handle <first class> [WARM=<event>,<path>] <k>=<handle|->…`.
 //! * `handoff-delete <key> <dir>` — does a delete pending on a handle (a
 //!   delete disposition, or a `FILE_FLAG_DELETE_ON_CLOSE` open) travel with
 //!   the handle into another process — inherited, or duplicated or moved
@@ -2708,6 +2715,37 @@ mod win {
         h: HANDLE,
         with: MoveWith,
     ) -> Result<(HANDLE, HANDLE), u32> {
+        pass_into_suspended_child(
+            exe,
+            &format!("handle-identity {k} -"),
+            &[(k, h)],
+            with,
+            DUPLICATE_CLOSE_SOURCE_,
+            None,
+        )
+    }
+
+    /// Start this executable with `args` (a child half that reads handle
+    /// values from its stdin, one per line) suspended, duplicate each handle
+    /// of `passes` into it `with` `DUPLICATE_SAME_ACCESS | options` and write
+    /// the duplicates' values to its stdin, in order; for each `(k, h)`,
+    /// `<k>_DUP` is the call's result and `<k>_VALUES`
+    /// `<value here>-><value there>`. Returns the child's process and thread
+    /// handles (still suspended) for [`wait_child`].
+    ///
+    /// With `ready`, an inheritable event the child sets once it has used
+    /// the workspace (named in `args`), the child is started running instead
+    /// and the handles are duplicated into it once it has set the event: a
+    /// process that is already running when a handle is passed to it
+    /// (`<k>_READY` is the wait's failure, if it times out).
+    fn pass_into_suspended_child(
+        exe: &str,
+        args: &str,
+        passes: &[(&str, HANDLE)],
+        with: MoveWith,
+        options: u32,
+        ready: Option<HANDLE>,
+    ) -> Result<(HANDLE, HANDLE), u32> {
         let inheritable = SecurityAttributes {
             length: std::mem::size_of::<SecurityAttributes>() as u32,
             security_descriptor: std::ptr::null_mut(),
@@ -2723,12 +2761,12 @@ mod win {
         let (stdin_read, stdin_write) = anonymous_pipe(&inheritable)?;
         // SAFETY: the child must not inherit this process's end.
         unsafe { SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT_, 0) };
-        let spawned = spawn_probe_child(
-            exe,
-            &format!("handle-identity {k} -"),
-            [stdin_read, stdout, stderr],
-            CREATE_SUSPENDED_,
-        );
+        let flags = if ready.is_some() {
+            0
+        } else {
+            CREATE_SUSPENDED_
+        };
+        let spawned = spawn_probe_child(exe, args, [stdin_read, stdout, stderr], flags);
         // SAFETY: the child holds its own copy of its end.
         unsafe { CloseHandle(stdin_read) };
         let (process, thread) = match spawned {
@@ -2739,11 +2777,22 @@ mod win {
                 return Err(code);
             }
         };
-        let mut in_child: HANDLE = std::ptr::null_mut();
-        let ok = duplicate_with(with, h, process, &mut in_child, DUPLICATE_CLOSE_SOURCE_);
-        print_result(&format!("{k}_DUP"), ok);
-        println!("{k}_VALUES={}->{}", h as usize, in_child as usize);
-        let line = format!("{}\n", in_child as usize);
+        if let Some(event) = ready {
+            // SAFETY: `event` is a live event handle.
+            if unsafe { WaitForSingleObject(event, 120_000) } != WAIT_OBJECT_0 {
+                for &(k, _) in passes {
+                    println!("{k}_READY=ERR:1460"); // ERROR_TIMEOUT
+                }
+            }
+        }
+        let mut line = String::new();
+        for &(k, h) in passes {
+            let mut in_child: HANDLE = std::ptr::null_mut();
+            let ok = duplicate_with(with, h, process, &mut in_child, options);
+            print_result(&format!("{k}_DUP"), ok);
+            println!("{k}_VALUES={}->{}", h as usize, in_child as usize);
+            line.push_str(&format!("{}\n", in_child as usize));
+        }
         let mut written = 0u32;
         // SAFETY: `line` is live for its length.
         unsafe {
@@ -4345,50 +4394,53 @@ mod win {
             FILE_LIST_DIRECTORY_ | SYNCHRONIZE_,
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS_,
-            |h| {
-                let mut names = Vec::new();
-                let mut buf = vec![0u64; 8192];
-                let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
-                loop {
-                    // SAFETY: `buf` is writable for its byte length.
-                    let ok = unsafe {
-                        GetFileInformationByHandleEx(
-                            h,
-                            class,
-                            buf.as_mut_ptr().cast(),
-                            (buf.len() * 8) as u32,
-                        )
-                    };
-                    if ok == 0 {
-                        let err = last_error();
-                        if err == 18 {
-                            // ERROR_NO_MORE_FILES
-                            break;
-                        }
-                        return Err(err);
-                    }
-                    class = FILE_ID_BOTH_DIRECTORY_INFO_CLASS;
-                    // SAFETY: plain bytes of the `u64` storage.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8)
-                    };
-                    let mut at = 0usize;
-                    loop {
-                        let next = u32_at(bytes, at) as usize;
-                        let name = utf16_at(bytes, at + 104, u32_at(bytes, at + 60) as usize);
-                        if name != "." && name != ".." {
-                            names.push(name);
-                        }
-                        if next == 0 {
-                            break;
-                        }
-                        at += next;
-                    }
-                }
-                names.sort();
-                Ok(names)
-            },
+            list_nt_handle,
         )
+    }
+
+    /// The names a `FileIdBothDirectoryInfo` listing through the open handle
+    /// `h` returns (without `.` / `..`), sorted.
+    fn list_nt_handle(h: HANDLE) -> Result<Vec<String>, u32> {
+        let mut names = Vec::new();
+        let mut buf = vec![0u64; 8192];
+        let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+        loop {
+            // SAFETY: `buf` is writable for its byte length.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    h,
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                )
+            };
+            if ok == 0 {
+                let err = last_error();
+                if err == 18 {
+                    // ERROR_NO_MORE_FILES
+                    break;
+                }
+                return Err(err);
+            }
+            class = FILE_ID_BOTH_DIRECTORY_INFO_CLASS;
+            // SAFETY: plain bytes of the `u64` storage.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
+            let mut at = 0usize;
+            loop {
+                let next = u32_at(bytes, at) as usize;
+                let name = utf16_at(bytes, at + 104, u32_at(bytes, at + 60) as usize);
+                if name != "." && name != ".." {
+                    names.push(name);
+                }
+                if next == 0 {
+                    break;
+                }
+                at += next;
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 
     /// `link <key> <path>` — how `path`, a link, is reported, and what a
@@ -4467,6 +4519,356 @@ mod win {
             &format!("{key}_THROUGH"),
             list_nt(path).map(|names| names.join("|")),
         );
+    }
+
+    // ─── A link opened as itself, passed to another process (`handoff-link`)
+
+    /// How `handoff-link` passes a handle on a link to a child.
+    struct LinkHandoff {
+        /// The key's `<HOW>`.
+        how: &'static str,
+        /// `None`: inherited — opened inheritable and the child created with
+        /// `CreateProcessW(bInheritHandles=TRUE)`. Otherwise duplicated into
+        /// the child `with` the API and the `DUPLICATE_*` options given:
+        /// copied, or moved (`DUPLICATE_CLOSE_SOURCE`).
+        pass: Option<(MoveWith, u32)>,
+        /// Duplicated into a child that is already running and has used the
+        /// workspace (its shim has connected and read its announcements),
+        /// not into one created suspended.
+        running: bool,
+        /// The class the child reads first ([`print_link_handle`]): the
+        /// first query through a passed handle is the one that must find out
+        /// what the handle is.
+        first: &'static str,
+    }
+
+    const LINK_HANDOFFS: [LinkHandoff; 7] = [
+        LinkHandoff {
+            how: "INHERIT",
+            pass: None,
+            running: false,
+            first: "TAG",
+        },
+        LinkHandoff {
+            how: "DUP",
+            pass: Some((MoveWith::DuplicateHandle, 0)),
+            running: false,
+            first: "LIST",
+        },
+        LinkHandoff {
+            how: "NTDUP",
+            pass: Some((MoveWith::NtDuplicateObject, 0)),
+            running: false,
+            first: "REPARSE",
+        },
+        LinkHandoff {
+            how: "DUPMOVE",
+            pass: Some((MoveWith::DuplicateHandle, DUPLICATE_CLOSE_SOURCE_)),
+            running: false,
+            first: "BASIC",
+        },
+        LinkHandoff {
+            how: "NTMOVE",
+            pass: Some((MoveWith::NtDuplicateObject, DUPLICATE_CLOSE_SOURCE_)),
+            running: false,
+            first: "ATTRS",
+        },
+        LinkHandoff {
+            how: "DUPRUN",
+            pass: Some((MoveWith::DuplicateHandle, 0)),
+            running: true,
+            first: "TAG",
+        },
+        LinkHandoff {
+            how: "NTMOVERUN",
+            pass: Some((MoveWith::NtDuplicateObject, DUPLICATE_CLOSE_SOURCE_)),
+            running: true,
+            first: "REPARSE",
+        },
+    ];
+
+    /// Open the link `path` itself (`FILE_FLAG_OPEN_REPARSE_POINT`), for
+    /// reading and listing, inheritable when `inherit`.
+    fn open_link_itself(path: &str, inherit: bool) -> Result<HANDLE, u32> {
+        let attributes = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: i32::from(inherit),
+        };
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated; `attributes` outlives the call.
+        let h = unsafe {
+            CreateFileWithAttributes(
+                wide.as_ptr(),
+                GENERIC_READ | FILE_READ_ATTRIBUTES_,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &attributes,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_ | FILE_FLAG_OPEN_REPARSE_POINT_,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        Ok(h)
+    }
+
+    /// What a handle on a link says of it, by class, in the order the owner
+    /// reads them (`<k>_<CLASS>` in [`print_link_handle`]):
+    ///
+    /// * `TAG` — `FileAttributeTagInfo`: `<attributes>:<reparse tag>`, hex;
+    /// * `ATTRS` — `GetFileInformationByHandle`'s attributes;
+    /// * `BASIC` — `FileBasicInfo`'s attributes;
+    /// * `REPARSE` — `FSCTL_GET_REPARSE_POINT`: `tag=<tag>:target=<SubstituteName>`;
+    /// * `INFO` — the identity (`GetFileInformationByHandle`);
+    /// * `FINAL` — `GetFinalPathNameByHandleW`;
+    /// * `LIST` — the names a `FileIdBothDirectoryInfo` listing through the
+    ///   handle returns, joined with `|`.
+    const LINK_HANDLE_CLASSES: [&str; 7] =
+        ["TAG", "ATTRS", "BASIC", "REPARSE", "INFO", "FINAL", "LIST"];
+
+    /// One of [`LINK_HANDLE_CLASSES`] on the handle `h`.
+    fn link_handle_class(class: &str, h: HANDLE) -> Result<String, u32> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        match class {
+            "TAG" => {
+                let mut tag = [0u32; 2];
+                // SAFETY: `tag` is writable for the 8 bytes of FILE_ATTRIBUTE_TAG_INFO.
+                if unsafe {
+                    GetFileInformationByHandleEx(
+                        h,
+                        FILE_ATTRIBUTE_TAG_INFO_CLASS,
+                        tag.as_mut_ptr().cast(),
+                        8,
+                    )
+                } == 0
+                {
+                    return Err(last_error());
+                }
+                Ok(format!("{:x}:{:x}", tag[0], tag[1]))
+            }
+            "ATTRS" => {
+                // SAFETY: plain-data out structure.
+                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: `h` is a handle value and `info` writable.
+                if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+                    return Err(last_error());
+                }
+                Ok(format!("{:x}", info.dwFileAttributes))
+            }
+            "BASIC" => {
+                // FILE_BASIC_INFO: four LARGE_INTEGER times, then
+                // FileAttributes @32.
+                let mut basic = [0u64; 5];
+                // SAFETY: `basic` is writable for the 40 bytes of FILE_BASIC_INFO.
+                if unsafe {
+                    GetFileInformationByHandleEx(
+                        h,
+                        FILE_BASIC_INFO_CLASS,
+                        basic.as_mut_ptr().cast(),
+                        40,
+                    )
+                } == 0
+                {
+                    return Err(last_error());
+                }
+                Ok(format!("{:x}", basic[4] as u32))
+            }
+            "REPARSE" => fsctl(h, FSCTL_GET_REPARSE_POINT_, &[], 16 * 1024).map(|buf| {
+                format!(
+                    "tag={:#x}:target={}",
+                    u32_at(&buf, 0),
+                    substitute_name(&buf).unwrap_or_else(|| "<unparsed>".into())
+                )
+            }),
+            "INFO" => identity_by_handle(h),
+            "FINAL" => final_path_of(h),
+            "LIST" => list_nt_handle(h).map(|names| names.join("|")),
+            _ => Err(87), // ERROR_INVALID_PARAMETER
+        }
+    }
+
+    /// Every [`LINK_HANDLE_CLASSES`] class of the handle `h`, keyed
+    /// `<k>_<CLASS>`, `first` first: the first query a process makes
+    /// through a handle passed to it is the one that must find out what the
+    /// handle is, so each way of passing starts with another class.
+    fn print_link_handle(k: &str, h: HANDLE, first: &str) {
+        let rest = LINK_HANDLE_CLASSES.into_iter().filter(|class| *class != first);
+        for class in std::iter::once(first).chain(rest) {
+            print_result(&format!("{k}_{class}"), link_handle_class(class, h));
+        }
+    }
+
+    /// `handoff-link <key>=<path>…` — does a process handed a handle on a
+    /// link opened as itself (`FILE_FLAG_OPEN_REPARSE_POINT`) see the link
+    /// its owner sees (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8
+    /// "passed handles", § 5.11)? Prints [`print_link_handle`]'s keys for
+    /// this process's own handle on each link as `<key>_OWNER_…`, then, for
+    /// each [`LINK_HANDOFFS`] way, opens a new handle on every link and passes
+    /// them all to one child (`link-handle`), which prints them as
+    /// `<key>_<HOW>_…`. `<key>_<HOW>` is that child's exit, and
+    /// `<key>_<HOW>_DUP` / `_VALUES` what [`pass_into_suspended_child`]
+    /// reports of a duplication. One child per way, not per link: a process
+    /// costs far more to start in the sandbox than its queries.
+    fn handoff_link(items: &[String]) {
+        let links: Vec<(&str, &str)> =
+            items.iter().filter_map(|item| item.split_once('=')).collect();
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe.to_string_lossy().into_owned(),
+            Err(e) => {
+                println!("HANDOFF_LINK=ERR:{}", e.raw_os_error().unwrap_or(0));
+                return;
+            }
+        };
+        let mut opened = Vec::new();
+        for &(key, path) in &links {
+            match open_link_itself(path, false) {
+                Ok(h) => {
+                    print_link_handle(&format!("{key}_OWNER"), h, LINK_HANDLE_CLASSES[0]);
+                    // SAFETY: closes the handle opened above.
+                    unsafe { CloseHandle(h) };
+                    opened.push((key, path));
+                }
+                Err(code) => println!("{key}_OWNER=ERR:{code}"),
+            }
+        }
+        // SAFETY: `GetStdHandle` only reads this process's parameters.
+        let std = unsafe {
+            [
+                std::ptr::null_mut(),
+                GetStdHandle(STD_OUTPUT_HANDLE_),
+                GetStdHandle(STD_ERROR_HANDLE_),
+            ]
+        };
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        for LinkHandoff {
+            how,
+            pass,
+            running,
+            first,
+        } in LINK_HANDOFFS
+        {
+            let mut handles: Vec<(String, HANDLE)> = Vec::new();
+            for &(key, path) in &opened {
+                match open_link_itself(path, pass.is_none()) {
+                    Ok(h) => handles.push((format!("{key}_{how}"), h)),
+                    Err(code) => println!("{key}_{how}=ERR:{code}"),
+                }
+            }
+            let result = match pass {
+                None => {
+                    let values: Vec<String> =
+                        handles.iter().map(|(k, h)| format!("{k}={}", *h as usize)).collect();
+                    let args = format!("link-handle {first} {}", values.join(" "));
+                    spawn_probe_child(&exe, &args, std, 0)
+                        .and_then(|child| wait_child(child, |_| Ok(())))
+                }
+                Some((with, options)) => {
+                    let mut items: Vec<String> =
+                        handles.iter().map(|(k, _)| format!("{k}=-")).collect();
+                    // A running child first uses the workspace (a link it
+                    // opens and queries), then sets the event; only then is
+                    // it handed the handles.
+                    let ready = if running {
+                        // SAFETY: `inheritable` outlives the call; an
+                        // unnamed, manual-reset, initially unset event.
+                        let event = unsafe { CreateEventW(&inheritable, 1, 0, std::ptr::null()) };
+                        (!event.is_null()).then_some(event)
+                    } else {
+                        None
+                    };
+                    if let (Some(event), Some(&(_, path))) = (ready, opened.first()) {
+                        items.insert(0, format!("WARM={},{path}", event as usize));
+                    }
+                    let passes: Vec<(&str, HANDLE)> =
+                        handles.iter().map(|(k, h)| (k.as_str(), *h)).collect();
+                    let result = pass_into_suspended_child(
+                        &exe,
+                        &format!("link-handle {first} {}", items.join(" ")),
+                        &passes,
+                        with,
+                        options,
+                        ready,
+                    )
+                    .and_then(|child| {
+                        wait_child(child, |(_, thread)| {
+                            if !running {
+                                // SAFETY: `thread` is the suspended child's primary thread.
+                                unsafe { ResumeThread(thread) };
+                            }
+                            Ok(())
+                        })
+                    });
+                    if let Some(event) = ready {
+                        // SAFETY: closes the event made above.
+                        unsafe { CloseHandle(event) };
+                    }
+                    result
+                }
+            };
+            // A move closed this process's handles inside the calls.
+            let moved = pass.is_some_and(|(_, options)| options & DUPLICATE_CLOSE_SOURCE_ != 0);
+            for (k, h) in &handles {
+                print_result(k, result.map(|code| format!("exit={code}")));
+                if !moved {
+                    // SAFETY: closes a handle opened above, which this process still owns.
+                    unsafe { CloseHandle(*h) };
+                }
+            }
+        }
+    }
+
+    /// `link-handle <first> [WARM=<event>,<path>] <k>=<handle|->…` — the
+    /// child half of `handoff-link`: [`print_link_handle`] for each handle,
+    /// whose value is given or read from stdin (`-`, one line per handle, in
+    /// order), reading the class `first` first. With `WARM`, first open the
+    /// link `path` itself and read its attributes — so this process has used
+    /// the workspace before it is handed anything — and then set the
+    /// inherited event whose value is `<event>`.
+    fn link_handle(first: &str, items: &[String]) {
+        for item in items {
+            let Some((k, value)) = item.split_once('=') else {
+                continue;
+            };
+            if k == "WARM" {
+                let Some((event, path)) = value.split_once(',') else {
+                    continue;
+                };
+                if let Ok(h) = open_link_itself(path, false) {
+                    let _ = link_handle_class("TAG", h);
+                    // SAFETY: closes the handle opened above.
+                    unsafe { CloseHandle(h) };
+                }
+                if let Ok(event) = event.parse::<usize>() {
+                    // SAFETY: the event this process inherited; setting
+                    // another handle's value only fails.
+                    unsafe { SetEvent(event as HANDLE) };
+                }
+                continue;
+            }
+            let value = if value == "-" {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                line.trim().to_string()
+            } else {
+                value.to_string()
+            };
+            let Ok(raw) = value.parse::<usize>() else {
+                println!("{k}=ERR:87");
+                continue;
+            };
+            let h = raw as HANDLE;
+            print_link_handle(k, h, first);
+            // SAFETY: the handle was given to this process, which owns it now.
+            unsafe { CloseHandle(h) };
+        }
     }
 
     // ─── `missing`: what each path-based call says about a name that is not there
@@ -5225,6 +5627,14 @@ mod win {
             }
             "handoff-delete" => {
                 handoff_delete(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "handoff-link" => {
+                handoff_link(args.get(2..).unwrap_or_default());
+                std::process::ExitCode::SUCCESS
+            }
+            "link-handle" => {
+                link_handle(&arg(2), args.get(3..).unwrap_or_default());
                 std::process::ExitCode::SUCCESS
             }
             "hold-handle" => {

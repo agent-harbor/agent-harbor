@@ -1327,6 +1327,19 @@
       does; a process that exits holding such a HANDLE completes the delete.
       See =Local-Sandboxing-on-Windows.md= § 5.8 "A delete pending reads as
       one by name".
+    - [x] Follow-up (2026-10-07): a link opened as itself is the link in
+      every process its HANDLE is passed to.  The announcement carried the
+      object's identity alone, so a receiver's HANDLE on a link's empty
+      placeholder reported a plain directory or file and
+      =FSCTL_GET_REPARSE_POINT= on it failed (measured on every way of
+      passing, junctions and directory and file symbolic links:
+      =issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org=,
+      closed by that change).  What a workspace HANDLE reports of its object
+      is now one record per open (=agentharborfs_proto::OpenedObject=,
+      =FdState::object=), filled from the open's reply and carried whole by
+      the announcement (=PassedHandleIdentity::object=); a receiver resolves
+      a HANDLE it has not met before answering any reply that carries it.
+      See =Local-Sandboxing-on-Windows.md= § 5.8.
     - [x] New probe binary =crates/ah-cli/src/bin/cross_proc_dup_probe.rs=:
       Windows-only =[[bin]]= in =crates/ah-cli/Cargo.toml=.  Single binary
       branching on argv (=parent <workspace_relative_path>= / =child

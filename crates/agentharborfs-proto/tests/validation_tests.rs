@@ -298,7 +298,10 @@ fn test_announce_cross_process_handle_request_wire_format() {
         b"C:\\workspace\\sample.txt".to_vec(),
         0,
         PassedHandleIdentity {
-            file_index: 0x6000_0000_0002_b617,
+            object: OpenedObject {
+                file_index: 0x6000_0000_0002_b617,
+                reparse_tag: 0xA000_0003,
+            },
             handle_volume_serial: 0x108e_1fd6,
             handle_file_index: 0x0012_0000_0003_b618,
         },
@@ -321,7 +324,8 @@ fn test_announce_cross_process_handle_request_wire_format() {
             assert_eq!(r.target_handle, 0x0000_0000_FACE_FEEDu64);
             assert_eq!(r.original_path, b"C:\\workspace\\sample.txt".to_vec());
             assert_eq!(r.kind, 0);
-            assert_eq!(r.identity.file_index, 0x6000_0000_0002_b617);
+            assert_eq!(r.identity.object.file_index, 0x6000_0000_0002_b617);
+            assert_eq!(r.identity.object.reparse_tag, 0xA000_0003);
             assert_eq!(r.identity.handle_volume_serial, 0x108e_1fd6);
             assert_eq!(r.identity.handle_file_index, 0x0012_0000_0003_b618);
             assert_eq!(
@@ -380,7 +384,10 @@ fn test_resolve_unknown_handle_request_wire_format() {
 #[test]
 fn test_cross_process_handle_metadata_response_wire_format() {
     let identity = PassedHandleIdentity {
-        file_index: 0x8000_0000_0007,
+        object: OpenedObject {
+            file_index: 0x8000_0000_0007,
+            reparse_tag: 0xA000_000C,
+        },
         handle_volume_serial: 7,
         handle_file_index: 0x99,
     };
@@ -575,7 +582,10 @@ fn test_cross_process_handle_list_response_one_entry_wire_format() {
         original_path: b"C:/ws/example.txt".to_vec(),
         kind: 0u8,
         identity: PassedHandleIdentity {
-            file_index: 0x6000_0000_0000_0001,
+            object: OpenedObject {
+                file_index: 0x6000_0000_0000_0001,
+                reparse_tag: 0xA000_000C,
+            },
             handle_volume_serial: 0xABCD_0123,
             handle_file_index: 0x0001_0000_0000_0042,
         },
@@ -596,7 +606,8 @@ fn test_cross_process_handle_list_response_one_entry_wire_format() {
             assert_eq!(e.kind, 0u8);
             assert_eq!(e.identity.handle_volume_serial, 0xABCD_0123);
             assert_eq!(e.identity.handle_file_index, 0x0001_0000_0000_0042);
-            assert_eq!(e.identity.file_index, 0x6000_0000_0000_0001);
+            assert_eq!(e.identity.object.file_index, 0x6000_0000_0000_0001);
+            assert_eq!(e.identity.object.reparse_tag, 0xA000_000C);
             assert_eq!(e.share_id, 0x2c);
         }
         other => panic!("expected CrossProcessHandleList, got {:?}", other),

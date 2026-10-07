@@ -3849,7 +3849,10 @@ mod tests {
             original_path: path.as_bytes().to_vec(),
             kind,
             identity: agentharborfs_proto::PassedHandleIdentity {
-                file_index,
+                object: agentharborfs_proto::OpenedObject {
+                    file_index,
+                    reparse_tag: 0,
+                },
                 handle_volume_serial: kernel.0,
                 handle_file_index: kernel.1,
             },
@@ -3919,11 +3922,11 @@ mod tests {
             std::ffi::OsString::from("C:/ws/a.txt")
         );
         assert_eq!(entry_a.kind, handle_map::HandleKind::File);
-        assert_eq!(entry_a.file_index, 0x6000_0000_0000_00aa);
+        assert_eq!(entry_a.object.file_index, 0x6000_0000_0000_00aa);
         let entry_b = map.lookup(handle_b).expect("b registered");
         assert_eq!(entry_b.fd_id, fd_id_b);
         assert_eq!(entry_b.kind, handle_map::HandleKind::Directory);
-        assert_eq!(entry_b.file_index, 0x6000_0000_0000_00bb);
+        assert_eq!(entry_b.object.file_index, 0x6000_0000_0000_00bb);
         map.unregister(handle_a);
         map.unregister(handle_b);
     }

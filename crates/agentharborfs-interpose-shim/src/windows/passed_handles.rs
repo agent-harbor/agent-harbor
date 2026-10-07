@@ -10,11 +10,12 @@
 //!
 //! A workspace handle is a real handle on the object's copy in the session
 //! backstore, and what the shim adds to it — the workspace path, the
-//! object's identity (`FdState::file_index`), the delete-on-close state —
-//! lives in the opening process's `HandleMap`. A process that is handed the
-//! handle has none of it: its `GetFileInformationByHandle` reported the
-//! backstore copy's file index instead of the object's, and its close could
-//! not complete a delete-on-close the owner asked for.
+//! object's identity and a link's reparse tag (`FdState::object`), the
+//! delete-on-close state — lives in the opening process's `HandleMap`. A
+//! process that is handed the handle has none of it: its
+//! `GetFileInformationByHandle` reported the backstore copy's file index
+//! instead of the object's, and its close could not complete a
+//! delete-on-close the owner asked for.
 //!
 //! # How (Windows-Interpose-Parity M3.10, extended)
 //!
@@ -33,6 +34,23 @@
 //!   the child's first query sees them: every inheritable workspace handle,
 //!   at the same value — an inherited handle keeps its value in the child
 //!   ([`Inheritance`](https://learn.microsoft.com/windows/win32/procthread/inheritance)).
+//!
+//! # What the handle reports of its object travels whole
+//!
+//! What a workspace handle reports of its object rather than what the
+//! kernel says of the object it is on — the identity the overlay gives the
+//! object, and the reparse tag of a link opened as itself, whose handle is on
+//! an empty placeholder — is one record per open (`OpenedObject`,
+//! `FdState::object`). The open fills it from the daemon's reply
+//! (`super::hooks::record_forwarded_open`), [`passed_handle_for`] announces
+//! it whole and [`adopt_passed_handle`] records it whole, so a field added
+//! to it is reported by every holder of the handle without further wiring.
+//! Until 2026-10-07 the announcement carried the identity alone, and a
+//! receiver's handle on a link reported the placeholder
+//! (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`).
+//! A receiver resolves a handle it has not met before answering any reply
+//! that carries such state ([`query_information_reports_object`],
+//! [`file_information_ex_reports_object`]).
 //!
 //! # Adopting only the handle that was passed
 //!
@@ -88,11 +106,31 @@ use std::ffi::OsString;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(test)]
+use agentharborfs_proto::OpenedObject;
 use agentharborfs_proto::messages::{PassedHandleIdentity, PassedHandleShare, Request, Response};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::handle_map::{self, HandleKind, SharedHold};
 use super::log::{Outcome, log_hook_str};
+
+/// Whether an `NtQueryInformationFile` reply of `class` carries something a
+/// workspace handle reports of its object rather than the kernel's answer
+/// for the object the handle is on (`FdState::object`): a file identity
+/// (`super::file_identity`) or the attributes and reparse tag of a link
+/// opened as itself (`super::links`). A handle another process passed to
+/// this one is resolved before such a reply is answered, so the first query
+/// a receiver makes through it already reports what its owner's reports.
+pub(crate) fn query_information_reports_object(class: u32) -> bool {
+    super::file_identity::query_information_carries_identity(class)
+        || super::links::query_information_carries_attributes(class)
+}
+
+/// [`query_information_reports_object`] for `GetFileInformationByHandleEx`.
+pub(crate) fn file_information_ex_reports_object(class: u32) -> bool {
+    super::file_identity::file_information_ex_carries_identity(class)
+        || super::links::file_information_ex_carries_attributes(class)
+}
 
 /// What an announcement says about a passed handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +240,10 @@ pub(crate) fn adopt_passed_handle(handle: HANDLE, passed: &PassedHandle) -> bool
         passed.fd_id
     };
     map.register(handle, passed.original_path.clone(), kind, fd_id);
-    map.set_file_index(handle, passed.identity.file_index);
+    // What the owner's handle reports of its object — its identity, the
+    // reparse tag of a link opened as itself — whole, as the owner recorded
+    // it from the open (`super::hooks::record_forwarded_open`).
+    map.record_object(handle, passed.identity.object);
     if passed.share.share_id != 0 {
         // This process holds the shared open from now on, by the value the
         // handle was passed at (the daemon recorded the hold under it).
@@ -253,7 +294,7 @@ pub(crate) fn passed_handle_for(source: HANDLE) -> Option<PassedHandle> {
         original_path: entry.original_path,
         kind,
         identity: PassedHandleIdentity {
-            file_index: entry.file_index,
+            object: entry.object,
             handle_volume_serial,
             handle_file_index,
         },
@@ -453,7 +494,10 @@ mod tests {
 
     fn identity(serial: u32, index: u64, file_index: u64) -> PassedHandleIdentity {
         PassedHandleIdentity {
-            file_index,
+            object: OpenedObject {
+                file_index,
+                reparse_tag: 0,
+            },
             handle_volume_serial: serial,
             handle_file_index: index,
         }
@@ -539,7 +583,13 @@ mod tests {
         let handle = file.as_raw_handle() as HANDLE;
         let map = handle_map::get();
         map.register(handle, OsString::from(r"C:\ws\ws.txt"), HandleKind::File, 0);
-        map.set_file_index(handle, 0x6000_0000_0000_0123);
+        map.record_object(
+            handle,
+            OpenedObject {
+                file_index: 0x6000_0000_0000_0123,
+                reparse_tag: 0,
+            },
+        );
         let passed = passed_handle_for(handle).expect("a workspace handle is passed on");
         assert_eq!(passed.original_path, OsString::from(r"C:\ws\ws.txt"));
         assert_eq!(passed.kind, 0);
@@ -552,7 +602,7 @@ mod tests {
                 delete_pending: false,
             }
         );
-        assert_eq!(passed.identity.file_index, 0x6000_0000_0000_0123);
+        assert_eq!(passed.identity.object.file_index, 0x6000_0000_0000_0123);
         assert_eq!(
             Some((
                 passed.identity.handle_volume_serial,
@@ -630,6 +680,100 @@ mod tests {
         let closed = map.unregister(received).expect("registered");
         assert!(closed.was_last);
         assert_eq!(closed.share.map(|h| h.share_id), Some(42));
+    }
+
+    /// A link opened as itself (`FILE_FLAG_OPEN_REPARSE_POINT`) is a handle
+    /// on an empty placeholder that the shim reports as the link from what
+    /// its open recorded (`FdState::object`). Its announcement carries that
+    /// whole, and the receiver adopts it whole, so the receiver's handle
+    /// reports the link too — until 2026-10-07 the announcement carried the
+    /// identity alone and the receiver saw a plain directory
+    /// (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`).
+    #[test]
+    fn a_link_opened_as_itself_is_passed_on_and_adopted_as_the_link() {
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner_dir = dir.path().join("lnk");
+        std::fs::create_dir(&owner_dir).expect("placeholder");
+        // A directory opens only with backup semantics
+        // (https://learn.microsoft.com/windows/win32/fileio/obtaining-a-handle-to-a-directory).
+        let open_dir = |path: &std::path::Path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+        };
+        let owned = open_dir(&owner_dir).expect("open the placeholder");
+        let handle = owned.as_raw_handle() as HANDLE;
+        let map = handle_map::get();
+        map.register(
+            handle,
+            OsString::from(r"C:\ws\lnk"),
+            HandleKind::Directory,
+            0,
+        );
+        let object = OpenedObject {
+            file_index: 0x6000_0000_0000_0a5e,
+            reparse_tag: IO_REPARSE_TAG_MOUNT_POINT,
+        };
+        assert!(map.record_object(handle, object));
+        let passed = passed_handle_for(handle).expect("a workspace handle is passed on");
+        assert_eq!(
+            passed.identity.object, object,
+            "the announcement carries everything the owner's handle reports of the link"
+        );
+        assert_eq!(passed.kind, 1);
+        map.unregister(handle);
+
+        // The receiver's handle at the announced value.
+        let other_dir = dir.path().join("received");
+        std::fs::create_dir(&other_dir).expect("receiver's placeholder");
+        let other = open_dir(&other_dir).expect("open");
+        let received = other.as_raw_handle() as HANDLE;
+        let (serial, index) = kernel_identity(received).expect("kernel identity");
+        let announced = PassedHandle {
+            identity: PassedHandleIdentity {
+                object: passed.identity.object,
+                handle_volume_serial: serial,
+                handle_file_index: index,
+            },
+            ..passed
+        };
+        assert!(adopt_passed_handle(received, &announced));
+        assert_eq!(map.object(received), object);
+        assert_eq!(
+            map.reparse_tag(received),
+            IO_REPARSE_TAG_MOUNT_POINT,
+            "the receiver's handle reports the link, not the placeholder"
+        );
+        map.unregister(received);
+    }
+
+    /// The replies a passed handle is resolved for before they are
+    /// answered: every class the shim patches from what the handle reports
+    /// of its object — its identity and a link's attributes and tag — so
+    /// the first query through a passed handle on a link reports the link.
+    #[test]
+    fn every_reply_that_reports_the_object_resolves_a_passed_handle_first() {
+        // NtQueryInformationFile: Basic, Internal, All, NetworkOpen,
+        // AttributeTag, Id, Stat, StatLx.
+        for class in [4, 6, 18, 34, 35, 59, 68, 70] {
+            assert!(query_information_reports_object(class), "class {class}");
+        }
+        // Standard, Name, Position: nothing the shim reports per handle.
+        for class in [5, 9, 14] {
+            assert!(!query_information_reports_object(class), "class {class}");
+        }
+        // GetFileInformationByHandleEx: FileBasicInfo, FileAttributeTagInfo,
+        // FileIdInfo.
+        for class in [0, 9, 18] {
+            assert!(file_information_ex_reports_object(class), "class {class}");
+        }
+        // FileStandardInfo, FileNameInfo.
+        for class in [1, 2] {
+            assert!(!file_information_ex_reports_object(class), "class {class}");
+        }
     }
 
     #[test]

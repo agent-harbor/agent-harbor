@@ -418,7 +418,16 @@ pub(super) fn record_forwarded_open(
         super::handle_map::kind_for_daemon_open(directory_requested, fd_id),
         fd_id,
     );
-    map.record_open_reply(handle, reparse_tag, file_index);
+    // Everything the handle reports of its object, in the one struct an
+    // announcement of the handle carries whole to every process it is
+    // passed to (`super::passed_handles`).
+    map.record_object(
+        handle,
+        agentharborfs_proto::OpenedObject {
+            file_index,
+            reparse_tag,
+        },
+    );
     if delete_on_close {
         mark_delete_on_close(api, handle, abs_path);
     }

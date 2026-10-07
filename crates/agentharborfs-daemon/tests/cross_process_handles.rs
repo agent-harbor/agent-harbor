@@ -13,7 +13,7 @@
 
 use agentharborfs_daemon::AgentHarborFsDaemon;
 use agentharborfs_daemon::daemon::CrossProcMeta;
-use agentharborfs_proto::PassedHandleIdentity;
+use agentharborfs_proto::{OpenedObject, PassedHandleIdentity};
 
 /// Helper: construct an in-memory daemon for unit testing.  No overlay,
 /// no FsCore-backed storage — we're only testing the cross-process
@@ -85,7 +85,10 @@ fn test_resolve_unknown_handle_returns_metadata_on_hit() {
 fn test_a_passed_handles_identities_are_returned_to_its_receiver() {
     let mut d = make_daemon();
     let identity = PassedHandleIdentity {
-        file_index: 0x6000_0000_0002_b617,
+        object: OpenedObject {
+            file_index: 0x6000_0000_0002_b617,
+            reparse_tag: 0xA000_0003,
+        },
         handle_volume_serial: 0x108e_1fd6,
         handle_file_index: 0x0012_0000_0003_b618,
     };
