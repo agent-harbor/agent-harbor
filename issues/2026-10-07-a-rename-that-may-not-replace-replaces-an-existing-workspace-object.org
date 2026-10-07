@@ -1,0 +1,83 @@
+#+TITLE: A rename that may not replace replaces an existing workspace object
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-07
+  :observed_in: agent-harbor @ 918608689 (`agents`)
+  :area: `agentharborfs-interpose-shim` (`rename_via_daemon`, the `MoveFile*` hooks, the `FileRenameInformation` handlers); `Request::Rename`
+  :END:
+
+* Observed
+
+  A sandboxed process renames a workspace file onto the name of another
+  existing workspace file or directory with `MoveFileExW(<file>, <name>, 0)` —
+  no `MOVEFILE_REPLACE_EXISTING`:
+
+  | `MoveFileExW(<file>, <existing name>, 0)` | Host      | Interpose (map on) | WinFsp      |
+  | ----------------------------------------- | --------- | ------------------ | ----------- |
+  | onto a file (`DP_F_CANCELLED_MOVE_TO`)    | `ERR:183` | **`OK`**           | **`OK`**    |
+  | onto a file (`DP_F_ON_CLOSE_MOVE_TO`)     | `ERR:183` | **`OK`**           | **`OK`**    |
+  | onto a directory (`DP_D_*_MOVE_TO`)       | `ERR:183` | **`ERR:5`**        | **`ERR:5`** |
+
+  The file case replaces the existing file. The shim drops the flags:
+  `MoveFileExW`'s hook says `let _ = dwFlags; // … daemon's rename already
+  replaces`, `MoveFileW` (which never replaces) and `MoveFileWithProgressW`
+  route the same way (`rename_via_daemon`), and the `FileRenameInformation{,Ex}`
+  handlers of `SetFileInformationByHandle` / `NtSetInformationFile` do not read
+  `ReplaceIfExists` / `FILE_RENAME_REPLACE_IF_EXISTS`; `Request::Rename` carries
+  no such flag, and the daemon renames as POSIX `rename(2)` does, replacing.
+
+  Every rename entry point, measured 2026-10-07 on agent-harbor @ 360e09a67
+  (code as 02611dea4) by renaming a workspace file `a.txt` onto an existing
+  `b.txt` (a Python `ctypes` script on the host and under both transports, and
+  `drive_alias_probe crt` for the C runtimes), interpose and WinFsp alike:
+
+  | Call                                                            | Host                               | Workspace                        |
+  |-----------------------------------------------------------------+------------------------------------+----------------------------------|
+  | `MoveFileExW(a, b, 0)`                                          | `FALSE`, 183; both files unchanged | **`TRUE`; `b` holds `a`'s data** |
+  | `MoveFileW(a, b)`                                               | `FALSE`, 183                       | **`TRUE`**, `b` replaced         |
+  | `MoveFileWithProgressW(a, b, …, 0)`                             | `FALSE`, 183                       | **`TRUE`**, `b` replaced         |
+  | `SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=0)` | `FALSE`, 183                       | **`TRUE`**, `b` replaced         |
+  | the same with `MOVEFILE_REPLACE_EXISTING` / `ReplaceIfExists=1` | `TRUE`, `b` replaced               | `TRUE`, `b` replaced             |
+  | msvcrt.dll's and the UCRT's `rename`, `_wrename`                | `-1`, `errno` 17, `_doserrno` 183  | **`0`**, `b` replaced            |
+
+  The C runtime rows are pinned as a known gap by
+  `e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host`
+  (`crt_known_gap`): `<CRT>_<W>RENAME_ONTO_EXISTING`, and the `_FILE`,
+  `_FINAL_MOVED_TXT` and `_LIST` cells that follow from it.
+
+* Expected
+
+  `Local-Sandboxing-on-Windows.md` § 1.2: within the boundary the APIs answer
+  as they would outside. `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+  fails when the new name exists — `ERROR_ALREADY_EXISTS` (183) as measured on
+  the host — and `MoveFileW` never replaces
+  (<https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw>);
+  `FileRenameInformation` replaces only with `ReplaceIfExists`
+  (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>),
+  `STATUS_OBJECT_NAME_COLLISION` otherwise.
+
+* Evidence
+
+  `drive_alias_probe delete-pending DP <dir>`, key `<…>_MOVE_TO`, on the host
+  and under `ah sandbox --fs-snapshots agentharborfs-interpose`
+  (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=1`) and `agentharborfs-winfsp`, as
+  `e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host`
+  runs it (that test leaves `MOVE_TO` out of its comparison for this reason).
+  The cause is read from the code, not traced.
+
+* Suggested direction
+
+  Carry the caller's replace choice on `Request::Rename` (an appended field)
+  from every rename entry point, and have the daemon refuse an existing target
+  when it is not set (`EEXIST` → `ERROR_ALREADY_EXISTS` /
+  `STATUS_OBJECT_NAME_COLLISION`). Trade-off: every rename hook changes;
+  programs that call `MoveFileW` on an existing name and today silently
+  replace it start failing as they would on the host.
+
+* Related
+
+  - `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`,
+    whose measurement found it (onto a delete-pending name the host answers
+    `ERROR_ALREADY_EXISTS` without the flag and `ERROR_ACCESS_DENIED` with it).

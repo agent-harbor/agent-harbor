@@ -1,7 +1,7 @@
 ---
 title: Login Surface Lifecycle — Heartbeat & Idle Reaping
 status: Draft
-last_updated: 2026-10-06
+last_updated: 2026-10-07
 related:
   - Interactive-Login-Requests.md
   - Hard-Credential-Enrollment-and-Transfer.md
@@ -48,8 +48,9 @@ A surface is **demand-driven and heartbeat-kept**:
    seamlessly brings its surface back.
 4. **Idle reap.** A daemon background sweep (every ~15 s) reaps any surface whose
    `now − last_seen > grace` (default **90 s**, `AH_LOGIN_SURFACE_IDLE_GRACE_MS`)
-   by signalling the login-session (SIGINT → its own clean teardown; SIGKILL
-   backstop), killing registered host PIDs, and removing the entry + sidecars.
+   by stopping the login-session's process tree (Unix: SIGINT → its own clean
+   teardown, SIGKILL backstop, registered host PIDs killed; Windows: its Job
+   Object terminated — see Mechanism), and removing the entry + sidecars.
    The `LoginRequest` stays durable; the surface respawns on the next heartbeat.
 5. **Immediate reap on terminal.** `complete` / `withdraw` / `expire` reap the
    surface right away (fixes the withdraw leak).
@@ -59,14 +60,35 @@ and the resume-on-refresh gap without tearing the surface down.
 
 ## Mechanism
 
-- **Process-group teardown.** The login-session is spawned in its own process
-  group (`setsid`), and its PID recorded at `{registry}/login-pid-{id}`. Reaping
-  sends SIGINT to it (triggering its existing Ctrl-C teardown, which removes the
-  registry entry and kills its host group), then after a short grace SIGKILLs the
-  group as a backstop; registered host PIDs from the entry are killed too.
+- **Process-tree teardown.** The daemon owns the login-session as a whole
+  process tree, through each platform's containment primitive
+  (`crates/ah-rest-server/src/handlers/login/surface_process.rs`); its PID is
+  recorded at `{registry}/login-pid-{id}` on every platform.
+  - **Unix — process group.** The login-session is spawned in its own process
+    group (`setsid`), so the recorded PID is also its PGID. Reaping sends SIGINT
+    to it (triggering its existing Ctrl-C teardown, which removes the registry
+    entry and kills its host group), then after a short grace SIGKILLs the group
+    as a backstop; registered host PIDs from the entry are killed too. Liveness
+    is a `kill(pid, 0)` probe of the recorded PID, so a reap works from the
+    sidecar alone, even after a daemon restart.
+  - **Windows — Job Object.** The login-session is started suspended inside a
+    private, anonymous, kill-on-close Job Object
+    (`ah_proc_contain::windows::WindowsCommandJob`) and resumed only once
+    assigned, so every descendant it starts is a Job member. The daemon keeps
+    the Job in memory, keyed by request id. Reaping terminates the Job (the
+    whole tree, host processes included) and waits until every member has
+    exited. Liveness is read from the retained root process object, not from
+    the recyclable PID. Because the Job is kill-on-close, a daemon exit stops
+    the surface tree rather than orphaning it; the next heartbeat finds it not
+    alive and respawns it. There is no graceful phase: the login-session runs
+    console-less, so a console Ctrl-C event cannot reach it. This costs nothing
+    while `ah desktop login-session` is Linux-only; a Windows login-session
+    needs a graceful-stop channel first (agent-harbor-pm
+    `issues/2026-10-07-windows-login-surface-reap-has-no-graceful-stop-phase.md`).
 - **Sidecars** (daemon-owned, alongside the surface registry):
   - `login-heartbeat-{id}` — `last_seen` epoch-ms (viewer liveness).
-  - `login-pid-{id}` — the login-session PID/PGID (for reaping).
+  - `login-pid-{id}` — the login-session PID (on Unix also its PGID, the reap
+    handle; on Windows diagnostic only — the reap handle is the in-memory Job).
 - **Reaper** mirrors the existing sweeper pattern
   (`spawn_auto_approval_reaper`): a `tokio::interval` task spawned at daemon
   start, with a single-tick `run_login_surface_reap_sweep` seam for tests.
@@ -74,6 +96,7 @@ and the resume-on-refresh gap without tearing the surface down.
 ## API
 
 `POST /api/v1/login-requests/{id}/surface/heartbeat`
+
 - Owner-checked (the request's authenticated tenant, same rule as the
   `/novnc/{id}/` proxy).
 - Stamps `last_seen`; re-provisions the surface if the request is `pending` and

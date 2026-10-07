@@ -3,7 +3,7 @@
 
 //! Cells for `ah review`'s reviewer-branch collection, the step whose absence
 //! destroyed a real security fix
-//! (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md`).
+//! (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`).
 //!
 //! ## Why two throwaway repositories are the right fixture
 //!

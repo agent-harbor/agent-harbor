@@ -38,6 +38,10 @@ use axum::{
 };
 use tracing::warn;
 
+/// Per-platform ownership of the auto-provisioned login-session process tree
+/// (spawn / liveness / reap) — Login-Surface-Lifecycle.
+mod surface_process;
+
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
 // =============================================================================
@@ -326,8 +330,13 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
     };
     let login_id = record.id.0;
     let novnc = pick_free_novnc_endpoint();
-    let args =
-        build_login_session_args(&login_id.to_string(), owner, &record.provider, &browser, &novnc);
+    let args = build_login_session_args(
+        &login_id.to_string(),
+        owner,
+        &record.provider,
+        &browser,
+        &novnc,
+    );
 
     // Capture the login-session's stdout+stderr to a durable, per-request log
     // file rather than letting it inherit the daemon's fds (ephemeral, shared,
@@ -335,7 +344,10 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
     // surface launch attempt — including the wayvnc compositor-attach errors —
     // so a failed launch is diagnosable after the fact.
     let log_path = login_session_log_path(&login_id.to_string());
-    let mut command = tokio::process::Command::new(&exe);
+    // A `std` command so the platform launcher in `surface_process` can
+    // take it as-is: Unix converts it to a reaped tokio child, Windows hands it
+    // to the Job Object launcher, which only accepts `std::process::Command`.
+    let mut command = std::process::Command::new(&exe);
     command.args(&args);
     // Force a DEDICATED nested compositor for the login surface. The daemon
     // usually runs inside the operator's graphical session, so it inherits a
@@ -359,30 +371,8 @@ fn maybe_auto_provision_login_surface(record: &LoginRequestRecord, owner: &str) 
             }
         }
     }
-    // Run the login-session in its OWN process group (session leader) so the
-    // idle reaper and terminal teardown can reap the whole surface tree by
-    // process group (Login-Surface-Lifecycle). SIGINT to it triggers the
-    // login-session's existing Ctrl-C teardown; SIGKILL to the group is the
-    // backstop. setsid is async-signal-safe (the only call before exec).
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    match command.spawn() {
-        Ok(child) => {
-            // Record the PID so the reaper/teardown can signal it, and stamp an
-            // initial heartbeat so a never-viewed surface is reaped after grace.
-            if let Some(pid) = child.id() {
-                record_login_session_pid(&login_id.to_string(), pid);
-            }
-            touch_surface_heartbeat(&login_id.to_string());
-            // Detach: the login-session outlives this request and reaps itself on
-            // completion. We deliberately do not await the child here.
-            drop(child);
+    match start_login_surface(&login_id.to_string(), command) {
+        Ok(()) => {
             tracing::info!(
                 login_id = %login_id,
                 log = ?log_path,
@@ -465,6 +455,9 @@ fn record_login_session_pid(request_id: &str, pid: u32) {
     }
 }
 
+// Only the Unix reaper signals by recorded PID; Windows reaps through the
+// retained Job Object (see `surface_process`), so it never reads this back.
+#[cfg(unix)]
 fn read_login_session_pid(request_id: &str) -> Option<u32> {
     let path = surface_sidecar_path("pid", request_id)?;
     std::fs::read_to_string(&path).ok()?.trim().parse().ok()
@@ -493,35 +486,30 @@ fn clear_surface_sidecars(request_id: &str) {
     }
 }
 
-/// Whether a PID is still alive (signal 0 probe).
-fn pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+/// Launch a request's login-session as an owned, reapable process tree, then
+/// record its PID and stamp the initial heartbeat (so a never-viewed surface is
+/// reaped after the grace window). The child is detached from this request: it
+/// holds the surface until the login completes and tears it down itself, and
+/// the idle reaper / terminal transition reap it through
+/// [`surface_process::terminate_tree`] otherwise.
+fn start_login_surface(request_id: &str, command: std::process::Command) -> std::io::Result<()> {
+    let pid = surface_process::spawn(request_id, command)?;
+    record_login_session_pid(request_id, pid);
+    touch_surface_heartbeat(request_id);
+    Ok(())
 }
 
-/// Reap a request's surface: graceful SIGINT to the login-session (its own
-/// Ctrl-C teardown removes the registry entry and kills its host tree), then a
-/// SIGKILL process-group backstop, plus the registered host PIDs, then clear the
-/// sidecars. Idempotent and best-effort.
+/// Whether the request's login-session is still running — the respawn-on-view
+/// decision in [`post_login_surface_heartbeat`].
+fn login_session_alive(request_id: &str) -> bool {
+    surface_process::is_alive(request_id)
+}
+
+/// Reap a request's surface: stop the login-session's whole process tree (see
+/// [`surface_process::terminate_tree`] for the per-platform mechanism),
+/// then remove the registry entry and the sidecars. Idempotent and best-effort.
 async fn reap_login_surface(request_id: &str) {
-    let login_pid = read_login_session_pid(request_id);
-    if let Some(pid) = login_pid {
-        // SIGINT → the login-session's graceful teardown path.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGINT) };
-    }
-    // Backstop: kill the registered host PIDs (wayvnc/noVNC) directly.
-    if let Some(entry) = ah_domain_types::login_surface::load_entry(request_id) {
-        for p in entry.pids {
-            unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM) };
-        }
-    }
-    // Give the graceful teardown a moment, then SIGKILL the whole group.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    if let Some(pid) = login_pid {
-        if pid_alive(pid) {
-            // Negative pid → kill the process group (session leader via setsid).
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
-        }
-    }
+    surface_process::terminate_tree(request_id).await;
     // Remove the registry entry (if the login-session didn't) + sidecars.
     if let Some(path) = ah_domain_types::login_surface::entry_path(request_id) {
         let _ = std::fs::remove_file(&path);
@@ -599,8 +587,7 @@ pub async fn post_login_surface_heartbeat(
     // Respawn-on-view: if the surface was reaped while idle (or died), bring it
     // back for the returning viewer. Gated by the same `AH_LOGIN_AUTO_PROVISION`
     // flag as the create-time spawn.
-    let surface_live = read_login_session_pid(&login_id).map(pid_alive).unwrap_or(false);
-    if !surface_live {
+    if !login_session_alive(&login_id) {
         maybe_auto_provision_login_surface(&record, tenant_ctx.org_id().as_str());
     }
 
@@ -834,7 +821,12 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
         "chatgpt" => LoginCapabilitiesResponse {
             provider: "chatgpt".into(),
             display_name: "ChatGPT".into(),
-            benefits: bullets(&["Deep Research", "Pro models", "Projects", "your plan's limits"]),
+            benefits: bullets(&[
+                "Deep Research",
+                "Pro models",
+                "Projects",
+                "your plan's limits",
+            ]),
             // TOTP is the confirmed unattended factor (Discovery D2). An
             // AH-managed soft-passkey is NOT offered yet: whether a provider
             // accepts a non-attested soft-passkey is an unconfirmed M15 open
@@ -976,7 +968,10 @@ mod login_capabilities_tests {
         let caps = login_capabilities_for("claude");
         assert!(caps.issued_token.available);
         assert!(caps.issued_token.recommended);
-        assert_eq!(caps.keep_signed_in.default, Some(EnrollFactor::EmailChannel));
+        assert_eq!(
+            caps.keep_signed_in.default,
+            Some(EnrollFactor::EmailChannel)
+        );
         assert_eq!(caps.default_autonomy, LoginAutonomy::PlusEmail);
     }
 
@@ -1109,8 +1104,13 @@ mod auto_provision_tests {
     /// the `/novnc/` proxy later enforces), driving a real Chromium.
     #[test]
     fn login_session_args_are_keyed_by_request_id_owner_and_provider() {
-        let args =
-            build_login_session_args("42", "org-abc", "chatgpt", "real-chromium", "127.0.0.1:7013");
+        let args = build_login_session_args(
+            "42",
+            "org-abc",
+            "chatgpt",
+            "real-chromium",
+            "127.0.0.1:7013",
+        );
         assert_eq!(
             args,
             vec![
@@ -1138,5 +1138,198 @@ mod auto_provision_tests {
         // Each request gets its own loopback noVNC bind (not the shared 6080).
         let novnc = args.iter().position(|a| a == "--novnc").map(|i| &args[i + 1]);
         assert_eq!(novnc.map(String::as_str), Some("127.0.0.1:7013"));
+    }
+}
+
+/// Login-Surface-Lifecycle teardown on Windows: the login-session is owned
+/// through a kill-on-close Job Object (`surface_process`), so reaping must stop
+/// the launcher *and* everything it started — the counterpart of the Unix
+/// process-group `SIGKILL`. These drive the production seams
+/// ([`start_login_surface`], [`run_login_surface_reap_sweep`],
+/// [`login_session_alive`]) with a stand-in two-level tree in place of
+/// `ah desktop login-session` (which is Linux-only).
+#[cfg(all(test, windows))]
+mod surface_teardown_tests {
+    use super::{
+        login_session_alive, run_login_surface_reap_sweep, start_login_surface,
+        surface_sidecar_path,
+    };
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Generous bound for process start/exit on a loaded host; reaching it is a
+    /// failure, never a wait the passing path sits through.
+    const PROCESS_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// Sets an environment variable for the test's lifetime. nextest runs each
+    /// test in its own process, so this cannot race another test.
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(name);
+            unsafe { std::env::set_var(name, value) };
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var(self.name, value),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    fn cmd_exe() -> std::ffi::OsString {
+        std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into())
+    }
+
+    /// `ping.exe` by absolute path: the dev environment's `PATH` need not
+    /// include System32, and a bare `ping` would then never start.
+    fn ping_exe() -> std::path::PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        std::path::Path::new(&root).join("System32").join("PING.EXE")
+    }
+
+    enum TreeOutput {
+        /// The grandchild produced its first output: the whole tree is up.
+        Started,
+        /// Every holder of the pipe's write end has exited.
+        Closed,
+    }
+
+    /// Launch, through the production seam, `cmd.exe` running a long-lived
+    /// `ping` grandchild — the shape of login-session → Chromium/Sway. Both
+    /// inherit the same pipe as stdout, so the read end reaches end-of-file only
+    /// once *every* process of the tree has exited: an oracle for "the whole
+    /// tree is gone" that needs no PID bookkeeping.
+    fn start_tree(request_id: &str) -> mpsc::Receiver<TreeOutput> {
+        let (mut reader, writer) = std::io::pipe().expect("create pipe");
+        let ping = ping_exe();
+        assert!(ping.is_file(), "missing {}", ping.display());
+        let mut command = std::process::Command::new(cmd_exe());
+        // `cmd /c` echoes nothing itself, so the first byte comes from ping.
+        // `raw_arg`: cmd.exe parses its own command line and does not
+        // understand the `\"` escaping `arg` would apply to embedded quotes
+        // (https://learn.microsoft.com/windows-server/administration/windows-commands/cmd).
+        command
+            .args(["/d", "/c"])
+            .raw_arg(format!("\"{}\" -n 3600 127.0.0.1", ping.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(writer);
+        // `command` (and with it our copy of the write end) is consumed here.
+        start_login_surface(request_id, command).expect("start login surface tree");
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut first = [0u8; 1];
+            if matches!(reader.read(&mut first), Ok(n) if n > 0) {
+                let _ = tx.send(TreeOutput::Started);
+            }
+            let mut rest = Vec::new();
+            let _ = reader.read_to_end(&mut rest);
+            let _ = tx.send(TreeOutput::Closed);
+        });
+        rx
+    }
+
+    fn expect(rx: &mpsc::Receiver<TreeOutput>, what: &str) -> TreeOutput {
+        rx.recv_timeout(PROCESS_DEADLINE)
+            .unwrap_or_else(|err| panic!("{what}: no event within {PROCESS_DEADLINE:?} ({err})"))
+    }
+
+    #[tokio::test]
+    async fn idle_reap_terminates_the_whole_login_session_tree() {
+        let registry = tempfile::tempdir().expect("registry dir");
+        let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
+        // A 1 ms grace makes the spawn-time heartbeat stale almost at once.
+        let _grace = EnvGuard::set("AH_LOGIN_SURFACE_IDLE_GRACE_MS", "1");
+        let id = "9100001";
+
+        let rx = start_tree(id);
+        assert!(
+            matches!(expect(&rx, "tree start"), TreeOutput::Started),
+            "the stand-in tree exited before producing output"
+        );
+        assert!(
+            login_session_alive(id),
+            "a running login-session must read as alive"
+        );
+        let pid_sidecar = surface_sidecar_path("pid", id).expect("pid sidecar path");
+        let heartbeat_sidecar = surface_sidecar_path("heartbeat", id).expect("heartbeat path");
+        assert!(
+            pid_sidecar.is_file(),
+            "start must record the login-session PID"
+        );
+        assert!(
+            heartbeat_sidecar.is_file(),
+            "start must stamp the initial heartbeat"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let reaped = run_login_surface_reap_sweep().await;
+        assert_eq!(
+            reaped,
+            vec![id.to_string()],
+            "the stale surface must be reaped"
+        );
+
+        // End-of-file proves cmd.exe AND its ping grandchild are gone; killing
+        // only the recorded root PID would leave ping holding the pipe open.
+        assert!(
+            matches!(expect(&rx, "tree teardown"), TreeOutput::Closed),
+            "unexpected tree event after reap"
+        );
+        assert!(
+            !login_session_alive(id),
+            "a reaped login-session must read as not alive"
+        );
+        assert!(!pid_sidecar.exists(), "reap must clear the PID sidecar");
+        assert!(
+            !heartbeat_sidecar.exists(),
+            "reap must clear the heartbeat sidecar"
+        );
+
+        // Idempotent: a second sweep finds nothing and reaping again is a no-op.
+        assert!(run_login_surface_reap_sweep().await.is_empty());
+        super::reap_login_surface(id).await;
+    }
+
+    #[tokio::test]
+    async fn exited_login_session_reads_as_not_alive_so_heartbeat_respawns_it() {
+        let registry = tempfile::tempdir().expect("registry dir");
+        let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
+        let id = "9100002";
+        assert!(
+            !login_session_alive(id),
+            "an unknown request has no live login-session"
+        );
+
+        let mut command = std::process::Command::new(cmd_exe());
+        command
+            .args(["/d", "/c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        start_login_surface(id, command).expect("start short-lived login surface");
+
+        let deadline = std::time::Instant::now() + PROCESS_DEADLINE;
+        while login_session_alive(id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "an exited login-session still reads as alive after {PROCESS_DEADLINE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        super::reap_login_surface(id).await;
+        assert!(!login_session_alive(id));
     }
 }

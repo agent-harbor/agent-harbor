@@ -482,8 +482,11 @@ stackable_hooks::hook! {
         lpFileInformation: *mut core::ffi::c_void,
         dwBufferSize: u32
     ) -> i32 => agentharborfs_GetFileInformationByHandleEx {
+        // A workspace HANDLE another process passed to this one is resolved
+        // first when the reply carries something it reports of its object
+        // (`super::passed_handles::file_information_ex_reports_object`).
         let was_daemon_handle = super::handle_map::get().lookup(hFile).is_some()
-            || (super::file_identity::file_information_ex_carries_identity(FileInformationClass)
+            || (super::passed_handles::file_information_ex_reports_object(FileInformationClass)
                 && super::hooks::resolve_unknown_handle_via_daemon(hFile));
         if was_daemon_handle {
             log_hook_str(

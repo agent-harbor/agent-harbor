@@ -39,7 +39,7 @@ to the model — correct agent behavior — and a capture turns whatever the age
 sent into a committed fixture. That is how 26 committed fixtures came to carry
 the capturing developer's home paths and the full text of their personal
 `~/.claude/CLAUDE.md`; see
-[`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`](../../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md).
+[`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org`](../../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org).
 
 Three things enforce this, and all three are needed:
 

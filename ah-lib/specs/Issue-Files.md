@@ -396,7 +396,7 @@ order, so the migration is a mechanical rename rather than a content change.
 > body**, not header-table rows, in e.g.
 > `issues/2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target.md:18`
 > and
-> `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md:22`.
+> `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org:22`.
 > The header table's adherence is therefore stronger than the research reported,
 > and the drawer inherits that adherence.
 
@@ -456,7 +456,7 @@ Markdown files, the leading token of the `Status` cell is:
 The Markdown guide offers only `open / in-progress (with a pointer to the branch
 or plan)` and the cell is otherwise free prose: the longest `Status` cell in the
 corpus runs **43 words**
-(`issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`).
+(`issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org`).
 `platform/issues/` holds one file and its `Status` reads `fixed 2026-10-01`, a
 third instance of the forbidden value.
 

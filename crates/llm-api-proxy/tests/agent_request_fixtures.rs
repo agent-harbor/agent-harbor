@@ -291,7 +291,7 @@ fn run_capture(bin: &Path, corpus: &Path, out: &Path) {
 /// hand — copied in per the manual recipe, or carried along by a rebase — and
 /// the only thing that catches THAT is a scan of what is actually committed.
 /// Without it the next capture silently reintroduces
-/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`.
+/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org`.
 #[test]
 fn committed_corpus_carries_no_personal_content() {
     let corpus = repo_root()

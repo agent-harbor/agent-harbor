@@ -527,7 +527,7 @@
    The served chat-install placement info still fails on hosted before it
    reads any inventory, because chat org installs have no hosted store; that
    is filed as
-   [[file:../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.md][the chat-install store issue]].
+   [[file:../issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org][the chat-install store issue]].
 
 *** Deliverables
     - [X] The inventory endpoints read in the signed org transaction:
@@ -710,13 +710,13 @@
       a fourth exposed a product race in which a parked `--await` requester's
       durable poll answered an approval before the approving handler did, with
       the approver's id instead of their name; the issue file is deleted)
-    - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.md][20260926000001 PostgreSQL down migration fails on a converged database]]
-    - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]
-    - [ ] [[file:../issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.md][Managed-executor terminate trusts a missing substrate id and stamps unconfirmed hosts terminated]]
+    - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.org][20260926000001 PostgreSQL down migration fails on a converged database]]
+    - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.org][Standalone platform SQLite schema lacks issued_svids and workspaces]]
+    - [ ] [[file:../issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.org][Managed-executor terminate trusts a missing substrate id and stamps unconfirmed hosts terminated]]
       (Batch 10)
-    - [ ] [[file:../issues/2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.md][Team members cannot pull a shared vault object from the platform]]
+    - [ ] [[file:../issues/2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.org][Team members cannot pull a shared vault object from the platform]]
       (Batch 9)
-    - [ ] [[file:../issues/2026-10-04-vault-rows-outlive-the-deletion-of-their-user-or-organization.md][Vault rows outlive the deletion of their user or organization]]
+    - [ ] [[file:../issues/2026-10-04-vault-rows-outlive-the-deletion-of-their-user-or-organization.org][Vault rows outlive the deletion of their user or organization]]
       (Batch 9)
     - [X] A slower org-deletion runner could reopen a completed job and audit it
       twice (found by the Batch 9 regression battery; fixed in Batch R1: every
@@ -728,7 +728,7 @@
     - [X] Organization deletion blocked indefinitely on a lease-less executor
       row, with no operator path (Batch 10; fixed in Batch 13, M4: the issue
       file is deleted)
-    - [ ] [[file:../issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.md][Managed-executor auto-stop has no production caller]]
+    - [ ] [[file:../issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.org][Managed-executor auto-stop has no production caller]]
       (Batch 10 review; re-recorded in Batch 13)
     - [X] Platform PostgreSQL fixtures released their cluster-global roles only
       when the test passed, so one failure surfaced in every later fixture as
@@ -736,7 +736,7 @@
       the Batch 9 platform runs as tpwi_m2 and m14a failures; fixed in Batch
       R1: the platform PostgreSQL test fixtures release through the
       `HostedFixture` guard)
-    - [ ] [[file:../issues/2026-10-05-hosted-session-creation-outside-tasks-has-no-placement-and-runs-on-the-server.md][Hosted session creation outside POST /tasks has no placement]]
+    - [ ] [[file:../issues/2026-10-05-hosted-session-creation-outside-tasks-has-no-placement-and-runs-on-the-server.org][Hosted session creation outside POST /tasks has no placement]]
       (found while fixing the O18 race in Batch R1)
 
 *** Verification

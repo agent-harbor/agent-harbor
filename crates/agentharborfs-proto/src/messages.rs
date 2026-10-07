@@ -955,6 +955,30 @@ pub struct RmdirCheckRequest {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct RmdirCheckResponse {}
 
+/// What a workspace HANDLE reports of the object it names that the object
+/// it is actually open on — the object's copy in the session backstore, or
+/// the empty placeholder a link opened as itself is served on — does not
+/// report: what the daemon said of the object when the HANDLE was opened
+/// ([`FdOpenWindowsResponse::reparse_tag`],
+/// [`FdOpenWindowsResponse::file_index`]).  The shim keeps it per open and
+/// reports it on every query through any HANDLE of the open, in the
+/// process that opened it and — carried by [`PassedHandleIdentity::object`]
+/// — in every process a HANDLE of it is passed to
+/// (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity", § 5.11 links).
+/// A field added here travels with a passed HANDLE without further wiring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct OpenedObject {
+    /// The identity the object reports
+    /// ([`FdOpenWindowsResponse::file_index`]): for a workspace object the
+    /// one the overlay gives it, not its backstore copy's.  `0` when the
+    /// HANDLE's own identity is the object's.
+    pub file_index: u64,
+    /// Non-zero when the HANDLE names a link node itself
+    /// ([`FdOpenWindowsResponse::reparse_tag`]): the reparse tag the link
+    /// reports.
+    pub reparse_tag: u32,
+}
+
 /// What the process that passes a workspace HANDLE to another process knows
 /// about it beyond its value — carried by an announcement
 /// ([`AnnounceCrossProcessHandleRequest`]) and returned with it
@@ -962,11 +986,10 @@ pub struct RmdirCheckResponse {}
 /// `Local-Sandboxing-on-Windows.md` § 5.8 "File identity".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
 pub struct PassedHandleIdentity {
-    /// The identity the passed HANDLE's object reports
-    /// ([`FdOpenWindowsResponse::file_index`]): for a workspace object the
-    /// one the overlay gives it, not its backstore copy's.  `0` when the
-    /// HANDLE's own identity is the object's.
-    pub file_index: u64,
+    /// What the passed HANDLE reports of its object (its identity, and the
+    /// reparse tag of a link opened as itself), which the receiver adopts
+    /// whole.
+    pub object: OpenedObject,
     /// The volume serial number the kernel reports for the HANDLE itself
     /// (for a workspace object, its backstore copy's volume).  With
     /// [`Self::handle_file_index`] it lets the receiving process check that

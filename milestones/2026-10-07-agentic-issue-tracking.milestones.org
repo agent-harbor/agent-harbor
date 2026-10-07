@@ -3,20 +3,20 @@
 
 #+TITLE: Agentic Issue Tracking Milestones
 
-# cspell:words beads RunQuota Vivafolio unfiled schemars greppable pickaxe unconfirmable misfiling misfilings kebab nextest unreclaimed prek
+# cspell:words beads RunQuota Vivafolio unfiled schemars greppable pickaxe unconfirmable misfiling misfilings kebab nextest unreclaimed prek runquota unadmittable
 
 * Document
   :PROPERTIES:
-  :next_steps: Start at M1. Nothing in this campaign is implemented; every milestone's =:status:= is =planned= and every verification entry's =status:= is =pending=, which is what a campaign looks like before anybody has written a line. M1 is the entry point and is not optional groundwork: the format decision is what makes every later claim checkable, and =ah lint= dispatching on =issues/= is a directory predicate over an org parser and a property-drawer reader that already exist, not a second linter. Read =** Known testing limitations= before planning any milestone -- it names the three things this campaign already knows it cannot pin, the prerequisite defect it works around rather than fixes, and the deliverables whose guarantee is held by a prompt rather than by a mechanism. One external dependency is recorded and is deliberately NOT a deliverable here: Turing-DB taking over the in-memory index and Vivafolio becoming the primary human browsing surface are specified outside this repository, in =~/m/dev/vivafolio-specs/= and =~/m/dev/reprobuild-specs/=, documents neither specification nor this campaign read. M9's index is an interim owner by design.
+  :next_steps: Start at M1. Nothing in this campaign is implemented; every verification entry's =status:= is =pending=, and every milestone's =:status:= is =planned= except M10, which is =blocked= -- deferred pending the Active Proxy, with the measured reason and the unblock condition under =*** Deferred pending the Active Proxy=. The chain this campaign executes therefore ends at M9. M10 is NOT renumbered and NOT retired: seven passages in this file reason about it by number -- the sequencing argument, the mechanism/prompt split, two re-measurement findings, a testing limitation and M8's rationale -- and renumbering would silently invalidate all of them. M1 is the entry point and is not optional groundwork: the format decision is what makes every later claim checkable, and =ah lint= dispatching on =issues/= is a directory predicate over an org parser and a property-drawer reader that already exist, not a second linter. Read =** Known testing limitations= before planning any milestone -- it names what this campaign already knows it cannot pin, the prerequisite defect it works around rather than fixes, and the deliverables whose guarantee is held by a prompt rather than by a mechanism. One external dependency is recorded and is deliberately NOT a deliverable here: Turing-DB taking over the in-memory index and Vivafolio becoming the primary human browsing surface are specified outside this repository, in =~/m/dev/vivafolio-specs/= and =~/m/dev/reprobuild-specs/=, documents neither specification nor this campaign read. M9's index is an interim owner by design.
   :last_updated: 2026-10-07
   :current_milestone: M1
-  :executive_summary: Builds the agentic issue-tracking surface the two specifications committed at d139002de0 define and nothing implements: issues as org files with a checkable structure, =ah lint= reading =issues/= through the machinery it already has, an =issue.confirmed= bar that is a property read instead of a non-emptiness test, an =[issues]= configuration that points at the issue-tracking repositories so an agent that never runs =ah= can still work out how issues are filed here, =ah agent issue new= with four configuration states and the immediate-filing-then-fork process, a repository policy under which a filing is not complete until it is pushed, a soft fix-now gated by a capacity oracle over held resources and observed token burn, a top-level =ah issue= abstracting files, beads, GitHub and Linear without ever being mandatory, a derived in-memory index in the daemon that buys query speed and nothing else, and a =TodoWrite= interception through the Active Proxy that is four-way, searches before it files, and is biased against filing because over-filing degrades the grep-discoverability the whole file layout exists for. Measured at d139002de0: =ah agent issue= offers =confirmed=, =withdrawn= and =show= and no others; =ah issue= answers "unrecognized subcommand"; =specs/Configuration.md= has no =[issues]= section; =ah lint='s dispatch is three suffix tests in =crates/ah-cli/src/lint.rs=; the confirmation bar is =contents.trim().is_empty()= at =crates/ah-notification-routing/src/agent_session_producers.rs:1227=; and =issues/= holds 52 =.md= files and zero =.org=, with a conversion pass in flight in the working tree while this was written.
+  :executive_summary: Builds the agentic issue-tracking surface the two specifications committed at d139002de0 define and nothing implements: issues as org files with a checkable structure, =ah lint= reading =issues/= through the machinery it already has, an =issue.confirmed= bar that is a property read instead of a non-emptiness test, an =[issues]= configuration that points at the issue-tracking repositories so an agent that never runs =ah= can still work out how issues are filed here, =ah agent issue new= with four configuration states and the immediate-filing-then-fork process, a repository policy under which a filing is not complete until it is pushed, a soft fix-now gated by a capacity oracle over held resources and observed token burn whose every input is a value in a scenario file -- an extension to =specs/Scenario-Format.md= plus a mock RunQuota on the pattern =docs/contributors/Designing-Automated-Tests.md= already documents -- a top-level =ah issue= abstracting files, beads, GitHub and Linear without ever being mandatory, a derived in-memory index in the daemon that buys query speed and nothing else, and a =TodoWrite= interception through the Active Proxy that is four-way, searches before it files, and is biased against filing because over-filing degrades the grep-discoverability the whole file layout exists for -- that last one DEFERRED, =:status: blocked= pending the Active Proxy, kept at its number because the sequencing argument and both specifications cite it there. Measured at d139002de0: =ah agent issue= offers =confirmed=, =withdrawn= and =show= and no others; =ah issue= answers "unrecognized subcommand"; =specs/Configuration.md= has no =[issues]= section; =ah lint='s dispatch is three suffix tests in =crates/ah-cli/src/lint.rs=; the confirmation bar is =contents.trim().is_empty()= at =crates/ah-notification-routing/src/agent_session_producers.rs:1227=; and =issues/= holds 52 =.md= files and zero =.org=, with a conversion pass in flight in the working tree while this was written.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Make the recording of a defect a property of the substrate rather than a habit. An agent that finds something wrong should file it immediately, in a format a program can check, into a repository a rule decided rather than a judgement call, and should then investigate in a fork rather than abandoning the task it was given. A workspace's owner should be able to say once, in configuration, where issues go -- and an agent that never runs =ah= should be able to read that answer. A finding should never be lost to a session that died, a context that filled, or an error path that only exited. And the whole surface should cover most of what the beads CLI offers without adopting the two things Agent Harbor deliberately does differently: closure is deletion, and the work queue is the milestone plan.
-  :related_specs: [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]], [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Active-Proxy.md][Active-Proxy.md]], [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/CLI/snapshot.md][snapshot.md]], [[file:../docs/research/Beads-Issue-Tracker-Comparison.md][Beads-Issue-Tracker-Comparison.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+  :related_specs: [[file:../specs/Agentic-Issue-Tracking.md][Agentic-Issue-Tracking.md]], [[file:../ah-lib/specs/Issue-Files.md][Issue-Files.md]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]], [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Active-Proxy.md][Active-Proxy.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision.md]], [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Semantic-Index.md][Semantic-Index.md]], [[file:../specs/CLI/snapshot.md][snapshot.md]], [[file:../docs/research/Beads-Issue-Tracker-Comparison.md][Beads-Issue-Tracker-Comparison.md]], [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
   :END:
 
   Two specifications landed at =d139002de0=:
@@ -87,11 +87,26 @@
     added by the same commit as the specifications. The guide the unconfigured
     error cites is therefore not a deliverable of this campaign; only the
     citation resolving is.
-  - **=RunQuota= is not absent from the tree.** The specification says it
-    "appears nowhere in the tree". It appears once, as prose, at
-    =milestones/Active-Proxy-Campaign.plan.org:151=. No **type** by that name
-    exists, so the specification's conclusion -- that the signal must be
-    assembled from what does exist -- stands; the measurement does not.
+  - **=RunQuota= is not absent from the tree, and it is not ours.** The
+    specification says it "appears nowhere in the tree". Re-measured: no
+    =.rs= file in this repository contains the identifier in any case, so the
+    specification's conclusion -- that the signal must be assembled from what
+    does exist -- stands; the measurement does not. The in-tree traces are all
+    prose: =milestones/Active-Proxy-Campaign.plan.org:151=,
+    =milestones/Reprobuild-Dev-Environment.milestones.org:1582=--=:1587=,
+    =specs/Agentic-Issue-Tracking.md:808=--=:809=, and this file. It is an
+    **external** component -- Reprobuild's local resource-lease coordinator --
+    and its own consumer's rule is not to copy it
+    (=~/m/dev/reprobuild/AGENTS.md=: "Reprobuild consumes RunQuota through
+    protocol/client/helper APIs. Do not vendor RunQuota into this
+    repository."). That is why M7 reaches it through a client trait with a real
+    and a mock implementation rather than by growing a type here. The Reprobuild
+    citation also records **how it admits**: a learned memory estimate against a
+    machine budget, and the estimate "only ratchets up", which once left a
+    compile estimated at 28.6 GiB against a 16 GiB budget and permanently
+    unadmittable -- a "static-capacity deadlock". M7's mock has to be able to
+    say that, which is why its scripted admission is an estimate and a budget
+    rather than a boolean.
   - Two cited line numbers have drifted: =record_branch_workspace= is at
     =crates/ah-cli/src/rest_branch_cmd.rs:2111=, not =:2122=, and
     =scan_documents= is at =crates/ah-semantic-index/src/scanner.rs:47=, not
@@ -120,6 +135,13 @@
   ninth because an index built before its query surface has no consumer to fix
   its shape (M9); and **=TodoWrite= interception** is last because its =defect=
   verdict ends in M4's command and its mandatory search runs M8's (M10).
+
+  That last link is sound and M10 keeps the position the argument gives it, but
+  it is **deferred**: it carries =:status: blocked= pending the Active Proxy,
+  so the chain this campaign executes runs M1 through M9 and stops. The
+  sequencing argument is what makes renumbering the wrong response to a
+  postponement -- a chain whose links are named by number does not survive one
+  of them being removed and the rest sliding up.
 
 ** What is held by a mechanism and what is held by a prompt
 
@@ -223,14 +245,45 @@
     searched and **cannot be confirmed**. M3 pins that as a documented refusal
     rather than leaving a reader to discover it; closing it properly means making
     the constant configuration-aware, which is not in this campaign.
-  - *The capacity oracle's two signals have no fault-injection harness.* M7
-    requires that an unreadable resource ledger or unreadable proxy accounting
-    answers **no**, and the tree has no established way to make either
-    deterministically unreadable in a test. The entries assume one will be built
-    with the oracle; if it is not, the fail-closed direction is the clause most
-    likely to be correct, documented and pinned by nothing -- it is a branch
-    nobody exercises in a healthy run, which is exactly the shape the mutation
-    pass of the previous campaign kept finding.
+  - *The capacity oracle's fault injection is scenario data, which pins the
+    oracle's branches and not the production detection of a broken signal.* The
+    earlier form of this entry -- no fault-injection harness exists, and the
+    fail-closed direction is the clause most likely to end up correct,
+    documented and pinned by nothing -- no longer holds: M7 now drives every
+    oracle input from a value in the scenario file, including an =unreadable=
+    marker on each signal, so the fail-closed branch is exercised rather than
+    reasoned about. What a scenario value cannot supply is the **mapping from a
+    real I/O failure to that marker**: a permission denial on the
+    resource-intent ledger, a half-written or corrupt reconciled usage row, a
+    RunQuota socket that accepts a connection and never answers. Those
+    production paths decide whether the oracle ever sees the input a scenario
+    hands it directly, and they are not covered. The narrowing is deliberate and
+    is the honest residue, not a reason to report the oracle as unexercised.
+  - *The mock RunQuota pins this repository's reading of an external contract,
+    not RunQuota.* Same class as the =TodoWrite= limitation above and recorded
+    for the same reason. RunQuota is not in this tree and must not be
+    (=~/m/dev/reprobuild/AGENTS.md=: "Do not vendor RunQuota into this
+    repository"), and its own repository's =README.md= describes its state as
+    "M0 repository skeleton", so the admission reply =RealRunQuotaClient= is
+    written against is not frozen. =MockRunQuotaClient= copies that reading, so
+    an upstream change to the reply leaves every mock-driven cell green while
+    the real client diverges -- and the =wiremock= layer that
+    [[file:../docs/contributors/Designing-Automated-Tests.md][Designing-Automated-Tests.md]]
+    § "Mocking Third-Party External Services" prescribes for exercising real
+    serialization, retries and auth headers is deliberately **not** in M7's
+    scope. The seam M7 owns is the oracle's reading of an admission, not the
+    wire.
+  - *M10 is deferred, so the =TodoWrite= interception is specified and pinned by
+    nothing for the duration of this campaign.* It carries =:status: blocked=
+    pending the Active Proxy; the measured reason -- what exists, what the owner
+    judges insufficient, and what would unblock it -- is under
+    =*** Deferred pending the Active Proxy= in that milestone. Two consequences
+    for a reader of this file. First, the four-way contract, the
+    search-before-=defect= rule, the opt-in and both Active Proxy invariants are
+    held by the specification alone until that milestone starts; a verification
+    table of entries that cannot be written yet is not coverage. Second, the
+    upstream-tool limitation above is about a path that does not run, so it is
+    dormant rather than discharged, and it comes back unchanged when M10 does.
   - *M5's push arm needs a real remote and there is no issue-tracker remote
     fixture.* The repository-policy entries drive a bare repository in a
     temporary directory, which is real git and not a mock, but it is not a
@@ -1074,6 +1127,83 @@
       not a fallback to a static concurrency number. A wrong **no** costs an
       issue that stays filed, which is the normal outcome of a soft flag; a
       wrong **yes** costs another session's progress. Those are not symmetric
+    - [ ] **Every oracle input is a value in the scenario file.** The scenario
+      format gains a top-level =capacity:= section -- a peer of =server:= and
+      =acp:= in the list under
+      [[file:../specs/Scenario-Format.md][=specs/Scenario-Format.md=]]
+      § "Sections" -- carrying one entry per signal: =resources= (the held
+      resource-intent set, or =unreadable: true=), =tokenBurn= (=window= in ms
+      and =ratePerMinute=, or =unreadable: true=) and =runQuota= (=verdict=,
+      =estimateBytes=, =machineBudgetBytes=, or =unreadable: true=). Nothing in
+      M7's verification loads the host
+    - [ ] **and a =capacityState:= timeline event** that replaces any subset of
+      those values at a timeline position. It belongs in § "Test and Control
+      Events", beside =baseTimeDelta=, =log=, =assert=, =complete= and
+      =sessionStart=, and in the harness-only row of § "ACP Direction of Events
+      (clarification)" with =log=, =assert=, =complete=, =status=, =advanceMs=,
+      =merge= and =screenshot= -- it is a harness event and not an ACP message.
+      **Both a section and an event, and the reason is the oracle's own shape**:
+      the section is the state the oracle's first question reads, and the event
+      is the only way to express a signal that **changes**, which the token
+      signal needs because it is a **rate** and a rate has no denominator until
+      § "Unified Timeline Model"'s =baseTimeDelta= has advanced logical time
+    - [ ] =assert.capacity= in § "Assertions" -- the verdict and the reason the
+      oracle gives for it -- so the answer is asserted from the scenario rather
+      than only from Rust, which is what lets one file hold a question and its
+      expected answer together. =rules:= with =when:= / =default:= is how a
+      single file carries the yes and the no variants off one =--define=, rather
+      than by duplication (§ "Rules and Conditional Configuration")
+    - [ ] **=specs/Scenario-Format.md= is amended in the same change, and that
+      is a contract change.** Its own § "Purpose" scopes the format to
+      CLI/TUI/WebUI/mock server and § "Symbol Sources & Precedence" names the
+      LLM API Proxy test server and the mock REST server as runners that
+      populate its symbol table, so an extension is read by several components
+      and is not a local addition. The amendment lands the four items above in
+      the four sections named above, and the typed model in
+      =crates/ah-scenario-format/src/model.rs= moves with it
+    - [ ] **The silent-ignore hazard is closed at the oracle, not at the YAML
+      reader.** § "File Format" says "Top-level keys are stable; unknown keys
+      ignored (forward-compatible)" and § "Assertions" says "Runners MAY extend
+      assertions; unknown keys are ignored with a warning" -- and both are
+      implemented by plain serde structs with no =deny_unknown_fields=:
+      =Scenario= (=crates/ah-scenario-format/src/model.rs:12=) and
+      =AssertionData= (=:1862=). So a =capacity:= section or an
+      =assert.capacity= block reaching a reader that does not know it is
+      **dropped in silence**, and a test that then falls back to the live host
+      passes for the wrong reason. The oracle's constructor therefore takes its
+      three sources explicitly and has **no live-host fallback** in a test
+      build: a missing source is a failure, not a default
+    - [ ] **A mock RunQuota, on the pattern this repository already documents.**
+      [[file:../docs/contributors/Designing-Automated-Tests.md][=docs/contributors/Designing-Automated-Tests.md=]]
+      § "Mocking Third-Party External Services" -> "The standard pattern" is
+      followed rather than re-invented: a thin =RunQuotaClient= trait with two
+      implementations -- =RealRunQuotaClient=, which speaks the external
+      coordinator's protocol, and =MockRunQuotaClient=, holding scripted
+      responses and recorded calls and "driven by a scenario file in the same
+      YAML format as =mock-agent= scenarios", which is exactly what
+      =capacity.runQuota= and =capacityState= are. Production binds the real
+      client; tests bind the mock. The recorded calls are what make "the oracle
+      actually asked" assertable
+    - [ ] **RunQuota stays external and is not vendored.** It is Reprobuild's
+      local resource-lease coordinator, and the rule its own consumer follows is
+      the rule here (=~/m/dev/reprobuild/AGENTS.md=: "Reprobuild consumes
+      RunQuota through protocol/client/helper APIs. Do not vendor RunQuota into
+      this repository."). What this repository owns is the trait, the two
+      implementations and the oracle's reading of an admission. When no RunQuota
+      is configured the **Resources** signal falls back to the resource-intent
+      ledger of =specs/Task-Resource-Management.md=, which is the arrangement
+      the specification describes today, and that fallback is itself a
+      scenario-selectable state (=capacity.resources.source=)
+    - [ ] **The scripted admission carries an estimate and a budget, not a
+      boolean**, because the one failure mode RunQuota's own history records
+      cannot be expressed by a verdict alone. Measured at
+      =milestones/Reprobuild-Dev-Environment.milestones.org:1582=: the learned
+      memory estimate "only ratchets up", and a polluted sample left a compile
+      estimated at **28.6 GiB against a 16 GiB budget** and permanently
+      unadmittable -- a "static-capacity deadlock", fixed upstream by capping
+      learned estimates at the machine budget. So the oracle must tell a
+      refusal that waiting can clear from one it cannot, and a yes/no mock
+      cannot drive either side of that distinction
     - [ ] **"Filed, not fixed"** is the degradation. A fix session that reaches
       =in_progress= and dies leaves the qualifier's pointer naming the **session
       id**, which =ah session report= resolves after the workspace is gone;
@@ -1107,31 +1237,80 @@
     - =specs/LLM-Request-Capture.md= § "Preflight token-budget gate and
       exactly-once egress accounting" -- the reconciled rows the burn rate is
       derived from.
+    - =specs/Scenario-Format.md= §§ "Sections", "Test and Control Events",
+      "Assertions", "Unified Timeline Model" and "Rules and Conditional
+      Configuration" -- the five places the oracle-value extension touches, and
+      the =when=/=default= construct that carries the yes and the no variants in
+      one file.
+    - =crates/ah-scenario-format/src/model.rs= -- =Scenario= (=:12=), the
+      =untagged= =TimelineEvent= enum (=:1136=) and =AssertionData= (=:1862=):
+      where the section, the event and the assertion are typed, and the three
+      structs whose missing =deny_unknown_fields= is why a dropped =capacity:=
+      section is invisible.
+    - =docs/contributors/Designing-Automated-Tests.md= § "Mocking Third-Party
+      External Services" -- the trait / real / mock pattern the RunQuota client
+      follows, including the scenario-driven mock and the =wiremock= layer this
+      milestone deliberately does not take.
+    - =milestones/Reprobuild-Dev-Environment.milestones.org:1582=--=:1587= --
+      RunQuota's admission model and the static-capacity deadlock, which is the
+      only in-tree record of either and the source of the deadlock test case.
 
 *** Verification
     Catalog metadata: =@tag issues= on every entry, with =@tag ah-cli= on the
-    command entries and =@tag e2e= on the launch entry, each on the cell's own
-    doc comment. Specifications named here rather than in a directive:
-    =specs/Agentic-Issue-Tracking.md= § "Fix-now" and § "The Loop Bound",
-    =specs/Task-Resource-Management.md= and =specs/Agent-Session-Supervision.md=.
-    Determinism: the oracle's inputs are supplied as ledger and accounting
-    fixtures rather than by loading the host, and the fault-injection gap is
-    recorded in =** Known testing limitations= -- the fail-closed branch is the
-    one most likely to end this campaign correct, documented and pinned by
-    nothing.
+    command and oracle entries, =@tag scenario-format= on the format entry and
+    =@tag e2e= on the launch entry, each on the cell's own doc comment.
+    Specifications named here rather than in a directive:
+    =specs/Agentic-Issue-Tracking.md= § "Fix-now", § "The capacity oracle" and
+    § "The Loop Bound", =specs/Task-Resource-Management.md=,
+    =specs/Agent-Session-Supervision.md=, =specs/Scenario-Format.md= §§
+    "Sections", "Test and Control Events" and "Assertions", and
+    =docs/contributors/Designing-Automated-Tests.md= § "Mocking Third-Party
+    External Services". Determinism: every oracle input is a value in the
+    scenario file -- a held resource set, a burn rate over a window, a RunQuota
+    admission with its estimate and its budget, and an =unreadable= marker on
+    any of the three -- so no entry below loads the host, and no entry below
+    reasons about a branch instead of driving it. The one thing a scenario value
+    cannot supply, the production mapping from a real I/O failure to
+    =unreadable=, is recorded in =** Known testing limitations= and is the only
+    oracle residue left there.
+
+    - test_name: test_a_capacity_section_parses_and_a_capacity_state_event_patches_only_what_it_names
+      description: A scenario's capacity section loads into typed values for all three signals, a capacityState event at a timeline position replaces the signals it names and leaves the others at their section values, and a scenario naming a signal or field the format does not define is refused at load rather than ignored. Fails if the extension is forward-compatibly dropped the way the format's own rules allow -- Scenario (model.rs:12) and AssertionData (:1862) carry no deny_unknown_fields, so a typo silently yields the section's defaults and every oracle cell below then asserts against data the test never supplied
+      status: pending
+      file: crates/ah-scenario-format/tests/capacity_oracle_values.rs
+
+    - test_name: test_the_oracle_answers_yes_and_no_from_the_scenarios_capacity_values
+      description: A scenario declaring nothing held, a low burn rate over its window and an admitting RunQuota yields a yes, and the same scenario under the rules variant that holds resources above the budget, or that scripts a refusal, yields a no. Fails if either answer depends on the machine the test runs on, which makes the oracle's result a property of the CI host and makes both directions unreproducible -- and fails if the no comes from a static concurrency number rather than from the signals, which is the fallback the specification refuses by name
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
 
     - test_name: test_an_unreadable_signal_answers_no_rather_than_probably_fine
-      description: With the resource ledger unopenable, with the proxy accounting unreadable, and with both, the oracle answers no. Fails if an unreadable signal is treated as an absence of pressure, which launches a session onto a host that cannot run it and costs another session's progress -- the asymmetry that decides the direction, and a branch nobody exercises in a healthy run
+      description: With the scenario marking the resource ledger unreadable, the proxy accounting unreadable, the RunQuota client unreadable, and all three at once, the oracle answers no in every case; and a capacityState event that makes a readable signal unreadable mid-run turns a preceding yes into a no. Fails if an unreadable signal is treated as an absence of pressure, which launches a session onto a host that cannot run it and costs another session's progress -- the asymmetry that decides the direction, and a branch nobody exercises in a healthy run
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
+
+    - test_name: test_the_oracle_has_no_live_host_fallback_when_its_sources_are_scenario_supplied
+      description: An oracle constructed in a test build with any of its three sources absent fails loudly instead of reading the host's real ledger, accounting or RunQuota socket. Fails if a missing source defaults to the live host, because the format's own forward-compatibility rule drops a section it does not recognise and the resulting green cell asserts the CI machine's spare capacity rather than the scenario's -- a false green that survives every later refactor of the section's name
       status: pending
       file: crates/ah-cli/src/issue_fix_capacity.rs
 
     - test_name: test_the_oracle_reads_held_resources_and_not_the_count_of_live_sessions
-      description: A host whose only sessions are finished but whose resource intents are unreclaimed answers no, and a host with the same session count and nothing held answers yes. Fails if liveness is used as the proxy for capacity, since a finished session still counted by the in-use guards is still holding resources and the two numbers are different numbers
+      description: Two scenarios with the identical session count answer differently -- the one whose resource intents are unreclaimed answers no, the one holding nothing answers yes. Fails if liveness is used as the proxy for capacity, since a finished session still counted by the in-use guards is still holding resources and the two numbers are different numbers
       status: pending
       file: crates/ah-cli/src/issue_fix_capacity.rs
 
     - test_name: test_the_token_signal_is_a_rate_over_a_window_and_not_a_cumulative_total
-      description: A host three minutes into a burst answers no although no ledger total has been crossed, and a host with the same total spread over a day answers yes. Fails if the oracle compares a total to a cap, which cannot see a burst until it is already over and makes the signal useless for the one decision it informs
+      description: A scenario that raises ratePerMinute with a capacityState event and then advances baseTimeDelta by less than the window answers no although no total has been crossed, and a scenario with the same total spread across a window many times longer answers yes. Fails if the oracle compares a total to a cap, which cannot see a burst until it is already over and makes the signal useless for the one decision it informs
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
+
+    - test_name: test_an_estimate_above_the_machine_budget_is_a_permanent_refusal_and_not_backpressure
+      description: A scripted admission refusing with estimateBytes at 28.6 GiB against machineBudgetBytes at 16 GiB answers no, is reported as a refusal no amount of waiting will clear, and names both numbers; a refusal with the same verdict and an estimate under the budget is reported as transient, and fix-now degrades to filed-not-fixed in the first case rather than retrying. Fails if the two refusals are indistinguishable, which is the static-capacity deadlock RunQuota's own history records at Reprobuild-Dev-Environment.milestones.org:1582 arriving here as an unbounded retry against a bound nothing will move -- and a mock whose scripted value is a boolean cannot express the case at all, which is why the estimate and the budget are in the scenario
+      status: pending
+      file: crates/ah-cli/src/issue_fix_capacity.rs
+
+    - test_name: test_the_mock_runquota_records_the_calls_the_oracle_actually_made
+      description: After one capacity decision the mock's recorded calls show exactly one admission request carrying the fix-now session's shape, and a scenario scripting an admission the oracle never reads fails rather than passing. Fails if a scripted value is never consulted, which turns every RunQuota-driven cell green regardless of what it scripts -- the shape that keeps passing after the client is disconnected, and the reason the documented pattern records calls as well as scripting replies
       status: pending
       file: crates/ah-cli/src/issue_fix_capacity.rs
 
@@ -1421,12 +1600,98 @@
       status: pending
       file: crates/ah-cli/tests/issue_top_level.rs
 
-** M10: =TodoWrite= interception, biased against filing
+** M10: =TodoWrite= interception, biased against filing -- deferred pending the Active Proxy
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M4 M8
+   :external_prereqs: Active-Proxy.milestones.org/M1 Active-Proxy.milestones.org/M4 Active-Proxy.milestones.org/M5 Active-Proxy.milestones.org/M6
    :complexity: large
    :END:
+
+*** Deferred pending the Active Proxy
+    This milestone is **postponed, not retired**. Everything below it stands;
+    nothing in it is retracted. It keeps its number and its position in the
+    chain, because this file reasons about it by number in seven places other
+    than this heading, measured at =b5b902fa2a=: the two re-measurement findings
+    (=:71=, =:77=), the sequencing argument, the mechanism/prompt split, the
+    prompt-held list, the upstream-tool testing limitation and M8's rationale.
+    Renumbering would silently invalidate every one of them. (The two
+    specifications do **not** cite it by number -- measured:
+    =specs/Agentic-Issue-Tracking.md= contains no =M10=, and the single =M10= in
+    =ah-lib/specs/Issue-Files.md= (=:790=) is inside an example issue body and
+    is a different milestone. The references that matter are this file's own.)
+
+    It carries =:status: blocked= rather than an invented token because the
+    vocabulary is closed and =deferred= is not in it. Measured:
+    =crates/ah-cli/src/lint/rules.rs:303=--=:309= accepts =planned=,
+    =in_progress=, =partially_completed=, =completed=, =blocked=, =superseded=
+    and =done=, and rejects anything else as an error. =blocked= is also the
+    right one on meaning: =ah-lib/specs/Milestones-Files.md= § "Terminal
+    statuses: =completed=, =blocked=, =superseded=" makes it terminal for
+    default work selection, so the milestone stays in the file and =ah implement=
+    does not pick it up -- which is the whole effect a postponement wants.
+    =superseded= would be a lie: no later plan replaced this product path, and
+    that status exists for work that will never be done.
+
+    The reason is the owner's judgement that the Active Proxy "is not fully
+    developed yet". That is a **readiness judgement, not a claim that nothing
+    exists**, and the difference is the thing a future reader most needs.
+
+    **What exists.** =CorrectionPlugin= is a real trait, not only a
+    specification sentence: =crates/ah-active-proxy/src/pipeline.rs:71=, with a
+    plugin test harness beside it at
+    =crates/ah-active-proxy/tests/correction_pipeline.rs=, so the classifier
+    extends a harness rather than inventing one. The mock agent can emit a
+    **genuine** =TodoWrite= call with no vendor agent involved -- Claude's tool
+    set at =tests/tools/mock-agent/src/server.py:639= and the scenario mapping
+    =todoWrite -> TodoWrite= at =:687= -- which is the only reason this
+    milestone has an end-to-end arm at all. And in
+    [[file:Active-Proxy.milestones.org][=milestones/Active-Proxy.milestones.org=]],
+    M2 "Provider-neutral logical-item transaction seam" is =completed=: the item
+    transaction a rewrite rides is built and reviewed.
+
+    **What is judged insufficient.** Measured in that campaign at its
+    =:last_updated: 2026-10-04=: of its fifteen milestones, M2 is =completed=,
+    M0 is =in_progress=, and the remaining thirteen are =planned=, with
+    =:current_milestone: M0=. Four of the thirteen are the ones this milestone's
+    deliverables actually require:
+
+    - **M1, "Off-by-default configuration, packaging, and authority"** --
+      =planned=. The deliverable "the session must be in an Active Proxy mode
+      and must have selected this plugin and its rule ids" is a selection and
+      authority surface, and that surface is M1's. An opt-in cannot be verified
+      against a mechanism that does not exist.
+    - **M4, "Plugin Protocol v1, composition engine, and conformance kit"** --
+      =planned=. A classifier shipped as a plugin needs the protocol it ships
+      against to be v1, or its contract moves under it.
+    - **M5, "OpenAI observe-only adapter and production-path scenario
+      harness"** -- =planned=. Both end-to-end entries below are production-path
+      scenarios through a live proxy, and that harness is M5's.
+    - **M6, "Rewrite ledger, action gate, and worldview convergence"** --
+      =planned=. Rewriting a =TodoWrite= into a filing **is** a rewrite, so the
+      ledger and the action gate are the mechanism this milestone would ride;
+      and that campaign's own =:next_steps:= records that "M6 is the first
+      milestone that runs a block-capable mode in the live proxy". Until M6
+      there is no live proxy mode for this plugin to be selected into.
+
+    And one capability this milestone needs has **no owning milestone there at
+    all**: the classifying **temporary session fork**. Measured: neither
+    =specs/Active-Proxy.md= nor =milestones/Active-Proxy.milestones.org=
+    contains "session fork", "fork the session", "forks the session" or
+    "temporary fork" anywhere, and the thirty-nine lines of that campaign that
+    do contain "fork" are about repository forks and the SQLx fork. So the fork
+    is work this milestone would have to originate, which is the part that makes
+    it more than a thin extension of an existing harness and is the strongest
+    single piece of evidence for the owner's judgement.
+
+    **What would unblock it.** Active Proxy M1, M4, M5 and M6 reaching
+    =completed= -- an off-by-default plugin selection and authority surface,
+    Protocol v1, the production-path scenario harness, and a correcting mode
+    actually running in the live proxy -- together with an owner for the
+    temporary session fork, in that campaign or here. At that point this
+    milestone returns to =:status: planned= with its deliverables and
+    verification entries unchanged, and =** Known testing limitations='s
+    deferral entry is removed while its upstream-tool entry becomes live again.
 
 *** Goal
     Catch the case where an agent reaches for its own in-session todo list

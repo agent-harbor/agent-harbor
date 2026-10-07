@@ -88,6 +88,7 @@ use std::ffi::OsString;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use agentharborfs_proto::OpenedObject;
 use windows_sys::Win32::Foundation::HANDLE;
 
 /// Discriminator bit for synthetic per-open fd_id values used when
@@ -233,19 +234,19 @@ pub struct FdState {
     /// `FindFirstFileW`/`FindNextFileW` caller, since `FindFirstFileW`
     /// sets `ReturnSingleEntry`.
     pub pending_dir_entries: Vec<PendingDirEntry>,
-    /// Non-zero when the handle names a **link node itself** (opened with
-    /// `FILE_FLAG_OPEN_REPARSE_POINT`): the reparse tag the daemon reported
-    /// for it (`FdOpenWindowsResponse::reparse_tag`).  The handle's object
-    /// is an empty backstore placeholder, so the handle-query hooks use
-    /// this to report it as the link (see `super::links`).
-    pub reparse_tag: u32,
-    /// Non-zero when the object the handle names reports another identity
-    /// than the handle's own: the file index the daemon reported for it
-    /// (`FdOpenWindowsResponse::file_index`) — a workspace object's, which
-    /// its backstore copy does not report.  The handle-query hooks report it
-    /// in every reply that carries a file identity (see
-    /// `super::file_identity`).
-    pub file_index: u64,
+    /// What the handle reports of the object it names that the object it
+    /// is actually open on does not ([`OpenedObject`]): the reparse tag of a
+    /// **link node itself** (opened with `FILE_FLAG_OPEN_REPARSE_POINT`; the
+    /// handle's object is an empty backstore placeholder, so the
+    /// handle-query hooks report it as the link, see `super::links`) and the
+    /// identity of a workspace object, which its backstore copy does not
+    /// report (see `super::file_identity`).  Recorded from the daemon's
+    /// reply to the open ([`HandleMap::record_object`], from
+    /// `super::hooks::record_forwarded_open`) and, for a handle another
+    /// process passed to this one, from the announcement, which carries it
+    /// whole (`super::passed_handles`) — so a field added to
+    /// [`OpenedObject`] is reported by every holder of the handle.
+    pub object: OpenedObject,
     /// Set once one of the open's HANDLEs has been passed to another
     /// process, or this open was passed to this one: this process's hold on
     /// the shared open. Its last close then ends the hold
@@ -299,10 +300,8 @@ pub struct HandleEntry {
     ///     `fd_id` (zero in practice for file opens until the
     ///     daemon's `windows_fd_open` allocates one).
     pub fd_id: u64,
-    /// See [`FdState::reparse_tag`].
-    pub reparse_tag: u32,
-    /// See [`FdState::file_index`].
-    pub file_index: u64,
+    /// See [`FdState::object`].
+    pub object: OpenedObject,
     /// See [`FdState::pending_delete`].
     pub pending_delete: bool,
     /// See [`FdState::share`].
@@ -474,8 +473,7 @@ impl HandleMap {
                 refcount: 1,
                 pending_delete: false,
                 pending_dir_entries: Vec::new(),
-                reparse_tag: 0,
-                file_index: 0,
+                object: OpenedObject::default(),
                 share: None,
             })),
         );
@@ -491,53 +489,43 @@ impl HandleMap {
         let Some(state_arc) = self.lookup_state(fd_id) else {
             return false;
         };
-        state_arc.lock().expect("FdState mutex poisoned").reparse_tag = reparse_tag;
+        state_arc.lock().expect("FdState mutex poisoned").object.reparse_tag = reparse_tag;
         true
     }
 
-    /// The reparse tag recorded for `handle` by [`Self::set_reparse_tag`];
-    /// `0` for any handle that does not name a link itself.
+    /// The reparse tag recorded for `handle` ([`FdState::object`]); `0` for
+    /// any handle that does not name a link itself.
     pub fn reparse_tag(&self, handle: HANDLE) -> u32 {
-        self.lookup(handle).map(|entry| entry.reparse_tag).unwrap_or(0)
+        self.object(handle).reparse_tag
     }
 
-    /// Record what the daemon reported about the object an open of
-    /// `handle` named, beyond the handle itself: the reparse tag of a link
-    /// opened itself ([`FdState::reparse_tag`]) and the object's file index
-    /// ([`FdState::file_index`]).  A no-op for an unregistered handle;
-    /// returns whether it was registered.
-    pub fn record_open_reply(&self, handle: HANDLE, reparse_tag: u32, file_index: u64) -> bool {
+    /// Record what `handle` reports of the object it names
+    /// ([`FdState::object`]), whole: what the daemon reported about the
+    /// object an open of `handle` named (`super::hooks::record_forwarded_open`),
+    /// or what the announcement of a handle another process passed to this
+    /// one carries (`super::passed_handles::adopt_passed_handle`). A no-op
+    /// for an unregistered handle; returns whether it was registered.
+    pub fn record_object(&self, handle: HANDLE, object: OpenedObject) -> bool {
         let Some(fd_id) = self.lookup_fd_id(handle) else {
             return false;
         };
         let Some(state_arc) = self.lookup_state(fd_id) else {
             return false;
         };
-        let mut state = state_arc.lock().expect("FdState mutex poisoned");
-        state.reparse_tag = reparse_tag;
-        state.file_index = file_index;
+        state_arc.lock().expect("FdState mutex poisoned").object = object;
         true
     }
 
-    /// The file index recorded for `handle` by [`Self::record_open_reply`];
-    /// `0` for a handle whose own identity is its object's.
+    /// What `handle` reports of its object ([`FdState::object`]); all zero
+    /// for a handle the shim did not open, or whose object is its own.
+    pub fn object(&self, handle: HANDLE) -> OpenedObject {
+        self.lookup(handle).map(|entry| entry.object).unwrap_or_default()
+    }
+
+    /// The file index recorded for `handle` ([`FdState::object`]); `0` for a
+    /// handle whose own identity is its object's.
     pub fn file_index(&self, handle: HANDLE) -> u64 {
-        self.lookup(handle).map(|entry| entry.file_index).unwrap_or(0)
-    }
-
-    /// Record the object's file index ([`FdState::file_index`]) for a
-    /// registered `handle` another process passed to this one, which the
-    /// announcement reported (`super::passed_handles`).  A no-op for an
-    /// unregistered handle; returns whether it was registered.
-    pub fn set_file_index(&self, handle: HANDLE, file_index: u64) -> bool {
-        let Some(fd_id) = self.lookup_fd_id(handle) else {
-            return false;
-        };
-        let Some(state_arc) = self.lookup_state(fd_id) else {
-            return false;
-        };
-        state_arc.lock().expect("FdState mutex poisoned").file_index = file_index;
-        true
+        self.object(handle).file_index
     }
 
     /// Record this process's hold on the shared open `handle` belongs to
@@ -653,8 +641,7 @@ impl HandleMap {
             original_path: state.original_path.clone(),
             kind: state.kind,
             fd_id: state.fd_id,
-            reparse_tag: state.reparse_tag,
-            file_index: state.file_index,
+            object: state.object,
             pending_delete: state.pending_delete,
             share: state.share,
         })
@@ -814,14 +801,13 @@ impl HandleMap {
             Some(arc) => Arc::clone(arc),
             None => return false,
         };
-        let (path, kind, pending_delete, reparse_tag, file_index, share) = {
+        let (path, kind, pending_delete, object, share) = {
             let mut state = old_arc.lock().expect("FdState mutex poisoned");
             let snapshot = (
                 state.original_path.clone(),
                 state.kind,
                 state.pending_delete,
-                state.reparse_tag,
-                state.file_index,
+                state.object,
                 state.share,
             );
             state.refcount = state.refcount.saturating_sub(1);
@@ -864,8 +850,7 @@ impl HandleMap {
                     pending_dir_entries: Vec::new(),
                     // The handle still names the same object: a restarted
                     // scan changes the daemon's stream, not the directory.
-                    reparse_tag,
-                    file_index,
+                    object,
                     share,
                 })),
             );
@@ -959,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_lists_every_registered_handle_and_set_file_index_records_the_identity() {
+    fn handles_lists_every_registered_handle_and_record_object_records_what_it_reports() {
         let map = HandleMap::new();
         let (a, b) = (fake_handle(0x51), fake_handle(0x52));
         map.register(a, OsString::from("C:/ws/a"), HandleKind::File, 0);
@@ -967,13 +952,20 @@ mod tests {
         let mut handles: Vec<usize> = map.handles().into_iter().map(|h| h as usize).collect();
         handles.sort_unstable();
         assert_eq!(handles, vec![0x51, 0x52]);
-        assert!(map.set_file_index(a, 0x6000_0000_0000_0051));
+        let object = OpenedObject {
+            file_index: 0x6000_0000_0000_0051,
+            reparse_tag: 0xA000_0003,
+        };
+        assert!(map.record_object(a, object));
+        assert_eq!(map.object(a), object);
         assert_eq!(map.file_index(a), 0x6000_0000_0000_0051);
-        assert_eq!(map.file_index(b), 0);
+        assert_eq!(map.reparse_tag(a), 0xA000_0003);
+        assert_eq!(map.object(b), OpenedObject::default());
         assert!(
-            !map.set_file_index(fake_handle(0x53), 1),
+            !map.record_object(fake_handle(0x53), object),
             "an unregistered handle"
         );
+        assert_eq!(map.object(fake_handle(0x53)), OpenedObject::default());
         map.unregister(a);
         assert_eq!(map.handles().len(), 1);
     }

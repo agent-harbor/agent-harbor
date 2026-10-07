@@ -311,7 +311,7 @@ pub struct SessionReport {
     ///
     /// `released`, `kept` or `held`
     /// ([`crate::review::ReviewDisposition`]). The filed defect this closes
-    /// (`issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`)
+    /// (`issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`)
     /// is that a run left non-terminal over an unreleased child resource said
     /// so nowhere a reader looks: `specs/Task-Resource-Management.md`
     /// § "Summary" promises "anything unresolved is **surfaced to a human**",

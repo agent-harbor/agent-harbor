@@ -171,6 +171,15 @@ fn an_interposed_create_gives_the_new_object_the_attributes_it_names() {
     assert_eq!(host_attributes(&plain), ARCHIVE);
     let dir = create("new-dir", O_RDONLY | O_DIRECTORY, HIDDEN | DIRECTORY);
     assert_eq!(host_attributes(&dir), HIDDEN | DIRECTORY);
+    // `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` is not given at creation, as NTFS
+    // does not give it (measured on the host, 2026-10-07): a `CreateFileW`
+    // or `CreateFile2` naming it made a workspace file not-content-indexed.
+    let nci = create("new-nci.txt", O_WRONLY, NOT_CONTENT_INDEXED | HIDDEN);
+    assert_eq!(host_attributes(&nci), HIDDEN | ARCHIVE);
+    let nci_only = create("new-nci-only.txt", O_WRONLY, NOT_CONTENT_INDEXED);
+    assert_eq!(host_attributes(&nci_only), ARCHIVE);
+    let nci_dir = create("new-nci-dir", O_RDONLY | O_DIRECTORY, NOT_CONTENT_INDEXED);
+    assert_eq!(host_attributes(&nci_dir), DIRECTORY);
     // A read-only file is made read-only by the caller once its creating
     // open has its copy open (`WindowsOpenTarget::created`): that open may
     // write it, as on the host.

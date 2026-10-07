@@ -278,7 +278,7 @@ impl ExecutorShowArgs {
     /// its own, second, answer — and a *wrong* one in the common case:
     /// `get_executor_detail` answers 404 when an executor advertises no
     /// features, and no production executor advertises any today
-    /// (`issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.md`),
+    /// (`issues/2026-10-02-executors-send-no-features-heartbeats-or-reannounce-replies.org`),
     /// so `show` built on it would have reported every real executor as
     /// unknown.
     pub async fn run(self, config: &Config, json: bool) -> Result<()> {

@@ -8707,7 +8707,7 @@ mod delete_disposition_tests {
     //! The check answers as the removal `Close` makes would: for a branch
     //! path that is `rmdir_in_branch`, which cannot yet remove a directory
     //! only the lower layer has
-    //! (`issues/2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory.md`),
+    //! (`issues/2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory.org`),
     //! so these cases use directories made in the branch.
     use super::overwrite_tests::{Fixture, fixture, with_open_file_info};
     use super::*;

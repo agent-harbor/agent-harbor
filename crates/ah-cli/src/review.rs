@@ -6389,7 +6389,7 @@ pub struct ReviewWorkspaceCleanupTarget {
 
 // ---------------------------------------------------------------------------
 // Reviewer branch collection
-// (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.md`)
+// (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`)
 //
 // An isolated reviewer workspace may be a materialised COPY of the repository
 // with its OWN `.git` — a ZFS/btrfs clone or an AgentHarborFS branch — and
@@ -6646,7 +6646,7 @@ pub const REVIEW_STEP_POST_COMPLETION: &str = "post-completion";
 /// fixed it, ran its tests and committed reports `pass` honestly even when its
 /// commit never left its workspace, which is how a run that lost its output
 /// published `"succeeded: 2 reviewers, 2 passed, 0 failed"`
-/// (`issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.md`).
+/// (`issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.org`).
 /// Succeeding steps are recorded as well as failing ones, so the stored report
 /// lists the whole set; only the ones that did not succeed reach the summary.
 ///
@@ -20897,7 +20897,7 @@ mod tests {
     /// ## Why this is the shape the filed defect had
     ///
     /// The run in
-    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`
+    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`
     /// did not fail its validation four times. It failed to *deliver* its first
     /// nudge:
     ///

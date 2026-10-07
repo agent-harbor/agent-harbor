@@ -857,7 +857,7 @@ async fn publish_terminal_state(
     // what it had before. (`register_launch` is itself best-effort and reports
     // rather than propagating, so a handle whose row write failed still names
     // itself here — an id the producer uses and the monitor cannot resolve,
-    // which is `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.md`
+    // which is `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.org`
     // and not fixable from this side.)
     if let Some(channel) = crate::session_progress::ProgressChannel::attach(
         sessions.map(crate::review_session::ReviewRunSessions::run_id),

@@ -5674,7 +5674,7 @@ impl AgentStartArgs {
                 // at all: `ah agent record` is its agent's parent but holds no
                 // coordinates, and this arm is not the one such a launch takes.
                 // Filed as
-                // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.md`,
+                // `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org`,
                 // and refused loudly in the meantime —
                 // `SessionForkRequest::session_id` makes a mismatch a refusal
                 // naming both sessions.

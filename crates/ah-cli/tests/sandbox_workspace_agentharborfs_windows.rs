@@ -11108,6 +11108,226 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
     );
 }
 
+/// How `drive_alias_probe handoff-link` hands a handle on a link to a child.
+const LINK_HANDOFF_WAYS: [&str; 7] = [
+    "INHERIT",
+    "DUP",
+    "NTDUP",
+    "DUPMOVE",
+    "NTMOVE",
+    "DUPRUN",
+    "NTMOVERUN",
+];
+
+/// What `drive_alias_probe handoff-link` reports of each handle on a link.
+const LINK_HANDOFF_CLASSES: [&str; 7] =
+    ["TAG", "ATTRS", "BASIC", "REPARSE", "INFO", "FINAL", "LIST"];
+
+/// **A link opened as itself is the link in every process its handle is
+/// passed to** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8
+/// "passed handles", § 5.11 links).
+///
+/// On the host a handle is a handle on one object in every process that
+/// holds it: a junction opened with `FILE_FLAG_OPEN_REPARSE_POINT` reports
+/// `FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY` and
+/// `IO_REPARSE_TAG_MOUNT_POINT` in its opener, in a child that inherited it
+/// and in one it was duplicated into alike. The host workspace holds a
+/// junction (`lnk`, absolute target), a relative directory symbolic link
+/// (`dlnk`) and a relative file symbolic link (`flnk.txt`) — the symbolic
+/// links where the host lets an unprivileged user make them — and the
+/// session makes a junction of its own (`slnk`). On the interpose transport
+/// (§ 5.8 map on) and the WinFsp transport a sandboxed process
+/// (`drive_alias_probe handoff-link`) opens each link as itself and passes a
+/// handle on it to a child seven ways: inherited; duplicated with
+/// `DuplicateHandle` and with `NtDuplicateObject`, copied and moved
+/// (`DUPLICATE_CLOSE_SOURCE`), into a child created suspended; and copied
+/// and moved into a child that is already running and has used the
+/// workspace. Each way's child reads another class first, since the first
+/// query through a passed handle is the one that must find out what the
+/// handle is. Every child must read what the owner reads —
+/// `FileAttributeTagInfo`, `GetFileInformationByHandle`'s and
+/// `FileBasicInfo`'s attributes, `FSCTL_GET_REPARSE_POINT`, the identity,
+/// the final path and a listing through the handle — and for the links made
+/// before the session every holder must read what the same probe reads on
+/// the host. Until this test's commit the receivers saw a plain object (the
+/// empty placeholder the handle is on: `10:0` for the junction)
+/// (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to() {
+    const TEST: &str = "a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("hl");
+        std::fs::create_dir_all(dir.join("tdir")).expect("tdir");
+        std::fs::write(dir.join("tdir").join("inner.txt"), b"INNER").expect("inner");
+        std::fs::write(dir.join("tfile.txt"), b"TFILE").expect("tfile");
+        let mut mklink = Command::new(&cmd_exe);
+        mklink.args(["/c", "mklink", "/J"]).arg(dir.join("lnk")).arg(dir.join("tdir"));
+        let made = bounded_command::output_bounded(mklink);
+        assert!(
+            dir.join("lnk").join("inner.txt").exists(),
+            "mklink /J failed: {} {}",
+            made.stdout,
+            made.stderr
+        );
+        // Symbolic links need SeCreateSymbolicLinkPrivilege or developer
+        // mode; without either the junction cases still run.
+        let symlinks = std::os::windows::fs::symlink_dir("tdir", dir.join("dlnk")).is_ok()
+            && std::os::windows::fs::symlink_file("tfile.txt", dir.join("flnk.txt")).is_ok();
+        let mut host_links = vec![("J", "lnk")];
+        if symlinks {
+            host_links.extend([("D", "dlnk"), ("F", "flnk.txt")]);
+        }
+        let q = |rel: &str| bash_single_quote(&dir.join(rel).to_string_lossy());
+
+        let item = |key: &str, rel: &str| format!("L_{key}={}", dir.join(rel).display());
+        // The host's own answers, before the session, on the same links.
+        let host_items: Vec<String> = host_links.iter().map(|(key, rel)| item(key, rel)).collect();
+        let mut host_args = vec![std::ffi::OsStr::new("handoff-link")];
+        host_args.extend(host_items.iter().map(std::ffi::OsStr::new));
+        let host = host_probe_report(&host_args);
+
+        // One probe passes every link's handle to one child per way: a
+        // sandboxed process costs far more to start than its queries.
+        let items: Vec<String> = host_items
+            .iter()
+            .cloned()
+            .chain(std::iter::once(item("S", "slnk")))
+            .map(|i| bash_single_quote(&i))
+            .collect();
+        // MSYS2 rewrites an argument starting with `/`, hence the exclusion.
+        let script = format!(
+            "P={probe}; MSYS2_ARG_CONV_EXCL='*' {cmd} /c mklink /J {slnk} {tdir} >/dev/null; \
+             echo \"SESSION_LINK_RC=$?\"; \"$P\" handoff-link {items}; echo LINK_HANDOFF_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            cmd = bash_single_quote(&path_for_bash(&cmd_exe)),
+            slnk = q("slnk"),
+            tdir = q("tdir"),
+            items = items.join(" "),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let cell = |key: &str| got.get(key).map(String::as_str).unwrap_or("<missing>");
+        let mut lines = Vec::new();
+        if !output.stdout.contains("LINK_HANDOFF_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        if cell("SESSION_LINK_RC") != "0" {
+            violations.push(format!(
+                "({label}) the junction in the session was not made: SESSION_LINK_RC={}",
+                cell("SESSION_LINK_RC")
+            ));
+        }
+        let links: Vec<(&str, bool)> = host_links
+            .iter()
+            .map(|(key, _)| (*key, true))
+            .chain(std::iter::once(("S", false)))
+            .collect();
+        for (key, on_host) in links {
+            for way in LINK_HANDOFF_WAYS {
+                let spawn_key = format!("L_{key}_{way}");
+                lines.push(format!("  {spawn_key}={}", cell(&spawn_key)));
+                if cell(&spawn_key) != "OK:exit=0" {
+                    violations.push(format!("({label}) {spawn_key}={}", cell(&spawn_key)));
+                }
+            }
+            for class in LINK_HANDOFF_CLASSES {
+                let owner_key = format!("L_{key}_OWNER_{class}");
+                let owner = cell(&owner_key);
+                if on_host {
+                    let want = host.get(&owner_key).map(String::as_str).unwrap_or("<missing>");
+                    lines.push(format!("  {owner_key}: host={want} sandbox={owner}"));
+                    if owner != want {
+                        violations.push(format!(
+                            "({label}) {owner_key}={owner}: the host reads {want}"
+                        ));
+                    }
+                } else {
+                    lines.push(format!("  {owner_key}={owner}"));
+                }
+                for way in LINK_HANDOFF_WAYS {
+                    let receiver_key = format!("L_{key}_{way}_{class}");
+                    let receiver = cell(&receiver_key);
+                    if on_host {
+                        let want =
+                            host.get(&receiver_key).map(String::as_str).unwrap_or("<missing>");
+                        lines.push(format!("  {receiver_key}: host={want} sandbox={receiver}"));
+                        if receiver != want {
+                            violations.push(format!(
+                                "({label}) {receiver_key}={receiver}: the host reads {want}"
+                            ));
+                            continue;
+                        }
+                    } else {
+                        lines.push(format!("  {receiver_key}={receiver}"));
+                    }
+                    if receiver != owner {
+                        violations.push(format!(
+                            "({label}) {receiver_key}={receiver}: the handle's owner reads {owner}"
+                        ));
+                    }
+                }
+            }
+        }
+        // The session made `slnk` a junction, which its owner reports.
+        if !cell("L_S_OWNER_TAG").ends_with(":a0000003") {
+            violations.push(format!(
+                "({label}) L_S_OWNER_TAG={}: the session's junction is not reported as one",
+                cell("L_S_OWNER_TAG")
+            ));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// The files `drive_alias_probe handoff-move` works on, in its `<dir>`.
 const HANDOFF_MOVE_FILES: [&str; 11] = [
     "move.txt",
@@ -11669,11 +11889,11 @@ fn delete_pending_cases() -> Vec<(String, String, bool, bool)> {
 /// the context: the cases where another open holds the object when the
 /// open that marked it is closed (`*_OTHER_OPEN`: the session completes the
 /// delete at that close —
-/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.md`),
+/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`),
 /// and `MOVE_TO`, a `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which
 /// the host refuses `ERROR_ALREADY_EXISTS` for any existing name and the
 /// session lets replace a file
-/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.md`).
+/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
 ///
 /// Until this test's commit every by-name read reported a delete-pending
 /// object present, a create or a replacing rename onto its name took it, a
@@ -14053,6 +14273,22 @@ const CRT_OPEN_ENTRIES: [&str; 8] = [
 ///    gone, one opened `_O_SHORT_LIVED` (`T`) is `FILE_ATTRIBUTE_TEMPORARY`;
 ///  * nothing the session creates reaches the host workspace.
 ///
+/// The same holds for every directory and file-management entry of both
+/// runtimes (`drive_alias_probe crt`, `crt_manage`): `_mkdir`, `_rmdir`,
+/// `_unlink`, `remove`, `rename`, `_chmod`, `_access` and the `stat` family,
+/// narrow and wide, each on a fresh directory the probe makes — the result,
+/// `errno`, `_doserrno` and last-error value of every case, and the
+/// attributes of every name and the directory's listing afterwards — but for
+/// the cells [`crt_known_gap`] attributes to defects recorded as issues,
+/// which are listed and must keep differing until their issue is closed.
+///
+/// Until 2026-10-07 msvcrt.dll's `_mkdir` and `_wmkdir` were hooked and sent
+/// to the daemon by a route of their own, which reported a missing parent as
+/// `errno` 65538 (the wire-only `PATH_NOT_FOUND_ERRNO`) and set neither
+/// `_doserrno` nor the last-error value
+/// (`issues/2026-10-07-a-workspace-directory-made-through-msvcrt-mkdir-reports-a-wire-only-errno.org`,
+/// closed by the commit that removed them; 6 cells per transport).
+///
 /// Until this test's commit msvcrt.dll's `_open` and `_wopen` reached the
 /// daemon through a route of their own, which reported the backstore copy's
 /// identity, created read-only files writable, kept `_O_TEMPORARY` files and
@@ -14125,6 +14361,7 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
     }
 
     let mut contexts: Vec<String> = Vec::new();
+    let mut known_gaps: Vec<String> = Vec::new();
     for (label, provider, safety_net) in [
         ("interpose/net-on", "agentharborfs-interpose", Some("1")),
         ("winfsp", "agentharborfs-winfsp", None),
@@ -14200,6 +14437,200 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
             }
         }
         for (host_key, want) in &compared {
+            let name = format!("WS{}", host_key.trim_start_matches("HOST"));
+            let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {name}: host={want} sandbox={got}"));
+            let known = crt_known_gap(host_key.trim_start_matches("HOST_"));
+            match (got == want.as_str(), known) {
+                (true, None) => {}
+                (false, None) => violations.push(format!(
+                    "({label}) {name}: the sandbox reports `{got}`, the host `{want}`"
+                )),
+                (false, Some(issue)) => known_gaps.push(format!(
+                    "({label}) {name}: the sandbox reports `{got}`, the host `{want}` ({issue})"
+                )),
+                (true, Some(issue)) => violations.push(format!(
+                    "({label}) {name} now matches the host (`{want}`): remove it from \
+                     `crt_known_gap` and close {issue}"
+                )),
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!(
+        "[{TEST}] {} known gap(s), each an open issue:\n{}",
+        known_gaps.len(),
+        known_gaps.join("\n")
+    ));
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// The issue (this repository's `issues/`, or agent-harbor-pm's) that
+/// records why the `drive_alias_probe crt` cell `rest`
+/// (`<CRT>_<ENTRY>_<CASE>`) differs from the host, for the cells a defect
+/// outside the C runtime path is known to change. Every such cell is
+/// measured and listed;
+/// [`e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host`]
+/// counts it as a violation once it matches the host again, so the fix that
+/// closes the issue removes its rule here.
+fn crt_known_gap(rest: &str) -> Option<&'static str> {
+    const RENAME_REPLACES: &str =
+        "issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org";
+    const LISTING_SIZE: &str = "agent-harbor-pm issues/2026-10-07-a-workspace-directory-listing-reports-a-file-the-session-wrote-as-empty.md";
+    const NO_MORE_FILES: &str = "agent-harbor-pm issues/2026-10-07-a-narrow-find-of-a-missing-workspace-name-reports-no-more-files.md";
+    const TRAILING_SEPARATOR: &str = "agent-harbor-pm issues/2026-10-07-findfirstfilew-of-a-workspace-directory-with-a-trailing-separator-lists-it.md";
+    let (runtime, rest) = rest.split_once('_')?;
+    let (entry, case) = rest.split_once('_')?;
+    // A rename onto `b.txt` replaces it; the next case's source is then gone.
+    if matches!(entry, "RENAME" | "WRENAME")
+        && matches!(case, "ONTO_EXISTING" | "FILE" | "FINAL_MOVED_TXT" | "LIST")
+    {
+        return Some(RENAME_REPLACES);
+    }
+    // msvcrt.dll's `stat` family answers from a find of the path.
+    if runtime == "MSVCRT"
+        && matches!(
+            entry,
+            "STAT32" | "WSTAT32" | "STAT64" | "WSTAT64" | "STATI64" | "WSTATI64"
+        )
+    {
+        return match case {
+            "FILE" | "RO" => Some(LISTING_SIZE),
+            "MISSING" => Some(NO_MORE_FILES),
+            "DIR_SLASH" if entry.starts_with('W') => Some(TRAILING_SEPARATOR),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// **A `CreateFile2` open of a workspace object does everything its extended
+/// parameters ask, as the same `CreateFileW` open does on the host**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "File attributes").
+///
+/// `CreateFile2` takes in `CREATEFILE2_EXTENDED_PARAMETERS` what
+/// `CreateFileW` takes as arguments: the attributes of a new file
+/// (`dwFileAttributes`), the `FILE_FLAG_*` bits (`dwFileFlags`), the
+/// quality-of-service bits, the security attributes (inheritance) and a
+/// template file. On the interpose transport (§ 5.8 map on) and the WinFsp
+/// transport, `drive_alias_probe create2` opens workspace objects through
+/// `CreateFileW` and through `CreateFile2` alike: new files created read-only,
+/// hidden and system, temporary and not content-indexed; a hidden file
+/// replaced without naming it hidden (refused) and naming it; an overwrite
+/// merging its attributes; delete-on-close; a directory without and with
+/// backup semantics; an inheritable handle; a new file from a hidden,
+/// read-only template; and `CreateFile2` with a `dwSize` too small. Required:
+/// every answer — whether the open succeeds, its last-error value or error
+/// code, the attributes the object is left with — is the host's from an
+/// identical directory, and nothing the session creates reaches the host
+/// workspace.
+///
+/// Until this test's commit the `CreateFile2` hook passed the daemon only
+/// `dwFileFlags`, so a `CreateFile2` named no attributes, and it accepted a
+/// `dwSize` smaller than the structure; and a new file created naming
+/// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` got it through either API, which
+/// NTFS does not give at creation — 12 cells per transport
+/// (`issues/2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes.org`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
+    const TEST: &str = "a_createfile2_open_does_what_its_parameters_ask";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    // The host's answers, from an identical (empty) directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("cf2");
+    std::fs::create_dir_all(&host_dir).expect("create2 fixture dir");
+    let host = host_probe_report(&["create2".as_ref(), "HOST".as_ref(), host_dir.as_os_str()]);
+    let mut violations: Vec<String> = Vec::new();
+    // The probe's own check: on the host, `CreateFile2` answers what
+    // `CreateFileW` answers for every case both make.
+    for (name, want) in host.iter().filter(|(k, _)| k.starts_with("HOST_W_")) {
+        let f2 = name.replacen("HOST_W_", "HOST_F2_", 1);
+        if host.get(&f2) != Some(want) {
+            violations.push(format!(
+                "(host) {f2}={:?}, where {name}={want}",
+                host.get(&f2)
+            ));
+        }
+    }
+    if host.len() < 50 {
+        violations.push(format!(
+            "(host) the probe reported only {} keys",
+            host.len()
+        ));
+    }
+
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("cf2");
+        std::fs::create_dir_all(&dir).expect("create2 fixture dir");
+        let script = format!(
+            "{} create2 WS {}; echo CREATE2_PROBE_DONE",
+            bash_single_quote(&path_for_bash(&probe)),
+            bash_single_quote(&dir.to_string_lossy()),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("CREATE2_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let on_host: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !on_host.is_empty() {
+            violations.push(format!(
+                "({label}) the host workspace's cf2 directory holds {on_host:?} after the session"
+            ));
+        }
+        let mut lines = Vec::new();
+        for (host_key, want) in &host {
             let name = format!("WS{}", host_key.trim_start_matches("HOST"));
             let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
             lines.push(format!("  {name}: host={want} sandbox={got}"));

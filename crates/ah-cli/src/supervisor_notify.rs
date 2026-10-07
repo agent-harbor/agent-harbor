@@ -42,7 +42,7 @@
 //!      bind-mounts its directory either — the Linux arm mounts the
 //!      task-manager socket's and the request-capture output directory, and
 //!      that is all. Recorded as
-//!      `issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.md`,
+//!      `issues/2026-10-04-the-recorders-notification-socket-does-not-survive-the-sandbox.org`,
 //!      because it is a defect in that socket rather than a fact about this
 //!      one. An endpoint that works has to be
 //!      allocated where the socket allocator puts control-plane endpoints
@@ -111,7 +111,7 @@
 //!     `agent::start::bind_supervisor_notify_endpoint` is
 //!     `#[cfg(target_os = "linux")]`, so there is no endpoint to hand over
 //!     instead. Recorded as
-//!     `issues/2026-10-04-a-sandboxed-agent-outside-linux-is-handed-the-supervisors-ledger.md`
+//!     `issues/2026-10-04-a-sandboxed-agent-outside-linux-is-handed-the-supervisors-ledger.org`
 //!     rather than described as intended.
 //!
 //! **The two routes are not both live for one producer**, which needed a fix

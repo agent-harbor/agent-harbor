@@ -151,6 +151,18 @@ fn query_information_attribute_offsets(class: u32) -> Option<(usize, Option<usiz
     }
 }
 
+/// Whether an `NtQueryInformationFile` reply of `class` carries the
+/// attributes (and maybe the reparse tag) a handle on a link itself reports
+/// as the link's ([`patch_query_information_reply`]).
+pub(crate) fn query_information_carries_attributes(class: u32) -> bool {
+    query_information_attribute_offsets(class).is_some()
+}
+
+/// [`query_information_carries_attributes`] for `GetFileInformationByHandleEx`.
+pub(crate) fn file_information_ex_carries_attributes(class: u32) -> bool {
+    file_information_ex_attribute_offsets(class).is_some()
+}
+
 /// `GetFileInformationByHandleEx` classes (`FILE_INFO_BY_HANDLE_CLASS`)
 /// with attributes in the reply: `FileBasicInfo` (0) and
 /// `FileAttributeTagInfo` (9).

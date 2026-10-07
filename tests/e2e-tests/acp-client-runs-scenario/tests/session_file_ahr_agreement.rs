@@ -91,7 +91,7 @@ const CAPTURE_RUN_ENV: &str = "AH_AGENT_ARCHIVE_CAPTURE";
 /// developer's home directory. A capture turns whatever the agent sent into a
 /// committed fixture, which is how 26 of them came to carry the capturing
 /// developer's `~/.claude/CLAUDE.md` — see
-/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md`.
+/// `issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org`.
 ///
 /// A capture run therefore roots its scratch tree outside `$HOME`, where no
 /// personal instruction file can be an ancestor. An ORDINARY run keeps the

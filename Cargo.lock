@@ -3026,6 +3026,7 @@ dependencies = [
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-protocol",
+ "ah-proc-contain",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",

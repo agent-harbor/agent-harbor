@@ -401,9 +401,8 @@ const AGENTHARBORFS_FORCE_INIT_OK: u32 = 0xA0_FE_15_17; // arbitrary marker
 #[unsafe(no_mangle)]
 unsafe extern "system" fn agentharborfs_force_init_in_remote(_param: *mut c_void) -> u32 {
     // Re-enter the shim's init path.  `init()` is idempotent —
-    // `PAYLOAD_DLLS` is an `OnceLock`, hook attach flags are atomics,
-    // and `attach_msvcrt_hooks` early-outs on a global atomic.  Safe to
-    // call a second (or millionth) time.
+    // `PAYLOAD_DLLS` is an `OnceLock` and hook attach flags are atomics.
+    // Safe to call a second (or millionth) time.
     super::init();
     AGENTHARBORFS_FORCE_INIT_OK
 }

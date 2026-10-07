@@ -735,7 +735,7 @@ pub struct ScriptedReviewOptions<'a> {
     ///
     /// The flag is what makes a run's **resource disposition** something other
     /// than `released`, which is the fact
-    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.md`
+    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`
     /// asked the report to state: "succeeded, and every resource released" and
     /// "succeeded, and three workspaces are still held" are different outcomes
     /// for the reader even when the review itself is identical.

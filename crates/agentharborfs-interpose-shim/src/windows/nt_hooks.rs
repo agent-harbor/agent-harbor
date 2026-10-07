@@ -2059,11 +2059,12 @@ stackable_hooks::hook! {
         // are answered by the real OS API on the backing-store file,
         // which carries the correct attributes — no daemon round-trip
         // needed.  A workspace HANDLE another process passed to this one
-        // is resolved first when the class carries a file identity, so it
-        // reports the object's as the owner's does (§ 5.8 "File identity";
+        // is resolved first when the reply carries something the handle
+        // reports of its object — a file identity, a link's attributes and
+        // tag — so it reports what the owner's does (§ 5.8 "File identity";
         // `super::passed_handles`).
         let was_daemon_handle = super::handle_map::get().lookup(FileHandle).is_some()
-            || (super::file_identity::query_information_carries_identity(FileInformationClass)
+            || (super::passed_handles::query_information_reports_object(FileInformationClass)
                 && super::hooks::resolve_unknown_handle_via_daemon(FileHandle));
         if was_daemon_handle {
             log_hook_str(
@@ -3871,6 +3872,14 @@ stackable_hooks::hook! {
         OutputBuffer: *mut core::ffi::c_void,
         OutputBufferLength: u32
     ) -> NTSTATUS => agentharborfs_NtFsControlFile {
+        // A HANDLE another process passed to this one names the link its
+        // owner's does once it is resolved (`super::passed_handles`).
+        if (FsControlCode == FSCTL_GET_REPARSE_POINT
+            || FsControlCode == FSCTL_DELETE_REPARSE_POINT)
+            && super::handle_map::get().lookup_fd_id(FileHandle).is_none()
+        {
+            super::hooks::resolve_unknown_handle_via_daemon(FileHandle);
+        }
         // Reading a link created in the workspace: answered from its node.
         if FsControlCode == FSCTL_GET_REPARSE_POINT {
             if let Some(status) = unsafe {
