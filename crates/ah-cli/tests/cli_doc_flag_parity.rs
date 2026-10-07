@@ -141,6 +141,16 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent issue show",
         argv: &["agent", "issue", "show"],
     },
+    // The READ side of the same channel. It had no reference block under
+    // `specs/CLI/` at all — the only CLI documentation of the one command an
+    // agent is supposed to attach to the notification queue was its clap help
+    // text — while the agent-facing guide told agents the session bootstrap
+    // started it, which nothing does. A command this guard cannot see is a
+    // command whose docs can rot silently, and this one's had.
+    DocumentedCommand {
+        heading: "ah agent monitor",
+        argv: &["agent", "monitor"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

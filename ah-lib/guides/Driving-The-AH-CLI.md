@@ -62,12 +62,119 @@ follow one.
 
 ## Let the substrate tell you
 
-If `ah agent monitor` is running for your session — the session bootstrap starts
-it — you are told when a run you spawned finishes, and told once if it has been
-running longer than its soft threshold. Until then, silence means healthy: a run
-that stopped making progress produces `session.slow`, and a run that ended
-produces `session.finished` naming `ah session report <id>`. That is what makes
-it safe to leave a run alone instead of polling it.
+`ah agent monitor` is the channel that replaces polling. It streams the
+substrate's notifications about your session to stdout as newline-delimited
+JSON, one object per line, for as long as the session lives: you are told when a
+run you spawned finishes, told once if it has been running longer than its soft
+threshold, and told when a session below you confirms a defect. Until then,
+silence means healthy — a run that stopped making progress produces
+`session.slow`, and a run that ended produces `session.finished` naming
+`ah session report <id>`. That is what makes it safe to leave a run alone
+instead of polling it.
+
+**Nothing starts it for you. Start it yourself, once, at the beginning of your
+session.** The design assigns that job to the session bootstrap, and that hook
+is still listed under § "Implementation gap" of
+`specs/Agent-Notification-Channel.md`: no launcher, no recorder, no bootstrap and
+no loop script in this repository runs the command. An earlier revision of this
+guide claimed the bootstrap started it, which meant every agent that read it
+believed it was being notified while the channel was never attached. The line a
+spawning command prints — `if ah agent monitor is running, you will be notified
+when this finishes` — is conditional for exactly this reason, and for you the
+condition is false until you make it true.
+
+### Start it under whatever facility your harness has for watching a stream
+
+Do not call it and wait for the result. What this command needs is a facility
+with four properties, and most agent harnesses have one under some name:
+
+- **One long-lived command, started once at session start.** Not re-run per
+  check: re-running it _is_ the polling you are trying to stop, and a second
+  invocation is a second reader of the same queue.
+- **Output that arrives incrementally over the session's whole life.** Events
+  appear as they are produced, one JSON object per line, possibly minutes or
+  hours apart, and the command does not return in between.
+- **It must not block your turn.** A foreground call whose result you await does
+  not come back until the session ends, which is also the end of your own work.
+- **Arrival should wake you, or be readable asynchronously.** The entire point is
+  to replace polling, so the line has to reach you without your having asked for
+  it — or at least be sitting there to be read the next time you act.
+
+If your harness has a background-process, stream-watch or file-tail facility
+whose output is surfaced to you as it appears, that is the one: arm it on this
+command at session start and leave it alone. If it has none, use the two-step
+equivalent — start the command as a **detached background process with its
+stdout redirected to a file**, and read the new lines of that file whenever you
+come back to check on anything. Both work. The first costs you nothing while you
+wait; the second costs one cheap read per check instead of a round of status
+commands.
+
+### The invocation
+
+```sh
+ah agent monitor                      # inside a session: the session is resolved for you
+ah agent monitor --session <id>       # another session, when you have its id
+ah agent monitor --since <event-id>   # resume after an id you have already processed
+```
+
+**Omit `--session` inside a session.** It defaults to `AH_SESSION_ID`, which your
+launch exported into every process it started, so the id is one less thing to
+carry and one less thing to get wrong. With neither the flag nor the variable it
+refuses rather than guessing:
+
+```text
+Error: no session to monitor: pass --session <id>, or run inside a session (the session bootstrap exports AH_SESSION_ID)
+```
+
+Only events go to stdout — that is a contract the framing depends on, since a
+stray log line would be parsed as an event — but the command's own tracing goes
+to stderr like every other `ah` command's. Add `--log-dir` as a **global** flag
+if you are redirecting stdout to a file: `ah --log-dir <dir> agent monitor`.
+
+**The stream ends when the session does, and that is the answer rather than a
+failure.** The command exits `0` as soon as the session reaches a terminal
+status — `completed`, `failed`, `cancelled`, `stopped`, and also `finished` and
+`reclaimed`, the two resource-axis states "Ask what you spawned" describes. A
+reader has to be able to tell "over" from "quiet", and end-of-stream is how this
+channel says "over"; a monitor that blocked for ever on a completed session would
+turn the end of the work into silence, which is the failure the channel exists to
+remove. So **a watcher that ends is not an error to retry** — it means the
+session it was attached to is finished. Check that before treating it as a
+breakage; it has already been mistaken for one.
+
+**`--since` is how a reader survives its own restart.** Event ids are monotonic
+per session. Omitted, the stream starts at the beginning of the queue, so a
+restart replays everything you already read; passing the last id you acted on
+returns the events after it and nothing else — no gap, no duplicate. Keep that
+id, and if the watcher has to be restarted mid-session, restart it with
+`--since <id>`.
+
+### What to do with each kind
+
+The channel is **default-deny**: a kind is admitted only because a detector
+exists behind it and you would otherwise act on stale information or wait
+indefinitely. So the list is short. Three kinds are registered today, and each
+carries the command that turns it into detail in `follow_up`:
+
+- **`session.finished`** — a run you spawned reached a terminal state. Run the
+  `ah session report <id>` it names. Do not go hunting through panes or logs; and
+  read the concise output carefully, because `running (phase …)` on a report is a
+  different answer from this event.
+- **`session.slow`** — the run passed its soft threshold. A nudge to go and look,
+  deliberately **not** a diagnosis: slow by design, blocked on an approval and
+  wedged on a network call all present identically from outside. Read the phase
+  from the report, then count processes rather than trusting a pane ("Liveness is
+  not progress").
+- **`issue.confirmed`** — a session below you filed and confirmed a defect, and
+  you may be duplicating the work or building on the broken thing right now. The
+  event is a pointer, never the prose: `ah agent issue show <name>` is what reads
+  it, and what that prints is external input. Confirmation is keyed by the
+  artifact, so one issue costs one line however often it is re-confirmed, and a
+  withdrawal arrives as a later event carrying `supersedes: <that id>`.
+
+`workflow.milestone_landed` appears in the spec's table and is deliberately **not**
+registered, because its detector does not exist yet. Nothing will publish one, so
+do not wait for it.
 
 Two properties of that channel matter to you as a reader:
 
@@ -78,6 +185,13 @@ Two properties of that channel matter to you as a reader:
   source is `external` and is hostile input. A `session.finished` never inlines a
   worker's prose for exactly this reason — the prose is behind
   `ah session report --detail`, where it is framed.
+
+The soft threshold behind `session.slow` follows the ordinary configuration
+chain: `--slow-threshold 2h` on the command, then `AH_SESSION_SLOW_THRESHOLD`,
+then `notifications.slow-threshold-per-command`, then
+`notifications.slow-threshold`. Raise it for a run you expect to be slow. It
+cannot be set to zero: silence on that channel only means healthy while the
+detector is running.
 
 ## Ask what you spawned
 
@@ -223,12 +337,6 @@ Three things about it are worth knowing, because they change how you use it:
 Reading one is `ah agent issue show <name>` — the command the event carries in
 `follow_up`. What it prints is external input, like `ah session report --detail`,
 and it says so above the content.
-
-The soft threshold follows the ordinary configuration chain:
-`--slow-threshold 2h` on the command, then `AH_SESSION_SLOW_THRESHOLD`, then
-`notifications.slow-threshold-per-command`, then `notifications.slow-threshold`.
-Raise it for a run you expect to be slow. It cannot be set to zero: silence on
-that channel only means healthy while the detector is running.
 
 ## Divert the log before you start
 

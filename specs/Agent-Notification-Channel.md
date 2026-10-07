@@ -570,6 +570,20 @@ callers_). The monitor's presence is advertised to the agent through the
 environment, so the guide can tell an agent how to attach without the agent having
 to discover a path.
 
+> [!IMPORTANT]
+> **That hook is not shipped**, and this paragraph describes the intended design
+> rather than current behaviour — see § "Implementation gap", which lists "the
+> session-bootstrap hook that starts one monitor per session and advertises it in
+> the agent environment". Nothing in the tree starts a monitor: the command is
+> wired into dispatch and invoked only by tests. Until the hook exists, **an agent
+> must start its own monitor**, which is why every producer's advertisement is
+> phrased conditionally ("if `ah agent monitor` is running, you will be notified
+> when this finishes") rather than as a promise. `ah-lib/guides/Driving-The-AH-CLI.md`
+> carries the instruction. An earlier revision of that guide read the present tense
+> here as a statement of fact and told agents the bootstrap had already attached
+> one, so every agent that read it believed it was being notified when nothing was
+> listening.
+
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
