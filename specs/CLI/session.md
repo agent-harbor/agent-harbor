@@ -401,6 +401,12 @@ is driven by exactly this command, with no special case for how it began: the
 first prompt to a session that has run no turn travels the same message, over
 the same channel, as the tenth prompt to a session that started with work.
 
+A prompt the server does not accept is a **failed** command: `prompt` exits
+non-zero and prints the `stopReason` and, when the server gave one, its
+`stopDetail` on stderr. Under `--json` the server's response document is printed
+to stdout as well, and the exit status is the same, so a caller may branch on
+either.
+
 `--operation-id <ID>` supplies the stable durable operation identifier returned
 by the prompt API. Reusing it with the exact same prompt and attribution safely
 reports the existing delivery state; reusing it with any changed payload is a
