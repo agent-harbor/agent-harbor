@@ -129,6 +129,139 @@ pub fn default_webui_pid_shim_path() -> PathBuf {
     base_dir.join("agent-harbor").join("webui.pid")
 }
 
+/// Path of the lock a daemon holds for its whole life, next to its PID file
+/// (`server.pid` → `server.pid.instance-lock`).
+///
+/// The PID file says *where* a daemon is; this lock says *whether* one is
+/// running, and it answers the same way from every process that can open the
+/// file. `kill(pid, 0)` does not: from a sandboxed process in its own PID
+/// namespace a live host daemon's pid does not exist, so a client there
+/// judged the daemon dead, deleted its PID file and control socket, and the
+/// next host command started a second daemon beside the first
+/// (issues/2026-10-07-a-second-per-user-daemon-starts-beside-a-live-one.org).
+pub fn instance_lock_path(pid_file: &Path) -> PathBuf {
+    pid_file.with_extension("pid.instance-lock")
+}
+
+/// The held daemon instance lock; released when dropped (or the process exits).
+#[derive(Debug)]
+pub struct DaemonInstanceLock {
+    _file: fs::File,
+}
+
+/// Take the daemon instance lock for `pid_file`, waiting until `deadline`.
+///
+/// Returns `Ok(None)` when another live process still holds it at the
+/// deadline: a daemon is already running for this PID file. Waiting (rather
+/// than failing on first contention) covers a client's momentary liveness
+/// probe and a hot-upgrade predecessor that is still draining.
+pub async fn acquire_instance_lock(
+    pid_file: &Path,
+    deadline: std::time::Instant,
+) -> Result<Option<DaemonInstanceLock>> {
+    use fs2::FileExt;
+
+    let path = instance_lock_path(pid_file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent of {}", path.display()))?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening daemon instance lock {}", path.display()))?;
+    loop {
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(Some(DaemonInstanceLock { _file: file })),
+            Err(err) if is_lock_contention(&err) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("locking daemon instance lock {}", path.display()));
+            }
+        }
+    }
+}
+
+/// Whether some process currently holds the daemon instance lock for
+/// `pid_file`, i.e. a daemon for it is running — from any PID namespace.
+/// A missing lock file means no daemon of this generation is running.
+pub fn daemon_instance_running(pid_file: &Path) -> bool {
+    use fs2::FileExt;
+
+    let Ok(file) = fs::OpenOptions::new().read(true).open(instance_lock_path(pid_file)) else {
+        return false;
+    };
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&file);
+            false
+        }
+        Err(err) => is_lock_contention(&err),
+    }
+}
+
+/// Whether the daemon recorded in `pid_file` as `pid` is running: it holds
+/// the instance lock, or (for a daemon predating the lock) its pid is alive.
+pub fn daemon_is_running(pid_file: &Path, pid: u32) -> bool {
+    daemon_instance_running(pid_file) || is_pid_alive(pid)
+}
+
+/// Does `error` mean "another process already holds this lock" (the daemon
+/// spawn lock or the daemon instance lock) rather than a hard failure?
+///
+/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
+/// own error code, and only the unix code has a matching [`ErrorKind`]:
+///
+/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
+///   decodes to [`ErrorKind::WouldBlock`].
+/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
+///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
+///   decoding and therefore arrives as the unstable `Uncategorized` kind.
+///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
+///   filesystems that report a conflicting open instead.
+///
+/// Matching only `WouldBlock` turns the *first* contended acquisition on
+/// Windows into a hard error, so concurrent clients stop serializing their
+/// spawn decisions and each races to fork its own daemon instead of waiting for
+/// the winner's PID file.
+///
+/// Deliberately narrow: a genuine failure (`ERROR_ACCESS_DENIED`,
+/// `ERROR_INVALID_HANDLE`, a full disk) must still abort immediately rather
+/// than be retried until `deadline` and then reported as a misleading timeout
+/// that discards the real cause.
+///
+/// The same predicate is duplicated in `ah-credentials/src/storage.rs`,
+/// `ah-cli/src/vm/recipe.rs`, `ah-agents/src/session_watchers/recorder_ingest.rs`
+/// and `cargo-test-catalog/src/execution/concurrency.rs`. No crate in the
+/// workspace is shared by all of those (`cargo-test-catalog` has no internal
+/// dependencies at all), so consolidating them needs its own change rather than
+/// a new dependency edge here.
+pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == ErrorKind::WouldBlock {
+        return true;
+    }
+    let contended = fs2::lock_contended_error();
+    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Liveness check for daemon PID files.
 ///
 /// Unix uses `kill(pid, 0)` and treats `EPERM` as alive (the process

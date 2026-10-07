@@ -36,7 +36,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -168,6 +168,34 @@ pub(crate) const SANDBOX_VM_ORCHESTRATOR_ENV: &str = "AH_SANDBOX_VM_ORCHESTRATOR
 pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
     nonempty_env(SANDBOX_VM_ORCHESTRATOR_ENV)
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("gosti"))
+}
+
+/// How long a starting daemon waits for the instance lock: long enough to ride
+/// out a client's momentary liveness probe, short enough to fail promptly when
+/// a daemon really is running.
+const DAEMON_INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Take the per-PID-file daemon instance lock or explain who holds it.
+async fn acquire_daemon_instance_lock(
+    pid_file_path: &Path,
+    wait: Duration,
+) -> Result<ah_server::pidfile::DaemonInstanceLock> {
+    let deadline = std::time::Instant::now() + wait;
+    match ah_server::pidfile::acquire_instance_lock(pid_file_path, deadline).await? {
+        Some(lock) => Ok(lock),
+        None => {
+            let holder = read_pid_file_opt(pid_file_path)
+                .ok()
+                .flatten()
+                .map(|pf| format!(" (pid {})", pf.pid))
+                .unwrap_or_default();
+            bail!(
+                "another daemon is already running for {}{holder}: it holds {}",
+                pid_file_path.display(),
+                ah_server::pidfile::instance_lock_path(pid_file_path).display()
+            )
+        }
+    }
 }
 
 /// Best-effort removal of a stale on-disk socket file before rebinding it.
@@ -510,6 +538,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
 
+    // One daemon per PID file, enforced by the instance lock it holds for its
+    // whole life (Auto-Daemonization.md, "PID file"). Take it BEFORE touching
+    // the PID file or sockets: a second daemon must never delete or rebind a
+    // running daemon's coordinates, which is what happened when a client that
+    // could not see the first daemon's pid removed its PID file. A hot-upgrade
+    // successor takes the lock after its predecessor drains (below).
+    let is_upgrade_successor = upgrade_from.as_deref() == Some(pid_file_path.as_path());
+    let mut instance_lock = if is_upgrade_successor {
+        None
+    } else {
+        Some(acquire_daemon_instance_lock(&pid_file_path, DAEMON_INSTANCE_LOCK_WAIT).await?)
+    };
+
     // Reject startup if a live daemon already owns the PID file unless this
     // process is explicitly a hot-upgrade successor for that PID file.
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
@@ -618,6 +659,18 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
         let _ = fs::remove_file(&pid_file_path);
     }
+
+    if instance_lock.is_none() {
+        // The drained predecessor releases the lock as it exits.
+        instance_lock = Some(
+            acquire_daemon_instance_lock(
+                &pid_file_path,
+                ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+            )
+            .await?,
+        );
+    }
+    let _instance_lock = instance_lock;
 
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but

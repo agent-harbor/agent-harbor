@@ -223,6 +223,21 @@ JSON contents extend the structure already used for `webui.pid`
 Atomic write, stale-detection, and cleanup-on-shutdown follow
 `webui.rs:211–238` and `acp.rs:1190–1197` (`SocketCleanup` Drop impl).
 
+#### The instance lock: one daemon per PID file
+
+The PID file says _where_ the daemon is; it cannot by itself say _whether_ one is
+running. `kill(pid, 0)` answers that only within one PID namespace: from an agent
+sandbox the host daemon's pid does not exist. A daemon therefore holds an exclusive
+advisory lock on `<pid file>.instance-lock` (`server.pid.instance-lock`) for its whole
+life, taking it before it touches the PID file or any socket, and refuses to start
+("another daemon is already running") while another process holds it. A hot-upgrade
+successor takes it after its predecessor drains.
+
+Clients treat a held instance lock as a running daemon whatever the pid probe says:
+they never delete the PID file or sockets of a daemon holding it, never spawn a second
+one beside it, and after asking an unreachable daemon to stop they confirm it is gone
+(lock released, pid exited) before replacing it — or fail, naming the PID file.
+
 ### Sockets and ports
 
 - **Control socket** (`control_sock`): a per-user UDS dedicated to

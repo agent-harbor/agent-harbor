@@ -605,7 +605,7 @@ async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> 
         .with_context(|| format!("reading daemon PID file {}", pid_file_path.display()))?;
 
     if let Some(pid_file) = pid_file {
-        if crate::daemon::is_pid_alive(pid_file.pid) {
+        if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid) {
             if pid_file.pid == std::process::id() {
                 bail!(
                     "refusing to restart local daemon recorded in {} because it points at the current process",
@@ -615,6 +615,14 @@ async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> 
             terminate_local_daemon_process(pid_file.pid)
                 .with_context(|| format!("sending SIGTERM to local daemon pid {}", pid_file.pid))?;
             wait_for_local_daemon_to_exit(pid_file.pid).await;
+            // Deleting a still-running daemon's coordinates leaves it running,
+            // unreachable, beside its replacement.
+            if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid) {
+                bail!(
+                    "local daemon pid {} did not exit after SIGTERM; not starting a second daemon beside it",
+                    pid_file.pid
+                );
+            }
         }
         let _ = tokio::fs::remove_file(&pid_file.control_sock).await;
     }

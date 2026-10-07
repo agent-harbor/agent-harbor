@@ -30,7 +30,9 @@ use fs2::FileExt;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::pidfile::{is_pid_alive, read_pid_file_opt};
+use crate::pidfile::{
+    daemon_instance_running, is_lock_contention, is_pid_alive, read_pid_file_opt,
+};
 
 /// Environment variable that, when set to a truthy value, forces tests to
 /// use an in-process daemon entry instead of fork+exec. Generalized from
@@ -326,8 +328,31 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
     no_autospawn: bool,
 ) -> Result<BoxedIpcStream> {
     let mut live_pid_without_socket = None;
+    // A daemon holding the instance lock is running, whatever `kill(pid, 0)`
+    // says from this process's PID namespace (a sandboxed client cannot see
+    // the host daemon's pid at all).
+    let instance_running = daemon_instance_running(&opts.pid_file_path);
     let needs_spawn = match read_pid_file_opt(&opts.pid_file_path) {
+        Ok(None) | Err(_) if instance_running => {
+            // A daemon is starting and has not published its PID file yet, or
+            // its file was lost. Either way a second daemon must not start:
+            // wait for this one to (re)publish and talk to it.
+            debug!(
+                pid_file = %opts.pid_file_path.display(),
+                "daemon instance lock is held but no readable PID file; waiting for the running daemon"
+            );
+            wait_for_pid_file(&opts.pid_file_path, deadline)
+                .await
+                .with_context(|| {
+                    format!(
+                        "a daemon holds {} but publishes no PID file; refusing to start a second daemon beside it",
+                        crate::pidfile::instance_lock_path(&opts.pid_file_path).display()
+                    )
+                })?;
+            return connect_with_retry(&opts.control_sock_path, deadline).await;
+        }
         Ok(Some(pf)) => {
+            let running = instance_running || is_pid_alive(pf.pid);
             if opts.expected_version.as_deref().is_some_and(|expected_version| {
                 !payload_version_matches(&pf.version, expected_version, opts.version_match)
             }) {
@@ -340,12 +365,13 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                     path = %opts.pid_file_path.display(),
                     "live daemon PID file belongs to a different payload version; terminating and respawning daemon"
                 );
-                if is_pid_alive(pf.pid) {
+                if running {
                     terminate_unreachable_daemon(pf.pid).await;
+                    ensure_daemon_stopped(&opts.pid_file_path, pf.pid, deadline).await?;
                 }
                 cleanup_stale(&opts.pid_file_path, &opts.control_sock_path).await;
                 true
-            } else if is_pid_alive(pf.pid) {
+            } else if running {
                 live_pid_without_socket = Some(pf.pid);
                 false
             } else {
@@ -387,6 +413,7 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                 );
                 if let Some(pid) = live_pid_without_socket {
                     terminate_unreachable_daemon(pid).await;
+                    ensure_daemon_stopped(&opts.pid_file_path, pid, deadline).await?;
                 }
                 cleanup_stale(&opts.pid_file_path, &opts.control_sock_path).await;
             }
@@ -436,6 +463,13 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
             Some(w) => match wait_for_readiness(w, &opts.pid_file_path, deadline).await? {
                 ReadinessOutcome::Ready => {}
                 ReadinessOutcome::Died => {
+                    if daemon_instance_running(&opts.pid_file_path) {
+                        // Our spawn lost to a daemon that holds the instance
+                        // lock (a daemon refuses to start beside a running
+                        // one). Talk to the winner instead of respawning.
+                        wait_for_pid_file(&opts.pid_file_path, deadline).await?;
+                        return connect_with_retry(&opts.control_sock_path, deadline).await;
+                    }
                     if attempt < MAX_SPAWN_ATTEMPTS && Instant::now() < deadline {
                         warn!(
                             attempt,
@@ -654,54 +688,6 @@ struct DaemonSpawnLock {
     _file: File,
 }
 
-/// Does `error` mean "another client already holds the daemon spawn lock"
-/// rather than a hard failure that must abort discovery?
-///
-/// [`fs2::FileExt::try_lock_exclusive`] reports contention with the platform's
-/// own error code, and only the unix code has a matching [`ErrorKind`]:
-///
-/// * unix — `flock(LOCK_EX | LOCK_NB)` fails with `EWOULDBLOCK`, which `std`
-///   decodes to [`ErrorKind::WouldBlock`].
-/// * Windows — `LockFileEx` with `LOCKFILE_FAIL_IMMEDIATELY` fails with
-///   `ERROR_LOCK_VIOLATION` (33), which is absent from `std`'s Windows error
-///   decoding and therefore arrives as the unstable `Uncategorized` kind.
-///   `ERROR_SHARING_VIOLATION` (32) can surface for the same reason on
-///   filesystems that report a conflicting open instead.
-///
-/// Matching only `WouldBlock` turns the *first* contended acquisition on
-/// Windows into a hard error, so concurrent clients stop serializing their
-/// spawn decisions and each races to fork its own daemon instead of waiting for
-/// the winner's PID file.
-///
-/// Deliberately narrow: a genuine failure (`ERROR_ACCESS_DENIED`,
-/// `ERROR_INVALID_HANDLE`, a full disk) must still abort immediately rather
-/// than be retried until `deadline` and then reported as a misleading timeout
-/// that discards the real cause.
-///
-/// The same predicate is duplicated in `ah-credentials/src/storage.rs`,
-/// `ah-cli/src/vm/recipe.rs`, `ah-agents/src/session_watchers/recorder_ingest.rs`
-/// and `cargo-test-catalog/src/execution/concurrency.rs`. No crate in the
-/// workspace is shared by all of those (`cargo-test-catalog` has no internal
-/// dependencies at all), so consolidating them needs its own change rather than
-/// a new dependency edge here.
-fn is_lock_contention(error: &std::io::Error) -> bool {
-    if error.kind() == ErrorKind::WouldBlock {
-        return true;
-    }
-    let contended = fs2::lock_contended_error();
-    if error.raw_os_error().is_some() && error.raw_os_error() == contended.raw_os_error() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        const ERROR_SHARING_VIOLATION: i32 = 32;
-        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-            return true;
-        }
-    }
-    false
-}
-
 async fn acquire_daemon_spawn_lock(pid_file: &Path, deadline: Instant) -> Result<DaemonSpawnLock> {
     let lock_path = pid_file.with_extension("pid.lock");
     if let Some(parent) = lock_path.parent() {
@@ -741,7 +727,67 @@ async fn acquire_daemon_spawn_lock(pid_file: &Path, deadline: Instant) -> Result
     }
 }
 
+/// After asking `pid` to stop, make sure the daemon is really gone before the
+/// caller deletes its PID file and socket and starts a replacement. A daemon
+/// that is still running (it still holds the instance lock, or its pid is
+/// alive) is an error: starting a second daemon beside it is what left two
+/// daemons sharing one PID file and socket paths.
+async fn ensure_daemon_stopped(pid_file: &Path, pid: u32, deadline: Instant) -> Result<()> {
+    let stop_deadline = deadline.min(Instant::now() + DAEMON_STOP_GRACE);
+    loop {
+        // The current process is never the daemon being replaced (that PID
+        // file is stale by construction), and a zombie has exited: neither is
+        // a daemon still running. The instance lock is checked regardless.
+        let pid_running = pid != std::process::id() && is_pid_alive(pid) && !is_zombie(pid);
+        if !daemon_instance_running(pid_file) && !pid_running {
+            return Ok(());
+        }
+        if Instant::now() >= stop_deadline {
+            bail!(
+                "the daemon recorded in {} (pid {pid}) is still running and cannot be reached \
+                 or replaced from here; refusing to start a second daemon beside it",
+                pid_file.display()
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Whether `pid` has exited and only awaits reaping by its parent
+/// (`/proc/<pid>/stat` state `Z`). Linux-only; elsewhere `false`.
+fn is_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                // `pid (comm) S ...`: comm may contain spaces, so split after
+                // the last ')'.
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s == "Z"))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// How long [`ensure_daemon_stopped`] waits for a daemon asked to stop.
+const DAEMON_STOP_GRACE: Duration = Duration::from_secs(10);
+
 async fn cleanup_stale(pid_file: &Path, control_sock: &Path) {
+    // Never delete the coordinates of a running daemon: it would keep running,
+    // unreachable, beside whatever replaces it.
+    if daemon_instance_running(pid_file) {
+        warn!(
+            pid_file = %pid_file.display(),
+            "not removing the PID file and control socket of a daemon that holds its instance lock"
+        );
+        return;
+    }
     let _ = tokio::fs::remove_file(control_sock).await;
     let _ = tokio::fs::remove_file(pid_file).await;
 }
@@ -1167,6 +1213,121 @@ mod tests {
             spawn_count.load(Ordering::SeqCst),
             1,
             "concurrent foreground launchers must converge on one daemon spawn"
+        );
+    }
+
+    /// A client in another PID namespace (an agent sandbox) cannot see the
+    /// host daemon's pid, so `kill(pid, 0)` says "dead". Observed 2026-10-07:
+    /// discovery then deleted the running daemon's PID file and socket and a
+    /// second daemon started beside it. The instance lock, which the daemon
+    /// holds and every process can test, must win over the pid probe.
+    /// The "daemon" here is a real listener plus the real instance lock; only
+    /// its pid is replaced by one that is gone, exactly what the sandbox sees.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_daemon_holding_its_instance_lock_is_not_replaced_when_its_pid_looks_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let control_sock = dir.path().join("daemon.sock");
+
+        let mut listener = ah_ipc::IpcListener::bind(&control_sock).expect("bind control socket");
+        let accept_task = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let _instance_lock = crate::pidfile::acquire_instance_lock(
+            &pid_file,
+            std::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .expect("lock")
+        .expect("instance lock is free");
+
+        let mut gone = Command::new("true").spawn().expect("spawn short-lived process");
+        let invisible_pid = gone.id();
+        gone.wait().expect("reap");
+        assert!(
+            !is_pid_alive(invisible_pid),
+            "the premise: the recorded pid looks dead"
+        );
+        crate::pidfile::write_pid_file_atomic(
+            &pid_file,
+            &crate::pidfile::DaemonPidFile {
+                pid: invisible_pid,
+                version: "test".to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                control_sock: control_sock.clone(),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+            },
+        )
+        .expect("write pid file");
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let counter = spawned.clone();
+        let opts = EnsureDaemonOptions {
+            pid_file_path: pid_file.clone(),
+            control_sock_path: control_sock.clone(),
+            spawn_args: vec!["unused-by-inproc-test".into()],
+            spawn_env: Vec::new(),
+            expected_version: None,
+            version_match: PayloadVersionMatch::Exact,
+            overall_timeout: Duration::from_secs(5),
+        };
+        let res = ensure_daemon_running_for_tests(opts, move |_opts| async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+
+        drop(res.expect("discovery connects to the running daemon"));
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            0,
+            "no second daemon may be spawned"
+        );
+        assert!(
+            pid_file.exists(),
+            "the running daemon's PID file must survive discovery"
+        );
+        assert!(
+            control_sock.exists(),
+            "the running daemon's socket must survive discovery"
+        );
+        accept_task.abort();
+    }
+
+    /// The daemon's startup gate: while one process holds the instance lock,
+    /// a second acquisition reports the daemon as running instead of taking it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_daemon_instance_lock_is_refused_while_the_first_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let deadline = || std::time::Instant::now() + Duration::from_millis(200);
+        let first = crate::pidfile::acquire_instance_lock(&pid_file, deadline())
+            .await
+            .unwrap()
+            .expect("first instance takes the lock");
+        assert!(crate::pidfile::daemon_instance_running(&pid_file));
+        assert!(
+            crate::pidfile::acquire_instance_lock(&pid_file, deadline())
+                .await
+                .unwrap()
+                .is_none(),
+            "a second instance must not start while the first holds the lock"
+        );
+        drop(first);
+        assert!(!crate::pidfile::daemon_instance_running(&pid_file));
+        assert!(
+            crate::pidfile::acquire_instance_lock(&pid_file, deadline())
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 
