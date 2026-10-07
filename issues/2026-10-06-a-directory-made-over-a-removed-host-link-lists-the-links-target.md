@@ -1,11 +1,11 @@
 # A directory made where the session removed a host link lists the link target's entries
 
-|             |                                                                                                                           |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                                      |
-| Recorded    | 2026-10-06                                                                                                                |
-| Observed in | agent-harbor @ ec3e088bb (`agents`)                                                                                       |
-| Area        | `agentharborfs-core` (overlay listings: `readdir_plus_overlay*`, `branch_directory_has_entries`; `mkdir` over a whiteout) |
+|             |                                                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Status      | in-progress (fix on `agents`, with `issues/2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name.md`) |
+| Recorded    | 2026-10-06                                                                                                                  |
+| Observed in | agent-harbor @ ec3e088bb (`agents`)                                                                                         |
+| Area        | `agentharborfs-core` (overlay listings: `readdir_plus_overlay*`, `branch_directory_has_entries`; `mkdir` over a whiteout)   |
 
 ## Observed
 
@@ -37,6 +37,50 @@ junction to `tdir`: `RemoveDirectoryW(lnk2)` = `OK`,
 (`agentharborfs-interpose` with the § 5.8 map on, and `agentharborfs-winfsp`);
 the same sequence on the host lists `[]`. The host workspace is unchanged
 afterwards (`lnk2` is still its junction).
+
+### Re-measured on `origin/agents` @ edbb6283a (2026-10-07)
+
+Unchanged by edbb6283a, which routed the interposed open through
+`FsCore::lower_stat_in_branch` but kept its whiteout check to the exact
+name. Core level (a temporary `agentharborfs-core` probe, run with
+`just test-rust-package-focused agentharborfs-core probe_ --no-capture`):
+
+| Step after removing the junction `lnk` and making a directory there | Interpose session (`rmdir`/`mkdir`/`readdir_plus`/`stat`/`fd_open_windows_resolve_target`) | Plain overlay (`rmdir`/`mkdir`/`readdir_plus`/`getattr`) | Branch-explicit (`mkdir_in_branch`/`opendir_in_branch`/`getattr_in_branch`/`rmdir_in_branch`) |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| list `lnk`                                                          | `["inner.txt"]`                                                                            | `["inner.txt"]`                                          | `["inner.txt"]`                                                                               |
+| `stat` / open `lnk\inner.txt`                                       | `Ok` / `Ok(created=Some(false))` — served                                                  | `getattr` `Ok`                                           | `getattr_in_branch` `Ok`                                                                      |
+| remove `lnk` again                                                  | `Err(DirectoryNotEmpty)`                                                                   | `Err(DirectoryNotEmpty)`                                 | `Err(DirectoryNotEmpty)`                                                                      |
+
+(The branch-explicit column made `lnk` with `mkdir_in_branch` after
+`rmdir_in_branch` of the lower-only junction answered `NotFound` —
+`issues/2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory.md`
+— so there the lower junction was never removed; the plain-overlay column
+removed it with `rmdir`.)
+
+End to end, `e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object`
+(`crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`, added with
+the fix; binaries built from edbb6283a plus the test) runs the same
+`drive_alias_probe` calls on a host copy and in `ah sandbox` on both
+transports. The link cells, identical on `agentharborfs-interpose` (§ 5.8 map
+on) and `agentharborfs-winfsp`:
+
+| Key          | Call after `RemoveDirectoryW(lnk)`, `CreateDirectoryW(lnk)` | Host         | Sandbox (both)         |
+| ------------ | ----------------------------------------------------------- | ------------ | ---------------------- |
+| `L_LS`       | `FindFirstFileW(lnk\*)`                                     | `OK` (none)  | `OK:inner.txt`         |
+| `L_RD`       | read `lnk\inner.txt`                                        | `ERR:2`      | `OK:INNER`             |
+| `L_LS_W`     | list after writing `lnk\new.txt`                            | `OK:new.txt` | `OK:inner.txt,new.txt` |
+| `L_RM_AGAIN` | `RemoveDirectoryW(lnk)` after deleting `new.txt`            | `OK`         | `ERR:145`              |
+| `L_LS_GONE`  | `FindFirstFileW(lnk\*)` after that                          | `ERR:3`      | `OK:inner.txt`         |
+
+The same test measures the second gap edbb6283a noted — a whiteout hides
+only its exact name, so a directory made where a workspace directory was
+_renamed_ away merges with what the host still has there — and finds it
+behind a larger defect of its own: a rename of a workspace directory or file
+records no whiteout at all and leaves the directory's lower entries behind.
+That has its own root cause and record,
+`issues/2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name.md`;
+the opacity this issue asks for is what makes a directory made at the old
+name new and empty once the rename is fixed.
 
 ## Expected
 
