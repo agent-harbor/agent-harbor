@@ -362,8 +362,8 @@ pub async fn start_platform_bound(
     };
     if api_key.is_some() {
         log.record(
-            "rest auth: AH_API_KEY + AH_JWT_SECRET minted for a non-loopback bind              (the guard takes either; self-enroll needs the JWT)"
-                .to_string(),
+            "rest auth: AH_API_KEY + AH_JWT_SECRET minted for a non-loopback bind \
+             (the guard takes either; self-enroll needs the JWT)",
         );
     }
 
