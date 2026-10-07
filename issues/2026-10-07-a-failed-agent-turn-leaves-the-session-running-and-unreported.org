@@ -1,0 +1,41 @@
+#+TITLE: A failed agent turn leaves the session running, and nothing the caller reads reports it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-07
+  :observed_in: agent-harbor @ 9a0d857f0
+  :area: `crates/ah-server/src/recorder.rs` (`RecordingAggregator::record_session_status`), session status projection for CLI-launched sessions
+  :END:
+
+* Observed
+
+  An empty-start session (`ah session new --branch … --agent claude --non-interactive
+  --detach`) whose first prompted turn failed (Claude could not reach its API; the ACP
+  adapter answered the prompt with JSON-RPC error -32603) emitted
+  `{"type":"status","status":"failed"}` on the recorder stream, but `ah session show`
+  kept reporting `running`, `ah session prompt` had printed `accepted`, and
+  `ah agent monitor --session` reported nothing for minutes (sessions e9cb128d-…,
+  4b6844e7-… on gpu-server-001). The reason was only in
+  `detached-runs/<id>/detached-run.log`.
+
+* Expected
+
+  `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` § "Do not poll": the
+  monitor "delivers … a session finished, a session stopped progressing", and the
+  caller should "learn when something happens, without polling". A turn that failed is
+  such an event.
+
+* Evidence
+
+  The recording aggregator stores a recorder's status events in the session's
+  `events.ahr` and in its in-memory `last_status`, but never projects them onto the
+  session row that `session show` and the monitor read; the REST store only learns of
+  CLI-launched sessions' lifecycle from the launcher. Whether one failed turn of a
+  conversation-style session should fail the session, or surface as a turn-level event
+  that leaves it `running`, is a design decision this issue leaves open.
+
+* Related
+
+  - The common cause of the failed turn (the egress allowlist naming OpenRouter for
+    ACP launches) is fixed separately.

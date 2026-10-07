@@ -1221,6 +1221,36 @@ fn llm_endpoint_egress_hosts(
     hosts
 }
 
+/// The agent whose provider endpoint a launch's egress allowlist must admit.
+///
+/// For `--agent acp` (and every native agent driven through its ACP adapter,
+/// such as an empty-start `--agent claude`, which runs `claude-code-acp`), the
+/// concrete agent is named by the adapter command; mapping it back keeps the
+/// default endpoint correct. An unrecognised adapter keeps `agent_software`.
+#[cfg(target_os = "linux")]
+fn egress_agent_software(
+    agent_software: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
+) -> AgentSoftware {
+    if agent_software != AgentSoftware::Acp {
+        return agent_software;
+    }
+    let Some(program) = acp_agent_cmd.and_then(|cmd| cmd.split_whitespace().next()) else {
+        return agent_software;
+    };
+    let binary = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or(program);
+    match binary {
+        b if b.starts_with("claude") => AgentSoftware::Claude,
+        b if b.starts_with("codex") => AgentSoftware::Codex,
+        b if b.starts_with("gemini") => AgentSoftware::Gemini,
+        b if b.starts_with("opencode") => AgentSoftware::Opencode,
+        b if b.starts_with("goose") => AgentSoftware::Goose,
+        b if b.starts_with("grok") => AgentSoftware::Grok,
+        b if b.starts_with("qwen") => AgentSoftware::Qwen,
+        _ => agent_software,
+    }
+}
+
 /// EG3: assemble the sandbox's deny-by-default base egress allowlist.
 ///
 /// The list is the third-party-Extra-declared MCP hosts (`extras_hosts`) plus —
@@ -5940,10 +5970,16 @@ impl AgentStartArgs {
                 // other agent/tool traffic stays blocked. A third-party Extra or
                 // runtime domain broker activates the same firewall for an
                 // otherwise open-network launch.
+                // An ACP launch runs a concrete agent behind its adapter; its
+                // default endpoint is that agent's, not the generic `Acp`
+                // fallback (which would allowlist OpenRouter and leave e.g.
+                // `claude-code-acp` unable to resolve api.anthropic.com).
+                let egress_agent =
+                    egress_agent_software(agent_software, self.acp_agent_cmd.as_deref());
                 let llm_egress_hosts = llm_endpoint_egress_hosts(
                     config.api_server.as_deref(),
                     &env_vars,
-                    agent_software,
+                    egress_agent,
                 );
                 let egress_firewall_requested = !allow_network
                     || resolver_control_fd.is_some()
@@ -13714,6 +13750,41 @@ mod tests {
     // `assemble_base_egress_allowlist` are Linux-only: they only exist to
     // seed the in-netns filtering resolver's allowlist.)
     // ==================================================================
+
+    /// Observed 2026-10-07: an empty-start `--agent claude` runs through
+    /// `claude-code-acp` as `AgentSoftware::Acp`, whose generic default endpoint
+    /// is OpenRouter, so the restricted sandbox allowlisted `openrouter.ai` and
+    /// Claude could not resolve `api.anthropic.com` (ENOTFOUND). The egress
+    /// planner must use the agent behind the adapter.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eg3_acp_launch_allowlists_the_adapters_own_provider() {
+        let claude = egress_agent_software(AgentSoftware::Acp, Some("claude-code-acp"));
+        assert_eq!(
+            llm_endpoint_egress_hosts(None, &[], claude),
+            vec!["api.anthropic.com".to_string()]
+        );
+        assert_eq!(
+            egress_agent_software(
+                AgentSoftware::Acp,
+                Some("/nix/store/x/bin/claude-agent-acp")
+            ),
+            AgentSoftware::Claude
+        );
+        assert_eq!(
+            egress_agent_software(AgentSoftware::Acp, Some("codex-acp --flag")),
+            AgentSoftware::Codex
+        );
+        // A native launch and an unknown adapter are unchanged.
+        assert_eq!(
+            egress_agent_software(AgentSoftware::Claude, Some("codex-acp")),
+            AgentSoftware::Claude
+        );
+        assert_eq!(
+            egress_agent_software(AgentSoftware::Acp, Some("my-custom-acp")),
+            AgentSoftware::Acp
+        );
+    }
 
     /// An explicit `--llm-api` / proxy URL is authoritative: its host (and only
     /// its host, no scheme/port/path) is the LLM egress host.
