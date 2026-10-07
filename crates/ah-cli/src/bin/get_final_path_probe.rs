@@ -11,7 +11,7 @@
 #![allow(clippy::disallowed_methods)]
 
 //! `get_final_path_probe` — a tiny Win32 helper that exists ONLY to be
-//! launched from inside an `ah agent sandbox --fs-snapshots
+//! launched from inside an `ah sandbox --fs-snapshots
 //! agentharborfs-interpose` test process so the integration tests in
 //! `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` can pin
 //! the `GetFinalPathNameByHandleW` rewrite end-to-end.

@@ -898,12 +898,33 @@ pub enum ArtifactNameError {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ArtifactName(String);
 
+/// What a refusal names when an issue file's extension is neither.
+pub const ISSUE_EXTENSIONS_LABEL: &str = ".org (or .md, during the migration)";
+
 impl ArtifactName {
     /// Validate `raw` as the name of a file ending in `expected_extension`.
     pub fn new(
         raw: impl Into<String>,
         expected_extension: &'static str,
     ) -> Result<Self, ArtifactNameError> {
+        Self::new_in(raw, &[expected_extension], expected_extension)
+    }
+
+    /// Validate `raw` as the name of a file ending in one of
+    /// `expected_extensions`.
+    ///
+    /// More than one is admitted for exactly one artifact — an issue — and only
+    /// for the duration of the Markdown-to-org migration
+    /// (`ah-lib/specs/Issue-Files.md` § "Planned changes"): rejecting `.md`
+    /// outright "would make every unconverted file unconfirmable the moment the
+    /// structural bar lands". `label` is what a refusal names, because a reader
+    /// of the error needs the set and not the first element of it.
+    fn new_in(
+        raw: impl Into<String>,
+        expected_extensions: &[&'static str],
+        label: &'static str,
+    ) -> Result<Self, ArtifactNameError> {
+        let expected_extension = label;
         let raw = raw.into();
         let name = raw.trim().to_string();
         if name.is_empty() {
@@ -921,7 +942,7 @@ impl ArtifactName {
         {
             return Err(ArtifactNameError::IllegalCharacter { name, character });
         }
-        if !name.ends_with(expected_extension) {
+        if !expected_extensions.iter().any(|extension| name.ends_with(extension)) {
             return Err(ArtifactNameError::WrongExtension {
                 name,
                 expected: expected_extension,
@@ -930,9 +951,14 @@ impl ArtifactName {
         Ok(Self(name))
     }
 
-    /// An issue file name: `<something>.md`, resolved under [`ISSUES_DIR`].
+    /// An issue file name, resolved under [`ISSUES_DIR`].
+    ///
+    /// `.org` is the format (`ah-lib/specs/Issue-Files.md` § "The extension is
+    /// `.org`"); `.md` is accepted because a corpus mid-migration holds both,
+    /// and a name that stops resolving is a standing `issue.confirmed` whose
+    /// `follow_up` points at nothing.
     pub fn issue(raw: impl Into<String>) -> Result<Self, ArtifactNameError> {
-        Self::new(raw, ".md")
+        Self::new_in(raw, &[".org", ".md"], ISSUE_EXTENSIONS_LABEL)
     }
 
     /// A milestones file name: `<something>.org`, resolved under
@@ -1417,13 +1443,21 @@ pub fn issue_confirmed_event(source: &str, confirmation: &VerifiedConfirmation) 
 /// go and read it.
 #[must_use]
 pub fn confirmation_follow_up(artifact: &ConfirmedArtifact) -> String {
+    // The selector is part of the advertised command, not decoration. `show`
+    // used to infer the directory from the extension, and with issues as `.org`
+    // (`ah-lib/specs/Issue-Files.md`) `.org` names both an issue and a
+    // milestones file — so a milestone's `follow_up` without `--milestone`
+    // would resolve under `issues/` and print nothing, or print the wrong
+    // artifact. `--issue` is the default and therefore stays unspelled, which
+    // keeps the issue arm's string — the one a reader actually runs — as short
+    // as it was.
     match artifact {
         ConfirmedArtifact::IssueFile { file } => format!("ah agent issue show {file}"),
         ConfirmedArtifact::BlockingIssue { report, entry } => {
-            format!("ah agent issue show {report} --entry {entry}")
+            format!("ah agent issue show --report {report} --entry {entry}")
         }
         ConfirmedArtifact::ExecutiveSummary { milestone } => {
-            format!("ah agent issue show {milestone}")
+            format!("ah agent issue show --milestone {milestone}")
         }
     }
 }
@@ -2129,6 +2163,13 @@ mod tests {
             ArtifactName::issue("2026-10-03-ok.md").expect("valid").as_str(),
             "2026-10-03-ok.md"
         );
+        // `.org` is the issue format after the migration, and `.md` stays
+        // resolvable while the corpus holds both: a name that stops resolving
+        // is a standing confirmation whose `follow_up` points at nothing.
+        assert_eq!(
+            ArtifactName::issue("2026-10-03-ok.org").expect("valid").as_str(),
+            "2026-10-03-ok.org"
+        );
         // Surrounding whitespace is trimmed rather than refused, because a
         // name arriving off a command line or a prompt often carries it.
         assert_eq!(
@@ -2175,7 +2216,7 @@ mod tests {
         assert!(matches!(
             ArtifactName::issue("notes.txt"),
             Err(ArtifactNameError::WrongExtension {
-                expected: ".md",
+                expected: ISSUE_EXTENSIONS_LABEL,
                 ..
             })
         ));

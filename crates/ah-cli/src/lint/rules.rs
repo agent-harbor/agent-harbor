@@ -1139,6 +1139,849 @@ fn is_wiki_stub(section: &super::parser::Section) -> bool {
     section.properties.contains_key("milestone_file")
 }
 
+// ---------------------------------------------------------------------------
+// Issue files (`ah-lib/specs/Issue-Files.md`)
+// ---------------------------------------------------------------------------
+//
+// An issue file is the same kind of document as a milestone file — an org tree
+// with a property drawer — so it runs through the parser above unchanged. What
+// differs is the rule set, and it is grouped into the four families
+// `ah-lib/specs/Milestones-Files.md` § "Validation Rules" uses, because the two
+// artifacts now share a property syntax and a reader who knows one should not
+// have to learn a second taxonomy:
+//
+//   * property-syntax validation — drawers, never `#+PROPERTY:`
+//   * structure validation       — title, `* Issue`, the required sections
+//   * property validation        — the vocabulary, the qualifier, the date
+//   * naming validation          — `YYYY-MM-DD-<kebab-case-slug>.org`
+//
+// POSTURE. `Issue-Files.md` § "Posture" is explicit: advisory where the corpus
+// already has a backlog, failing where it does not — a rule at zero violations
+// fails, "and failing is what keeps them at zero". The posture is a function of
+// the MEASURED corpus, so it has to be re-read whenever the corpus moves, and
+// the corpus moved: `3b69f3f651` converted `issues/` and cleared two of the
+// three backlogs the specification was written against. Re-measured over the 42
+// live `.org` files:
+//
+//   * missing `* Evidence` sections        — 8 of 52 → **0 of 42**, so FAILING
+//   * copied `(optional)` parentheticals   — 18 of 52 → **0 of 42**, so FAILING
+//   * misfiled `:observed_in:` repository  — 5 of 52 → **3 of 42**, so advisory
+//
+// `:observed_in:` ownership is the only rule left with a live backlog, and so
+// the only one this module reports as a warning. Closing its three means moving
+// files into the `platform` submodule, which is why the backlog is real rather
+// than a number the implementation chose. The `deprecated-format` marker on a
+// `.md` is advisory too, but it is a marker on the format rather than a rule
+// about the record.
+
+/// The closed `:status:` vocabulary, in lifecycle order.
+///
+/// There is no terminal value, and that is not an oversight: closing an issue
+/// is deleting its file (`Issue-Files.md` § "Closure Is Deletion"), so `fixed`,
+/// `invalid`, `wont_fix`, `duplicate` and `closed` describe a condition in which
+/// the record has no file.
+const ISSUE_STATUS_VALUES: [&str; 3] = ["filed", "open", "in_progress"];
+
+/// The four required properties, in the order the drawer must list them.
+const ISSUE_REQUIRED_PROPERTIES: [&str; 4] = ["status", "recorded", "observed_in", "area"];
+
+/// The word bound on a `:status:` qualifier.
+///
+/// `Issue-Files.md` § "The qualifier": a qualifier longer than this "is a body
+/// section wearing a property".
+const ISSUE_QUALIFIER_WORD_BOUND: usize = 30;
+
+/// Section headings an issue file may carry before `* Related`, in order.
+///
+/// `* Suggested direction` is the only optional one. Anything else belongs
+/// after `* Related` (`Issue-Files.md` § "Required sections").
+const ISSUE_SECTIONS_IN_ORDER: [&str; 6] = [
+    "Issue",
+    "Observed",
+    "Expected",
+    "Evidence",
+    "Suggested direction",
+    "Related",
+];
+
+/// Sections that must be present and non-empty.
+const ISSUE_REQUIRED_SECTIONS: [&str; 4] = ["Observed", "Expected", "Evidence", "Related"];
+
+/// Run every issue-file rule on a parsed `.org` issue.
+///
+/// `check_paths` turns on `:area:` path existence, opt-in for the reason the
+/// sibling spec makes the equivalent check opt-in: the pre-commit hook must stay
+/// fast and must not fail on a path a record legitimately names ahead of time.
+pub fn lint_issue(file: &StatusFile, file_path: &Path, check_paths: bool) -> LintResult {
+    let mut result = LintResult::default();
+    let repo_root = find_repo_root(file_path);
+
+    // Naming validation.
+    let filename_date = check_issue_name(file_path, &mut result);
+
+    // Property-syntax validation.
+    check_no_inline_properties(file, &mut result);
+    let issue_section = check_issue_drawer(file, &mut result);
+
+    // Structure validation.
+    check_issue_title(file, &mut result);
+    check_issue_sections(file, &mut result);
+
+    // Property validation.
+    if let Some(section) = issue_section {
+        check_issue_properties(section, filename_date.as_deref(), &mut result);
+        check_issue_ownership(section, repo_root.as_deref(), &mut result);
+        if check_paths {
+            check_issue_area_paths(section, repo_root.as_deref(), &mut result);
+        }
+    }
+
+    result
+}
+
+/// Naming validation: `YYYY-MM-DD-<kebab-case-slug>.org`.
+///
+/// Returns the filename's date when the name carries one, so the
+/// date-agreement rule has something to compare `:recorded:` against even when
+/// the slug is malformed.
+fn check_issue_name(file_path: &Path, result: &mut LintResult) -> Option<String> {
+    let name = file_path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let pattern = Regex::new(r"^(\d{4}-\d{2}-\d{2})-([a-z0-9]+(-[a-z0-9]+)*)\.(org|md)$").unwrap();
+    match pattern.captures(&name) {
+        Some(captures) => {
+            let date = captures.get(1).map(|m| m.as_str().to_string());
+            if let Some(ref date) = date {
+                if parse_iso_date(date).is_none() {
+                    result.error(
+                        format!(
+                            "Issue file name '{name}' carries '{date}', which is not a calendar \
+                             date; the name is YYYY-MM-DD-<kebab-case-slug>"
+                        ),
+                        Some(1),
+                    );
+                }
+            }
+            date
+        }
+        None => {
+            result.error(
+                format!(
+                    "Issue file name '{name}' does not match YYYY-MM-DD-<kebab-case-slug> over \
+                     [a-z0-9-]"
+                ),
+                Some(1),
+            );
+            Regex::new(r"^(\d{4}-\d{2}-\d{2})-")
+                .unwrap()
+                .captures(&name)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string())
+        }
+    }
+}
+
+/// Property-syntax validation: exactly one `* Issue` section, carrying a
+/// `:PROPERTIES:` drawer whose every line is a `:key: value` pair.
+fn check_issue_drawer<'a>(
+    file: &'a StatusFile,
+    result: &mut LintResult,
+) -> Option<&'a super::parser::Section> {
+    let sections: Vec<&super::parser::Section> =
+        file.sections.iter().filter(|s| s.level == 1 && s.title == "Issue").collect();
+    match sections.len() {
+        0 => {
+            result.error("Missing required section: * Issue", None);
+            return None;
+        }
+        1 => {}
+        count => {
+            result.error(
+                format!("Found {count} '* Issue' sections; an issue file carries exactly one"),
+                sections.get(1).map(|s| s.line),
+            );
+        }
+    }
+
+    let section = sections[0];
+    if section.properties.is_empty() {
+        result.error(
+            "The '* Issue' section carries no :PROPERTIES: drawer",
+            Some(section.line),
+        );
+    }
+    for stray in &section.drawer_stray_lines {
+        result.error(
+            format!(
+                "The '* Issue' property drawer holds '{}', which is not a ':key: value' pair; a \
+                 drawer is one line per property, so a value cannot span a line",
+                stray.text
+            ),
+            Some(stray.line),
+        );
+    }
+    Some(section)
+}
+
+/// Structure validation: the first non-blank line is a `#+TITLE:` with a
+/// non-empty value.
+fn check_issue_title(file: &StatusFile, result: &mut LintResult) {
+    match file.title.as_deref().map(str::trim) {
+        None | Some("") => {
+            result.error(
+                "Missing #+TITLE: a one-line statement of the defect",
+                Some(1),
+            );
+            return;
+        }
+        Some(_) => {}
+    }
+
+    let first_non_blank = file.lines.iter().position(|line| !line.trim().is_empty());
+    match (first_non_blank, file.title_line) {
+        (Some(index), Some(title_line)) if index + 1 != title_line => result.error(
+            format!(
+                "The first non-blank line is '{}', not the #+TITLE line",
+                file.lines[index].trim()
+            ),
+            Some(index + 1),
+        ),
+        _ => {}
+    }
+}
+
+/// Structure validation: the required sections, their order, their content,
+/// and the `(optional)` parenthetical the guide's template taught authors to
+/// copy.
+fn check_issue_sections(file: &StatusFile, result: &mut LintResult) {
+    let top_level: Vec<&super::parser::Section> =
+        file.sections.iter().filter(|s| s.level == 1).collect();
+
+    for section in &top_level {
+        if section.title != "Suggested direction"
+            && section.title.to_lowercase().starts_with("suggested direction")
+        {
+            // FAILING, not advisory. 18 of 52 live Markdown files copied
+            // `(optional)` out of `Recording-Issues.md`'s template, which is
+            // why `Issue-Files.md` § "Posture" chose advisory for this rule —
+            // but the conversion at `3b69f3f651` cleared that backlog to **0
+            // of 42**, and the posture's own rule is that a rule with no
+            // backlog fails, "and failing is what keeps them at zero". Left
+            // advisory it regresses silently on the next record written from a
+            // stale template, which is the whole failure class this rule
+            // exists to close. Matched by equality and not by prefix on
+            // purpose — a prefix match accepts the exact defect.
+            result.error(
+                format!(
+                    "Section heading '* {}' carries a parenthetical: the heading is exactly \
+                     '* Suggested direction'; '(optional)' is an instruction to the author, not \
+                     part of the name",
+                    section.title
+                ),
+                Some(section.line),
+            );
+        }
+    }
+
+    let canonical = |title: &str| -> String {
+        if title.to_lowercase().starts_with("suggested direction") {
+            "Suggested direction".to_string()
+        } else {
+            title.to_string()
+        }
+    };
+
+    for required in ISSUE_REQUIRED_SECTIONS {
+        let found = top_level.iter().find(|s| canonical(&s.title) == required);
+        match found {
+            // `* Evidence` used to be advisory here, for the backlog
+            // `Issue-Files.md` § "Posture" measured: 8 of 52 live files had no
+            // `## Evidence` section. The conversion cleared it to **0 of 42**,
+            // so by the posture's own rule the clause fails — a record filed
+            // without the command that produced the observation is a record
+            // nobody else can reproduce, and an advisory posture over an empty
+            // backlog is how that comes back.
+            None => result.error(format!("Missing required section: * {required}"), None),
+            Some(section) if issue_section_is_empty(section) => result.error(
+                format!("Required section '* {required}' is empty"),
+                Some(section.line),
+            ),
+            Some(_) => {}
+        }
+    }
+
+    if let Some(section) = top_level.iter().find(|s| canonical(&s.title) == "Suggested direction") {
+        if issue_section_is_empty(section) {
+            result.error(
+                "Section '* Suggested direction' is empty: an absent optional section is absent, \
+                 not stubbed",
+                Some(section.line),
+            );
+        }
+    }
+
+    // Order: the listed sections appear in the table's order, and anything
+    // unlisted appears after `* Related`.
+    let mut last_rank: Option<usize> = None;
+    let mut related_seen = false;
+    for section in &top_level {
+        let title = canonical(&section.title);
+        let rank = ISSUE_SECTIONS_IN_ORDER.iter().position(|known| *known == title);
+        match rank {
+            Some(rank) => {
+                if let Some(last) = last_rank {
+                    if rank < last {
+                        result.error(
+                            format!(
+                                "Section '* {}' is out of order: the order is {}",
+                                section.title,
+                                ISSUE_SECTIONS_IN_ORDER.join(", ")
+                            ),
+                            Some(section.line),
+                        );
+                    }
+                }
+                last_rank = Some(rank.max(last_rank.unwrap_or(0)));
+                if title == "Related" {
+                    related_seen = true;
+                }
+            }
+            None if !related_seen => result.error(
+                format!(
+                    "Section '* {}' is not one of the issue sections and appears before \
+                     '* Related'; unlisted sections are permitted only after it",
+                    section.title
+                ),
+                Some(section.line),
+            ),
+            None => {}
+        }
+    }
+}
+
+/// Whether a section carries nothing: no prose of its own and no subsections.
+///
+/// A section whose body is entirely subsections is not empty — the corpus does
+/// that (`* Observed` split into `** 1.` / `** 2.`), and treating it as empty
+/// would make the rule fire on a conformant file.
+fn issue_section_is_empty(section: &super::parser::Section) -> bool {
+    if !section.subsections.is_empty() {
+        return false;
+    }
+    let mut in_drawer = false;
+    for line in &section.content {
+        let trimmed = line.text.trim();
+        if trimmed.eq_ignore_ascii_case(":PROPERTIES:") {
+            in_drawer = true;
+            continue;
+        }
+        if in_drawer {
+            if trimmed.eq_ignore_ascii_case(":END:") {
+                in_drawer = false;
+            }
+            continue;
+        }
+        if !trimmed.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Property validation: the four required properties present, in order, each
+/// non-empty; the `:status:` vocabulary and its qualifier bound; and
+/// `:recorded:` parsing as a date equal to the filename's.
+fn check_issue_properties(
+    section: &super::parser::Section,
+    filename_date: Option<&str>,
+    result: &mut LintResult,
+) {
+    for required in ISSUE_REQUIRED_PROPERTIES {
+        match section.properties.get(required) {
+            None => result.error(
+                format!("Missing required property ':{required}:' in the '* Issue' drawer"),
+                Some(section.line),
+            ),
+            Some(property) if property.value.trim().is_empty() => result.error(
+                format!("Property ':{required}:' is empty"),
+                Some(property.line),
+            ),
+            Some(_) => {}
+        }
+    }
+
+    // Order. Only the required four are ordered; anything else is permitted
+    // after them, and the drawer stays extensible.
+    let present: Vec<&String> = section
+        .property_order
+        .iter()
+        .filter(|key| ISSUE_REQUIRED_PROPERTIES.contains(&key.as_str()))
+        .collect();
+    let expected: Vec<&str> = ISSUE_REQUIRED_PROPERTIES
+        .iter()
+        .copied()
+        .filter(|required| present.iter().any(|key| key.as_str() == *required))
+        .collect();
+    if present.iter().map(|key| key.as_str()).collect::<Vec<_>>() != expected {
+        result.error(
+            format!(
+                "The required properties are out of order: found {}, expected {}",
+                present.iter().map(|key| format!(":{key}:")).collect::<Vec<_>>().join(" "),
+                expected.iter().map(|key| format!(":{key}:")).collect::<Vec<_>>().join(" "),
+            ),
+            Some(section.line),
+        );
+    }
+    let first_extra = section
+        .property_order
+        .iter()
+        .position(|key| !ISSUE_REQUIRED_PROPERTIES.contains(&key.as_str()));
+    let last_required = section
+        .property_order
+        .iter()
+        .rposition(|key| ISSUE_REQUIRED_PROPERTIES.contains(&key.as_str()));
+    if let (Some(extra), Some(required)) = (first_extra, last_required) {
+        if extra < required {
+            result.error(
+                format!(
+                    "Additional property ':{}:' appears before the four required properties; \
+                     extras are permitted only after them",
+                    section.property_order[extra]
+                ),
+                Some(section.line),
+            );
+        }
+    }
+
+    if let Some(status) = section.properties.get("status") {
+        let value = status.value.trim();
+        let mut tokens = value.split_whitespace();
+        let token = tokens.next().unwrap_or_default();
+        if !ISSUE_STATUS_VALUES.contains(&token) {
+            result.error(
+                format!(
+                    "Invalid :status: '{token}'; the closed vocabulary is {}. Closure is \
+                     deletion, so there is no terminal value",
+                    ISSUE_STATUS_VALUES.join(", ")
+                ),
+                Some(status.line),
+            );
+        }
+        let qualifier_words = value.split_whitespace().skip(1).count();
+        if qualifier_words > ISSUE_QUALIFIER_WORD_BOUND {
+            result.error(
+                format!(
+                    "The :status: qualifier runs {qualifier_words} words, over the bound of \
+                     {ISSUE_QUALIFIER_WORD_BOUND}; a longer one is a body section wearing a \
+                     property"
+                ),
+                Some(status.line),
+            );
+        }
+    }
+
+    if let Some(recorded) = section.properties.get("recorded") {
+        let value = recorded.value.trim();
+        match parse_iso_date(value) {
+            None => result.error(
+                format!(":recorded: '{value}' does not parse as a YYYY-MM-DD date"),
+                Some(recorded.line),
+            ),
+            Some(_) => {
+                if let Some(filename_date) = filename_date {
+                    if value != filename_date {
+                        result.error(
+                            format!(
+                                ":recorded: '{value}' does not equal the filename's date \
+                                 '{filename_date}'"
+                            ),
+                            Some(recorded.line),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Property validation: `:observed_in:` names the repository whose `issues/`
+/// holds the file (`Issue-Files.md` § "Repository Ownership", rule 2).
+///
+/// Advisory, because the rule lands with a backlog: 5 of 52 live files were
+/// measured mis-filed, the destination exists, and nothing resolved it for the
+/// agent.
+///
+/// The comparison is deliberately NOT against the repository the linter was
+/// invoked in. A record legitimately names a repository it is not stored in
+/// whenever that repository has no `issues/` reachable from this workspace —
+/// which is most of them — so an invocation-root comparison would pass every
+/// mis-filing and fail every legitimate record.
+fn check_issue_ownership(
+    section: &super::parser::Section,
+    repo_root: Option<&Path>,
+    result: &mut LintResult,
+) {
+    let Some(observed_in) = section.properties.get("observed_in") else {
+        return;
+    };
+    let Some(named) = observed_in_repository(&observed_in.value) else {
+        return;
+    };
+    let Some(repo_root) = repo_root else {
+        return;
+    };
+
+    // The file's own repository is the one whose `.git` the walk up from it
+    // found first, and its name is that directory's name.
+    let own_repository = repo_root.file_name().map(|name| name.to_string_lossy().to_string());
+    if own_repository.as_deref() == Some(named.as_str()) {
+        // The record names the repository it is stored in. Nothing to resolve.
+        return;
+    }
+
+    let candidate = repo_root.join(&named);
+    let is_nested_repository = candidate.join(".git").exists();
+    let has_own_issues = candidate.join("issues").is_dir();
+    if !is_nested_repository || !has_own_issues {
+        // Nothing in this workspace resolves the named repository to a
+        // destination, so the file is where it has to be. This is the clause
+        // that makes the rule decidable rather than a judgement call, and it is
+        // why the comparison is not against the invoking repository: a record
+        // legitimately names a repository it is not stored in whenever that
+        // repository has no `issues/` reachable from here.
+        return;
+    }
+
+    result.warning(
+        format!(
+            ":observed_in: names '{named}', whose own issues/ is reachable at {}; the owning \
+             repository's issues/ is where the file belongs",
+            candidate.join("issues").display()
+        ),
+        Some(observed_in.line),
+    );
+}
+
+/// The repository name `:observed_in:` leads with.
+///
+/// The first whitespace-delimited token, with the decoration the corpus
+/// actually carries removed: backticks, and the trailing comma a record uses
+/// when the cell continues into a campaign name rather than a sha.
+fn observed_in_repository(value: &str) -> Option<String> {
+    let token = value.split_whitespace().next()?;
+    let token = token.trim_matches(|c: char| c == '`' || c == ',' || c == ';' || c == '"');
+    if token.is_empty() || token.contains('/') || token.contains('\\') || token.contains("..") {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+/// `:area:` path existence, opt-in under `--check-paths`.
+///
+/// Only entries that look like repository paths are checked: `:area:` is
+/// specified as "one or more paths or subsystem names", and a subsystem name is
+/// not a path that can be made to exist.
+fn check_issue_area_paths(
+    section: &super::parser::Section,
+    repo_root: Option<&Path>,
+    result: &mut LintResult,
+) {
+    let (Some(area), Some(repo_root)) = (section.properties.get("area"), repo_root) else {
+        return;
+    };
+    for candidate in area_path_candidates(&area.value) {
+        if !repo_root.join(&candidate).exists() {
+            result.error(
+                format!(
+                    ":area: names '{candidate}', which does not exist in the owning repository"
+                ),
+                Some(area.line),
+            );
+        }
+    }
+}
+
+/// The path-shaped entries of an `:area:` value.
+fn area_path_candidates(value: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    for token in value.split([',', ';']) {
+        for word in token.split_whitespace() {
+            let word = word.trim_matches(|c: char| {
+                c == '`' || c == '.' || c == ',' || c == ';' || c == '(' || c == ')'
+            });
+            if word.contains('/') && !word.contains("://") {
+                candidates.push(word.to_string());
+            }
+        }
+    }
+    candidates
+}
+
+/// Parse a `YYYY-MM-DD` value as a calendar date.
+fn parse_iso_date(value: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok()
+}
+
+/// Run every Markdown-era issue rule on a `.md` file under `issues/`.
+///
+/// `Issue-Files.md` § "Planned changes" § "Whether `.md` is accepted during the
+/// migration": accepted and marked. Rejecting outright "would make every
+/// unconverted file unconfirmable the moment the structural bar lands, which
+/// turns a format change into 52 silent losses of `issue.confirmed`".
+///
+/// WHAT DRIVES THE SWITCH. `Issue-Files.md` § "Planned changes" carries the
+/// table this function implements, under "What \"after the migration\" means,
+/// stated so the rule is decidable". It says so because an earlier wording —
+/// a `.md` is rejected "when `issues/` holds no `.md`" — is vacuous: counted
+/// with the file under test included, a `.md` is always evidence that its own
+/// directory holds one, so every `.md` would supply its own exemption and the
+/// rejection could never fire. The specification now names the three states of
+/// the surrounding directory rather than leaving this function to interpret
+/// it, which matters because an interpretation living only in code is one the
+/// next reader of the specification will not find. Through
+/// [`markdown_window_is_open`]:
+///
+///  * a directory that holds another unconverted `.md` is mid-migration, and
+///    this file is accepted;
+///  * a directory that holds no `.org` issue at all has not been converted, and
+///    this file is accepted — which is what keeps a repository whose whole
+///    corpus is still Markdown (`platform/issues/` holds exactly one file)
+///    advisory rather than red;
+///  * a lone `.md` in a directory whose corpus is already `.org` is the
+///    post-migration regression the rule exists to catch, and it is rejected.
+///
+/// All three are the state of the directory, and none is a flag somebody can
+/// forget to flip.
+pub fn lint_markdown_issue(content: &str, file_path: &Path, check_paths: bool) -> LintResult {
+    let mut result = LintResult::default();
+    let repo_root = find_repo_root(file_path);
+    let filename_date = check_issue_name(file_path, &mut result);
+
+    if !markdown_window_is_open(file_path) {
+        result.error(
+            format!(
+                "{} is Markdown and every other issue beside it has been converted: an issue is \
+                 a bare YYYY-MM-DD-<slug>.org under issues/ (ah-lib/specs/Issue-Files.md). A \
+                 format with two spellings is two formats",
+                file_path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            Some(1),
+        );
+    } else {
+        result.warning(
+            "deprecated-format: this issue is still Markdown. Convert it to a bare \
+             YYYY-MM-DD-<slug>.org with a '* Issue' property drawer \
+             (ah-lib/specs/Issue-Files.md § \"Planned changes\")",
+            Some(1),
+        );
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+
+    // Title: the first non-blank line is an `# ` heading with a value.
+    match lines.iter().find(|line| !line.trim().is_empty()) {
+        Some(line) if line.trim_start().starts_with("# ") && line.trim().len() > 2 => {}
+        Some(line) => result.error(
+            format!(
+                "The first non-blank line is '{}', not a '# <defect>' title",
+                line.trim()
+            ),
+            Some(1),
+        ),
+        None => result.error("Missing '# <defect>' title", Some(1)),
+    }
+
+    // The four header rows, in order, each with a value.
+    let rows = markdown_header_rows(&lines);
+    let order: Vec<&str> = rows.iter().map(|(name, _, _)| name.as_str()).collect();
+    for (index, required) in ["Status", "Recorded", "Observed in", "Area"].iter().enumerate() {
+        match rows.iter().find(|(name, _, _)| name == required) {
+            None => result.error(
+                format!("Missing required header row '| {required} |'"),
+                Some(1),
+            ),
+            Some((_, value, line)) if value.trim().is_empty() => {
+                result.error(format!("Header row '{required}' is empty"), Some(*line))
+            }
+            Some((_, _, line)) => {
+                if order.iter().position(|name| name == required) != Some(index) && order.len() == 4
+                {
+                    result.error(
+                        format!(
+                            "Header row '{required}' is out of order: the order is Status, \
+                             Recorded, Observed in, Area"
+                        ),
+                        Some(*line),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some((_, value, line)) = rows.iter().find(|(name, _, _)| name == "Status") {
+        let token = value.split_whitespace().next().unwrap_or_default();
+        let token = token.replace('-', "_");
+        if !ISSUE_STATUS_VALUES.contains(&token.as_str()) {
+            result.error(
+                format!(
+                    "Invalid Status '{token}'; the closed vocabulary is {}. Closure is deletion, \
+                     so there is no terminal value",
+                    ISSUE_STATUS_VALUES.join(", ")
+                ),
+                Some(*line),
+            );
+        }
+        let qualifier_words = value.split_whitespace().skip(1).count();
+        if qualifier_words > ISSUE_QUALIFIER_WORD_BOUND {
+            result.error(
+                format!(
+                    "The Status qualifier runs {qualifier_words} words, over the bound of \
+                     {ISSUE_QUALIFIER_WORD_BOUND}"
+                ),
+                Some(*line),
+            );
+        }
+    }
+
+    if let Some((_, value, line)) = rows.iter().find(|(name, _, _)| name == "Recorded") {
+        let value = value.trim();
+        match parse_iso_date(value) {
+            None => result.error(
+                format!("Recorded '{value}' does not parse as a YYYY-MM-DD date"),
+                Some(*line),
+            ),
+            Some(_) => {
+                if let Some(ref filename_date) = filename_date {
+                    if value != filename_date {
+                        result.error(
+                            format!(
+                                "Recorded '{value}' does not equal the filename's date \
+                                 '{filename_date}'"
+                            ),
+                            Some(*line),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some((_, value, line)), Some(repo_root)) = (
+        rows.iter().find(|(name, _, _)| name == "Observed in"),
+        repo_root.as_deref(),
+    ) {
+        if let Some(named) = observed_in_repository(value) {
+            let own = repo_root.file_name().map(|name| name.to_string_lossy().to_string());
+            let candidate = repo_root.join(&named);
+            if own.as_deref() != Some(named.as_str())
+                && candidate.join(".git").exists()
+                && candidate.join("issues").is_dir()
+            {
+                result.warning(
+                    format!(
+                        "Observed in names '{named}', whose own issues/ is reachable at {}",
+                        candidate.join("issues").display()
+                    ),
+                    Some(*line),
+                );
+            }
+        }
+    }
+
+    // The same required sections, as `##` headings.
+    let headings: Vec<(String, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            line.trim_start()
+                .strip_prefix("## ")
+                .map(|title| (title.trim().to_string(), index + 1))
+        })
+        .collect();
+    for (title, line) in &headings {
+        if title != "Suggested direction" && title.to_lowercase().starts_with("suggested direction")
+        {
+            // Failing, for the same reason the org arm's is: the posture is one
+            // answer per RULE, not one per spelling of the format. The
+            // deprecated-format marker below is the advisory part of reading a
+            // `.md`; the rules themselves are the rules.
+            result.error(
+                format!(
+                    "Section heading '## {title}' carries a parenthetical: the heading is exactly \
+                     '## Suggested direction'"
+                ),
+                Some(*line),
+            );
+        }
+    }
+    for required in ISSUE_REQUIRED_SECTIONS {
+        if !headings.iter().any(|(title, _)| title == required) {
+            result.error(format!("Missing required section: ## {required}"), None);
+        }
+    }
+
+    let _ = check_paths; // `:area:` has no drawer to read in the Markdown era.
+    result
+}
+
+/// Whether the migration window is still open for this Markdown issue.
+///
+/// Open while another `.md` sits beside it, or while the directory holds no
+/// `.org` issue at all. Closed — so the file is rejected — only for a lone
+/// `.md` in a directory whose corpus has already been converted. See
+/// [`lint_markdown_issue`] for why the condition is read this way.
+fn markdown_window_is_open(file_path: &Path) -> bool {
+    let Some(dir) = file_path.parent() else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut other_markdown = 0_usize;
+    let mut org_issues = 0_usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == file_path || !path.is_file() {
+            continue;
+        }
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("md") => other_markdown += 1,
+            Some("org") => org_issues += 1,
+            _ => {}
+        }
+    }
+    other_markdown > 0 || org_issues == 0
+}
+
+/// The `| Name | Value |` rows of a Markdown issue's header table, in document
+/// order.
+///
+/// The table is the rows before the first `##`, which is the measurement
+/// `Issue-Files.md` records: read against the header table only, the corpus
+/// carries exactly the four rows plus `Narrowed`, and the column headers of
+/// evidence tables in the body are not header rows.
+fn markdown_header_rows(lines: &[&str]) -> Vec<(String, String, usize)> {
+    let mut rows = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("## ") {
+            break;
+        }
+        if !trimmed.starts_with('|') {
+            continue;
+        }
+        let cells: Vec<&str> = trimmed.trim_matches('|').split('|').collect();
+        if cells.len() < 2 {
+            continue;
+        }
+        let name = cells[0].trim();
+        if name.is_empty() || name.chars().all(|c| c == '-' || c == ':' || c == ' ') {
+            continue;
+        }
+        rows.push((name.to_string(), cells[1].trim().to_string(), index + 1));
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::parser::StatusFile;
@@ -2253,6 +3096,1013 @@ describe('the reviewer roster', () => {
             result.errors.iter().any(|e| e.message.contains("empty allowed_mocks property")),
             "missing empty allowed_mocks error: {:?}",
             result.errors.iter().map(|e| &e.message).collect::<Vec<_>>()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue files (`ah-lib/specs/Issue-Files.md`)
+    // -----------------------------------------------------------------------
+
+    /// A conformant issue, as `Issue-Files.md` § "Document Structure" spells it.
+    ///
+    /// Every cell below mutates exactly one thing in this skeleton, so the
+    /// skeleton itself is asserted clean first (see
+    /// `test_a_rule_with_a_live_backlog_warns_and_a_rule_at_zero_violations_fails`)
+    /// — a cell that mutated a file which was already failing would pass with
+    /// the rule under test deleted.
+    const ISSUE_SKELETON: &str = r#"#+TITLE: A command reports success while erroring
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-07
+  :observed_in: agent-harbor @ d3e7c9e99c
+  :area: crates/ah-cli/src/lint.rs
+  :END:
+
+* Observed
+
+  It printed `ok` and exited 1.
+
+* Expected
+
+  `specs/Thing.md` § "Exit status" says the two agree.
+
+* Evidence
+
+  `ah thing --probe` printed the output quoted above.
+
+* Related
+
+  None.
+"#;
+
+    const ISSUE_NAME: &str = "2026-10-07-a-command-reports-success-while-erroring.org";
+
+    fn lint_issue_content(content: &str) -> LintResult {
+        lint_issue_named(content, ISSUE_NAME)
+    }
+
+    fn lint_issue_named(content: &str, name: &str) -> LintResult {
+        let path = PathBuf::from(name);
+        let file = StatusFile::parse(content, &path).expect("an issue file parses");
+        lint_issue(&file, &path, false)
+    }
+
+    fn messages(result: &LintResult) -> Vec<String> {
+        result
+            .errors
+            .iter()
+            .map(|e| e.message.clone())
+            .chain(result.warnings.iter().map(|w| w.message.clone()))
+            .collect()
+    }
+
+    /// The `:status:` vocabulary is a closed set, not a non-empty-string check.
+    ///
+    /// The Markdown `Status` cell effectively was the latter: the guide forbade
+    /// `fixed` in prose and two live files carried it anyway, plus the one file
+    /// in `platform/issues/`. `fixed` is the value closure-is-deletion is
+    /// supposed to make impossible — an issue in that condition has no file —
+    /// so the vocabulary has no terminal value at all.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_a_status_token_outside_the_closed_vocabulary_is_refused() {
+        for admitted in ["filed", "open", "in_progress"] {
+            let content = ISSUE_SKELETON.replace(":status: open", &format!(":status: {admitted}"));
+            let result = lint_issue_content(&content);
+            assert!(
+                result.errors.is_empty(),
+                "{admitted} is in the vocabulary, got {:?}",
+                messages(&result),
+            );
+        }
+        for refused in ["fixed", "closed", "invalid", "wont_fix", "duplicate"] {
+            let content = ISSUE_SKELETON.replace(":status: open", &format!(":status: {refused}"));
+            let result = lint_issue_content(&content);
+            assert!(
+                result.errors.iter().any(|e| {
+                    e.message.contains("Invalid :status:") && e.message.contains(refused)
+                }),
+                "{refused} must be refused, naming the token read; got {:?}",
+                messages(&result),
+            );
+        }
+        // The value is the FIRST whitespace-delimited token, so a qualifier
+        // does not turn a valid value into an invalid one — a shape the live
+        // corpus already contains.
+        let qualified =
+            ISSUE_SKELETON.replace(":status: open", ":status: open (narrowed 2026-10-06 by M7)");
+        assert!(
+            lint_issue_content(&qualified).errors.is_empty(),
+            "a qualifier must not be read as part of the value",
+        );
+        // And a qualifier cannot smuggle a forbidden value in either.
+        let smuggled = ISSUE_SKELETON.replace(":status: open", ":status: fixed open");
+        assert!(
+            lint_issue_content(&smuggled).errors.iter().any(|e| e.message.contains("fixed")),
+            "the leading token decides",
+        );
+    }
+
+    /// The qualifier is bounded at 30 words, and a value that wraps onto a
+    /// second line is a drawer violation rather than a long value.
+    ///
+    /// Both halves matter and they are different failures. A property drawer is
+    /// one line per property, so a multi-line qualifier is unparseable, not
+    /// merely over the bound — the corpus's 43-word case was both, and a rule
+    /// that only measured length would report the wrong thing about it.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_a_qualifier_is_bounded_at_thirty_words_and_cannot_span_a_line() {
+        let qualifier =
+            |words: usize| (0..words).map(|n| format!("w{n}")).collect::<Vec<_>>().join(" ");
+
+        let at_bound =
+            ISSUE_SKELETON.replace(":status: open", &format!(":status: open {}", qualifier(30)));
+        let result = lint_issue_content(&at_bound);
+        assert!(
+            result.errors.is_empty(),
+            "a 30-word qualifier is within the bound, got {:?}",
+            messages(&result),
+        );
+
+        let over_bound =
+            ISSUE_SKELETON.replace(":status: open", &format!(":status: open {}", qualifier(31)));
+        let result = lint_issue_content(&over_bound);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("31 words") && e.message.contains("bound of 30")),
+            "a 31-word qualifier is over the bound, got {:?}",
+            messages(&result),
+        );
+
+        // A value carrying a newline: the drawer holds a line that is not a
+        // `:key: value` pair, which is a structural failure of the drawer.
+        let wrapped = ISSUE_SKELETON.replace(
+            "  :status: open\n",
+            "  :status: open because the behaviour\n  continues onto a second line\n",
+        );
+        let result = lint_issue_content(&wrapped);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("not a ':key: value' pair")),
+            "a wrapped value is a drawer violation, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            !result.errors.iter().any(|e| e.message.contains("bound of 30")),
+            "a wrapped value must not be reported as merely long: {:?}",
+            messages(&result),
+        );
+    }
+
+    /// `* Suggested direction` carries no parenthetical, and the heading is
+    /// matched by equality rather than by prefix.
+    ///
+    /// `(optional)` is an instruction to the author about the section, not part
+    /// of its name. `Recording-Issues.md`'s Markdown template rendered the
+    /// heading as `## Suggested direction (optional)` and 18 of 52 live files
+    /// copied it into the artifact, so a prefix match would accept the exact
+    /// defect this rule exists to catch.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_a_suggested_direction_heading_carrying_the_template_parenthetical_is_a_violation() {
+        let with_section = ISSUE_SKELETON.replace(
+            "* Related",
+            "* Suggested direction\n\n  Make the two agree.\n\n* Related",
+        );
+        let result = lint_issue_named(&with_section, ISSUE_NAME);
+        assert!(
+            result.errors.is_empty() && result.warnings.is_empty(),
+            "the exact heading is conformant, got {:?}",
+            messages(&result),
+        );
+
+        let with_parenthetical = with_section.replace(
+            "* Suggested direction\n",
+            "* Suggested direction (optional)\n",
+        );
+        let result = lint_issue_named(&with_parenthetical, ISSUE_NAME);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("(optional)") && e.message.contains("parenthetical")),
+            "the parenthetical must be named, and as an ERROR: the backlog it was advisory for \
+             is 0 of 42, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "and it must not ALSO be reported advisorily: one defect, one diagnostic, {:?}",
+            messages(&result),
+        );
+        // It is still recognised as the Suggested direction section, so it is
+        // not ALSO reported as an unlisted section before `* Related` — one
+        // defect, one diagnostic.
+        assert!(
+            !result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("is not one of the issue sections")),
+            "the parenthetical must not also read as an unknown section: {:?}",
+            messages(&result),
+        );
+    }
+
+    /// `:recorded:` parses as a date and equals the filename's, and the two
+    /// failures are distinguishable.
+    ///
+    /// The filing date is stored twice — in the name, because that is what
+    /// makes a directory listing a timeline and is the only record of when an
+    /// issue was filed once the file is gone, and in the drawer. Two
+    /// independent copies of one fact drift with nothing noticing unless
+    /// something compares them.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_recorded_must_parse_as_a_date_and_equal_the_filename_date() {
+        // Premise: the skeleton's two copies agree.
+        assert!(lint_issue_content(ISSUE_SKELETON).errors.is_empty());
+
+        let off_by_one = ISSUE_SKELETON.replace(":recorded: 2026-10-07", ":recorded: 2026-10-06");
+        let result = lint_issue_content(&off_by_one);
+        assert!(
+            result.errors.iter().any(|e| {
+                e.message.contains("does not equal the filename's date")
+                    && e.message.contains("2026-10-07")
+            }),
+            "one day of drift is a mismatch naming both dates, got {:?}",
+            messages(&result),
+        );
+
+        let not_a_date = ISSUE_SKELETON.replace(":recorded: 2026-10-07", ":recorded: last Tuesday");
+        let result = lint_issue_content(&not_a_date);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("does not parse as a YYYY-MM-DD date")),
+            "a non-date must fail as unparseable, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            !result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("does not equal the filename's")),
+            "a non-date must not ALSO be reported as a mismatch: {:?}",
+            messages(&result),
+        );
+
+        // A well-formed value that is not a calendar date is unparseable too,
+        // which a `\d{4}-\d{2}-\d{2}` regex would admit.
+        let not_a_day = ISSUE_SKELETON.replace(":recorded: 2026-10-07", ":recorded: 2026-02-30");
+        assert!(
+            lint_issue_content(&not_a_day)
+                .errors
+                .iter()
+                .any(|e| e.message.contains("does not parse")),
+            "2026-02-30 is not a date",
+        );
+    }
+
+    /// Clause 2 resolves `:observed_in:` against the workspace's repository
+    /// set, not against the repository the linter was invoked in.
+    ///
+    /// The invocation-root comparison is the tempting one and it is wrong in
+    /// both directions: it passes every one of the 5 measured mis-filings
+    /// (their `Observed in` names `platform`, whose `issues/` exists) and fails
+    /// every record that legitimately names a repository this workspace cannot
+    /// resolve — which is most of them.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_observed_in_must_name_the_repository_whose_issues_directory_holds_the_file() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let outer = root.path().join("outer");
+        let nested = outer.join("nested");
+        for dir in [
+            outer.join(".git"),
+            outer.join("issues"),
+            nested.join(".git"),
+            nested.join("issues"),
+        ] {
+            std::fs::create_dir_all(&dir).expect("mkdir");
+        }
+        // Premise: the destination the rule would name actually exists.
+        assert!(nested.join("issues").is_dir());
+
+        let lint_at = |dir: &Path, observed_in: &str| {
+            let content =
+                ISSUE_SKELETON.replace(":observed_in: agent-harbor @ d3e7c9e99c", observed_in);
+            let path = dir.join(ISSUE_NAME);
+            std::fs::write(&path, &content).expect("write");
+            let file = StatusFile::parse(&content, &path).expect("parses");
+            lint_issue(&file, &path, false)
+        };
+
+        // Mis-filed: the named repository is reachable and has its own
+        // `issues/`, and this file is not in it.
+        let result = lint_at(&outer.join("issues"), ":observed_in: nested @ abc1234");
+        assert!(
+            result.warnings.iter().any(|w| {
+                w.message.contains("names 'nested'") && w.message.contains("nested/issues")
+            }),
+            "a resolvable destination must be named, got {:?}",
+            messages(&result),
+        );
+
+        // Correctly filed: the same token, in the repository it names.
+        let result = lint_at(&nested.join("issues"), ":observed_in: nested @ abc1234");
+        assert!(
+            result.warnings.is_empty(),
+            "a record stored in the repository it names is not mis-filed, got {:?}",
+            messages(&result),
+        );
+
+        // Legitimate: a repository this workspace cannot resolve. This is the
+        // case an invocation-root comparison fails.
+        let result = lint_at(
+            &outer.join("issues"),
+            ":observed_in: some-upstream @ abc1234",
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "a record naming an unreachable repository is where it has to be, got {:?}",
+            messages(&result),
+        );
+
+        // And a directory that is not a repository is not a destination, even
+        // though it has an `issues/`.
+        std::fs::create_dir_all(outer.join("not-a-repo/issues")).expect("mkdir");
+        let result = lint_at(&outer.join("issues"), ":observed_in: not-a-repo @ abc1234");
+        assert!(
+            result.warnings.is_empty(),
+            "a plain directory is not a repository, got {:?}",
+            messages(&result),
+        );
+    }
+
+    /// The posture is advisory where the corpus has a backlog and failing where
+    /// it does not — and after the conversion exactly one rule has a backlog.
+    ///
+    /// `Issue-Files.md` § "Posture" is a rule about the MEASURED corpus: a rule
+    /// with a backlog warns because "a cleanup is not a reason to block a
+    /// commit about something else", and a rule at zero violations fails,
+    /// because "failing is what keeps them at zero". Both directions are
+    /// asserted, because each has its own failure: every-rule-an-error blocks
+    /// every unrelated commit while a real backlog is open, and
+    /// every-rule-a-warning lets a rule at zero regress silently.
+    ///
+    /// WHAT MOVED, and why this cell reads the way it does. The specification
+    /// chose advisory for three rules against a 52-file Markdown corpus — 8
+    /// missing `* Evidence` sections, 18 copied `(optional)` parentheticals and
+    /// 5 misfiled `:observed_in:` repositories. `3b69f3f651` converted the
+    /// corpus and cleared the first two to **0 of 42**, so by the posture's own
+    /// argument they fail now, and this cell asserts they do. Only
+    /// `:observed_in:` ownership still has a backlog — 3 of 42, whose
+    /// destination is inside the `platform` submodule — so it is the only rule
+    /// that may warn, and the cell asserts that too: every other fixture below
+    /// is required to produce NO warning at all, which is what stops a future
+    /// rule being quietly added on the advisory side.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_the_one_rule_with_a_live_backlog_warns_and_every_rule_at_zero_violations_fails() {
+        // The premise every other cell rests on: the skeleton is clean.
+        let clean = lint_issue_content(ISSUE_SKELETON);
+        assert!(
+            clean.errors.is_empty() && clean.warnings.is_empty(),
+            "the skeleton must be conformant, got {:?}",
+            messages(&clean),
+        );
+
+        // ADVISORY — and this is now the only one. `:observed_in:` ownership
+        // has a live backlog of 3: the destination is `platform/issues/`, a
+        // submodule, so closing them is not this campaign's to do. The fixture
+        // is a nested repository carrying its own `issues/`, because that is
+        // what makes the rule's destination resolvable at all.
+        let workspace = tempfile::tempdir().expect("a temporary directory");
+        let outer = workspace.path().join("outer");
+        let nested = outer.join("nested");
+        for dir in [
+            outer.join(".git"),
+            outer.join("issues"),
+            nested.join(".git"),
+            nested.join("issues"),
+        ] {
+            std::fs::create_dir_all(&dir).expect("mkdir");
+        }
+        let misfiled = ISSUE_SKELETON.replace(
+            ":observed_in: agent-harbor @ d3e7c9e99c",
+            ":observed_in: nested @ abc1234",
+        );
+        let misfiled_path = outer.join("issues").join(ISSUE_NAME);
+        std::fs::write(&misfiled_path, &misfiled).expect("write");
+        let result = lint_issue(
+            &StatusFile::parse(&misfiled, &misfiled_path).expect("parses"),
+            &misfiled_path,
+            false,
+        );
+        assert!(
+            result.errors.is_empty(),
+            "a mis-filing whose destination is a submodule must not block a commit, got {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>(),
+        );
+        assert!(
+            result.warnings.iter().any(|w| w.message.contains(":observed_in:")),
+            "and it must still be reported, got {:?}",
+            messages(&result),
+        );
+
+        // FAILING, because the conversion emptied their backlogs. These two
+        // were advisory when the specification was written and are the reason
+        // this cell was rewritten: a warning here exits zero, so a record that
+        // omits `* Evidence` or copies the parenthetical would land unnoticed
+        // and the measured zero would stop being zero.
+        let no_evidence = ISSUE_SKELETON.replace(
+            "* Evidence\n\n  `ah thing --probe` printed the output quoted above.\n\n",
+            "",
+        );
+        let result = lint_issue_content(&no_evidence);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("* Evidence")),
+            "a missing Evidence section is an ERROR at 0 of 42, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "and nothing about it is advisory any more, got {:?}",
+            messages(&result),
+        );
+
+        // An `* Evidence` heading with nothing under it is the same failure:
+        // the conversion was told to surface the 8 rather than stub them, and a
+        // stub that only warned would have been the hiding place.
+        let empty_evidence = ISSUE_SKELETON.replace(
+            "  `ah thing --probe` printed the output quoted above.\n",
+            "",
+        );
+        let result = lint_issue_content(&empty_evidence);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("is empty")),
+            "an empty Evidence section is an error, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "and not a warning: {:?}",
+            messages(&result)
+        );
+
+        let parenthetical = ISSUE_SKELETON.replace(
+            "* Related",
+            "* Suggested direction (optional)\n\n  Make them agree.\n\n* Related",
+        );
+        let result = lint_issue_content(&parenthetical);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("(optional)")),
+            "a copied parenthetical is an ERROR at 0 of 42, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            result.warnings.is_empty(),
+            "and nothing about it is advisory any more, got {:?}",
+            messages(&result),
+        );
+
+        // Failing: the rules measured at zero violations all along.
+        let reordered = ISSUE_SKELETON.replace(
+            "  :status: open\n  :recorded: 2026-10-07\n",
+            "  :recorded: 2026-10-07\n  :status: open\n",
+        );
+        let result = lint_issue_content(&reordered);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("out of order")),
+            "required-property order is an error, got {:?}",
+            messages(&result),
+        );
+
+        // The `#+PROPERTY:` line goes AFTER the title on purpose. Put before
+        // it, the title rule ALSO fires — its message quotes the offending
+        // first line verbatim, so a `contains("#+PROPERTY")` assertion would
+        // pass with the drawer-syntax rule deleted, which is how this cell was
+        // vacuous when it was first written.
+        let inline_property =
+            ISSUE_SKELETON.replace("* Issue\n", "#+PROPERTY: status open\n\n* Issue\n");
+        let result = lint_issue_content(&inline_property);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("must use :PROPERTIES: block syntax")),
+            "drawer syntax is an error, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            !result.errors.iter().any(|e| e.message.contains("not the #+TITLE line")),
+            "and the title rule must not be what reported it: {:?}",
+            messages(&result),
+        );
+
+        // The title: a non-empty `#+TITLE:` as the first non-blank line.
+        let untitled =
+            ISSUE_SKELETON.replace("#+TITLE: A command reports success while erroring\n", "");
+        let result = lint_issue_content(&untitled);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("Missing #+TITLE")),
+            "a missing title is an error, got {:?}",
+            messages(&result),
+        );
+        let buried = ISSUE_SKELETON.replace(
+            "#+TITLE:",
+            "An introductory paragraph nobody asked for.\n\n#+TITLE:",
+        );
+        let result = lint_issue_content(&buried);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("not the #+TITLE line")),
+            "a title that is not the first non-blank line is an error, got {:?}",
+            messages(&result),
+        );
+
+        let drifted = ISSUE_SKELETON.replace(":recorded: 2026-10-07", ":recorded: 2026-09-30");
+        let result = lint_issue_content(&drifted);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("filename's date")),
+            "date agreement is an error, got {:?}",
+            messages(&result),
+        );
+
+        // And the extra property stays permitted AFTER the required four, so
+        // the drawer is still extensible.
+        let extended = ISSUE_SKELETON.replace("  :END:", "  :narrowed: 2026-10-07\n  :END:");
+        let result = lint_issue_content(&extended);
+        assert!(
+            result.errors.is_empty(),
+            "an extra property after the four is permitted, got {:?}",
+            messages(&result),
+        );
+
+        // THE CLOSING CLAUSE OF THE POSTURE, asserted as a set rather than per
+        // rule: over a corpus with no repository to resolve, NOTHING warns.
+        // `:observed_in:` ownership is the only advisory rule, and its
+        // diagnostic needs a resolvable destination, so every defect reachable
+        // from a bare path must land on the error side. A rule quietly added as
+        // a warning later fails here, which is the regression the posture
+        // principle exists to prevent and the reason this is a sweep and not a
+        // list.
+        for (what, content) in [
+            ("no Evidence", &no_evidence),
+            ("an empty Evidence", &empty_evidence),
+            ("a copied parenthetical", &parenthetical),
+            ("a reordered drawer", &reordered),
+            ("an inline property", &inline_property),
+            ("no title", &untitled),
+            ("a buried title", &buried),
+            ("a drifted date", &drifted),
+        ] {
+            let result = lint_issue_content(content);
+            assert!(
+                result.warnings.is_empty(),
+                "{what} must be an error and nothing else; the only advisory rule is \
+                 :observed_in: ownership, got {:?}",
+                messages(&result),
+            );
+            assert!(
+                !result.errors.is_empty(),
+                "{what} must be reported at all, got {:?}",
+                messages(&result),
+            );
+        }
+    }
+
+    /// Naming and structure validation reject what their families name.
+    ///
+    /// WHY THIS CELL EXISTS. `Issue-Files.md` § "Rule families, mirroring the
+    /// sibling" names four families, and the cells beside this one pin the
+    /// property-validation family almost entirely — the vocabulary, the
+    /// qualifier, the date, the ownership rule. Mutation testing after M1
+    /// landed found the other two largely unpinned: deleting the naming regex's
+    /// refusal, accepting a second `* Issue` section, never firing the
+    /// section-order rule, accepting an unlisted section before `* Related`,
+    /// and accepting a stubbed `* Suggested direction` all left every cell
+    /// green. Each is a clause of § "The structural bar" that M2 is specified
+    /// to raise `issue.confirmed` to, so an unpinned clause here is a clause
+    /// M2 inherits as already-working when it is not.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_naming_and_structure_validation_reject_what_their_families_name() {
+        // Premise: the skeleton under its conformant name is clean, so each
+        // arm below is attributable to the one thing it changed.
+        assert!(lint_issue_content(ISSUE_SKELETON).errors.is_empty());
+
+        // NAMING. The basename is `YYYY-MM-DD-<kebab-case-slug>.org`, and a
+        // name that is not is refused rather than silently skipped — the date
+        // in the name is the only record of when an issue was filed once the
+        // file is deleted.
+        let result = lint_issue_named(ISSUE_SKELETON, "not-an-issue.org");
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("does not match YYYY-MM-DD-<kebab-case-slug>")),
+            "a name outside the pattern is refused, got {:?}",
+            messages(&result),
+        );
+        // A name whose date-shaped prefix is not a calendar date fails as that,
+        // not as a pattern mismatch: `\d{4}-\d{2}-\d{2}` admits 2026-13-45.
+        let result = lint_issue_named(
+            &ISSUE_SKELETON.replace(":recorded: 2026-10-07", ":recorded: 2026-13-45"),
+            "2026-13-45-a-defect.org",
+        );
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("not a calendar date")),
+            "a date-shaped non-date fails as a date, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            !result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("does not match YYYY-MM-DD-<kebab-case-slug>")),
+            "and not as a pattern mismatch: {:?}",
+            messages(&result),
+        );
+        // Upper case and underscores are outside `[a-z0-9-]`, which is the
+        // charset the notification channel will accept the name under.
+        for refused in [
+            "2026-10-07-A-Defect.org",
+            "2026-10-07-a_defect.org",
+            "2026-10-07-.org",
+        ] {
+            assert!(
+                lint_issue_named(ISSUE_SKELETON, refused)
+                    .errors
+                    .iter()
+                    .any(|e| e.message.contains("does not match")),
+                "{refused} is outside the pattern",
+            );
+        }
+
+        // STRUCTURE: exactly one `* Issue` section. Two drawers is two answers
+        // to "what is this record's status", and the rules read the first.
+        let two_drawers = ISSUE_SKELETON.replace(
+            "* Observed",
+            "* Issue\n  :PROPERTIES:\n  :status: filed\n  :END:\n\n* Observed",
+        );
+        let result = lint_issue_content(&two_drawers);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("Found 2 '* Issue' sections")),
+            "a second drawer is refused, got {:?}",
+            messages(&result),
+        );
+
+        // STRUCTURE: an `* Issue` section with no drawer at all.
+        let no_drawer = ISSUE_SKELETON.replace(
+            "  :PROPERTIES:\n  :status: open\n  :recorded: 2026-10-07\n  \
+             :observed_in: agent-harbor @ d3e7c9e99c\n  \
+             :area: crates/ah-cli/src/lint.rs\n  :END:\n",
+            "",
+        );
+        let result = lint_issue_content(&no_drawer);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("carries no :PROPERTIES: drawer")),
+            "a drawerless '* Issue' is refused, got {:?}",
+            messages(&result),
+        );
+
+        // STRUCTURE: section order is the table's order.
+        let swapped = ISSUE_SKELETON
+            .replace("* Observed\n\n  It printed `ok` and exited 1.\n\n", "")
+            .replace(
+                "* Evidence",
+                "* Observed\n\n  It printed `ok` and exited 1.\n\n* Evidence",
+            );
+        let result = lint_issue_content(&swapped);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("is out of order")),
+            "`* Observed` after `* Expected` is out of order, got {:?}",
+            messages(&result),
+        );
+
+        // STRUCTURE: an unlisted section is permitted only after `* Related`.
+        let before = ISSUE_SKELETON.replace("* Related", "* Notes\n\n  An aside.\n\n* Related");
+        let result = lint_issue_content(&before);
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("is not one of the issue sections")),
+            "an unlisted section before `* Related` is refused, got {:?}",
+            messages(&result),
+        );
+        // And the control: the same section after it is fine, which is what
+        // keeps this a placement rule rather than a whitelist.
+        let after = format!("{ISSUE_SKELETON}\n* Notes\n\n  An aside.\n");
+        let result = lint_issue_content(&after);
+        assert!(
+            result.errors.is_empty(),
+            "an unlisted section after `* Related` is permitted, got {:?}",
+            messages(&result),
+        );
+
+        // STRUCTURE: an absent optional section is absent, not stubbed.
+        let stubbed = ISSUE_SKELETON.replace("* Related", "* Suggested direction\n\n* Related");
+        let result = lint_issue_content(&stubbed);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("is absent, not stubbed")),
+            "an empty `* Suggested direction` is refused, got {:?}",
+            messages(&result),
+        );
+    }
+
+    /// Every required property carries a value, and an extra one comes after
+    /// the four.
+    ///
+    /// Two clauses that look like the ordering rule beside them and are not.
+    /// The order check compares only the required four against each other, so
+    /// it says nothing about a drawer that leads with `:narrowed:`; and a
+    /// present-but-empty `:observed_in:` satisfies "present, in that order"
+    /// while answering nothing — § "The structural bar" clause 5 asks for both.
+    /// Mutations that deleted each left every cell green.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_a_required_property_must_carry_a_value_and_extras_come_after_the_four() {
+        for required in ["status", "recorded", "observed_in", "area"] {
+            let emptied = match required {
+                "status" => ISSUE_SKELETON.replace(":status: open", ":status:"),
+                "recorded" => ISSUE_SKELETON.replace(":recorded: 2026-10-07", ":recorded:"),
+                "observed_in" => ISSUE_SKELETON
+                    .replace(":observed_in: agent-harbor @ d3e7c9e99c", ":observed_in:"),
+                _ => ISSUE_SKELETON.replace(":area: crates/ah-cli/src/lint.rs", ":area:"),
+            };
+            let result = lint_issue_content(&emptied);
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|e| e.message == format!("Property ':{required}:' is empty")),
+                "an empty :{required}: is refused as empty, got {:?}",
+                messages(&result),
+            );
+        }
+
+        // The drawer stays extensible — asserted in the posture cell — but the
+        // extension goes AFTER the four, because the four are what a reader
+        // and the confirmation bar look for first.
+        let leading_extra = ISSUE_SKELETON.replace(
+            "  :status: open",
+            "  :narrowed: 2026-10-07\n  :status: open",
+        );
+        let result = lint_issue_content(&leading_extra);
+        assert!(
+            result.errors.iter().any(|e| {
+                e.message.contains("Additional property ':narrowed:'")
+                    && e.message.contains("before the four required properties")
+            }),
+            "an extra property before the four is refused, got {:?}",
+            messages(&result),
+        );
+        // And it is NOT reported as the required four being out of order,
+        // which they are not: one defect, one diagnostic.
+        assert!(
+            !result.errors.iter().any(|e| e.message.contains("out of order")),
+            "the four are still in order: {:?}",
+            messages(&result),
+        );
+    }
+
+    /// `:area:` path existence is opt-in, and judges only the path-shaped
+    /// entries.
+    ///
+    /// Opt-in for the reason the sibling spec makes the equivalent check
+    /// opt-in: the pre-commit hook runs plain `ah lint` and must not fail on a
+    /// path a record legitimately names ahead of time. And only the path-shaped
+    /// entries, because `:area:` is specified as "one or more paths **or
+    /// subsystem names**" and a subsystem name is not a path that can be made
+    /// to exist — a rule that demanded existence of every token would make
+    /// `--check-paths` unusable on the live corpus, every record of which mixes
+    /// the two.
+    ///
+    /// The fixture is a real directory tree rather than a string, because the
+    /// rule's whole content is a filesystem question asked relative to the
+    /// repository root the walk up from the file found.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_check_paths_is_opt_in_and_judges_only_the_path_shaped_area_entries() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(repo.join("issues")).expect("mkdir issues");
+        std::fs::create_dir_all(repo.join("crates/ah-cli/src")).expect("mkdir src");
+        std::fs::write(repo.join("crates/ah-cli/src/lint.rs"), "// real\n").expect("write");
+
+        let content = ISSUE_SKELETON.replace(
+            ":area: crates/ah-cli/src/lint.rs",
+            ":area: `crates/ah-cli/src/lint.rs` the dispatch, crates/ah-cli/src/gone.rs, \
+             reviewer supervision",
+        );
+        let path = repo.join("issues").join(ISSUE_NAME);
+        std::fs::write(&path, &content).expect("write the issue");
+        let lint = |check_paths: bool| {
+            let file = StatusFile::parse(&content, &path).expect("parses");
+            lint_issue(&file, &path, check_paths)
+        };
+
+        // Premise: the real path exists and the dangling one does not, so the
+        // difference below is the rule and not the fixture.
+        assert!(repo.join("crates/ah-cli/src/lint.rs").exists());
+        assert!(!repo.join("crates/ah-cli/src/gone.rs").exists());
+
+        // OFF by default: the hook stays fast and does not fail on a path a
+        // record names ahead of time.
+        let result = lint(false);
+        assert!(
+            result.errors.is_empty(),
+            "`:area:` existence must not be checked without --check-paths, got {:?}",
+            messages(&result),
+        );
+
+        // ON: the dangling path is named, and only it.
+        let result = lint(true);
+        let named: Vec<&String> = result
+            .errors
+            .iter()
+            .filter(|e| e.message.contains(":area: names"))
+            .map(|e| &e.message)
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "exactly the dangling path is reported, got {:?}",
+            messages(&result),
+        );
+        assert!(
+            named[0].contains("crates/ah-cli/src/gone.rs"),
+            "and it is the dangling one, got {:?}",
+            named,
+        );
+        // The subsystem name is not a path and must not be demanded to exist,
+        // which is the clause that keeps `--check-paths` usable at all.
+        assert!(
+            !messages(&result).iter().any(|m| m.contains("supervision")),
+            "a subsystem name is not a path, got {:?}",
+            messages(&result),
+        );
+    }
+
+    /// A Markdown issue is advisory while the directory is mid-migration and
+    /// rejected once the corpus around it has converted.
+    ///
+    /// The switch is the state of the directory and not a flag: a format with
+    /// two spellings is two formats, and the dual-read path is the thing most
+    /// likely to outlive its reason. See [`lint_markdown_issue`] for why the
+    /// specification's "when `issues/` holds no `.md`" is read as the three
+    /// states a directory can actually be in.
+    ///
+    /// @tag issues
+    /// @tag unit
+    #[test]
+    fn test_a_markdown_issue_is_advisory_while_the_directory_holds_one_and_rejected_once_it_does_not()
+     {
+        const MARKDOWN: &str = r#"# A command reports success while erroring
+
+|             |                              |
+| ----------- | ---------------------------- |
+| Status      | open                         |
+| Recorded    | 2026-10-07                   |
+| Observed in | agent-harbor @ d3e7c9e99c    |
+| Area        | crates/ah-cli/src/lint.rs    |
+
+## Observed
+
+It printed `ok` and exited 1.
+
+## Expected
+
+`specs/Thing.md` § "Exit status" says the two agree.
+
+## Evidence
+
+`ah thing --probe` printed the output quoted above.
+
+## Related
+
+None.
+"#;
+        let name = "2026-10-07-a-command-reports-success-while-erroring.md";
+        let root = tempfile::tempdir().expect("a temporary directory");
+
+        // Mid-migration: another `.md` is still unconverted beside it.
+        let mid = root.path().join("mid/issues");
+        std::fs::create_dir_all(&mid).expect("mkdir");
+        std::fs::write(mid.join(name), MARKDOWN).expect("write");
+        std::fs::write(mid.join("2026-10-06-another.md"), MARKDOWN).expect("write");
+        std::fs::write(mid.join("2026-10-05-converted.org"), ISSUE_SKELETON).expect("write");
+        let result = lint_markdown_issue(MARKDOWN, &mid.join(name), false);
+        assert!(
+            result.errors.is_empty(),
+            "a conformant Markdown issue is accepted during the migration, got {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>(),
+        );
+        assert!(
+            result.warnings.iter().any(|w| w.message.contains("deprecated-format")),
+            "and it is marked, got {:?}",
+            messages(&result),
+        );
+
+        // Not yet started: the whole corpus is still Markdown, so the lone file
+        // in a repository that has not converted stays advisory.
+        let unstarted = root.path().join("unstarted/issues");
+        std::fs::create_dir_all(&unstarted).expect("mkdir");
+        std::fs::write(unstarted.join(name), MARKDOWN).expect("write");
+        let result = lint_markdown_issue(MARKDOWN, &unstarted.join(name), false);
+        assert!(
+            result.errors.is_empty(),
+            "an unconverted corpus is advisory, got {:?}",
+            result.errors.iter().map(|e| &e.message).collect::<Vec<_>>(),
+        );
+
+        // Converted: the corpus around it is `.org` and this is the only `.md`.
+        let done = root.path().join("done/issues");
+        std::fs::create_dir_all(&done).expect("mkdir");
+        std::fs::write(done.join(name), MARKDOWN).expect("write");
+        std::fs::write(done.join("2026-10-05-converted.org"), ISSUE_SKELETON).expect("write");
+        let result = lint_markdown_issue(MARKDOWN, &done.join(name), false);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("is Markdown")),
+            "a .md in a converted directory is rejected, got {:?}",
+            messages(&result),
+        );
+
+        // The Markdown-era rules are the same rules read off the header table,
+        // not a non-emptiness check: `fixed` is refused there too.
+        let fixed = MARKDOWN.replace("| Status      | open", "| Status      | fixed");
+        let result = lint_markdown_issue(&fixed, &mid.join(name), false);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("Invalid Status 'fixed'")),
+            "the vocabulary clause reads the Status cell, got {:?}",
+            messages(&result),
+        );
+        // And `in-progress` is the Markdown spelling of `in_progress`.
+        let hyphenated = MARKDOWN.replace("| Status      | open", "| Status      | in-progress");
+        assert!(
+            lint_markdown_issue(&hyphenated, &mid.join(name), false).errors.is_empty(),
+            "in-progress is the Markdown-era spelling",
+        );
+
+        // The POSTURE is per rule, not per spelling of the format: the two
+        // rules the conversion emptied fail on this side too. What stays
+        // advisory about a `.md` is the deprecated-format marker — that the
+        // file has not been converted — and not whether the record is
+        // conformant.
+        let no_evidence = MARKDOWN.replace(
+            "## Evidence\n\n`ah thing --probe` printed the output quoted above.\n\n",
+            "",
+        );
+        let result = lint_markdown_issue(&no_evidence, &mid.join(name), false);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("## Evidence")),
+            "a missing Evidence section is an error in the Markdown era too, got {:?}",
+            messages(&result),
+        );
+        let parenthetical = MARKDOWN.replace(
+            "## Related",
+            "## Suggested direction (optional)\n\nMake them agree.\n\n## Related",
+        );
+        let result = lint_markdown_issue(&parenthetical, &mid.join(name), false);
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("parenthetical")),
+            "the copied parenthetical is an error in the Markdown era too, got {:?}",
+            messages(&result),
+        );
+        // And the marker itself is still the advisory part, so a conformant
+        // unconverted record is reported without blocking anything.
+        assert!(
+            result.warnings.iter().any(|w| w.message.contains("deprecated-format")),
+            "the deprecated-format marker stays advisory, got {:?}",
+            messages(&result),
         );
     }
 }

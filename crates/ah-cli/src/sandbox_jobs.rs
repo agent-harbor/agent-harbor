@@ -10,15 +10,15 @@
 //! - **Daemon side** — [`open_daemon_manager`] builds the
 //!   [`SandboxJobManager`] the per-user daemon installs on its `AppState`. Its
 //!   `local-sandbox` substrate runs every job through [`launcher_argv`], i.e.
-//!   `ah agent sandbox <SandboxJobOptions::to_cli_args()> -- <command…>`.
-//! - **Client side** — [`run_via_daemon`] is `ah agent sandbox --via-daemon`:
+//!   `ah sandbox <SandboxJobOptions::to_cli_args()> -- <command…>`.
+//! - **Client side** — [`run_via_daemon`] is `ah sandbox --via-daemon`:
 //!   it turns the CLI flags into the same [`CreateSandboxJobRequest`]
 //!   (via [`job_request_from_args`]), auto-starts the daemon, launches through
 //!   REST, streams the job's output and exits with its exit code.
 //!
-//! Because the daemon re-enters the very same `ah agent sandbox` launcher, a
+//! Because the daemon re-enters the very same `ah sandbox` launcher, a
 //! job started from the CLI, one started by a raw REST `POST`, and a direct
-//! `ah agent sandbox` run with the same options get the same sandbox.
+//! `ah sandbox` run with the same options get the same sandbox.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -58,7 +58,7 @@ fn local_sandbox_isolation() -> Vec<String> {
 
 /// The single translation from a job to the sandbox launcher argv.
 pub fn launcher_argv(ah_exe: &Path, spec: &SpawnSpec) -> Vec<OsString> {
-    let mut argv: Vec<OsString> = vec![ah_exe.into(), "agent".into(), "sandbox".into()];
+    let mut argv: Vec<OsString> = vec![ah_exe.into(), "sandbox".into()];
     argv.extend(spec.options.to_cli_args().into_iter().map(OsString::from));
     argv.push("--command-status-file".into());
     argv.push(spec.command_status_path.clone().into_os_string());
@@ -123,7 +123,7 @@ pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
     Ok(manager)
 }
 
-/// Whether `ah agent sandbox` should go through the daemon.
+/// Whether `ah sandbox` should go through the daemon.
 pub fn wants_daemon(args: &SandboxRunArgs) -> bool {
     args.via_daemon
         || args.detach
@@ -137,7 +137,7 @@ fn parse_opt_bool(flag: &str, value: &Option<String>) -> Result<Option<bool>> {
         .transpose()
 }
 
-/// Translate `ah agent sandbox` flags into a job request. Flags that only make
+/// Translate `ah sandbox` flags into a job request. Flags that only make
 /// sense for an interactive, in-process sandbox are rejected rather than
 /// silently dropped.
 pub fn job_request_from_args(
@@ -258,7 +258,7 @@ fn forwarded_stdin() -> Result<Option<String>> {
         .context("--via-daemon forwards only UTF-8 stdin")
 }
 
-/// `ah agent sandbox --via-daemon | --detach`.
+/// `ah sandbox --via-daemon | --detach`.
 pub async fn run_via_daemon(args: &SandboxRunArgs, config: &crate::config::Config) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to get current working directory")?;
     let stdin = if args.detach {
@@ -418,7 +418,6 @@ mod tests {
             argv,
             [
                 "/bin/ah",
-                "agent",
                 "sandbox",
                 "--mode",
                 "static",

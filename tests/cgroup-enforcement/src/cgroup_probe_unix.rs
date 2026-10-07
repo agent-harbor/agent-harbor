@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! In-sandbox evidence probe used by the real `ah agent sandbox` E2E.
+//! In-sandbox evidence probe used by the real `ah sandbox` E2E.
 //!
 //! Unix-only body of the `cgroup_probe` binary; see `cgroup_probe.rs` for the
 //! platform dispatch and why the boundary is declared here rather than left

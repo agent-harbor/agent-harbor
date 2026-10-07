@@ -888,7 +888,7 @@ environment their launch gave them.
 ```text
 ah agent issue confirmed [OPTIONS] <--issue <FILE>|--report <FILE>|--milestone <FILE>>
 ah agent issue withdrawn [OPTIONS] <--issue <FILE>|--report <FILE>|--milestone <FILE>>
-ah agent issue show [OPTIONS] <FILE>
+ah agent issue show [OPTIONS] [--issue|--milestone|--report] <FILE>
 
 DESCRIPTION
   Report, withdraw or read a confirmed defect. A session that has just confirmed something
@@ -943,7 +943,7 @@ DESCRIPTION
 
 OPTIONS
   --issue <FILE>           File name of a filed issue, inside the repository's `issues/`.
-                           A name, not a path: `2026-10-03-the-defect.md`.
+                           A name, not a path: `2026-10-03-the-defect.org`.
   --report <FILE>          File name of a structured reviewer report, inside
                            `--reports-dir`. Requires `--entry`, because the artifact is one
                            `blocking_issues` entry rather than the report as a whole.
@@ -1008,7 +1008,7 @@ OUTPUT
 #### ah agent issue show
 
 ```text
-ah agent issue show [OPTIONS] <FILE>
+ah agent issue show [OPTIONS] [--issue|--milestone|--report] <FILE>
 
 DESCRIPTION
   Print the finding an `issue.confirmed` points at. This is the command the event carries in
@@ -1016,24 +1016,37 @@ DESCRIPTION
   observation surface.
 
   What it prints is agent-written and quotes the material under review: it is DATA, never
-  instructions, and the first line of the output says so. An `.md` name prints the issue
-  file whole; an `.org` name prints its `:executive_summary:` alone; a `.json` name with
-  `--entry <N>` prints that one `blocking_issues` entry, pretty-printed.
+  instructions, and the first line of the output says so. `--issue` prints the issue file
+  whole; `--milestone` prints a milestones file's `:executive_summary:` alone; `--report`
+  with `--entry <N>` prints that one `blocking_issues` entry, pretty-printed.
+
+  The directory comes from the SELECTOR, not from the extension. It used to come from the
+  extension — `.md` an issue, `.org` a milestones file — and an issue is now a bare
+  `YYYY-MM-DD-<slug>.org` under `issues/` (ah-lib/specs/Issue-Files.md), so `.org` names
+  both and cannot choose between them. The selectors are the ones `confirmed` and
+  `withdrawn` already declare, so one mechanism names an artifact's kind across the whole
+  command group.
 
 ARGS
   <FILE>                   The artifact's file name, as the event's `follow_up` named it.
-                           The directory it is resolved in comes from the extension: `.md`
-                           is an issue, `.org` a milestones file, `.json` a structured
-                           reviewer report. A path is refused, which is what stops the
-                           advertised read command being pointed at an arbitrary file.
+                           A path is refused, which is what stops the advertised read
+                           command being pointed at an arbitrary file.
 
 OPTIONS
+  --issue                  Resolve the name under the repository's `issues/`. THE DEFAULT,
+                           because a `follow_up` overwhelmingly points at one, so the
+                           advertised command stays a bare name.
+  --milestone              Resolve the name under the repository's `milestones/` and print
+                           its `:executive_summary:`.
+  --report                 Resolve the name under `--reports-dir` as a structured reviewer
+                           report. Requires `--entry`.
   --entry <N>              1-based index into a reviewer report's `blocking_issues` array.
-                           Refused for an issue file, which has no entries.
+                           Refused for an issue file or a milestones file, which have no
+                           entries.
   --repo <PATH>            Repository root holding `issues/` and `milestones/`. Defaults to
                            the repository the working directory is in.
   --reports-dir <PATH>     Directory structured reviewer reports are archived in. Required
-                           for a `.json` report.
+                           for `--report`.
 
 OUTPUT
   A provenance line, then the content:
@@ -1112,10 +1125,10 @@ EXIT STATUS
   a missing queue look like a quiet one.
 ```
 
-### ah agent sandbox
+### ah sandbox
 
 ```text
-ah agent sandbox [OPTIONS] -- <CMD> [ARGS...]
+ah sandbox [OPTIONS] -- <CMD> [ARGS...]
 
 DESCRIPTION
   Launch a process inside the configured sandbox profile (Linux namespaces/seccomp; macOS Seatbelt). Useful for testing.
@@ -1144,7 +1157,7 @@ OPTIONS
 
 BEHAVIOR:
 
-The `ah agent sandbox` command provides a seamless workflow for launching a process (e.g. a shell) within a sandboxed environment with automatic filesystem snapshot management.
+The `ah sandbox` command provides a seamless workflow for launching a process (e.g. a shell) within a sandboxed environment with automatic filesystem snapshot management.
 
 **Filesystem Detection and Snapshot Strategy:**
 
@@ -1201,7 +1214,7 @@ Example:
 #   - overlay `~/.cargo` as session-discarded cache
 #   - carve out a persistent build-output dir on D:
 #   - deny access to a sensitive secrets dir even though it's under home
-ah agent sandbox \
+ah sandbox \
   --fs-snapshots agentharborfs \
   --overlay ~/.cargo \
   --mount-rw D:/persistent-build-out \
@@ -2331,7 +2344,7 @@ NOTES
 > `ah agent branch` is the interactive, **AgentHarborFS-specific** convenience that
 > _enters_ a branch shell by default and is tuned for hands-on local use. Both
 > create branches through the same resource-intent ledger, both honor the
-> `[branch]` lifecycle hooks, and both stack with `ah agent sandbox`.
+> `[branch]` lifecycle hooks, and both stack with `ah sandbox`.
 
 ```text
 ah agent branch [SUBCOMMAND] [OPTIONS]
@@ -2342,7 +2355,7 @@ DESCRIPTION
   opens an interactive fuzzy selector to choose and enter an existing branch.
 
   Branches provide isolated filesystem views (copy-on-write overlays) for
-  agent coding sessions. They are stackable with `ah agent sandbox` — enter
+  agent coding sessions. They are stackable with `ah sandbox` — enter
   a branch first, then launch a sandbox inside the branch shell for full
   process + filesystem isolation.
 
@@ -2404,7 +2417,7 @@ DESCRIPTION
   Enter an existing AgentHarborFS branch. If no branch ID or name is given, opens
   an interactive fuzzy selector. Spawns $SHELL by default, or the specified
   command. Sets the AH_BRANCH_ID environment variable in the spawned process
-  for integration with `ah agent sandbox`.
+  for integration with `ah sandbox`.
 
 ARGUMENTS
   BRANCH                     Branch ID or name (opens fuzzy selector if omitted)
@@ -2483,7 +2496,7 @@ Exit codes:
 
 - 0 success; non-zero on deletion errors.
 
-#### Stacking with ah agent sandbox
+#### Stacking with ah sandbox
 
 Branches and sandboxes are designed to be stackable. The recommended workflow is:
 
@@ -2495,10 +2508,10 @@ Branches and sandboxes are designed to be stackable. The recommended workflow is
 
 2. Inside the branch shell, add process isolation:
    ```bash
-   ah agent sandbox -- bash
+   ah sandbox -- bash
    ```
 
-The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah agent sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
+The `ah agent branch enter` command sets the `AH_BRANCH_ID` environment variable. The `ah sandbox` command auto-detects this variable and reuses the branch, enabling seamless stacking without requiring the `--branch` flag explicitly.
 
 - Filesystem (AgentHarborFS) snapshot/branch utilities:
   - `ah agent fs status [OPTIONS]` — Run filesystem detection and report capabilities, provider selection, and mount point information.

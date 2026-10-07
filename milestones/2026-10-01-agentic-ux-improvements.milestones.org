@@ -2559,8 +2559,8 @@
       status: passing
       file: crates/ah-notification-routing/src/agent_session_producers.rs
 
-    - test_name: the_extension_chooses_the_directory_the_name_is_resolved_in
-      description: `ah agent issue show` resolves .md under issues/, .org under milestones/ and .json as a reviewer report needing --entry, and refuses anything else. Fails if the advertised read command can be pointed at an arbitrary file
+    - test_name: test_the_selector_chooses_the_directory_and_issue_is_the_default
+      description: `ah agent issue show` resolves a bare name under issues/ with no selector, under milestones/ with --milestone and as a reviewer report needing --entry with --report, and refuses anything else. Fails if the advertised read command can be pointed at an arbitrary file. Renamed from the_extension_chooses_the_directory_the_name_is_resolved_in by M1 of milestones/2026-10-07-agentic-issue-tracking.milestones.org: an issue is now a bare .org, so the extension names both an issue and a milestones file and cannot choose between them
       status: passing
       file: crates/ah-cli/src/agent/issue.rs
 

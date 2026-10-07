@@ -61,7 +61,7 @@ use std::time::Duration;
 /// These are pure metadata round-trips: against a healthy mount they complete
 /// in microseconds no matter how large the filesystem or how loaded the box,
 /// so a probe that has not answered in 15 s is wedged, not busy. Keeping this
-/// bound tight is what turns the observed failure — a fresh `ah agent sandbox`
+/// bound tight is what turns the observed failure — a fresh `ah sandbox`
 /// sitting silently past 100 s on `control_path.exists()` against a suspended
 /// host — into a prompt, named error.
 pub const DEFAULT_PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(15);

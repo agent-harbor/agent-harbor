@@ -504,6 +504,32 @@ the `Thought` is observed, MUST replay as `ToolResult` then `Thought` (never
 reversed); and a `Thought` with no preceding pending event still flushes
 immediately.
 
+**"Original event order" means CAUSAL order, not byte order, for a session
+format that threads its records.** A format whose records name their
+predecessor — Claude Code's and Qwen's `parentUuid` chains — states its own
+order explicitly, and that statement outranks the order its batches happened
+to reach the file. Claude Code 2.1.272 has been observed writing a turn's
+entire post-response batch (`assistant`, its `prompt_snapshot` attachment, the
+`turn_duration` record) ahead of its entire pre-response batch
+(`file-history-snapshot`, `user`, the attachment chain the assistant threads
+onto), with the chain intact throughout. A watcher that forwarded in byte order
+would publish the answer before the prompt, and the fusion layer — which stamps
+its own detection time rather than reading the thread — would inherit the
+inversion.
+
+For such formats the **session watcher** restores the causal order before it
+forwards anything: it holds a record whose parent it has not yet seen and
+releases it, with its descendants, as soon as the parent arrives. The hold is
+**bounded** (`ParentChainGate::CAUSAL_HOLD_LIMIT`, equal to the fusion
+correlation timeout and below the watcher drain budget), so a record whose
+parent lives in another file — a resumed or forked session, or a compaction
+root — is released in byte order rather than held forever, with a warning
+naming the missing parent. A watcher that is still holding records is **not
+caught up**, so a drain must not stop it. Released events are re-stamped so
+their detection timestamps never run backwards. Conformance: a transcript whose
+child batch physically precedes its parent batch, delivered in a single write,
+MUST be forwarded parent-batch-first.
+
 #### Outbound Secret Shielding Events
 
 When Outbound Secret Shielding is active (see
@@ -810,13 +836,13 @@ their own tool_use_id.
 
 ### Agent-Specific Considerations
 
-| Agent       | Session File Format                            | Tool Use ID Available                                      | Sub-Agent Mechanism                   | Timing Characteristics                                                                                                       |
-| ----------- | ---------------------------------------------- | ---------------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | JSONL with `parentUuid` threading              | Yes (`tool_use_id` on entries)                             | `Task` tool, `isSidechain` flag       | Session file updated synchronously within same process                                                                       |
-| Codex       | Rollout JSONL                                  | Yes (`id` on function_call entries)                        | Nested function_call                  | Session file updated after tool completion                                                                                   |
-| OpenCode    | Multi-file JSON (1.1.x)                        | Yes (`tool_call_id` on tool messages)                      | None currently                        | Session files updated periodically                                                                                           |
-| Goose       | JSONL with `toolRequest`/`toolResponse`        | Yes (`id` on toolRequest)                                  | None currently                        | Session file updated per-turn                                                                                                |
-| Grok Build  | JSONL (`chat_history.jsonl` + `updates.jsonl`) | Yes (`tool_calls[].id` / `tool_call_id`; ACP `toolCallId`) | `session_kind: "subagent"` child dirs | `updates.jsonl` streams during turn; `chat_history.jsonl` appends post-tool batch (fusion: expect shim-before-file ordering) |
+| Agent       | Session File Format                            | Tool Use ID Available                                      | Sub-Agent Mechanism                   | Timing Characteristics                                                                                                                                                                                                                                                  |
+| ----------- | ---------------------------------------------- | ---------------------------------------------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | JSONL with `parentUuid` threading              | Yes (`tool_use_id` on entries)                             | `Task` tool, `isSidechain` flag       | Written in per-turn BATCHES whose flush order is not stable: 2.1.272 has been observed writing the whole post-response batch before the whole pre-response batch. Causal order is the `parentUuid` chain and the watcher restores it (see the monotonic-ordering rule). |
+| Codex       | Rollout JSONL                                  | Yes (`id` on function_call entries)                        | Nested function_call                  | Session file updated after tool completion                                                                                                                                                                                                                              |
+| OpenCode    | Multi-file JSON (1.1.x)                        | Yes (`tool_call_id` on tool messages)                      | None currently                        | Session files updated periodically                                                                                                                                                                                                                                      |
+| Goose       | JSONL with `toolRequest`/`toolResponse`        | Yes (`id` on toolRequest)                                  | None currently                        | Session file updated per-turn                                                                                                                                                                                                                                           |
+| Grok Build  | JSONL (`chat_history.jsonl` + `updates.jsonl`) | Yes (`tool_calls[].id` / `tool_call_id`; ACP `toolCallId`) | `session_kind: "subagent"` child dirs | `updates.jsonl` streams during turn; `chat_history.jsonl` appends post-tool batch (fusion: expect shim-before-file ordering)                                                                                                                                            |
 
 All agents write tool_use_id in their session files, so the correlation
 key is universally available. The timing of session file updates varies,

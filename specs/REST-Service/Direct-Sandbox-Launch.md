@@ -24,10 +24,10 @@ ephemeral jobs on Agent Harbor, as motivated in
 
 The endpoints live in the **same** REST service that the per-user daemon (`ah
 daemon serve`) and `ah server` already host. No new daemon is introduced. The
-`ah agent sandbox` CLI shares this code path: with `--via-daemon` it
+`ah sandbox` CLI shares this code path: with `--via-daemon` it
 auto-starts the local daemon (per [Auto-Daemonization](../Auto-Daemonization.md))
 and launches through these endpoints; the daemon's `local-sandbox` substrate in
-turn runs the job through the very same `ah agent sandbox` launcher. The two
+turn runs the job through the very same `ah sandbox` launcher. The two
 entry points therefore produce the same sandbox (see
 [CLI ≡ REST equivalence](#cli--rest-equivalence)).
 
@@ -67,7 +67,7 @@ Non-goals:
   **ephemeral**: the substrate instance (sandbox, VM, cloud VM) is created for
   the job and destroyed with it; it is never reused across jobs (R2).
 - **Substrate** — where the job runs:
-  - `local-sandbox` — an `ah agent sandbox` on the serving host (Linux: user/PID/
+  - `local-sandbox` — an `ah sandbox` on the serving host (Linux: user/PID/
     mount/network namespaces + a delegated cgroup scope; macOS/Windows: the
     platform sandbox of [Sandbox Profiles](../Sandbox-Profiles.md)).
   - `vm` — a local VM created through GOSTI (AH1).
@@ -147,10 +147,10 @@ code and logs, and becomes a tombstone on `DELETE` or when its TTL elapses.
 ### Exit codes
 
 `exitCode` is the exit status of the job's launcher. For `local-sandbox` that is
-`ah agent sandbox`, whose stable CLI contract is `0` when the command succeeded
+`ah sandbox`, whose stable CLI contract is `0` when the command succeeded
 and `1` when it failed; the command's own code is also reported on the job's
 stderr (`Child process exited with code N`). A launcher killed by signal `N`
-reports `128 + N`. Direct `ah agent sandbox`, `--via-daemon` and a raw `POST`
+reports `128 + N`. Direct `ah sandbox`, `--via-daemon` and a raw `POST`
 therefore all observe the same `exitCode`.
 
 The job command's **own** status is reported separately, so a caller can tell
@@ -167,7 +167,7 @@ command (today: everything but `local-sandbox` on Linux). The server attaches
 no meaning to the values; interpreting them is the caller's business.
 
 The launcher records the status in a file the server names with the hidden
-`ah agent sandbox --command-status-file PATH` flag (`{"exitCode":N}` or
+`ah sandbox --command-status-file PATH` flag (`{"exitCode":N}` or
 `{"signal":S}`, written atomically after the command ends). The direct CLI
 path writes the same record when given the flag, so CLI-path ≡ REST-path holds
 for the command's status too.
@@ -370,11 +370,11 @@ Signing rules:
   Values are treated as secrets: never logged, never echoed back.
 - `workingDirectory` (optional) — a host path that becomes the sandbox
   workspace (copy-on-write where a snapshot provider exists, exactly as with
-  `ah agent sandbox`). When omitted, the server creates a fresh, empty,
+  `ah sandbox`). When omitted, the server creates a fresh, empty,
   per-job directory and deletes it on teardown.
 - `labels` — string map, ≤ 64 entries; keys `[a-z0-9._/-]{1,63}`, values ≤ 256
   chars. Used for filtering and as owner tags (R1).
-- `sandbox` — the non-interactive subset of the `ah agent sandbox` options.
+- `sandbox` — the non-interactive subset of the `ah sandbox` options.
   Jobs always run in `static` mode with the escape hatch disabled
   (`--no-escape`); dynamic mode is rejected.
 - `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
@@ -546,10 +546,10 @@ written: nothing was recorded, nothing can leak.
 
 ## CLI ≡ REST equivalence
 
-The `ah agent sandbox` command offers a client path onto these endpoints
+The `ah sandbox` command offers a client path onto these endpoints
 (`--via-daemon`, `--detach`). Its flags, stdin/environment forwarding and exit
 status are specified in the CLI specification
-[`specs/CLI/agent-sandbox.md`](../CLI/agent-sandbox.md). The domain contract is:
+[`specs/CLI/sandbox.md`](../CLI/sandbox.md). The domain contract is:
 
 - **One request model.** The CLI client builds the same
   `CreateSandboxJobRequest` a REST caller sends. The `local-sandbox`
@@ -594,7 +594,7 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 | `local-sandbox` substrate (Linux)                              | AH2 — implemented                                   |
 | `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                        |
 | signed capability manifest + labels                            | AH2 — implemented                                   |
-| `ah agent sandbox --via-daemon/--detach`                       | AH2 — implemented                                   |
+| `ah sandbox --via-daemon/--detach`                       | AH2 — implemented                                   |
 | `vm` substrate                                                 | AH1 — returns `501` until then                      |
 | `cloud-vm` substrate, cloud reconcile source, cost reconcile   | AH1 + AH6 — `501` until then                        |
 | ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir) |

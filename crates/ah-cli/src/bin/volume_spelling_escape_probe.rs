@@ -11,7 +11,7 @@
 //! through an NT **volume-device** / **volume-GUID** / **GLOBALROOT** spelling
 //! that bypasses the § 5.8 drive-letter device map.
 //!
-//! Launched from inside `ah agent sandbox --fs-snapshots
+//! Launched from inside `ah sandbox --fs-snapshots
 //! agentharborfs-interpose` by
 //! `e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape`.
 //!

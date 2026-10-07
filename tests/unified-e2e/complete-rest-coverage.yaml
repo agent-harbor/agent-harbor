@@ -863,6 +863,74 @@ endpoints:
   # Chat-install placement-info (AMPA-v1.1.milestones.org E.2)
   - endpoint: GET /api/v1/chat-installs/{param}/placement-info
     scenarios: [complete-rest-ampa-v1-1-e2-chat-install-placement-info]
+  # Local credentials REST API (Credential-Automation M12) — every route is
+  # metadata-only; the tests assert the never-plaintext invariant on the wire.
+  - endpoint: GET /api/v1/credentials
+    scenarios:
+      [
+        test_credentials_list_returns_per_executor_health_never_plaintext,
+        e2e_refresh_endpoint_triggers_relogin,
+      ]
+  - endpoint: GET /api/v1/credentials/{id}
+    scenarios:
+      [
+        test_credentials_list_returns_per_executor_health_never_plaintext,
+        test_credentials_browser_session_reset_and_delete_are_metadata_only,
+      ]
+  - endpoint: DELETE /api/v1/credentials/{id}
+    scenarios: [test_credentials_browser_session_reset_and_delete_are_metadata_only]
+  - endpoint: POST /api/v1/credentials/{id}/verify
+    scenarios: [test_credentials_verify_reports_a_verdict_and_never_plaintext]
+  - endpoint: POST /api/v1/credentials/{id}/refresh
+    scenarios: [e2e_refresh_endpoint_triggers_relogin]
+  - endpoint: GET /api/v1/credentials/{id}/2fa
+    scenarios: [test_credentials_2fa_round_trip_never_returns_factor_material]
+  - endpoint: POST /api/v1/credentials/{id}/2fa
+    scenarios: [test_credentials_2fa_round_trip_never_returns_factor_material]
+  - endpoint: DELETE /api/v1/credentials/{id}/2fa/{factor_id}
+    scenarios: [test_credentials_2fa_round_trip_never_returns_factor_material]
+  - endpoint: GET /api/v1/credentials/{id}/browser-session
+    scenarios: [test_credentials_browser_session_reset_and_delete_are_metadata_only]
+  - endpoint: POST /api/v1/credentials/{id}/browser-session
+    scenarios: [test_credentials_browser_session_reset_and_delete_are_metadata_only]
+  - endpoint: POST /api/v1/credentials/{id}/reset
+    scenarios: [test_credentials_browser_session_reset_and_delete_are_metadata_only]
+  # Session-leadership migration (Session-Leadership-Migration) — the REST route
+  # `ah agent command switch-os` drives.
+  - endpoint: POST /api/v1/sessions/{id}/switch-os
+    scenarios:
+      [
+        e2e_switch_os_rest_migrates_session_to_target,
+        e2e_switch_os_rest_refuses_when_the_flushed_history_is_not_held,
+        e2e_switch_os_rest_is_not_implemented_without_wiring,
+        e2e_switch_os_rest_rejects_an_unknown_session,
+      ]
+  # Direct sandbox-job launch + signed capability manifest (AH4) — raw REST
+  # calls against a real daemon, the way the GARM provider launches jobs.
+  - endpoint: GET /api/v1/sandbox/capabilities
+    scenarios: [t_ah_rest_direct_launch]
+  - endpoint: POST /api/v1/sandbox-jobs
+    scenarios:
+      [
+        t_ah_rest_direct_launch,
+        t_ah_rest_direct_launch_isolation,
+        t_ah_rest_direct_launch_fs_isolation,
+      ]
+  - endpoint: GET /api/v1/sandbox-jobs
+    scenarios: [t_ah_rest_direct_launch]
+  - endpoint: GET /api/v1/sandbox-jobs/{job}
+    scenarios:
+      [
+        t_ah_rest_direct_launch,
+        t_ah_rest_direct_launch_isolation,
+        t_ah_rest_direct_launch_fs_isolation,
+      ]
+  - endpoint: DELETE /api/v1/sandbox-jobs/{job}
+    scenarios: [t_ah_rest_direct_launch, t_ah_rest_direct_launch_isolation]
+  - endpoint: GET /api/v1/sandbox-jobs/{job}/logs
+    scenarios: [t_ah_rest_direct_launch, t_ah_rest_direct_launch_isolation]
+  - endpoint: POST /api/v1/sandbox-jobs/cleanup
+    scenarios: [t_ah_rest_direct_launch]
 taskDetailsFeatures:
   - feature: task-details-session-dag-and-selected-leaf
     scenarios:

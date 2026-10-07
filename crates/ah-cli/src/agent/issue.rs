@@ -479,13 +479,31 @@ impl WithdrawnArgs {
 
 /// `ah agent issue show`.
 #[derive(Args, Clone, Debug)]
+#[command(group(ArgGroup::new("shown-artifact").required(false).multiple(false)))]
 pub struct ShowArgs {
     /// The artifact's file name, as the event's `follow_up` named it.
     ///
-    /// The directory it is resolved in comes from the extension: `.md` is an
-    /// issue, `.org` a milestones file, `.json` a structured reviewer report.
+    /// The directory it is resolved in comes from the selector, not from the
+    /// extension: with issues as `.org`
+    /// (`ah-lib/specs/Issue-Files.md` § "The extension is `.org`") the
+    /// extension names both an issue and a milestones file, so it cannot
+    /// choose between them.
     #[arg(value_name = "FILE")]
     pub name: String,
+
+    /// Resolve the name under the repository's `issues/`. The default.
+    #[arg(long, group = "shown-artifact")]
+    pub issue: bool,
+
+    /// Resolve the name under the repository's `milestones/` and print its
+    /// `:executive_summary:`.
+    #[arg(long, group = "shown-artifact")]
+    pub milestone: bool,
+
+    /// Resolve the name under `--reports-dir` as a structured reviewer report.
+    /// Requires `--entry`.
+    #[arg(long, group = "shown-artifact", requires = "entry")]
+    pub report: bool,
 
     /// 1-based index into a reviewer report's `blocking_issues` array.
     #[arg(long, value_name = "N")]
@@ -551,26 +569,19 @@ impl ShowArgs {
     }
 
     /// The artifact this name denotes, with the directory chosen by the
-    /// extension.
+    /// selector.
+    ///
+    /// WHY NOT THE EXTENSION. It used to be: `.md` was an issue, `.org` a
+    /// milestones file, `.json` a report. An issue is now a bare `.org` under
+    /// `issues/`, so `.org` names both an issue and a milestones file and the
+    /// inference is ambiguous for the one caller that matters — a reader
+    /// following an `issue.confirmed` event's `follow_up`. The selectors are
+    /// the ones `confirmed` already declares as an `ArgGroup`, so one mechanism
+    /// names an artifact's kind across the whole command group, and `--issue`
+    /// is the default because `issues/` is what a `follow_up` points at.
     fn artifact(&self) -> Result<ConfirmedArtifact> {
         let name = self.name.trim();
-        if name.ends_with(".md") {
-            if self.entry.is_some() {
-                bail!("--entry applies to a reviewer report, not to an issue file");
-            }
-            return Ok(ConfirmedArtifact::IssueFile {
-                file: ArtifactName::issue(name)?,
-            });
-        }
-        if name.ends_with(".org") {
-            if self.entry.is_some() {
-                bail!("--entry applies to a reviewer report, not to a milestones file");
-            }
-            return Ok(ConfirmedArtifact::ExecutiveSummary {
-                milestone: ArtifactName::milestone(name)?,
-            });
-        }
-        if name.ends_with(".json") {
+        if self.report {
             return Ok(ConfirmedArtifact::BlockingIssue {
                 report: ArtifactName::report(name)?,
                 entry: self
@@ -578,10 +589,23 @@ impl ShowArgs {
                     .context("a reviewer report needs --entry <N>: the artifact is one entry")?,
             });
         }
-        bail!(
-            "{name:?} names no artifact this channel points at: an issue is `.md`, a milestones \
-             file `.org`, a structured reviewer report `.json`"
-        )
+        if self.milestone {
+            if self.entry.is_some() {
+                bail!("--entry applies to a reviewer report, not to a milestones file");
+            }
+            return Ok(ConfirmedArtifact::ExecutiveSummary {
+                milestone: ArtifactName::milestone(name)?,
+            });
+        }
+        if self.entry.is_some() {
+            bail!("--entry applies to a reviewer report, not to an issue file");
+        }
+        Ok(ConfirmedArtifact::IssueFile {
+            file: ArtifactName::issue(name).context(
+                "an issue is a bare YYYY-MM-DD-<slug>.org under issues/; pass --milestone for a \
+                 milestones file or --report --entry <N> for a reviewer report",
+            )?,
+        })
     }
 }
 
@@ -619,45 +643,136 @@ fn confirming_session_from(flag: Option<&str>, from_environment: Option<String>)
 mod tests {
     use super::*;
 
-    /// `show` resolves a name in the directory its extension implies, and
-    /// refuses anything else — including a path, which is what stops the
-    /// advertised read command being pointed at an arbitrary file.
+    /// `show` resolves a name in the directory the **selector** names, and
+    /// `--issue` is what no selector means.
     ///
+    /// This replaces `the_extension_chooses_the_directory_the_name_is_resolved_in`,
+    /// which asserted the mapping `.md` ⇒ issue / `.org` ⇒ milestones file. An
+    /// issue is now a bare `.org` under `issues/`
+    /// (`ah-lib/specs/Issue-Files.md`), so `.org` names both and the extension
+    /// cannot choose. The assertion that a path is refused is kept verbatim,
+    /// because it is what stops the advertised read command being pointed at an
+    /// arbitrary file and it is independent of the change.
+    ///
+    /// @tag issues
     /// @tag notifications
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
-    fn the_extension_chooses_the_directory_the_name_is_resolved_in() {
-        let show = |name: &str, entry: Option<usize>| {
+    fn test_the_selector_chooses_the_directory_and_issue_is_the_default() {
+        let show = |name: &str, selector: &str, entry: Option<usize>| {
             ShowArgs {
                 name: name.to_string(),
+                issue: selector == "issue",
+                milestone: selector == "milestone",
+                report: selector == "report",
                 entry,
                 workspace: WorkspaceArgs::default(),
             }
             .artifact()
         };
+
+        // No selector is `--issue`, and the name it resolves is the `.org` the
+        // migration produced — the premise of everything below, asserted
+        // before the conclusions.
         assert!(matches!(
-            show("2026-10-03-a.md", None).expect("an issue"),
+            show("2026-10-03-a.org", "", None).expect("an issue"),
             ConfirmedArtifact::IssueFile { .. }
         ));
         assert!(matches!(
-            show("plan.org", None).expect("a milestones file"),
+            show("2026-10-03-a.org", "issue", None).expect("an issue"),
+            ConfirmedArtifact::IssueFile { .. }
+        ));
+        // The same `.org` name is a milestones file under `--milestone`. One
+        // name, two directories: the selector is the only thing that differs,
+        // which is what makes the extension inference unrecoverable.
+        assert!(matches!(
+            show("2026-10-03-a.org", "milestone", None).expect("a milestones file"),
             ConfirmedArtifact::ExecutiveSummary { .. }
         ));
         assert!(matches!(
-            show("security.json", Some(2)).expect("a report entry"),
+            show("plan.org", "milestone", None).expect("a milestones file"),
+            ConfirmedArtifact::ExecutiveSummary { .. }
+        ));
+        assert!(matches!(
+            show("security.json", "report", Some(2)).expect("a report entry"),
             ConfirmedArtifact::BlockingIssue { entry: 2, .. }
+        ));
+        // A `.md` issue stays resolvable while the corpus holds one.
+        assert!(matches!(
+            show("2026-10-03-a.md", "", None).expect("a Markdown-era issue"),
+            ConfirmedArtifact::IssueFile { .. }
         ));
         // A report without an entry is a refusal, not the whole report: the
         // artifact a confirmation points at is one entry.
-        assert!(show("security.json", None).is_err());
+        assert!(show("security.json", "report", None).is_err());
         // And `--entry` on something that has no entries is a mistake worth
         // naming rather than ignoring.
-        assert!(show("2026-10-03-a.md", Some(1)).is_err());
-        assert!(show("notes.txt", None).is_err());
+        assert!(show("2026-10-03-a.org", "", Some(1)).is_err());
+        assert!(show("plan.org", "milestone", Some(1)).is_err());
+        // The extension is no longer a directory, so a name with the wrong one
+        // for the selected kind is refused rather than silently rerouted.
+        assert!(show("notes.txt", "", None).is_err());
+        assert!(show("plan.md", "milestone", None).is_err());
+        assert!(show("report.yaml", "report", Some(1)).is_err());
         // A path is refused by the name validation, so `show` cannot be used to
         // read an arbitrary file.
-        assert!(show("../../../etc/passwd.md", None).is_err());
+        assert!(show("../../../etc/passwd.md", "", None).is_err());
+        assert!(show("../../../etc/passwd.org", "", None).is_err());
+    }
+
+    /// The three selectors are mutually exclusive, enforced by clap rather than
+    /// by a runtime check, and none of them is required.
+    ///
+    /// Asserted against the real parser, because the `ArgGroup` is the whole
+    /// mechanism: a `multiple(true)` group or a missing `group =` attribute
+    /// compiles, parses, and silently lets two selectors through — and
+    /// `artifact()` would then answer with whichever one it happens to test
+    /// first.
+    ///
+    /// @tag issues
+    /// @tag notifications
+    /// @tag unit
+    #[test]
+    fn test_the_show_selectors_are_mutually_exclusive_and_optional() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Harness {
+            #[command(flatten)]
+            show: ShowArgs,
+        }
+
+        // The premise: the parser accepts the bare form at all, so a refusal
+        // below is the group talking and not a parse error about something
+        // else.
+        let bare = Harness::try_parse_from(["show", "2026-10-03-a.org"]).expect("no selector");
+        assert!(!bare.show.issue && !bare.show.milestone && !bare.show.report);
+
+        for pair in [
+            ["--issue", "--milestone"],
+            ["--issue", "--report"],
+            ["--milestone", "--report"],
+        ] {
+            let refused = Harness::try_parse_from([
+                "show",
+                "2026-10-03-a.org",
+                pair[0],
+                pair[1],
+                "--entry",
+                "1",
+            ]);
+            assert!(
+                refused.is_err(),
+                "{pair:?} must not both be accepted; the ArgGroup is what makes \"it named two \
+                 kinds at once\" a state this code never has to have an opinion about",
+            );
+        }
+
+        // `--report` without `--entry` is refused by clap's `requires`, so the
+        // artifact is one entry at the parser and not only at runtime.
+        assert!(Harness::try_parse_from(["show", "r.json", "--report"]).is_err());
+        assert!(Harness::try_parse_from(["show", "r.json", "--report", "--entry", "1"]).is_ok());
     }
 
     /// The CLI validates the name before anything is published, rather than

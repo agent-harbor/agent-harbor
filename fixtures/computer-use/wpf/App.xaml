@@ -1,0 +1,21 @@
+<!-- Copyright 2025 Schelling Point Labs Inc -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!--
+  WPF application definition for the computer-use test fixture (Windows).
+
+  This file is not decoration.  An SDK-style `WinExe` with `UseWPF` gets its
+  `Main` from the WPF markup compiler, and the compiler only emits one for the
+  project's *ApplicationDefinition* — the single `App.xaml` that the
+  Microsoft.NET.Sdk default item globs pick up by filename.  Without it the
+  fixture does not link: `error CS5001: Program does not contain a static
+  'Main' method suitable for an entry point`.  That is the error the fixture
+  produced for its whole life before this file existed; see the M4.a notes in
+  milestones/Computer-Use/Computer-Use.milestones.org.
+
+  `StartupUri` is what shows the window.  It is the WPF analogue of the
+  AppKit fixture's `[self.window makeKeyAndOrderFront:nil]`.
+-->
+<Application x:Class="AgentHarbor.Fixture.Wpf.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             StartupUri="MainWindow.xaml" />

@@ -58,44 +58,83 @@ below operate on.
 
 ## One file per issue
 
-`issues/YYYY-MM-DD-<kebab-case-slug>.md`, dated by filing. ISO 8601 sorts
+`issues/YYYY-MM-DD-<kebab-case-slug>.org`, dated by filing. ISO 8601 sorts
 lexicographically, so a directory listing is a timeline and the oldest open issue
 sits at the top — which is the one most likely to have gone stale. The slug names
 the **defect**, not the first symptom you happened to see.
 
-```markdown
-# <One-line statement of the defect>
+The file is an [org](https://orgmode.org/) document, because an org file is
+parseable structured data rather than prose that happens to have headings: a
+property drawer is key/value data and a heading tree is a tree, so a program can
+check the record. `ah lint issues/` is that program. The format is specified in
+[`ah-lib/specs/Issue-Files.md`](../specs/Issue-Files.md); this guide governs the
+decision to produce a record, that document governs what a conformant one looks
+like.
 
-|             |                                                           |
-| ----------- | --------------------------------------------------------- |
-| Status      | open / in-progress (with a pointer to the branch or plan) |
-| Recorded    | YYYY-MM-DD                                                |
-| Observed in | <repo> @ <short sha>                                      |
-| Area        | <path or subsystem>                                       |
+```org
+#+TITLE: <One-line statement of the defect>
 
-## Observed
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: YYYY-MM-DD
+  :observed_in: <repo> @ <short sha>
+  :area: <path or subsystem>[, <path or subsystem>...]
+  :END:
 
-What actually happened. Exact output, quoted.
+* Observed
 
-## Expected
+  What actually happened. Exact output, quoted.
 
-What should have happened, citing the specification that says so. If nothing
-does, begin with "Not specified. Proposed:".
+* Expected
 
-## Evidence
+  What should have happened, citing the specification that says so. If nothing
+  does, begin with "Not specified. Proposed:".
 
-The command or file that produced the observation, so someone else can reproduce
-it. If a claim is inferred rather than measured, say so.
+* Evidence
 
-## Suggested direction (optional)
+  The command or file that produced the observation, so someone else can
+  reproduce it. If a claim is inferred rather than measured, say so.
 
-If you have a view on the fix, state it and its trade-off. Do not present one
-option as the only option.
+* Suggested direction
 
-## Related
+  If you have a view on the fix, state it and its trade-off. Do not present one
+  option as the only option. Omit the whole section when you have no view —
+  an absent optional section is absent, not stubbed.
 
-Other issues, plans or specifications this touches.
+* Related
+
+  Other issues, plans or specifications this touches. `None.` if there are none.
 ```
+
+### The four properties
+
+They go in the `* Issue` drawer, in this order, and none may be renamed or
+omitted. Anything else you want to record — a `:narrowed:` date, a `:class:` —
+goes **after** them; the drawer is deliberately extensible.
+
+| Property        | Content                                                                                      |
+| --------------- | -------------------------------------------------------------------------------------------- |
+| `:status:`      | One value from the vocabulary below, optionally followed by a short qualifier.               |
+| `:recorded:`    | `YYYY-MM-DD`, the same date the filename carries.                                            |
+| `:observed_in:` | `<repo> @ <short sha>`. The first token is the **owning** repository (§Where the file goes). |
+| `:area:`        | One or more paths or subsystem names, comma-separated.                                       |
+
+### The `:status:` vocabulary
+
+Three values, and the vocabulary is **closed**:
+
+| Value         | Meaning                                                                                            |
+| ------------- | -------------------------------------------------------------------------------------------------- |
+| `filed`       | Filed on discovery, **not yet investigated**. `* Expected` may read `Not yet investigated.`        |
+| `open`        | Investigated. The expectation is grounded in a cited document, or explicitly declared unspecified. |
+| `in_progress` | Someone is working on it. The qualifier **must** point at the branch, plan, or milestone.          |
+
+There is **no terminal value** — no `fixed`, no `closed`, no `wont_fix` — because
+closing an issue is deleting its file (§Rules). A record in any of those
+conditions has no file. The value is the first whitespace-delimited token; the
+rest of the line is a free-prose qualifier, bounded at 30 words because a longer
+one is a body section wearing a property.
 
 ## Rules
 

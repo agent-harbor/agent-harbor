@@ -970,6 +970,16 @@
           pkgs.fontconfig.dev
           pkgs.freetype
           pkgs.freetype.dev
+          # Native libraries the glibc CLI build (`just build-cli-linux-*`)
+          # links, found only through pkg-config: the same set
+          # nix/packages.nix's `ah-binary` builds against. Without them the
+          # release jobs fail before producing the Linux packages and the
+          # Electron app (the 0.6.1 release run and the 0.6.2 dry run failed
+          # in openssl-sys; alsa-sys was next).
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.libseccomp
+          pkgs.alsa-lib
         ];
         shellHook = ''
           export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"

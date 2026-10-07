@@ -31,7 +31,6 @@ pub struct StatusFile {
     pub sections: Vec<Section>,
 
     /// Raw content lines for additional analysis
-    #[allow(dead_code)]
     pub lines: Vec<String>,
 }
 
@@ -48,7 +47,6 @@ pub struct InlineProperty {
 #[derive(Debug)]
 pub struct Section {
     /// Section level (1 = `*`, 2 = `**`, etc.)
-    #[allow(dead_code)]
     pub level: usize,
 
     /// Section title (text after the stars)
@@ -60,11 +58,28 @@ pub struct Section {
     /// Properties from :PROPERTIES: drawer
     pub properties: HashMap<String, PropertyValue>,
 
+    /// The drawer's property keys, lowercased, in the order the drawer lists
+    /// them.
+    ///
+    /// `properties` is a map, so it cannot answer "are the required properties
+    /// in the specified order?" — a question
+    /// `ah-lib/specs/Issue-Files.md` § "Required properties" asks and
+    /// `ah-lib/specs/Milestones-Files.md` does not. Kept beside the map rather
+    /// than replacing it so every existing rule reads unchanged.
+    pub property_order: Vec<String>,
+
+    /// Lines inside the `:PROPERTIES:` drawer that are not `:key: value` pairs.
+    ///
+    /// A property drawer is one line per property, so a value that wraps onto a
+    /// second line is not a long value — it is an unparseable drawer. The
+    /// continuation line lands here, which is what lets a rule report it as a
+    /// drawer violation instead of silently dropping it.
+    pub drawer_stray_lines: Vec<ContentLine>,
+
     /// Subsections
     pub subsections: Vec<Section>,
 
     /// Content lines (between header and first subsection or property drawer)
-    #[allow(dead_code)]
     pub content: Vec<ContentLine>,
 
     /// Verification entries (if this is a Verification section)
@@ -200,11 +215,15 @@ fn parse_headline(headline: &Headline, line_index: &LineIndex) -> Section {
         Vec::new()
     };
 
+    let drawer = parse_drawer_lines(headline, line_index);
+
     Section {
         level: headline.level(),
         title,
         line: line_index.line_for(headline.start()),
         properties: parse_properties(headline, line_index),
+        property_order: drawer.order,
+        drawer_stray_lines: drawer.stray,
         subsections: headline.headlines().map(|child| parse_headline(&child, line_index)).collect(),
         content,
         verification_entries,
@@ -235,6 +254,53 @@ fn parse_properties(headline: &Headline, line_index: &LineIndex) -> HashMap<Stri
     }
 
     properties
+}
+
+/// The `:PROPERTIES:` drawer of one headline, read as raw lines.
+struct DrawerLines {
+    /// Lowercased property keys in drawer order.
+    order: Vec<String>,
+    /// Drawer lines that are not `:key: value` pairs.
+    stray: Vec<ContentLine>,
+}
+
+/// Read one headline's property drawer as raw lines.
+///
+/// Separate from [`parse_properties`] because that function answers "what is
+/// the value of this property" through a `HashMap`, which discards both the
+/// order and anything that was not a pair. Both are rules in
+/// `ah-lib/specs/Issue-Files.md`.
+fn parse_drawer_lines(headline: &Headline, line_index: &LineIndex) -> DrawerLines {
+    let mut drawer = DrawerLines {
+        order: Vec::new(),
+        stray: Vec::new(),
+    };
+    let headline_line = line_index.line_for(headline.start());
+
+    let mut in_drawer = false;
+    for (offset, line) in headline.raw().lines().enumerate().skip(1) {
+        let trimmed = line.trim();
+        if !in_drawer {
+            if trimmed.eq_ignore_ascii_case(":PROPERTIES:") {
+                in_drawer = true;
+            } else if trimmed.starts_with('*') {
+                break;
+            }
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case(":END:") {
+            break;
+        }
+        match parse_property_line(trimmed) {
+            Some((key, _)) => drawer.order.push(key.to_lowercase()),
+            None => drawer.stray.push(ContentLine {
+                text: trimmed.to_string(),
+                line: headline_line + offset,
+            }),
+        }
+    }
+
+    drawer
 }
 
 struct RawHeadlineProperty {

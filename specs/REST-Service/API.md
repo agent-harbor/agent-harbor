@@ -2650,7 +2650,7 @@ execution surface (AH2 of the Sovereign CI Fleet campaign). Fully specified in
 - `GET /api/v1/sandbox-jobs/{job}/logs?stream=stdout|stderr&offset=N` — output.
 - `POST /api/v1/sandbox-jobs/cleanup` — idempotent teardown from a `cleanupToken`.
 
-`ah agent sandbox --via-daemon` / `--detach` launch through these endpoints.
+`ah sandbox --via-daemon` / `--detach` launch through these endpoints.
 
 #### Executor Fleet
 
