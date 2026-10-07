@@ -887,7 +887,21 @@ jobs:
 
   webui:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 30
+    # 30 minutes was not enough, and the budget goes somewhere non-obvious.
+    # `just webui-build-mock` COMPILES A RUST BINARY, so on a cold cargo cache
+    # this job spends most of its time in rustc rather than on the WebUI. A
+    # measured timeout (#638, run 37485440881): job start 15:30:34, Nix setup
+    # done by 15:40, `webui-build-mock` entered at 15:47:28 and still running
+    # when the job was killed at 16:05:29 -- 18+ minutes in that one step.
+    #
+    # This matters more than an ordinary slow job because `webui` is a REQUIRED
+    # status check: whenever the cargo cache is cold the check cannot pass, so
+    # nothing merges. It is also why the check looks flaky rather than broken --
+    # with a warm cache the same job finishes in 7-10 minutes.
+    #
+    # Raised, not removed: a budget still catches a genuine hang. 60 is in line
+    # with the 45/120/180 already used elsewhere in this file.
+    timeout-minutes: 60
 
     steps:
       # See `commitlint` for why this job needs the private submodules.
