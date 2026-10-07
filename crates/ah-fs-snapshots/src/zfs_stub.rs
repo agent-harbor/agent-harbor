@@ -128,6 +128,16 @@ impl ZfsProvider {
         Err(unavailable())
     }
 
+    /// Whether an exact workspace closure is still present.
+    pub fn workspace_present_exact(
+        &self,
+        _token: &str,
+        _branch_id: &str,
+        _lease_id: &str,
+    ) -> Result<bool> {
+        Err(unavailable())
+    }
+
     /// Where a dataset is currently mounted.
     ///
     /// `ah branch exec` / `ah branch enter` call this to refuse a ZFS branch

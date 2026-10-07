@@ -1884,6 +1884,29 @@ impl ZfsProvider {
         Ok(true)
     }
 
+    /// Whether any member of the exact workspace closure named by `token` is
+    /// still present and owned by this branch/lease, as observed by the
+    /// privileged daemon. Errors when the daemon cannot answer either way.
+    pub fn workspace_present_exact(
+        &self,
+        token: &str,
+        branch_id: &str,
+        lease_id: &str,
+    ) -> Result<bool> {
+        let policy =
+            Self::exact_resource_policy(ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, branch_id, lease_id);
+        for target in zfs_cleanup_targets(token)? {
+            let present = self
+                .daemon_client
+                .zfs_exact_target_present(&target, policy.clone())
+                .map_err(|error| ah_fs_snapshots_traits::Error::provider(error.to_string()))?;
+            if present {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn cleanup_retained_snapshot_exact(
         &self,
         target: &str,

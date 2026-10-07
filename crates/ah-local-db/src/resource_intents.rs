@@ -940,6 +940,43 @@ impl ResourceIntentStore {
         self.set_state(intent_id, ResourceIntentState::Terminated).await
     }
 
+    /// Reopen a `terminated` intent whose resource the provider has since
+    /// observed to be **present**, returning it to `terminating` so the normal
+    /// confirmed cleanup can run again.
+    ///
+    /// Terminal state is an observation (see [`mark_terminated`](Self::mark_terminated));
+    /// when a later, authoritative observation contradicts it, keeping the
+    /// row terminal would hide a live resource from every reclaim path. Refused
+    /// without that evidence (`observed_present`), and only from `terminated`.
+    pub async fn reopen_terminated(
+        &self,
+        intent_id: &str,
+        observed_present: bool,
+    ) -> Result<ResourceIntent> {
+        if !observed_present {
+            return Err(Error::generic(format!(
+                "refusing to reopen terminated resource intent '{intent_id}' without \
+                 an observation that its resource is still present"
+            )));
+        }
+        let now = db_now(&self.pool).await?;
+        let sql = portable(
+            &self.pool,
+            "UPDATE resource_intents SET state = 'terminating', last_seen = ? \
+             WHERE id = ? AND state = 'terminated'",
+        )
+        .await?;
+        let result = sqlx::query(&sql).bind(&now).bind(intent_id).execute(&self.pool).await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::generic(format!(
+                "cannot reopen resource intent '{intent_id}': it is missing or not terminated"
+            )));
+        }
+        self.get(intent_id)
+            .await?
+            .ok_or_else(|| Error::generic("resource intent vanished after reopening"))
+    }
+
     async fn set_state(
         &self,
         intent_id: &str,
@@ -1943,6 +1980,47 @@ mod tests {
         // With confirmation it is allowed.
         let terminated = store.mark_terminated(&id, true).await.expect("confirmed terminate");
         assert_eq!(terminated.state, ResourceIntentState::Terminated);
+    }
+
+    /// A terminal row contradicted by a later observation that the resource
+    /// still exists must be reopenable, or the resource is hidden from every
+    /// reclaim path (observed 2026-10-07: a ZFS closure marked terminated
+    /// while its clone and snapshot remained). Reopening needs that evidence
+    /// and only applies to `terminated` rows.
+    #[tokio::test]
+    async fn a_terminated_intent_reopens_only_on_evidence_its_resource_is_present() {
+        let db = Database::open_in_memory().await.expect("open db");
+        let store = ResourceIntentStore::new(db.pool());
+        store.ensure_branch("branch-r").await.expect("ensure branch");
+        let intent = store
+            .provision(&plan("branch-r", "tok-reopen"), |_i| async {
+                Ok("zfs-clone-reopen".to_string())
+            })
+            .await
+            .expect("provision");
+        let id = intent.id.clone();
+
+        assert!(
+            store.reopen_terminated(&id, true).await.is_err(),
+            "a running intent is not terminal and cannot be reopened"
+        );
+        store.mark_terminating(&id).await.expect("terminating");
+        store.mark_terminated(&id, true).await.expect("terminated");
+
+        assert!(
+            store.reopen_terminated(&id, false).await.is_err(),
+            "reopening needs an observation that the resource is present"
+        );
+        assert_eq!(
+            store.get(&id).await.expect("get").expect("present").state,
+            ResourceIntentState::Terminated
+        );
+
+        let reopened = store.reopen_terminated(&id, true).await.expect("reopen");
+        assert_eq!(reopened.state, ResourceIntentState::Terminating);
+        // The normal confirmed cleanup then completes it again.
+        let done = store.mark_terminated(&id, true).await.expect("re-terminate");
+        assert_eq!(done.state, ResourceIntentState::Terminated);
     }
 
     /// SQLite cannot wait out a deferred transaction's read-to-write upgrade

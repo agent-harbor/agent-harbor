@@ -1095,3 +1095,8 @@ mod tests {
         );
     }
 }
+
+/// The phrase an exact ZFS absence confirmation answers with when the target
+/// is still present *and* passes the exact ownership policy — positive
+/// evidence that the owned resource exists, as opposed to any other refusal.
+pub const ZFS_TARGET_REMAINS_PRESENT: &str = "remains present after exact cleanup";

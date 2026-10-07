@@ -1691,7 +1691,8 @@ pub async fn handle_zfs_confirm_absent_exact(
         Ok(false) => Response::success(),
         Ok(true) => match authorize_zfs_exact_resource(&target, &policy).await {
             Ok(()) => Response::error(format!(
-                "ZFS target {target} remains present after exact cleanup"
+                "ZFS target {target} {}",
+                crate::types::ZFS_TARGET_REMAINS_PRESENT
             )),
             Err(error) => Response::error(error),
         },

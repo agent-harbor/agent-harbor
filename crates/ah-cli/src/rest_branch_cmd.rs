@@ -325,7 +325,22 @@ async fn ledger_branch_listings(
     let branches = store.list_branches().await.context("Failed to list resource branches")?;
     let now = SystemTime::now();
     let threshold = std::time::Duration::from_secs(u64::from(abandoned_after_days) * 24 * 3600);
-    Ok(branches
+    // A branch whose every resource reached `terminated` was reaped: it owns
+    // nothing, and listing it beside live branches (with a `terminated` row)
+    // reads as something still to clean up.
+    let mut live = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let intents = store
+            .list_for_branch(&branch.id)
+            .await
+            .with_context(|| format!("Failed to list resources of branch {}", branch.id))?;
+        let reaped = !intents.is_empty()
+            && intents.iter().all(|intent| intent.state == ResourceIntentState::Terminated);
+        if !reaped {
+            live.push(branch);
+        }
+    }
+    Ok(live
         .iter()
         .map(|b| {
             let created = parse_rfc3339_to_system_time(&b.created_at).unwrap_or(now);
@@ -655,21 +670,67 @@ async fn tombstone_branch_workspace(pool: &sqlx::AnyPool, branch_id: &str) {
     }
 }
 
+/// Ask the snapshots daemon whether a terminated ZFS intent's exact closure
+/// still exists; if it does, return the intent reopened to `terminating` so the
+/// caller's confirmed cleanup reclaims it. `None` when it is confirmed gone.
+async fn reopen_terminated_zfs_intent_if_present(
+    store: &ResourceIntentStore,
+    intent: &ResourceIntent,
+) -> Result<Option<ResourceIntent>> {
+    let Ok(cleanup_token) = durable_zfs_cleanup_token(intent) else {
+        // A terminal row with no derivable closure names nothing to re-check.
+        return Ok(None);
+    };
+    let branch = intent.branch_id.clone();
+    let lease = intent.idempotency_token.clone();
+    let present = tokio::task::spawn_blocking(move || {
+        ah_fs_snapshots::ZfsProvider::new().workspace_present_exact(&cleanup_token, &branch, &lease)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("ZFS presence check worker failed: {error}"))?
+    .with_context(|| {
+        format!(
+            "branch {}: could not confirm whether its terminated ZFS resource {} is gone",
+            intent.branch_id,
+            intent.resource_identity.as_deref().unwrap_or(&intent.planned_name)
+        )
+    })?;
+    if !present {
+        return Ok(None);
+    }
+    tracing::warn!(
+        target: "ah::branch",
+        branch = %intent.branch_id,
+        intent = %intent.id,
+        "ZFS resource intent was terminated but its closure is still present; reopening it for cleanup"
+    );
+    Ok(Some(store.reopen_terminated(&intent.id, true).await?))
+}
+
 async fn cleanup_durable_zfs_branch(
     branch_id: &str,
     store: &ResourceIntentStore,
 ) -> Result<Vec<CleanupExecution>> {
     let intents = store.list_for_branch(branch_id).await?;
     let mut executed = Vec::new();
-    for intent in intents.into_iter().filter(|intent| {
-        intent.provider == LedgerProvider::Zfs
-            && matches!(
-                intent.state,
-                ResourceIntentState::Creating
-                    | ResourceIntentState::Running
-                    | ResourceIntentState::Terminating
-            )
-    }) {
+    for intent in intents.into_iter().filter(|intent| intent.provider == LedgerProvider::Zfs) {
+        let intent = match intent.state {
+            ResourceIntentState::Creating
+            | ResourceIntentState::Running
+            | ResourceIntentState::Terminating => intent,
+            // A terminal row is an earlier observation that the closure was
+            // gone. Re-check it: a closure marked terminated while its datasets
+            // still exist is otherwise unreclaimable by every path (observed
+            // 2026-10-07, branch-bf3663be-…: "No resources found" while its
+            // clone and snapshot remained).
+            ResourceIntentState::Terminated => {
+                match reopen_terminated_zfs_intent_if_present(store, &intent).await? {
+                    Some(reopened) => reopened,
+                    None => continue,
+                }
+            }
+            ResourceIntentState::Failed => continue,
+        };
         // Name the resource this failed on. Without it a branch whose durable
         // plan cannot yield a cleanup token fails with a bare parse complaint
         // and the operator has no way to tell which of the branch's resources
@@ -2824,6 +2885,43 @@ mod tests {
         ));
         std::fs::write(&path, format!("test={name}\n")).expect("create unique test log");
         path
+    }
+
+    /// A reaped branch (every resource `terminated`) must drop out of the
+    /// listings `branch list` / `show` / `resources` share, while a branch with
+    /// any live resource stays (observed 2026-10-07: branches whose clones `rm`
+    /// had destroyed kept appearing with a `terminated` row). Real SQLite.
+    #[tokio::test]
+    async fn listings_omit_a_branch_whose_every_resource_is_terminated() {
+        let db = ah_local_db::Database::open_in_memory().await.expect("db");
+        let store = ResourceIntentStore::new(db.pool());
+        for branch in ["branch-reaped", "branch-live"] {
+            store.ensure_branch(branch).await.expect("ensure branch");
+            store
+                .provision(
+                    &ResourceIntentPlan {
+                        branch_id: branch.to_string(),
+                        provider: ResourceProvider::Zfs,
+                        resource_kind: "persistent-workspace-closure".to_string(),
+                        planned_name: format!("tank/home-ah_branch_{branch}"),
+                        idempotency_token: format!("zfs-workspace:{branch}"),
+                    },
+                    |_intent| async { Ok("allocated".to_string()) },
+                )
+                .await
+                .expect("provision");
+        }
+        let reaped = store.list_for_branch("branch-reaped").await.expect("list")[0].id.clone();
+        store.mark_terminating(&reaped).await.expect("terminating");
+        store.mark_terminated(&reaped, true).await.expect("terminated");
+
+        let listed: Vec<String> = ledger_branch_listings(&store, DEFAULT_ABANDONED_AFTER_DAYS)
+            .await
+            .expect("listings")
+            .into_iter()
+            .map(|listing| listing.branch_id)
+            .collect();
+        assert_eq!(listed, vec!["branch-live".to_string()]);
     }
 
     fn append_test_log(path: &Path, line: impl AsRef<str>) {

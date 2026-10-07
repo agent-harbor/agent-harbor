@@ -593,6 +593,26 @@ impl DaemonClient {
         self.zfs_delete_response(response)
     }
 
+    /// Whether an exact, policy-owned ZFS target exists: `Ok(false)` when the
+    /// daemon confirms it absent, `Ok(true)` when it reports the target
+    /// present and owned under `policy`, and an error for anything else
+    /// (unreachable daemon, ownership mismatch), which proves neither.
+    pub fn zfs_exact_target_present(
+        &self,
+        target: &str,
+        policy: crate::types::ZfsExactResourcePolicy,
+    ) -> Result<bool, DaemonError> {
+        match self.confirm_zfs_absent_exact(target, policy) {
+            Ok(()) => Ok(false),
+            Err(DaemonError::DaemonError(message))
+                if message.contains(crate::types::ZFS_TARGET_REMAINS_PRESENT) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn zfs_delete_response(&self, response: Response) -> Result<(), DaemonError> {
         match response {
             Response::Success(_) => Ok(()),
