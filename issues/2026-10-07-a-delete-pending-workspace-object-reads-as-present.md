@@ -25,6 +25,79 @@ The same holds for every way of passing the handle to another process
 (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`,
 the `DISP` `HELD` column).
 
+### Every by-name call, files and directories, in and across processes (2026-10-07)
+
+`drive_alias_probe delete-pending DP <dir>` (`crates/ah-cli/src/bin/drive_alias_probe.rs`)
+puts a delete on a workspace file `dp-f-<how>.txt` and an empty workspace
+directory `dp-d-<how>` and makes every path-based call on the name while a
+handle holds the object, then reports which names are left once every handle
+is closed. `<how>`: `SELF` (a disposition set and held by the reading
+process), `OTHER` (held by this process, read by a child given nothing),
+`PASSED` (the handle duplicated into a suspended child and the owner's
+closed, read by the owner), `PASSED_OTHER` (the same, read by a third
+process), `CANCELLED` (a disposition set and cancelled), `ON_CLOSE` (a
+`FILE_FLAG_DELETE_ON_CLOSE` open), `ON_CLOSE_OTHER_OPEN` / `DISP_OTHER_OPEN`
+(another, ordinary open made first; the marking open closed; read while the
+ordinary one holds it). Run on the host and under `ah sandbox --fs-snapshots
+agentharborfs-interpose` (`AGENTHARBORFS_INTERPOSE_SAFETY_NET=1`) and
+`agentharborfs-winfsp` on 918608689 (latest `origin/agents`), on identical
+objects.
+
+The two transports answered alike, and `SELF`, `OTHER`, `PASSED` and
+`PASSED_OTHER` alike on each side, so one table holds those four (a Win32
+failure is `ERR:<code>`, an NT one `ERR:<NTSTATUS>`):
+
+| Call (on the delete-pending name)                         | File: host       | File: sandbox        | Directory: host  | Directory: sandbox   |
+| --------------------------------------------------------- | ---------------- | -------------------- | ---------------- | -------------------- |
+| `GetFileAttributesW` (`ATTRS`)                            | `ERR:5`          | **`OK`**             | `ERR:5`          | **`OK`**             |
+| `GetFileAttributesExW` (`ATTRS_EX`)                       | `ERR:5`          | **`OK`**             | `ERR:5`          | **`OK`**             |
+| `NtQueryAttributesFile` (`NT_ATTRS`)                      | `ERR:0xc0000056` | **`OK`**             | `ERR:0xc0000056` | **`OK`**             |
+| `CreateFileW` `OPEN_EXISTING` (`OPEN`)                    | `ERR:5`          | `ERR:5`              | `ERR:5`          | **`ERR:1117`**       |
+| `NtOpenFile` (`NT_OPEN`)                                  | `ERR:0xc0000056` | **`ERR:0xc0000022`** | `ERR:0xc0000056` | **`ERR:0xc00000e5`** |
+| `CreateFileW` `OPEN_ALWAYS` (`OPEN_ALWAYS`)               | `ERR:5`          | `ERR:5`              | `ERR:5`          | **`ERR:1117`**       |
+| `FindFirstFileW(<name>)` (`FIND`)                         | `OK`             | `OK`                 | `OK`             | `OK`                 |
+| listed by `FindFirstFileW` / `FileIdBothDirectoryInfo`    | yes / yes        | yes / yes            | yes / yes        | yes / yes            |
+| `CreateFileW` `CREATE_NEW` / `CreateDirectoryW`           | `ERR:5`          | **`ERR:80`**         | `ERR:5`          | **`ERR:183`**        |
+| `MoveFileExW(spare, <name>, 0)` (`MOVE_TO`)               | `ERR:183`        | **`OK`** (replaced)  | `ERR:183`        | **`ERR:5`**          |
+| `MoveFileExW(…, MOVEFILE_REPLACE_EXISTING)`               | `ERR:5`          | **`OK`** (replaced)  | `ERR:5`          | `ERR:5`              |
+| `MoveFileExW(<name>, <name>.moved-from, 0)` (`MOVE_FROM`) | `ERR:5`          | **`OK`**             | `ERR:5`          | **`OK`**             |
+| `DeleteFileW` / `RemoveDirectoryW` (`REMOVE`)             | `ERR:5`          | **`ERR:1117`**       | `ERR:5`          | **`ERR:1117`**       |
+| `FileRenameInfo` through the holding handle (`SELF` only) | `ERR:5`          | **`OK`**             | `ERR:5`          | **`OK`**             |
+| `FindFirstFileW(<name>\*)` (`IN_LIST`)                    | —                | —                    | `ERR:5`          | **`OK`**             |
+| `GetFileAttributesW(<name>\x.txt)` (`IN_ATTRS`)           | —                | —                    | `ERR:5`          | **`ERR:2`**          |
+| `CreateFileW(<name>\x.txt, CREATE_NEW)` (`IN_CREATE`)     | —                | —                    | `ERR:5`          | **`ERR:1117`**       |
+| the name once every handle is closed (`AFTER`)            | `ERR:2`          | `ERR:2`¹             | `ERR:2`          | `ERR:2`¹             |
+
+¹ For `SELF` the sandbox left the name present, after the renames above had
+succeeded (for the file, the replacing rename had put the spare file there;
+the rename through the handle had moved the object itself away, and the
+renamed object was deleted at the close).
+
+The host is NTFS's answer as `FILE_DISPOSITION_INFORMATION` describes it: the
+name stays listed, and everything that opens the object, or a name inside a
+delete-pending directory, fails `STATUS_DELETE_PENDING`
+(`ERROR_ACCESS_DENIED` from Win32) — in the process that set the disposition
+and in every other — including a rename through the very handle that holds
+the delete; a rename that may not replace fails `ERROR_ALREADY_EXISTS` first.
+A cancelled disposition and a `FILE_FLAG_DELETE_ON_CLOSE` open alone are
+ordinary objects on the host; the sandbox agreed for both, except `MOVE_TO`
+(see below).
+
+144 of the 290 results differ per transport (the
+`e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host`
+comparison, added with this measurement; it fails until the fix), and the 16 `HD_*_DISP_*_HELD` reads of
+`handoff-delete` and `MOVE_MD_HELD` / `MOVE_NTMD_HELD` of `handoff-move` above.
+
+Two divergences in the table are other gaps, recorded on their own:
+
+- `ON_CLOSE_OTHER_OPEN` / `DISP_OTHER_OPEN`: when another open holds the
+  object, the session completes the delete at the marking open's last close
+  instead of keeping the name delete-pending until the other open closes —
+  `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.md`.
+- `MOVE_TO` on an ordinary file (`CANCELLED`, `ON_CLOSE`: host `ERR:183`,
+  sandbox `OK`) — a rename without `MOVEFILE_REPLACE_EXISTING` replaces —
+  `issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.md`.
+
 ## Expected
 
 `Local-Sandboxing-on-Windows.md` § 1.2: within the boundary the APIs answer

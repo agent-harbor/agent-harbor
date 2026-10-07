@@ -110,6 +110,14 @@
 //!   directory goes when the last handle anywhere closes? See
 //!   `handoff_delete` for the names and keys; the child half is
 //!   `hold-handle <k> <handle|-> <close|exit|cancel>`.
+//! * `delete-pending <key> <dir>` — what every path-based call reports for
+//!   a file or an empty directory with a delete pending — a delete
+//!   disposition held by this process, by a child it was passed to, read
+//!   from this process or another; cancelled; a `FILE_FLAG_DELETE_ON_CLOSE`
+//!   open, alone or closed while another open holds the object; a
+//!   disposition set through one open while another holds it. See
+//!   `delete_pending` for the names and keys; the child halves are
+//!   `hold-handle` and `pending-reads <k> <path> <spare> <F|D> <0|1>`.
 //! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
 //!   <attributes-hex> <payload>` — replace the existing file `path` with an
 //!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
@@ -3465,6 +3473,422 @@ mod win {
         }
     }
 
+    // ── A workspace object with a delete pending (`delete-pending`) ──────
+
+    /// How `delete-pending` puts a delete on an object, who holds it while
+    /// the names are read, and who reads them.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PendingCase {
+        /// A delete disposition set through this process's handle; this
+        /// process reads while it holds the handle.
+        SelfHeld,
+        /// The same; a child that was given nothing reads.
+        Other,
+        /// A delete disposition set, the handle duplicated into a child
+        /// (created suspended) and this process's handle closed: this
+        /// process reads while only the child holds the object.
+        Passed,
+        /// The same; another child, given nothing, reads.
+        PassedOther,
+        /// A delete disposition set and cancelled through the same handle;
+        /// this process reads while it holds the handle.
+        Cancelled,
+        /// Opened `FILE_FLAG_DELETE_ON_CLOSE`; this process reads while it
+        /// holds that handle.
+        OnClose,
+        /// A second, ordinary open of the object is made first; the
+        /// object is then opened `FILE_FLAG_DELETE_ON_CLOSE` and that handle
+        /// closed. This process reads while the ordinary open holds it.
+        OnCloseOtherOpen,
+        /// A second, ordinary open of the object is made first; a delete
+        /// disposition is set through another open, which is closed. This
+        /// process reads while the ordinary open holds it.
+        DispOtherOpen,
+    }
+
+    const PENDING_CASES: [(&str, PendingCase); 8] = [
+        ("SELF", PendingCase::SelfHeld),
+        ("OTHER", PendingCase::Other),
+        ("PASSED", PendingCase::Passed),
+        ("PASSED_OTHER", PendingCase::PassedOther),
+        ("CANCELLED", PendingCase::Cancelled),
+        ("ON_CLOSE", PendingCase::OnClose),
+        ("ON_CLOSE_OTHER_OPEN", PendingCase::OnCloseOtherOpen),
+        ("DISP_OTHER_OPEN", PendingCase::DispOtherOpen),
+    ];
+
+    /// The name `delete-pending` works on for one case: `object` `F` (a file,
+    /// `dp-f-<how>.txt`) or `D` (an empty directory, `dp-d-<how>`).
+    fn delete_pending_name(object: &str, how: &str) -> String {
+        let stem = format!("dp-{object}-{how}").to_ascii_lowercase().replace('_', "-");
+        if object == "F" {
+            format!("{stem}.txt")
+        } else {
+            stem
+        }
+    }
+
+    /// `MOVEFILE_REPLACE_EXISTING` (`winbase.h`).
+    const MOVEFILE_REPLACE_EXISTING_: u32 = 0x1;
+
+    /// `delete-pending <key> <dir>` — what every path-based call a program
+    /// makes reports for a workspace object with a delete pending, as NTFS
+    /// reports it (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8): on the
+    /// host a file or directory whose delete disposition is set stays in its
+    /// directory until its last handle closes, and an open of it fails
+    /// `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED` from Win32;
+    /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+    /// For each `<object>` — `F`, the file `dp-f-<how>.txt`, and `D`, the
+    /// empty directory `dp-d-<how>`, both in `<dir>` and made by the caller
+    /// (see [`delete_pending_name`]), as is `<dir>\dp-spare.txt` — and each
+    /// [`PENDING_CASES`] entry `<how>`, keyed `<key>_<object>_<how>`:
+    ///
+    /// * `_SET` — the open that marks it (and the disposition, when set),
+    ///   `_PASS` the duplication into the holder, `_HOLDER` the holder's exit,
+    ///   `_READER` the reading child's exit;
+    /// * the reads, made while the object is held ([`pending_reads`] lists
+    ///   them);
+    /// * `_RENAME_HELD` (`SELF` only) — a rename through the holding handle
+    ///   to `<name>.renamed`;
+    /// * `_AFTER` — the name's presence once every handle is closed, and
+    ///   `_AFTER_RENAMED` that of `<name>.renamed`.
+    ///
+    /// The child halves are `hold-handle <k> - close` and
+    /// `pending-reads <k> <path> <spare> <F|D> <0|1>`.
+    fn delete_pending(key: &str, dir: &str) {
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe.to_string_lossy().into_owned(),
+            Err(e) => {
+                println!("{key}=ERR:{}", e.raw_os_error().unwrap_or(0));
+                return;
+            }
+        };
+        let dir = dir.trim_end_matches('\\');
+        let spare = format!(r"{dir}\dp-spare.txt");
+        for object in ["F", "D"] {
+            for (how, case) in PENDING_CASES {
+                let k = format!("{key}_{object}_{how}");
+                let path = format!(r"{dir}\{}", delete_pending_name(object, how));
+                delete_pending_case(&exe, &k, &path, &spare, object == "D", case);
+            }
+        }
+    }
+
+    /// Open `path` (a file or a directory) with `access`, sharing
+    /// everything, `extra` added to the flags.
+    fn open_object(path: &str, access: u32, extra: u32) -> Result<HANDLE, u32> {
+        open_with(
+            path,
+            access,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_ | extra,
+        )
+    }
+
+    /// One case of [`delete_pending`].
+    fn delete_pending_case(
+        exe: &str,
+        k: &str,
+        path: &str,
+        spare: &str,
+        is_dir: bool,
+        case: PendingCase,
+    ) {
+        let object = if is_dir { "D" } else { "F" };
+        let access = GENERIC_READ | FILE_READ_ATTRIBUTES_ | DELETE_ACCESS_;
+        // The ordinary open the `*_OTHER_OPEN` cases hold while they read.
+        let mut keeper: Option<HANDLE> = None;
+        if matches!(
+            case,
+            PendingCase::OnCloseOtherOpen | PendingCase::DispOtherOpen
+        ) {
+            match open_object(path, GENERIC_READ | FILE_READ_ATTRIBUTES_, 0) {
+                Ok(h) => keeper = Some(h),
+                Err(code) => {
+                    println!("{k}_KEEP=ERR:{code}");
+                    return;
+                }
+            }
+        }
+        let on_close = matches!(case, PendingCase::OnClose | PendingCase::OnCloseOtherOpen);
+        let h = match open_object(
+            path,
+            access,
+            if on_close {
+                FILE_FLAG_DELETE_ON_CLOSE_
+            } else {
+                0
+            },
+        ) {
+            Ok(h) => h,
+            Err(code) => {
+                println!("{k}_SET=ERR:{code}");
+                close_all(keeper.as_slice());
+                return;
+            }
+        };
+        if on_close {
+            println!("{k}_SET=OK");
+        } else {
+            let set = set_delete_disposition(h, true);
+            let failed = set.is_err();
+            print_result(&format!("{k}_SET"), set);
+            if failed {
+                close_all(&[h]);
+                close_all(keeper.as_slice());
+                return;
+            }
+        }
+        if case == PendingCase::Cancelled {
+            print_result(&format!("{k}_CANCEL"), set_delete_disposition(h, false));
+        }
+        // A delete is pending only where NTFS says so; the calls that would
+        // remove or replace the object are made only then, so a case where
+        // the object is in plain view is not changed by its own reads.
+        let pending = !matches!(case, PendingCase::Cancelled | PendingCase::OnClose);
+        let mut holder: Option<(HANDLE, HANDLE)> = None;
+        let mut owner_open = true;
+        if matches!(case, PendingCase::Passed | PendingCase::PassedOther) {
+            match pass_to_holder(exe, k, h) {
+                Ok(child) => holder = Some(child),
+                Err(code) => println!("{k}_HOLDER=ERR:{code}"),
+            }
+            close_all(&[h]);
+            owner_open = false;
+        }
+        if matches!(
+            case,
+            PendingCase::OnCloseOtherOpen | PendingCase::DispOtherOpen
+        ) {
+            // The marking open goes; the ordinary one holds the object.
+            close_all(&[h]);
+            owner_open = false;
+        }
+        if matches!(case, PendingCase::Other | PendingCase::PassedOther) {
+            let args = format!(
+                "pending-reads {k} \"{path}\" \"{spare}\" {object} {}",
+                u8::from(pending)
+            );
+            // SAFETY: `GetStdHandle` only reads this process's parameters.
+            let (stdout, stderr) = unsafe {
+                (
+                    GetStdHandle(STD_OUTPUT_HANDLE_),
+                    GetStdHandle(STD_ERROR_HANDLE_),
+                )
+            };
+            let reader = spawn_probe_child(exe, &args, [std::ptr::null_mut(), stdout, stderr], 0);
+            print_result(
+                &format!("{k}_READER"),
+                reader
+                    .and_then(|child| wait_child(child, |_| Ok(())))
+                    .map(|code| format!("exit={code}")),
+            );
+        } else {
+            pending_reads(k, path, spare, is_dir, pending);
+        }
+        // A rename through the handle that holds the delete: the name the
+        // object goes from at the last close is the one it has then.
+        let renamed = format!("{path}.renamed");
+        if case == PendingCase::SelfHeld {
+            print_result(&format!("{k}_RENAME_HELD"), rename_by_handle(h, &renamed));
+        }
+        if owner_open {
+            close_all(&[h]);
+        }
+        if let Some(child) = holder {
+            finish_child(&format!("{k}_HOLDER"), Ok(child));
+        }
+        close_all(keeper.as_slice());
+        println!("{k}_AFTER={}", presence(path));
+        if case == PendingCase::SelfHeld {
+            println!("{k}_AFTER_RENAMED={}", presence(&renamed));
+        }
+    }
+
+    /// Start `hold-handle <k>_HOLDER - close` suspended and duplicate `h`
+    /// into it (`<k>_PASS`), telling it the value; its process and thread
+    /// handles, for [`finish_child`].
+    fn pass_to_holder(exe: &str, k: &str, h: HANDLE) -> Result<(HANDLE, HANDLE), u32> {
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        let (stdin_read, stdin_write) = anonymous_pipe(&inheritable)?;
+        // SAFETY: the child must not inherit this process's end.
+        unsafe { SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT_, 0) };
+        // SAFETY: `GetStdHandle` only reads this process's parameters.
+        let (stdout, stderr) = unsafe {
+            (
+                GetStdHandle(STD_OUTPUT_HANDLE_),
+                GetStdHandle(STD_ERROR_HANDLE_),
+            )
+        };
+        let spawned = spawn_probe_child(
+            exe,
+            &format!("hold-handle {k}_HOLDER - close"),
+            [stdin_read, stdout, stderr],
+            CREATE_SUSPENDED_,
+        );
+        close_all(&[stdin_read]);
+        let child = spawned.map(|(process, thread)| {
+            let mut in_child: HANDLE = std::ptr::null_mut();
+            let passed = duplicate_with(MoveWith::DuplicateHandle, h, process, &mut in_child, 0);
+            print_result(&format!("{k}_PASS"), passed);
+            let line = format!("{}\n", in_child as usize);
+            let mut written = 0u32;
+            // SAFETY: `line` is live for its length.
+            unsafe {
+                WriteFile(
+                    stdin_write,
+                    line.as_ptr(),
+                    line.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                );
+            }
+            (process, thread)
+        });
+        close_all(&[stdin_write]);
+        child
+    }
+
+    /// Whether `FindFirstFileW(<dir>\*)` lists `name`: `yes`, `no`, or the
+    /// listing's error.
+    fn listed(names: Result<Vec<String>, u32>, name: &str) -> Result<String, u32> {
+        names.map(|names| {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                "yes".to_string()
+            } else {
+                "no".to_string()
+            }
+        })
+    }
+
+    /// `pending-reads <k> <path> <spare> <F|D> <0|1>` — every path-based call
+    /// on `path`, a file (`F`) or a directory (`D`), keyed `<k>_<CALL>`:
+    ///
+    /// * `ATTRS` (`GetFileAttributesW`), `ATTRS_EX` (`GetFileAttributesExW`),
+    ///   `NT_ATTRS` (`NtQueryAttributesFile`);
+    /// * `OPEN` (`CreateFileW` `OPEN_EXISTING`, backup semantics),
+    ///   `NT_OPEN` (`NtOpenFile`), `OPEN_ALWAYS` (`CreateFileW`
+    ///   `OPEN_ALWAYS`, backup semantics);
+    /// * `FIND` (`FindFirstFileW` of `<path>`), `LISTED` / `NT_LISTED` —
+    ///   whether a `FindFirstFileW` / `FileIdBothDirectoryInfo` listing of
+    ///   its directory names it;
+    /// * `CREATE_NEW` (`CreateFileW` `CREATE_NEW` for a file,
+    ///   `CreateDirectoryW` for a directory), which fails on any object
+    ///   there;
+    /// * `MOVE_FROM` (`MoveFileExW` of `<path>` to `<path>.moved-from`,
+    ///   moved back when it succeeds);
+    /// * for a directory, `IN_LIST` (the names `FindFirstFileW` of
+    ///   `<path>\*` lists), `IN_ATTRS` and `IN_CREATE` — `GetFileAttributesW`
+    ///   and `CreateFileW` `CREATE_NEW` of `<path>\x.txt` (undone);
+    /// * `MOVE_TO` — `MoveFileExW` of a new file `<path>.spare` to `<path>`
+    ///   without `MOVEFILE_REPLACE_EXISTING`, which fails on any object
+    ///   there; the last of the reads that leave the object alone on the
+    ///   host, as a call that wrongly replaces it cannot be undone;
+    /// * with `1` (a delete is pending, so the object must survive them),
+    ///   `MOVE_TO_REPLACE` (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`)
+    ///   and `REMOVE` (`DeleteFileW`, `RemoveDirectoryW`).
+    fn pending_reads(k: &str, path: &str, spare: &str, is_dir: bool, destructive: bool) {
+        let key = |call: &str| format!("{k}_{call}");
+        let wide = to_wide(path);
+        print_result(&key("ATTRS"), attributes(path).map(|_| String::new()));
+        // WIN32_FILE_ATTRIBUTE_DATA (GetFileExInfoStandard) is 36 bytes.
+        let mut data = [0u8; 36];
+        // SAFETY: `wide` is NUL-terminated; `data` holds the reply.
+        let attrs_ex = unsafe { GetFileAttributesExW(wide.as_ptr(), 0, data.as_mut_ptr().cast()) };
+        print_result(&key("ATTRS_EX"), bool_result(attrs_ex));
+        print_nt(
+            &key("NT_ATTRS"),
+            nt_call(path, |object| {
+                // FILE_BASIC_INFORMATION is 40 bytes.
+                let mut basic = [0u8; 40];
+                // SAFETY: `object` is live; `basic` holds the reply.
+                unsafe { NtQueryAttributesFile(object, basic.as_mut_ptr().cast()) }
+            }),
+        );
+        let opened = open_object(path, FILE_READ_ATTRIBUTES_, 0).map(|h| {
+            close_all(&[h]);
+            String::new()
+        });
+        print_result(&key("OPEN"), opened);
+        print_nt(&key("NT_OPEN"), nt_open(path, MISSING_READ_ATTRIBUTES, 0));
+        let always = open_with(
+            path,
+            FILE_READ_ATTRIBUTES_,
+            OPEN_ALWAYS,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+        )
+        .map(|h| {
+            close_all(&[h]);
+            String::new()
+        });
+        print_result(&key("OPEN_ALWAYS"), always);
+        print_result(&key("FIND"), find_first(path));
+        let (dir, name) = path.rsplit_once('\\').unwrap_or((".", path));
+        print_result(&key("LISTED"), listed(list(dir), name));
+        print_result(&key("NT_LISTED"), listed(list_nt(dir), name));
+        let created = if is_dir {
+            // SAFETY: `wide` is NUL-terminated; no security attributes.
+            bool_result(unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) })
+        } else {
+            open_with(path, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
+                close_all(&[h]);
+                String::new()
+            })
+        };
+        print_result(&key("CREATE_NEW"), created);
+        let aside = to_wide(&format!("{path}.moved-from"));
+        // SAFETY: both names are NUL-terminated.
+        let moved_from = bool_result(unsafe { MoveFileExW(wide.as_ptr(), aside.as_ptr(), 0) });
+        if moved_from.is_ok() {
+            // SAFETY: both names are NUL-terminated.
+            unsafe { MoveFileExW(aside.as_ptr(), wide.as_ptr(), 0) };
+        }
+        print_result(&key("MOVE_FROM"), moved_from);
+        if is_dir {
+            print_result(&key("IN_LIST"), list(path).map(|names| names.join(",")));
+            let inner = format!(r"{path}\x.txt");
+            print_result(&key("IN_ATTRS"), attributes(&inner).map(|_| String::new()));
+            let made =
+                open_with(&inner, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
+                    close_all(&[h]);
+                    let inner_w = to_wide(&inner);
+                    // SAFETY: `inner_w` is NUL-terminated.
+                    unsafe { DeleteFileW(inner_w.as_ptr()) };
+                    String::new()
+                });
+            print_result(&key("IN_CREATE"), made);
+        }
+        let fresh = format!("{path}.spare");
+        let fresh_w = to_wide(&fresh);
+        let moved_to = write_file(&fresh, b"spare").and_then(|()| {
+            // SAFETY: both names are NUL-terminated.
+            bool_result(unsafe { MoveFileExW(fresh_w.as_ptr(), wide.as_ptr(), 0) })
+        });
+        // SAFETY: `fresh_w` is NUL-terminated; it is gone already when it moved.
+        unsafe { DeleteFileW(fresh_w.as_ptr()) };
+        print_result(&key("MOVE_TO"), moved_to);
+        let spare_w = to_wide(spare);
+        if destructive {
+            // SAFETY: both names are NUL-terminated.
+            let replaced =
+                unsafe { MoveFileExW(spare_w.as_ptr(), wide.as_ptr(), MOVEFILE_REPLACE_EXISTING_) };
+            let replaced = bool_result(replaced);
+            print_result(&key("MOVE_TO_REPLACE"), replaced);
+            let removed = if is_dir {
+                // SAFETY: `wide` is NUL-terminated.
+                bool_result(unsafe { RemoveDirectoryW(wide.as_ptr()) })
+            } else {
+                // SAFETY: `wide` is NUL-terminated.
+                bool_result(unsafe { DeleteFileW(wide.as_ptr()) })
+            };
+            print_result(&key("REMOVE"), removed);
+        }
+    }
+
     // ── Opening with a disposition (`replace`, `open`) ──────────────────
 
     const CREATE_NEW: u32 = 1;
@@ -4805,6 +5229,14 @@ mod win {
             }
             "hold-handle" => {
                 hold_handle(&arg(2), &arg(3), &arg(4));
+                std::process::ExitCode::SUCCESS
+            }
+            "delete-pending" => {
+                delete_pending(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "pending-reads" => {
+                pending_reads(&arg(2), &arg(3), &arg(4), arg(5) == "D", arg(6) == "1");
                 std::process::ExitCode::SUCCESS
             }
             "handle-identity" => {
