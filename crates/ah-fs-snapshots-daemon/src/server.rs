@@ -1439,16 +1439,13 @@ impl DaemonState {
 
         Err(format!(
             "Dataset restriction: ZFS dataset '{}' is not within any allowed dataset. \
-             Allowed dataset prefixes: [{}].\n\n\
-             This daemon is configured to restrict snapshot operations to specific test datasets. \
-             If you're writing a test, ensure it uses the test filesystem created by \
-             'just create-test-filesystems'. Tests should create repos inside the test dataset \
-             mount point (e.g. within AH_test_zfs/test_dataset) rather than creating separate \
-             ZFS pools or operating on host system datasets.\n\n\
-             To change allowed datasets, modify --allowed-zfs-dataset flags in \
-             scripts/start-ah-fs-snapshots-daemon.sh.{}",
+             Allowed dataset prefixes: [{}].\n\n{}{}",
             dataset,
             self.allowed_zfs_datasets.join(", "),
+            allowlist_guidance(
+                AllowlistKind::Zfs,
+                ah_domain_types::workspace::is_dev_mode()
+            ),
             removing_flags_guidance(),
         ))
     }
@@ -1543,15 +1540,13 @@ impl DaemonState {
 
         Err(format!(
             "Dataset restriction: Btrfs path '{}' is not within any allowed path. \
-             Allowed path prefixes: [{}].\n\n\
-             This daemon is configured to restrict snapshot operations to specific test paths. \
-             If you're writing a test, ensure it uses the test filesystem created by \
-             'just create-test-filesystems'. Tests should create repos inside the test Btrfs \
-             subvolume rather than creating separate Btrfs loop devices.\n\n\
-             To change allowed paths, modify --allowed-btrfs-path flags in \
-             scripts/start-ah-fs-snapshots-daemon.sh.{}",
+             Allowed path prefixes: [{}].\n\n{}{}",
             path,
             self.allowed_btrfs_paths.join(", "),
+            allowlist_guidance(
+                AllowlistKind::Btrfs,
+                ah_domain_types::workspace::is_dev_mode()
+            ),
             removing_flags_guidance(),
         ))
     }
@@ -3738,6 +3733,52 @@ fn canonicalize_best_effort(path: &std::path::Path) -> PathBuf {
 /// would send a production operator looking for a way out of a daemon that is
 /// refusing every request, and the only thing they would find is the
 /// default-open switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllowlistKind {
+    Zfs,
+    Btrfs,
+}
+
+/// How to widen the allowlist, addressed to whoever is actually running this
+/// daemon. A development daemon (dev mode) is started by
+/// `scripts/start-ah-fs-snapshots-daemon.sh` against the test filesystems; a
+/// production daemon is a system service whose allowlist lives in its service
+/// configuration, and telling its operator about test datasets and repository
+/// scripts sends them nowhere.
+fn allowlist_guidance(kind: AllowlistKind, dev_mode: bool) -> String {
+    let (flag, nixos_option, what) = match kind {
+        AllowlistKind::Zfs => ("--allowed-zfs-dataset", "allowedZfsDatasets", "dataset"),
+        AllowlistKind::Btrfs => ("--allowed-btrfs-path", "allowedBtrfsPaths", "path"),
+    };
+    if dev_mode {
+        let test_fs = match kind {
+            AllowlistKind::Zfs => {
+                "Tests should create repos inside the test dataset mount point (e.g. within \
+                 AH_test_zfs/test_dataset) rather than creating separate ZFS pools or operating \
+                 on host system datasets."
+            }
+            AllowlistKind::Btrfs => {
+                "Tests should create repos inside the test Btrfs subvolume rather than creating \
+                 separate Btrfs loop devices."
+            }
+        };
+        format!(
+            "This development daemon restricts snapshot operations to the test filesystems. \
+             If you're writing a test, ensure it uses the test filesystem created by \
+             'just create-test-filesystems'. {test_fs}\n\n\
+             To change the allowed {what}s, modify the {flag} flags in \
+             scripts/start-ah-fs-snapshots-daemon.sh."
+        )
+    } else {
+        format!(
+            "This daemon only operates on the {what}s its operator allowed. To allow this one, \
+             add it to services.agent-harbor.snapshotDaemon.{nixos_option} (NixOS), or pass \
+             {flag} in a drop-in for ah-fs-snapshots-daemon.service (native packages), then \
+             restart the daemon."
+        )
+    }
+}
+
 fn removing_flags_guidance() -> &'static str {
     " Removing every flag does NOT disable restrictions: with no allowlist the daemon fails \
      CLOSED and rejects every operation, unless it was started with --unrestricted or in dev \
@@ -5254,5 +5295,54 @@ exit 99
             "unexpected rejection reason: {err}; log={}",
             log_path.display()
         );
+    }
+}
+
+/// A denied dataset is explained to whoever runs the daemon. The production
+/// wording must point at the service configuration, never at the repository's
+/// test filesystems and scripts, which a system-service operator does not have.
+#[cfg(test)]
+mod allowlist_guidance_tests {
+    use super::{AllowlistKind, allowlist_guidance};
+
+    #[test]
+    fn production_guidance_names_the_service_configuration() {
+        for (kind, option, flag) in [
+            (
+                AllowlistKind::Zfs,
+                "snapshotDaemon.allowedZfsDatasets",
+                "--allowed-zfs-dataset",
+            ),
+            (
+                AllowlistKind::Btrfs,
+                "snapshotDaemon.allowedBtrfsPaths",
+                "--allowed-btrfs-path",
+            ),
+        ] {
+            let production = allowlist_guidance(kind, false);
+            assert!(production.contains(option), "{production}");
+            assert!(production.contains(flag), "{production}");
+            assert!(
+                production.contains("ah-fs-snapshots-daemon.service"),
+                "{production}"
+            );
+            for dev_only in [
+                "create-test-filesystems",
+                "start-ah-fs-snapshots-daemon.sh",
+                "test",
+            ] {
+                assert!(
+                    !production.contains(dev_only),
+                    "production guidance must not mention {dev_only:?}: {production}"
+                );
+            }
+
+            let dev = allowlist_guidance(kind, true);
+            assert!(dev.contains("just create-test-filesystems"), "{dev}");
+            assert!(
+                dev.contains("scripts/start-ah-fs-snapshots-daemon.sh"),
+                "{dev}"
+            );
+        }
     }
 }
