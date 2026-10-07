@@ -39,6 +39,25 @@ copied up again; `register_fd_node` likewise registers a whited-out lower
 parent. The stat and listing routes (`getattr`, `readdir_plus`) do consult
 them, which is why the look-ups answer correctly.
 
+MSYS2 meets it in ordinary use. Git for Windows' `usr\bin` tools in a
+session on each transport (interpose with
+`AGENTHARBORFS_INTERPOSE_SAFETY_NET=1`, and WinFsp), on a lower-only
+`two\{one,two}.txt` and `tree\{x.txt,d\y.txt}`:
+
+```sh
+rm two/one.txt two/two.txt
+/usr/bin/rmdir two; echo "RC=$?"   # RC=0, as on the host
+ls -la .                           # `two` is not listed, as on the host
+ls -la two; echo "rc=$?"           # lists `.` and `..`, rc=0 — host: No such file or directory, rc=2
+[ -e two ] && echo present         # present — host: nothing
+rm -r tree; [ -e tree ] && echo present   # rm exits 0, then: present
+```
+
+Measured 2026-10-06 on ec3e088bb's shim and again with the delete-disposition
+fix (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`,
+closed by that fix, which recorded it); the host workspace is unchanged
+throughout.
+
 ## Expected
 
 `Local-Sandboxing-on-Windows.md` § 1.2: a removal in the workspace is a change
