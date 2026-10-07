@@ -65,7 +65,33 @@ jobs:
     # most of 10 min substituting the devshell in Setup Nix and was cancelled
     # there (Deploy Docs site, twice on 2026-09-27). Wide margin per
     # ci-workflow-standards.md "Choosing runs-on labels" step 5.
-    timeout-minutes: 30
+    #
+    # 30 was outrun by the same mechanism the note above describes, because the
+    # devshell has grown since. Measured on Deploy WebUI for #648 (run
+    # 37603716648, job 112734016493):
+    #
+    #   09:57:30  "Building Nix DevShell" starts
+    #   10:25:02  devshell ready -- 27.5 MINUTES
+    #   10:26:07  yarn install
+    #   10:27:08  killed by the 30-minute budget
+    #
+    # So ~2 minutes were left for yarn, the site build and the Cloudflare
+    # upload. This job backs three REQUIRED status checks (Deploy Docs site,
+    # Deploy WebUI, Deploy Website), so when the devshell is cold none of them
+    # can pass and nothing in the repository merges.
+    #
+    # Raising it is a treadmill, though: the note above is the previous lap. The
+    # standing cost is `devshell: default` in Setup Nix below, which pulls the
+    # full test environment -- terminal emulators, video tools, GUI test tools --
+    # into a job that only runs `yarn install`, a site build and an upload. The
+    # flake already exposes `lean` (nix/devshell.nix:934), which is exactly
+    # `allPackages` minus those three test-only sets, so it should cut the 27.5
+    # minutes to the substitution this job actually needs. Not changed here
+    # because two of the three required checks this file backs are currently
+    # GREEN, and that swap needs a CI run to confirm rather than a reviewer's
+    # trust; doing it in the same change that unblocks merging would put an
+    # unverified edit on the critical path.
+    timeout-minutes: 60
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       pages-deployment-id: ${{ steps.deploy-site.outputs.pages-deployment-id }}
