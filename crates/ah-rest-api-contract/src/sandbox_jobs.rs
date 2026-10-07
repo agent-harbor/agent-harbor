@@ -4,7 +4,7 @@
 //! Wire types for the direct (no-agent) sandbox-job endpoints.
 //!
 //! Normative specification: `specs/REST-Service/Direct-Sandbox-Launch.md`.
-//! These types are shared by the REST server, the `ah agent sandbox
+//! These types are shared by the REST server, the `ah sandbox
 //! --via-daemon` client path, and tests. Everything here is plain data plus
 //! the pure validation / label-derivation rules the spec states, so a client
 //! and the server can never disagree about them.
@@ -30,7 +30,7 @@ pub const MAX_LABEL_VALUE_LEN: usize = 256;
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxSubstrate {
-    /// `ah agent sandbox` on the serving host. (`Default` exists only so
+    /// `ah sandbox` on the serving host. (`Default` exists only so
     /// request structs can be built with `..Default::default()`; the wire field
     /// is required.)
     #[default]
@@ -168,9 +168,9 @@ pub enum SandboxTerminationReason {
     Reaped,
 }
 
-/// The non-interactive subset of the `ah agent sandbox` options a job may set.
+/// The non-interactive subset of the `ah sandbox` options a job may set.
 ///
-/// Every field maps 1:1 onto an `ah agent sandbox` flag; see
+/// Every field maps 1:1 onto an `ah sandbox` flag; see
 /// [`SandboxJobOptions::to_cli_args`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -240,7 +240,7 @@ impl SandboxJobOptions {
         Ok(())
     }
 
-    /// The `ah agent sandbox` flags equivalent to these options.
+    /// The `ah sandbox` flags equivalent to these options.
     ///
     /// This is THE single translation between the job API and the sandbox
     /// launcher: the daemon's `local-sandbox` substrate uses it to build the

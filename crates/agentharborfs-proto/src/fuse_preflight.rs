@@ -158,7 +158,7 @@ fn probe_impl() -> FusePreflight {
 /// on Windows (see `crates/ah-cli/src/sandbox.rs` where the `AgentHarborFsFuse`
 /// arm's docstring pins this contract).  A "FUSE" preflight on Windows must
 /// therefore probe for **WinFsp**, not fail hard as "FUSE unsupported"
-/// (which was the state that made `ah agent sandbox --fs-snapshots
+/// (which was the state that made `ah sandbox --fs-snapshots
 /// agentharborfs-fuse` unreachable on Windows).
 ///
 /// WinFsp's installer drops a launcher exe (`launcher-x64.exe` on x64,

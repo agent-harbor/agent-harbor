@@ -20,12 +20,23 @@ server:
     manager_agent:
       llmApiStyle: anthropic
       promptContains: 'Editor M2 manager kickoff'
+      promptExcludes:
+        - '# Implementation Task'
+        - '# Coordinator Review Task'
+        - '# code-quality Review Task'
+        - '# Supervisor Decision Task'
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'You are an Implementation Agent'
+      promptContains: '# Implementation Task'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the Supervisor Agent'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: manager_agent
@@ -48,7 +59,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 80
-        input: 'You are an Implementation Agent. Update notification route evidence for ide-task-presence-change.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -86,17 +97,83 @@ timeline:
           linesRemoved: 0
       verifyWrite: true
 
+  - role: coordinator
+    userInputs:
+      - relativeTime: 130
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 140
+            content: 'Coordinator selected the code-quality reviewer for the route evidence.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: presence-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review the persisted route evidence before the final verification.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 155
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 165
+            content: 'Review approved the persisted route evidence with no blocking issues.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: presence-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
   - role: supervisor
     userInputs:
       - relativeTime: 180
-        input: 'You are the Supervisor Agent. Verify final route for ide-task-presence-change.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: supervisor
     llmResponse:
       - assistant:
           - relativeTime: 200
             content: 'Supervisor observed Telegram as the current notification route and completed the task.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: presence-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "The route evidence is persisted and the review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

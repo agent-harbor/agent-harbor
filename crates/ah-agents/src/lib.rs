@@ -30,7 +30,7 @@
 //! when a [`SandboxConfig`](ah_config_types::sandbox::SandboxConfig) is provided.
 //!
 //! When sandboxing is enabled:
-//! - Commands are wrapped with `ah agent sandbox` for namespace isolation
+//! - Commands are wrapped with `ah sandbox` for namespace isolation
 //! - Network is isolated by default (loopback only), with optional internet access via slirp4netns
 //! - Process isolation via PID namespace prevents seeing host processes
 //! - Filesystem isolation with configurable RW paths and overlays

@@ -521,7 +521,7 @@ credential is transmitted — approval alone authorizes the daemon run.
 - `ah agent audit list` gains a `--sudo` filter to show only privileged-command
   decisions (read from the broker's per-session JSONL audit sink). It composes
   with `--session`, `--denied-only`, `--limit`, and `--format`.
-- Existing `ah agent sandbox` run path sets up the broker env (socket path,
+- Existing `ah sandbox` run path sets up the broker env (socket path,
   shim dir on `PATH`, preload registration) when armed.
 
 ## REST integration

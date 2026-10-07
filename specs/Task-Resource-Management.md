@@ -187,6 +187,34 @@ Per provider account/scope it **inventories once** (filtered by
 - owner gone/abandoned past the **salvage window** → set `desired=terminated`
   and reap.
 
+### What the startup pass is required to inventory
+
+The startup pass's contract is **re-establishment**: when it finishes, every
+resource the ledger records is adopted, re-established, or reaped. That is a
+statement about the intents the ledger **enumerates**, so the inventory the
+daemon _awaits_ may be restricted to exactly the substrate names those intents
+name — provided it names them **completely**, including closure members the
+ledger records only implicitly (a ZFS workspace closure owns both its clone and
+a private origin snapshot derived from it). A provider that cannot derive a
+complete set for a row keeps the full enumeration for that pass.
+
+Restricting it matters because enumeration is not free: a whole-pool
+`zfs list` is served behind a pool-wide lock, so concurrent daemons serialize
+rather than overlap, and on a host with a large non-AH dataset inventory that
+lands directly on how long the daemon takes to become discoverable. A targeted
+query answers the same question in a fraction of the time.
+
+**Discovery of resources no intent claims is therefore a background
+responsibility, not a readiness one.** A scoped pass still produces the correct
+`matched` and `unmatched` sets — it asked about precisely those rows — but it
+cannot produce the _unknown_ set. So the daemon runs one **full** pass in the
+background immediately after it becomes ready, and every periodic pass
+thereafter is full. This does not weaken the quarantine guard: an unknown
+resource is **never** destroyed on first sighting (see the next paragraph — it
+must persist across `≥ 2` scans and meet a minimum age), so moving the first
+sighting off the readiness path changes **when the scan counter starts**, not
+whether the guard holds.
+
 **Unknown resources are quarantined, never deleted on first sight.** A
 substrate resource tagged as AH-owned but with no matching intent row can be a
 DB restore, an eventually-consistent `list`, a delayed R2/R3 write, an
@@ -297,6 +325,15 @@ Providers today: **Cloud VM adapters** (per
   the providers' `recover()` escalations (e.g. the gated FSKit reset). The same
   R1–R3 invariants and reaper semantics apply; only the substrate and the
   inventory command differ.
+- **The daemon publishes its PID file only after the startup passes complete**,
+  so those passes are on its readiness path and their cost is its startup
+  latency. They therefore run against the **ledger-scoped** inventory described
+  in §4: for ZFS, one `zfs list` naming the active intents' datasets and
+  snapshots instead of a whole-pool enumeration. A named target that does not
+  exist is the normal answer (`zfs list` exits non-zero and still prints the
+  rows that do exist); only a real control-plane diagnostic fails the query.
+  The first **full** enumeration runs in the background immediately after
+  readiness.
 
 ### Hosted ledger ownership
 

@@ -299,7 +299,7 @@ impl WinFspHost {
     /// equivalents are `DETACHED_PROCESS` (already used by every
     /// `spawn_host_isolated` call) PLUS skipping the
     /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job — that job is the right
-    /// choice for `ah agent sandbox`'s lazy auto-spawn (the host should
+    /// choice for `ah sandbox`'s lazy auto-spawn (the host should
     /// die with `ah.exe`) but the wrong choice for a *shared* test
     /// daemon that must survive nextest's per-test process churn.
     ///
@@ -595,7 +595,7 @@ fn spawn_host_and_wait(
 ///
 /// `Path::exists` against a mount whose host has stopped answering never
 /// returns — reproduced by suspending `agentharborfs-winfsp-host.exe` and watching
-/// a fresh `ah agent sandbox` sit silently past 100 s at exactly this call.
+/// a fresh `ah sandbox` sit silently past 100 s at exactly this call.
 /// Routing it through [`crate::mount_probe`] converts that into a prompt,
 /// named error. See that module for the full rationale.
 pub(crate) fn probe_control_file(control_path: &Path) -> Result<bool> {
@@ -1047,7 +1047,7 @@ fn remove_dangling_mount_point_link(mount_point: &Path) -> Result<()> {
 // `spawn_host_isolated`) so the share-mode and disposition contract they
 // encode is unit-testable without a WinFsp installation, a mount point or a
 // real `CreateProcessW`.  That contract is load-bearing: getting it wrong
-// stopped `ah agent sandbox` from starting at all.
+// stopped `ah sandbox` from starting at all.
 
 /// UTF-16, NUL-terminated copy of `s`, as every `*W` Win32 entry point wants.
 fn to_wide(s: &OsStr) -> Vec<u16> {
@@ -1123,7 +1123,7 @@ fn open_nul_handle(write: bool) -> Result<windows_sys::Win32::Foundation::HANDLE
 /// therefore not be spawned at all: `CreateFileW` failed with
 /// `ERROR_SHARING_VIOLATION` (32, "The process cannot access the file because
 /// it is being used by another process"), and because the log open sits on the
-/// critical path of `spawn_host_isolated`, the whole `ah agent sandbox`
+/// critical path of `spawn_host_isolated`, the whole `ah sandbox`
 /// invocation died with
 ///
 /// ```text
@@ -1359,7 +1359,7 @@ fn kill_child_silent(pid: u32) -> Result<()> {
 // Why this exists: `std::process::Command::spawn` on Windows calls
 // `CreateProcessW(..., bInheritHandles=TRUE, ...)`, which inherits
 // **every** inheritable handle in the parent process.  This host is
-// auto-spawned from `ah agent sandbox` whose parent may be a Python
+// auto-spawned from `ah sandbox` whose parent may be a Python
 // harness running `subprocess.run(..., stdout=PIPE, stderr=PIPE)`.
 // Those pipe handles are inheritable and reach us through `ah.exe`'s
 // process.  If the host inherits them, the harness's
@@ -1771,7 +1771,7 @@ mod host_log_tests {
                     "a second agentharborfs-winfsp-host could not be spawned while the first \
                      still held {}: {error:#}.  The host's stderr log is a diagnostic \
                      sink, not a mutual-exclusion lock — opening it must tolerate other \
-                     writers (FILE_SHARE_WRITE) or every `ah agent sandbox` that has to \
+                     writers (FILE_SHARE_WRITE) or every `ah sandbox` that has to \
                      spawn a host while another one lives dies with \
                      `Failed to prepare writable workspace with any provider`.",
                     path.display(),

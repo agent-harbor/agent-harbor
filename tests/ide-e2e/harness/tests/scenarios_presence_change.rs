@@ -15,6 +15,7 @@ use ide_e2e_harness::page_objects::SidePanel;
 use page_object_support::{
     TaskHistoryBySession, configure_short_socket_dir, post_task_with_roles, run_emacs_task_state,
     run_neovim_task_state_for_harness, scenario_path, task_history_until, task_sessions,
+    task_status_until,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -48,8 +49,20 @@ async fn scenario_all_editors_presence_change() -> Result<()> {
         &["manager_agent", "implementation", "supervisor"],
     )
     .await?;
+    // Only the Neovim page object fails when the task never reaches
+    // `completed`; Emacs's `agent-harbor-e2e--wait-state` returns the last
+    // state it saw on timeout, and the vscode-contract state hard-codes
+    // "completed". Requiring the terminal status here holds all three
+    // surfaces to the Neovim contract.
+    task_status_until(&harness, &posted.task_id, "completed").await?;
     let history =
         task_history_until(&harness, &posted.task_id, 3, REQUIRED_HISTORY_SNIPPETS).await?;
+    ensure!(
+        history.session_ids.len() == 5,
+        "the one-pass manager/implementation/coordinator/reviewer/supervisor \
+         pipeline must not retry: {:?}",
+        history.session_ids
+    );
     ensure!(
         history.decoded_text.contains("notification_route=telegram"),
         "daemon history did not record the telegram channel route evidence: {:?}",
@@ -217,6 +230,11 @@ fn assert_presence_panel(
         panel.daemon_diff_modified_files
     );
     panel.focused_task.assert_task(task_id, TITLE)?;
+    ensure!(
+        panel.focused_task.status.as_deref() == Some("completed"),
+        "{editor} focused task status should be completed, got {:?}",
+        panel.focused_task.status
+    );
     ensure!(
         panel.notifications.channel_routing_indicator.as_deref() == Some(EXPECTED_ROUTE),
         "{editor} channel-routing indicator mismatch: {:?}",

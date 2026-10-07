@@ -20,12 +20,23 @@ server:
     manager_agent:
       llmApiStyle: anthropic
       promptContains: 'Editor M2 manager kickoff'
+      promptExcludes:
+        - '# Implementation Task'
+        - '# Coordinator Review Task'
+        - '# code-quality Review Task'
+        - '# Supervisor Decision Task'
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'You are an Implementation Agent'
+      promptContains: '# Implementation Task'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the Supervisor Agent'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: manager_agent
@@ -43,7 +54,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 80
-        input: 'You are an Implementation Agent. Import agent-harbor://fs/branch/remote-branch-7f3a?host=harbor-east.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -71,17 +82,83 @@ timeline:
           linesRemoved: 0
       verifyWrite: true
 
+  - role: coordinator
+    userInputs:
+      - relativeTime: 130
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 140
+            content: 'Coordinator selected the code-quality reviewer for the imported branch.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: remote-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review the materialized import before the mount path is verified.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 155
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 165
+            content: 'Review approved the materialized import with no blocking issues.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: remote-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
   - role: supervisor
     userInputs:
       - relativeTime: 180
-        input: 'You are the Supervisor Agent. Verify remote branch import mount path.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: supervisor
     llmResponse:
       - assistant:
           - relativeTime: 200
             content: 'Supervisor verified branch-remote-import-local is mounted and hash-checked.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: remote-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "The imported branch is mounted locally and the review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

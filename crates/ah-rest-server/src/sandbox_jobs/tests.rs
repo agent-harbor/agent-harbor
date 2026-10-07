@@ -5,12 +5,12 @@
 //!
 //! Test-double justification: these tests drive the manager with a
 //! [`ProcessSubstrateBackend`] whose argv builder runs the job command
-//! directly on the host instead of wrapping it in `ah agent sandbox`. That is
+//! directly on the host instead of wrapping it in `ah sandbox`. That is
 //! the production backend type with only the launcher prefix removed — real
 //! processes, real signals, real files, a real ledger directory. The prefix is
 //! dropped because this crate does not build the `ah` binary, and what is
 //! under test here is the lifecycle (ledger, TTL, destroy, reconcile, tokens),
-//! not isolation. The real `ah agent sandbox` launch path is covered
+//! not isolation. The real `ah sandbox` launch path is covered
 //! end-to-end by `ah-cli/tests/sandbox_jobs_rest.rs` (`t_ah_rest_direct_launch`).
 
 // Linux only: the tests observe process liveness and pid reuse through

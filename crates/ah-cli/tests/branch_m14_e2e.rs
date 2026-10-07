@@ -1025,7 +1025,7 @@ async fn e2e_branch_cleanup_discharges_obligation_no_residue() {
 // Rung 4: branch stacks with sandbox + agent (real AgentHarborFS)
 // ===========================================================================
 
-/// A real AgentHarborFS branch composes with `ah agent sandbox`: the sandbox is
+/// A real AgentHarborFS branch composes with `ah sandbox`: the sandbox is
 /// launched inside the branch view (it auto-detects `AH_BRANCH_ID` and
 /// `AH_BRANCH_EXEC_PATH` with NO explicit `--branch`), runs the agent GENUINELY
 /// inside the branch (its cwd is the branch view), and the agent's write lands in
@@ -1076,10 +1076,10 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
         .env("AH_BRANCH_EXEC_PATH", &branch.exec_path)
         .current_dir(&branch.exec_path)
         .output()
-        .expect("spawn ah agent sandbox");
+        .expect("spawn ah sandbox");
     assert!(
         sandbox.status.success(),
-        "ah agent sandbox (in-branch) failed:\nstdout:{}\nstderr:{}",
+        "ah sandbox (in-branch) failed:\nstdout:{}\nstderr:{}",
         String::from_utf8_lossy(&sandbox.stdout),
         String::from_utf8_lossy(&sandbox.stderr)
     );
@@ -1114,7 +1114,7 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
     );
 
     eprintln!(
-        "[m14] rung 4 OK (REAL AgentHarborFS @ {}): branch + `ah agent sandbox` + agent stacked — the \
+        "[m14] rung 4 OK (REAL AgentHarborFS @ {}): branch + `ah sandbox` + agent stacked — the \
          sandbox auto-detected AH_BRANCH_ID, ran the agent INSIDE the branch view, write \
          host-isolated.",
         mount.display()

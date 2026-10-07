@@ -15,6 +15,7 @@ use ide_e2e_harness::page_objects::SidePanel;
 use page_object_support::{
     TaskHistoryBySession, configure_short_socket_dir, post_task_with_roles, run_emacs_task_state,
     run_neovim_task_state_for_harness, scenario_path, task_history_until, task_sessions,
+    task_status_until,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -47,6 +48,16 @@ async fn scenario_all_editors_two_milestone_fleet() -> Result<()> {
         ],
     )
     .await?;
+    // Snapshot only once the task is final.
+    //
+    // The editor halves cannot enforce this themselves: Emacs's
+    // `agent-harbor-e2e--wait-state` returns the last state it saw when its
+    // own wait times out, and the vscode-contract state hard-codes
+    // "completed", so without this the test could assert a fleet panel
+    // against a loop that was still running and a session set that was still
+    // growing. Once the task is final the loop-driver process has exited, so
+    // the session set below is immutable.
+    task_status_until(&harness, &posted.task_id, "completed").await?;
     let history = task_history_until(
         &harness,
         &posted.task_id,
@@ -62,6 +73,12 @@ async fn scenario_all_editors_two_milestone_fleet() -> Result<()> {
         ],
     )
     .await?;
+    ensure!(
+        history.session_ids.len() == 5,
+        "the one-pass manager/implementation/coordinator/reviewer/supervisor \
+         pipeline must not retry: {:?}",
+        history.session_ids
+    );
     let daemon_sessions = task_sessions(&harness, &posted.task_id).await?;
 
     let mut editor_states = Vec::new();
@@ -99,6 +116,11 @@ fn assert_fleet_panel(
     panel.header.assert_connected()?;
     panel.assert_selected_task(task_id)?;
     panel.focused_task.assert_task(task_id, TITLE)?;
+    ensure!(
+        panel.focused_task.status.as_deref() == Some("completed"),
+        "{editor} focused task status should be completed, got {:?}",
+        panel.focused_task.status
+    );
     for file in EXPECTED_FILES {
         panel.assert_modified_file(file)?;
         panel.assert_daemon_diff_file(file)?;

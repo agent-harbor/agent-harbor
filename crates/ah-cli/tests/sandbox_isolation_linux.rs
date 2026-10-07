@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! AH4 gate `t_ah_sandbox_isolation_confirmed`, Linux leg: the isolation
-//! invariants of `ah agent sandbox --mode static --no-escape`, the entrypoint
+//! invariants of `ah sandbox --mode static --no-escape`, the entrypoint
 //! CI jobs and the REST `local-sandbox` substrate use.
 //!
 //! Spec: `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §4, §5.4.1, §14.
@@ -99,7 +99,7 @@ impl Harness {
         }
     }
 
-    /// `ah agent sandbox --mode <mode> --no-escape -- sh -c <script>` in `cwd`,
+    /// `ah sandbox --mode <mode> --no-escape -- sh -c <script>` in `cwd`,
     /// with the test's fake `$HOME`.
     fn sandbox_cmd(&self, mode: &str, cwd: &Path, script: &str) -> Command {
         let mut cmd = Command::new(AH);
@@ -112,7 +112,6 @@ impl Harness {
             .env_remove("CARGO_HOME")
             .env_remove("AH_SANDBOX_VIA_DAEMON")
             .args([
-                "agent",
                 "sandbox",
                 "--mode",
                 mode,
@@ -132,7 +131,7 @@ impl Harness {
 
     /// Run a probe script in a sandbox and return its stdout.
     fn run(&mut self, mode: &str, cwd: &Path, script: &str) -> String {
-        let out = self.sandbox_cmd(mode, cwd, script).output().expect("spawn ah agent sandbox");
+        let out = self.sandbox_cmd(mode, cwd, script).output().expect("spawn ah sandbox");
         self.record("sandbox", mode, &out);
         if !out.status.success() {
             self.fail(format!("sandbox ({mode}) exited with {:?}", out.status));
@@ -636,7 +635,7 @@ fn no_residue_after_exit() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn");
-    // `ah agent sandbox` names its delegated scope after its own pid, and the
+    // `ah sandbox` names its delegated scope after its own pid, and the
     // child IS that `ah` process.
     let scope_prefix = format!("ah-sandbox-{}-", child.id());
     // Bounded well inside the nextest timeout so a missing scope fails with
@@ -692,7 +691,6 @@ fn sandbox_with_path(h: &Harness, extra: &[&str], path: &str, script: &str) -> C
         .env("STACKABLE_HOOKS_LOG", "0")
         .env_remove("AH_SANDBOX_VIA_DAEMON")
         .args([
-            "agent",
             "sandbox",
             "--mode",
             "static",

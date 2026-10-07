@@ -75,12 +75,12 @@ ah agent start --agent claude-code \
 
 ### Sandbox benchmark mode (supplementary)
 
-A faster mode that runs `ah agent sandbox -- <test_command>` without
+A faster mode that runs `ah sandbox -- <test_command>` without
 the mock server. Measures raw provider overhead on build/test
 commands. Good for CI regression detection.
 
 ```bash
-ah agent sandbox --fs-snapshots zfs -- sh -c 'make clean && make'
+ah sandbox --fs-snapshots zfs -- sh -c 'make clean && make'
 ```
 
 ## What We Measure
@@ -102,7 +102,7 @@ executing tools — this is where filesystem overhead shows up.
 ### Phase breakdown (sandbox mode)
 
 Each run is decomposed via `tracing::info!` log lines from
-`ah agent sandbox` (target: `ah::sandbox::phases`):
+`ah sandbox` (target: `ah::sandbox::phases`):
 
 | Phase                   | What it measures                             |
 | ----------------------- | -------------------------------------------- |

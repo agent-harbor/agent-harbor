@@ -20,12 +20,23 @@ server:
     manager_agent:
       llmApiStyle: anthropic
       promptContains: 'Editor M2 manager kickoff'
+      promptExcludes:
+        - '# Implementation Task'
+        - '# Coordinator Review Task'
+        - '# code-quality Review Task'
+        - '# Supervisor Decision Task'
     implementation:
       llmApiStyle: anthropic
       promptContains: 'You are an Implementation Agent'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
     reviewer:
       llmApiStyle: anthropic
       promptContains: 'You are a Review Agent'
+    supervisor:
+      llmApiStyle: anthropic
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: manager_agent
@@ -62,17 +73,58 @@ timeline:
           linesRemoved: 0
       verifyWrite: true
 
+  - role: coordinator
+    userInputs:
+      - relativeTime: 130
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 140
+            content: 'Coordinator selected the code-quality reviewer for the preview source branch.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: preview-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review the preview source branch before the focused task reads it.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
   - role: reviewer
     userInputs:
       - relativeTime: 180
         input: 'You are a Review Agent. Preview agentharborfs://branches/branch-preview-task/config.txt.'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: reviewer
     llmResponse:
       - assistant:
           - relativeTime: 200
             content: 'Review previewed branch-preview-task config.txt without switching the focused task.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: preview-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
   - role: reviewer
     agentEdits:
       files:
@@ -83,6 +135,31 @@ timeline:
           linesAdded: 1
           linesRemoved: 0
       verifyWrite: true
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 260
+        input: '# Supervisor Decision Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 270
+            content: 'Supervisor accepted the preview source artifact and completed the task.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: preview-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "The preview source artifact is in place and the review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

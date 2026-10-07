@@ -1405,7 +1405,7 @@ impl AgentHarborFsWinFsp {
     ///
     /// True only for [`PathCategory::WritableCarveout`] — spec §5.2 row 4,
     /// "Persistent carve-out (opt-in) … Direct host R/W", the class an
-    /// operator opts into with `ah agent sandbox --mount-rw <path>`
+    /// operator opts into with `ah sandbox --mount-rw <path>`
     /// (`ah_sandbox::PathPolicyBuilder::carveout` →
     /// [`agentharborfs_core::PathPolicyConfig::writable_carveouts`]).
     ///
@@ -2201,7 +2201,7 @@ impl AgentHarborFsWinFsp {
         // per-branch policies), skip enforcement entirely. The classifier
         // would still return `ReadOnlyPassthrough` for every path that
         // isn't under an explicit `workspace_roots` or `lower_root`, and
-        // that's the correct behavior for `ah agent sandbox` invocations,
+        // that's the correct behavior for `ah sandbox` invocations,
         // but zero-config WinFsp mounts driven by the shared test harness
         // (`agentharborfs/tests/shared_fs_tests.rs`) create files at the mount
         // root with a default `PathPolicyConfig` — those must succeed.
@@ -2258,7 +2258,7 @@ impl AgentHarborFsWinFsp {
     /// short-circuit to `Ok(())` in that case so zero-config WinFsp
     /// consumers (bench harnesses, shared test suites, direct API
     /// callers) aren't gated by a `ReadOnlyPassthrough` default that
-    /// only makes sense when `ah agent sandbox` explicitly configured
+    /// only makes sense when `ah sandbox` explicitly configured
     /// a workspace.
     fn effective_policy_is_empty(&self) -> bool {
         let host = &self.core.config().overlay.path_policy;

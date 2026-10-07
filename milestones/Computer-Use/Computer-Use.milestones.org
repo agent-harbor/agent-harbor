@@ -183,9 +183,10 @@
     - =fixtures/computer-use/electron/= — Electron fixture (main.js, index.html, package.json, golden-contract.json)
     - =fixtures/computer-use/gtk/= — GTK fixture (fixture.py, golden-contract.json)
     - =fixtures/computer-use/appkit/= — AppKit fixture (fixture.m, Info.plist, golden-contract.json)
-    - =fixtures/computer-use/wpf/= — WPF fixture (Fixture.csproj, MainWindow.xaml, MainWindow.xaml.cs, golden-contract.json)
+    - =fixtures/computer-use/wpf/= — WPF fixture (Fixture.csproj, App.xaml, App.xaml.cs, MainWindow.xaml, MainWindow.xaml.cs, golden-contract.json)
+    - =scripts/build-computer-use-wpf-fixture.sh= — WPF fixture build (Windows)
     - =tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh= — smoke test
-    - =Justfile= — =computer-use-fixtures-smoke= target
+    - =Justfile= — =computer-use-fixtures-smoke=, =computer-use-wpf-fixture-build= targets
 
 ** M0.b: Linux substrate and Linux doctor --json
    :PROPERTIES:
@@ -4367,7 +4368,13 @@
    :END:
 
 *** Deliverables
-    - [ ] Pin the Windows Appium path and default to NovaWindows while keeping optional compatibility for the older Appium Windows Driver where required.
+    - [-] Pin the Windows Appium path and default to NovaWindows while keeping optional compatibility for the older Appium Windows Driver where required.
+      Appium 3.3.0 and both Windows drivers are pinned by version and sha512 in
+      =scripts/appium-windows/=, and NovaWindows is the declared default. Two halves
+      are not done: the legacy driver's WinAppDriver binary is pinned by identity but
+      not materialized by anything (see Implementation Details), and no part of the
+      pin has been materialized or launched on Windows, because the guest was
+      unreachable for this work.
     - [ ] Implement current-user read and write tools against the WPF fixture.
     - [ ] Reuse the cross-platform JSON contracts.
 
@@ -4384,12 +4391,383 @@
       description: Integration test. Run the same current-user WPF fixture scenario once with the default NovaWindows configuration and once with the optional legacy Windows driver configuration, normalize the results, and assert the public contract is identical. Construct by parameterizing the production driver selection flag and comparing the final public payloads.
       status: pending
 
+    - test_name: use_cmd::desktop::appium_manager::tests::windows_default_driver_is_novawindows
+      description: Unit test. Assert the default Windows driver selection and the two names it must survive as: =AppiumDriver::default_for_windows()= is =WindowsNova=, its serde wire value is =windows_nova=, and its Appium extension token is =novawindows= (the legacy variant's is =windows=). Proves the selection and the spellings, not that Appium can load the driver. Verified non-vacuous by making =default_for_windows()= return =WindowsLegacy=: fails with =assertion `left == right` failed ... left: WindowsLegacy, right: WindowsNova= (and takes =windows_pin_declares_both_drivers_and_matches_the_enum= with it, which fails separately with =left: Some("novawindows"), right: Some("windows")=).
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
+
+    - test_name: use_cmd::desktop::appium_manager::tests::every_npm_driver_variant_is_pinned_at_an_exact_version_with_an_integrity_hash
+      description: Unit test. Walk =AppiumDriver::ALL= so a variant added later cannot skip the pin, and for each npm-distributed driver assert its declared lockfile resolves the package, the lockfile entry carries an sha512, the sibling package.json requests one exact version rather than a range, and the two agree. Asserts exactly three such drivers exist (mac2, novawindows, windows). Does not verify a hash against the published tarball — npm does that at =npm ci= time, on Windows. Verified non-vacuous by editing the Windows lockfile to resolve =appium-novawindows-driver= 1.4.4 while package.json asks 1.4.5: fails with =resolved appium-novawindows-driver to a different version than scripts/appium-windows/package.json asks for=; and by requesting =^1.4.5=: fails with =which npm re-resolves; the pin needs one exact version=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
+
+    - test_name: use_cmd::desktop::appium_manager::tests::windows_and_nix_lockfiles_pin_the_same_appium
+      description: Unit test. The drift guard for the deliberate two-lockfile split: assert =nix/npm/appium/package-lock.json= and =scripts/appium-windows/package-lock.json= resolve the same =appium= version, and that it is a 3.x as the spec requires. Proves equality, not that either lockfile is otherwise correct. Verified non-vacuous by editing the Windows lockfile to pin appium 3.2.0: fails with =appium version drift: nix/npm/appium/package-lock.json pins Some("3.3.0") but scripts/appium-windows/package-lock.json pins Some("3.2.0")=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
+
+    - test_name: use_cmd::desktop::appium_manager::tests::windows_pin_declares_both_drivers_and_matches_the_enum
+      description: Unit test. Tie the =agentHarbor= block in =scripts/appium-windows/package.json= to the enum in both directions: the declared default must be the variant =default_for_windows()= returns, the block must declare exactly the Windows variants this enum has, each under its Appium extension name with this enum's npm package and the expected role (default / compat), and each declared driver's package must actually be a dependency. Proves the declaration and the code cannot drift; proves nothing about behaviour. Verified non-vacuous by flipping =defaultDriver= to =windows=: fails with =declares "windows" as the default driver, but AppiumDriver::default_for_windows() is WindowsNova=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
+
+    - test_name: use_cmd::desktop::appium_manager::tests::legacy_windows_driver_pin_names_the_winappdriver_it_bridges_to
+      description: Unit test. =appium-windows-driver= contains no automation binary — it drives Microsoft's WinAppDriver, which is not an npm artifact — so whenever that package is pinned the release it bridges to must be pinned too: =requiredBy=, =consumedVia: APPIUM_WAD_PATH=, a known =status=, a release tag, and per-architecture URL plus 64-hex sha256 for both =x86_64= and =aarch64=. Asserts the pin is complete and self-consistent. Explicitly does NOT assert the artifact is fetched or installed; nothing in this repository downloads it, and =status= is =pinned-not-materialized=. Verified non-vacuous by deleting the whole =winAppDriver= block: fails with =pins appium-windows-driver but records no WinAppDriver release; the npm package is only a bridge and cannot automate anything alone=; and by deleting only the =aarch64= asset: fails on =the WinAppDriver pin has no aarch64 asset=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
+
+    - test_name: use_cmd::desktop::appium_manager::tests::windows_appium_lockfile_leaves_nothing_unhashed
+      description: Unit test. The offline guarantee the pin buys: every entry in the Windows lockfile carries an sha512, or is =inBundle= inside a parent that does (=appium-windows-driver= ships axios and four others as bundleDependencies). Also asserts at least one =inBundle= entry still exists, so the exemption cannot quietly become a blanket one. Proves the lockfile is complete; does not run =npm ci=. Verified non-vacuous by stripping the integrity line from one ordinary transitive entry: fails with =has entries with neither an integrity hash nor an inBundle parent: ["node_modules/lodash"]=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
+
+    - test_name: use_cmd::desktop::appium_manager::tests::windows_appium_pin_never_asks_npm_to_resolve_a_floating_version
+      description: Unit test. Every DIRECT dependency of the Windows pin is one exact version; a =^=, =~=, =*=, tag or URL would mean the committed lockfile is not reproducible from the manifest. Transitive ranges are untouched — the lockfile freezes those. Verified non-vacuous by changing =appium= to =latest=: fails with =requests appium as "latest", which npm resolves at install time=.
+      status: passing
+      file: crates/ah-cli/src/use_cmd/desktop/appium_manager.rs
 *** Implementation Details
 
+**** The WPF fixture had never been compiled
+
+     Every test in this milestone asserts against
+     =fixtures/computer-use/wpf/=, and until this work nothing had ever built
+     it. It was source, not an application: no =.sln=, no CI job, no
+     =Justfile= recipe, and the fixture smoke suite checked only that the
+     files existed and that =golden-contract.json= parsed. Three defects had
+     therefore never had the chance to be noticed, and a fourth was found on
+     the way.
+
+     1. *No entry point.* There was no =App.xaml=, no =App.xaml.cs=, no
+        =Program=/=Main=. An SDK-style WPF =WinExe= gets its =Main= from the
+        markup compiler, which emits one only for the project's
+        =ApplicationDefinition= — the =App.xaml= that Microsoft.NET.Sdk's
+        default item globs pick up by filename. Measured with the pinned SDK
+        on the win-arm64 guest, the pristine fixture failed with =error
+        CS5001: Program does not contain a static 'Main' method suitable for
+        an entry point=. Fixed by adding =App.xaml= (=StartupUri= to
+        =MainWindow.xaml=) and its code-behind.
+
+     2. *Ctrl+S was dead.* =MainWindow.xaml= bound the accelerator to
+        ={Binding SaveCommand}= against a window with no =DataContext=, and
+        no =SaveCommand= existed anywhere in the fixture. WPF resolves such a
+        binding to null and swallows it: no build error, no warning, no
+        runtime message — the key simply did nothing. Since
+        =e2e_windows_current_user_form_fill_and_shortcut= drives Ctrl+S
+        through the production input path and then reads the status back,
+        this had to become real behaviour. Fixed with a =CommandBinding= on
+        the framework command =ApplicationCommands.Save= plus an =Executed=
+        handler, which needs no view model, no =ICommand= implementation and
+        no =DataContext=, and adds no node to the exposed UIA tree (a menu
+        would have). The handler sets =Status: Saved=, which is what the
+        AppKit fixture's =saveAction= sets — this is behaviour, not a
+        fixture-side test hook: it is reachable only through the keyboard and
+        exposes no API for a test to call.
+
+     3. *=RuntimeIdentifier= — refuted as a defect, but the adjacent runtime
+        problem was real.* An unpinned build already produces a native arm64
+        apphost, because the SDK derives the RID from its own; pinning
+        =win-arm64= would instead make the fixture unbuildable-as-intended on
+        the x64 Windows runners M4 also targets, so none was added. What
+        *was* broken is that the fixture targeted =net8.0-windows= while the
+        toolchain the repository can pin ships a single, later runtime band.
+        A framework-dependent app does not roll forward across a major
+        version, so the =net8.0= build compiled and then refused to start:
+        "You must install or update .NET to run this application. Framework:
+        'Microsoft.NETCore.App', version '8.0.0' (arm64)". The fixture now
+        targets =net10.0-windows=, the band the pinned SDK provides. WPF on
+        ARM64 needs =Microsoft.WindowsDesktop.App= built for arm64 rather
+        than only the base runtime; the pinned archive was checked and
+        carries both it and the matching
+        =packs\Microsoft.WindowsDesktop.App.Ref=, so the fixture builds with
+        =--source= pointed at a nonexistent directory — no NuGet fetch.
+
+     4. *The status label could not satisfy its own contract.* The label
+        carried a constant =AutomationProperties.Name="Status"=, while
+        =golden-contract.json= freezes ={ "role": "label", "name": "Status:
+        Ready" }=. No reader could reconcile the two. The name is now set in
+        code-behind and tracks the displayed text, which is exactly what the
+        AppKit fixture's =setStatusText:= does.
+
+**** Closing the toolchain gap
+
+     The guest had no .NET SDK and no .NET runtime at all. The toolchain was
+     added where the repository keeps its Windows toolchain — =repro.nim=,
+     which =just='s =windows-shell= activates via =repro exec= — as
+     ="dotnet-sdk >=10"=. The Reprobuild catalog already carries that package
+     with a content-addressed win-arm64 realization, so the declaration pins
+     the artifact rather than describing an installation. An ad-hoc installer
+     on the runner was rejected for the same reason the repository rejects
+     =appium driver install mac2=: it pins nothing and is not reproducible.
+
+     The build itself is =scripts/build-computer-use-wpf-fixture.sh=, driven
+     by =just computer-use-wpf-fixture-build= and by the fixture smoke suite,
+     so there is one build path rather than one per caller. It refuses to run
+     off Windows and refuses to install anything when =dotnet= is absent;
+     output and intermediates go to =target/= so =fixtures/= stays source.
+
+**** Measured on the guest (win-arm64, Windows 11 Pro 10.0.26200)
+
+     - =dotnet build= of the fixed fixture succeeds, and fails with the
+       CS5001 above the moment =App.xaml= is removed.
+     - The built =Fixture.exe= launches in the interactive session, stays up,
+       and enumerates as =MainWindowTitle = 'Agent Harbor Test Fixture'=.
+     - Its UIA subtree contains every node the golden contract names:
+       =Edit "Username"= and =Edit "Password"= (enabled, focusable), =Button
+       "Login"= (enabled, focusable), =Button "Disabled Action"=
+       (=IsEnabled=False=), and =Text "Status: Ready"=.
+     - Real keyboard input (=SendKeys ^s=, and independently =keybd_event=
+       with VK_CONTROL + 'S') moves that node from =Status: Ready= to
+       =Status: Saved=.
+     - =CloseMainWindow= exits the process with code 0.
+
+     This is groundwork for M4.a, not M4.a: no Appium/NovaWindows path, no
+     =desktop_get_tree=, and no production input path is involved yet — the
+     keyboard injection above is a hand-rolled probe used to prove the
+     fixture responds, and the milestone's own tests must drive the public
+     desktop API instead.
+
+**** Deliverable 1: pinning the Windows Appium path (partial)
+
+     *Where the pin lives, and why.* The pin is a committed
+     =package.json= + =package-lock.json= pair at =scripts/appium-windows/=,
+     installed with =npm ci --ignore-scripts= by the =setup-appium-windows=
+     task in =repro.nim=.
+
+     The reasoning, from the constraints rather than from symmetry. What the
+     macOS pin buys is four things: (1) a version and an integrity hash for
+     every package in the closure, (2) an assertion that the lockfile really
+     resolved to the version the pin names, (3) an extension manifest
+     generated offline so Appium loads the driver without
+     =appium driver install=, and (4) no network on any session path.
+
+     (1) and (2) are properties of the LOCKFILE — a platform-neutral file
+     that npm on any OS reads the same way. (3) is a build step, and it is
+     four lines of shell: run the installed Appium once with APPIUM_HOME
+     pointed at its own tree. (4) follows from (1) and (3) together. Nothing
+     in that list needs Nix; =buildNpmPackage= is simply the thing that runs
+     (1) and (3) on a Nix host. Windows has no Nix at all (=Justfile= line 27
+     routes the Windows shell through =repro exec=), so the pin keeps the
+     lockfile and swaps the materializer for =npm ci= plus the same four
+     lines of shell.
+
+     The alternatives, and why not:
+
+     - *A Reprobuild catalog package.* The catalog has no provisioning channel
+       for an npm dependency closure — a package is one content-addressed
+       artifact, and an npm install is a package plus its closure. =repro.nim=
+       already states this for gemini/qwen/claude-code-acp/amp, which are a
+       committed lockfile for exactly this reason. Appium is a harder case
+       than those, because its drivers are separate packages and its own
+       acquisition mechanism (=appium driver install windows=) resolves and
+       downloads on first use — the thing M3.a rejected on macOS.
+     - *Adding the Windows drivers to =nix/npm/appium/=.* One lockfile would
+       make the Appium version drift impossible, which is a real advantage,
+       but every Darwin and Linux build would then fetch the Windows closure
+       (koffi's per-platform natives, an aliased =ffmpeg-static=) and the
+       macOS extension manifest would register two drivers that cannot run
+       there. The split is cheaper; its one cost is that the Appium version is
+       written twice, so it is asserted equal by
+       =windows_and_nix_lockfiles_pin_the_same_appium= rather than trusted.
+     - *The Electron bundle.* =specs/Computer-Use/Computer-Use.md= says the
+       drivers are "pre-bundled at build time into the Electron app's
+       =node_modules=". Measured against =electron-app/electron-builder.yml=,
+       that is not how Appium reaches any platform today: there is no Appium
+       entry in =files=, =asarUnpack= or any =extraResources= block, on mac,
+       win or linux. macOS and Linux get Appium from the Nix closure and, for
+       native packages, from =packaging/nfpm/agent-harbor.yaml= as versioned
+       package data. So the Electron bundle is not an existing home the
+       Windows pin could join; making it one is separate work, and doing it
+       from a lockfile is strictly easier than doing it from nothing.
+
+     *What is pinned.* =appium= 3.3.0 (the same version
+     =nix/npm/appium/package.json= pins), =appium-novawindows-driver= 1.4.5
+     and =appium-windows-driver= 6.3.0, all Apache-2.0. The resolved lockfile
+     has 705 entries; every one carries an sha512 or is =inBundle= inside a
+     parent that does. It is a fixpoint: re-running
+     =npm install --package-lock-only= against the committed pair is
+     byte-identical (checked four times; note that the *first* resolve from no
+     lockfile emits 31 spurious =extraneous= entries that the next resolve
+     drops, so the committed file is the second-run output).
+
+     *NovaWindows is published, but not where the spec says.* The spec's
+     bundled-components table links
+     =https://github.com/nicedash/nova-windows-driver=, which 404s. The driver
+     is on npm as =appium-novawindows-driver=, developed at
+     =https://github.com/AutomateThePlanet/appium-novawindows-driver=, latest
+     1.4.5 (2026-08-27), Apache-2.0, =driverName: novawindows=,
+     =automationName: NovaWindows=. There is also a =develop= tag at
+     =2.0.0-preview.2=; the pin takes the release, not the preview. The spec's
+     URL should be corrected, but that edit is left to whoever also updates
+     the surrounding table, since this milestone changed no spec text.
+
+     *=--ignore-scripts= is load-bearing, not hygiene — but not for the
+     reason first written here.* Six packages in the closure declare an
+     install script, and three reach the network or a compiler: the two
+     aliased =ffmpeg-static= 4.1.0 optional deps download an unhashed binary
+     from =github.com/eugeneware/ffmpeg-static/releases=, =sharp= 0.34.5 falls
+     back to a source build (=node install/check.js || npm run build=), and
+     koffi's =cnoke --prebuild= configures a CMake build when it finds no
+     prebuilt binary. Those are the fetches the flag suppresses. =appium='s
+     own postinstall =scripts/autoinstall-extensions.js= is *not* among them,
+     though an earlier draft of this section said it was: read from the pinned
+     tarball, it installs extensions only when npm is given
+     =--drivers==/=--plugins==, and with neither set it prints "No drivers or
+     plugins to automatically install" and returns. It is skipped with the
+     rest, not because it would fetch.
+     The drivers survive without install scripts because their native
+     code ships inside the npm tarballs: =appium-novawindows-driver= resolves
+     koffi 2.16.3, whose tarball carries prebuilt =win32_x64= and
+     =win32_arm64= =koffi.node= binaries (verified by unpacking the tarball),
+     and the koffi 3.2.1 that =appium-windows-driver= optionally uses gets its
+     native half from integrity-pinned =@koromix/koffi-win32-*= packages.
+
+     *Registration, and APPIUM_HOME.* With the postinstall skipped no
+     extension manifest is written, and Appium loads only what its manifest
+     names. The setup task therefore ends by running
+     =appium driver list --installed --json= against the freshly installed
+     tree with =APPIUM_HOME= pointed at it, which makes Appium auto-discover
+     the two drivers and write the manifest with no network — the same trick
+     =nix/package-sets/computer-use.nix= uses, minus the store-path projection
+     that =nix/package-sets/appium-launcher.sh= needs, because =.repro/= is
+     already writable. =APPIUM_HOME= is then *set* by the dev env rather than
+     defaulted, so an inherited value cannot silently substitute whatever
+     =appium driver install= last wrote into the user's profile. It is set
+     under =when defined(windows)=: on macOS and Linux the Nix launcher owns
+     that variable, and the tree this block names holds Windows drivers.
+
+     *The gap: the legacy driver is pinned by half, deliberately.*
+     =appium-windows-driver= contains no automation binary. It is a bridge to
+     Microsoft's WinAppDriver, which is not an npm artifact. Reading
+     =build/lib/installer.js= of the pinned 6.3.0 tarball:
+     =getWADExecutablePath= checks =APPIUM_WAD_PATH= first, then two Program
+     Files locations, then the MSI uninstall registry. Its =install-wad=
+     script — which lists =api.github.com/repos/microsoft/winappdriver/releases=
+     and installs the result elevated — is an Appium *driver script*
+     (=appium driver run windows install-wad=), **not** an npm lifecycle hook,
+     so pinning the package neither triggers a download nor puts one on a
+     session path; the driver simply raises =WADNotFoundError= until a
+     WinAppDriver exists.
+
+     So =agentHarbor.winAppDriver= in =scripts/appium-windows/package.json=
+     pins the identity — tag =v1.2.99=, per-arch URL, and the sha256 of each
+     asset computed for this milestone:
+     =4676fd512e0839139259012061d3f3c13156aec99095a0dfc182ef4032e97cdd=
+     (win-x64, 58,850,104 bytes) and
+     =ef0fd3095f4137e4846f8ab466cb25933b6a73ed90db0fda3586ecbc575a3f13=
+     (win-arm64, 43,222,640 bytes) — and records =status:
+     pinned-not-materialized= and =consumedVia: APPIUM_WAD_PATH=. Nothing
+     fetches it. Three reasons that is the honest stopping point rather than
+     laziness:
+
+     1. Upstream's only arm64-capable release is =v1.2.99=, a *prerelease*
+        from 2021-07-01. The last non-prerelease, =v1.2.1= (2020-11-05), ships
+        one asset, whose MSI summary =Template= reads =Intel;1033= — 32-bit
+        x86, no x64 and no arm64. The managed Windows guest is arm64, so for
+        that guest the legacy driver's binary half is an unreleased artifact.
+     2. The =v1.2.99= assets are =.exe= installers (PE32 bootstrappers), not
+        MSIs. What made WinFsp packageable in the Reprobuild catalog is
+        =msiexec /a=, an administrative install that lays out a payload with
+        no elevation; an =.exe= bootstrapper has no such guarantee. Whether
+        this one can be laid out unelevated is a measurement on Windows, and
+        the guest was unreachable.
+     3. The natural home for the fetch is a Reprobuild catalog package, in the
+        shape =winfsp= already has (tarball URL + sha256 + =archiveType= +
+        Windows-only). That is an edit to =reprobuild-packages=, a different
+        repository, and it should not be written before (2) is measured.
+
+     Writing a fetch step anyway would have produced a mechanism that looks
+     complete and fails on the first arm64 host, which is worse than a
+     recorded gap.
+
+     *What the tests prove and what they cannot.* The seven cases under
+     Verification are file assertions: they pin the pin. They do not start
+     Appium, do not run =npm ci=, and do not verify a single sha512 against a
+     published tarball — npm does that at =npm ci= time, on Windows. Nothing
+     in this deliverable has executed on Windows.
+
+     *The new =repro.nim= block is unparsed, and the reason is not "no Nim".*
+     =repro 0.1.3= is on PATH in this dev shell and does parse =repro.nim=,
+     so the =setup-appium-windows= task could in principle have been
+     syntax-checked. It was not, because =repro tasks= currently fails in this
+     repository *before* reaching it, and fails identically on pristine =dev=:
+     =repro.nim(88, 33) Error: cannot open file:
+     repro_dsl_stdlib/packages/prek=. Line 88 is an =import= this branch does
+     not touch — the whole =repro.nim= diff is one insertion at line 497, so
+     lines 1–496 are byte-identical to =dev= — and the installed =repro='s
+     bundled stdlib has no =prek= package. So this is a pre-existing version
+     skew between the pinned =repro= and what =repro.nim= imports, it means
+     nobody can currently list or run *any* repro task in this repository, and
+     it belongs to whoever owns the =repro= version pin rather than to this
+     milestone. The consequence here is narrow but real: the
+     =setup-appium-windows= task's syntax and shell have never been executed
+     or parsed, on any host.
+
+     *Adjacent pre-existing bug, recorded here because nothing else records
+     it: =setup-agent-tools= cannot work.* The task immediately above the new
+     one copies =scripts/agent-tools/package.json= *and*
+     =scripts/agent-tools/package-lock.json= into =.repro/agent-tools= and
+     runs =npm ci= there. That lockfile is neither tracked nor present on
+     disk: =scripts/agent-tools/= contains only =package.json=, and
+     =.gitignore= line 195 ignores =package-lock.json= globally with no
+     negation for that path — the same trap this deliverable avoided by adding
+     =!scripts/appium-windows/package-lock.json=. So the =cp= fails and
+     =npm ci=, which refuses to run without a lockfile, would have nothing to
+     install from. Out of scope for M4.a and deliberately not fixed here; the
+     fix is to commit the resolved lockfile and add the matching negation.
+
+     *Not asserted in Nix, on purpose.* =nix/package-sets/computer-use.nix= is
+     untouched. Putting the Windows drift check there would make it run only
+     on Nix hosts and only when that derivation is rebuilt; as a Rust unit test
+     in the =use_cmd::desktop= suite it runs on every platform's CI, including
+     the Windows one that will eventually matter most.
+
+     *Known bounded exception to "no network".* NovaWindows carries
+     =appium-chromedriver= 8.4.22 (for Chromium and Electron webviews) and two
+     aliased =ffmpeg-static= 4.1.0 optional deps (for its own screen
+     recording). Both fetch a binary lazily, and with =--ignore-scripts= the
+     ffmpeg binaries are absent. Neither is on the native-UIA read/write path
+     this milestone targets, so both are unavailable rather than silently
+     online; if a later milestone wants webview automation or NovaWindows-side
+     recording, that is a new pin, not a configuration change.
+
 *** Key Source Files
+    - =fixtures/computer-use/wpf/= — =App.xaml=, =App.xaml.cs=,
+      =MainWindow.xaml=, =MainWindow.xaml.cs=, =Fixture.csproj=,
+      =golden-contract.json=
+    - =scripts/build-computer-use-wpf-fixture.sh= — the single build path
+    - =tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh=
+      — WPF build check on Windows; Ctrl+S wiring, cross-fixture Save-status
+      parity and contract/label-text checks on every host
+    - =scripts/appium-windows/package.json= — the Windows pin: Appium 3,
+      both drivers, driver roles, and the WinAppDriver identity.
+    - =scripts/appium-windows/package-lock.json= — the resolved closure,
+      705 entries, every one hashed or bundled under a hashed parent.
+    - =crates/ah-cli/src/use_cmd/desktop/appium_manager.rs= —
+      =AppiumDriver::default_for_windows= / =npm_package= /
+      =appium_extension_name= / =pinning_lockfile=, and the seven pin tests.
+    - =repro.nim= — ="dotnet-sdk >=10"= and the pinned Windows toolchain
+      entry; the =setup-appium-windows= task, =APPIUM_HOME=, and the
+      argument for a lockfile rather than a catalog package.
 
 *** Outstanding Tasks
     - [ ] Keep the public contract independent of which Appium Windows driver implementation is active.
+    - [ ] Materialize the pin on the Windows guest: =repro run setup-appium-windows=,
+      then confirm =appium driver list --installed --json= reports =novawindows=
+      1.4.5 and =windows= 6.3.0 from the =.repro/appium-windows= tree with no
+      network. Unverifiable from a non-Windows host.
+    - [ ] Decide WinAppDriver's fate for the legacy compat driver: measure
+      whether the =v1.2.99= =.exe= can be laid out without elevation, and if so
+      add a =reprobuild-packages= entry in the shape of =winfsp= plus an
+      =APPIUM_WAD_PATH= export. If it cannot, the honest outcome is that the
+      compat driver is supported only on a host where WinAppDriver is already
+      installed, and =specs/Computer-Use/Computer-Use.md= should say so.
+    - [ ] Correct the spec's NovaWindows link: the bundled-components table
+      points at =github.com/nicedash/nova-windows-driver=, which 404s; the
+      driver is =AutomateThePlanet/appium-novawindows-driver=.
+    - [ ] Wire =AppiumDriver= into a real launch path. The enum is still only
+      consumed by =AppiumConfig=; the pin gives it something true to name, but
+      the driver-switch contract test needs the production selection flag that
+      M4.a's remaining deliverables build.
 
 ** M4.b1: Windows NVDA pre_speech capture
    :PROPERTIES:
