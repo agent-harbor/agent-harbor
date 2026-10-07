@@ -35,7 +35,6 @@ use common::acp::set_unique_socket_dir;
 use futures::StreamExt;
 use serial_test::serial;
 use tokio::sync::broadcast;
-use tokio::time::timeout;
 use uuid::Uuid;
 
 const CONFIGURED_ORIGIN: &str = "https://ah.example.com";
@@ -235,27 +234,38 @@ async fn client_resolves_and_streams_a_view_share() {
         .await
         .expect("stream shared events");
 
+    // Read until both seeded events arrived or the stream ended. No wall-clock
+    // bound: a 5-second `timeout` here used to give up on a loaded host and
+    // then fail the assertion below as if the history had not been replayed.
+    // A stream that stops early is reported with its error; one that never
+    // delivers is a hang, which nextest's per-test timeout reports.
     let mut seen: Vec<String> = Vec::new();
-    let collect = async {
-        while seen.len() < 2 {
-            match stream.next().await {
-                Some(Ok(event)) => {
-                    let v = serde_json::to_value(&event).expect("event json");
-                    if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
-                        seen.push(m.to_string());
-                    }
+    let mut ended = None;
+    while seen.len() < 2 {
+        match stream.next().await {
+            Some(Ok(event)) => {
+                let v = serde_json::to_value(&event).expect("event json");
+                if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
+                    seen.push(m.to_string());
                 }
-                Some(Err(_)) => break,
-                None => break,
+            }
+            Some(Err(error)) => {
+                ended = Some(format!("stream error: {error}"));
+                break;
+            }
+            None => {
+                ended = Some("stream closed".to_string());
+                break;
             }
         }
-    };
-    let _ = timeout(Duration::from_secs(5), collect).await;
+    }
 
     for m in ["join.step.one", "join.step.two"] {
         assert!(
             seen.iter().any(|x| x.contains(m)),
-            "the /s permalink stream must replay the seeded history; missing {m}; got {seen:?}"
+            "the /s permalink stream must replay the seeded history; missing {m}; got {seen:?} \
+             ({})",
+            ended.as_deref().unwrap_or("stream still open")
         );
     }
 

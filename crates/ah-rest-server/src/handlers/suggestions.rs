@@ -570,7 +570,13 @@ const HELD_MESSAGE_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// [`NotificationRouter::publish_and_await`](ah_notification_routing::NotificationRouter::publish_and_await)
 /// drives) keyed by the proposal id. The durable source is also polled so a
 /// background recovery worker which finalizes after the HTTP approval handler
-/// has returned still releases this requester. Both paths are bounded by
+/// has returned still releases this requester. The poll answers an approval
+/// only while the waiter is still registered: an approval finalizing in this
+/// process takes the waiter first ([`HeldRequesterWaiter`]) and answers through
+/// it, so the requester always hears that approval in its own words (the
+/// approver's display name), never the durable row's approver id that the poll
+/// would render when it lands between that approval's commit and its wake-up.
+/// Both paths are bounded by
 /// [`HELD_MESSAGE_AWAIT_TIMEOUT`]. Returns the decision text on resolution, or
 /// `None` on timeout / cancellation (the caller then returns the queued `held`
 /// outcome so the requester is never wedged).
@@ -604,7 +610,10 @@ async fn park_held_message_for_reply(
             }
             _ = poll.tick() => {
                 match store.get(suggestion_id, tenant_ctx.org_id().as_str()).await {
-                    Ok(Some(record)) if record.status == SuggestionStatus::Approved.as_str() => {
+                    Ok(Some(record))
+                        if record.status == SuggestionStatus::Approved.as_str()
+                            && state.notification_awaiters.has_awaiter(id) =>
+                    {
                         let _ = state.notification_awaiters.take(id);
                         let approver = record.decided_by.as_deref().unwrap_or("approver");
                         return Some(format!(
@@ -656,19 +665,33 @@ fn resume_awaiting_requester(
     rec: &SessionSuggestionRecord,
     outcome: ah_notification_routing::ResponsePayload,
 ) {
-    use ah_notification_routing::{
-        ContentFormat, Notification, NotificationKind, NotificationPayload, NotificationRecipient,
-        NotificationSource, NotificationState, Urgency,
-    };
     let Ok(id) = uuid::Uuid::parse_str(&rec.id) else {
         return;
     };
     if !state.notification_awaiters.has_awaiter(id) {
         return;
     }
+    let _ = state
+        .notification_awaiters
+        .resolve(id, held_message_decision(tenant_ctx, rec, outcome));
+}
+
+/// The synthetic [`ResolvedNotification`] a parked requester receives for the
+/// decision `outcome` on the held proposal `rec` (see
+/// [`resume_awaiting_requester`]).
+fn held_message_decision(
+    tenant_ctx: &TenantContext,
+    rec: &SessionSuggestionRecord,
+    outcome: ah_notification_routing::ResponsePayload,
+) -> ResolvedNotification {
+    use ah_notification_routing::{
+        ContentFormat, Notification, NotificationKind, NotificationPayload, NotificationRecipient,
+        NotificationSource, NotificationState, Urgency,
+    };
+    let id = uuid::Uuid::parse_str(&rec.id).unwrap_or_default();
     let now = chrono::Utc::now();
     let tenant = tenant_ctx.org_id().as_str().to_string();
-    let resolved = ResolvedNotification {
+    ResolvedNotification {
         notification: Notification {
             id,
             org_id: tenant.clone(),
@@ -701,8 +724,51 @@ fn resume_awaiting_requester(
         response: outcome,
         responded_via_sink: "suggestion_approval".to_string(),
         responded_at: now,
-    };
-    let _ = state.notification_awaiters.resolve(id, resolved);
+    }
+}
+
+/// The waiter of a requester parked on a held proposal (A9), taken out of
+/// `state.notification_awaiters` by an approval while it finalizes.
+///
+/// Taking it before the approval commits means that, until this approval
+/// answers, nothing else does: in particular not the parked requester's own
+/// durable poll ([`park_held_message_for_reply`]), which would otherwise answer
+/// as soon as it saw the committed row, with the approver's id instead of the
+/// name this approval renders. If the approval ends without answering (it
+/// failed, or only queued a delivery that a later finalization completes),
+/// dropping the guard puts the waiter back, and that later decision still
+/// reaches the requester.
+struct HeldRequesterWaiter<'a> {
+    registry: &'a ah_notification_routing::PendingAwaitRegistry,
+    waiter: Option<(uuid::Uuid, tokio::sync::oneshot::Sender<AwaitOutcome>)>,
+}
+
+impl<'a> HeldRequesterWaiter<'a> {
+    /// Take the waiter parked on `suggestion_id`, if any.
+    fn take(
+        registry: &'a ah_notification_routing::PendingAwaitRegistry,
+        suggestion_id: &str,
+    ) -> Self {
+        let waiter = uuid::Uuid::parse_str(suggestion_id)
+            .ok()
+            .and_then(|id| registry.take(id).map(|sender| (id, sender)));
+        Self { registry, waiter }
+    }
+
+    /// Answer the parked requester with `decision`.
+    fn answer(mut self, decision: ResolvedNotification) {
+        if let Some((_, sender)) = self.waiter.take() {
+            let _ = sender.send(AwaitOutcome::Resolved(Box::new(decision)));
+        }
+    }
+}
+
+impl Drop for HeldRequesterWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some((id, sender)) = self.waiter.take() {
+            self.registry.restore(id, sender);
+        }
+    }
 }
 
 // ── Delivery on approval ─────────────────────────────────────────────────────
@@ -1027,6 +1093,16 @@ async fn approve_one(
         .filter(|s| s.session_id == session_id)
         .ok_or_else(|| ServerError::NotFound(format!("suggestion {suggestion_id}")))?;
     let was_pending = pending.status == SuggestionStatus::Pending.as_str();
+    // A9: hold a parked requester's waiter until this approval answers it (or
+    // puts it back), so the requester's durable poll cannot answer first.
+    let held_requester = if was_pending {
+        Some(HeldRequesterWaiter::take(
+            &state.notification_awaiters,
+            suggestion_id,
+        ))
+    } else {
+        None
+    };
 
     // The suggestion stays honestly pending while its durable operation moves
     // through claimed/in-flight/acknowledged. The source row is reserved by the
@@ -1094,25 +1170,27 @@ async fn approve_one(
         .map_err(|e| ServerError::Internal(format!("failed to load finalized suggestion: {e}")))?
         .ok_or_else(|| ServerError::Internal("finalized suggestion disappeared".into()))?;
 
-    if was_pending && decided.status == SuggestionStatus::Approved.as_str() {
-        // Wake a parked requester only after transport acknowledgement,
-        // delivered history, and source finalization committed atomically. A
-        // queued provisioning/resume operation is not an approval outcome yet.
-        resume_awaiting_requester(
-            state,
-            tenant_ctx,
-            &decided,
-            ah_notification_routing::ResponsePayload::Text {
-                value: format!(
-                    "approved by {approver_name}{}",
-                    if edited_body.is_some() {
-                        " (edited)"
-                    } else {
-                        ""
-                    }
-                ),
-            },
-        );
+    // Wake a parked requester only after transport acknowledgement, delivered
+    // history, and source finalization committed atomically. A queued
+    // provisioning/resume operation is not an approval outcome yet: the guard
+    // is then dropped, which puts the waiter back for the later finalization.
+    if let Some(held_requester) = held_requester {
+        if decided.status == SuggestionStatus::Approved.as_str() {
+            held_requester.answer(held_message_decision(
+                tenant_ctx,
+                &decided,
+                ah_notification_routing::ResponsePayload::Text {
+                    value: format!(
+                        "approved by {approver_name}{}",
+                        if edited_body.is_some() {
+                            " (edited)"
+                        } else {
+                            ""
+                        }
+                    ),
+                },
+            ));
+        }
     }
 
     Ok((decided, marker))

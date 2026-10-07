@@ -95,6 +95,22 @@ impl PendingAwaitRegistry {
         g.remove(&id)
     }
 
+    /// Put back a sender taken with [`Self::take`], so a later resolution can
+    /// still reach its awaiter.
+    ///
+    /// A resolver that takes the sender before committing a decision (so that
+    /// nothing else answers the awaiter in the meantime) calls this when it ends
+    /// up not resolving. A sender whose awaiter has gone away is dropped, and an
+    /// entry registered for `id` in the meantime is kept: it belongs to a newer
+    /// awaiter.
+    pub fn restore(&self, id: NotificationId, sender: oneshot::Sender<AwaitOutcome>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut g = self.inner.lock().expect("PendingAwaitRegistry mutex poisoned");
+        g.entry(id).or_insert(sender);
+    }
+
     /// Send the resolved notification through the oneshot.  Returns
     /// `true` when an awaiter was present and the send succeeded;
     /// `false` when no awaiter was registered (the publish was
@@ -198,6 +214,51 @@ mod tests {
             AwaitOutcome::Cancelled(_) => panic!("expected resolved, got cancelled"),
         }
         assert_eq!(reg.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restored_sender_still_reaches_its_awaiter() {
+        let reg = PendingAwaitRegistry::new();
+        let id = Uuid::now_v7();
+        let rx = reg.insert(id);
+        let taken = reg.take(id).expect("registered sender");
+        assert!(!reg.has_awaiter(id), "a taken sender is not registered");
+        reg.restore(id, taken);
+        assert!(
+            reg.has_awaiter(id),
+            "the restored sender is registered again"
+        );
+        let resolved = ResolvedNotification {
+            notification: dummy_notification(id),
+            response: ResponsePayload::Acknowledge,
+            responded_via_sink: "webui_inbox".to_string(),
+            responded_at: Utc::now(),
+        };
+        assert!(reg.resolve(id, resolved.clone()));
+        match rx.await.expect("oneshot") {
+            AwaitOutcome::Resolved(r) => assert_eq!(*r, resolved),
+            AwaitOutcome::Cancelled(_) => panic!("expected resolved, got cancelled"),
+        }
+
+        // A sender whose awaiter is gone is dropped, not registered.
+        let gone = Uuid::now_v7();
+        let rx = reg.insert(gone);
+        let taken = reg.take(gone).expect("registered sender");
+        drop(rx);
+        reg.restore(gone, taken);
+        assert!(!reg.has_awaiter(gone));
+
+        // A newer registration for the same id is kept.
+        let newer = Uuid::now_v7();
+        let _old_rx = reg.insert(newer);
+        let old = reg.take(newer).expect("registered sender");
+        let mut new_rx = reg.insert(newer);
+        reg.restore(newer, old);
+        assert!(reg.cancel(newer, AwaitCancellation::Reassigned));
+        assert!(matches!(
+            new_rx.try_recv(),
+            Ok(AwaitOutcome::Cancelled(AwaitCancellation::Reassigned))
+        ));
     }
 
     #[tokio::test]

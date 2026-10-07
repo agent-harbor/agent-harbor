@@ -177,6 +177,28 @@ impl BlockingFirstDeliveryController {
     fn injected_for(&self, session_id: &str) -> Vec<String> {
         self.injected.lock().unwrap().get(session_id).cloned().unwrap_or_default()
     }
+
+    /// Wait until the first delivery is inside the transport, or fail with what
+    /// the operation driving it returned instead.
+    ///
+    /// The wait is on the two things that can actually happen, not on the clock.
+    /// These tests used to bound it with a 5-second `timeout`, which measured
+    /// how loaded the host was rather than whether the delivery claim works,
+    /// and failed on a busy machine with nothing wrong. A delivery that never
+    /// reaches the transport while its operation is still running is a hang,
+    /// which nextest's per-test timeout reports.
+    async fn until_first_delivery_starts<T: std::fmt::Debug>(
+        &self,
+        operation: &mut tokio::task::JoinHandle<T>,
+        what: &str,
+    ) {
+        tokio::select! {
+            () = self.first_started.notified() => {}
+            outcome = operation => panic!(
+                "{what} finished without reaching the structured transport: {outcome:?}"
+            ),
+        }
+    }
 }
 
 #[async_trait]
@@ -1027,7 +1049,7 @@ async fn immediate_auto_approval_claim_prevents_concurrent_duplicate_delivery() 
     let submit_state = state.clone();
     let submit_session_id = session_id.clone();
     let submit_token = token.clone();
-    let submit_task = tokio::spawn(async move {
+    let mut submit_task = tokio::spawn(async move {
         submit(
             &submit_state,
             &submit_session_id,
@@ -1042,12 +1064,9 @@ async fn immediate_auto_approval_claim_prevents_concurrent_duplicate_delivery() 
         "session_id={session_id} phase=waiting_for_first_delivery"
     ));
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        controller.first_started.notified(),
-    )
-    .await
-    .expect("automatic delivery did not reach the structured transport");
+    controller
+        .until_first_delivery_starts(&mut submit_task, "the automatic approval")
+        .await;
     let suggestions = list_all(&state, &session_id).await;
     assert_eq!(suggestions.len(), 1);
     let concurrent_result = approve_suggestion(
@@ -1115,7 +1134,7 @@ async fn concurrent_exact_approval_reports_the_in_flight_operation() {
     let first_session = session_id.clone();
     let suggestion_id = submitted.suggestion.id.clone();
     let first_suggestion = suggestion_id.clone();
-    let first = tokio::spawn(async move {
+    let mut first = tokio::spawn(async move {
         approve_suggestion(
             Extension(TenantContext::default()),
             Extension(RequestPrincipal(None)),
@@ -1126,12 +1145,7 @@ async fn concurrent_exact_approval_reports_the_in_flight_operation() {
         )
         .await
     });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        controller.first_started.notified(),
-    )
-    .await
-    .expect("first approval did not reach transport");
+    controller.until_first_delivery_starts(&mut first, "the first approval").await;
 
     let Json(concurrent) = approve_suggestion(
         Extension(TenantContext::default()),
@@ -1249,6 +1263,100 @@ async fn e2e_agent_collaborator_advisor_routes_to_approval_queue() {
             .any(|m| m.contains("build passed on windows")),
         "a granted, non-advisory peer message delivers directly"
     );
+}
+
+/// A9 race: while an approval in this process holds a parked requester's
+/// waiter, the requester's own durable poll must not answer it, even once the
+/// approval is committed.
+///
+/// The approval commits before it wakes the requester, and the requester also
+/// polls the durable row every 250 ms. A poll landing between the two used to
+/// answer first, with the row's approver id ("approved by alice") instead of the
+/// approver's name the approval renders ("approved by Alice"), which made
+/// `a9_await_held_message_dispatches_and_resumes_requester_on_approval` fail
+/// under load. This test holds that window open: it takes the waiter as an
+/// in-process approval does, commits the approval durably, and gives the poll
+/// several ticks to (wrongly) answer.
+#[tokio::test]
+async fn a9_durable_poll_defers_to_an_in_process_approval_holding_the_waiter() {
+    let mut log = TestLog::new("a9-durable-poll-defers-to-in-process-approval");
+    let (state, _controller, _stub) = build_state().await;
+    let session_id = create_running_session(&state).await;
+    let park_state = state.clone();
+    let park_session = session_id.clone();
+    let parked = tokio::spawn(async move {
+        post_agent_message(
+            Extension(TenantContext::default()),
+            Extension(RequestPrincipal(None)),
+            State(park_state),
+            Path(park_session),
+            Json(InboundAgentMessageRequest {
+                from: "reviewer-agent".into(),
+                display_name: Some("Reviewer".into()),
+                message: "hold this until a human decides".into(),
+                advisory: true,
+                category: None,
+                await_reply: true,
+            }),
+        )
+        .await
+    });
+
+    // Wait until the requester is parked on the queued proposal.
+    let mut parked_on = None;
+    while parked_on.is_none() {
+        assert!(
+            !parked.is_finished(),
+            "the requester returned before parking"
+        );
+        if let Some(s) = list_pending(&state, &session_id).await.first() {
+            if let Ok(uuid) = uuid::Uuid::parse_str(&s.id) {
+                if state.notification_awaiters.has_awaiter(uuid) {
+                    parked_on = Some((s.id.clone(), uuid));
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (suggestion_id, waiter_id) = parked_on.expect("parked");
+
+    // An approval in this process has begun: it holds the waiter...
+    let waiter = state.notification_awaiters.take(waiter_id).expect("the parked waiter");
+    // ...and has committed its decision.
+    let org = TenantContext::default().org_id().as_str().to_string();
+    ah_local_db::SessionSuggestionStore::for_database(state.db.as_ref(), &org)
+        .resolve(
+            &suggestion_id,
+            &org,
+            "approved",
+            "alice",
+            None,
+            None,
+            1_700_000_000,
+        )
+        .await
+        .expect("commit the approval durably");
+
+    // The requester polls every 250 ms; give it many polls to answer wrongly.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let answered_early = parked.is_finished();
+    log.record(format!(
+        "suggestion={suggestion_id} answered_while_the_approval_held_the_waiter={answered_early}"
+    ));
+    assert!(
+        !answered_early,
+        "the durable poll answered while an in-process approval held the waiter: {:?}",
+        parked.await
+    );
+
+    // The approval ends without answering: putting the waiter back lets the
+    // durable decision reach the requester after all.
+    state.notification_awaiters.restore(waiter_id, waiter);
+    let (status, Json(answered)) = parked.await.expect("join parked task").expect("resumed");
+    log.record(format!("answered={answered:?}"));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answered.outcome, "answered");
+    assert_eq!(answered.reply.as_deref(), Some("approved by alice"));
 }
 
 /// A9 (DB-backed notification dispatch/await): an `--await` held cross-agent

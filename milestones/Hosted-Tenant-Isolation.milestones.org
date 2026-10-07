@@ -705,7 +705,11 @@
       (fixed in Batch R1: both fixtures use the platform's `HostedFixture`
       guard, and a permanent resolver rejection is told from a retried one by
       its cause, not by a wall-clock deadline; the issue file is deleted)
-    - [ ] [[file:../issues/2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load.md][Flaky sharing test under load]]
+    - [X] Flaky sharing tests under load (fixed in Batch R1: three tests bounded
+      their waits by 5-second wall-clocks and now wait on the events themselves;
+      a fourth exposed a product race in which a parked `--await` requester's
+      durable poll answered an approval before the approving handler did, with
+      the approver's id instead of their name; the issue file is deleted)
     - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.md][20260926000001 PostgreSQL down migration fails on a converged database]]
     - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]
     - [ ] [[file:../issues/2026-10-03-managed-executor-terminate-trusts-a-missing-substrate-id-and-stamps-unconfirmed-hosts-terminated.md][Managed-executor terminate trusts a missing substrate id and stamps unconfirmed hosts terminated]]
