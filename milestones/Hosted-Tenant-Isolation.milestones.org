@@ -701,7 +701,10 @@
       placed on a hosted executor, by an in-process mark recorded before the
       session is cached and by the durable assignment row; the issue file is
       deleted)
-    - [ ] [[file:../issues/2026-09-30-admin-request-role-tests-leak-the-crypto-executor-membership-on-abort.md][Admin request-role tests: release-on-abort guard and resolver deadline]]
+    - [X] Admin request-role tests: release-on-abort guard and resolver deadline
+      (fixed in Batch R1: both fixtures use the platform's `HostedFixture`
+      guard, and a permanent resolver rejection is told from a retried one by
+      its cause, not by a wall-clock deadline; the issue file is deleted)
     - [ ] [[file:../issues/2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load.md][Flaky sharing test under load]]
     - [ ] [[file:../issues/2026-09-30-resource-branch-owner-down-migration-fails-on-a-converged-database.md][20260926000001 PostgreSQL down migration fails on a converged database]]
     - [ ] [[file:../issues/2026-09-30-standalone-platform-sqlite-schema-lacks-issued-svids-and-workspaces.md][Standalone platform SQLite schema lacks issued_svids and workspaces]]

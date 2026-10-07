@@ -22,6 +22,33 @@ use ah_platform_api::{
 use sqlx::{AnyPool, Row};
 use std::fmt;
 
+/// A credential-free name for why the resolver pool could not be opened.
+///
+/// The driver error itself is never surfaced: its text can echo connection
+/// parameters. The cause is still worth naming, because the remedies differ
+/// and because a caller (or test) must be able to tell an authorization
+/// refusal, which retrying cannot repair, from a connection that merely timed
+/// out under load. `42501` is PostgreSQL's `insufficient_privilege`, the
+/// SQLSTATE of a refused `SET ROLE`; see
+/// <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+fn resolver_pool_failure_cause(
+    error: &ah_platform_api::hosted_boot::HostedServingBootError,
+) -> &'static str {
+    use ah_platform_api::hosted_boot::HostedServingBootError;
+    match error {
+        HostedServingBootError::Database(sqlx::Error::Database(database))
+            if database.code().as_deref() == Some("42501") =>
+        {
+            "the role switch was refused"
+        }
+        HostedServingBootError::Database(sqlx::Error::PoolTimedOut) => {
+            "timed out waiting for a connection"
+        }
+        HostedServingBootError::Config(_) => "the role or schema name is not a safe identifier",
+        _ => "the database connection failed",
+    }
+}
+
 /// One stored API-key candidate sharing the presented key's display prefix.
 ///
 /// This remains crate-private because an unverified candidate carries no
@@ -93,11 +120,11 @@ impl HostedApiKeyCredentialResolver {
             &names.schema,
         )
         .await
-        .map_err(|_error| {
-            AdminApiError::Configuration(
-                "could not open the dedicated API-key credential resolver pool; database credentials are redacted"
-                    .to_string(),
-            )
+        .map_err(|error| {
+            AdminApiError::Configuration(format!(
+                "could not open the dedicated API-key credential resolver pool: {}; database credentials are redacted",
+                resolver_pool_failure_cause(&error)
+            ))
         })?;
 
         let validation = async {

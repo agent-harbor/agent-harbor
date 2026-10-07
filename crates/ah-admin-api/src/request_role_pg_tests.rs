@@ -109,16 +109,93 @@ fn role_url(database_url: &str, role: &str, password: &str) -> String {
     url.to_string()
 }
 
+/// The fixture's names: the isolated [`PgNames::with_suffix`] derivation (so
+/// the platform's release guard recognises and may drop every role) over the
+/// private database's `public` schema.
 fn shared_public_names(suffix: &str) -> PgNames {
-    PgNames {
-        schema: "public".to_string(),
-        sec_schema: format!("admin_sec_{suffix}"),
-        crypto_schema: "ah_crypto".to_string(),
-        crypto_executor: "ah_crypto_executor".to_string(),
-        owner: format!("admin_owner_{suffix}"),
-        request: format!("admin_request_{suffix}"),
-        worker: format!("admin_worker_{suffix}"),
-        maintenance: format!("admin_maint_{suffix}"),
+    let mut names = PgNames::with_suffix(suffix);
+    names.schema = "public".to_string();
+    names
+}
+
+/// Where this suite's fixture guards write their release logs.
+fn fixture_log_dir() -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/admin")
+}
+
+/// Drops one extra database this test creates beside its fixture's own,
+/// when the test returns or panics.
+///
+/// The second database is migrated with the fixture's roles, so while it exists
+/// those roles own objects in it and the fixture's role release cannot drop
+/// them. Declared after the [`HostedFixture`], it is dropped before the
+/// fixture releases the roles.
+struct ExtraDatabaseGuard {
+    admin_url: String,
+    name: String,
+    dropped: bool,
+}
+
+impl ExtraDatabaseGuard {
+    fn new(admin_url: &str, name: &str) -> Self {
+        Self {
+            admin_url: admin_url.to_string(),
+            name: name.to_string(),
+            dropped: false,
+        }
+    }
+
+    /// Drop the database now, on the caller's runtime.
+    async fn drop_now(&mut self) {
+        self.dropped = true;
+        drop_extra_database(&self.admin_url, &self.name)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+}
+
+async fn drop_extra_database(admin_url: &str, name: &str) -> Result<(), String> {
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(admin_url)
+        .await
+        .map_err(|error| format!("connect to drop database {name}: {error}"))?;
+    // `WITH (FORCE)` terminates lingering backends first; see
+    // https://www.postgresql.org/docs/current/sql-dropdatabase.html
+    let outcome = sqlx::raw_sql(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("drop database {name}: {error}"));
+    admin.close().await;
+    outcome
+}
+
+impl Drop for ExtraDatabaseGuard {
+    fn drop(&mut self) {
+        if self.dropped {
+            return;
+        }
+        self.dropped = true;
+        let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+        // `Drop` may run on a Tokio worker mid-unwind, where blocking on the
+        // test's runtime is forbidden; use a private runtime on its own thread,
+        // as `HostedFixture` does.
+        let outcome = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("build database-drop runtime: {error}"))?
+                .block_on(drop_extra_database(&admin_url, &name))
+        })
+        .join()
+        .unwrap_or_else(|_| Err("database-drop thread panicked".to_string()));
+        if let Err(error) = outcome {
+            // Only escalate on the clean path: panicking while unwinding aborts
+            // and loses the original failure. The fixture's own release then
+            // reports the roles it could not drop.
+            assert!(std::thread::panicking(), "{error}");
+        }
     }
 }
 
@@ -202,21 +279,31 @@ async fn assert_login_backends_closed(owner: &AnyPool, login: &str, context: &st
     }
 }
 
+/// The resolver's diagnosis of a `SET ROLE` the database refused.
+const ROLE_SWITCH_REFUSED: &str = "the role switch was refused";
+
+/// Connect a resolver the caller expects to be rejected.
+///
+/// A permanent rejection must fail once, not be retried by the pool until its
+/// acquire timeout. This used to be checked with a 5-second wall-clock
+/// deadline, which a correct rejection could outlast on a loaded host and was
+/// then reported as a retry loop. It is checked by cause instead: a retried
+/// rejection ends in the pool's timeout, which the resolver reports as such,
+/// so no rejection here may carry that diagnosis. Callers whose principal is
+/// refused at the role switch also assert [`ROLE_SWITCH_REFUSED`].
 async fn connect_rejected_resolver(
     database_url: &str,
     names: PgNames,
     context: &str,
 ) -> Result<HostedApiKeyCredentialResolver, AdminApiError> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        HostedApiKeyCredentialResolver::connect(database_url, names),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "{context}: a permanent resolver role-switch rejection retried until the test deadline"
-        )
-    })
+    let outcome = HostedApiKeyCredentialResolver::connect(database_url, names).await;
+    if let Err(error) = &outcome {
+        assert!(
+            !error.to_string().contains("timed out waiting for a connection"),
+            "{context}: a permanent resolver rejection was retried until the pool timed out: {error}"
+        );
+    }
+    outcome
 }
 
 fn admin_request() -> axum::http::request::Builder {
@@ -277,6 +364,16 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     let database_name = format!("ahadmin_request_{suffix}");
     let url = database_url(&admin_url, &database_name);
     let names = shared_public_names(&suffix);
+    // Releases the database and every cluster-global role, including the
+    // owner's `ah_crypto_executor` membership, when the test returns or
+    // panics. (A killed process runs no destructor; nothing in-process can
+    // cover that.)
+    let mut fixture = ah_platform_api::test_support::HostedFixture::with_database(
+        &fixture_log_dir(),
+        &admin_url,
+        &database_name,
+        &names,
+    );
 
     let cluster_admin = PgPoolOptions::new()
         .max_connections(2)
@@ -357,6 +454,12 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
             matches!(error, AdminApiError::Configuration(_)),
             "{label} resolver rejection was not a configuration error"
         );
+        if label == "request/reused" {
+            assert!(
+                error.to_string().contains(ROLE_SWITCH_REFUSED),
+                "{label} must be refused at the role switch: {error}"
+            );
+        }
     }
 
     let directly_loginable_maintenance_password = "resolver-maintenance-password-SENTINEL";
@@ -449,6 +552,10 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     .await
     .expect_err("worker must not become resolver authority");
     assert!(!worker_error.to_string().contains(worker_password));
+    assert!(
+        worker_error.to_string().contains(ROLE_SWITCH_REFUSED),
+        "the worker must be refused at the role switch: {worker_error}"
+    );
 
     let unsafe_login = format!("{}_unsafe", names.maintenance);
     let unsafe_password = "resolver-unsafe-password-SENTINEL";
@@ -600,6 +707,7 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     // boundary rejects a resolver whose database-local catalog identity differs.
     let other_database_name = format!("ahadmin_resolver_other_{suffix}");
     let other_url = database_url(&admin_url, &other_database_name);
+    let mut other_database = ExtraDatabaseGuard::new(&admin_url, &other_database_name);
     sqlx::raw_sql(&format!("CREATE DATABASE {other_database_name}"))
         .execute(&cluster_admin)
         .await
@@ -656,18 +764,7 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     )
     .await;
     other_owner.close().await;
-    sqlx::query(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE datname = $1 AND pid <> pg_backend_pid()",
-    )
-    .bind(&other_database_name)
-    .execute(&cluster_admin)
-    .await
-    .expect("terminate independently prepared resolver database sessions");
-    sqlx::raw_sql(&format!("DROP DATABASE {other_database_name}"))
-        .execute(&cluster_admin)
-        .await
-        .expect("drop independently prepared resolver database");
+    other_database.drop_now().await;
 
     let state = Arc::new(
         AdminApiState::for_database(request_db.clone(), signer.clone(), names.clone())
@@ -1577,31 +1674,15 @@ async fn registered_admin_tables_use_signed_request_role_transactions() {
     drop(state);
     request_db.pool().close().await;
     owner.close().await;
-    sqlx::query(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE datname = $1 AND pid <> pg_backend_pid()",
-    )
-    .bind(&database_name)
-    .execute(&cluster_admin)
-    .await
-    .expect("terminate isolated request-role database sessions");
-    sqlx::raw_sql(&format!("DROP DATABASE {database_name}"))
-        .execute(&cluster_admin)
-        .await
-        .expect("drop isolated request-role database");
+    // The two extra logins are this test's own; the fixture releases the
+    // database and the seven roles every hosted fixture creates.
     sqlx::raw_sql(&format!(
-        "DROP ROLE IF EXISTS {}, {}, {}, {}, {}, {}, {}",
-        unsafe_login,
-        cross_plane_login,
-        ah_platform_api::test_support::maintenance_login_name(&names),
-        names.request,
-        names.worker,
-        names.maintenance,
-        names.owner
+        "DROP ROLE IF EXISTS {unsafe_login}, {cross_plane_login}"
     ))
     .execute(&cluster_admin)
     .await
-    .expect("drop isolated platform roles");
+    .expect("drop the test's extra logins");
     cluster_admin.close().await;
+    fixture.release().await;
     log.record("isolated database and platform roles removed");
 }

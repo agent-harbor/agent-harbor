@@ -46,17 +46,13 @@ fn database_url(admin_url: &str, database: &str) -> String {
     url.to_string()
 }
 
+/// The fixture's names: the isolated [`PgNames::with_suffix`] derivation (so
+/// the platform's release guard recognises and may drop every role) over the
+/// private database's `public` schema.
 fn shared_public_names(suffix: &str) -> PgNames {
-    PgNames {
-        schema: "public".to_string(),
-        sec_schema: format!("hosted_admin_sec_{suffix}"),
-        crypto_schema: "ah_crypto".to_string(),
-        crypto_executor: "ah_crypto_executor".to_string(),
-        owner: format!("hosted_admin_owner_{suffix}"),
-        request: format!("hosted_admin_request_{suffix}"),
-        worker: format!("hosted_admin_worker_{suffix}"),
-        maintenance: format!("hosted_admin_maint_{suffix}"),
-    }
+    let mut names = PgNames::with_suffix(suffix);
+    names.schema = "public".to_string();
+    names
 }
 
 fn admin_request() -> axum::http::request::Builder {
@@ -119,6 +115,16 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let database_name = format!("ahadmin_{suffix}");
     let names = shared_public_names(&suffix);
+    // Releases the database and every cluster-global role, including the
+    // owner's `ah_crypto_executor` membership, when the test returns or
+    // panics. (A killed process runs no destructor; nothing in-process can
+    // cover that.)
+    let mut fixture = ah_platform_api::test_support::HostedFixture::with_database(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/admin"),
+        &admin_url,
+        &database_name,
+        &names,
+    );
     let admin = PgPoolOptions::new()
         .max_connections(2)
         .connect(&admin_url)
@@ -453,28 +459,6 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
     drop(state);
     db.pool().close().await;
     owner.close().await;
-    sqlx::query(
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-         WHERE datname = $1 AND pid <> pg_backend_pid()",
-    )
-    .bind(&database_name)
-    .execute(&admin)
-    .await
-    .expect("terminate hosted-admin database sessions");
-    sqlx::raw_sql(&format!("DROP DATABASE {database_name}"))
-        .execute(&admin)
-        .await
-        .expect("drop isolated hosted-admin database");
-    sqlx::raw_sql(&format!(
-        "DROP ROLE IF EXISTS {}, {}, {}, {}, {}",
-        ah_platform_api::test_support::maintenance_login_name(&names),
-        names.request,
-        names.worker,
-        names.maintenance,
-        names.owner
-    ))
-    .execute(&admin)
-    .await
-    .expect("drop isolated platform roles");
     admin.close().await;
+    fixture.release().await;
 }
