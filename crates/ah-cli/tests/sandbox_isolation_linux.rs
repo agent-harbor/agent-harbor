@@ -671,3 +671,100 @@ fn no_residue_after_exit() {
     );
     h.note("PASS");
 }
+
+/// `PATH` with every directory that holds `tool` removed.
+fn path_without(tool: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<PathBuf> =
+        std::env::split_paths(&path).filter(|dir| !dir.join(tool).exists()).collect();
+    std::env::join_paths(kept).unwrap().into_string().unwrap()
+}
+
+/// `ah agent sandbox` with `extra` flags, an explicit `PATH`, running `script`.
+fn sandbox_with_path(h: &Harness, extra: &[&str], path: &str, script: &str) -> Command {
+    let mut cmd = Command::new(AH);
+    cmd.current_dir(h.ws())
+        .env("HOME", h.home())
+        .env("PATH", path)
+        .env("RUST_LOG", "warn")
+        .env("AH_CMDTRACE_LOG", "0")
+        .env("STACKABLE_HOOKS_LOG", "0")
+        .env_remove("AH_SANDBOX_VIA_DAEMON")
+        .args([
+            "sandbox",
+            "--mode",
+            "static",
+            "--no-escape",
+            "--fs-snapshots",
+            "disable",
+        ])
+        .args(extra)
+        .args(["--", "sh", "-c", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// agent-harbor#647: a sandbox whose requested network setup cannot be
+/// honoured must REFUSE to run the command, not warn and run it with
+/// isolation half set up (no `ip` for loopback) or without the internet it
+/// asked for (no slirp4netns). Each refusal is paired with a control on the
+/// unmodified `PATH` that runs the identical command successfully, so a
+/// refusal for an unrelated reason cannot pass as the fix.
+#[test]
+fn network_setup_fails_closed_when_helpers_are_missing() {
+    let mut h = Harness::new("network_setup_fails_closed_when_helpers_are_missing");
+    let full_path = std::env::var("PATH").unwrap_or_default();
+    let marker = h.ws().join("ran");
+    let script = "echo ran > ran";
+
+    for (case, tool, extra) in [
+        ("loopback", "ip", &[][..]),
+        ("internet", "slirp4netns", &["--allow-network", "yes"][..]),
+    ] {
+        // Control: the helpers are on PATH, so the command runs.
+        let _ = std::fs::remove_file(&marker);
+        let out = sandbox_with_path(&h, extra, &full_path, script).output().expect("spawn ah");
+        h.record("sandbox", &format!("{case} control"), &out);
+        h.check(
+            out.status.success(),
+            format!("{case}: control run failed (is `{tool}` on PATH?)"),
+        );
+        h.check(
+            marker.exists(),
+            format!("{case}: control run did not run the command"),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        h.check(
+            !stderr.contains("Failed to set up network isolation")
+                && !stderr.contains("will run without internet"),
+            format!("{case}: control run degraded network setup silently"),
+        );
+
+        // Without the helper: the launch must fail and the command must not run.
+        let stripped = path_without(tool);
+        h.check(
+            stripped != full_path,
+            format!("{case}: `{tool}` was not on PATH to remove"),
+        );
+        let _ = std::fs::remove_file(&marker);
+        let out = sandbox_with_path(&h, extra, &stripped, script).output().expect("spawn ah");
+        h.record("sandbox", &format!("{case} without {tool}"), &out);
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        h.check(
+            !out.status.success(),
+            format!("{case}: ran without `{tool}` instead of refusing"),
+        );
+        h.check(
+            !marker.exists(),
+            format!("{case}: the command ran without `{tool}`"),
+        );
+        h.check(
+            stderr.contains(tool) && stderr.contains("refusing"),
+            format!("{case}: the refusal does not name `{tool}`"),
+        );
+    }
+    let _ = std::fs::remove_file(&marker);
+    h.note("PASS");
+}
