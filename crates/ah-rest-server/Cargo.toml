@@ -407,7 +407,13 @@ fuser = { workspace = true, features = ["libfuse"], optional = true }
 # Windows: process-liveness probing for `handlers::remote_view::any_pid_alive`
 # needs `OpenProcess` + `GetExitCodeProcess` (the equivalent of Unix
 # `kill(pid, 0)`), which live in Win32 System.Threading.
+#
+# `ah-proc-contain` supplies the private kill-on-close Job Object launcher
+# (`windows::WindowsCommandJob`) that owns an auto-provisioned login-session's
+# process tree, the Windows counterpart of the Unix `setsid` process group in
+# `handlers::login::surface_process`.
 [target.'cfg(target_os = "windows")'.dependencies]
+ah-proc-contain = { workspace = true }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   # `GetFileInformationByHandle` for the hard-link count in
