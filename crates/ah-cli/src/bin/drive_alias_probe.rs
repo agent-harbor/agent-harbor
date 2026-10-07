@@ -89,7 +89,8 @@
 //!   [<path> <event>]`.
 //! * `handoff-move <key> <dir> <other>` — does a handle this process gives
 //!   up (moved into another process or within this one with
-//!   `DUPLICATE_CLOSE_SOURCE`, or closed while a duplicate lives on) leave
+//!   `DUPLICATE_CLOSE_SOURCE`, or closed while a duplicate lives on — through
+//!   `DuplicateHandle` and through `NtDuplicateObject`) leave
 //!   anything behind at its value? Opens `<other>` (or another file in
 //!   `<dir>`) until an open lands on the freed value and reports what that
 //!   handle names and what a rename or a close through it does; see
@@ -2636,6 +2637,38 @@ mod win {
         fn GetCurrentProcessId() -> u32;
     }
 
+    /// Duplicate this process's handle `h` into `process` `with`
+    /// `DUPLICATE_SAME_ACCESS` and `options`, writing the duplicate's value to
+    /// `target`. `Err` carries the last error, or the `NTSTATUS` for
+    /// `NtDuplicateObject`
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicateobject>).
+    fn duplicate_with(
+        with: MoveWith,
+        h: HANDLE,
+        process: HANDLE,
+        target: &mut HANDLE,
+        options: u32,
+    ) -> Result<String, u32> {
+        let options = DUPLICATE_SAME_ACCESS_ | options;
+        match with {
+            // SAFETY: `h` and `process` are live; `target` is writable.
+            MoveWith::DuplicateHandle => bool_result(unsafe {
+                DuplicateHandle(GetCurrentProcess(), h, process, target, 0, 0, options)
+            }),
+            MoveWith::NtDuplicateObject => {
+                // SAFETY: as above.
+                let status = unsafe {
+                    NtDuplicateObject(GetCurrentProcess(), h, process, target, 0, 0, options)
+                };
+                if status < 0 {
+                    Err(status as u32)
+                } else {
+                    Ok(String::new())
+                }
+            }
+        }
+    }
+
     /// `PROCESS_DUP_HANDLE` (`winnt.h`).
     const PROCESS_DUP_HANDLE_: u32 = 0x40;
 
@@ -2682,39 +2715,7 @@ mod win {
             }
         };
         let mut in_child: HANDLE = std::ptr::null_mut();
-        let options = DUPLICATE_SAME_ACCESS_ | DUPLICATE_CLOSE_SOURCE_;
-        // SAFETY: `h` and `process` are live; `in_child` is writable.
-        let ok = match with {
-            MoveWith::DuplicateHandle => bool_result(unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    h,
-                    process,
-                    &mut in_child,
-                    0,
-                    0,
-                    options,
-                )
-            }),
-            MoveWith::NtDuplicateObject => {
-                let status = unsafe {
-                    NtDuplicateObject(
-                        GetCurrentProcess(),
-                        h,
-                        process,
-                        &mut in_child,
-                        0,
-                        0,
-                        options,
-                    )
-                };
-                if status < 0 {
-                    Err(status as u32)
-                } else {
-                    Ok(String::new())
-                }
-            }
-        };
+        let ok = duplicate_with(with, h, process, &mut in_child, DUPLICATE_CLOSE_SOURCE_);
         print_result(&format!("{k}_DUP"), ok);
         println!("{k}_VALUES={}->{}", h as usize, in_child as usize);
         let line = format!("{}\n", in_child as usize);
@@ -2894,16 +2895,25 @@ mod win {
     ///   `<other>` opened at the value and closed (`_REUSED`); whether
     ///   `movedel.txt` exists while the child still holds it (`_HELD`) and
     ///   after the child has closed it (`_AFTER`).
+    /// * `<key>_NTMD` — the same for `ntmovedel.txt` moved with
+    ///   `NtDuplicateObject`.
     /// * `<key>_SM` — `same.txt` moved within this process
     ///   (`DUPLICATE_CLOSE_SOURCE` into this process): `_VALUES`, the moved
     ///   handle's identity (`_MOVED_*`, against `_OWNER_*`), and, when the
     ///   value changed, `<other>` opened at the old value (`_REUSED_*`).
+    /// * `<key>_NTSM` — the same for `ntsame.txt` moved with
+    ///   `NtDuplicateObject`.
     /// * `<key>_RU` — `reuse1.txt` duplicated within this process and its
     ///   first handle closed; `reuse2.txt` opened at the freed value
     ///   (`_REUSED`): its identity (`_REUSED_*`, against `_TWO_*`), a rename
     ///   of it to `<dir>\reuse-renamed.txt` (`_RENAME`), and afterwards the
     ///   content of `reuse-renamed.txt` (`_RENAMED`: which file moved) and of
     ///   `reuse1.txt` (`_ONE`). Every file holds its own name.
+    /// * `<key>_CP` — `copy.txt` duplicated within this process (no
+    ///   `DUPLICATE_CLOSE_SOURCE`) and its first handle closed: the copy's
+    ///   identity and final path (`_COPY_*`, against `_OWNER_*`).
+    /// * `<key>_NTCP` — the same for `ntcopy.txt` copied with
+    ///   `NtDuplicateObject`.
     ///
     /// The `_DUP` results are keyed `<key>_<case>_CHILD_DUP`. The `_RENAME`, `_AFTER`, `_RENAMED` and `_ONE`
     /// results are compared with a host run on identical files.
@@ -2955,83 +2965,87 @@ mod win {
             None,
         );
 
-        // MD: moved with a delete pending, the value reused and closed.
-        let k = format!("{key}_MD");
-        match open_with(
-            &file("movedel.txt"),
-            read | DELETE_ACCESS_,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS_,
-        ) {
-            Ok(h) => {
-                let delete: u8 = 1;
-                // SAFETY: `h` is live; the buffer is one BOOLEAN.
-                let set = bool_result(unsafe {
-                    SetFileInformationByHandle(
-                        h,
-                        FILE_DISPOSITION_INFO_CLASS,
-                        (&delete as *const u8).cast(),
-                        1,
-                    )
-                });
-                print_result(&format!("{k}_SET"), set);
-                let child = move_into_suspended_child(
-                    &exe,
-                    &format!("{k}_CHILD"),
-                    h,
-                    MoveWith::DuplicateHandle,
-                );
-                let (reused, others) = open_at_value(other, read, h);
-                println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
-                close_all(reused.as_slice());
-                close_all(&others);
-                println!("{k}_HELD={}", presence(&file("movedel.txt")));
-                finish_child(&format!("{k}_CHILD"), child);
-                println!("{k}_AFTER={}", presence(&file("movedel.txt")));
+        // MD: moved with a delete pending, the value reused and closed;
+        // NTMD: the same through `NtDuplicateObject`.
+        for (case, name, with) in [
+            ("MD", "movedel.txt", MoveWith::DuplicateHandle),
+            ("NTMD", "ntmovedel.txt", MoveWith::NtDuplicateObject),
+        ] {
+            let k = format!("{key}_{case}");
+            match open_with(
+                &file(name),
+                read | DELETE_ACCESS_,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            ) {
+                Ok(h) => {
+                    let delete: u8 = 1;
+                    // SAFETY: `h` is live; the buffer is one BOOLEAN.
+                    let set = bool_result(unsafe {
+                        SetFileInformationByHandle(
+                            h,
+                            FILE_DISPOSITION_INFO_CLASS,
+                            (&delete as *const u8).cast(),
+                            1,
+                        )
+                    });
+                    print_result(&format!("{k}_SET"), set);
+                    let child = move_into_suspended_child(&exe, &format!("{k}_CHILD"), h, with);
+                    let (reused, others) = open_at_value(other, read, h);
+                    println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
+                    close_all(reused.as_slice());
+                    close_all(&others);
+                    println!("{k}_HELD={}", presence(&file(name)));
+                    finish_child(&format!("{k}_CHILD"), child);
+                    println!("{k}_AFTER={}", presence(&file(name)));
+                }
+                Err(code) => println!("{k}=ERR:{code}"),
             }
-            Err(code) => println!("{k}=ERR:{code}"),
         }
 
-        // SM: moved within this process.
-        let k = format!("{key}_SM");
-        match open_with(
-            &file("same.txt"),
-            read,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS_,
-        ) {
-            Ok(h) => {
-                print_handle_identity(&format!("{k}_OWNER"), h);
-                let mut moved: HANDLE = std::ptr::null_mut();
-                // SAFETY: `h` is live; `moved` is writable.
-                let ok = unsafe {
-                    DuplicateHandle(
-                        GetCurrentProcess(),
+        // SM: moved within this process; NTSM: the same through
+        // `NtDuplicateObject`.
+        for (case, name, with) in [
+            ("SM", "same.txt", MoveWith::DuplicateHandle),
+            ("NTSM", "ntsame.txt", MoveWith::NtDuplicateObject),
+        ] {
+            let k = format!("{key}_{case}");
+            match open_with(
+                &file(name),
+                read,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            ) {
+                Ok(h) => {
+                    print_handle_identity(&format!("{k}_OWNER"), h);
+                    let mut moved: HANDLE = std::ptr::null_mut();
+                    let ok = duplicate_with(
+                        with,
                         h,
-                        GetCurrentProcess(),
+                        // SAFETY: the pseudo-handle names this process.
+                        unsafe { GetCurrentProcess() },
                         &mut moved,
-                        0,
-                        0,
-                        DUPLICATE_SAME_ACCESS_ | DUPLICATE_CLOSE_SOURCE_,
-                    )
-                };
-                print_result(&format!("{k}_DUP"), bool_result(ok));
-                println!("{k}_VALUES={}->{}", h as usize, moved as usize);
-                if ok != 0 {
-                    print_handle_identity(&format!("{k}_MOVED"), moved);
-                    if moved != h {
-                        let (reused, others) = open_at_value(other, read, h);
-                        println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
-                        if let Some(r) = reused {
-                            print_handle_identity(&format!("{k}_REUSED"), r);
+                        DUPLICATE_CLOSE_SOURCE_,
+                    );
+                    let moved_ok = ok.is_ok();
+                    print_result(&format!("{k}_DUP"), ok);
+                    println!("{k}_VALUES={}->{}", h as usize, moved as usize);
+                    if moved_ok {
+                        print_handle_identity(&format!("{k}_MOVED"), moved);
+                        if moved != h {
+                            let (reused, others) = open_at_value(other, read, h);
+                            println!("{k}_REUSED={}", if reused.is_some() { "yes" } else { "no" });
+                            if let Some(r) = reused {
+                                print_handle_identity(&format!("{k}_REUSED"), r);
+                            }
+                            close_all(reused.as_slice());
+                            close_all(&others);
                         }
-                        close_all(reused.as_slice());
-                        close_all(&others);
+                        close_all(&[moved]);
                     }
-                    close_all(&[moved]);
                 }
+                Err(code) => println!("{k}=ERR:{code}"),
             }
-            Err(code) => println!("{k}=ERR:{code}"),
         }
 
         // RU: a workspace file opened at the value a closed duplicate's
@@ -3095,6 +3109,44 @@ mod win {
                 print_result(&format!("{k}_ONE"), read_file(&file("reuse1.txt")));
             }
             Err(code) => println!("{k}=ERR:{code}"),
+        }
+
+        // CP: copied within this process, the first handle then closed;
+        // NTCP: the same through `NtDuplicateObject`.
+        for (case, name, with) in [
+            ("CP", "copy.txt", MoveWith::DuplicateHandle),
+            ("NTCP", "ntcopy.txt", MoveWith::NtDuplicateObject),
+        ] {
+            let k = format!("{key}_{case}");
+            match open_with(
+                &file(name),
+                read,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            ) {
+                Ok(h) => {
+                    print_handle_identity(&format!("{k}_OWNER"), h);
+                    print_result(&format!("{k}_OWNER_PATH"), final_path_of(h));
+                    let mut copy: HANDLE = std::ptr::null_mut();
+                    let ok = duplicate_with(
+                        with,
+                        h,
+                        // SAFETY: the pseudo-handle names this process.
+                        unsafe { GetCurrentProcess() },
+                        &mut copy,
+                        0,
+                    );
+                    let copied = ok.is_ok();
+                    print_result(&format!("{k}_DUP"), ok);
+                    close_all(&[h]);
+                    if copied {
+                        print_handle_identity(&format!("{k}_COPY"), copy);
+                        print_result(&format!("{k}_COPY_PATH"), final_path_of(copy));
+                        close_all(&[copy]);
+                    }
+                }
+                Err(code) => println!("{k}=ERR:{code}"),
+            }
         }
     }
 
