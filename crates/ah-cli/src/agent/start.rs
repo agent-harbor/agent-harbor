@@ -2146,16 +2146,33 @@ fn default_allow_kvm() -> bool {
     Path::new("/dev/kvm").exists()
 }
 
-// Used by the Linux-only sandbox execution path (and unit tests); dead in the
-// non-Linux lib build.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn sandbox_agent_execution_context(allow_network: bool) -> &'static str {
-    if allow_network {
-        "Failed to execute agent in sandbox"
+/// The headline a failed Linux sandbox launch is reported under.
+///
+/// It is built from the [`SandboxEgressPlan`] the sandbox was actually
+/// configured with, not from the `--allow-network` flag. The two differ for
+/// the ordinary launch: with the flag off, the planner still gives the
+/// namespace an uplink restricted to the agent's own LLM endpoint (EG3), so a
+/// headline keyed on the flag said "network egress is disabled" for a sandbox
+/// that had egress — and said it for *every* failure, including a missing
+/// `slirp4netns` and a missing agent binary, sending the reader to a
+/// `--allow-network true` that fixes neither
+/// (`issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`).
+///
+/// So the headline names the failure only, and the egress note is added when
+/// the sandbox really had no egress — worded as a fact about the sandbox the
+/// reader may need, not as the cause, because the cause is in the error chain
+/// beneath it.
+#[cfg(target_os = "linux")]
+fn sandbox_agent_execution_context(egress: &SandboxEgressPlan) -> String {
+    const HEADLINE: &str = "Failed to execute agent in sandbox";
+    if egress.allow_internet {
+        HEADLINE.to_string()
     } else {
-        "Failed to execute agent in sandbox; sandbox network egress is disabled. \
-         Retry with --allow-network true when the agent must reach an LLM provider, \
-         or use --no-sandbox only when host-level access is acceptable"
+        format!(
+            "{HEADLINE} (note: this sandbox had no network egress, so an agent that must \
+             reach an LLM provider cannot work in it; retry with --allow-network true when it \
+             must, or use --no-sandbox only when host-level access is acceptable)"
+        )
     }
 }
 
@@ -5956,6 +5973,9 @@ impl AgentStartArgs {
                         "EG3: base egress allowlist seeded with the agent's LLM endpoint"
                     );
                 }
+                // Taken now, while the plan is whole: its allowlists are moved
+                // into the process config below.
+                let failure_context = sandbox_agent_execution_context(&egress_plan);
 
                 let process_config = ProcessConfig {
                     command: full_cmd,
@@ -6026,8 +6046,7 @@ impl AgentStartArgs {
                 )
                 .await;
 
-                let exec_result =
-                    exec_result.with_context(|| sandbox_agent_execution_context(allow_network));
+                let exec_result = exec_result.with_context(|| failure_context);
                 combine_agent_execution_and_workspace_cleanup(exec_result, workspace_cleanup)
             }
 
@@ -13830,16 +13849,55 @@ mod tests {
         assert!(no_destination_plan.allowlist_ips.is_empty());
     }
 
+    /// The measured case from
+    /// `issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`:
+    /// a default launch (no `--allow-network`) whose agent's LLM endpoint is
+    /// known. The planner gives that sandbox a restricted uplink, so a failure
+    /// in it — the one measured was a missing `slirp4netns` — must not be
+    /// headlined as "egress is disabled" with advice to enable it.
+    ///
+    /// The plan is the one `sandbox_egress_plan` produces for those inputs, not
+    /// a hand-built struct, so the cell fails if the headline and the planner
+    /// stop agreeing about what a default launch gets.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn sandbox_failure_context_mentions_disabled_network_egress() {
-        let context = sandbox_agent_execution_context(false);
-
-        assert!(context.contains("sandbox network egress is disabled"));
-        assert!(context.contains("--allow-network true"));
-        assert_eq!(
-            sandbox_agent_execution_context(true),
-            "Failed to execute agent in sandbox"
+    fn a_failure_in_a_restricted_egress_sandbox_is_not_blamed_on_egress() {
+        let plan = sandbox_egress_plan(false, false, &[], &["api.anthropic.com".to_string()]);
+        assert!(
+            plan.allow_internet,
+            "premise: a default launch with a known LLM host gets an uplink"
         );
+
+        let context = sandbox_agent_execution_context(&plan);
+
+        assert_eq!(context, "Failed to execute agent in sandbox");
+        assert!(!context.contains("egress"), "{context}");
+        assert!(!context.contains("--allow-network"), "{context}");
+    }
+
+    /// A sandbox that really had no egress — no LLM host could be determined
+    /// and nothing else armed the firewall — says so, because an agent that
+    /// needs its model cannot work there and the reader has to know. It says it
+    /// as a note about the sandbox, after the headline, not as the cause: the
+    /// cause is in the error chain the headline sits above.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sandbox_with_no_egress_says_so_as_a_note_not_as_the_cause() {
+        let plan = sandbox_egress_plan(false, false, &[], &[]);
+        assert!(
+            !plan.allow_internet,
+            "premise: nothing gives this sandbox an uplink"
+        );
+
+        let context = sandbox_agent_execution_context(&plan);
+
+        assert!(
+            context.starts_with("Failed to execute agent in sandbox (note: "),
+            "{context}"
+        );
+        assert!(context.contains("had no network egress"), "{context}");
+        assert!(context.contains("--allow-network true"), "{context}");
+        assert!(!context.contains("egress is disabled. Retry"), "{context}");
     }
 
     /// SSH-Remote-Sessions gap #1: the command-trace shim injection must merge
