@@ -887,20 +887,22 @@ jobs:
 
   webui:
     runs-on: [self-hosted, linux, x64]
-    # 30 minutes was not enough, and the budget goes somewhere non-obvious.
-    # `just webui-build-mock` COMPILES A RUST BINARY, so on a cold cargo cache
-    # this job spends most of its time in rustc rather than on the WebUI. A
-    # measured timeout (#638, run 37485440881): job start 15:30:34, Nix setup
-    # done by 15:40, `webui-build-mock` entered at 15:47:28 and still running
-    # when the job was killed at 16:05:29 -- 18+ minutes in that one step.
+    # `webui` is a REQUIRED status check, so a budget it cannot meet on a cold
+    # cache stops every merge in the repository. 30 minutes was not enough even
+    # after removing the dead `webui-build-mock` step below. Measured cold on
+    # #648 (run 37568968180), with the Nix cache and cargo cache both cold:
     #
-    # This matters more than an ordinary slow job because `webui` is a REQUIRED
-    # status check: whenever the cargo cache is cold the check cannot pass, so
-    # nothing merges. It is also why the check looks flaky rather than broken --
-    # with a warm cache the same job finishes in 7-10 minutes.
+    #   Nix devshell  ~15 min   (04:34:29 -> 04:49:24)
+    #   yarn install   ~2 min
+    #   webui-lint     ~3 min
+    #   type-check     ~3 min
+    #   webui-build   ~11 min   (04:58:01 -> 05:09:23)
     #
-    # Raised, not removed: a budget still catches a genuine hang. 60 is in line
-    # with the 45/120/180 already used elsewhere in this file.
+    # ~34 minutes before the removed step was even reached, against a warm-cache
+    # total of 7-10 minutes. That spread is why this check reads as flaky rather
+    # than as under-budgeted. 60 leaves headroom for a cold run without being
+    # unbounded -- a budget still catches a genuine hang -- and is in line with
+    # the 45/120/180 already used elsewhere in this file.
     timeout-minutes: 60
 
     steps:
@@ -934,8 +936,21 @@ jobs:
       - name: Build WebUI app
         run: just webui-build
 
-      - name: Build mock server
-        run: just webui-build-mock
+      # `Build mock server` (`just webui-build-mock`) used to run here and was
+      # the single most expensive step in this job -- 24+ minutes, still inside
+      # rustc when the 60-minute budget killed it on #648. It is not a small
+      # mock: the recipe builds THREE binaries, `ah-rest-server --bin
+      # mock_server`, `ah-admin-api` and `ah-cli --bin ah` -- the whole CLI,
+      # onnxruntime and all.
+      #
+      # Nothing in this job consumed it. Its only consumers are the two
+      # Playwright steps below, which are commented out, so the binaries were
+      # built and thrown away. All three crates are workspace members that
+      # `Build package | x86_64-linux` and `Rust tests` already compile, so
+      # dropping the step loses no compile signal either.
+      #
+      # Bring it back together with the Playwright steps that need it, not
+      # before.
 
       # - name: Install Playwright browsers
       #   run: just webui-install-browsers
