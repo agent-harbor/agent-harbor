@@ -5124,7 +5124,11 @@ impl TaskExecutor {
                 .await?;
         }
 
+        let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
+        if !terminal && !daemon_owned {
+            self.signal_detached_session_owner(&session, DetachedOwnerStop::Graceful).await;
+        }
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -5154,6 +5158,100 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Stop the process tree of a session this executor did **not** launch.
+    ///
+    /// A session started from the CLI (`ah session new … --detach`, `ah claude
+    /// --detach`) is owned by the detached child its launcher spawned, not by
+    /// this executor: it is absent from `running_tasks`, and the per-user
+    /// daemon's recording aggregator — where its recorder connects — keeps no
+    /// control channel back to it. So `stop` and `cancel` marked the row and
+    /// left every process running
+    /// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+    ///
+    /// The launcher records that child's pid as the session's `pid_agent`, and
+    /// the child is a `setsid` session leader, so its process **group** is the
+    /// launch's tree: recorder, agent launcher, sandbox, ACP client. Signalling
+    /// the group reaches all of it; the PTY the recorder owns hangs up on the
+    /// rest when the recorder goes.
+    ///
+    /// A pid alone is not proof — it may have been recycled — so the group is
+    /// signalled only when the leader's own environment names this session
+    /// (`AH_DETACHED_SESSION_ID`, which the launcher sets on exactly that child).
+    /// Escalation to `SIGKILL` needs no second proof: a pid is not reused while a
+    /// process group with that id still exists, so a group that is still alive
+    /// after the grace is the one that was signalled.
+    ///
+    /// Linux only, because the proof reads `/proc`. Elsewhere this is a no-op and
+    /// the behaviour is what it was.
+    async fn signal_detached_session_owner(
+        &self,
+        session: &InternalSession,
+        stop: DetachedOwnerStop,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            let session_id = session.session.id.as_str();
+            let Ok(tenant) = tenant_context_for_launch(&session.session) else {
+                return;
+            };
+            let record = match DbSessionStore::new(self.db.pool(), &tenant).get(session_id).await {
+                Ok(Some(record)) => record,
+                Ok(None) => return,
+                Err(error) => {
+                    warn!(%session_id, %error, "could not read the session's owner to stop it");
+                    return;
+                }
+            };
+            let Some(leader) = record
+                .pid_agent
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .filter(|pid| *pid > 1)
+            else {
+                return;
+            };
+            if !detached_process_belongs_to_session(leader, session_id) {
+                debug!(
+                    %session_id,
+                    leader,
+                    "the recorded owner pid is not this session's detached launch; not signalling it"
+                );
+                return;
+            }
+            let (signal, grace) = match stop {
+                DetachedOwnerStop::Graceful => (libc::SIGTERM, Duration::from_secs(10)),
+                DetachedOwnerStop::Forced => (libc::SIGTERM, Duration::from_secs(1)),
+            };
+            // SAFETY: a signal to a process group whose leader was just proven
+            // to be this session's detached launch.
+            if unsafe { libc::kill(-leader, signal) } != 0 {
+                debug!(%session_id, leader, "the session's process group was already gone");
+                return;
+            }
+            info!(%session_id, leader, ?stop, "signalled the detached launch that owns the session");
+            let session_id = session_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(grace).await;
+                // SAFETY: signal 0 only probes; see the doc comment for why a
+                // live group here is the same group.
+                if unsafe { libc::kill(-leader, 0) } == 0 {
+                    warn!(
+                        %session_id,
+                        leader,
+                        "the session's process group outlived its stop grace; killing it"
+                    );
+                    // SAFETY: as above.
+                    unsafe {
+                        libc::kill(-leader, libc::SIGKILL);
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (session, stop);
+        }
+    }
+
     /// Force-cancel a running task.
     pub async fn cancel_task(&self, session_id: &str) -> Result<()> {
         let Some(session) = self.session_store.get_session(session_id).await? else {
@@ -5174,7 +5272,11 @@ impl TaskExecutor {
             self.send_runtime_signal(session_id, libc::SIGTERM as u32).await?
         };
 
+        let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
+        if !terminal && !daemon_owned {
+            self.signal_detached_session_owner(&session, DetachedOwnerStop::Forced).await;
+        }
 
         if terminal {
             self.cleanup_session_socket(session_id).await;
@@ -7656,6 +7758,27 @@ fn launch_layer4_environment(
         },
         artifact_kind,
     ))
+}
+
+/// How hard [`TaskExecutor::signal_detached_session_owner`] stops a launch: a
+/// stop gives the tree time to wind down, a cancel does not.
+#[derive(Debug, Clone, Copy)]
+enum DetachedOwnerStop {
+    Graceful,
+    Forced,
+}
+
+/// Whether `pid` is the detached launch of `session_id`: its environment carries
+/// the `AH_DETACHED_SESSION_ID` its launcher pinned on it. Readable for a
+/// process of the same user, which is the only kind a per-user daemon may
+/// signal anyway.
+#[cfg(target_os = "linux")]
+fn detached_process_belongs_to_session(pid: libc::pid_t, session_id: &str) -> bool {
+    let Ok(environment) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let wanted = format!("AH_DETACHED_SESSION_ID={session_id}");
+    environment.split(|byte| *byte == 0).any(|entry| entry == wanted.as_bytes())
 }
 
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {

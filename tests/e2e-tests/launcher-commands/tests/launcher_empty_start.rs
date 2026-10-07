@@ -843,6 +843,189 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
     );
 }
 
+/// A detached launch whose agent cannot start says **why** in the report a
+/// reader is sent to, and in `ah session show`.
+///
+/// The ACP bridge here is the fixture's `no_acp_bridge`, which exits at once,
+/// so the run fails inside its own child. Before, `ah session report` said
+/// "failed after 4s" and pointed at a `--detail` that read "(no worker left an
+/// account)", while the cause existed only in the detached run's log — whose
+/// path the finished report had also dropped from its artifacts
+/// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+///
+/// What is asserted about the reason is that it is **the run's own error**, not
+/// its outer wrapper's: a detached launch is a recorder process around the
+/// launch that failed, and the recorder's own error is only that the process it
+/// recorded exited non-zero. The first failure recorded wins, so the report
+/// carries the inner cause.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[test]
+fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
+    let fixture = Fixture::new();
+    let path = fixture.no_acp_bridge();
+    let launched = fixture.ah_in_repo(
+        &[
+            "claude",
+            "--non-interactive",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+        ],
+        &[
+            ("IN_AGENT_SHELL", "launcher-empty-start"),
+            ("PATH", &path.to_string_lossy()),
+        ],
+    );
+    let printed = combined(&launched);
+    let session_id = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .map(|id| id.trim().to_string())
+        .unwrap_or_else(|| panic!("the launch prints its session id:\n{}", indent(&printed)));
+
+    // The child fails on its own; wait for the report to say it has finished.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let report = loop {
+        let report = fixture.ah_in_repo(&["--json", "session", "report", &session_id], &[]);
+        let parsed = serde_json::from_slice::<serde_json::Value>(&report.stdout).ok();
+        let finished = parsed.as_ref().is_some_and(|value| value["state"] == "finished");
+        if finished || Instant::now() >= deadline {
+            break parsed.unwrap_or_else(|| {
+                panic!(
+                    "`ah session report --json`:\n{}",
+                    indent(&combined(&report))
+                )
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let text = fixture.ah_in_repo(&["session", "report", &session_id], &[]);
+    let shown = fixture.ah_in_repo(&["session", "show", &session_id], &[]);
+    if let Some(pid) = detached_pid(&printed) {
+        reap(pid);
+    }
+    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+
+    assert_eq!(report["state"], "finished", "the run finished: {report}");
+    assert_eq!(report["outcome"], "failed", "…and failed: {report}");
+    let failure = report["failure"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the report records why the run failed: {report}"));
+    assert!(
+        !failure.trim().is_empty() && !failure.starts_with("Process exited with non-zero status"),
+        "the reason is the launch's own error, not its recorder's \"the process exited\": \
+         {failure:?}"
+    );
+    let text = combined(&text);
+    assert!(
+        text.contains(&format!("next: it failed: {failure}")),
+        "the concise report states the reason instead of sending the reader to a --detail \
+         with nothing in it:\n{}",
+        indent(&text)
+    );
+    let artifacts = report["artifacts"].as_array().cloned().unwrap_or_default();
+    assert!(
+        artifacts.iter().any(|artifact| artifact["label"] == "detached log"),
+        "the finished report keeps the run's log as an artifact: {report}"
+    );
+    assert!(
+        combined(&shown).contains(&format!("Failure:   {failure}")),
+        "`ah session show` says why as well:\n{}",
+        indent(&combined(&shown))
+    );
+}
+
+/// `ah session stop` stops the process tree of a session launched from the CLI,
+/// and the session stays `stopped`.
+///
+/// Such a session is owned by its launch's detached child, not by the daemon
+/// that receives the stop, so `stop` used to mark the row and leave the
+/// launcher, the recorder, the ACP client and the agent all running
+/// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+/// The agent here is the scenario-driven stand-in, which stays alive waiting for
+/// a prompt — so a tree that survives the stop is observable, rather than one
+/// that would have exited anyway.
+///
+/// @tag ah-cli
+/// @tag cli
+/// @tag e2e
+#[test]
+fn test_session_stop_ends_a_cli_launched_sessions_process_tree() {
+    let fixture = Fixture::new();
+    let path = fixture.mock_acp_bridge();
+    let launched = fixture.ah_in_repo(
+        &[
+            "claude",
+            "--non-interactive",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+        ],
+        &[
+            ("IN_AGENT_SHELL", "launcher-empty-start"),
+            ("PATH", &path.to_string_lossy()),
+        ],
+    );
+    let printed = combined(&launched);
+    let session_id = printed
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .map(|id| id.trim().to_string())
+        .unwrap_or_else(|| panic!("the launch prints its session id:\n{}", indent(&printed)));
+    let leader = detached_pid(&printed)
+        .unwrap_or_else(|| panic!("the launch reports its detached pid:\n{}", indent(&printed)));
+
+    // Let the tree come up: the agent registers once it is running.
+    std::thread::sleep(Duration::from_secs(5));
+    let group_alive = |pgid: u32| {
+        // SAFETY: signal 0 only probes the process group.
+        unsafe { libc::kill(-(pgid as libc::pid_t), 0) == 0 }
+    };
+    assert!(group_alive(leader), "premise: the launch's tree is running");
+
+    let stopped = fixture.ah_in_repo(&["session", "stop", &session_id], &[]);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while group_alive(leader) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let survived = group_alive(leader);
+    // Settling happens as the tree exits; give it a moment before reading.
+    std::thread::sleep(Duration::from_secs(2));
+    let shown = fixture.ah_in_repo(&["--json", "session", "show", &session_id], &[]);
+    if survived {
+        // SAFETY: cleanup of this cell's own launch.
+        unsafe {
+            libc::kill(-(leader as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+
+    assert!(
+        stopped.status.success(),
+        "`ah session stop` succeeds:\n{}",
+        indent(&combined(&stopped))
+    );
+    assert!(
+        !survived,
+        "`ah session stop` ends the session's process tree (group {leader}) instead of only \
+         marking its row"
+    );
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah session show --json` ({error}):\n{}",
+            indent(&combined(&shown))
+        )
+    });
+    assert_eq!(
+        shown["status"], "stopped",
+        "the session stays `stopped`: the tree it stopped must not settle it as `failed`: {shown}"
+    );
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     repo: PathBuf,

@@ -3482,6 +3482,9 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
     if let Some(disposition) = &report.disposition {
         out.push_str(&format!("Resources: {disposition}\n"));
     }
+    if let Some(failure) = &report.failure {
+        out.push_str(&format!("Failure:   {failure}\n"));
+    }
     // Only the children that were actually retried, which is what
     // `specs/CLI/session.md` § `show` states ("one `Retries:` line per child
     // that was retried") and the same filter `ah session report`'s

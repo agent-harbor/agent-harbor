@@ -323,6 +323,18 @@ pub struct SessionReport {
     /// What each child cost in retries. Empty for a run that nudged nobody.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<ReportAttempts>,
+    /// Why the run failed, in the words of the error that ended it, when it
+    /// ended with one.
+    ///
+    /// Substrate-authored: it is the run's own error chain, never agent prose,
+    /// so it is rendered above [`EXTERNAL_SECTION_BANNER`]. A run with no
+    /// workers — every detached agent launch — has no worker account to send a
+    /// reader to, and before this field its report said only "failed" and then
+    /// pointed at a `--detail` that read "(no worker left an account)", while
+    /// the cause sat in the detached log
+    /// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     /// Artifact paths, behind `--artifacts`.
     pub artifacts: Vec<ReportArtifact>,
 }
@@ -467,6 +479,18 @@ impl SessionReport {
                 self.subject_id
             ),
             ReportState::Finished => {
+                // The run's own error, when it ended with one, is the answer to
+                // the only question a failed run raises; checked first because a
+                // run with no workers has nothing else that could answer it.
+                if let Some(failure) = self.failure.as_deref() {
+                    if self.outcome.as_deref() != Some(TerminalOutcome::Succeeded.as_str()) {
+                        return format!(
+                            "next: it failed: {failure} — ah session report {} --artifacts has \
+                             the run's full log",
+                            self.subject_id
+                        );
+                    }
+                }
                 let unresolved = self.tally.failed + self.tally.cancelled;
                 let has_narrative = self.workers.iter().any(|worker| worker.narrative.is_some());
                 if unresolved > 0 && has_narrative {
@@ -698,6 +722,7 @@ pub fn start_report(
         phase: None,
         disposition: None,
         attempts: Vec::new(),
+        failure: None,
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -727,6 +752,9 @@ pub struct ReportProgress<'a> {
     pub disposition: Option<&'a str>,
     /// Per-child retry accounting.
     pub attempts: &'a [ReportAttempts],
+    /// Why the run failed, when it ended with an error. See
+    /// [`SessionReport::failure`].
+    pub failure: Option<&'a str>,
 }
 
 /// Update the phase and the retry counts on the report of a run that is **still
@@ -865,6 +893,7 @@ fn assemble_report(
         phase: progress.phase.map(ToOwned::to_owned),
         disposition: progress.disposition.map(ToOwned::to_owned),
         attempts: progress.attempts.to_vec(),
+        failure: progress.failure.map(ToOwned::to_owned),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {

@@ -783,6 +783,11 @@ impl ReviewRunSessions {
         }
     }
 
+    /// The run's own session `status`, or `None` when it cannot be read.
+    pub async fn run_status(&self) -> Option<String> {
+        self.current_status(&self.run_id.clone()).await
+    }
+
     /// One session's current `status` column, or `None` when it cannot be read.
     ///
     /// `None` covers both "no such row" and "the read failed", and the callers
