@@ -251,6 +251,14 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // Shared opens are the Windows interpose daemon's (handles passed
+            // between processes), never this host's.
+            Request::ReleaseSharedOpen(_) | Request::SetSharedDelete(_) => Ok(Response::error(
+                "Shared-open requests are not supported by the FSKit host control service"
+                    .into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
         }
     }
 

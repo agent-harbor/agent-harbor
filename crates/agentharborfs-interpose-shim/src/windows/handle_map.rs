@@ -182,6 +182,19 @@ pub fn kind_for_daemon_open(directory_requested: bool, fd_id: u64) -> HandleKind
     }
 }
 
+/// This process's hold on a workspace open whose HANDLEs other processes
+/// hold too: the daemon's id for the shared open and the key this process
+/// names its hold by (`super::passed_handles`, "A delete belongs to the
+/// open"). Once an open is shared its delete is the daemon's to complete,
+/// at the last close in any process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedHold {
+    /// The daemon's id for the shared open.
+    pub share_id: u64,
+    /// The key of this process's hold on it.
+    pub key: u64,
+}
+
 /// Per-fd_id state.  Owned by `HandleMap.by_fd_id`; many HANDLEs may
 /// redirect into the same `FdState` via `by_handle`.
 #[derive(Debug)]
@@ -233,6 +246,13 @@ pub struct FdState {
     /// in every reply that carries a file identity (see
     /// `super::file_identity`).
     pub file_index: u64,
+    /// Set once one of the open's HANDLEs has been passed to another
+    /// process, or this open was passed to this one: this process's hold on
+    /// the shared open. Its last close then ends the hold
+    /// (`Request::ReleaseSharedOpen`) instead of completing the delete
+    /// itself, and a delete disposition set or cancelled through it is the
+    /// shared open's (`Request::SetSharedDelete`).
+    pub share: Option<SharedHold>,
 }
 
 /// One buffered directory entry (see [`FdState::pending_dir_entries`]).
@@ -283,6 +303,10 @@ pub struct HandleEntry {
     pub reparse_tag: u32,
     /// See [`FdState::file_index`].
     pub file_index: u64,
+    /// See [`FdState::pending_delete`].
+    pub pending_delete: bool,
+    /// See [`FdState::share`].
+    pub share: Option<SharedHold>,
 }
 
 /// Result of `unregister(handle)`.  Reports whether this drop was the
@@ -308,6 +332,10 @@ pub struct UnregisterResult {
     /// `was_last` is `true` — at non-last close the file MUST NOT be
     /// deleted (other HANDLEs still hold it open).
     pub pending_delete: bool,
+    /// This process's hold on the open, when it is shared with other
+    /// processes ([`FdState::share`]): at the last close the hold ends and
+    /// the daemon decides whether the delete is complete.
+    pub share: Option<SharedHold>,
 }
 
 /// The map itself.  Thin wrapper around the two-level
@@ -448,6 +476,7 @@ impl HandleMap {
                 pending_dir_entries: Vec::new(),
                 reparse_tag: 0,
                 file_index: 0,
+                share: None,
             })),
         );
     }
@@ -508,6 +537,27 @@ impl HandleMap {
             return false;
         };
         state_arc.lock().expect("FdState mutex poisoned").file_index = file_index;
+        true
+    }
+
+    /// Record this process's hold on the shared open `handle` belongs to
+    /// ([`FdState::share`]). A no-op for an unregistered handle; returns
+    /// whether it was registered.
+    pub fn set_share(&self, handle: HANDLE, share: SharedHold) -> bool {
+        match self.lookup_fd_id(handle) {
+            Some(fd_id) => self.set_share_for_fd_id(fd_id, share),
+            None => false,
+        }
+    }
+
+    /// [`Self::set_share`] for the open whose key is `fd_id`, which may be
+    /// held by HANDLEs other than one just given up. Returns whether the
+    /// open is still in the map.
+    pub fn set_share_for_fd_id(&self, fd_id: u64, share: SharedHold) -> bool {
+        let Some(state_arc) = self.lookup_state(fd_id) else {
+            return false;
+        };
+        state_arc.lock().expect("FdState mutex poisoned").share = Some(share);
         true
     }
 
@@ -605,6 +655,8 @@ impl HandleMap {
             fd_id: state.fd_id,
             reparse_tag: state.reparse_tag,
             file_index: state.file_index,
+            pending_delete: state.pending_delete,
+            share: state.share,
         })
     }
 
@@ -670,6 +722,7 @@ impl HandleMap {
                 kind: state.kind,
                 was_last,
                 pending_delete: state.pending_delete,
+                share: state.share,
             };
             (snap, was_last)
         };
@@ -761,7 +814,7 @@ impl HandleMap {
             Some(arc) => Arc::clone(arc),
             None => return false,
         };
-        let (path, kind, pending_delete, reparse_tag, file_index) = {
+        let (path, kind, pending_delete, reparse_tag, file_index, share) = {
             let mut state = old_arc.lock().expect("FdState mutex poisoned");
             let snapshot = (
                 state.original_path.clone(),
@@ -769,6 +822,7 @@ impl HandleMap {
                 state.pending_delete,
                 state.reparse_tag,
                 state.file_index,
+                state.share,
             );
             state.refcount = state.refcount.saturating_sub(1);
             snapshot
@@ -791,6 +845,9 @@ impl HandleMap {
             if pending_delete {
                 state.pending_delete = true;
             }
+            if state.share.is_none() {
+                state.share = share;
+            }
             // A fd_id swap only happens on RestartScan, which by
             // definition abandons the previous enumeration position —
             // any buffered surplus from the old scan is stale.
@@ -809,6 +866,7 @@ impl HandleMap {
                     // scan changes the daemon's stream, not the directory.
                     reparse_tag,
                     file_index,
+                    share,
                 })),
             );
         }

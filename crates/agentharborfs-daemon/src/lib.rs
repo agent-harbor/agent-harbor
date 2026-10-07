@@ -14,6 +14,7 @@ pub mod macos;
 #[cfg(windows)]
 pub mod named_pipe;
 pub mod profiler;
+pub mod shared_opens;
 pub mod watch_service;
 
 // Re-export the main daemon types

@@ -1303,6 +1303,19 @@
       entries don't accumulate on process crash.  The per-fd_id refcount
       drops accordingly; entries that hit refcount=0 are reported as a
       Vec<u64> for a future pending-delete-on-disconnect enhancement.
+    - [x] Follow-up (2026-10-07): the pending delete travels with a passed
+      HANDLE.  The receiver used to adopt a passed HANDLE with no delete
+      state, so the object survived when the receiver held its last HANDLE
+      (measured on every way of passing, files and directories:
+      =issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md=,
+      closed by that change).  An open whose HANDLE is passed on is now a
+      shared open in the daemon (=agentharborfs-daemon= =shared_opens=): one
+      delete state and one hold per process that may hold a HANDLE of it;
+      dispositions set through any HANDLE are the shared open's
+      (=Request::SetSharedDelete=), each process's last close ends its hold
+      (=Request::ReleaseSharedOpen=), a holder that exits holding its HANDLEs
+      ends its holds when the daemon sees it exit, and the daemon completes
+      the delete at the last hold.  See =Local-Sandboxing-on-Windows.md= § 5.8.
     - [x] New probe binary =crates/ah-cli/src/bin/cross_proc_dup_probe.rs=:
       Windows-only =[[bin]]= in =crates/ah-cli/Cargo.toml=.  Single binary
       branching on argv (=parent <workspace_relative_path>= / =child

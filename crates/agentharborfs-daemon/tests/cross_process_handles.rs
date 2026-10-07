@@ -30,6 +30,7 @@ fn meta(fd_id: u64, path: &str, kind: u8) -> CrossProcMeta {
         original_path: std::ffi::OsString::from(path),
         kind,
         identity: PassedHandleIdentity::default(),
+        share_id: 0,
     }
 }
 
@@ -226,4 +227,220 @@ fn test_a_value_announced_again_names_the_handle_passed_last() {
     assert_eq!(resolved.identity, second.identity);
     // fd_id 1 has no holder left; fd_id 2 has the one.
     assert_eq!(d.evict_cross_process_handles_for_pid(10), vec![2]);
+}
+
+// ─── Shared opens: a delete pending on a passed HANDLE ────────────────────
+//
+// `Local-Sandboxing-on-Windows.md` § 5.8 "passed handles": NTFS deletes an
+// object marked for deletion when its LAST handle anywhere is closed, so a
+// workspace open whose HANDLE was passed to another process is a shared
+// open in the daemon, held by every process that may hold one of its
+// HANDLEs, and its delete is completed when the last hold ends
+// (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`).
+
+/// A pid no process has: Windows process ids are multiples of 4, so
+/// `OpenProcess` refuses an odd one and the daemon cannot watch it.
+const UNWATCHABLE_OWNER: u32 = 4_000_001;
+const UNWATCHABLE_CHILD: u32 = 4_000_003;
+
+fn share(
+    share_id: u64,
+    source_hold: u64,
+    delete_pending: bool,
+) -> agentharborfs_proto::PassedHandleShare {
+    agentharborfs_proto::PassedHandleShare {
+        share_id,
+        source_hold,
+        delete_pending,
+    }
+}
+
+/// A daemon whose session has the directory `name` (an object a completed
+/// delete removes), made as `pid`.
+fn daemon_with_directory(name: &str, pid: u32) -> AgentHarborFsDaemon {
+    let mut d = make_daemon();
+    d.register_process(pid, 0, 0, 0).expect("register");
+    let registered = d.registered_pid(pid).expect("registered");
+    d.core()
+        .lock()
+        .unwrap()
+        .mkdir(&registered, std::path::Path::new(name), 0o755)
+        .expect("mkdir");
+    d
+}
+
+fn exists(d: &AgentHarborFsDaemon, name: &str, pid: u32) -> bool {
+    let registered = d.registered_pid(pid).expect("registered");
+    d.core()
+        .lock()
+        .unwrap()
+        .getattr(&registered, std::path::Path::new(name))
+        .is_ok()
+}
+
+/// The owner closes first and the receiver holds the last HANDLE: the delete
+/// is completed at the receiver's release, and only then; the receiver's
+/// announcement goes with its hold.
+#[test]
+fn test_a_shared_delete_completes_at_the_last_hold_in_any_process() {
+    let mut d = daemon_with_directory("/movedel", UNWATCHABLE_OWNER);
+    d.register_process(UNWATCHABLE_CHILD, UNWATCHABLE_OWNER, 0, 0)
+        .expect("register");
+    let id = d.share_passed_handle(
+        UNWATCHABLE_OWNER,
+        share(0, 7 | (1 << 62), true),
+        "/movedel".into(),
+        1,
+        UNWATCHABLE_CHILD,
+        0x40,
+    );
+    assert_ne!(id, 0);
+    let mut announced = meta(7, "/movedel", 1);
+    announced.share_id = id;
+    d.announce_cross_process_handle(UNWATCHABLE_CHILD, 0x40, announced).unwrap();
+    assert_eq!(
+        d.resolve_cross_process_handle(UNWATCHABLE_CHILD, 0x40).map(|m| m.share_id),
+        Some(id),
+        "the receiver learns the shared open with the HANDLE"
+    );
+
+    assert!(!d.release_shared_open(UNWATCHABLE_OWNER, id, 7 | (1 << 62), None));
+    assert!(
+        exists(&d, "/movedel", UNWATCHABLE_OWNER),
+        "the child still holds it"
+    );
+    // A hold is ended only by its own process.
+    assert!(!d.release_shared_open(UNWATCHABLE_OWNER, id, 0x40, None));
+    assert!(d.shared_open(id).is_some());
+
+    assert!(d.release_shared_open(UNWATCHABLE_CHILD, id, 0x40, None));
+    assert!(
+        !exists(&d, "/movedel", UNWATCHABLE_OWNER),
+        "deleted at the last close"
+    );
+    assert!(d.shared_open(id).is_none());
+    assert!(d.resolve_cross_process_handle(UNWATCHABLE_CHILD, 0x40).is_none());
+    // Once only: a second release completes nothing.
+    assert!(!d.release_shared_open(UNWATCHABLE_CHILD, id, 0x40, None));
+}
+
+/// A cancel through any HANDLE of the shared open reaches every process:
+/// nothing is deleted at the last close.
+#[test]
+fn test_a_shared_delete_cancelled_in_the_receiver_deletes_nothing() {
+    let mut d = daemon_with_directory("/kept", UNWATCHABLE_OWNER);
+    let id = d.share_passed_handle(
+        UNWATCHABLE_OWNER,
+        share(0, 9 | (1 << 62), true),
+        "/kept".into(),
+        1,
+        UNWATCHABLE_CHILD,
+        0x44,
+    );
+    assert!(d.set_shared_delete(id, false));
+    assert!(!d.release_shared_open(UNWATCHABLE_CHILD, id, 0x44, None));
+    assert!(!d.release_shared_open(UNWATCHABLE_OWNER, id, 9 | (1 << 62), None));
+    assert!(exists(&d, "/kept", UNWATCHABLE_OWNER));
+    assert!(d.shared_open(id).is_none());
+    assert!(!d.set_shared_delete(id, true), "no longer shared");
+}
+
+/// A delete set through the receiver's HANDLE after the pass completes at
+/// the owner's close when the owner holds last; a pass onward joins the
+/// same open.
+#[test]
+fn test_a_shared_delete_set_after_the_pass_completes_at_the_owners_close() {
+    let mut d = daemon_with_directory("/later", UNWATCHABLE_OWNER);
+    let owner = 11 | (1 << 62);
+    let id = d.share_passed_handle(
+        UNWATCHABLE_OWNER,
+        share(0, owner, false),
+        "/later".into(),
+        1,
+        UNWATCHABLE_CHILD,
+        0x48,
+    );
+    let grandchild = 4_000_005;
+    let again = d.share_passed_handle(
+        UNWATCHABLE_CHILD,
+        share(id, 0x48, false),
+        "/later".into(),
+        1,
+        grandchild,
+        0x4c,
+    );
+    assert_eq!(again, id);
+    assert!(d.set_shared_delete(id, true));
+    assert!(!d.release_shared_open(UNWATCHABLE_CHILD, id, 0x48, None));
+    assert!(!d.release_shared_open(grandchild, id, 0x4c, None));
+    assert!(d.release_shared_open(UNWATCHABLE_OWNER, id, owner, None));
+    assert!(!exists(&d, "/later", UNWATCHABLE_OWNER));
+}
+
+/// A holder that exits without closing its HANDLE — the kernel closes it,
+/// and no shim hook runs — ends its hold as soon as the daemon serves a
+/// request after the exit, completing the delete it held last.
+#[test]
+fn test_a_holder_that_exits_without_closing_ends_its_hold() {
+    let mut d = daemon_with_directory("/exited", UNWATCHABLE_OWNER);
+    let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
+    let mut child = std::process::Command::new(comspec)
+        .args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start a holder");
+    let holder = child.id();
+    let owner = 13 | (1 << 62);
+    let id = d.share_passed_handle(
+        UNWATCHABLE_OWNER,
+        share(0, owner, true),
+        "/exited".into(),
+        1,
+        holder,
+        0x50,
+    );
+    assert!(!d.release_shared_open(UNWATCHABLE_OWNER, id, owner, None));
+    // Alive: the sweep leaves its hold.
+    d.sweep_exited_share_holders();
+    assert!(d.shared_open(id).is_some());
+    assert!(exists(&d, "/exited", UNWATCHABLE_OWNER));
+    // Its connection dropping while it lives does not end the hold.
+    d.unregister_connection(holder);
+    assert!(d.shared_open(id).is_some());
+
+    child.kill().expect("kill the holder");
+    child.wait().expect("wait for the holder");
+    d.sweep_exited_share_holders();
+    assert!(
+        d.shared_open(id).is_none(),
+        "the exited holder's hold ended"
+    );
+    assert!(
+        !exists(&d, "/exited", UNWATCHABLE_OWNER),
+        "deleted at its exit"
+    );
+}
+
+/// A process that cannot be watched ends its holds when its connection
+/// drops.
+#[test]
+fn test_an_unwatched_holder_ends_its_holds_when_its_connection_drops() {
+    let mut d = daemon_with_directory("/dropped", UNWATCHABLE_OWNER);
+    let owner = 15 | (1 << 62);
+    let id = d.share_passed_handle(
+        UNWATCHABLE_OWNER,
+        share(0, owner, true),
+        "/dropped".into(),
+        1,
+        UNWATCHABLE_CHILD,
+        0x54,
+    );
+    d.unregister_connection(UNWATCHABLE_OWNER);
+    assert!(d.shared_open(id).is_some(), "the child still holds it");
+    assert!(exists(&d, "/dropped", UNWATCHABLE_OWNER));
+    d.unregister_connection(UNWATCHABLE_CHILD);
+    assert!(d.shared_open(id).is_none());
+    assert!(!exists(&d, "/dropped", UNWATCHABLE_OWNER));
 }

@@ -59,15 +59,39 @@
 //! returns the value, so it is in place before the receiver can be told the
 //! value. When the section cannot be made, the shim falls back to the
 //! sparse re-query schedule (`super::revalidate_cross_process_handles_lazy`).
+//!
+//! # A delete belongs to the open
+//!
+//! A delete is a property of the file, not of a process: an object marked
+//! for deletion — a delete disposition
+//! (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info>)
+//! or a `FILE_FLAG_DELETE_ON_CLOSE` open — goes when its **last** handle
+//! anywhere is closed, and a cancel through any handle cancels it. The
+//! shim's pending delete (`FdState::pending_delete`) counts only this
+//! process's handles, so an open whose handle is passed on becomes a
+//! **shared open** in the daemon (`agentharborfs-daemon` `shared_opens`):
+//! the announcement carries the open's delete state and this process's
+//! hold ([`PassedHandle::share`]); the daemon adds a hold for the receiver
+//! and returns the shared open's id, which both processes record
+//! (`FdState::share`: the owner keyed by [`owner_hold_key`], the receiver
+//! by the value it was passed). From then on a disposition set or cancelled
+//! through any of its handles is the shared open's
+//! (`super::hooks::share_delete_disposition`), each process's last close
+//! ends only its own hold (`super::hooks::complete_last_close`), and the
+//! daemon completes the delete when the last hold ends — or when the last
+//! holder exits without closing its handles. Until 2026-10-07 the receiver
+//! adopted a passed handle with no delete state, and the object survived
+//! when the receiver held the last handle
+//! (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`).
 
 use std::ffi::OsString;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use agentharborfs_proto::messages::{PassedHandleIdentity, Request, Response};
+use agentharborfs_proto::messages::{PassedHandleIdentity, PassedHandleShare, Request, Response};
 use windows_sys::Win32::Foundation::HANDLE;
 
-use super::handle_map::{self, HandleKind};
+use super::handle_map::{self, HandleKind, SharedHold};
 use super::log::{Outcome, log_hook_str};
 
 /// What an announcement says about a passed handle.
@@ -81,6 +105,21 @@ pub(crate) struct PassedHandle {
     pub kind: u8,
     /// The object's identity and the handle's own kernel identity.
     pub identity: PassedHandleIdentity,
+    /// The shared open the handle belongs to: for an announcement, the
+    /// passing process's hold and delete state; for an adoption, the open's
+    /// id (module docs, "A delete belongs to the open").
+    pub share: PassedHandleShare,
+}
+
+/// Marks the hold key a process names its hold on an open it passed on
+/// by, setting it apart from the hold keys of opens passed to it, which are
+/// handle values.
+const OWNER_HOLD_BIT: u64 = 1 << 62;
+
+/// The key a process names its hold on the open whose handle-map key is
+/// `fd_id` by, when it is the first to pass one of the open's handles on.
+pub(crate) fn owner_hold_key(fd_id: u64) -> u64 {
+    fd_id | OWNER_HOLD_BIT
 }
 
 /// The `(volume serial, file index)` the kernel reports for the object
@@ -164,6 +203,17 @@ pub(crate) fn adopt_passed_handle(handle: HANDLE, passed: &PassedHandle) -> bool
     };
     map.register(handle, passed.original_path.clone(), kind, fd_id);
     map.set_file_index(handle, passed.identity.file_index);
+    if passed.share.share_id != 0 {
+        // This process holds the shared open from now on, by the value the
+        // handle was passed at (the daemon recorded the hold under it).
+        map.set_share(
+            handle,
+            SharedHold {
+                share_id: passed.share.share_id,
+                key: handle as usize as u64,
+            },
+        );
+    }
     log_hook_str(
         "AdoptPassedHandle",
         None,
@@ -186,6 +236,18 @@ pub(crate) fn passed_handle_for(source: HANDLE) -> Option<PassedHandle> {
         HandleKind::FindHandle => return None,
     };
     let (handle_volume_serial, handle_file_index) = kernel_identity(source)?;
+    let share = match entry.share {
+        Some(hold) => PassedHandleShare {
+            share_id: hold.share_id,
+            source_hold: hold.key,
+            delete_pending: entry.pending_delete,
+        },
+        None => PassedHandleShare {
+            share_id: 0,
+            source_hold: owner_hold_key(entry.fd_id),
+            delete_pending: entry.pending_delete,
+        },
+    };
     Some(PassedHandle {
         fd_id: entry.fd_id,
         original_path: entry.original_path,
@@ -195,6 +257,7 @@ pub(crate) fn passed_handle_for(source: HANDLE) -> Option<PassedHandle> {
             handle_volume_serial,
             handle_file_index,
         },
+        share,
     })
 }
 
@@ -202,13 +265,16 @@ pub(crate) fn passed_handle_for(source: HANDLE) -> Option<PassedHandle> {
 /// ([`passed_handle_for`]) is `target_handle` in process `target_pid`. With
 /// `signal`, then move the session's announcement counter, for a receiver
 /// that is already running (module docs, "Learning that something was
-/// passed"). Returns whether the daemon recorded it.
+/// passed"). Returns this process's hold on the shared open the handle
+/// belongs to when the daemon recorded the announcement (module docs, "A
+/// delete belongs to the open"), and records it for the open when this
+/// process still has it ([`handle_map::HandleMap::set_share_for_fd_id`]).
 pub(crate) fn announce_passed_handle(
     passed: &PassedHandle,
     target_pid: u32,
     target_handle: u64,
     signal: bool,
-) -> bool {
+) -> Option<SharedHold> {
     let request = Request::announce_cross_process_handle(
         passed.fd_id,
         target_pid,
@@ -216,17 +282,25 @@ pub(crate) fn announce_passed_handle(
         passed.original_path.to_string_lossy().into_owned().into_bytes(),
         passed.kind,
         passed.identity,
+        passed.share,
     );
-    let recorded = matches!(
-        super::hooks::send_daemon_request(request),
-        Some(Ok(Response::AnnounceCrossProcessHandleAck(_)))
-    );
-    if recorded && signal {
+    let share_id = match super::hooks::send_daemon_request(request) {
+        Some(Ok(Response::AnnounceCrossProcessHandleAck(ack))) => ack.share_id,
+        _ => return None,
+    };
+    if signal {
         if let Some(generation) = announcement_generation() {
             generation.fetch_add(1, Ordering::AcqRel);
         }
     }
-    recorded
+    let hold = SharedHold {
+        share_id,
+        key: passed.share.source_hold,
+    };
+    // The open may be gone from this process: its last handle here was the
+    // one moved away (`DUPLICATE_CLOSE_SOURCE`); the caller ends the hold.
+    handle_map::get().set_share_for_fd_id(passed.fd_id, hold);
+    Some(hold)
 }
 
 /// Announce every inheritable workspace handle of this process to the child
@@ -252,7 +326,7 @@ pub(crate) fn announce_inherited_handles(child_pid: u32) -> usize {
         let Some(passed) = passed_handle_for(handle) else {
             continue;
         };
-        if announce_passed_handle(&passed, child_pid, handle as usize as u64, false) {
+        if announce_passed_handle(&passed, child_pid, handle as usize as u64, false).is_some() {
             announced += 1;
         }
     }
@@ -427,6 +501,7 @@ mod tests {
             original_path: OsString::from(r"C:\ws\passed.txt"),
             kind: 0,
             identity: identity(serial, index, 0x6000_0000_0000_0099),
+            share: PassedHandleShare::default(),
         };
         // Announced for another object: refused, nothing registered.
         let wrong = other.as_raw_handle() as HANDLE;
@@ -468,6 +543,15 @@ mod tests {
         let passed = passed_handle_for(handle).expect("a workspace handle is passed on");
         assert_eq!(passed.original_path, OsString::from(r"C:\ws\ws.txt"));
         assert_eq!(passed.kind, 0);
+        // Not passed before: no shared open yet, and no delete pending.
+        assert_eq!(
+            passed.share,
+            PassedHandleShare {
+                share_id: 0,
+                source_hold: owner_hold_key(map.lookup_fd_id(handle).expect("registered")),
+                delete_pending: false,
+            }
+        );
         assert_eq!(passed.identity.file_index, 0x6000_0000_0000_0123);
         assert_eq!(
             Some((
@@ -477,6 +561,75 @@ mod tests {
             kernel_identity(handle)
         );
         map.unregister(handle);
+    }
+
+    /// An announcement carries the open's delete and this process's hold
+    /// on it, and an adopted handle holds the shared open by its own value
+    /// (module docs, "A delete belongs to the open"); a handle passed again
+    /// names the shared open it already has.
+    #[test]
+    fn a_passed_handle_carries_its_opens_delete_and_hold() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = std::fs::File::create(dir.path().join("del.txt")).expect("file");
+        let handle = file.as_raw_handle() as HANDLE;
+        let map = handle_map::get();
+        map.register(
+            handle,
+            OsString::from(r"C:\ws\del.txt"),
+            HandleKind::File,
+            0,
+        );
+        assert!(map.set_pending_delete(handle, true));
+        let fd_id = map.lookup_fd_id(handle).expect("registered");
+        let first = passed_handle_for(handle).expect("a workspace handle is passed on");
+        assert_eq!(
+            first.share,
+            PassedHandleShare {
+                share_id: 0,
+                source_hold: owner_hold_key(fd_id),
+                delete_pending: true,
+            },
+            "the first pass carries the delete pending on the open"
+        );
+        assert_ne!(owner_hold_key(fd_id), handle as usize as u64);
+        // The daemon answered with the shared open's id.
+        let hold = SharedHold {
+            share_id: 41,
+            key: first.share.source_hold,
+        };
+        assert!(map.set_share_for_fd_id(fd_id, hold));
+        let again = passed_handle_for(handle).expect("passed again");
+        assert_eq!(again.share.share_id, 41);
+        assert_eq!(again.share.source_hold, hold.key);
+        map.unregister(handle);
+
+        // The receiver's side: adopted with the shared open's id, held by
+        // the handle's own value.
+        let other = std::fs::File::create(dir.path().join("recv.txt")).expect("file");
+        let received = other.as_raw_handle() as HANDLE;
+        let (serial, index) = kernel_identity(received).expect("kernel identity");
+        let passed = PassedHandle {
+            fd_id: 7 | (1 << 63),
+            original_path: OsString::from(r"C:\ws\recv.txt"),
+            kind: 0,
+            identity: identity(serial, index, 0),
+            share: PassedHandleShare {
+                share_id: 42,
+                source_hold: 0,
+                delete_pending: false,
+            },
+        };
+        assert!(adopt_passed_handle(received, &passed));
+        assert_eq!(
+            map.lookup(received).expect("adopted").share,
+            Some(SharedHold {
+                share_id: 42,
+                key: received as usize as u64
+            })
+        );
+        let closed = map.unregister(received).expect("registered");
+        assert!(closed.was_last);
+        assert_eq!(closed.share.map(|h| h.share_id), Some(42));
     }
 
     #[test]

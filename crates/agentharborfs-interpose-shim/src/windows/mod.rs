@@ -2891,6 +2891,10 @@ fn apply_cross_process_init_response(
                     ),
                     kind: entry.kind,
                     identity: entry.identity,
+                    share: agentharborfs_proto::PassedHandleShare {
+                        share_id: entry.share_id,
+                        ..Default::default()
+                    },
                 };
                 if passed_handles::adopt_passed_handle(entry.handle as usize as HANDLE, &passed) {
                     adopted += 1;
@@ -3849,6 +3853,7 @@ mod tests {
                 handle_volume_serial: kernel.0,
                 handle_file_index: kernel.1,
             },
+            share_id: 0,
         }
     }
 

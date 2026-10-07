@@ -302,6 +302,11 @@ fn test_announce_cross_process_handle_request_wire_format() {
             handle_volume_serial: 0x108e_1fd6,
             handle_file_index: 0x0012_0000_0003_b618,
         },
+        PassedHandleShare {
+            share_id: 0x2a,
+            source_hold: 0x4000_0000_0000_0007,
+            delete_pending: true,
+        },
     );
     let bytes = request.as_ssz_bytes();
 
@@ -319,6 +324,14 @@ fn test_announce_cross_process_handle_request_wire_format() {
             assert_eq!(r.identity.file_index, 0x6000_0000_0002_b617);
             assert_eq!(r.identity.handle_volume_serial, 0x108e_1fd6);
             assert_eq!(r.identity.handle_file_index, 0x0012_0000_0003_b618);
+            assert_eq!(
+                r.share,
+                PassedHandleShare {
+                    share_id: 0x2a,
+                    source_hold: 0x4000_0000_0000_0007,
+                    delete_pending: true,
+                }
+            );
         }
         other => panic!("expected AnnounceCrossProcessHandle, got {:?}", other),
     }
@@ -371,8 +384,13 @@ fn test_cross_process_handle_metadata_response_wire_format() {
         handle_volume_serial: 7,
         handle_file_index: 0x99,
     };
-    let response =
-        Response::cross_process_handle_metadata(0x4242, "C:/ws/x.txt".to_string(), 0u8, identity);
+    let response = Response::cross_process_handle_metadata(
+        0x4242,
+        "C:/ws/x.txt".to_string(),
+        0u8,
+        identity,
+        0x2b,
+    );
     let bytes = response.as_ssz_bytes();
 
     let decoded = Response::from_ssz_bytes(&bytes)
@@ -383,6 +401,7 @@ fn test_cross_process_handle_metadata_response_wire_format() {
             assert_eq!(r.original_path, b"C:/ws/x.txt".to_vec());
             assert_eq!(r.kind, 0);
             assert_eq!(r.identity, identity);
+            assert_eq!(r.share_id, 0x2b);
         }
         other => panic!("expected CrossProcessHandleMetadata, got {:?}", other),
     }
@@ -397,7 +416,7 @@ fn test_cross_process_handle_metadata_response_wire_format() {
     // the selector check defensive without a hard-coded byte to
     // avoid a brittle pin if the historical count is off-by-one.
     let unknown_bytes = Response::unknown_handle().as_ssz_bytes();
-    let ack_bytes = Response::announce_cross_process_handle_ack().as_ssz_bytes();
+    let ack_bytes = Response::announce_cross_process_handle_ack(0).as_ssz_bytes();
     assert!(
         bytes[0] < unknown_bytes[0] && unknown_bytes[0] < ack_bytes[0],
         "CrossProcessHandleMetadata < UnknownHandle < AnnounceCrossProcessHandleAck selectors expected"
@@ -419,23 +438,76 @@ fn test_unknown_handle_response_wire_format() {
 }
 
 /// M3.10 wire-format pin for `Response::AnnounceCrossProcessHandleAck`.
-/// Empty payload.
+/// Carries the shared open the HANDLE belongs to (`share_id: u64`, since
+/// 2026-10-07: `Local-Sandboxing-on-Windows.md` § 5.8 "passed handles"):
+/// the selector byte and the little-endian `u64`.
 #[test]
 fn test_announce_cross_process_handle_ack_response_wire_format() {
-    let response = Response::announce_cross_process_handle_ack();
+    let response = Response::announce_cross_process_handle_ack(0x0102_0304_0506_0708);
     let bytes = response.as_ssz_bytes();
 
     assert_eq!(
         bytes.len(),
-        1,
-        "AnnounceCrossProcessHandleAck empty payload must be 1 byte"
+        9,
+        "AnnounceCrossProcessHandleAck is its selector and the shared open's u64 id"
     );
+    assert_eq!(&bytes[1..], &0x0102_0304_0506_0708u64.to_le_bytes());
 
     let decoded = Response::from_ssz_bytes(&bytes)
         .expect("Response::AnnounceCrossProcessHandleAck must round-trip via SSZ");
+    match decoded {
+        Response::AnnounceCrossProcessHandleAck(ack) => {
+            assert_eq!(ack.share_id, 0x0102_0304_0506_0708);
+        }
+        other => panic!("expected AnnounceCrossProcessHandleAck, got {:?}", other),
+    }
+}
+
+/// Wire-format pins for the shared-open requests and replies (2026-10-07,
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "passed handles"): appended after
+/// `RmdirCheck` in both unions, so every earlier selector is unchanged, and
+/// each round-trips.
+#[test]
+fn test_shared_open_requests_and_responses_wire_format() {
+    let rmdir_check = Request::rmdir_check("C:/ws/d".to_string()).as_ssz_bytes()[0];
+    let release = Request::release_shared_open(7, 0x40, b"C:/ws/x.txt".to_vec());
+    let release_bytes = release.as_ssz_bytes();
+    assert_eq!(
+        release_bytes[0],
+        rmdir_check + 1,
+        "ReleaseSharedOpen follows RmdirCheck"
+    );
+    match Request::from_ssz_bytes(&release_bytes).expect("round-trip") {
+        Request::ReleaseSharedOpen((ver, r)) => {
+            assert_eq!(ver, b"1".to_vec());
+            assert_eq!((r.share_id, r.hold), (7, 0x40));
+            assert_eq!(r.path, b"C:/ws/x.txt".to_vec());
+        }
+        other => panic!("expected ReleaseSharedOpen, got {:?}", other),
+    }
+    let set_bytes = Request::set_shared_delete(7, false).as_ssz_bytes();
+    assert_eq!(
+        set_bytes[0],
+        rmdir_check + 2,
+        "SetSharedDelete follows ReleaseSharedOpen"
+    );
+    match Request::from_ssz_bytes(&set_bytes).expect("round-trip") {
+        Request::SetSharedDelete((_, r)) => assert_eq!((r.share_id, r.delete), (7, false)),
+        other => panic!("expected SetSharedDelete, got {:?}", other),
+    }
+
+    let rmdir_checked = Response::rmdir_check().as_ssz_bytes()[0];
+    let released = Response::release_shared_open(true).as_ssz_bytes();
+    assert_eq!(released[0], rmdir_checked + 1);
     assert!(matches!(
-        decoded,
-        Response::AnnounceCrossProcessHandleAck(_)
+        Response::from_ssz_bytes(&released).expect("round-trip"),
+        Response::ReleaseSharedOpen(r) if r.deleted
+    ));
+    let set = Response::set_shared_delete(true).as_ssz_bytes();
+    assert_eq!(set[0], rmdir_checked + 2);
+    assert!(matches!(
+        Response::from_ssz_bytes(&set).expect("round-trip"),
+        Response::SetSharedDelete(r) if r.known
     ));
 }
 
@@ -507,6 +579,7 @@ fn test_cross_process_handle_list_response_one_entry_wire_format() {
             handle_volume_serial: 0xABCD_0123,
             handle_file_index: 0x0001_0000_0000_0042,
         },
+        share_id: 0x2c,
     };
     let response = Response::cross_process_handle_list(vec![entry]);
     let bytes = response.as_ssz_bytes();
@@ -524,6 +597,7 @@ fn test_cross_process_handle_list_response_one_entry_wire_format() {
             assert_eq!(e.identity.handle_volume_serial, 0xABCD_0123);
             assert_eq!(e.identity.handle_file_index, 0x0001_0000_0000_0042);
             assert_eq!(e.identity.file_index, 0x6000_0000_0000_0001);
+            assert_eq!(e.share_id, 0x2c);
         }
         other => panic!("expected CrossProcessHandleList, got {:?}", other),
     }

@@ -198,6 +198,20 @@ stackable_hooks::hook! {
     ) -> i32 => agentharborfs_SetFileInformationByHandle {
         let entry = match super::handle_map::get().lookup(hFile) {
             Some(e) => e,
+            // A HANDLE another process passed to this one that the shim has
+            // not met yet: a delete disposition set or cancelled through it
+            // is the shared open's (`passed_handles`, "A delete belongs to
+            // the open"), so it is resolved first, as the close hooks do.
+            None if FileInformationClass == file_info_class::FILE_DISPOSITION_INFO
+                && super::hooks::resolve_unknown_handle_via_daemon(hFile) =>
+            {
+                match super::handle_map::get().lookup(hFile) {
+                    Some(e) => e,
+                    None => return stackable_hooks::call_next!(
+                        hFile, FileInformationClass, lpFileInformation, dwBufferSize
+                    ),
+                }
+            }
             None => return stackable_hooks::call_next!(
                 hFile, FileInformationClass, lpFileInformation, dwBufferSize
             ),
@@ -318,13 +332,6 @@ stackable_hooks::hook! {
                         }
                     }
                 }
-                // M3.10: if the HANDLE isn't in our local map (it
-                // may have been duplicated cross-process from
-                // another process), ask the daemon to resolve it
-                // before flipping the pending_delete flag.
-                if super::handle_map::get().lookup_fd_id(hFile).is_none() {
-                    super::hooks::resolve_unknown_handle_via_daemon(hFile);
-                }
                 // Mirror the flag into the HANDLE map's per-fd_id
                 // FdState so the close-site hook can read it.
                 let was_pending = super::handle_map::get().pending_delete(hFile).unwrap_or(false);
@@ -356,6 +363,12 @@ stackable_hooks::hook! {
                 // delete the object.
                 if ok == 0 {
                     super::handle_map::get().set_pending_delete(hFile, was_pending);
+                } else {
+                    super::hooks::share_delete_disposition(
+                        "SetFileInformationByHandle",
+                        hFile,
+                        delete,
+                    );
                 }
                 ok
             }

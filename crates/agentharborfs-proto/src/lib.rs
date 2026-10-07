@@ -135,6 +135,7 @@ pub use messages::{
     FsWriteRequest,
     FsWrittenResponse,
     PassedHandleIdentity,
+    PassedHandleShare,
     ProcessInfo,
     Request,
     Response,

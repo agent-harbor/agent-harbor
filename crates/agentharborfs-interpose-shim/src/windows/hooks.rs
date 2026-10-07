@@ -2837,14 +2837,11 @@ stackable_hooks::hook! {
         let result = stackable_hooks::call_next!(hObject);
         if result != 0 {
             if let Some(ref r) = close_result {
-                if r.was_last && r.pending_delete {
-                    // Last reference to a fd_id flagged delete-on-close.
-                    // Let the kernel close run first so a successful
-                    // FileDispositionInformation delete can release the
-                    // physical backstore file before the daemon removes
-                    // the overlay name.
-                    deferred_unlink_via_daemon("CloseHandle", &r.original_path, r.kind);
-                }
+                // Let the kernel close run first so a successful
+                // FileDispositionInformation delete can release the
+                // physical backstore file before the daemon removes the
+                // overlay name.
+                complete_last_close("CloseHandle", r);
             }
         }
         result
@@ -2933,6 +2930,10 @@ pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
                 ),
                 kind: meta.kind,
                 identity: meta.identity,
+                share: agentharborfs_proto::PassedHandleShare {
+                    share_id: meta.share_id,
+                    ..Default::default()
+                },
             };
             let adopted = super::passed_handles::adopt_passed_handle(handle, &passed);
             log_hook_str(
@@ -3075,6 +3076,86 @@ pub(super) fn check_delete_disposition(
     }
 }
 
+/// What the close of an open's last handle in this process ends
+/// (`CloseHandle`, `NtClose`, and the source a `DUPLICATE_CLOSE_SOURCE` call
+/// closed with no duplicate made). Nothing unless `closed.was_last`. An open
+/// another process holds too ([`super::handle_map::FdState::share`]) ends
+/// only this process's hold, and the daemon completes the open's delete
+/// when no process holds it any more (`release_shared_via_daemon`); an open
+/// only this process held completes its pending delete here
+/// (`deferred_unlink_via_daemon`). A delete belongs to the file: it goes
+/// when its last handle anywhere is closed
+/// (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info>).
+pub(super) fn complete_last_close(api: &'static str, closed: &super::handle_map::UnregisterResult) {
+    if !closed.was_last {
+        return;
+    }
+    if let Some(hold) = closed.share {
+        release_shared_via_daemon(api, hold, &closed.original_path);
+    } else if closed.pending_delete {
+        deferred_unlink_via_daemon(api, &closed.original_path, closed.kind);
+    }
+}
+
+/// End this process's hold `hold` on a shared open (`Request::ReleaseSharedOpen`;
+/// `super::passed_handles`, "A delete belongs to the open"): the daemon
+/// completes the open's pending delete when that was its last hold.
+/// `path` is the workspace path this process knows the object by now. A
+/// daemon error is logged, not returned: the caller closed a handle, which
+/// the kernel has already done.
+pub(super) fn release_shared_via_daemon(
+    api: &'static str,
+    hold: super::handle_map::SharedHold,
+    path: &std::ffi::OsStr,
+) {
+    let path = path.to_string_lossy().into_owned();
+    let request = Request::release_shared_open(hold.share_id, hold.key, path.clone().into_bytes());
+    let outcome = match send_daemon_request(request) {
+        Some(Ok(Response::ReleaseSharedOpen(released))) => {
+            if released.deleted {
+                // The daemon removed the object: the deferred delete ran,
+                // at this close.
+                "FileDispositionInfo[deferred-unlink]"
+            } else {
+                "SharedOpen[release]"
+            }
+        }
+        _ => "SharedOpen[release-failed]",
+    };
+    log_hook_str(api, None, Some(&path), outcome, Outcome::Ok);
+}
+
+/// A delete disposition was set (`delete`) or cancelled through `handle`
+/// and the file system accepted it: when the handle's open is shared with
+/// other processes, the shared open's delete follows
+/// (`Request::SetSharedDelete`) — a cancel through any handle cancels the
+/// delete for every process, as NTFS keeps one delete state per file.
+pub(super) fn share_delete_disposition(api: &'static str, handle: HANDLE, delete: bool) {
+    let Some(entry) = super::handle_map::get().lookup(handle) else {
+        return;
+    };
+    let Some(hold) = entry.share else {
+        return;
+    };
+    let outcome = match send_daemon_request(Request::set_shared_delete(hold.share_id, delete)) {
+        Some(Ok(Response::SetSharedDelete(_))) => {
+            if delete {
+                "SharedOpen[mark-pending]"
+            } else {
+                "SharedOpen[cancel]"
+            }
+        }
+        _ => "SharedOpen[set-failed]",
+    };
+    log_hook_str(
+        api,
+        Some(&entry.original_path.to_string_lossy()),
+        None,
+        outcome,
+        Outcome::Ok,
+    );
+}
+
 pub(super) fn deferred_unlink_via_daemon(
     api: &'static str,
     original_path: &std::ffi::OsStr,
@@ -3142,8 +3223,9 @@ pub(super) fn deferred_unlink_via_daemon(
 // * a duplicate made into another process (M3.10) is announced to the
 //   daemon, which the target process's shim asks when it meets the HANDLE
 //   (`super::passed_handles`): the duplicate then reports the object's
-//   identity, its workspace path, and completes a delete-on-close, as the
-//   source's does;
+//   identity and its workspace path, and the open becomes a shared open
+//   whose delete completes at the last close in any process
+//   (`super::passed_handles`, "A delete belongs to the open");
 // * `DUPLICATE_CLOSE_SOURCE` closes the source HANDLE inside the call,
 //   "regardless of any error status returned"
 //   (<https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-duplicatehandle>)
@@ -3208,21 +3290,35 @@ stackable_hooks::hook! {
         } else {
             None
         };
-        let completed_delete = account_for_duplicate(
+        let closed_last = account_for_duplicate(
             SourceHandle,
             from_this_process && (Options & DUPLICATE_CLOSE_SOURCE) != 0,
             new_handle.filter(|_| from_this_process && into_this_process),
-            duplicated,
         );
-        if let Some(r) = completed_delete {
-            // The source was the last HANDLE on an object marked
-            // delete-on-close and no duplicate holds it: the kernel's close
-            // completed the delete, as `CloseHandle`'s would have.
-            deferred_unlink_via_daemon("NtDuplicateObject", &r.original_path, r.kind);
-        }
+        let closed_last = match closed_last {
+            Some(r) if !duplicated => {
+                // The source was the open's last HANDLE here and no
+                // duplicate holds it: its close is the open's last close
+                // here, as `CloseHandle`'s would have been.
+                complete_last_close("NtDuplicateObject", &r);
+                None
+            }
+            other => other,
+        };
         let Some(new_handle) = new_handle else {
+            // Duplicated with no value returned (`TargetHandle` NULL): nothing
+            // can be announced, and this process's hold ends with its last
+            // HANDLE here.
+            if let Some(r) = closed_last {
+                if let Some(hold) = r.share {
+                    release_shared_via_daemon("NtDuplicateObject", hold, &r.original_path);
+                }
+            }
             return status;
         };
+        // The hold on the shared open this process has, once a
+        // cross-process duplicate is announced.
+        let mut shared_hold = None;
 
         if from_this_process && into_this_process {
             // Same-process: mirrored by `account_for_duplicate` (M3.9).
@@ -3242,12 +3338,13 @@ stackable_hooks::hook! {
                     "DuplicateHandle[cross-process-pid-unknown]",
                     Outcome::Ok,
                 );
-            } else if super::passed_handles::announce_passed_handle(
+            } else if let Some(hold) = super::passed_handles::announce_passed_handle(
                 &passed,
                 target_pid,
                 new_handle as usize as u64,
                 true,
             ) {
+                shared_hold = Some(hold);
                 // Fix-2 (2026-05-27): defensively flip our own gate flag
                 // after a successful cross-process announce, in case the
                 // target duplicates the HANDLE back into us.
@@ -3280,6 +3377,16 @@ stackable_hooks::hook! {
                 Outcome::Ok,
             );
         }
+        if let Some(r) = closed_last {
+            // The open's last HANDLE here moved into another process
+            // (`DUPLICATE_CLOSE_SOURCE`): the receiver holds the open now,
+            // and this process's hold ends — after the announcement gave
+            // the receiver its own, so the open's delete is not completed
+            // in between.
+            if let Some(hold) = shared_hold.or(r.share) {
+                release_shared_via_daemon("NtDuplicateObject", hold, &r.original_path);
+            }
+        }
         status
     }
 }
@@ -3301,17 +3408,17 @@ const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 ///   entry is dropped: the value names nothing now, and the next object the
 ///   kernel gives it must not be taken for the moved HANDLE.
 ///
-/// Returns the dropped entry when the delete-on-close it carried is now
-/// complete: it was the object's last HANDLE here, it was marked
-/// delete-on-close, and no duplicate holds the object open
-/// (`duplicated = false`: the call failed, or it named no target process
-/// and only closed the source). When a duplicate was made it holds the
-/// object, and the delete completes when that is closed.
+/// Returns the dropped entry when it was the open's last HANDLE in this
+/// process (`UnregisterResult::was_last`), for the caller to end what that
+/// close ends: with no duplicate made (the call failed, or it named no
+/// target process and only closed the source) it is the open's last close
+/// here ([`complete_last_close`]); when a duplicate was made in another
+/// process, that process holds the open, and only this process's hold on it
+/// ends, once the duplicate is announced.
 pub(super) fn account_for_duplicate(
     source: HANDLE,
     closed_source: bool,
     duplicate_here: Option<HANDLE>,
-    duplicated: bool,
 ) -> Option<super::handle_map::UnregisterResult> {
     #[cfg(test)]
     tests::DUPLICATIONS_ACCOUNTED.with(|n| n.set(n.get() + 1));
@@ -3340,7 +3447,7 @@ pub(super) fn account_for_duplicate(
         "DuplicateHandle[close-source]",
         Outcome::Ok,
     );
-    (!duplicated && dropped.was_last && dropped.pending_delete).then_some(dropped)
+    dropped.was_last.then_some(dropped)
 }
 
 /// Whether `handle` is an open handle of this process.
@@ -3678,7 +3785,8 @@ mod tests {
     }
 
     /// What [`account_for_duplicate`] does with the source of a
-    /// `DUPLICATE_CLOSE_SOURCE` call, case by case.
+    /// `DUPLICATE_CLOSE_SOURCE` call, case by case: the entry goes, and the
+    /// open's last handle here is handed back for the caller to end.
     #[test]
     fn a_closed_sources_entry_goes_and_completes_a_delete_only_when_nothing_holds_it() {
         use super::super::handle_map::{self, HandleKind};
@@ -3690,18 +3798,21 @@ mod tests {
 
         // Without DUPLICATE_CLOSE_SOURCE nothing is closed.
         map.register(gone, OsString::from(r"C:\ws\kept.txt"), HandleKind::File, 0);
-        assert!(account_for_duplicate(gone, false, None, true).is_none());
+        assert!(account_for_duplicate(gone, false, None).is_none());
         assert!(map.lookup(gone).is_some());
 
-        // Moved away with a delete pending: the entry goes; the duplicate
-        // holds the object, so the delete is not complete.
+        // Moved away with a delete pending: the entry goes, and it was the
+        // open's last handle here; the duplicate holds the object, so the
+        // caller ends only this process's hold (the NtDuplicateObject hook).
         map.set_pending_delete(gone, true);
-        assert!(account_for_duplicate(gone, true, None, true).is_none());
+        let moved = account_for_duplicate(gone, true, None).expect("the last handle here");
+        assert!(moved.was_last && moved.pending_delete);
         assert!(map.lookup(gone).is_none());
 
         // The call made no duplicate (it failed, or named no target
         // process) but closed the source: the last handle on an object
-        // marked delete-on-close is gone, so the delete is complete.
+        // marked delete-on-close is gone; the hook completes the delete
+        // (`complete_last_close`).
         map.register(
             gone_too,
             OsString::from(r"C:\ws\deleted.txt"),
@@ -3709,8 +3820,8 @@ mod tests {
             0,
         );
         map.set_pending_delete(gone_too, true);
-        let done = account_for_duplicate(gone_too, true, None, false)
-            .expect("a completed delete-on-close");
+        let done = account_for_duplicate(gone_too, true, None).expect("the last handle here");
+        assert!(done.was_last && done.pending_delete);
         assert_eq!(done.original_path, OsString::from(r"C:\ws\deleted.txt"));
         assert!(map.lookup(gone_too).is_none());
 
@@ -3720,7 +3831,7 @@ mod tests {
         let file = std::fs::File::create(dir.path().join("open.txt")).expect("file");
         let open = file.as_raw_handle() as HANDLE;
         map.register(open, OsString::from(r"C:\ws\open.txt"), HandleKind::File, 0);
-        assert!(account_for_duplicate(open, true, None, true).is_none());
+        assert!(account_for_duplicate(open, true, None).is_none());
         assert!(map.lookup(open).is_some());
         map.unregister(open);
     }

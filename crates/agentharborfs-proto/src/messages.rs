@@ -273,6 +273,23 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     RmdirCheck((Vec<u8>, RmdirCheckRequest)),
+    /// A process closed its last handle of a workspace open other
+    /// processes share (`Local-Sandboxing-on-Windows.md` § 5.8 "passed
+    /// handles"): its hold on the open ends. When it was the open's last
+    /// hold and a delete is pending on it, the daemon completes the delete
+    /// (removes the path from the session), as NTFS deletes a file marked
+    /// for deletion when its last handle anywhere is closed.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    ReleaseSharedOpen((Vec<u8>, ReleaseSharedOpenRequest)),
+    /// A delete disposition was set or cancelled through a handle of a
+    /// workspace open other processes share: the open's delete state, which
+    /// every process holding it shares, follows.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    SetSharedDelete((Vec<u8>, SetSharedDeleteRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -479,6 +496,10 @@ pub enum Response {
     /// Reply to [`Request::RmdirCheck`] when the directory may be removed
     /// (empty).
     RmdirCheck(RmdirCheckResponse),
+    /// Reply to [`Request::ReleaseSharedOpen`].
+    ReleaseSharedOpen(ReleaseSharedOpenResponse),
+    /// Reply to [`Request::SetSharedDelete`].
+    SetSharedDelete(SetSharedDeleteResponse),
 }
 
 /// Error response
@@ -984,6 +1005,33 @@ pub struct AnnounceCrossProcessHandleRequest {
     /// identity"), returned to the target with the rest.  Appended at the
     /// END for the same byte-stability reason as the fields above.
     pub identity: PassedHandleIdentity,
+    /// The open the HANDLE belongs to, as the processes holding it share it
+    /// — its delete state above all (§ 5.8 "passed handles").  Appended at
+    /// the END.
+    pub share: PassedHandleShare,
+}
+
+/// The shared state of a workspace open whose HANDLE is passed to another
+/// process, carried by its announcement
+/// ([`AnnounceCrossProcessHandleRequest::share`]).  A delete belongs to the
+/// file, not to a process: an object marked for deletion goes when its last
+/// HANDLE anywhere is closed
+/// (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info>),
+/// so the daemon keeps one delete state per shared open and the holds of
+/// every process that may hold one of its HANDLEs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct PassedHandleShare {
+    /// The open's id when the announcing process already shares it (it was
+    /// passed before, or passed to this process), `0` for its first pass:
+    /// the daemon then creates the shared open with the announcing
+    /// process's hold and the delete state below, and returns its id
+    /// ([`AnnounceCrossProcessHandleResponse::share_id`]).
+    pub share_id: u64,
+    /// The key the announcing process names its own hold by.
+    pub source_hold: u64,
+    /// Whether a delete is pending on the open in the announcing process (a
+    /// delete disposition, or a delete-on-close open), for its first pass.
+    pub delete_pending: bool,
 }
 
 /// Acknowledgement response for [`AnnounceCrossProcessHandleRequest`] (M3.10).
@@ -991,7 +1039,49 @@ pub struct AnnounceCrossProcessHandleRequest {
 /// from the source process's POV.  Errors are reported via
 /// `Response::Error`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
-pub struct AnnounceCrossProcessHandleResponse {}
+pub struct AnnounceCrossProcessHandleResponse {
+    /// The shared open the HANDLE belongs to
+    /// ([`PassedHandleShare::share_id`]); the announcing process names it
+    /// from now on.
+    pub share_id: u64,
+}
+
+/// [`Request::ReleaseSharedOpen`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ReleaseSharedOpenRequest {
+    /// The shared open ([`PassedHandleShare::share_id`]).
+    pub share_id: u64,
+    /// The key the releasing process named its hold by: its
+    /// [`PassedHandleShare::source_hold`], or the value the HANDLE was
+    /// passed to it at ([`AnnounceCrossProcessHandleRequest::target_handle`]).
+    pub hold: u64,
+    /// The workspace path the releasing process knows the object by (it may
+    /// have been renamed through a HANDLE); empty when unknown.
+    pub path: Vec<u8>,
+}
+
+/// [`Response::ReleaseSharedOpen`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ReleaseSharedOpenResponse {
+    /// Whether this release completed the open's pending delete.
+    pub deleted: bool,
+}
+
+/// [`Request::SetSharedDelete`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SetSharedDeleteRequest {
+    /// The shared open ([`PassedHandleShare::share_id`]).
+    pub share_id: u64,
+    /// `true` to mark it for deletion, `false` to cancel.
+    pub delete: bool,
+}
+
+/// [`Response::SetSharedDelete`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct SetSharedDeleteResponse {
+    /// Whether the daemon knows the open (it is still shared).
+    pub known: bool,
+}
 
 /// Windows unknown-HANDLE resolution query payload (M3.10).
 ///
@@ -1032,6 +1122,11 @@ pub struct CrossProcessHandleMetadataResponse {
     /// identities ([`AnnounceCrossProcessHandleRequest::identity`]).
     /// Appended at the END.
     pub identity: PassedHandleIdentity,
+    /// The shared open the HANDLE belongs to
+    /// ([`PassedHandleShare::share_id`]); `0` when the announcing process
+    /// did not share it.  The receiver names its hold by the HANDLE's value.
+    /// Appended at the END.
+    pub share_id: u64,
 }
 
 /// Unknown-HANDLE response (M3.10).  Indicates the
@@ -1064,6 +1159,11 @@ pub struct CrossProcessHandleEntry {
     /// identities ([`AnnounceCrossProcessHandleRequest::identity`]).
     /// Appended at the END.
     pub identity: PassedHandleIdentity,
+    /// The shared open the HANDLE belongs to
+    /// ([`PassedHandleShare::share_id`]); `0` when the announcing process
+    /// did not share it.  The receiver names its hold by the HANDLE's value.
+    /// Appended at the END.
+    pub share_id: u64,
 }
 
 /// Bulk list response (Fix-2, 2026-05-27).  Carries every
@@ -3088,6 +3188,7 @@ impl Request {
         original_path: Vec<u8>,
         kind: u8,
         identity: PassedHandleIdentity,
+        share: PassedHandleShare,
     ) -> Self {
         Self::AnnounceCrossProcessHandle((
             b"1".to_vec(),
@@ -3098,8 +3199,29 @@ impl Request {
                 original_path,
                 kind,
                 identity,
+                share,
             },
         ))
+    }
+
+    /// [`Request::ReleaseSharedOpen`]: the calling process's hold `hold` on
+    /// the shared open `share_id` ends; `path` is what it knows the object
+    /// by now.
+    pub fn release_shared_open(share_id: u64, hold: u64, path: Vec<u8>) -> Self {
+        Self::ReleaseSharedOpen((
+            b"1".to_vec(),
+            ReleaseSharedOpenRequest {
+                share_id,
+                hold,
+                path,
+            },
+        ))
+    }
+
+    /// [`Request::SetSharedDelete`]: mark the shared open `share_id` for
+    /// deletion, or cancel it.
+    pub fn set_shared_delete(share_id: u64, delete: bool) -> Self {
+        Self::SetSharedDelete((b"1".to_vec(), SetSharedDeleteRequest { share_id, delete }))
     }
 
     /// Construct a `ResolveUnknownHandle` request (M3.10).  See the
@@ -3562,12 +3684,14 @@ impl Response {
         original_path: String,
         kind: u8,
         identity: PassedHandleIdentity,
+        share_id: u64,
     ) -> Self {
         Self::CrossProcessHandleMetadata(CrossProcessHandleMetadataResponse {
             fd_id,
             original_path: original_path.into_bytes(),
             kind,
             identity,
+            share_id,
         })
     }
 
@@ -3576,10 +3700,21 @@ impl Response {
         Self::UnknownHandle(UnknownHandleResponse {})
     }
 
-    /// Acknowledge an `AnnounceCrossProcessHandle` request (M3.10).
-    /// Empty payload — errors are signaled via `Response::Error`.
-    pub fn announce_cross_process_handle_ack() -> Self {
-        Self::AnnounceCrossProcessHandleAck(AnnounceCrossProcessHandleResponse {})
+    /// Acknowledge an `AnnounceCrossProcessHandle` request (M3.10) with
+    /// the shared open the HANDLE belongs to. Errors are signaled via
+    /// `Response::Error`.
+    pub fn announce_cross_process_handle_ack(share_id: u64) -> Self {
+        Self::AnnounceCrossProcessHandleAck(AnnounceCrossProcessHandleResponse { share_id })
+    }
+
+    /// Reply to [`Request::ReleaseSharedOpen`].
+    pub fn release_shared_open(deleted: bool) -> Self {
+        Self::ReleaseSharedOpen(ReleaseSharedOpenResponse { deleted })
+    }
+
+    /// Reply to [`Request::SetSharedDelete`].
+    pub fn set_shared_delete(known: bool) -> Self {
+        Self::SetSharedDelete(SetSharedDeleteResponse { known })
     }
 
     /// Bulk-list reply for [`Request::ListCrossProcessHandlesForPid`]

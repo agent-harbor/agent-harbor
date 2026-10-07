@@ -1699,6 +1699,7 @@
     "ntdll",
     "NTFS",
     "NTLM",
+    "NTMD",
     "ntohs",
     "ntop",
     "NTSTATUS",

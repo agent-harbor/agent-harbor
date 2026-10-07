@@ -774,6 +774,16 @@ pub struct AgentHarborFsDaemon {
     /// HANDLE.
     #[cfg(windows)]
     cross_proc_fd_id_paths: HashMap<u64, (std::ffi::OsString, u8)>,
+    /// Workspace opens whose HANDLEs more than one process holds, and the
+    /// delete each carries (`crate::shared_opens`): a delete belongs to the
+    /// file and completes at its last close in any process.
+    #[cfg(windows)]
+    shared_opens: crate::shared_opens::SharedOpens,
+    /// The processes holding shared opens, watched so one that exits
+    /// without closing its HANDLEs ends its holds
+    /// (`Self::sweep_exited_share_holders`).
+    #[cfg(windows)]
+    share_holders: crate::shared_opens::HolderProcesses,
 }
 
 /// Daemon-side cross-process HANDLE metadata (M3.10).  Mirrors the
@@ -792,6 +802,9 @@ pub struct CrossProcMeta {
     /// reported them (`Local-Sandboxing-on-Windows.md` § 5.8 "File
     /// identity"); returned to the target unchanged.
     pub identity: agentharborfs_proto::PassedHandleIdentity,
+    /// The shared open the HANDLE belongs to (`crate::shared_opens`), `0`
+    /// for none; the target holds it by the HANDLE's value.
+    pub share_id: u64,
 }
 
 impl AgentHarborFsDaemon {
@@ -935,6 +948,10 @@ impl AgentHarborFsDaemon {
             cross_proc_fd_id_refcount: HashMap::new(),
             #[cfg(windows)]
             cross_proc_fd_id_paths: HashMap::new(),
+            #[cfg(windows)]
+            shared_opens: crate::shared_opens::SharedOpens::new(),
+            #[cfg(windows)]
+            share_holders: crate::shared_opens::HolderProcesses::default(),
         };
 
         // Subscribe the watch service to FsCore events
@@ -1125,6 +1142,10 @@ impl AgentHarborFsDaemon {
             cross_proc_fd_id_refcount: HashMap::new(),
             #[cfg(windows)]
             cross_proc_fd_id_paths: HashMap::new(),
+            #[cfg(windows)]
+            shared_opens: crate::shared_opens::SharedOpens::new(),
+            #[cfg(windows)]
+            share_holders: crate::shared_opens::HolderProcesses::default(),
         };
 
         // Subscribe the watch service to FsCore events
@@ -1208,7 +1229,190 @@ impl AgentHarborFsDaemon {
         }
 
         #[cfg(windows)]
-        self.evict_cross_process_handles_for_pid(pid);
+        {
+            self.evict_cross_process_handles_for_pid(pid);
+            self.end_share_holds_of_departed_process(pid);
+        }
+    }
+
+    /// A process's connection dropped: when it has ended, its holds on
+    /// shared opens end with it (the kernel closed its HANDLEs, which no
+    /// shim hook sees), completing any delete it held last. A process that
+    /// is watched and has not exited keeps its holds — its connection
+    /// dropped while it lives on, and its HANDLEs with it — until the sweep
+    /// sees it exit; one that could not be watched is taken to have ended.
+    #[cfg(windows)]
+    fn end_share_holds_of_departed_process(&mut self, pid: u32) {
+        if !self.shared_opens.holds_any(pid) {
+            self.share_holders.unwatch(pid);
+            return;
+        }
+        if self.share_holders.is_watched(pid) && !self.share_holders.has_exited(pid) {
+            return;
+        }
+        self.end_share_holds_of(pid);
+    }
+
+    /// End every hold process `pid` has on a shared open, and complete the
+    /// deletes that leaves with no holder.
+    #[cfg(windows)]
+    fn end_share_holds_of(&mut self, pid: u32) {
+        for done in self.shared_opens.release_process(pid) {
+            self.complete_shared_delete(&done);
+        }
+        self.share_holders.unwatch(pid);
+    }
+
+    /// Before serving a request: end the holds of every holder of a pending
+    /// shared delete that has exited without closing its HANDLEs, so the
+    /// request — typically a process that waited for the holder to exit and
+    /// now looks at the object — sees the delete complete, as it would on
+    /// the host, where the object goes as the kernel closes the exited
+    /// process's last HANDLE. Costs one atomic load when no shared open
+    /// carries a pending delete.
+    #[cfg(windows)]
+    pub fn sweep_exited_share_holders(&mut self) {
+        let exited: Vec<u32> = self
+            .shared_opens
+            .pending_holder_pids()
+            .into_iter()
+            .filter(|pid| self.share_holders.has_exited(*pid))
+            .collect();
+        for pid in exited {
+            self.end_share_holds_of(pid);
+        }
+    }
+
+    /// Record that process `source_pid` passed a HANDLE of a workspace open
+    /// to `target_pid` at `target_handle` (`Request::AnnounceCrossProcessHandle`):
+    /// the open becomes, or stays, a shared open held by both
+    /// (`crate::shared_opens::SharedOpens::pass`). Returns its id, for the
+    /// announcement entry and the source's acknowledgement.
+    #[cfg(windows)]
+    pub fn share_passed_handle(
+        &mut self,
+        source_pid: u32,
+        share: agentharborfs_proto::PassedHandleShare,
+        path: std::ffi::OsString,
+        kind: u8,
+        target_pid: u32,
+        target_handle: u64,
+    ) -> u64 {
+        use crate::shared_opens::Hold;
+        let (id, ended) = self.shared_opens.pass(
+            share.share_id,
+            Hold {
+                pid: source_pid,
+                key: share.source_hold,
+            },
+            path,
+            kind,
+            share.delete_pending,
+            Hold {
+                pid: target_pid,
+                key: target_handle,
+            },
+        );
+        self.share_holders.watch(source_pid);
+        self.share_holders.watch(target_pid);
+        if let Some(done) = ended {
+            self.complete_shared_delete(&done);
+        }
+        id
+    }
+
+    /// Process `pid` closed its last HANDLE of the shared open `share_id`,
+    /// which it held as `hold` (`Request::ReleaseSharedOpen`); `path` is
+    /// what it knows the object by now. Returns whether that completed the
+    /// open's pending delete. The announcement that gave `pid` the HANDLE
+    /// at `hold` is forgotten with it: the value names nothing of the open
+    /// any more.
+    #[cfg(windows)]
+    pub fn release_shared_open(
+        &mut self,
+        pid: u32,
+        share_id: u64,
+        hold: u64,
+        path: Option<std::ffi::OsString>,
+    ) -> bool {
+        use crate::shared_opens::Hold;
+        let done = self.shared_opens.release(share_id, Hold { pid, key: hold }, path);
+        if self
+            .cross_proc_handles
+            .get(&(pid, hold))
+            .is_some_and(|meta| meta.share_id == share_id)
+        {
+            if let Some(meta) = self.cross_proc_handles.remove(&(pid, hold)) {
+                self.release_cross_process_fd_id(meta.fd_id);
+            }
+        }
+        if !self.shared_opens.holds_any(pid) {
+            self.share_holders.unwatch(pid);
+        }
+        match done {
+            Some(done) => self.complete_shared_delete(&done),
+            None => false,
+        }
+    }
+
+    /// Set or cancel the delete of the shared open `share_id`
+    /// (`Request::SetSharedDelete`). Returns whether the open is shared.
+    #[cfg(windows)]
+    pub fn set_shared_delete(&mut self, share_id: u64, delete: bool) -> bool {
+        self.shared_opens.set_delete(share_id, delete)
+    }
+
+    /// The shared open `share_id`, if it is still shared (tests and
+    /// diagnostics).
+    #[cfg(windows)]
+    pub fn shared_open(&self, share_id: u64) -> Option<crate::shared_opens::SharedOpen> {
+        self.shared_opens.get(share_id).cloned()
+    }
+
+    /// Complete a shared open's delete: remove its path from the session as
+    /// the process that held it last sees it — or, when that process never
+    /// connected (it held a passed HANDLE it never used), as the process
+    /// that first passed it on does; every process of a session sees the
+    /// session's branch — `unlink`, and `rmdir` for a
+    /// directory, which keeps a directory that is not empty, as NTFS keeps a
+    /// delete-on-close directory that is not empty at its last close. The
+    /// same removal `Request::Remove` makes for the last close of an open no
+    /// other process held. Returns whether it removed the object.
+    #[cfg(windows)]
+    fn complete_shared_delete(&mut self, done: &crate::shared_opens::CompletedDelete) -> bool {
+        let pid = self
+            .registered_pid(done.pid)
+            .or_else(|| self.registered_pid(done.origin_pid))
+            .unwrap_or_else(|| PID::new(done.origin_pid));
+        let path = done.path.to_string_lossy().into_owned();
+        let core = self.core.lock().unwrap();
+        let result = match core.unlink(&pid, path.as_ref()) {
+            Err(agentharborfs_core::error::FsError::IsADirectory) => {
+                core.rmdir(&pid, path.as_ref())
+            }
+            other => other,
+        };
+        match result {
+            Ok(()) => {
+                debug!(
+                    component = COMPONENT,
+                    pid = done.pid,
+                    path = %path,
+                    "completed the delete of a shared open at its last hold"
+                );
+                true
+            }
+            Err(e) => {
+                debug!(
+                    component = COMPONENT,
+                    pid = done.pid,
+                    path = %path,
+                    error = %e,
+                    "the delete of a shared open did not remove it"
+                );
+                false
+            }
+        }
     }
 
     /// Record a Windows cross-process HANDLE announcement (M3.10).  Called
@@ -3457,6 +3661,14 @@ pub fn handle_client_connection_with_options(
                 // `AGENTHARBORFS_DAEMON_PROFILE=0`.
                 let prof_op_name = crate::profiler::variant_name(&request);
                 let prof_start = std::time::Instant::now();
+                // A holder of a pending shared delete that exited without
+                // closing its HANDLEs completes the delete before anything
+                // this request does can observe the object
+                // (`AgentHarborFsDaemon::sweep_exited_share_holders`).
+                #[cfg(windows)]
+                if crate::shared_opens::any_pending_shared_delete() {
+                    daemon.lock().unwrap().sweep_exited_share_holders();
+                }
                 // Fix-3.5 (2026-05-27): the per-request dispatch lives in a
                 // labeled block so handler arms can `break 'dispatch` (the
                 // moral equivalent of the historic `continue;`-on-error
@@ -4703,6 +4915,20 @@ pub fn handle_client_connection_with_options(
                                             .cloned()
                                             .unwrap_or((std::ffi::OsString::new(), 0u8))
                                     };
+                                    // The source is the announcing process,
+                                    // as the kernel attests it.
+                                    let source_pid = match stream.client_process_id() {
+                                        Ok(p) => p,
+                                        Err(_) => client_pid,
+                                    };
+                                    let share_id = daemon_guard.share_passed_handle(
+                                        source_pid,
+                                        ann_req.share,
+                                        path.clone(),
+                                        kind,
+                                        ann_req.target_pid,
+                                        ann_req.target_handle,
+                                    );
                                     match daemon_guard.announce_cross_process_handle(
                                         ann_req.target_pid,
                                         ann_req.target_handle,
@@ -4711,11 +4937,14 @@ pub fn handle_client_connection_with_options(
                                             original_path: path,
                                             kind,
                                             identity: ann_req.identity,
+                                            share_id,
                                         },
                                     ) {
                                         Ok(()) => {
                                             let response =
-                                                Response::announce_cross_process_handle_ack();
+                                                Response::announce_cross_process_handle_ack(
+                                                    share_id,
+                                                );
                                             send_response(&mut stream, &response);
                                         }
                                         Err(e) => {
@@ -4758,6 +4987,7 @@ pub fn handle_client_connection_with_options(
                                             meta.original_path.to_string_lossy().into_owned(),
                                             meta.kind,
                                             meta.identity,
+                                            meta.share_id,
                                         ),
                                         None => Response::unknown_handle(),
                                     };
@@ -4811,6 +5041,7 @@ pub fn handle_client_connection_with_options(
                                                     .into_bytes(),
                                                 kind: meta.kind,
                                                 identity: meta.identity,
+                                                share_id: meta.share_id,
                                             }
                                         })
                                         .collect();
@@ -5053,6 +5284,59 @@ pub fn handle_client_connection_with_options(
                                     ),
                                 };
                                 send_response(&mut stream, &response);
+                            }
+                            Request::ReleaseSharedOpen((_version, release_req)) => {
+                                #[cfg(windows)]
+                                {
+                                    // The releasing process, as the kernel
+                                    // attests it: a hold is only ever ended
+                                    // by its own process.
+                                    let pid = match stream.client_process_id() {
+                                        Ok(p) => p,
+                                        Err(_) => client_pid,
+                                    };
+                                    let path =
+                                        String::from_utf8_lossy(&release_req.path).into_owned();
+                                    let deleted = daemon.lock().unwrap().release_shared_open(
+                                        pid,
+                                        release_req.share_id,
+                                        release_req.hold,
+                                        Some(std::ffi::OsString::from(path)),
+                                    );
+                                    send_response(
+                                        &mut stream,
+                                        &Response::release_shared_open(deleted),
+                                    );
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = release_req;
+                                    let response = Response::error(
+                                        "ReleaseSharedOpen is only supported on Windows"
+                                            .to_string(),
+                                        Some(posix_errno::EOPNOTSUPP),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
+                            }
+                            Request::SetSharedDelete((_version, set_req)) => {
+                                #[cfg(windows)]
+                                {
+                                    let known = daemon
+                                        .lock()
+                                        .unwrap()
+                                        .set_shared_delete(set_req.share_id, set_req.delete);
+                                    send_response(&mut stream, &Response::set_shared_delete(known));
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = set_req;
+                                    let response = Response::error(
+                                        "SetSharedDelete is only supported on Windows".to_string(),
+                                        Some(posix_errno::EOPNOTSUPP),
+                                    );
+                                    send_response(&mut stream, &response);
+                                }
                             }
                             Request::RmdirCheck((_version, check_req)) => {
                                 // A delete disposition set on a directory

@@ -1755,6 +1755,21 @@ stackable_hooks::hook! {
         // routing indirection.  Non-daemon handles → call_next!.
         let entry = match super::handle_map::get().lookup(FileHandle) {
             Some(e) => e,
+            // A HANDLE another process passed to this one that the shim has
+            // not met yet: a delete disposition set or cancelled through it
+            // is the shared open's (`passed_handles`, "A delete belongs to
+            // the open"), so it is resolved first, as the close hooks do.
+            None if (FileInformationClass == file_info_class::FILE_DISPOSITION_INFORMATION
+                || FileInformationClass == file_info_class::FILE_DISPOSITION_INFORMATION_EX)
+                && super::hooks::resolve_unknown_handle_via_daemon(FileHandle) =>
+            {
+                match super::handle_map::get().lookup(FileHandle) {
+                    Some(e) => e,
+                    None => return stackable_hooks::call_next!(
+                        FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
+                    ),
+                }
+            }
             None => return stackable_hooks::call_next!(
                 FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass
             ),
@@ -1915,13 +1930,6 @@ stackable_hooks::hook! {
                         }
                     }
                 }
-                // M3.10: if the HANDLE isn't in our local map (it
-                // may have been duplicated cross-process from
-                // another process), ask the daemon to resolve it
-                // before flipping the pending_delete flag.
-                if super::handle_map::get().lookup_fd_id(FileHandle).is_none() {
-                    super::hooks::resolve_unknown_handle_via_daemon(FileHandle);
-                }
                 // Mirror the flag into the HANDLE map's per-fd_id
                 // FdState so the close-site hook can read it.  Set
                 // BEFORE call_next! so a concurrent thread that
@@ -1967,6 +1975,12 @@ stackable_hooks::hook! {
                 // either.
                 if status < 0 {
                     super::handle_map::get().set_pending_delete(FileHandle, was_pending);
+                } else {
+                    super::hooks::share_delete_disposition(
+                        "NtSetInformationFile",
+                        FileHandle,
+                        delete,
+                    );
                 }
                 status
             }
@@ -3258,17 +3272,11 @@ stackable_hooks::hook! {
         let status = stackable_hooks::call_next!(Handle);
         if status >= 0 {
             if let Some(ref r) = close_result {
-                if r.was_last && r.pending_delete {
-                    // Mirror Win32 CloseHandle behavior: let a successful
-                    // kernel close complete delete-on-close for the physical
-                    // backstore file, then remove the overlay name through
-                    // the daemon.
-                    super::hooks::deferred_unlink_via_daemon(
-                        "NtClose",
-                        &r.original_path,
-                        r.kind,
-                    );
-                }
+                // Mirror Win32 CloseHandle behavior: let a successful
+                // kernel close complete delete-on-close for the physical
+                // backstore file, then remove the overlay name through
+                // the daemon (or end this process's hold on a shared open).
+                super::hooks::complete_last_close("NtClose", r);
             }
         }
         status
