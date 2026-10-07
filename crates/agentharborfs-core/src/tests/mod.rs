@@ -35,6 +35,12 @@ mod overlay_rmdir;
 /// object.
 mod removed_stays_removed;
 
+/// A name the branch took from the lower layer — removed the object there
+/// (a link among them) or renamed it away — names a new object when it is
+/// made again: a directory made there is opaque, and a renamed directory
+/// takes its entries with it.
+mod taken_names;
+
 /// Which component of a path that names nothing a lookup stopped at: the
 /// last one (a missing name) or one before it (a missing path), as Windows
 /// reports them (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).

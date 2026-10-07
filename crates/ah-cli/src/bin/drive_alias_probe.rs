@@ -151,6 +151,8 @@
 //! * `list <key> <dir>` — the names `FindFirstFileW` lists in `<dir>`,
 //!   sorted and joined with `,`.
 //! * `delete <key> <path>` — `DeleteFileW`.
+//! * `rename <key> <from> <to>` — `MoveFileExW(from, to, 0)`: a rename that
+//!   neither replaces an existing name nor copies across volumes.
 //! * `rmdir <key> <path>` — `RemoveDirectoryW`.
 //! * `mkdir <key> <path>` — `CreateDirectoryW`.
 //! * `rmdir-disposition <key> <path> [info|info-ex|nt|nt-ex|on-close]` —
@@ -4820,6 +4822,15 @@ mod win {
             }
             "list" => {
                 print_result(&arg(2), list(&arg(3)).map(|names| names.join(",")));
+                std::process::ExitCode::SUCCESS
+            }
+            "rename" => {
+                let (from, to) = (to_wide(&arg(3)), to_wide(&arg(4)));
+                // SAFETY: both names are NUL-terminated.
+                print_result(
+                    &arg(2),
+                    bool_result(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) }),
+                );
                 std::process::ExitCode::SUCCESS
             }
             "delete" => {

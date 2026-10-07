@@ -12408,6 +12408,331 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
     );
 }
 
+/// **A name the session took from the workspace — a host link it removed, a
+/// directory it renamed away — names a new object when it is made again, and
+/// a renamed directory takes its contents with it**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2: a change in the workspace is a
+/// change in the branch with the semantics it has outside the sandbox;
+/// `AgentHarborFS.md` § "Copy-up Triggers & Whiteouts").
+///
+/// The host workspace holds `rd\tdir\inner.txt` and `rd\lnk`, a junction to
+/// `tdir`; the directories `old` (`a.txt`, `sub\b.txt`), `src` (`s.txt`),
+/// `dst` (`d.txt`), `twice` (`o.txt`) and `m1` (`x.txt`, `d\y.txt`); and the
+/// file `f.txt`. On an identical host copy and, in the session, on the
+/// interpose transport (§ 5.8 map on) and the WinFsp transport, the same
+/// sequence of `drive_alias_probe` calls:
+///
+///  * removes the junction (`RemoveDirectoryW`, which removes a link itself),
+///    makes a directory at its name and lists it, reads `lnk\inner.txt`
+///    through it, writes and deletes a file in it and removes it again;
+///  * renames `old` to `moved` (`MoveFileExW`) and lists and reads both
+///    names, then makes `old` again and lists and reads below it;
+///  * removes `dst` (its file, then itself) and renames `src` onto its name;
+///  * renames the file `f.txt` to `g.txt` and reads both names;
+///  * renames `twice` away, makes `twice` again with a file in it, renames that
+///    away too, and makes `twice` a third time;
+///  * and, in MSYS2, `mv m1 m2`, `ls`, `mkdir m1`, `ls`.
+///
+/// Every answer must be the host's, and the host workspace is unchanged
+/// afterwards. A directory the session makes where the workspace had an
+/// object must be new and empty, as overlayfs makes one opaque
+/// (<https://docs.kernel.org/filesystems/overlayfs.html#whiteouts-and-opaque-directories>);
+/// until the commit that added this test it showed the junction target's
+/// entries (and could not be removed, `ERROR_DIR_NOT_EMPTY`), a renamed
+/// workspace directory stayed under its old name while its new name was
+/// empty, and a renamed workspace file stayed readable under its old name
+/// only. Measured on `origin/agents` edbb6283a: 33 of the cells differed
+/// from the host on each transport, the same 33 on both
+/// (`issues/2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target.md`,
+/// `issues/2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
+    const TEST: &str = "a_name_taken_from_the_workspace_is_a_new_object";
+    /// The probe calls, in order: (subcommand, key, path relative to `rd`,
+    /// extra arguments; an extra starting with `@` is a path relative to
+    /// `rd` too).
+    const STEPS: &[(&str, &str, &str, &[&str])] = &[
+        // A removed host junction, and a directory made at its name.
+        ("rmdir", "L_RM", "lnk", &[]),
+        ("mkdir", "L_MK", "lnk", &[]),
+        ("list", "L_LS", "lnk", &[]),
+        ("read", "L_RD", r"lnk\inner.txt", &[]),
+        ("write", "L_W", r"lnk\new.txt", &["N"]),
+        ("list", "L_LS_W", "lnk", &[]),
+        ("delete", "L_DEL", r"lnk\new.txt", &[]),
+        ("rmdir", "L_RM_AGAIN", "lnk", &[]),
+        ("list", "L_LS_GONE", "lnk", &[]),
+        ("read", "L_RD_TARGET", r"tdir\inner.txt", &[]),
+        // A workspace directory renamed away, and made again.
+        ("rename", "R_MV", "old", &["@moved"]),
+        ("list", "R_LS_OLD", "old", &[]),
+        ("read", "R_RD_OLD", r"old\a.txt", &[]),
+        ("list", "R_LS_MOVED", "moved", &[]),
+        ("read", "R_RD_MOVED", r"moved\a.txt", &[]),
+        ("list", "R_LS_MOVED_SUB", r"moved\sub", &[]),
+        ("read", "R_RD_MOVED_SUB", r"moved\sub\b.txt", &[]),
+        ("mkdir", "R_MK", "old", &[]),
+        ("list", "R_LS_OLD_AGAIN", "old", &[]),
+        ("read", "R_RD_OLD_AGAIN", r"old\a.txt", &[]),
+        ("list", "R_LS_OLD_SUB", r"old\sub", &[]),
+        ("rmdir", "R_RM", "old", &[]),
+        // A workspace directory renamed onto one the session removed.
+        ("delete", "O_DEL", r"dst\d.txt", &[]),
+        ("rmdir", "O_RM", "dst", &[]),
+        ("rename", "O_MV", "src", &["@dst"]),
+        ("list", "O_LS", "dst", &[]),
+        ("read", "O_RD", r"dst\s.txt", &[]),
+        ("read", "O_RD_OLD", r"dst\d.txt", &[]),
+        ("list", "O_LS_SRC", "src", &[]),
+        // A workspace file renamed away.
+        ("rename", "F_MV", "f.txt", &["@g.txt"]),
+        ("read", "F_RD_OLD", "f.txt", &[]),
+        ("read", "F_RD_NEW", "g.txt", &[]),
+        // A name renamed away twice: the directory made in between moves too.
+        ("rename", "C_MV", "twice", &["@twice2"]),
+        ("mkdir", "C_MK", "twice", &[]),
+        ("write", "C_W", r"twice\n.txt", &["N"]),
+        ("rename", "C_MV_AGAIN", "twice", &["@twice3"]),
+        ("list", "C_LS_TWICE2", "twice2", &[]),
+        ("list", "C_LS_TWICE3", "twice3", &[]),
+        ("list", "C_LS_TWICE", "twice", &[]),
+        ("mkdir", "C_MK_AGAIN", "twice", &[]),
+        ("list", "C_LS_TWICE_AGAIN", "twice", &[]),
+        ("list", "LIST_RD", "", &[]),
+    ];
+    /// The MSYS2 part, run in `rd`.
+    const MSYS: &str = "mv m1 m2; echo MSYS_MV=$?; \
+        echo MSYS_LS_M2=$(ls -A m2 | tr '\\n' ' '); \
+        echo MSYS_LS_M2_D=$(ls -A m2/d | tr '\\n' ' '); \
+        ls m1 >/dev/null 2>&1; echo MSYS_LS_M1=$?; \
+        mkdir m1; echo MSYS_MKDIR=$?; \
+        echo MSYS_LS_M1_AGAIN=$(ls -A m1 | tr '\\n' ' '); \
+        cat m1/x.txt >/dev/null 2>&1; echo MSYS_CAT_M1=$?; ";
+
+    /// The files of the tree every run starts from, relative to `rd`.
+    const TREE: &[(&str, &str)] = &[
+        (r"tdir\inner.txt", "INNER"),
+        (r"old\a.txt", "A"),
+        (r"old\sub\b.txt", "B"),
+        (r"src\s.txt", "S"),
+        (r"dst\d.txt", "D"),
+        ("f.txt", "F"),
+        (r"twice\o.txt", "O"),
+        (r"m1\x.txt", "X"),
+        (r"m1\d\y.txt", "Y"),
+    ];
+
+    fn make_tree(rd: &std::path::Path) {
+        for (file, content) in TREE {
+            let file = rd.join(file);
+            std::fs::create_dir_all(file.parent().expect("a tree file has a parent"))
+                .expect("tree directory");
+            std::fs::write(file, content).expect("tree file");
+        }
+        // A junction needs no privilege; `mklink /J` makes one without a
+        // hand-built reparse buffer.
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let mut mklink = Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"));
+        mklink.args(["/c", "mklink", "/J"]).arg(rd.join("lnk")).arg(rd.join("tdir"));
+        let made = bounded_command::output_bounded(mklink);
+        assert!(
+            rd.join("lnk").join("inner.txt").is_file(),
+            "mklink /J failed: {} {}",
+            made.stdout,
+            made.stderr
+        );
+    }
+
+    /// The whole script on the tree at `rd`, with the probe at `probe`.
+    fn script(probe: &std::path::Path, rd: &std::path::Path) -> String {
+        let at = |rel: &str| -> String {
+            let rel = rel.strip_prefix('@').unwrap_or(rel);
+            let path = if rel.is_empty() {
+                rd.to_path_buf()
+            } else {
+                rd.join(rel)
+            };
+            bash_single_quote(&path.to_string_lossy())
+        };
+        let mut calls = String::new();
+        for (sub, key, rel, extra) in STEPS {
+            let mut words = vec![sub.to_string(), key.to_string(), at(rel)];
+            words.extend(extra.iter().map(|e| {
+                if e.starts_with('@') {
+                    at(e)
+                } else {
+                    bash_single_quote(e)
+                }
+            }));
+            calls += &format!("\"$P\" {}; ", words.join(" "));
+        }
+        format!(
+            "P={probe}; {calls}cd {rd} && {{ {MSYS}}}; echo TAKEN_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(probe)),
+            rd = bash_single_quote(&path_for_bash(rd)),
+        )
+    }
+
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+
+    // The host's answers, on a copy of the tree.
+    let host_copy = tempfile::tempdir().expect("host copy");
+    let host_rd = host_copy.path().join("rd");
+    make_tree(&host_rd);
+    let mut cmd = Command::new(&bash);
+    cmd.args(["-c", &script(&probe, &host_rd)]);
+    let host_output = bounded_command::output_bounded(cmd);
+    assert!(
+        host_output.stdout.contains("TAKEN_PROBE_DONE"),
+        "{TEST}: the script did not complete on the host:\n{}\n{}",
+        host_output.stdout,
+        host_output.stderr
+    );
+    let host = drive_alias_results(&host_output.stdout);
+    // The rule is stated against the host: a name made again is a new,
+    // empty object, and a renamed directory has its contents at its new
+    // name only.
+    for (key, want) in [
+        ("L_RM", "OK"),
+        ("L_MK", "OK"),
+        ("L_LS", "OK"),
+        ("L_RD", "ERR:2"),
+        ("L_LS_W", "OK:new.txt"),
+        ("L_RM_AGAIN", "OK"),
+        ("L_LS_GONE", "ERR:3"),
+        ("L_RD_TARGET", "OK:INNER"),
+        ("R_MV", "OK"),
+        ("R_LS_OLD", "ERR:3"),
+        ("R_RD_OLD", "ERR:3"),
+        ("R_LS_MOVED", "OK:a.txt,sub"),
+        ("R_RD_MOVED", "OK:A"),
+        ("R_LS_MOVED_SUB", "OK:b.txt"),
+        ("R_RD_MOVED_SUB", "OK:B"),
+        ("R_MK", "OK"),
+        ("R_LS_OLD_AGAIN", "OK"),
+        ("R_RD_OLD_AGAIN", "ERR:2"),
+        ("R_LS_OLD_SUB", "ERR:3"),
+        ("R_RM", "OK"),
+        ("O_MV", "OK"),
+        ("O_LS", "OK:s.txt"),
+        ("O_RD", "OK:S"),
+        ("O_RD_OLD", "ERR:2"),
+        ("O_LS_SRC", "ERR:3"),
+        ("F_MV", "OK"),
+        ("F_RD_OLD", "ERR:2"),
+        ("F_RD_NEW", "OK:F"),
+        ("C_LS_TWICE2", "OK:o.txt"),
+        ("C_LS_TWICE3", "OK:n.txt"),
+        ("C_LS_TWICE", "ERR:3"),
+        ("C_LS_TWICE_AGAIN", "OK"),
+        ("MSYS_MV", "0"),
+        ("MSYS_LS_M1", "2"),
+        ("MSYS_MKDIR", "0"),
+        ("MSYS_CAT_M1", "1"),
+    ] {
+        assert_eq!(
+            host.get(key).map(String::as_str),
+            Some(want),
+            "{TEST}: the host answered {key} unexpectedly: {host:?}"
+        );
+    }
+
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let rd = workspace.path().join("rd");
+        make_tree(&rd);
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script(&probe, &rd)])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let got = drive_alias_results(&output.stdout);
+        let mut lines = Vec::new();
+        if !output.stdout.contains("TAKEN_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        for (key, want) in &host {
+            let cell = got.get(key).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {key}: host={want} sandbox={cell}"));
+            if cell != want {
+                violations.push(format!(
+                    "({label}) {key}: the sandbox reports `{cell}`, the host `{want}`"
+                ));
+            }
+        }
+
+        // Nothing reached the host workspace: its tree and its junction are
+        // as they were, and nothing the session made is there.
+        for (file, content) in TREE {
+            match std::fs::read_to_string(rd.join(file)) {
+                Ok(text) if text == *content => {}
+                other => violations.push(format!("({label}) the host's {file} changed: {other:?}")),
+            }
+        }
+        match std::fs::read_to_string(rd.join("lnk").join("inner.txt")) {
+            Ok(text) if text == "INNER" => {}
+            other => violations.push(format!(
+                "({label}) the host's junction lnk no longer reaches tdir: {other:?}"
+            )),
+        }
+        for made in [
+            "moved",
+            r"dst\s.txt",
+            "g.txt",
+            "twice2",
+            "twice3",
+            "m2",
+            r"lnk\new.txt",
+        ] {
+            if rd.join(made).exists() {
+                violations.push(format!("({label}) {made} reached the host"));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// **A call on a name that is not there says whether the name or the path to
 /// it is missing, as on the host** (`Local-Sandboxing-on-Windows.md` § 1.2 —
 /// the APIs that report on an operation answer as they would outside the

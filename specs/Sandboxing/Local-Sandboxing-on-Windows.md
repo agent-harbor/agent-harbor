@@ -104,6 +104,20 @@ new object — an empty directory, a file without the host's content. The remova
 whiteout of the lower object, and every route that looks for a lower object by name honours it
 (`FsCore::lower_stat_in_branch`; [AgentHarborFS.md § Copy-up Triggers & Whiteouts](../AgentHarborFS/AgentHarborFS.md#copy-up-triggers--whiteouts)).
 
+A name the session took from the workspace names a new object when it is made again. A directory
+made where the session removed a host link, or renamed a workspace directory away, is new and empty
+as on the host — nothing the host still has at or below that name (a junction target's entries, the
+renamed directory's) shows through it, and it is removed once the session empties it. A rename moves
+the object: `MoveFileExW` / `rename(2)` of a workspace directory leaves nothing at the old name, and
+the new name holds everything the directory held, the host's entries included; a renamed workspace
+file is read at its new name only. The branch makes such a directory opaque and copies a renamed
+directory's host entries up before it moves (cost: the subtree's bytes, once, on a backstore that
+cannot clone). Until 2026-10-07 a directory made over a removed host junction listed the junction
+target's entries and could not be removed, and a rename left the object at its old name and an empty
+directory (or an unreadable file) at its new one
+(`e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object`, both transports: 33 of the
+cells it compares differed from the host on edbb6283a, on each; [AgentHarborFS.md § Copy-up Triggers & Whiteouts](../AgentHarborFS/AgentHarborFS.md#copy-up-triggers--whiteouts)).
+
 A name that is not there is reported as on the host, judged against the same view. Windows tells a
 missing **name** — the last component: `ERROR_FILE_NOT_FOUND` (2) / `STATUS_OBJECT_NAME_NOT_FOUND`
 — from a missing **path** — a component before it that is missing or is a file:
@@ -1309,10 +1323,13 @@ was reported as a plain object, and a listing through it failed
   (`FsCore::lower_link_at`): each remaining component is asked what it is on the
   host (`LowerFs::lookup`: one `GetFileAttributesW`, and only a reparse point
   pays for `FSCTL_GET_REPARSE_POINT`), a symbolic link or mount point is
-  followed exactly as a link node is, and a whited-out name (deleted in the
-  branch), a non-directory or a missing name ends the walk. A node of the branch
-  shadows the lower layer, so a link the session deleted, or replaced with a
-  directory, is no longer followed. Every entry point that follows link nodes
+  followed exactly as a link node is, and a name the branch took from the
+  lower layer — whited out (deleted, renamed away) or below one, or at or below
+  an opaque directory — a non-directory or a missing name ends the walk
+  (`FsCore::lower_visible_in_branch`). A node of the branch shadows the lower
+  layer, so a link the session deleted, or replaced with a directory, is no
+  longer followed; a directory made where the session removed a link is new and
+  empty, never a view of the link's target (§ 1.2). Every entry point that follows link nodes
   follows these (the list under "Links created in the workspace" above). Cost:
   a plain lower directory is remembered for the session (`lower_plain_dirs`,
   bounded at 64 Ki entries), so after the first walk through it a path costs no

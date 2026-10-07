@@ -379,6 +379,20 @@ pub(crate) struct Branch {
     /// When a file only exists in the lower layer and is unlinked, we record it here
     /// so that subsequent getattr/readdir calls don't resurrect it from lower.
     pub whiteouts: HashSet<PathBuf>,
+    /// Directories the branch made where it had taken the name from the
+    /// lower layer — removed the lower object (a link among them), renamed
+    /// it away — and directories it renamed into place: *opaque*
+    /// directories, overlayfs calls them
+    /// (<https://docs.kernel.org/filesystems/overlayfs.html#whiteouts-and-opaque-directories>).
+    /// Nothing the lower layer has at or below such a name is part of the
+    /// branch's view: the directory is the branch's own object, new where it
+    /// was made, everything it holds already moved with it where it was
+    /// renamed to. Keyed like `whiteouts` ([`FsCore::whiteout_key`]).
+    ///
+    /// Unlike a whiteout, which also tells the routes that serve an upper
+    /// object by name that the object was removed, this hides the LOWER layer
+    /// alone: every route asks [`FsCore::lower_visible_in_branch`].
+    pub opaque_dirs: HashSet<PathBuf>,
     /// Workspace's drive-relative POSIX prefix, e.g. `/ah/dev/agent-harbor`
     /// for a workspace at `D:\ah\dev\agent-harbor`.  The WinFsp host uses
     /// this to lay out the branch with the workspace files at the prefix
@@ -834,6 +848,7 @@ impl FsCore {
             // Default branch is NOT sealed - it uses normal overlay semantics
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
+            opaque_dirs: HashSet::new(),
             workspace_prefix: None,
             path_policy: None,
         };
@@ -982,12 +997,268 @@ impl FsCore {
     /// (`specs/AgentHarborFS/AgentHarborFS.md` § "Copy-up Triggers &
     /// Whiteouts"; `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2).
     fn lower_stat_in_branch(&self, branch: BranchId, path: &Path) -> FsResult<Attributes> {
-        if !self.should_fallback_to_lower_for_branch(branch)
-            || self.is_whiteout_in_branch(branch, path)
-        {
+        if !self.lower_visible_in_branch(branch, path) {
             return Err(FsError::NotFound);
         }
         self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)
+    }
+
+    /// Is the lower layer's object at `path` — whatever the host has there,
+    /// if anything — part of `branch`'s view?
+    ///
+    /// Not when the branch reads no lower layer (overlay off, or the branch
+    /// sealed from it), and not when the branch took the name or one of the
+    /// directories above it from the lower layer: whited it out (deleted
+    /// the file, removed the directory or the link, renamed it away), or
+    /// made or renamed its own directory there (`Branch::opaque_dirs`).
+    /// A whiteout hides everything below the name too: nothing is below a
+    /// removed object, though the host still has what was there. An opaque
+    /// directory hides the lower layer at and below its name: it is a new
+    /// object of the branch, and nothing of what the host had there shows
+    /// through it — overlayfs's opaque directory
+    /// (<https://docs.kernel.org/filesystems/overlayfs.html#whiteouts-and-opaque-directories>).
+    ///
+    /// The one statement of the branch's mask over the lower layer: every
+    /// route that serves, lists, copies up or registers a node for a lower
+    /// object by name asks it, through [`Self::lower_stat_in_branch`] and
+    /// [`Self::lower_entries_in_branch`] where it reads the object. A route
+    /// that asks a narrower question — the exact name's whiteout alone —
+    /// shows what the branch took for that route only: until 2026-10-07 a
+    /// directory made where a host junction was removed listed the
+    /// junction target's entries, and could not be removed
+    /// (`specs/AgentHarborFS/AgentHarborFS.md` § "Copy-up Triggers &
+    /// Whiteouts"; `specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2).
+    fn lower_visible_in_branch(&self, branch: BranchId, path: &Path) -> bool {
+        if !self.should_fallback_to_lower_for_branch(branch) {
+            return false;
+        }
+        let key = self.whiteout_key(path);
+        let branches = self.branches.lock().unwrap();
+        let Some(b) = branches.get(&branch) else {
+            return true;
+        };
+        if b.whiteouts.is_empty() && b.opaque_dirs.is_empty() {
+            return true;
+        }
+        !key.ancestors()
+            .any(|name| b.whiteouts.contains(name) || b.opaque_dirs.contains(name))
+    }
+
+    /// [`Self::lower_visible_in_branch`] in the branch `pid` is bound to.
+    fn lower_visible(&self, pid: &PID, path: &Path) -> bool {
+        self.lower_visible_in_branch(self.branch_for_process(pid), path)
+    }
+
+    /// The lower layer's entries of the directory `dir` that are part of
+    /// `branch`'s view: [`FsError::NotFound`] when the directory itself is
+    /// not ([`Self::lower_visible_in_branch`]), else the host's entries
+    /// minus the names the branch whited out. Every merged listing reads the
+    /// lower layer through this, so a listing and a lookup of a name in it
+    /// cannot disagree.
+    fn lower_entries_in_branch(&self, branch: BranchId, dir: &Path) -> FsResult<Vec<DirEntry>> {
+        if !self.lower_visible_in_branch(branch, dir) {
+            return Err(FsError::NotFound);
+        }
+        let entries = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.readdir(dir)?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !self.is_whiteout_in_branch(branch, &dir.join(&entry.name)))
+            .collect())
+    }
+
+    /// The branch made a new object at `path`, which it may have taken from
+    /// the lower layer before: the whiteout goes — every route that serves
+    /// a branch object by name honours it, and would hide the new one — and
+    /// a new directory is opaque, so nothing the lower layer still has at or
+    /// below the name shows through it ([`Self::lower_visible_in_branch`]).
+    /// A directory made where the branch took nothing is not: an overlay
+    /// directory made over nothing merges with whatever the lower layer
+    /// gains there, as overlayfs's does.
+    fn branch_made_object_at(&self, branch: BranchId, path: &Path, is_dir: bool) {
+        let key = self.whiteout_key(path);
+        let mut branches = self.branches.lock().unwrap();
+        if let Some(b) = branches.get_mut(&branch) {
+            if b.whiteouts.remove(&key) && is_dir {
+                // The whiteouts below the name hid lower objects the opaque
+                // directory hides now.
+                b.whiteouts.retain(|name| !name.starts_with(&key));
+                b.opaque_dirs.insert(key);
+            }
+        }
+    }
+
+    /// The branch's object at `path` is gone — removed, or renamed away
+    /// (`moved_to`, its new name): the lower layer's object of that name, if
+    /// the branch could see one, or the one an opaque directory there hid,
+    /// is whited out so it does not come back; and the opaque directories
+    /// at and below `path` go, or move with the object to `moved_to`.
+    fn branch_object_left(&self, branch: BranchId, path: &Path, moved_to: Option<&Path>) {
+        let key = self.whiteout_key(path);
+        let new_key = moved_to.map(|to| self.whiteout_key(to));
+        // Asked before the lock: `LowerFs::stat` is host I/O.
+        let reads_lower = self.should_fallback_to_lower_for_branch(branch);
+        let lower_has_object = self.lower_visible_in_branch(branch, path)
+            && self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok());
+        let mut branches = self.branches.lock().unwrap();
+        let Some(b) = branches.get_mut(&branch) else {
+            return;
+        };
+        let was_opaque = b.opaque_dirs.contains(&key);
+        let moved: Vec<PathBuf> =
+            b.opaque_dirs.iter().filter(|name| name.starts_with(&key)).cloned().collect();
+        for name in moved {
+            b.opaque_dirs.remove(&name);
+            if let Some(new_key) = &new_key {
+                let below = name.strip_prefix(&key).unwrap_or(Path::new(""));
+                b.opaque_dirs.insert(if below.as_os_str().is_empty() {
+                    new_key.clone()
+                } else {
+                    new_key.join(below)
+                });
+            }
+        }
+        if (was_opaque || lower_has_object) && reads_lower {
+            b.whiteouts.insert(key);
+        }
+    }
+
+    /// Make every lower object in `branch`'s view of the directory `path` —
+    /// at any depth — an object of the branch, and each directory on the way
+    /// opaque, so the directory's view no longer reads the lower layer at
+    /// all. A rename moves the branch's objects; the lower layer's stay where
+    /// the host has them, so this runs before a directory is renamed, and the
+    /// renamed directory holds at its new name what it held at its old one.
+    ///
+    /// The trade-off is overlayfs's without `redirect_dir`, where `rename(2)`
+    /// of such a directory fails `EXDEV` and `mv` copies it
+    /// (<https://docs.kernel.org/filesystems/overlayfs.html#renaming-directories>):
+    /// the copy is made here, because `MoveFileExW` and `rename(2)` do not
+    /// fall back to one. It costs the subtree's bytes once (a clone where
+    /// the backstore can make one), the first time the directory moves.
+    /// Recording a redirect instead would cost nothing at rename time but
+    /// every lower read below the new name would have to follow it.
+    ///
+    /// Iterative, as `populate_vfs_from_lower` is: the WinFsp dispatcher
+    /// threads this runs on have a 1 MB stack.
+    fn materialize_lower_tree(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let mut to_visit = vec![path.to_path_buf()];
+        // Marked opaque only once the whole subtree is the branch's: an
+        // opaque directory hides the lower layer below it from the walk too.
+        let mut visited = Vec::new();
+        while let Some(dir) = to_visit.pop() {
+            let entries = match self.lower_entries_in_branch(branch, &dir) {
+                Ok(entries) => entries,
+                Err(FsError::NotFound) => Vec::new(),
+                Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let child = dir.join(&entry.name);
+                let is_directory = match self.resolve_path_impl(branch, &child, user_opt.clone()) {
+                    // The branch's own object shadows the lower one; a
+                    // directory of the branch may still show lower entries.
+                    Ok((node_id, _)) => matches!(
+                        self.nodes.lock().unwrap().get(&node_id).map(|n| &n.kind),
+                        Some(NodeKind::Directory { .. })
+                    ),
+                    Err(FsError::NotFound) => {
+                        self.copy_up_for_move(branch, pid, &child)?;
+                        entry.is_dir && !entry.is_symlink
+                    }
+                    Err(e) => return Err(e),
+                };
+                if is_directory {
+                    to_visit.push(child);
+                }
+            }
+            visited.push(self.whiteout_key(&dir));
+        }
+        if let Some(b) = self.branches.lock().unwrap().get_mut(&branch) {
+            b.opaque_dirs.extend(visited);
+        }
+        Ok(())
+    }
+
+    /// Copy the lower object at `path` up into `branch` for
+    /// [`Self::materialize_lower_tree`], the way the branch serves it: in an
+    /// interpose session with a HostFs backstore, as the interposed open
+    /// copies it (`fd_open_windows_resolve_expanded`) — the object's copy at
+    /// its backstore path, which is what the session's opens are served from
+    /// — and otherwise as [`Self::copy_up_from_lower`] does. A link is a link
+    /// node either way, never a copy of what it points to.
+    fn copy_up_for_move(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        let attrs = self.lower_stat_in_branch(branch, path)?;
+        let interposed = self.config.interpose.enabled
+            && !attrs.is_symlink
+            && self.backstore.as_ref().is_some_and(|b| !b.root_path().as_os_str().is_empty());
+        if !interposed {
+            return self.copy_up_from_lower_in_branch(branch, pid, path);
+        }
+        let vfs_path = self.effective_vfs_path(path)?;
+        let upper_path = self.backstore_path_for_vfs_path(&vfs_path).ok_or(FsError::Unsupported)?;
+        if attrs.is_dir {
+            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+        } else {
+            let lower_root =
+                self.config.overlay.lower_root.as_ref().ok_or(FsError::InvalidArgument)?;
+            let lower_path = lower_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+            if let Some(parent) = upper_path.parent() {
+                std::fs::create_dir_all(parent).map_err(FsError::Io)?;
+            }
+            // A rename cannot decline: the bytes move with the name.
+            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, false)?;
+        }
+        self.register_lower_copyup_node(pid, path, &vfs_path, &attrs)
+    }
+
+    /// May an object be renamed onto `path`, which the branch has no node
+    /// for? Only as onto the lower layer's object there, if the branch sees
+    /// one, by the rules of `rename(2)`: a directory replaces only an empty
+    /// directory — empty in the branch's merged view, as `rmdir` judges it —
+    /// and a file only a file
+    /// (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html>).
+    /// Without this a rename over a lower directory the branch still shows
+    /// entries of would hide them: the renamed directory is opaque there.
+    fn check_rename_onto_lower_object(
+        &self,
+        branch: BranchId,
+        src_is_dir: bool,
+        path: &Path,
+    ) -> FsResult<()> {
+        let Ok(attrs) = self.lower_stat_in_branch(branch, path) else {
+            return Ok(());
+        };
+        let dest_is_dir = attrs.is_dir && !attrs.is_symlink;
+        match (src_is_dir, dest_is_dir) {
+            (true, true) if self.branch_directory_has_entries(branch, path, None)? => {
+                Err(FsError::Busy)
+            }
+            (true, false) => Err(FsError::NotADirectory),
+            (false, true) => Err(FsError::IsADirectory),
+            _ => Ok(()),
+        }
+    }
+
+    /// A directory the branch renamed to `path` holds what it held, and
+    /// nothing the lower layer has there ([`Self::materialize_lower_tree`]
+    /// made everything it held from the lower layer the branch's own): any
+    /// whiteout of the name goes, as for an object made there, and the
+    /// directory is opaque. The whiteouts below the name go too: they hid
+    /// lower objects the opaque directory now hides, and left in place they
+    /// would hide the moved directory's own entries of the same names from
+    /// the routes that honour a whiteout before a node (the interposed open
+    /// among them). A file renamed there only clears the whiteout.
+    fn branch_moved_object_to(&self, branch: BranchId, path: &Path, is_dir: bool) {
+        let key = self.whiteout_key(path);
+        let mut branches = self.branches.lock().unwrap();
+        if let Some(b) = branches.get_mut(&branch) {
+            b.whiteouts.remove(&key);
+            if is_dir {
+                b.whiteouts.retain(|name| !name.starts_with(&key));
+                b.opaque_dirs.insert(key);
+            }
+        }
     }
 
     /// The configured directory-name comparison policy.
@@ -1054,7 +1325,11 @@ impl FsCore {
 
     /// Clear a whiteout for a path (e.g., when re-creating a previously deleted file).
     fn clear_whiteout(&self, pid: &PID, path: &Path) {
-        let branch_id = self.branch_for_process(pid);
+        self.clear_whiteout_in_branch(self.branch_for_process(pid), path);
+    }
+
+    /// [`Self::clear_whiteout`] in `branch`.
+    fn clear_whiteout_in_branch(&self, branch_id: BranchId, path: &Path) {
         let key = self.whiteout_key(path);
         let mut branches = self.branches.lock().unwrap();
         if let Some(branch) = branches.get_mut(&branch_id) {
@@ -1723,30 +1998,45 @@ impl FsCore {
     /// byte-copy path.  See `specs/AgentHarborFS/AgentHarborFS.md`
     /// § "Overlay Mode".
     fn copy_up_from_lower(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        self.copy_up_from_lower_in_branch(self.branch_for_process(pid), pid, path)
+    }
+
+    /// [`Self::copy_up_from_lower`] into `branch`, which need not be the one
+    /// `pid` is bound to — the branch-explicit entry points the WinFsp
+    /// adapter serves its mounted volume through name the branch per call.
+    /// `pid` only supplies the user the copy is owned by.
+    fn copy_up_from_lower_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<()> {
         let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+        let user_opt = self.user_for_process(pid);
 
         // Read attributes and content from lower
         let attrs = lower_fs.stat(path)?;
 
         // Ensure parent directories exist in upper (applies to both files and directories)
         if let Some(parent) = path.parent() {
-            if parent != Path::new("/") && self.resolve_path(pid, parent).is_err() {
-                self.copy_up_from_lower(pid, parent)?;
+            if parent != Path::new("/")
+                && self.resolve_path_impl(branch, parent, user_opt.clone()).is_err()
+            {
+                self.copy_up_from_lower_in_branch(branch, pid, parent)?;
             }
         }
 
         // Resolve parent so we can link the new node into the tree
         let parent_path = path.parent().ok_or(FsError::InvalidArgument)?;
         let entry_name = path.file_name().and_then(|n| n.to_str()).ok_or(FsError::InvalidName)?;
-        let (parent_id, _) = self.resolve_path(pid, parent_path)?;
+        let (parent_id, _) = self.resolve_path_impl(branch, parent_path, user_opt.clone())?;
 
         // When the calling process doesn't own the lower-layer entry, re-own
         // the copied-up node to the process user.  This ensures the overlay
         // workspace is writable even when the lower layer has root-owned (or
         // otherwise foreign-owned) directories, which is the common case when
         // the daemon runs as root but serves a non-root user's workspace.
-        let process_user = self.user_for_process(pid);
-        let (effective_uid, effective_gid) = match &process_user {
+        let (effective_uid, effective_gid) = match &user_opt {
             Some(user) if user.uid != attrs.uid => (user.uid, user.gid),
             _ => (attrs.uid, attrs.gid),
         };
@@ -1780,7 +2070,7 @@ impl FsCore {
                     }
                 }
                 self.link_child_into_parent(parent_id, entry_name, link_id)?;
-                self.clear_whiteout(pid, path);
+                self.clear_whiteout_in_branch(branch, path);
                 return Ok(());
             }
         }
@@ -1799,7 +2089,7 @@ impl FsCore {
                 }
             }
             self.link_child_into_parent(parent_id, entry_name, dir_id)?;
-            self.clear_whiteout(pid, path);
+            self.clear_whiteout_in_branch(branch, path);
             return Ok(());
         }
 
@@ -1858,7 +2148,7 @@ impl FsCore {
             }
         }
         self.link_child_into_parent(parent_id, entry_name, file_id)?;
-        self.clear_whiteout(pid, path);
+        self.clear_whiteout_in_branch(branch, path);
 
         Ok(())
     }
@@ -1890,7 +2180,7 @@ impl FsCore {
             Err(FsError::OperationNotPermitted) => return Err(FsError::OperationNotPermitted),
             Err(_) => {} // NotFound, etc. — may need copy-up
         }
-        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+        if self.lower_visible(pid, path) {
             if let Some(lower_fs) = &self.lower_fs {
                 if lower_fs.stat(path).is_ok() {
                     return self.copy_up_from_lower(pid, path);
@@ -3043,7 +3333,7 @@ impl FsCore {
             Ok(_) => Ok(true),
             Err(FsError::NotFound) => {
                 // Also check lower layer in overlay mode (unless whiteout)
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         return Ok(lower_fs.stat(path).is_ok());
                     }
@@ -3333,7 +3623,9 @@ impl FsCore {
         }
         for (index, name) in names.iter().enumerate().take(last).skip(from) {
             prefix.push(name);
-            if self.is_whiteout_in_branch(branch_id, &prefix) {
+            // The branch took this name from the lower layer, or a directory
+            // above it: what the host has here is not the branch's.
+            if !self.lower_visible_in_branch(branch_id, &prefix) {
                 return if index + 1 < names.len() {
                     Err(FsError::NotFound)
                 } else {
@@ -3914,7 +4206,7 @@ impl FsCore {
                 // 1. Overlay is enabled
                 // 2. The branch is NOT sealed (i.e., Lazy mode allows lower fallback)
                 // 3. The path is NOT whiteout (deleted from lower layer)
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         if let Ok(attrs) = lower_fs.stat(path) {
                             return Ok((attrs, None));
@@ -3967,9 +4259,7 @@ impl FsCore {
             Err(FsError::NotFound) => {
                 // Fall back to lower layer only if overlay is enabled, branch is not sealed,
                 // and the path is not whiteout.
-                if self.should_fallback_to_lower_for_branch(branch)
-                    && !self.is_whiteout_in_branch(branch, path)
-                {
+                if self.lower_visible_in_branch(branch, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         if let Ok(attrs) = lower_fs.stat(path) {
                             return Ok(attrs);
@@ -4023,9 +4313,7 @@ impl FsCore {
                 Ok(Some(self.node_identity(node_id)))
             }
             Err(FsError::NotFound) => {
-                if !self.should_fallback_to_lower_for_branch(branch)
-                    || self.is_whiteout_in_branch(branch, path)
-                {
+                if !self.lower_visible_in_branch(branch, path) {
                     return Err(FsError::NotFound);
                 }
                 let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
@@ -4056,9 +4344,7 @@ impl FsCore {
                 match self.resolve_path_impl(branch, &path, user_opt.clone()) {
                     Ok((node_id, _)) => Some(self.node_identity(node_id)),
                     Err(FsError::NotFound) => {
-                        if !self.should_fallback_to_lower_for_branch(branch)
-                            || self.is_whiteout_in_branch(branch, &path)
-                        {
+                        if !self.lower_visible_in_branch(branch, &path) {
                             return None;
                         }
                         let lower_fs = self.lower_fs.as_ref()?;
@@ -4109,9 +4395,7 @@ impl FsCore {
             Ok(_) if is_root => self.lower_fs.as_ref()?.file_attributes(path).ok().flatten(),
             Ok(_) => self.upper_file_attributes(path),
             Err(FsError::NotFound) => {
-                if !self.should_fallback_to_lower_for_branch(branch)
-                    || self.is_whiteout_in_branch(branch, path)
-                {
+                if !self.lower_visible_in_branch(branch, path) {
                     return None;
                 }
                 self.lower_fs.as_ref()?.file_attributes(path).ok().flatten()
@@ -4152,9 +4436,7 @@ impl FsCore {
                         .get(&key)
                         .copied(),
                     Err(FsError::NotFound) => {
-                        if !self.should_fallback_to_lower_for_branch(branch)
-                            || self.is_whiteout_in_branch(branch, &path)
-                        {
+                        if !self.lower_visible_in_branch(branch, &path) {
                             return None;
                         }
                         let lower_fs = self.lower_fs.as_ref()?;
@@ -5346,6 +5628,7 @@ impl FsCore {
             materialization_mode: effective_mode,
             sealed_from_lower,
             whiteouts: HashSet::new(),
+            opaque_dirs: HashSet::new(),
             workspace_prefix,
             path_policy,
         };
@@ -5494,6 +5777,7 @@ impl FsCore {
             materialization_mode: self.config.overlay.materialization,
             sealed_from_lower: false,
             whiteouts: HashSet::new(),
+            opaque_dirs: HashSet::new(),
             workspace_prefix: None,
             path_policy,
         };
@@ -5547,6 +5831,7 @@ impl FsCore {
             materialization_mode,
             sealed_from_lower,
             whiteouts: HashSet::new(),
+            opaque_dirs: HashSet::new(),
             workspace_prefix: None,
             path_policy: None,
         };
@@ -7263,7 +7548,7 @@ impl FsCore {
             }
             Err(FsError::NotFound) => {
                 // No upper entry — check lower filesystem in overlay mode.
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         if lower_fs.stat(path).is_ok() {
                             // Copy-up from lower to upper, then open normally.
@@ -7422,10 +7707,7 @@ impl FsCore {
                 // parent copy-up — copy_up_from_lower walks up the parent
                 // chain via `resolve_path(pid, …)` and needs the same
                 // branch context throughout.
-                if !self.should_fallback_to_lower_for_branch(branch)
-                    || self.is_whiteout_in_branch(branch, path)
-                    || self.lower_fs.is_none()
-                {
+                if !self.lower_visible_in_branch(branch, path) || self.lower_fs.is_none() {
                     return Err(FsError::NotFound);
                 }
                 let bind_guard = TemporaryBranchBinding::new(self, pid.0, branch);
@@ -7571,9 +7853,7 @@ impl FsCore {
                 }
                 self.allowed_for_user(node, &user, want_read, want_write, want_exec)
             }
-            Err(FsError::NotFound)
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) =>
-            {
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => {
                 let attributes = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)?;
                 self.mode_allowed_for_user(
                     PosixMode {
@@ -7831,7 +8111,7 @@ impl FsCore {
             Err(FsError::NotFound) => {
                 // Check if file exists in lower layer
                 // Use vfs_path for lower_fs operations since it expects VFS-relative paths
-                if let Some(lower_fs) = &self.lower_fs {
+                if self.lower_fs.is_some() {
                     let vfs_path = vfs_path
                         .as_deref()
                         .ok_or("Path outside workspace unexpectedly resolved as not found")?;
@@ -7842,11 +8122,14 @@ impl FsCore {
                     // Reopening the stale host directory here makes callers such
                     // as GNU cp use it as an existing destination, after which
                     // mkdirat fails because the daemon's VFS correctly considers
-                    // the whiteouted parent absent.
+                    // the whiteouted parent absent. The same holds below a
+                    // name the branch took — a whited-out or opaque directory
+                    // above this one — so the one check every route shares
+                    // decides (`lower_stat_in_branch`).
                     let lower_result = if path_is_whiteout {
                         Err(FsError::NotFound)
                     } else {
-                        lower_fs.stat(vfs_path)
+                        self.lower_stat_in_branch(self.branch_for_process(&pid_struct), vfs_path)
                     };
                     match lower_result {
                         Ok(attrs) => {
@@ -8175,9 +8458,11 @@ impl FsCore {
                                             .parent()
                                             .ok_or("Cannot derive parent for create path")?;
                                         let materialised = self
-                                            .lower_fs
-                                            .as_ref()
-                                            .and_then(|lower| lower.stat(parent_vfs).ok())
+                                            .lower_stat_in_branch(
+                                                self.branch_for_process(&pid_struct),
+                                                parent_vfs,
+                                            )
+                                            .ok()
                                             .filter(|attrs| attrs.is_dir);
                                         let Some(parent_attrs) = materialised else {
                                             return Err(
@@ -9376,8 +9661,10 @@ impl FsCore {
                         // The name made again is the branch's new object:
                         // the whiteout of the one removed before goes, or
                         // every route that honours it (`readdir`'s merge of
-                        // the backstore among them) would hide the new one.
-                        self.clear_whiteout(&pid_struct, path);
+                        // the backstore among them) would hide the new one;
+                        // and a directory made there is opaque, so nothing
+                        // the lower layer still has there shows through it.
+                        self.branch_made_object_at(branch_id, path, want_dir);
                         let _ = self.register_fd_copyup_node(
                             &pid_struct,
                             path,
@@ -10557,8 +10844,11 @@ impl FsCore {
 
         self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
 
-        // Clear any whiteout at this path since we're creating a new directory here
-        self.clear_whiteout(pid, path);
+        // A new directory: where the branch took the name from the lower
+        // layer, its whiteout goes and the directory is opaque — nothing the
+        // host still has there (a removed link's target, a renamed-away
+        // directory's entries) shows through it.
+        self.branch_made_object_at(self.branch_for_process(pid), path, true);
 
         // Interpose mode (UNIX ONLY): the host filesystem is the source of
         // truth for subsequent operations (kernel-level chdir/open/stat from
@@ -10712,6 +11002,9 @@ impl FsCore {
         }
 
         self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+        // Made where the branch took the name from the lower layer, the
+        // directory is new and opaque, as `mkdir` makes it.
+        self.branch_made_object_at(branch, path, true);
 
         // Emit event (lazy — skips the path-to-string allocation when
         // event tracking is disabled).
@@ -10755,21 +11048,18 @@ impl FsCore {
         }
         let visible =
             |name: &std::ffi::OsStr| !self.is_whiteout_in_branch(branch, &path.join(name));
-        if self.should_fallback_to_lower_for_branch(branch) {
-            if let Some(lower_fs) = &self.lower_fs {
-                match lower_fs.readdir(path) {
-                    Ok(entries) => {
-                        if entries.iter().any(|entry| visible(std::ffi::OsStr::new(&entry.name))) {
-                            return Ok(true);
-                        }
-                    }
-                    // No lower directory under this name — nothing there, or
-                    // a file the branch deleted and made a directory of.
-                    Err(FsError::NotFound) => {}
-                    Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {}
-                    Err(e) => return Err(e),
+        match self.lower_entries_in_branch(branch, path) {
+            Ok(entries) => {
+                if !entries.is_empty() {
+                    return Ok(true);
                 }
             }
+            // No lower directory the branch sees under this name — nothing
+            // there, a file the branch deleted and made a directory of, or
+            // one the branch took the name of (an opaque directory).
+            Err(FsError::NotFound) => {}
+            Err(FsError::Io(e)) if e.kind() == io::ErrorKind::NotADirectory => {}
+            Err(e) => return Err(e),
         }
         if self.config.interpose.enabled && self.backstore.is_some() {
             if let Some(upper_path) = self.backstore_path_for_workspace_path(path) {
@@ -10787,23 +11077,6 @@ impl FsCore {
             }
         }
         Ok(false)
-    }
-
-    /// After `rmdir` removed the branch's node for `path`: hide the lower
-    /// layer's object of that name too, or the directory comes back from
-    /// below — as `unlink` does for a file.
-    fn whiteout_lower_after_rmdir(&self, branch: BranchId, path: &Path) {
-        if !self.should_fallback_to_lower_for_branch(branch)
-            || self.is_whiteout_in_branch(branch, path)
-        {
-            return;
-        }
-        if self.lower_fs.as_ref().is_some_and(|lower_fs| lower_fs.stat(path).is_ok()) {
-            let key = self.whiteout_key(path);
-            if let Some(b) = self.branches.lock().unwrap().get_mut(&branch) {
-                b.whiteouts.insert(key);
-            }
-        }
     }
 
     /// Would [`FsCore::rmdir`] remove the directory `path` now? Answers
@@ -10844,7 +11117,7 @@ impl FsCore {
                 self.unlink_child_from_parent(parent_id, &name);
                 self.remove_backstore_dir_for_path(path);
                 self.record_interpose_backstore_tombstone(pid, path);
-                self.whiteout_lower_after_rmdir(branch, path);
+                self.branch_object_left(branch, path, None);
 
                 // Remove the directory node itself to avoid leaking nodes
                 {
@@ -10963,7 +11236,7 @@ impl FsCore {
             }
             Err(FsError::NotFound) => {
                 // Directory not in upper layer — record whiteout if it exists in lower
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         if let Ok(attrs) = lower_fs.stat(path) {
                             // A directory link of the lower layer is removed
@@ -11058,18 +11331,15 @@ impl FsCore {
         }
 
         // No upper entry, check lower filesystem in overlay mode (only for unsealed branches)
-        if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+        if self.lower_visible(pid, path) {
             if let Some(lower_fs) = &self.lower_fs {
-                let lower_entries = lower_fs.readdir(path)?;
+                let lower_entries =
+                    self.lower_entries_in_branch(self.branch_for_process(pid), path)?;
                 // See `readdir_plus_overlay` for why the key is folded.
                 let cs = self.case_sensitivity();
                 let mut entries = HashMap::new();
                 for entry in lower_entries {
                     let entry_path = path.join(&entry.name);
-                    // Skip whiteout entries
-                    if self.is_whiteout(pid, &entry_path) {
-                        continue;
-                    }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
                         entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
                     }
@@ -11165,15 +11435,15 @@ impl FsCore {
         let cs = self.case_sensitivity();
         let mut entries = HashMap::new();
 
-        // Add lower entries first (if any), skipping whiteouts
+        // Add lower entries first (if any): none when the branch took this
+        // directory's name from the lower layer (an opaque directory), and
+        // never the names it whited out (`lower_entries_in_branch`).
         if let Some(lower_fs) = &self.lower_fs {
-            if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
+            if let Ok(lower_dir_entries) =
+                self.lower_entries_in_branch(self.branch_for_process(pid), path)
+            {
                 for entry in lower_dir_entries {
                     let entry_path = path.join(&entry.name);
-                    // Skip entries that have been deleted (whiteout)
-                    if self.is_whiteout(pid, &entry_path) {
-                        continue;
-                    }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
                         entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
                     }
@@ -11367,11 +11637,7 @@ impl FsCore {
         // because it has not been materialized into the VFS tree yet.
         let node_id = match self.resolve_path(pid, path) {
             Ok((node_id, _)) => Some(node_id),
-            Err(FsError::NotFound)
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) =>
-            {
-                None
-            }
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => None,
             Err(e) => return Err(e),
         };
 
@@ -12421,13 +12687,7 @@ impl FsCore {
 
                 // If the file also exists in the lower layer, record a whiteout
                 // so that stat/readdir don't fall back and "resurrect" the lower entry.
-                if self.should_fallback_to_lower(pid) {
-                    if let Some(lower_fs) = &self.lower_fs {
-                        if lower_fs.stat(path).is_ok() {
-                            self.record_whiteout(pid, path);
-                        }
-                    }
-                }
+                self.branch_object_left(self.branch_for_process(pid), path, None);
 
                 // Emit event
                 let path_str = path.to_string_lossy().to_string();
@@ -12438,13 +12698,9 @@ impl FsCore {
             }
             Err(FsError::NotFound) => {
                 // File not in upper layer — record a whiteout if it exists in lower
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
-                    if let Some(lower_fs) = &self.lower_fs {
-                        if lower_fs.stat(path).is_ok() {
-                            self.record_whiteout(pid, path);
-                            return Ok(());
-                        }
-                    }
+                if self.lower_stat_in_branch(self.branch_for_process(pid), path).is_ok() {
+                    self.record_whiteout(pid, path);
+                    return Ok(());
                 }
                 Err(FsError::NotFound)
             }
@@ -13044,7 +13300,7 @@ impl FsCore {
                 }
             }
             Err(FsError::NotFound) => {
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         let lower_path = self.lower_lookup_path_for_stat(path)?;
                         if let Ok(attrs) = lower_fs.stat(&lower_path) {
@@ -13293,7 +13549,7 @@ impl FsCore {
                 // backstore reconciliation for entries created via an
                 // unhooked NT path (see
                 // `try_reconcile_unhooked_backstore_entry`).
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(lower_fs) = &self.lower_fs {
                         let lower_path = self.lower_lookup_path_for_stat(path)?;
                         if let Ok(attrs) = lower_fs.stat(&lower_path) {
@@ -14300,7 +14556,18 @@ impl FsCore {
             return Ok(());
         }
 
-        // Copy-up source and destination parents from lower layer if needed
+        // Copy-up source and destination parents from lower layer if needed.
+        // The source is copied up the way the branch serves it (in an
+        // interpose session, at its backstore path, which the renamed
+        // backstore entry carries to the new name).
+        if self.is_overlay_enabled()
+            && matches!(self.resolve_path(pid, old), Err(FsError::NotFound))
+        {
+            let branch = self.branch_for_process(pid);
+            if self.lower_stat_in_branch(branch, old).is_ok() {
+                self.copy_up_for_move(branch, pid, old)?;
+            }
+        }
         self.ensure_overlay_copy_up(pid, old)?;
         let new_parent_path = new.parent().ok_or(FsError::InvalidArgument)?;
         self.ensure_overlay_copy_up(pid, new_parent_path)?;
@@ -14355,10 +14622,15 @@ impl FsCore {
             }
         };
 
+        let branch = self.branch_for_process(pid);
+        let src_is_dir = matches!(src_node.kind, NodeKind::Directory { .. });
         if let Some(dest_node) = &dest_node {
             match (&src_node.kind, &dest_node.kind) {
                 (NodeKind::Directory { .. }, NodeKind::Directory { children }) => {
-                    if !children.is_empty() {
+                    // Empty in the branch's merged view, as `rmdir` judges
+                    // it: the renamed directory is opaque at its new name,
+                    // and would hide what the lower layer still shows there.
+                    if self.branch_directory_has_entries(branch, new, Some(children))? {
                         return Err(FsError::Busy);
                     }
                 }
@@ -14366,6 +14638,8 @@ impl FsCore {
                 (_, NodeKind::Directory { .. }) => return Err(FsError::IsADirectory),
                 _ => {}
             }
+        } else if !case_only_rename {
+            self.check_rename_onto_lower_object(branch, src_is_dir, new)?;
         }
 
         self.check_dir_permissions(pid, src_parent_id, Some(&src_node))?;
@@ -14396,6 +14670,12 @@ impl FsCore {
         }
         if dst_parent_id != src_parent_id || dest_node.is_some() {
             self.check_dir_permissions(pid, dst_parent_id, dest_node.as_ref())?;
+        }
+
+        // A directory takes everything its view holds: what it still reads
+        // from the lower layer becomes the branch's first.
+        if src_is_dir {
+            self.materialize_lower_tree(branch, pid, old)?;
         }
 
         // Single-lock atomic move that also handles overwrite-by-rename:
@@ -14457,6 +14737,11 @@ impl FsCore {
                 }
             }
         }
+
+        // The old name is gone — a lower object of that name stays hidden —
+        // and the new one names the moved object alone.
+        self.branch_object_left(branch, old, Some(new));
+        self.branch_moved_object_to(branch, new, src_is_dir);
 
         {
             let mut nodes = self.nodes.lock().unwrap();
@@ -14598,7 +14883,7 @@ impl FsCore {
             }
             // Not in the branch: a lower-layer object (the host workspace at
             // the same path) unless whited out, or an out-of-workspace one.
-            Err(FsError::NotFound) if !self.is_whiteout(pid, &path) => Self::host_link_info(&path),
+            Err(FsError::NotFound) if self.lower_visible(pid, &path) => Self::host_link_info(&path),
             Err(FsError::PathOutsideWorkspace) => Self::host_link_info(&path),
             Err(e) => Err(e),
         }
@@ -15039,7 +15324,7 @@ impl FsCore {
                 }
             }
             Err(FsError::NotFound) => {
-                if self.should_fallback_to_lower(pid) && !self.is_whiteout(pid, path) {
+                if self.lower_visible(pid, path) {
                     if let Some(res) = lower_lookup(self) {
                         return res;
                     }
@@ -15112,7 +15397,7 @@ impl FsCore {
         let (node_id, parent_id, name) = self.plan_rmdir_in_branch(branch, pid, path)?;
         self.unlink_child_from_parent(parent_id, &name);
         self.nodes.lock().unwrap().remove(&node_id);
-        self.whiteout_lower_after_rmdir(branch, path);
+        self.branch_object_left(branch, path, None);
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::Removed {
@@ -15238,18 +15523,41 @@ impl FsCore {
         self.check_dir_permissions(pid, old_parent_id, None)?;
         self.check_dir_permissions(pid, new_parent_id, None)?;
 
+        let old_is_dir = matches!(
+            self.nodes.lock().unwrap().get(&old_node_id).map(|n| &n.kind),
+            Some(NodeKind::Directory { .. })
+        );
+
         // Check if destination exists, and if so, validate type
         // compatibility before letting `move_child_atomically` perform an
         // atomic swap.  Empty-directory-replaces-empty-directory is OK; a
-        // non-empty destination directory is `Busy`.
-        if let Ok((new_node_id, _)) = self.resolve_path_impl(branch, new, user_opt) {
-            let nodes = self.nodes.lock().unwrap();
-            let new_node = nodes.get(&new_node_id).ok_or(FsError::NotFound)?;
-            if let NodeKind::Directory { children } = &new_node.kind {
-                if !children.is_empty() {
-                    return Err(FsError::Busy);
+        // destination directory that is not empty in the branch's merged
+        // view is `Busy`.
+        match self.resolve_path_impl(branch, new, user_opt) {
+            Ok((new_node_id, _)) => {
+                let children = {
+                    let nodes = self.nodes.lock().unwrap();
+                    let new_node = nodes.get(&new_node_id).ok_or(FsError::NotFound)?;
+                    match &new_node.kind {
+                        NodeKind::Directory { children } => Some(children.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(children) = children {
+                    if self.branch_directory_has_entries(branch, new, Some(&children))? {
+                        return Err(FsError::Busy);
+                    }
                 }
             }
+            Err(FsError::NotFound) => {
+                self.check_rename_onto_lower_object(branch, old_is_dir, new)?;
+            }
+            Err(_) => {}
+        }
+
+        // A directory takes everything its view holds with it.
+        if old_is_dir {
+            self.materialize_lower_tree(branch, pid, old)?;
         }
 
         // Atomic move (with overwrite) under a single `self.nodes` lock —
@@ -15267,6 +15575,8 @@ impl FsCore {
         if let Some(displaced_id) = displaced {
             self.unlink_displaced_after_rename(displaced_id);
         }
+        self.branch_object_left(branch, old, Some(new));
+        self.branch_moved_object_to(branch, new, old_is_dir);
 
         Ok(())
     }
@@ -15391,7 +15701,7 @@ impl FsCore {
             Ok((node_id, _)) => node_id,
             Err(FsError::NotFound)
                 if self.lower_links_followed(branch)
-                    && !self.is_whiteout_in_branch(branch, path) =>
+                    && self.lower_visible_in_branch(branch, path) =>
             {
                 let lower = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
                 return match lower.lookup(path)? {
@@ -15735,10 +16045,7 @@ impl FsCore {
                     let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
                     self.allowed_for_user(node, &user, r, w, x)
                 }
-                Err(FsError::NotFound)
-                    if self.should_fallback_to_lower_for_branch(branch)
-                        && !self.is_whiteout_in_branch(branch, path) =>
-                {
+                Err(FsError::NotFound) if self.lower_visible_in_branch(branch, path) => {
                     let attributes = self.lower_fs.as_ref().ok_or(FsError::NotFound)?.stat(path)?;
                     self.mode_allowed_for_user(
                         PosixMode {
@@ -15763,8 +16070,7 @@ impl FsCore {
             match self.resolve_path_impl(branch, path, user_opt) {
                 Ok(_) => {}
                 Err(FsError::NotFound)
-                    if self.should_fallback_to_lower_for_branch(branch)
-                        && !self.is_whiteout_in_branch(branch, path)
+                    if self.lower_visible_in_branch(branch, path)
                         && self.lower_fs.as_ref().is_some_and(|lower| lower.stat(path).is_ok()) => {
                 }
                 Err(err) => return Err(err),
@@ -15900,15 +16206,9 @@ impl FsCore {
                 (entries, node_id)
             }
             Err(FsError::NotFound) => {
-                if self.should_fallback_to_lower_for_branch(branch)
-                    && !self.is_whiteout_in_branch(branch, path)
-                {
-                    if let Some(lower_fs) = &self.lower_fs {
-                        let lower_entries = lower_fs.readdir(path)?;
-                        let entries: Vec<DirEntry> = lower_entries
-                            .into_iter()
-                            .filter(|e| !self.is_whiteout_in_branch(branch, &path.join(&e.name)))
-                            .collect();
+                if self.lower_visible_in_branch(branch, path) {
+                    if self.lower_fs.is_some() {
+                        let entries = self.lower_entries_in_branch(branch, path)?;
                         // No upper node, use a sentinel node id (matches what
                         // opendir() does for lower-only directory handles).
                         (entries, NodeId(0))
@@ -15966,12 +16266,9 @@ impl FsCore {
         let mut entries: HashMap<String, (DirEntry, Attributes)> = HashMap::new();
 
         if let Some(lower_fs) = &self.lower_fs {
-            if let Ok(lower_dir_entries) = lower_fs.readdir(path) {
+            if let Ok(lower_dir_entries) = self.lower_entries_in_branch(branch, path) {
                 for entry in lower_dir_entries {
                     let entry_path = path.join(&entry.name);
-                    if self.is_whiteout_in_branch(branch, &entry_path) {
-                        continue;
-                    }
                     if let Ok(attrs) = lower_fs.stat(&entry_path) {
                         entries.insert(crate::casefold::fold_key(&entry.name, cs), (entry, attrs));
                     }
