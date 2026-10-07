@@ -720,7 +720,7 @@ refresh-cargo-locks *args:
     python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
 
 # Check Rust code for compilation errors (both workspaces)
-check: check-workspace-dep-alignment check-cargo-lock
+check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -744,6 +744,12 @@ check: check-workspace-dep-alignment check-cargo-lock
 # Assert boundary-crossing deps resolve identically in both Cargo workspaces
 check-workspace-dep-alignment:
     python3 "{{root-dir}}/scripts/check-workspace-dep-alignment.py"
+
+# The Linux snapshot-daemon units: the standalone installer restates the
+# packaged ones verbatim, none gives the daemon a private mount namespace, and
+# the socket is the machine-wide path clients resolve. See the script header.
+check-snapshot-daemon-units:
+    "{{root-dir}}/scripts/check-snapshot-daemon-units.sh"
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).

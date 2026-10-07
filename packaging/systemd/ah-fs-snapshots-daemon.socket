@@ -1,0 +1,37 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# systemd socket unit for ah-fs-snapshots-daemon
+#
+# This is the machine-wide rendezvous every `ah` client on Linux looks for
+# (specs/FS-Snapshots/FS-Snapshots-Overview.md, "Linux"). systemd owns the
+# socket and starts ah-fs-snapshots-daemon.service on the first connection.
+#
+# Connecting grants root-level snapshot, clone and mount operations on the
+# daemon's allowlisted datasets, so access is limited to the dedicated
+# `agent-harbor` group. Add trusted users with:
+#
+#   sudo gpasswd -a <user> agent-harbor
+#
+# and enable the socket:
+#
+#   sudo systemctl enable --now ah-fs-snapshots-daemon.socket
+#
+# See: https://www.freedesktop.org/software/systemd/man/systemd.socket.html
+
+[Unit]
+Description=Agent Harbor Filesystem Snapshots Daemon Socket
+Documentation=https://github.com/agent-harbor/agent-harbor
+
+[Socket]
+ListenStream=/run/agentharborfsd/ah-fs-snapshots-daemon
+SocketUser=root
+SocketGroup=agent-harbor
+SocketMode=0660
+# The client refuses a socket whose directory is writable by anyone but root
+# (crates/ah-fs-snapshots-daemon/src/client.rs, validate_trusted_unix_socket).
+DirectoryMode=0750
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

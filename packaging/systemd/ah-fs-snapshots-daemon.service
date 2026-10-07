@@ -4,20 +4,26 @@
 # systemd service unit for ah-fs-snapshots-daemon
 #
 # The ah-fs-snapshots-daemon provides filesystem snapshot support for Agent Harbor.
-# It needs to run as root because it requires privileges to mount ZFS/Btrfs snapshots
-# on behalf of unprivileged users. The daemon listens for snapshot requests from the
-# 'ah' CLI tool and handles the privileged mount operations.
+# It runs as root because it creates, clones and mounts ZFS/Btrfs snapshots on
+# behalf of unprivileged users. It is socket-activated by
+# ah-fs-snapshots-daemon.socket; enable the socket, not this service:
 #
-# After installing the agent-harbor or agent-harbor-cli package, enable and start
-# this service:
-#
-#   sudo systemctl enable ah-fs-snapshots-daemon
-#   sudo systemctl start ah-fs-snapshots-daemon
+#   sudo systemctl enable --now ah-fs-snapshots-daemon.socket
 #
 # To check the service status:
 #
 #   systemctl status ah-fs-snapshots-daemon
 #   journalctl -u ah-fs-snapshots-daemon
+#
+# The daemon refuses every ZFS dataset and Btrfs path it is not explicitly
+# allowed. Grant them in a drop-in, e.g.
+# /etc/systemd/system/ah-fs-snapshots-daemon.service.d/allowlist.conf:
+#
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/bin/ah-fs-snapshots-daemon \
+#     --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon \
+#     --allowed-zfs-dataset tank/home
 #
 # See: https://www.freedesktop.org/software/systemd/man/systemd.service.html
 
@@ -25,17 +31,18 @@
 Description=Agent Harbor Filesystem Snapshots Daemon
 Documentation=https://github.com/agent-harbor/agent-harbor
 Documentation=man:ah-fs-snapshots-daemon(1)
-
-# Start after network and local filesystems are available
-After=network.target local-fs.target
+Requires=ah-fs-snapshots-daemon.socket
+After=ah-fs-snapshots-daemon.socket local-fs.target
 
 # Optional dependencies for ZFS/Btrfs support
 # These are "soft" dependencies - the service will start even if they're not present
 Wants=zfs.target
 
 [Service]
-Type=simple
-ExecStart=/usr/bin/ah-fs-snapshots-daemon
+# The daemon accepts the listening socket from systemd and reports readiness
+# with sd_notify.
+Type=notify
+ExecStart=/usr/bin/ah-fs-snapshots-daemon --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon
 
 # Restart policy: restart on failure but not on clean exit
 Restart=on-failure
@@ -44,17 +51,27 @@ RestartSec=5
 # Give the daemon time to clean up mounts on stop
 TimeoutStopSec=30
 
-# Security hardening - restrict capabilities while still allowing mount operations
-# The daemon needs CAP_SYS_ADMIN for mount operations
+# Hardening that does NOT create a private mount namespace.
+#
+# The daemon's whole job is to install mounts (ZFS clones under
+# /tmp/ah-zfs-clones, Btrfs snapshots) that the calling user's process must
+# see. Every filesystem-namespacing directive — ProtectSystem=, ProtectHome=,
+# PrivateTmp=, ReadWritePaths=, BindPaths=, PrivateMounts=yes — gives the
+# service its own mount namespace, and mounts made there never reach the
+# host, even with MountFlags=shared (measured on systemd 257, 2026-10-07).
+# They also buy little here: a root process holding CAP_SYS_ADMIN can remount
+# its way out of them. See
+# issues/2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay.md.
+PrivateMounts=no
+# Not a capability control (the service is root either way): the daemon spawns
+# processes for users (RunElevated, sandbox launch) that may need setuid
+# helpers such as newuidmap, which no_new_privs would silently neuter.
 NoNewPrivileges=no
-ProtectSystem=strict
-ProtectHome=read-only
-PrivateTmp=yes
-
-# Allow writing to mount points and runtime directories
-ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor
-
-# Restrict network access - daemon only needs local communication
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# The daemon only needs local communication
 RestrictAddressFamilies=AF_UNIX AF_LOCAL
 
 # Logging
@@ -63,4 +80,5 @@ StandardError=journal
 SyslogIdentifier=ah-fs-snapshots-daemon
 
 [Install]
-WantedBy=multi-user.target
+# Older instructions enabled the service itself; route that to the socket.
+Also=ah-fs-snapshots-daemon.socket

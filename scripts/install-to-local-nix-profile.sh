@@ -25,40 +25,25 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 0
 fi
 
-# Generate the unit file — using printf to avoid just heredoc parsing issues
-UNIT_FILE="$(mktemp)"
-printf '%s\n' \
-  "[Unit]" \
-  "Description=Agent Harbor Filesystem Snapshots Daemon" \
-  "After=network.target local-fs.target" \
-  "Wants=zfs.target" \
-  "" \
-  "[Service]" \
-  "Type=simple" \
-  "ExecStart=$DAEMON_BIN" \
-  "Restart=on-failure" \
-  "RestartSec=5" \
-  "TimeoutStopSec=30" \
-  "NoNewPrivileges=no" \
-  "ProtectSystem=strict" \
-  "ProtectHome=read-only" \
-  "PrivateTmp=yes" \
-  "ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor" \
-  "RestrictAddressFamilies=AF_UNIX AF_LOCAL" \
-  "StandardOutput=journal" \
-  "StandardError=journal" \
-  "SyslogIdentifier=ah-fs-snapshots-daemon" \
-  "" \
-  "[Install]" \
-  "WantedBy=multi-user.target" \
-  >"$UNIT_FILE"
+# Install the canonical units from packaging/systemd, pointing ExecStart at the
+# profile's daemon. Copying (rather than restating) them keeps this path in
+# lockstep with the native packages.
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+units_dir="$repo_root/packaging/systemd"
+SERVICE_FILE="$(mktemp)"
+sed "s|/usr/bin/ah-fs-snapshots-daemon|$DAEMON_BIN|g" \
+  "$units_dir/ah-fs-snapshots-daemon.service" >"$SERVICE_FILE"
 
-UNIT_PATH="/etc/systemd/system/ah-fs-snapshots-daemon.service"
-echo "==> Installing systemd unit to $UNIT_PATH (requires sudo)..."
-sudo cp "$UNIT_FILE" "$UNIT_PATH"
-sudo chmod 0644 "$UNIT_PATH"
-rm -f "$UNIT_FILE"
+echo "==> Installing systemd units to /etc/systemd/system (requires sudo)..."
+sudo cp "$SERVICE_FILE" /etc/systemd/system/ah-fs-snapshots-daemon.service
+sudo cp "$units_dir/ah-fs-snapshots-daemon.socket" /etc/systemd/system/ah-fs-snapshots-daemon.socket
+sudo chmod 0644 /etc/systemd/system/ah-fs-snapshots-daemon.service \
+  /etc/systemd/system/ah-fs-snapshots-daemon.socket
+rm -f "$SERVICE_FILE"
+getent group agent-harbor >/dev/null || sudo groupadd -r agent-harbor
 sudo systemctl daemon-reload
 
-echo "==> Done. Enable and start the daemon with:"
-echo "    sudo systemctl enable --now ah-fs-snapshots-daemon"
+echo "==> Done. Allow trusted users and enable the socket-activated daemon with:"
+echo "    sudo gpasswd -a \"\$USER\" agent-harbor"
+echo "    sudo systemctl enable --now ah-fs-snapshots-daemon.socket"
+echo "    (allow datasets with a drop-in; see the comments in the service unit)"

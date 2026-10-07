@@ -138,8 +138,24 @@ activate_installed_version() {
   "$ah_bin" "$@"
 }
 
+# Connecting to the snapshot daemon's socket grants root-level snapshot,
+# clone and mount operations, so it is limited to a dedicated group (see
+# packaging/systemd/ah-fs-snapshots-daemon.socket). Membership is the
+# operator's decision; the package only creates the empty group.
+ensure_snapshot_daemon_group() {
+  if [ "$(id -u)" != "0" ] || getent group agent-harbor >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v groupadd >/dev/null 2>&1; then
+    groupadd -r agent-harbor || true
+  elif command -v addgroup >/dev/null 2>&1; then
+    addgroup -S agent-harbor || true
+  fi
+}
+
 bootstrap_package_script_environment
 activate_installed_version
+ensure_snapshot_daemon_group
 
 # Reload systemd to pick up the new service file (if systemd is available)
 # The daemon-reload is necessary after installing new service files.
@@ -153,13 +169,15 @@ if command -v systemctl >/dev/null 2>&1; then
   if [ -d "$systemd_runtime_dir" ] && [ -f "$systemd_service_file" ]; then
     systemctl daemon-reload || true
 
-    # Inform the user how to enable and start the service
+    # Inform the user how to enable the socket-activated daemon.
     # We don't enable/start automatically to avoid unexpected behavior
     echo ""
-    echo "The ah-fs-snapshots-daemon systemd service has been installed."
-    echo "To enable and start it, run:"
-    echo "  sudo systemctl enable ah-fs-snapshots-daemon"
-    echo "  sudo systemctl start ah-fs-snapshots-daemon"
+    echo "The ah-fs-snapshots-daemon systemd units have been installed."
+    echo "Allow trusted users to use it and enable its socket with:"
+    echo "  sudo gpasswd -a <user> agent-harbor"
+    echo "  sudo systemctl enable --now ah-fs-snapshots-daemon.socket"
+    echo "Allow datasets with a drop-in for ah-fs-snapshots-daemon.service"
+    echo "(see the comments in that unit); the daemon refuses all others."
     echo ""
   fi
 fi

@@ -1339,103 +1339,108 @@ setup_snapshot_daemon_systemd_unit_for_nix_profile() {
     return 0
   fi
 
-  local unit_path="/etc/systemd/system/ah-fs-snapshots-daemon.service"
-  local tmp_unit
-  if ! tmp_unit="$(mktemp)"; then
-    warn "Skipping snapshot daemon systemd setup: failed to create temporary file"
+  # These two units restate packaging/systemd/ah-fs-snapshots-daemon.{socket,service}
+  # (this installer runs standalone, without the repository).
+  # scripts/check-snapshot-daemon-units.sh fails if they drift apart.
+  local unit_dir="/etc/systemd/system"
+  local tmp_dir
+  if ! tmp_dir="$(mktemp -d)"; then
+    warn "Skipping snapshot daemon systemd setup: failed to create temporary directory"
     return 0
   fi
 
-  cat >"$tmp_unit" <<EOF
+  cat >"$tmp_dir/ah-fs-snapshots-daemon.socket" <<'EOF'
+[Unit]
+Description=Agent Harbor Filesystem Snapshots Daemon Socket
+Documentation=https://github.com/agent-harbor/agent-harbor
+
+[Socket]
+ListenStream=/run/agentharborfsd/ah-fs-snapshots-daemon
+SocketUser=root
+SocketGroup=agent-harbor
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target
+EOF
+
+  cat >"$tmp_dir/ah-fs-snapshots-daemon.service" <<EOF
 [Unit]
 Description=Agent Harbor Filesystem Snapshots Daemon
-Documentation=https://github.com/agent-harbor/agent-harbor-public
+Documentation=https://github.com/agent-harbor/agent-harbor
 Documentation=man:ah-fs-snapshots-daemon(1)
-After=network.target local-fs.target
+Requires=ah-fs-snapshots-daemon.socket
+After=ah-fs-snapshots-daemon.socket local-fs.target
 Wants=zfs.target
 
 [Service]
-Type=simple
-ExecStart=$daemon_bin
+Type=notify
+ExecStart=$daemon_bin --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
+PrivateMounts=no
 NoNewPrivileges=no
-ProtectSystem=strict
-ProtectHome=read-only
-PrivateTmp=yes
-ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_LOCAL
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ah-fs-snapshots-daemon
 
 [Install]
-WantedBy=multi-user.target
+Also=ah-fs-snapshots-daemon.socket
 EOF
 
-  if is_root; then
-    if ! mkdir -p /etc/systemd/system; then
-      warn "Failed to create /etc/systemd/system for snapshot daemon unit"
-      rm -f "$tmp_unit"
-      return 0
-    fi
-    if ! cp "$tmp_unit" "$unit_path"; then
-      warn "Failed to install snapshot daemon unit at $unit_path"
-      rm -f "$tmp_unit"
-      return 0
-    fi
-    if ! chmod 0644 "$unit_path"; then
-      warn "Failed to set permissions on $unit_path"
-      rm -f "$tmp_unit"
-      return 0
-    fi
-  else
+  if ! is_root; then
     if ! has_cmd sudo; then
       warn "Skipping snapshot daemon systemd setup: sudo is required"
-      rm -f "$tmp_unit"
+      rm -rf "$tmp_dir"
       return 0
     fi
     if ! sudo -v >/dev/null 2>&1; then
       warn "Skipping snapshot daemon systemd setup: sudo authentication failed"
-      rm -f "$tmp_unit"
-      return 0
-    fi
-    if ! sudo mkdir -p /etc/systemd/system; then
-      warn "Failed to create /etc/systemd/system for snapshot daemon unit"
-      rm -f "$tmp_unit"
-      return 0
-    fi
-    if ! sudo cp "$tmp_unit" "$unit_path"; then
-      warn "Failed to install snapshot daemon unit at $unit_path"
-      rm -f "$tmp_unit"
-      return 0
-    fi
-    if ! sudo chmod 0644 "$unit_path"; then
-      warn "Failed to set permissions on $unit_path"
-      rm -f "$tmp_unit"
+      rm -rf "$tmp_dir"
       return 0
     fi
   fi
-  rm -f "$tmp_unit"
 
-  info "Installed snapshot daemon systemd unit: $unit_path"
+  local unit
+  for unit in ah-fs-snapshots-daemon.socket ah-fs-snapshots-daemon.service; do
+    if ! $(maybe_sudo) mkdir -p "$unit_dir" ||
+      ! $(maybe_sudo) cp "$tmp_dir/$unit" "$unit_dir/$unit" ||
+      ! $(maybe_sudo) chmod 0644 "$unit_dir/$unit"; then
+      warn "Failed to install snapshot daemon unit at $unit_dir/$unit"
+      rm -rf "$tmp_dir"
+      return 0
+    fi
+  done
+  rm -rf "$tmp_dir"
+
+  # Socket access is root-equivalent for snapshot operations; membership of
+  # this group is the operator's decision, the installer only creates it.
+  if ! getent group agent-harbor >/dev/null 2>&1; then
+    $(maybe_sudo) groupadd -r agent-harbor || warn "Failed to create the agent-harbor group"
+  fi
+
+  info "Installed snapshot daemon systemd units in $unit_dir"
   info "Configured ExecStart=$daemon_bin"
 
   if has_cmd systemctl; then
-    if is_root; then
-      if ! systemctl daemon-reload; then
-        warn "Failed to reload systemd daemon (unit file was still installed)"
-      fi
-      info "Enable and start it with: systemctl enable --now ah-fs-snapshots-daemon"
-    else
-      if ! sudo systemctl daemon-reload; then
-        warn "Failed to reload systemd daemon (unit file was still installed)"
-      fi
-      info "Enable and start it with: sudo systemctl enable --now ah-fs-snapshots-daemon"
+    if ! $(maybe_sudo) systemctl daemon-reload; then
+      warn "Failed to reload systemd daemon (unit files were still installed)"
     fi
+    local prefix=""
+    is_root || prefix="sudo "
+    info "Allow trusted users with: ${prefix}gpasswd -a <user> agent-harbor"
+    info "Enable the daemon with: ${prefix}systemctl enable --now ah-fs-snapshots-daemon.socket"
+    info "Allow datasets with a drop-in for ah-fs-snapshots-daemon.service (see packaging/systemd)"
   else
-    warn "systemctl not found; installed unit but could not run daemon-reload"
+    warn "systemctl not found; installed units but could not run daemon-reload"
   fi
 
   return 0

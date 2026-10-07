@@ -88,9 +88,15 @@ contents:
     file_info:
       mode: 0755
 
-  # systemd service unit for ah-fs-snapshots-daemon (M21)
+  # systemd units for ah-fs-snapshots-daemon (M21). The daemon is
+  # socket-activated: the socket unit is the machine-wide rendezvous clients
+  # look for at /run/agentharborfsd/ah-fs-snapshots-daemon.
   - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.service
     dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.service
+    file_info:
+      mode: 0644
+  - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.socket
+    dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.socket
     file_info:
       mode: 0644
 
